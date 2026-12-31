@@ -214,28 +214,46 @@ pub(crate) fn evaluate_json_function(
             Ok(RelationalValue::BigInt(count))
         }
         JsonFunctionKind::ExtractPath | JsonFunctionKind::ExtractPathText => {
-            let mut steps = Vec::with_capacity(path_elems.len());
-            for elem in path_elems {
-                match elem {
-                    RelationalValueRef::Null => return Ok(RelationalValue::Null),
-                    RelationalValueRef::Text(text) => steps.push(PathStep::TextOrIndex(text)),
-                    RelationalValueRef::Overflow(_) => {
-                        return Err(HawDBError::Execution(format!(
-                            "{} reached an overflow path element without hydration",
-                            kind.sql_name()
-                        )));
-                    }
-                    _ => {
-                        return Err(HawDBError::Semantic(format!(
-                            "{} requires TEXT path elements",
-                            kind.sql_name()
-                        )));
-                    }
+            const INLINE_PATH_STEPS: usize = 8;
+            let matched = if path_elems.len() <= INLINE_PATH_STEPS {
+                let mut steps = [PathStep::TextOrIndex(""); INLINE_PATH_STEPS];
+                for (slot, elem) in steps.iter_mut().zip(path_elems) {
+                    let Some(step) = path_step_from_ref(kind, elem)? else {
+                        return Ok(RelationalValue::Null);
+                    };
+                    *slot = step;
                 }
-            }
-            let matched = extract_path(doc, &steps)?;
+                extract_path(doc, &steps[..path_elems.len()])?
+            } else {
+                let mut steps = Vec::with_capacity(path_elems.len());
+                for elem in path_elems {
+                    let Some(step) = path_step_from_ref(kind, elem)? else {
+                        return Ok(RelationalValue::Null);
+                    };
+                    steps.push(step);
+                }
+                extract_path(doc, &steps)?
+            };
             format_extracted_value(matched, kind == JsonFunctionKind::ExtractPathText)
         }
+    }
+}
+
+fn path_step_from_ref<'a>(
+    kind: JsonFunctionKind,
+    elem: &RelationalValueRef<'a>,
+) -> Result<Option<PathStep<'a>>> {
+    match elem {
+        RelationalValueRef::Null => Ok(None),
+        RelationalValueRef::Text(text) => Ok(Some(PathStep::TextOrIndex(text))),
+        RelationalValueRef::Overflow(_) => Err(HawDBError::Execution(format!(
+            "{} reached an overflow path element without hydration",
+            kind.sql_name()
+        ))),
+        _ => Err(HawDBError::Semantic(format!(
+            "{} requires TEXT path elements",
+            kind.sql_name()
+        ))),
     }
 }
 
@@ -315,20 +333,6 @@ fn parse_pg_array_index(text: &str) -> Option<i64> {
         return None;
     }
     text[start..].parse::<i32>().ok().map(i64::from)
-}
-
-fn resolve_pg_array_index(index: i64, len: usize) -> Option<usize> {
-    if index >= 0 {
-        usize::try_from(index).ok().filter(|&i| i < len)
-    } else {
-        let len_i128 = i128::try_from(len).ok()?;
-        let resolved = len_i128 + i128::from(index);
-        if resolved < 0 {
-            None
-        } else {
-            usize::try_from(resolved).ok().filter(|&i| i < len)
-        }
-    }
 }
 
 fn validate_root(doc: &str) -> Result<MatchedSlice<'_>> {
@@ -466,16 +470,58 @@ fn find_array_element(array_raw: &str, index: i64) -> Result<Option<MatchedSlice
             }
         }
     } else {
-        let mut elements = Vec::new();
+        const INLINE_NEGATIVE_ARRAY_RING: usize = 8;
+        let Ok(tail) = usize::try_from(index.unsigned_abs()) else {
+            return Ok(None);
+        };
+        // Every JSON array element occupies at least 1 byte inside brackets, so
+        // `tail > array_raw.len()` can never resolve in bounds (also fences
+        // huge negative indices like `-1_000_000_000` or `i64::MIN` in O(1)).
+        if tail > array_raw.len() {
+            return Ok(None);
+        }
+        if tail <= INLINE_NEGATIVE_ARRAY_RING {
+            let mut ring: [Option<MatchedSlice<'_>>; INLINE_NEGATIVE_ARRAY_RING] =
+                [const { None }; INLINE_NEGATIVE_ARRAY_RING];
+            let mut count = 0usize;
+            loop {
+                ring[count % tail] = Some(scanner.scan_value(1)?);
+                count += 1;
+                scanner.skip_ws();
+                match scanner.bytes.get(scanner.pos) {
+                    Some(&b',') => scanner.pos += 1,
+                    Some(&b']') => {
+                        return Ok(if count < tail {
+                            None
+                        } else {
+                            ring[(count - tail) % tail]
+                        });
+                    }
+                    _ => unreachable!("array was validated"),
+                }
+            }
+        }
+        // Grow on demand rather than `Vec::with_capacity(tail)` so a large
+        // negative index on a small array allocates at most `array_len` slots.
+        let mut ring = Vec::new();
+        let mut count = 0usize;
         loop {
-            elements.push(scanner.scan_value(1)?);
+            let value = scanner.scan_value(1)?;
+            if ring.len() < tail {
+                ring.push(value);
+            } else {
+                ring[count % tail] = value;
+            }
+            count += 1;
             scanner.skip_ws();
             match scanner.bytes.get(scanner.pos) {
                 Some(&b',') => scanner.pos += 1,
                 Some(&b']') => {
-                    return Ok(
-                        resolve_pg_array_index(index, elements.len()).map(|pos| elements[pos])
-                    );
+                    return Ok(if count < tail {
+                        None
+                    } else {
+                        Some(ring[count % tail])
+                    });
                 }
                 _ => unreachable!("array was validated"),
             }
@@ -767,7 +813,68 @@ fn json_string_equals(raw_quoted: &str, target: &str) -> Result<bool> {
     if !inner.as_bytes().contains(&b'\\') {
         return Ok(inner == target);
     }
-    Ok(unescape_json_string(raw_quoted)? == target)
+    let bytes = inner.as_bytes();
+    let target_bytes = target.as_bytes();
+    let mut pos = 0usize;
+    let mut tpos = 0usize;
+    let mut utf8_buf = [0u8; 4];
+    while pos < bytes.len() {
+        let b = bytes[pos];
+        if b == b'\\' {
+            pos += 1;
+            let expected: &[u8] = match bytes[pos] {
+                b'"' => {
+                    pos += 1;
+                    b"\""
+                }
+                b'\\' => {
+                    pos += 1;
+                    b"\\"
+                }
+                b'/' => {
+                    pos += 1;
+                    b"/"
+                }
+                b'b' => {
+                    pos += 1;
+                    b"\x08"
+                }
+                b'f' => {
+                    pos += 1;
+                    b"\x0c"
+                }
+                b'n' => {
+                    pos += 1;
+                    b"\n"
+                }
+                b'r' => {
+                    pos += 1;
+                    b"\r"
+                }
+                b't' => {
+                    pos += 1;
+                    b"\t"
+                }
+                b'u' => {
+                    pos += 1;
+                    let ch = decode_unicode_escape(bytes, &mut pos, false)?;
+                    ch.encode_utf8(&mut utf8_buf).as_bytes()
+                }
+                _ => unreachable!("scanner already validated escape"),
+            };
+            if !target_bytes[tpos..].starts_with(expected) {
+                return Ok(false);
+            }
+            tpos += expected.len();
+        } else {
+            if target_bytes.get(tpos) != Some(&b) {
+                return Ok(false);
+            }
+            tpos += 1;
+            pos += 1;
+        }
+    }
+    Ok(tpos == target_bytes.len())
 }
 
 fn unescape_json_string(raw_quoted: &str) -> Result<String> {
@@ -1300,5 +1407,188 @@ mod tests {
             .unwrap(),
             RelationalValue::Text(r"\u0000".into())
         );
+    }
+
+    #[test]
+    fn extract_path_inline_and_heap_fallback_preserve_semantics_and_errors() {
+        // Depth 0 (empty path) returns root verbatim.
+        let doc = r#"{"a":{"b":{"c":{"d":{"e":{"f":{"g":{"h":{"i":"deep"}}}}}}}}}"#;
+        assert_eq!(
+            evaluate_json_function(
+                JsonFunctionKind::ExtractPath,
+                RelationalValueRef::Text(doc),
+                &[],
+            )
+            .unwrap(),
+            RelationalValue::Text(doc.into())
+        );
+        // Depth 8 hits exact inline ceiling.
+        let path8 = [
+            RelationalValueRef::Text("a"),
+            RelationalValueRef::Text("b"),
+            RelationalValueRef::Text("c"),
+            RelationalValueRef::Text("d"),
+            RelationalValueRef::Text("e"),
+            RelationalValueRef::Text("f"),
+            RelationalValueRef::Text("g"),
+            RelationalValueRef::Text("h"),
+        ];
+        assert_eq!(
+            evaluate_json_function(
+                JsonFunctionKind::ExtractPath,
+                RelationalValueRef::Text(doc),
+                &path8,
+            )
+            .unwrap(),
+            RelationalValue::Text(r#"{"i":"deep"}"#.into())
+        );
+        // Depth 9 exercises heap Vec fallback for both ExtractPath and ExtractPathText.
+        let path9 = [
+            RelationalValueRef::Text("a"),
+            RelationalValueRef::Text("b"),
+            RelationalValueRef::Text("c"),
+            RelationalValueRef::Text("d"),
+            RelationalValueRef::Text("e"),
+            RelationalValueRef::Text("f"),
+            RelationalValueRef::Text("g"),
+            RelationalValueRef::Text("h"),
+            RelationalValueRef::Text("i"),
+        ];
+        assert_eq!(
+            evaluate_json_function(
+                JsonFunctionKind::ExtractPathText,
+                RelationalValueRef::Text(doc),
+                &path9,
+            )
+            .unwrap(),
+            RelationalValue::Text("deep".into())
+        );
+        // NULL element before an invalid type short-circuits to NULL (left-to-right parity).
+        assert_eq!(
+            evaluate_json_function(
+                JsonFunctionKind::ExtractPath,
+                RelationalValueRef::Text(doc),
+                &[RelationalValueRef::Null, RelationalValueRef::BigInt(1)],
+            )
+            .unwrap(),
+            RelationalValue::Null
+        );
+        // Non-TEXT element yields Semantic error on both inline and heap paths.
+        let err = evaluate_json_function(
+            JsonFunctionKind::ExtractPath,
+            RelationalValueRef::Text(doc),
+            &[RelationalValueRef::BigInt(1)],
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("requires TEXT path elements"));
+        let mut bad9 = path9;
+        bad9[8] = RelationalValueRef::BigInt(1);
+        let err = evaluate_json_function(
+            JsonFunctionKind::ExtractPath,
+            RelationalValueRef::Text(doc),
+            &bad9,
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("requires TEXT path elements"));
+        // Overflow element yields canonical Execution error.
+        let overflow =
+            RelationalValueRef::Overflow(hawdb_storage::relational::RelationalOverflowRef {
+                digest: "00".repeat(32).parse().unwrap(),
+                scalar_type: hawdb_storage::relational::RelationalScalarType::Text,
+                compressed_bytes: 64,
+                uncompressed_bytes: 256,
+            });
+        let err = evaluate_json_function(
+            JsonFunctionKind::ExtractPathText,
+            RelationalValueRef::Text(doc),
+            &[overflow],
+        )
+        .unwrap_err();
+        assert!(err
+            .to_string()
+            .contains("reached an overflow path element without hydration"));
+    }
+
+    #[test]
+    fn negative_array_ring_and_streaming_escaped_key_match_reference() {
+        let arr_12 = "[0,1,2,3,4,5,6,7,8,9,10,11]";
+        for (idx, expected) in [
+            (-1i64, RelationalValue::Text("11".into())),
+            (-2, RelationalValue::Text("10".into())),
+            (-8, RelationalValue::Text("4".into())),
+            (-9, RelationalValue::Text("3".into())),
+            (-12, RelationalValue::Text("0".into())),
+            (-13, RelationalValue::Null),
+            (-1_000_000_000, RelationalValue::Null),
+            (i64::MIN, RelationalValue::Null),
+        ] {
+            let got = evaluate_json_operator(
+                RelationalValueRef::Text(arr_12),
+                RelationalValueRef::BigInt(idx),
+                false,
+            )
+            .unwrap();
+            assert_eq!(got, expected, "idx={idx}");
+        }
+        // Negative index on small array (including huge negative and i64::MIN).
+        for idx in [-1i64, -2, -3, -9, -1_000_000_000, i64::MIN] {
+            let got = evaluate_json_operator(
+                RelationalValueRef::Text("[10,20]"),
+                RelationalValueRef::BigInt(idx),
+                true,
+            )
+            .unwrap();
+            let expected = match idx {
+                -1 => RelationalValue::Text("20".into()),
+                -2 => RelationalValue::Text("10".into()),
+                _ => RelationalValue::Null,
+            };
+            assert_eq!(got, expected, "small array idx={idx}");
+        }
+        // Escaped object keys: all simple escapes, BMP \uXXXX, UTF-16 surrogate pair,
+        // duplicate keys (last wins), mismatch early exit, and \u0000 rejection.
+        let doc = concat!(
+            "{",
+            "\"a\\\"b\\\\c\\/d\\b\\f\\n\\r\\t\":1,",
+            "\"a\\\"b\\\\c\\/d\\b\\f\\n\\r\\t\":2,",
+            "\"\\u00e9\":3,",
+            "\"\\uD83D\\uDE00\":4,",
+            "\"caf\\u00e9-\\u4e2d\":5",
+            "}"
+        );
+        for (key, expected) in [
+            ("a\"b\\c/d\u{0008}\u{000C}\n\r\t", "2"),
+            ("é", "3"),
+            ("😀", "4"),
+            ("café-中", "5"),
+        ] {
+            let got = evaluate_json_operator(
+                RelationalValueRef::Text(doc),
+                RelationalValueRef::Text(key),
+                true,
+            )
+            .unwrap();
+            assert_eq!(got, RelationalValue::Text(expected.into()), "key={key:?}");
+        }
+        for miss in ["a\"b\\c/d\u{0008}\u{000C}\n\r\tx", "éx", "😀x", "absent"] {
+            let got = evaluate_json_operator(
+                RelationalValueRef::Text(doc),
+                RelationalValueRef::Text(miss),
+                true,
+            )
+            .unwrap();
+            assert_eq!(got, RelationalValue::Null, "miss={miss:?}");
+        }
+        // \u0000 in key or value is still rejected even when looking up another key.
+        let nul_err = evaluate_json_operator(
+            RelationalValueRef::Text("{\"k\\u0000\":1,\"ok\":2}"),
+            RelationalValueRef::Text("ok"),
+            true,
+        )
+        .unwrap_err();
+        assert!(nul_err.to_string().contains("\\u0000"));
+        // Invalid \u0000 directly inside json_string_equals also fails closed.
+        let err = json_string_equals("\"\\u0000\"", "a").unwrap_err();
+        assert!(err.to_string().contains("\\u0000"));
     }
 }

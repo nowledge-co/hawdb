@@ -47,6 +47,7 @@ pub(in crate::store) struct GenerationReclamationCursor {
     adjacencies: BTreeSet<u64>,
     property_projections: BTreeSet<u64>,
     row_pages: BTreeSet<u64>,
+    dir_blocks: BTreeSet<u64>,
     overflows: BTreeSet<u64>,
     append_segments: BTreeSet<u64>,
     generations: std::collections::VecDeque<u64>,
@@ -127,6 +128,7 @@ impl GenerationReclamationCursor {
             adjacencies,
             property_projections,
             row_pages: BTreeSet::new(),
+            dir_blocks: BTreeSet::new(),
             overflows: BTreeSet::new(),
             append_segments: BTreeSet::new(),
             family: Family::Overflow,
@@ -342,6 +344,7 @@ impl GenerationReclamationCursor {
                         Default::default(),
                     )
                     .map_err(HawDBError::from_storage_error)?;
+                    self.dir_blocks.extend(reader.dir_block_generations());
                     self.references = Some(Box::new(
                         reader
                             .retention_generations()
@@ -425,6 +428,8 @@ impl GenerationReclamationCursor {
         }) {
             if parse_relational_row_page_artifact_generation_file(name)
                 .is_some_and(|generation| self.row_pages.contains(&generation))
+                || parse_relational_row_page_dir_blocks_generation_file(name)
+                    .is_some_and(|generation| self.dir_blocks.contains(&generation))
                 || parse_relational_overflow_extent_generation_file(name)
                     .is_some_and(|generation| self.overflows.contains(&generation))
                 || parse_append_segment_generation_file(name)

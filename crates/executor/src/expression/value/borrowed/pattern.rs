@@ -66,6 +66,84 @@ impl<'a> ExpressionGraph<'a> {
     }
 }
 
+/// Stack-inline import identity list for the common 0..=2 argument cases,
+/// avoiding a heap `Vec` allocation on every correlated pattern evaluation.
+#[derive(Clone)]
+enum SmallIdentities<'a> {
+    Empty,
+    One(ImportIdentity<'a>),
+    Two([ImportIdentity<'a>; 2]),
+    Heap(Vec<ImportIdentity<'a>>),
+}
+
+impl<'a> SmallIdentities<'a> {
+    fn new() -> Self {
+        Self::Empty
+    }
+
+    fn push(&mut self, item: ImportIdentity<'a>) {
+        match self {
+            Self::Empty => *self = Self::One(item),
+            Self::One(first) => *self = Self::Two([*first, item]),
+            Self::Two([first, second]) => *self = Self::Heap(vec![*first, *second, item]),
+            Self::Heap(vec) => vec.push(item),
+        }
+    }
+
+    fn as_slice(&self) -> &[ImportIdentity<'a>] {
+        match self {
+            Self::Empty => &[],
+            Self::One(first) => std::slice::from_ref(first),
+            Self::Two(pair) => pair.as_slice(),
+            Self::Heap(vec) => vec.as_slice(),
+        }
+    }
+}
+
+/// Stack-inline single-run storage avoiding a `Vec` allocation for unseeded
+/// and single-seed correlated pattern evaluations.
+enum SmallRuns<'a, 'b> {
+    Empty,
+    Single((&'a GraphMatchProgram, Cow<'b, Binding>, SmallIdentities<'a>)),
+    Many(Vec<(&'a GraphMatchProgram, Cow<'b, Binding>, SmallIdentities<'a>)>),
+}
+
+impl<'a, 'b> SmallRuns<'a, 'b> {
+    fn as_slice(&self) -> &[(&'a GraphMatchProgram, Cow<'b, Binding>, SmallIdentities<'a>)] {
+        match self {
+            Self::Empty => &[],
+            Self::Single(run) => std::slice::from_ref(run),
+            Self::Many(runs) => runs.as_slice(),
+        }
+    }
+}
+
+enum SmallSeen {
+    Empty,
+    One(NodeId),
+    Many(BTreeSet<NodeId>),
+}
+
+impl SmallSeen {
+    fn insert(&mut self, id: NodeId) -> bool {
+        match self {
+            Self::Empty => {
+                *self = Self::One(id);
+                true
+            }
+            Self::One(first) if *first == id => false,
+            Self::One(first) => {
+                let mut set = BTreeSet::new();
+                set.insert(*first);
+                set.insert(id);
+                *self = Self::Many(set);
+                true
+            }
+            Self::Many(set) => set.insert(id),
+        }
+    }
+}
+
 /// The enclosing scope of a pattern expression.
 pub(super) struct Scope<'a, 'w> {
     pub(super) catalog: &'a Catalog,
@@ -242,7 +320,7 @@ pub(super) fn evaluate<'a>(
     // of the entity it holds, without an owned copy of its value. A value
     // that is not such an entity is copied as before, so the import fails
     // on it where and as it always did.
-    let mut identities = Vec::new();
+    let mut identities = SmallIdentities::new();
     let mut _arguments = account.reserve(0)?;
     for (column, argument) in &pattern.arguments {
         let value = evaluate_scoped(
@@ -271,11 +349,26 @@ pub(super) fn evaluate<'a>(
     // (#1607). Seed values that are NULL or not nodes cannot equal the node.
     let mut _seeds = account.reserve(0)?;
     let runs = match &pattern.seeds {
-        None => vec![(&pattern.program, Cow::Borrowed(&row), identities)],
+        None => SmallRuns::Single((&pattern.program, Cow::Borrowed(&row), identities)),
         Some(seeds) => {
             let by_identity = identity_import(pattern, &seeds.program, &seeds.column).is_some();
-            let mut runs = Vec::new();
-            let mut seen = BTreeSet::new();
+            let mut single: Option<(&GraphMatchProgram, Cow<'_, Binding>, SmallIdentities<'_>)> =
+                None;
+            let mut many: Option<Vec<(&GraphMatchProgram, Cow<'_, Binding>, SmallIdentities<'_>)>> =
+                None;
+            let mut push_run = |run| match &mut many {
+                Some(runs) => runs.push(run),
+                None => match single.take() {
+                    None => single = Some(run),
+                    Some(first) => {
+                        let mut runs = Vec::with_capacity(seeds.expressions.len().max(2));
+                        runs.push(first);
+                        runs.push(run);
+                        many = Some(runs);
+                    }
+                },
+            };
+            let mut seen = SmallSeen::Empty;
             for expression in &seeds.expressions {
                 if by_identity {
                     let Some(id) = seed_identity(expression, &scope, graph, account)? else {
@@ -292,7 +385,7 @@ pub(super) fn evaluate<'a>(
                             source: None,
                         },
                     });
-                    runs.push((&seeds.program, Cow::Borrowed(&row), seeded));
+                    push_run((&seeds.program, Cow::Borrowed(&row), seeded));
                     continue;
                 }
                 // A computed seed (such as `startNode(r)`) is charged to this
@@ -322,9 +415,13 @@ pub(super) fn evaluate<'a>(
                 }
                 let mut seeded = row.clone();
                 seeded.values.insert(seeds.column.clone(), value);
-                runs.push((&seeds.program, Cow::Owned(seeded), identities.clone()));
+                push_run((&seeds.program, Cow::Owned(seeded), identities.clone()));
             }
-            runs
+            match (many, single) {
+                (Some(runs), _) => SmallRuns::Many(runs),
+                (None, Some(run)) => SmallRuns::Single(run),
+                (None, None) => SmallRuns::Empty,
+            }
         }
     };
     with_column_frames(
@@ -339,7 +436,7 @@ pub(super) fn evaluate<'a>(
                 .map(|_| list::ListBuilder::new(Some(account), scope.work, 0))
                 .transpose()?;
             let mut top = InputTop::default();
-            for (program, row, identities) in &runs {
+            for (program, row, identities) in runs.as_slice() {
                 if found || matches!(pattern.per_input_top, Some((_, 0))) {
                     break;
                 }
@@ -348,7 +445,10 @@ pub(super) fn evaluate<'a>(
                     graph.store,
                     graph.context,
                     account,
-                    CorrelatedInput { row, identities },
+                    CorrelatedInput {
+                        row,
+                        identities: identities.as_slice(),
+                    },
                     // Every candidate the match visits is list-expression work,
                     // so a pattern that scans is bounded like one that matches.
                     &|| scope.work.charge(1),
@@ -813,5 +913,32 @@ mod tests {
         assert_eq!(store.node_copies.get(), 0);
         assert_eq!(ledger.snapshot().used_bytes, 0);
         assert!(ledger.snapshot().peak_bytes > 0 && ledger.snapshot().peak_bytes < 1024);
+    }
+
+    #[test]
+    fn inline_pattern_buffers_preserve_small_and_heap_fallbacks() {
+        let mut ids = SmallIdentities::new();
+        assert!(ids.as_slice().is_empty());
+        let mk = |c, id| ImportIdentity {
+            column: c,
+            identity: ResolvedImport { id, source: None },
+        };
+        ids.push(mk("a", 1));
+        assert_eq!(ids.as_slice().len(), 1);
+        ids.push(mk("b", 2));
+        assert_eq!(ids.as_slice().len(), 2);
+        let cloned = ids.clone();
+        ids.push(mk("c", 3));
+        assert_eq!(cloned.as_slice().len(), 2);
+        assert_eq!(ids.as_slice().len(), 3);
+        assert_eq!(ids.as_slice()[2].identity.id, 3);
+
+        let mut seen = SmallSeen::Empty;
+        assert!(seen.insert(NodeId(10)));
+        assert!(!seen.insert(NodeId(10)));
+        assert!(seen.insert(NodeId(20)));
+        assert!(!seen.insert(NodeId(10)));
+        assert!(!seen.insert(NodeId(20)));
+        assert!(seen.insert(NodeId(30)));
     }
 }

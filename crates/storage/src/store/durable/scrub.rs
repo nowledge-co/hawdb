@@ -287,42 +287,94 @@ impl DurableStore {
             row_binding.manifest_artifact.encoded_sha256,
             "relational row-page generation manifest",
         )?;
-        for (path, metadata, artifact) in [
-            (
-                self.root_path.join(
-                    hawdb_storage::relational::relational_row_page_artifact_file(
-                        row_binding.generation,
-                    ),
+        scrub.verify_path(
+            &self.root_path.join(
+                hawdb_storage::relational::relational_row_page_artifact_file(
+                    row_binding.generation,
                 ),
-                row_root.manifest().page_artifact,
-                "relational row-page artifact",
             ),
-            (
-                self.root_path.join(
-                    hawdb_storage::relational::relational_row_page_root_descriptor_file(
-                        row_binding.generation,
+            row_root.manifest().page_artifact.encoded_len,
+            u64::from(row_root.manifest().page_artifact.encoded_crc32c),
+            row_root.manifest().page_artifact.encoded_sha256,
+            "relational row-page artifact",
+        )?;
+        if row_root.manifest().format_version == 6 {
+            if row_root.manifest().root_descriptor_artifact.encoded_len > 0 {
+                scrub.verify_path(
+                    &self.root_path.join(
+                        hawdb_storage::relational::relational_row_page_dir_blocks_file(
+                            row_binding.generation,
+                        ),
                     ),
-                ),
-                row_root.manifest().root_descriptor_artifact,
-                "relational row-page descriptor artifact",
-            ),
-            (
-                self.root_path.join(
-                    hawdb_storage::relational::relational_row_page_root_key_file(
-                        row_binding.generation,
+                    row_root.manifest().root_descriptor_artifact.encoded_len,
+                    u64::from(row_root.manifest().root_descriptor_artifact.encoded_crc32c),
+                    row_root.manifest().root_descriptor_artifact.encoded_sha256,
+                    "relational row-page directory blocks artifact",
+                )?;
+            }
+            for entry in &row_root.manifest().dir_generations {
+                if entry.generation == row_binding.generation {
+                    continue;
+                }
+                let dir_path = self.root_path.join(
+                    hawdb_storage::relational::relational_row_page_dir_blocks_file(
+                        entry.generation,
                     ),
+                );
+                let metadata = fs::metadata(&dir_path).map_err(|error| {
+                    HawDBError::StorageIntegrity(format!(
+                        "missing historical relational row-page directory blocks {}: {error}",
+                        dir_path.display()
+                    ))
+                })?;
+                if metadata.len() != entry.allocated_bytes {
+                    return Err(HawDBError::StorageIntegrity(format!(
+                        "historical relational row-page directory blocks length mismatch for {}: expected {}, got {}",
+                        dir_path.display(),
+                        entry.allocated_bytes,
+                        metadata.len()
+                    )));
+                }
+            }
+            for table in &row_root.manifest().tables {
+                row_root
+                    .visit_table_pages(&table.table, |_| Ok(()))
+                    .map_err(|error| {
+                        HawDBError::StorageIntegrity(format!(
+                            "corrupt chunked row-page directory for table {}: {error}",
+                            table.table
+                        ))
+                    })?;
+            }
+        } else {
+            for (path, metadata, artifact) in [
+                (
+                    self.root_path.join(
+                        hawdb_storage::relational::relational_row_page_root_descriptor_file(
+                            row_binding.generation,
+                        ),
+                    ),
+                    row_root.manifest().root_descriptor_artifact,
+                    "relational row-page descriptor artifact",
                 ),
-                row_root.manifest().root_key_artifact,
-                "relational row-page key artifact",
-            ),
-        ] {
-            scrub.verify_path(
-                &path,
-                metadata.encoded_len,
-                u64::from(metadata.encoded_crc32c),
-                metadata.encoded_sha256,
-                artifact,
-            )?;
+                (
+                    self.root_path.join(
+                        hawdb_storage::relational::relational_row_page_root_key_file(
+                            row_binding.generation,
+                        ),
+                    ),
+                    row_root.manifest().root_key_artifact,
+                    "relational row-page key artifact",
+                ),
+            ] {
+                scrub.verify_path(
+                    &path,
+                    metadata.encoded_len,
+                    u64::from(metadata.encoded_crc32c),
+                    metadata.encoded_sha256,
+                    artifact,
+                )?;
+            }
         }
 
         if let (Some(expected_len), Some(expected_checksum), Some(expected_sha256)) = (

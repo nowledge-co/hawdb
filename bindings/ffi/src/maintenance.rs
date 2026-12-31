@@ -170,6 +170,43 @@ unsafe fn live<'a>(db: *mut HawdbDatabase) -> Result<&'a HawdbDatabase, FfiError
     Ok(unsafe { &*db })
 }
 
+/// Publish the committed state of an open persistent database and fold the
+/// WAL into a new checkpoint generation. No-op returning `true` for an
+/// in-memory handle. Read-only handles fail with `read_only`; an open
+/// transaction fails with `transaction_open`.
+///
+/// # Safety
+/// `db` must be a live [`super::hawdb_open`] handle; `err_out` must be NULL
+/// or writable [`HawdbBuffer`] storage.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn hawdb_checkpoint(
+    db: *mut HawdbDatabase,
+    err_out: *mut HawdbBuffer,
+) -> bool {
+    unsafe {
+        clear_buffer(err_out);
+    }
+    match catch_unwind(AssertUnwindSafe(|| unsafe {
+        live(db)?.with_embedded_mut(|inner| {
+            ensure_no_transaction(inner)?;
+            inner
+                .database_mut()
+                .checkpoint()
+                .map_err(|error| FfiError::open(&error))
+        })
+    })) {
+        Ok(Ok(())) => true,
+        Ok(Err(error)) => {
+            unsafe { set_error(err_out, error) };
+            false
+        }
+        Err(_) => {
+            unsafe { set_error(err_out, FfiError::panic()) };
+            false
+        }
+    }
+}
+
 /// Write a consistent, self-verifying backup of an open database to
 /// `dest_path`, a directory that must not exist yet (its parent must).
 ///

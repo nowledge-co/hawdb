@@ -11,7 +11,7 @@ all shard results and Clippy, rejecting failure, cancellation and skipped work.
 | Shard | Original Cargo selections | Profile / execution |
 |---|---|---|
 | transactions | `::serializable::` | facade all; one test thread |
-| storage | storage and facade descriptor capacity; captured WAL admission; allocation/control-candidate/rollback union | storage all / facade all; one thread |
+| storage | Windows store path identity; storage and facade descriptor capacity; captured WAL admission; allocation/control-candidate/rollback union | storage all / facade all; one thread |
 | search | resident graph cache fallback/checkpoint; generation spool; captured lease; Windows publication refusal | search all; one thread; refusal exactly one case |
 | consumers | reclamation; canonical vector incremental CRUD and acknowledged power-loss images; stationary creation; stationary recovery; registered Consumer integration; vector publication/recovery faults excluded for the exact shards below | facade all; one thread; creation exactly one case |
 | consumers-publication-artifacts | installed native links and candidate-directory barriers retain the artifact closure | facade all; one exact case; both source families and durability modes; one thread |

@@ -15,9 +15,11 @@ mod english;
 mod french;
 mod german;
 mod italian;
+mod malayalam;
 mod portuguese;
 mod spanish;
 mod swedish;
+mod tamil;
 
 /// Tight upper bound on UTF-8 bytes emitted by [`stem_lowercased_word_into`]
 /// per UTF-8 input byte, verified exhaustively across `0..=0x10FFFF` and all
@@ -26,14 +28,21 @@ pub const MAX_STEM_LOWERCASED_BYTES_PER_INPUT_BYTE: usize = 1;
 
 /// Conservative upper bound on UTF-8 byte shrinkage caused purely by Snowball
 /// suffix removal and undoubling on already-folded bytes (`<= 32` for all 8
-/// languages). German's 2:1 `ae`/`oe`/`ue` orthographic folding shrinks
-/// proportionally to word length and is accounted for by
+/// European languages; Indic scripts use 3-byte UTF-8 scalars and longer
+/// agglutinative suffixes, bounded by [`INDIC_MAX_STEM_SHRINK_BYTES`]).
+/// German's 2:1 `ae`/`oe`/`ue` orthographic folding shrinks proportionally to
+/// word length and is accounted for by
 /// [`SearchLanguage::max_folded_bytes_for_stem_limit`]; combining-mark
 /// shrinkage is bounded independently by `FoldSource::folded_len_up_to`.
 pub const MAX_STEM_SHRINK_BYTES: usize = 32;
 
+/// Upper bound on UTF-8 byte shrinkage for Indic agglutinative stemmers
+/// (Malayalam and Tamil), where each scalar is 3 UTF-8 bytes.
+pub const INDIC_MAX_STEM_SHRINK_BYTES: usize = 64;
+
 /// Deterministic per-language text analyzer profile (European Snowball
-/// stemmers plus dictionary-free CJK analyzers).
+/// stemmers, dictionary-free CJK analyzers, and dictionary-free Indic
+/// analyzers).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum SearchLanguage {
     English,
@@ -47,10 +56,12 @@ pub enum SearchLanguage {
     Chinese,
     Japanese,
     Korean,
+    Malayalam,
+    Tamil,
 }
 
 impl SearchLanguage {
-    const ALL: [Self; 11] = [
+    const ALL: [Self; 13] = [
         Self::English,
         Self::German,
         Self::French,
@@ -62,6 +73,8 @@ impl SearchLanguage {
         Self::Chinese,
         Self::Japanese,
         Self::Korean,
+        Self::Malayalam,
+        Self::Tamil,
     ];
 
     pub const fn as_str(self) -> &'static str {
@@ -77,6 +90,8 @@ impl SearchLanguage {
             Self::Chinese => "chinese",
             Self::Japanese => "japanese",
             Self::Korean => "korean",
+            Self::Malayalam => "malayalam",
+            Self::Tamil => "tamil",
         }
     }
 
@@ -84,6 +99,13 @@ impl SearchLanguage {
     /// (`chinese`, `japanese`, or `korean`).
     pub const fn is_cjk(self) -> bool {
         matches!(self, Self::Chinese | Self::Japanese | Self::Korean)
+    }
+
+    /// Whether this profile selects a dictionary-free Indic analyzer
+    /// (`malayalam` or `tamil`) whose word tokenizer retains Indic vowel signs,
+    /// virama, and intra-word joiners.
+    pub const fn is_indic(self) -> bool {
+        matches!(self, Self::Malayalam | Self::Tamil)
     }
 
     pub fn parse(name: &str) -> Option<Self> {
@@ -109,6 +131,10 @@ impl SearchLanguage {
             Some(Self::Japanese)
         } else if name.eq_ignore_ascii_case("korean") {
             Some(Self::Korean)
+        } else if name.eq_ignore_ascii_case("malayalam") {
+            Some(Self::Malayalam)
+        } else if name.eq_ignore_ascii_case("tamil") {
+            Some(Self::Tamil)
         } else {
             None
         }
@@ -127,6 +153,8 @@ impl SearchLanguage {
             "chinese" => Some(Self::Chinese),
             "japanese" => Some(Self::Japanese),
             "korean" => Some(Self::Korean),
+            "malayalam" => Some(Self::Malayalam),
+            "tamil" => Some(Self::Tamil),
             _ => None,
         }
     }
@@ -140,12 +168,20 @@ impl SearchLanguage {
     ///
     /// German folds `ae`/`oe`/`ue` 2:1 to single umlaut letters before post-fold
     /// stripping, so its pre-stem folded length can be up to `2 * limit` plus
-    /// suffix shrinkage.
+    /// suffix shrinkage. Indic canonicalizers fold valid orthographic
+    /// `C + ് + ZWJ` chillu sequences 3:1 (9 B → 3 B) after `TokenScanner`
+    /// splits on consecutive and non-Indic joiners, before suffix stripping
+    /// removes up to [`INDIC_MAX_STEM_SHRINK_BYTES`] (max 57 B across Tamil's
+    /// mutually exclusive stages). Pathological repeated `െ^k + ൗ` runs can
+    /// collapse further in `canonicalize_malayalam`'s left-peephole pass.
     pub const fn max_folded_bytes_for_stem_limit(self, limit: u64) -> u64 {
         match self {
             Self::German => limit
                 .saturating_mul(2)
                 .saturating_add(MAX_STEM_SHRINK_BYTES as u64),
+            Self::Malayalam | Self::Tamil => limit
+                .saturating_add(INDIC_MAX_STEM_SHRINK_BYTES as u64)
+                .saturating_mul(3),
             _ => limit.saturating_add(MAX_STEM_SHRINK_BYTES as u64),
         }
     }
@@ -162,6 +198,8 @@ fn stem_buf(language: SearchLanguage, buf: &mut SnowballBuf) {
         SearchLanguage::Dutch => dutch::stem(buf),
         SearchLanguage::Swedish => swedish::stem(buf),
         SearchLanguage::Chinese | SearchLanguage::Japanese | SearchLanguage::Korean => {}
+        SearchLanguage::Malayalam => malayalam::stem(buf),
+        SearchLanguage::Tamil => tamil::stem(buf),
     }
 }
 
@@ -181,7 +219,11 @@ pub fn stem_lowercased_word_into(language: SearchLanguage, lowercased: &str, out
     let mut buf = SnowballBuf::from_lowercased(lowercased);
     stem_buf(language, &mut buf);
     for &ch in buf.as_slice() {
-        super::fold_lowercased_char_into(ch, &mut |folded| out.push(folded));
+        if ch.is_ascii() {
+            out.push(ch);
+        } else {
+            super::fold_lowercased_char_into(ch, &mut |folded| out.push(folded));
+        }
     }
 }
 
@@ -208,38 +250,93 @@ pub fn stem_raw_word(language: SearchLanguage, raw: &str, max_folded_bytes: usiz
     if raw.is_empty() || max_folded_bytes == 0 {
         return String::new();
     }
-    let mut buf = SnowballBuf::from_lowercased_chars(
-        raw.chars().flat_map(char::to_lowercase),
-        max_folded_bytes,
-    );
+    let mut buf = if raw.is_ascii() {
+        SnowballBuf::from_raw_ascii(raw)
+    } else {
+        SnowballBuf::from_lowercased_chars(
+            raw.chars().flat_map(char::to_lowercase),
+            max_folded_bytes,
+        )
+    };
     stem_buf(language, &mut buf);
     let mut out = String::with_capacity(max_folded_bytes);
     for &ch in buf.as_slice() {
-        super::fold_lowercased_char_into(ch, &mut |folded| out.push(folded));
+        if ch.is_ascii() {
+            out.push(ch);
+        } else {
+            super::fold_lowercased_char_into(ch, &mut |folded| out.push(folded));
+        }
     }
     out
 }
 
+const SNOWBALL_INLINE_CAPACITY: usize = 32;
+
 /// Character-indexed scratch buffer shared by all Snowball algorithms.
-pub(super) struct SnowballBuf {
-    chars: Vec<char>,
+///
+/// Keeps up to `SNOWBALL_INLINE_CAPACITY` scalars inline on the stack (zero
+/// scratch heap allocation for typical words) and spills seamlessly to a
+/// `Vec<char>` if a word or stem replacement grows beyond that bound.
+pub(super) enum SnowballBuf {
+    Inline {
+        buf: [char; SNOWBALL_INLINE_CAPACITY],
+        len: usize,
+    },
+    Heap(Vec<char>),
 }
 
 impl SnowballBuf {
+    #[inline]
+    fn inline_empty() -> Self {
+        Self::Inline {
+            buf: ['\0'; SNOWBALL_INLINE_CAPACITY],
+            len: 0,
+        }
+    }
+
+    fn from_raw_ascii(raw: &str) -> Self {
+        if raw.len() <= SNOWBALL_INLINE_CAPACITY {
+            let mut buf = ['\0'; SNOWBALL_INLINE_CAPACITY];
+            for (slot, b) in buf.iter_mut().zip(raw.bytes()) {
+                *slot = char::from(b.to_ascii_lowercase());
+            }
+            return Self::Inline {
+                buf,
+                len: raw.len(),
+            };
+        }
+        let mut chars = Vec::with_capacity(raw.len());
+        for b in raw.bytes() {
+            chars.push(char::from(b.to_ascii_lowercase()));
+        }
+        Self::Heap(chars)
+    }
+
     fn from_lowercased(text: &str) -> Self {
         if text.is_ascii() {
+            if text.len() <= SNOWBALL_INLINE_CAPACITY {
+                let mut buf = ['\0'; SNOWBALL_INLINE_CAPACITY];
+                for (slot, b) in buf.iter_mut().zip(text.bytes()) {
+                    *slot = char::from(b);
+                }
+                return Self::Inline {
+                    buf,
+                    len: text.len(),
+                };
+            }
             let mut chars = Vec::with_capacity(text.len());
             for b in text.bytes() {
                 chars.push(char::from(b));
             }
-            return Self { chars };
+            return Self::Heap(chars);
         }
         Self::from_lowercased_chars(text.chars(), text.len())
     }
 
     fn from_lowercased_chars(iter: impl Iterator<Item = char>, capacity_hint: usize) -> Self {
         const MAX_CLUSTER_MARKS: usize = 4;
-        let mut chars = Vec::with_capacity(capacity_hint);
+        let mut chars = Self::inline_empty();
+        let spill_capacity = capacity_hint.max(SNOWBALL_INLINE_CAPACITY * 2);
         // Recompose NFD combining marks strictly onto their preceding base
         // scalar in fixed stack space (never passing unrelated
         // composition-excluded singletons such as Devanagari U+0958 through
@@ -292,67 +389,148 @@ impl SnowballBuf {
                     &cluster[..1]
                 };
                 for &out_ch in src {
-                    expand_typographic_ligature(out_ch, &mut chars);
+                    expand_typographic_ligature(out_ch, &mut chars, spill_capacity);
                 }
             } else {
-                expand_typographic_ligature(ch, &mut chars);
+                expand_typographic_ligature(ch, &mut chars, spill_capacity);
             }
         }
-        Self { chars }
+        chars
     }
 
     #[inline]
     pub(super) fn len(&self) -> usize {
-        self.chars.len()
+        match self {
+            Self::Inline { len, .. } => *len,
+            Self::Heap(chars) => chars.len(),
+        }
     }
 
     #[inline]
     pub(super) fn as_slice(&self) -> &[char] {
-        &self.chars
+        match self {
+            Self::Inline { buf, len } => &buf[..*len],
+            Self::Heap(chars) => chars.as_slice(),
+        }
     }
 
     #[inline]
     pub(super) fn as_mut_slice(&mut self) -> &mut [char] {
-        &mut self.chars
+        match self {
+            Self::Inline { buf, len } => &mut buf[..*len],
+            Self::Heap(chars) => chars.as_mut_slice(),
+        }
     }
 
     #[inline]
     pub(super) fn get(&self, index: usize) -> Option<char> {
-        self.chars.get(index).copied()
+        self.as_slice().get(index).copied()
     }
 
     #[inline]
     pub(super) fn last(&self) -> Option<char> {
-        self.chars.last().copied()
+        self.as_slice().last().copied()
+    }
+
+    #[inline]
+    fn push_with_capacity(&mut self, ch: char, spill_capacity: usize) {
+        match self {
+            Self::Inline { buf, len } => {
+                if *len < SNOWBALL_INLINE_CAPACITY {
+                    buf[*len] = ch;
+                    *len += 1;
+                } else {
+                    let mut heap =
+                        Vec::with_capacity(spill_capacity.max(SNOWBALL_INLINE_CAPACITY * 2));
+                    heap.extend_from_slice(&buf[..*len]);
+                    heap.push(ch);
+                    *self = Self::Heap(heap);
+                }
+            }
+            Self::Heap(chars) => chars.push(ch),
+        }
     }
 
     #[inline]
     pub(super) fn push(&mut self, ch: char) {
-        self.chars.push(ch);
+        self.push_with_capacity(ch, SNOWBALL_INLINE_CAPACITY * 2);
     }
 
     #[inline]
     pub(super) fn pop(&mut self) -> Option<char> {
-        self.chars.pop()
+        match self {
+            Self::Inline { buf, len } => {
+                if *len == 0 {
+                    None
+                } else {
+                    *len -= 1;
+                    Some(buf[*len])
+                }
+            }
+            Self::Heap(chars) => chars.pop(),
+        }
     }
 
     #[inline]
-    pub(super) fn truncate(&mut self, len: usize) {
-        self.chars.truncate(len);
+    pub(super) fn truncate(&mut self, new_len: usize) {
+        match self {
+            Self::Inline { len, .. } => {
+                if new_len < *len {
+                    *len = new_len;
+                }
+            }
+            Self::Heap(chars) => chars.truncate(new_len),
+        }
     }
 
     #[inline]
     pub(super) fn clear(&mut self) {
-        self.chars.clear();
+        match self {
+            Self::Inline { len, .. } => *len = 0,
+            Self::Heap(chars) => chars.clear(),
+        }
+    }
+
+    pub(super) fn resize(&mut self, new_len: usize, value: char) {
+        match self {
+            Self::Inline { buf, len } => {
+                if new_len <= SNOWBALL_INLINE_CAPACITY {
+                    if new_len > *len {
+                        buf[*len..new_len].fill(value);
+                    }
+                    *len = new_len;
+                } else {
+                    let mut heap = Vec::with_capacity(new_len.max(SNOWBALL_INLINE_CAPACITY * 2));
+                    heap.extend_from_slice(&buf[..*len]);
+                    heap.resize(new_len, value);
+                    *self = Self::Heap(heap);
+                }
+            }
+            Self::Heap(chars) => chars.resize(new_len, value),
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) fn capacity(&self) -> usize {
+        match self {
+            Self::Inline { .. } => SNOWBALL_INLINE_CAPACITY,
+            Self::Heap(chars) => chars.capacity(),
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) fn is_inline(&self) -> bool {
+        matches!(self, Self::Inline { .. })
     }
 
     pub(super) fn replace_all_chars(&mut self, new_chars: Vec<char>) {
-        self.chars = new_chars;
+        *self = Self::Heap(new_chars);
     }
 
     pub(super) fn starts_with_str(&self, prefix: &str) -> bool {
+        let chars = self.as_slice();
         for (i, expected) in prefix.chars().enumerate() {
-            if self.chars.get(i).copied() != Some(expected) {
+            if chars.get(i).copied() != Some(expected) {
                 return false;
             }
         }
@@ -360,12 +538,13 @@ impl SnowballBuf {
     }
 
     pub(super) fn ends_with_str(&self, suffix: &str) -> bool {
+        let chars = self.as_slice();
         let suffix_len = suffix.chars().count();
-        if suffix_len > self.chars.len() {
+        if suffix_len > chars.len() {
             return false;
         }
-        let start = self.chars.len() - suffix_len;
-        self.chars[start..].iter().copied().eq(suffix.chars())
+        let start = chars.len() - suffix_len;
+        chars[start..].iter().copied().eq(suffix.chars())
     }
 
     pub(super) fn slice_ends_with_str(slice: &[char], suffix: &str) -> bool {
@@ -384,24 +563,26 @@ impl SnowballBuf {
     }
 
     pub(super) fn ends_with_in(&self, region: usize, suffix: &str) -> bool {
+        let chars = self.as_slice();
         let suffix_len = suffix.chars().count();
-        if suffix_len > self.chars.len() {
+        if suffix_len > chars.len() {
             return false;
         }
-        let start = self.chars.len() - suffix_len;
-        start >= region && self.chars[start..].iter().copied().eq(suffix.chars())
+        let start = chars.len() - suffix_len;
+        start >= region && chars[start..].iter().copied().eq(suffix.chars())
     }
 
     /// Returns `(suffix, suffix_char_len)` for the longest suffix in `suffixes`
     /// that matches the end of the buffer. Caller checks whether the match
     /// starts inside `R1`/`R2`/`RV`.
     pub(super) fn longest_suffix<'a>(&self, suffixes: &[&'a str]) -> Option<(&'a str, usize)> {
+        let chars = self.as_slice();
         let mut best: Option<(&'a str, usize)> = None;
         for &suffix in suffixes {
             let suffix_len = suffix.chars().count();
-            if suffix_len <= self.chars.len()
+            if suffix_len <= chars.len()
                 && best.is_none_or(|(_, best_len)| suffix_len > best_len)
-                && self.chars[self.chars.len() - suffix_len..]
+                && chars[chars.len() - suffix_len..]
                     .iter()
                     .copied()
                     .eq(suffix.chars())
@@ -413,15 +594,15 @@ impl SnowballBuf {
     }
 
     pub(super) fn replace_suffix(&mut self, remove_chars: usize, replacement: &str) {
-        let keep = self.chars.len().saturating_sub(remove_chars);
-        self.chars.truncate(keep);
+        let keep = self.len().saturating_sub(remove_chars);
+        self.truncate(keep);
         for ch in replacement.chars() {
-            self.chars.push(ch);
+            self.push(ch);
         }
     }
 
     pub(super) fn equals_str(&self, target: &str) -> bool {
-        self.chars.iter().copied().eq(target.chars())
+        self.as_slice().iter().copied().eq(target.chars())
     }
 
     pub(super) fn find_r1(&self, is_vowel: fn(char) -> bool) -> usize {
@@ -429,12 +610,13 @@ impl SnowballBuf {
     }
 
     pub(super) fn find_r1_from(&self, start: usize, is_vowel: fn(char) -> bool) -> usize {
-        let len = self.chars.len();
+        let chars = self.as_slice();
+        let len = chars.len();
         let mut i = start;
-        while i < len && !is_vowel(self.chars[i]) {
+        while i < len && !is_vowel(chars[i]) {
             i += 1;
         }
-        while i < len && is_vowel(self.chars[i]) {
+        while i < len && is_vowel(chars[i]) {
             i += 1;
         }
         if i < len {
@@ -450,18 +632,19 @@ impl SnowballBuf {
 
     /// Standard Romance RV definition (Spanish, Italian, Portuguese).
     pub(super) fn find_rv_romance(&self, is_vowel: fn(char) -> bool) -> usize {
-        let len = self.chars.len();
+        let chars = self.as_slice();
+        let len = chars.len();
         if len < 3 {
             return len;
         }
-        let c0_v = is_vowel(self.chars[0]);
-        let c1_v = is_vowel(self.chars[1]);
+        let c0_v = is_vowel(chars[0]);
+        let c1_v = is_vowel(chars[1]);
         if !c1_v {
             // If the second letter is a consonant, RV is the region after the
             // next following vowel.
             let mut i = 2;
             while i < len {
-                if is_vowel(self.chars[i]) {
+                if is_vowel(chars[i]) {
                     return i + 1;
                 }
                 i += 1;
@@ -472,7 +655,7 @@ impl SnowballBuf {
             // next consonant.
             let mut i = 2;
             while i < len {
-                if !is_vowel(self.chars[i]) {
+                if !is_vowel(chars[i]) {
                     return i + 1;
                 }
                 i += 1;
@@ -487,16 +670,39 @@ impl SnowballBuf {
 }
 
 #[inline]
-fn expand_typographic_ligature(ch: char, out: &mut Vec<char>) {
+fn expand_typographic_ligature(ch: char, out: &mut SnowballBuf, spill_capacity: usize) {
     match ch {
-        'ﬀ' => out.extend(['f', 'f']),
-        'ﬁ' => out.extend(['f', 'i']),
-        'ﬂ' => out.extend(['f', 'l']),
-        'ﬃ' => out.extend(['f', 'f', 'i']),
-        'ﬄ' => out.extend(['f', 'f', 'l']),
-        'ﬅ' | 'ﬆ' => out.extend(['s', 't']),
-        'ĳ' => out.extend(['i', 'j']),
-        _ => out.push(ch),
+        'ﬀ' => {
+            out.push_with_capacity('f', spill_capacity);
+            out.push_with_capacity('f', spill_capacity);
+        }
+        'ﬁ' => {
+            out.push_with_capacity('f', spill_capacity);
+            out.push_with_capacity('i', spill_capacity);
+        }
+        'ﬂ' => {
+            out.push_with_capacity('f', spill_capacity);
+            out.push_with_capacity('l', spill_capacity);
+        }
+        'ﬃ' => {
+            out.push_with_capacity('f', spill_capacity);
+            out.push_with_capacity('f', spill_capacity);
+            out.push_with_capacity('i', spill_capacity);
+        }
+        'ﬄ' => {
+            out.push_with_capacity('f', spill_capacity);
+            out.push_with_capacity('f', spill_capacity);
+            out.push_with_capacity('l', spill_capacity);
+        }
+        'ﬅ' | 'ﬆ' => {
+            out.push_with_capacity('s', spill_capacity);
+            out.push_with_capacity('t', spill_capacity);
+        }
+        'ĳ' => {
+            out.push_with_capacity('i', spill_capacity);
+            out.push_with_capacity('j', spill_capacity);
+        }
+        _ => out.push_with_capacity(ch, spill_capacity),
     }
 }
 
@@ -512,7 +718,7 @@ mod tests {
 
     #[test]
     fn language_parsing_and_names() {
-        assert_eq!(SearchLanguage::all().len(), 11);
+        assert_eq!(SearchLanguage::all().len(), 13);
         for &lang in SearchLanguage::all() {
             let name = lang.as_str();
             assert_eq!(SearchLanguage::parse(name), Some(lang));
@@ -530,8 +736,132 @@ mod tests {
         assert!(SearchLanguage::Japanese.is_cjk());
         assert!(SearchLanguage::Korean.is_cjk());
         assert!(!SearchLanguage::German.is_cjk());
+        assert!(SearchLanguage::Malayalam.is_indic());
+        assert!(SearchLanguage::Tamil.is_indic());
+        assert!(!SearchLanguage::Malayalam.is_cjk());
+        assert!(!SearchLanguage::Tamil.is_cjk());
+        assert!(!SearchLanguage::Chinese.is_indic());
         assert_eq!(SearchLanguage::parse("porter"), None);
         assert_eq!(SearchLanguage::parse("unknown"), None);
+    }
+
+    #[test]
+    fn indic_stemmers_preserve_short_nouns_and_bounds() {
+        // Malayalam inflection and short-noun protection.
+        assert_eq!(
+            stem_text(SearchLanguage::Malayalam, "കേരളത്തിൽ"),
+            stem_text(SearchLanguage::Malayalam, "കേരളം")
+        );
+        assert_eq!(
+            stem_text(SearchLanguage::Malayalam, "കേരളത്തിന്റെ"),
+            stem_text(SearchLanguage::Malayalam, "കേരളം")
+        );
+        assert_eq!(
+            stem_text(SearchLanguage::Malayalam, "വിഷയങ്ങൾ"),
+            stem_text(SearchLanguage::Malayalam, "വിഷയം")
+        );
+        assert_eq!(
+            stem_text(SearchLanguage::Malayalam, "വീടുകളിൽ"),
+            stem_text(SearchLanguage::Malayalam, "വീട്")
+        );
+        for short in ["മരം", "വീട്", "കഥ", "നദി", "പൂവ്", "മല", "കുട്ടി"]
+        {
+            assert_eq!(
+                stem_text(SearchLanguage::Malayalam, short),
+                short,
+                "ml short noun {short:?} over-stripped"
+            );
+        }
+        // Malayalam locative+clitic, chillu normalization, and -നിന്നും paths.
+        for (input, expected) in [
+            ("കേരളത്തിലും", "കേരളം"),
+            ("വിഷയങ്ങളിലും", "വിഷയം"),
+            ("വീടുകളിലും", "വീട്"),
+            ("സ്കൂളുകളിൽ", "സ്കൂൾ"),
+            ("സ്കൂളുകളിലും", "സ്കൂൾ"),
+            ("അവനിൽ", "അവൻ"),
+            ("അവനിലും", "അവൻ"),
+            ("കേരളത്തിൽനിന്നും", "കേരളം"),
+            ("വിഷയങ്ങളിൽനിന്നും", "വിഷയം"),
+            ("നിന്ന്", "നിന്ന്"),
+        ] {
+            assert_eq!(
+                stem_text(SearchLanguage::Malayalam, input),
+                expected,
+                "ml {input:?}"
+            );
+        }
+        // Tamil inflection, verb/plural+case ordering, sandhi, and short-noun protection.
+        for (input, expected) in [
+            ("தமிழ்நாட்டில்", "தமிழ்நாடு"),
+            ("புத்தகங்கள்", "புத்தகம்"),
+            ("புத்தகங்களில்", "புத்தகம்"),
+            ("வீடுகளில்", "வீடு"),
+            ("சொற்களில்", "சொல்"),
+            ("தமிழர்களின்", "தமிழர்"),
+            ("நாடுகளுக்கு", "நாடு"),
+            ("மாணவர்களுக்கு", "மாணவர்"),
+            ("படிக்கின்றார்கள்", "படிக்"),
+            ("படிக்கிறார்கள்", "படிக்"),
+            ("படித்தார்கள்", "படி"),
+            ("ஆற்றில்", "ஆறு"),
+            ("கல்லில்", "கல்"),
+            ("மரத்தில்", "மரம்"),
+            ("குழந்தை", "குழந்தை"),
+            ("ஶ்ரீ", "ஸ்ரீ"),
+        ] {
+            assert_eq!(
+                stem_text(SearchLanguage::Tamil, input),
+                expected,
+                "ta {input:?}"
+            );
+        }
+        for short in ["மலை", "தலை", "வீடு", "நதி"] {
+            assert_eq!(
+                stem_text(SearchLanguage::Tamil, short),
+                short,
+                "ta short noun {short:?} over-stripped"
+            );
+        }
+        // Shrink bound check: pure suffix shrink <= INDIC_MAX_STEM_SHRINK_BYTES (64 B),
+        // and canonicalized chillu 3:1 shrink stays within max_folded_bytes_for_stem_limit.
+        for (lang, word) in [
+            (SearchLanguage::Malayalam, "കേരളത്തിൽനിന്നും"),
+            (SearchLanguage::Malayalam, "വിഷയങ്ങളിൽനിന്നും"),
+            (SearchLanguage::Malayalam, "കേരളക്കളിൽനിന്ന്വും"),
+            (SearchLanguage::Tamil, "படிக்கின்றார்கள்"),
+            (SearchLanguage::Tamil, "தமிழ்நாட்டிலிருந்து"),
+            (SearchLanguage::Tamil, "அகத்த்கின்றார்கள்\u{0BC1}\u{0BAE}\u{0BCD}"),
+            (
+                SearchLanguage::Tamil,
+                "அகத்த்க்கள்இலிருந்து\u{0BC1}\u{0BAE}\u{0BCD}",
+            ),
+        ] {
+            let stemmed = stem_text(lang, word);
+            let shrink = word.len().saturating_sub(stemmed.len()) as u64;
+            assert!(
+                shrink <= INDIC_MAX_STEM_SHRINK_BYTES as u64,
+                "lang={lang:?} word={word:?} ({}B) -> {stemmed:?} ({}B), shrink={shrink}B > {INDIC_MAX_STEM_SHRINK_BYTES}B",
+                word.len(),
+                stemmed.len()
+            );
+            assert!(
+                word.len() as u64 <= lang.max_folded_bytes_for_stem_limit(stemmed.len() as u64),
+                "lang={lang:?} word={word:?} ({}B) -> {stemmed:?} ({}B), shrink={shrink}B",
+                word.len(),
+                stemmed.len()
+            );
+        }
+        // Legacy C+്+ZWJ chillu sequence shrinks 3:1 (90 B -> 30 B).
+        let chillu_word = "ന\u{0D4D}\u{200D}".repeat(10);
+        let chillu_stem = stem_text(SearchLanguage::Malayalam, &chillu_word);
+        assert_eq!(chillu_word.len(), 90);
+        assert_eq!(chillu_stem.len(), 30);
+        assert!(
+            chillu_word.len() as u64
+                <= SearchLanguage::Malayalam
+                    .max_folded_bytes_for_stem_limit(chillu_stem.len() as u64)
+        );
     }
 
     #[test]
@@ -919,5 +1249,86 @@ mod tests {
             SearchLanguage::French.max_folded_bytes_for_stem_limit(35),
             67
         );
+    }
+
+    #[test]
+    fn inline_snowball_buf_spill_ligatures_nfd_and_ascii_fold_identity() {
+        // Confirm `fold_lowercased_char_into` is exact identity on all ASCII bytes.
+        for b in 0u8..=127u8 {
+            let ch = char::from(b);
+            let mut emitted = Vec::new();
+            super::super::fold_lowercased_char_into(ch, &mut |f| emitted.push(f));
+            assert_eq!(emitted, vec![ch], "non-identity fold for byte {b:#x}");
+        }
+
+        // Direct inline -> heap spill across 32 -> 33, pop, truncate, clear, replace_all_chars.
+        let mut buf = SnowballBuf::from_raw_ascii(&"A".repeat(SNOWBALL_INLINE_CAPACITY));
+        assert!(matches!(buf, SnowballBuf::Inline { len: 32, .. }));
+        buf.push('b');
+        assert!(matches!(buf, SnowballBuf::Heap(_)));
+        assert_eq!(buf.len(), 33);
+        assert_eq!(buf.pop(), Some('b'));
+        buf.truncate(10);
+        assert_eq!(buf.len(), 10);
+        buf.clear();
+        assert_eq!(buf.len(), 0);
+        buf.replace_all_chars(vec!['x', 'y']);
+        assert_eq!(buf.as_slice(), &['x', 'y']);
+
+        // Exact 32-char and 33-char words stay accurate and match lowercased vs raw.
+        let ascii_32 = "AbCdEfGh".repeat(4); // 32 chars
+        let ascii_33 = format!("{ascii_32}Z"); // 33 chars
+        let ligature_33 = format!("{}{}", "a".repeat(31), "ﬁ"); // expands 32 -> 33 chars!
+        for &lang in SearchLanguage::all() {
+            for word in [
+                "Running",
+                "VERLA\u{0308}NGERN",
+                "ﬁles",
+                "ﬀﬃﬄﬅﬆĳ",
+                "Rechnungen",
+                "constamment",
+                "caminando",
+                "parlando",
+                "falando",
+                "wandelen",
+                "flickorna",
+                "搜索引擎",
+                "検索",
+                "검색",
+                ascii_32.as_str(),
+                ascii_33.as_str(),
+                ligature_33.as_str(),
+                "generically",
+                "ationalizationing",
+            ] {
+                let lower: String = word.chars().flat_map(char::to_lowercase).collect();
+                let mut folded_len = 0usize;
+                for lch in lower.chars() {
+                    super::super::fold_lowercased_char_into(lch, &mut |f| {
+                        folded_len += f.len_utf8();
+                    });
+                }
+                let expected = stem_lowercased_word(lang, &lower);
+                let got_raw = stem_raw_word(lang, word, folded_len);
+                assert_eq!(got_raw, expected, "lang={lang:?} word={word:?}");
+                let mut out_into = String::new();
+                stem_lowercased_word_into(lang, &lower, &mut out_into);
+                assert_eq!(out_into, expected, "into lang={lang:?} word={word:?}");
+            }
+        }
+        // `replace_all_chars` paths: English leading apostrophe, Dutch, Portuguese.
+        assert_eq!(stem_raw_word(SearchLanguage::English, "'SKIS", 5), "ski");
+        assert_eq!(
+            stem_raw_word(SearchLanguage::Dutch, "AANBIEDING", 10),
+            "aanbied"
+        );
+        assert_eq!(
+            stem_raw_word(SearchLanguage::Portuguese, "FALARAM", 7),
+            "fal"
+        );
+        // Verify ligature expansion across 32 -> 33 chars actually spilled to Heap.
+        let spilled = SnowballBuf::from_lowercased(&ligature_33);
+        assert!(matches!(spilled, SnowballBuf::Heap(_)));
+        assert_eq!(spilled.len(), 33);
     }
 }

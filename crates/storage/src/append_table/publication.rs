@@ -353,33 +353,28 @@ fn publish_checkpoint_request(
     let mut segment_bytes_written = 0;
     let mut published_segment = None;
     if !rows_to_write.is_empty() {
-        enum Output {
-            Ordinary(super::AppendSegmentWriteOutput),
-            Admitted(super::segment::checkpoint::CheckpointSegmentWriteOutput),
-        }
-        let output = if let Some(work) = work {
-            Output::Admitted(AppendSegmentWriter::encode_with_work_context(
-                generation,
-                source_commit_epoch,
-                rows_to_write,
-                config.segment,
-                work,
-            )?)
-        } else {
-            Output::Ordinary(AppendSegmentWriter::encode(
-                generation,
-                source_commit_epoch,
-                rows_to_write,
-                config.segment,
-            )?)
-        };
-        let (encoded, artifact): (&[u8], _) = match &output {
-            Output::Ordinary(output) => (&output.encoded, output.artifact),
-            Output::Admitted(output) => (&output.encoded, output.artifact),
-        };
         let segment_file = append_segment_file(generation);
-        checkpoint::write_artifact(directory, &segment_file, encoded, work)?;
-        published_segment = Some(directory.join(segment_file));
+        let destination = directory.join(&segment_file);
+        let artifact = if let Some(work) = work {
+            super::segment::checkpoint::encode_to_file(
+                generation,
+                source_commit_epoch,
+                rows_to_write,
+                config.segment,
+                &destination,
+                work,
+            )?
+        } else {
+            let output = AppendSegmentWriter::encode(
+                generation,
+                source_commit_epoch,
+                rows_to_write,
+                config.segment,
+            )?;
+            checkpoint::write_artifact(directory, &segment_file, &output.encoded, None)?;
+            output.artifact
+        };
+        published_segment = Some(destination);
         segment_bytes_written = artifact.encoded_len;
         tail = Some(AppendSegmentBinding {
             generation,

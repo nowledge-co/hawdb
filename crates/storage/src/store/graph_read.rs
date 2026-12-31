@@ -259,7 +259,153 @@ mod adjacency_descriptor_read_tests;
 #[path = "graph_read/relationship_stream_tests.rs"]
 mod relationship_stream_tests;
 
+/// Borrowed value bound matching `Value::cmp` for zero-alloc relationship
+/// property index point and range lookups.
+#[derive(Clone, Copy)]
+enum RelPropertyBound<'a> {
+    Min,
+    Exact(&'a Value),
+    Max,
+}
+
+impl PartialEq for RelPropertyBound<'_> {
+    #[inline]
+    fn eq(&self, other: &Self) -> bool {
+        self.cmp(other) == std::cmp::Ordering::Equal
+    }
+}
+
+impl Eq for RelPropertyBound<'_> {}
+
+impl PartialOrd for RelPropertyBound<'_> {
+    #[inline]
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl Ord for RelPropertyBound<'_> {
+    #[inline]
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        use std::cmp::Ordering;
+        match (self, other) {
+            (Self::Min, Self::Min) | (Self::Max, Self::Max) => Ordering::Equal,
+            (Self::Min, _) | (_, Self::Max) => Ordering::Less,
+            (Self::Max, _) | (_, Self::Min) => Ordering::Greater,
+            (Self::Exact(left), Self::Exact(right)) => left.cmp(right),
+        }
+    }
+}
+
+/// Zero-allocation borrowed lookup key matching `(RelTypeId, Arc<str>, Value)`
+/// ordering bit-for-bit for `CowSegmentedMap::get` and `range_bounds`.
+trait RelationshipPropertyIndexLookup {
+    fn key_rel_type(&self) -> RelTypeId;
+    fn key_property(&self) -> &str;
+    fn key_value(&self) -> RelPropertyBound<'_>;
+}
+
+impl PartialEq for dyn RelationshipPropertyIndexLookup + '_ {
+    #[inline]
+    fn eq(&self, other: &Self) -> bool {
+        self.cmp(other) == std::cmp::Ordering::Equal
+    }
+}
+
+impl Eq for dyn RelationshipPropertyIndexLookup + '_ {}
+
+impl PartialOrd for dyn RelationshipPropertyIndexLookup + '_ {
+    #[inline]
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl Ord for dyn RelationshipPropertyIndexLookup + '_ {
+    #[inline]
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        self.key_rel_type()
+            .cmp(&other.key_rel_type())
+            .then_with(|| self.key_property().cmp(other.key_property()))
+            .then_with(|| self.key_value().cmp(&other.key_value()))
+    }
+}
+
+impl RelationshipPropertyIndexLookup for (RelTypeId, Arc<str>, Value) {
+    #[inline]
+    fn key_rel_type(&self) -> RelTypeId {
+        self.0
+    }
+    #[inline]
+    fn key_property(&self) -> &str {
+        self.1.as_ref()
+    }
+    #[inline]
+    fn key_value(&self) -> RelPropertyBound<'_> {
+        RelPropertyBound::Exact(&self.2)
+    }
+}
+
+impl RelationshipPropertyIndexLookup for (RelTypeId, &str, RelPropertyBound<'_>) {
+    #[inline]
+    fn key_rel_type(&self) -> RelTypeId {
+        self.0
+    }
+    #[inline]
+    fn key_property(&self) -> &str {
+        self.1
+    }
+    #[inline]
+    fn key_value(&self) -> RelPropertyBound<'_> {
+        self.2
+    }
+}
+
+impl<'a> std::borrow::Borrow<dyn RelationshipPropertyIndexLookup + 'a>
+    for (RelTypeId, Arc<str>, Value)
+{
+    #[inline]
+    fn borrow(&self) -> &(dyn RelationshipPropertyIndexLookup + 'a) {
+        self
+    }
+}
+
 impl GraphStore {
+    /// Zero-allocation exact lookup in `relationship_property_index`
+    /// (`O(log segments + log seg_len)`).
+    #[inline]
+    pub(super) fn get_relationship_property_posting<'a>(
+        &'a self,
+        rel_type: RelTypeId,
+        property: &str,
+        value: &Value,
+    ) -> Option<&'a crate::graph_index::RelIdPropertyPostingList> {
+        let probe = (rel_type, property, RelPropertyBound::Exact(value));
+        self.relationship_property_index
+            .get(&probe as &dyn RelationshipPropertyIndexLookup)
+    }
+
+    /// Zero-allocation ordered interval covering exactly `(rel_type, property, *)`
+    /// without allocating `"{property}\0"` or touching any successor property.
+    #[inline]
+    pub(super) fn relationship_property_postings<'a>(
+        &'a self,
+        rel_type: RelTypeId,
+        property: &str,
+    ) -> impl Iterator<
+        Item = (
+            &'a (RelTypeId, Arc<str>, Value),
+            &'a crate::graph_index::RelIdPropertyPostingList,
+        ),
+    > + 'a {
+        let lower = (rel_type, property, RelPropertyBound::Min);
+        let upper = (rel_type, property, RelPropertyBound::Max);
+        self.relationship_property_index.range_bounds(
+            std::ops::Bound::Included(&lower as &dyn RelationshipPropertyIndexLookup),
+            std::ops::Bound::Included(&upper as &dyn RelationshipPropertyIndexLookup),
+        )
+    }
+
     #[doc(hidden)]
     pub fn materialized_read_health(&self) -> Result<MaterializedReadHealth> {
         self.ensure_usable()?;
@@ -1236,6 +1382,151 @@ impl GraphStore {
         }
     }
 
+    /// Stream live relationships in ID order keeping only `required_properties`,
+    /// holding each concrete permit `P` on the stack across the consumer callback.
+    /// When `required_properties` is empty, resident records construct empty
+    /// `BTreeMap`s with zero property-map allocation.
+    pub fn visit_projected_relationships_with_permit<P: GraphReadAllocation>(
+        &self,
+        rel_type: Option<RelTypeId>,
+        required_properties: &BTreeSet<String>,
+        task_context: Option<&hawdb_core::RuntimeTaskContext>,
+        admit: &mut dyn FnMut(usize) -> Result<Option<P>>,
+        consumer: &mut dyn FnMut(RelRecord, P) -> Result<GraphScanControl>,
+    ) -> Result<GraphScanControl> {
+        let project_resident = |record: &RelRecord| {
+            if required_properties.is_empty() {
+                RelRecord {
+                    id: record.id,
+                    source: record.source,
+                    target: record.target,
+                    rel_type: record.rel_type,
+                    properties: BTreeMap::new(),
+                }
+            } else {
+                hawdb_core::ids::project_relationship_record_ref(record, required_properties)
+            }
+        };
+        let visit_resident =
+            |record: &RelRecord,
+             admit: &mut dyn FnMut(usize) -> Result<Option<P>>,
+             consumer: &mut dyn FnMut(RelRecord, P) -> Result<GraphScanControl>|
+             -> Result<GraphScanControl> {
+                let bytes = hawdb_core::ids::projected_relationship_allocation_bytes(
+                    record,
+                    required_properties,
+                );
+                let Some(permit) = admit(bytes)? else {
+                    return Ok(GraphScanControl::Stop);
+                };
+                if permit.bytes() < bytes {
+                    return Err(HawDBError::Execution(
+                        "relationship admission returned an insufficient allocation permit".into(),
+                    ));
+                }
+                #[cfg(any(test, feature = "test-support"))]
+                record_read(|reads| reads.projected_relationships += 1);
+                consumer(project_resident(record), permit)
+            };
+        let mut delta = self.relationships.iter().peekable();
+        if let Some(reader) = &self.canonical_base {
+            let mut stopped = false;
+            let mut callback_error = None;
+            reader
+                .scan_projected_relationship_inputs_control(required_properties, |input| {
+                    let id = input.id;
+                    let result = (|| {
+                        if let Some(task) = task_context {
+                            task.charge_work(1)?;
+                        }
+                        while delta.peek().is_some_and(|(next, _)| **next < id) {
+                            let (next, record) = delta.next().expect("peeked delta exists");
+                            if let Some(task) = task_context {
+                                task.charge_work(1)?;
+                            }
+                            if !self.relationship_tombstones.contains(next)
+                                && self.relationship_matches_type(record, rel_type)
+                                && visit_resident(record, admit, consumer)?
+                                    == GraphScanControl::Stop
+                            {
+                                return Ok(None);
+                            }
+                        }
+                        if delta.peek().is_some_and(|(next, _)| **next == id) {
+                            let (next, record) = delta.next().expect("matching delta exists");
+                            if let Some(task) = task_context {
+                                task.charge_work(1)?;
+                            }
+                            if !self.relationship_tombstones.contains(next)
+                                && self.relationship_matches_type(record, rel_type)
+                                && visit_resident(record, admit, consumer)?
+                                    == GraphScanControl::Stop
+                            {
+                                return Ok(None);
+                            }
+                            return Ok(Some(None));
+                        }
+                        if !self.relationship_tombstones.contains(&id)
+                            && rel_type.is_none_or(|selected| selected == input.layout.rel_type)
+                        {
+                            let bytes = input.layout.allocation_bytes;
+                            let Some(permit) = admit(bytes)? else {
+                                return Ok(None);
+                            };
+                            if permit.bytes() < bytes {
+                                return Err(HawDBError::Execution(
+                                    "relationship admission returned an insufficient allocation permit".into(),
+                                ));
+                            }
+                            return Ok(Some(Some(permit)));
+                        }
+                        Ok(Some(None))
+                    })();
+                    let result = match result {
+                        Ok(None) => Ok(GraphScanControl::Stop),
+                        Ok(Some(None)) => Ok(GraphScanControl::Continue),
+                        Ok(Some(Some(permit))) => {
+                            let relationship = input.decode_projected(required_properties)?;
+                            #[cfg(any(test, feature = "test-support"))]
+                            record_read(|reads| reads.projected_relationships += 1);
+                            consumer(relationship, permit)
+                        }
+                        Err(error) => Err(error),
+                    };
+                    match result {
+                        Ok(GraphScanControl::Continue) => Ok(CanonicalScanControl::Continue),
+                        Ok(GraphScanControl::Stop) => {
+                            stopped = true;
+                            Ok(CanonicalScanControl::Stop)
+                        }
+                        Err(error) => {
+                            callback_error = Some(error);
+                            Ok(CanonicalScanControl::Stop)
+                        }
+                    }
+                })
+                .map_err(canonical_segment_error)?;
+            if let Some(error) = callback_error {
+                return Err(error);
+            }
+            if stopped {
+                return Ok(GraphScanControl::Stop);
+            }
+        }
+        for (id, record) in delta {
+            if let Some(task) = task_context {
+                task.charge_work(1)?;
+            }
+            if !self.relationship_tombstones.contains(id)
+                && self.relationship_matches_type(record, rel_type)
+                && visit_resident(record, admit, consumer)? == GraphScanControl::Stop
+            {
+                return Ok(GraphScanControl::Stop);
+            }
+        }
+        Ok(GraphScanControl::Continue)
+    }
+
     /// Stream live relationships in ID order, admitting each full record before
     /// cloning or decoding. Callback errors and normal Stop keep the reader healthy.
     pub fn visit_relationships_with_allocation(
@@ -2097,13 +2388,29 @@ impl GraphStore {
         mut matches: impl FnMut(&Value) -> bool,
         admission: &crate::read_view::GraphReadAdmission<'_>,
     ) -> Result<crate::read_view::AdmittedKeySet<NodeId>> {
+        if let Some(label) = label_id {
+            // Bound strictly on `(LabelId, property)` so cross-type numeric
+            // comparisons (`Int`/`Float`/`Decimal`) stay exact via `matches`.
+            let entries = self.property_index.range_by(
+                move |(candidate_label, candidate_property, _)| {
+                    (*candidate_label, candidate_property.as_ref()) >= (label, property)
+                },
+                move |(candidate_label, candidate_property, _)| {
+                    (*candidate_label, candidate_property.as_ref()) <= (label, property)
+                },
+            );
+            return self.collect_node_ids(
+                entries
+                    .filter(|((_, _, value), _)| matches(value))
+                    .flat_map(|(_, ids)| ids.iter().copied()),
+                admission,
+            );
+        }
         self.collect_node_ids(
             self.property_index
                 .iter()
-                .filter(|((candidate_label, candidate_property, value), _)| {
-                    label_id.is_none_or(|label| *candidate_label == label)
-                        && candidate_property.as_ref() == property
-                        && matches(value)
+                .filter(|((_, candidate_property, value), _)| {
+                    candidate_property.as_ref() == property && matches(value)
                 })
                 .flat_map(|(_, ids)| ids.iter().copied()),
             admission,
@@ -2190,12 +2497,8 @@ impl GraphStore {
         property: &str,
         value: &Value,
     ) -> impl Iterator<Item = &'a NodeRecord> + 'a {
-        let property_key = self.property_name_interner.get(property);
-        property_key
-            .and_then(|property_key| {
-                self.property_index
-                    .get(&(label_id, property_key, value.clone()))
-            })
+        self.property_index
+            .get_node_property(label_id, property, value)
             .into_iter()
             .flat_map(|node_ids| node_ids.iter())
             .filter_map(|node_id| self.nodes.get(node_id))
@@ -2439,17 +2742,8 @@ impl GraphStore {
         label_id: LabelId,
         predicates: &[(String, Value)],
     ) -> Vec<&'a NodeRecord> {
-        let properties = predicates
-            .iter()
-            .map(|(property, _)| property.clone())
-            .collect::<Vec<_>>();
-        let values = predicates
-            .iter()
-            .map(|(_, value)| value.clone())
-            .collect::<Vec<_>>();
-        let key = crate::graph_index::CompositePropertyKey::new(Arc::from(properties), values);
         self.composite_property_index
-            .get(&(label_id, key))
+            .get_composite_property(label_id, predicates)
             .into_iter()
             .flat_map(|node_ids| node_ids.iter())
             .filter_map(|node_id| self.nodes.get(node_id))
@@ -2863,9 +3157,6 @@ impl GraphStore {
         if self.nodes.is_empty() || values.is_empty() {
             return Ok(GraphScanControl::Continue);
         }
-        let Some(property_key) = self.property_name_interner.get(property) else {
-            return Ok(GraphScanControl::Continue);
-        };
         let mut seen_values = (values.len() > 16).then(BTreeSet::new);
         for (index, value) in values.iter().enumerate() {
             if let Some(seen) = seen_values.as_mut() {
@@ -2875,8 +3166,10 @@ impl GraphStore {
             } else if values[..index].contains(value) {
                 continue;
             }
-            let key = (label_id, Arc::clone(&property_key), value.clone());
-            let Some(node_ids) = self.property_index.get(&key) else {
+            let Some(node_ids) = self
+                .property_index
+                .get_node_property(label_id, property, value)
+            else {
                 continue;
             };
             for node_id in node_ids.iter_copied() {
@@ -2909,19 +3202,10 @@ impl GraphStore {
         if self.nodes.is_empty() {
             return Ok(GraphScanControl::Continue);
         }
-        let properties = predicates
-            .iter()
-            .map(|(property, _)| property.clone())
-            .collect::<Vec<_>>();
-        let values = predicates
-            .iter()
-            .map(|(_, value)| value.clone())
-            .collect::<Vec<_>>();
-        let key = (
-            label_id,
-            crate::graph_index::CompositePropertyKey::new(Arc::from(properties), values),
-        );
-        let Some(node_ids) = self.composite_property_index.get(&key) else {
+        let Some(node_ids) = self
+            .composite_property_index
+            .get_composite_property(label_id, predicates)
+        else {
             return Ok(GraphScanControl::Continue);
         };
         for node_id in node_ids.iter_copied() {
@@ -3129,19 +3413,21 @@ impl GraphStore {
         upper: Option<&(Value, bool)>,
     ) -> Vec<&'a NodeRecord> {
         self.property_index
-            .iter()
-            .filter_map(
-                |((candidate_label_id, candidate_property, value), node_ids)| {
-                    if *candidate_label_id != label_id || candidate_property.as_ref() != property {
-                        return None;
-                    }
-                    if range_bounds_match(value, lower, upper) {
-                        Some(node_ids)
-                    } else {
-                        None
-                    }
+            .range_by(
+                move |(candidate_label_id, candidate_property, _)| {
+                    (*candidate_label_id, candidate_property.as_ref()) >= (label_id, property)
+                },
+                move |(candidate_label_id, candidate_property, _)| {
+                    (*candidate_label_id, candidate_property.as_ref()) <= (label_id, property)
                 },
             )
+            .filter_map(|((_, _, value), node_ids)| {
+                if range_bounds_match(value, lower, upper) {
+                    Some(node_ids)
+                } else {
+                    None
+                }
+            })
             .flat_map(|node_ids| node_ids.iter())
             .filter_map(|node_id| self.nodes.get(node_id))
             .collect()

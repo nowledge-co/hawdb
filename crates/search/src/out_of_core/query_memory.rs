@@ -26,6 +26,7 @@ pub(super) struct Execution<'a> {
     pub(super) scratch: Option<&'a ScratchDirectory>,
     pub(super) output: Option<&'a super::query_output::Frame<'a>>,
     pub(super) typed_predicates: Option<&'a hawdb_optimizer_predicate::TypedSearchPredicateSet>,
+    pub(super) shared_eligibility: Option<&'a crate::candidate_evidence::SharedSearchEligibility>,
 }
 
 impl<'a> From<SearchOutOfCoreExecutionContext<'a>> for Execution<'a> {
@@ -37,6 +38,7 @@ impl<'a> From<SearchOutOfCoreExecutionContext<'a>> for Execution<'a> {
             scratch: None,
             output: None,
             typed_predicates: None,
+            shared_eligibility: None,
         }
     }
 }
@@ -348,6 +350,7 @@ impl SearchOutOfCoreReader {
             &predicates,
             &empty_typed,
             None,
+            None,
             metrics,
             context,
         )
@@ -363,6 +366,7 @@ impl SearchOutOfCoreReader {
         predicates: &hawdb_optimizer_predicate::SearchPredicateSet,
         typed_predicates: &hawdb_optimizer_predicate::TypedSearchPredicateSet,
         overlay: Option<&SearchOutOfCoreDeltaOverlay>,
+        allowed_overlay_ids: Option<&[String]>,
         metrics: &mut SearchOutOfCoreMetrics,
         context: Option<QueryContext<'_>>,
     ) -> Result<TextScores> {
@@ -413,34 +417,107 @@ impl SearchOutOfCoreReader {
                 })
             })
             .transpose()?;
-        for segment in &self.segments {
+        for (layer, segment) in self.segments.iter().enumerate() {
             if let Some(context) = context {
                 context.checkpoint()?;
             }
-            let allowed = |id: &str| {
-                Ok(!overlay.is_some_and(|overlay| overlay.is_superseded(id))
-                    && self.visibility.is_visible(segment.content_segment_id, id)
-                    && PostingBlockCache::reclaim_on_refusal(Some(&cache), || {
-                        candidates.contains(id, metrics)
-                    })?)
+            let layer_card = candidates.layer_cardinality(layer);
+            if layer_card == 0 {
+                continue;
+            }
+            let doc_count = segment.descriptor.document_count;
+            // When the filtered eligible set for this layer is selective and
+            // fits comfortably in the caller's admitted memory, resolve its
+            // sorted lexical ordinals once and drive posting streams via
+            // `skip_to` instead of decoding every non-eligible posting and
+            // document-ID block (#2964).
+            let est_selective_bytes = layer_card.saturating_mul(64);
+            let fits_selective_memory = context.is_none_or(|ctx| {
+                ctx.memory.available_bytes() >= est_selective_bytes.saturating_mul(2)
+            });
+            let (selective_ordinals, _selective_memory) =
+                if !matches!(candidates, CandidateSet::All(_))
+                    && fits_selective_memory
+                    && layer_card <= 16_384
+                    && layer_card.saturating_mul(4) <= doc_count
+                {
+                    let mut lease = context
+                        .map(|ctx| {
+                            PostingBlockCache::reclaim_on_refusal(Some(&cache), || {
+                                ctx.memory.reserve(est_selective_bytes)
+                            })
+                        })
+                        .transpose()?;
+                    if let Some(mut layer_ids) =
+                        PostingBlockCache::reclaim_on_refusal(Some(&cache), || {
+                            candidates.collect_layer_sorted_ids(layer, 16_384, metrics)
+                        })?
+                    {
+                        layer_ids.retain(|id| {
+                            !overlay.is_some_and(|overlay| overlay.is_superseded(id))
+                                && self.visibility.is_visible(segment.content_segment_id, id)
+                        });
+                        if layer_ids.is_empty() {
+                            continue;
+                        }
+                        let ords = segment
+                            .lexical_projection
+                            .resolve_sorted_document_ordinals(&layer_ids, context)?;
+                        drop(layer_ids);
+                        if ords.is_empty() {
+                            continue;
+                        }
+                        if let Some(lease) = lease.as_mut() {
+                            let actual = ords.len().saturating_mul(std::mem::size_of::<u64>());
+                            if actual > est_selective_bytes {
+                                lease.grow(actual - est_selective_bytes)?;
+                            }
+                        }
+                        (Some(ords), lease)
+                    } else {
+                        (None, None)
+                    }
+                } else {
+                    (None, None)
+                };
+            let scoring_inputs = ScoringInputs {
+                posting_cache: Some(&cache),
+                complete_candidate_limit: None,
+                delta: &crate::lexical_projection::LexicalMiniDelta::default(),
+                max_term_bytes: self.lexical_term_policy.max_term_bytes(),
+                retained_score_limit: retained_limit,
+                global_statistics: Some(statistics),
+                prune_blocks: prune,
+                context,
             };
-            let report = segment
-                .lexical_projection
-                .score_terms_with_stable_filter_and_floor(
-                    terms,
-                    ScoringInputs {
-                        posting_cache: Some(&cache),
-                        complete_candidate_limit: None,
-                        delta: &crate::lexical_projection::LexicalMiniDelta::default(),
-                        max_term_bytes: self.lexical_term_policy.max_term_bytes(),
-                        retained_score_limit: retained_limit,
-                        global_statistics: Some(statistics),
-                        prune_blocks: prune,
-                        context,
-                    },
-                    retained.as_ref().and_then(BoundedScoreCollector::floor),
-                    allowed,
-                )?;
+            let floor = retained.as_ref().and_then(BoundedScoreCollector::floor);
+            let report = if let Some(allowed_ordinals) = selective_ordinals.as_deref() {
+                segment
+                    .lexical_projection
+                    .score_terms_with_allowed_ordinals_and_floor(
+                        terms,
+                        scoring_inputs,
+                        floor,
+                        allowed_ordinals,
+                        |_| Ok(true),
+                    )?
+            } else {
+                let allowed = |id: &str| {
+                    Ok(!overlay.is_some_and(|overlay| overlay.is_superseded(id))
+                        && self.visibility.is_visible(segment.content_segment_id, id)
+                        && PostingBlockCache::reclaim_on_refusal(Some(&cache), || {
+                            candidates.contains(id, metrics)
+                        })?)
+                };
+                segment
+                    .lexical_projection
+                    .score_terms_with_stable_filter_and_floor(
+                        terms,
+                        scoring_inputs,
+                        floor,
+                        allowed,
+                    )?
+            };
             cache.release_reader(&segment.lexical_projection);
             output.matching_count = output
                 .matching_count
@@ -514,6 +591,7 @@ impl SearchOutOfCoreReader {
                 statistics,
                 predicates,
                 typed_predicates,
+                allowed_overlay_ids,
                 retained.as_mut(),
                 &mut output.values,
                 &mut output.matching_count,

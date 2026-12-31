@@ -717,27 +717,51 @@ pub fn split_checkpoint_checksum(text: &str) -> Result<(&str, u64)> {
     Ok((body, checksum))
 }
 
+const MAX_STACK_FIELDS: usize = 8;
+
+/// Splits a tab-separated checkpoint line onto the stack for lines with at
+/// most `MAX_STACK_FIELDS` fields (all valid V1 checkpoint lines have <= 7).
+/// Returns `MAX_STACK_FIELDS + 1` when a line exceeds that bound so callers
+/// reject it without heap allocation.
+fn split_line_fields(line: &str) -> ([&str; MAX_STACK_FIELDS], usize) {
+    let mut fields = [""; MAX_STACK_FIELDS];
+    let mut count = 0usize;
+    for field in line.split('\t') {
+        if count == MAX_STACK_FIELDS {
+            return (fields, MAX_STACK_FIELDS + 1);
+        }
+        fields[count] = field;
+        count += 1;
+    }
+    (fields, count)
+}
+
 #[doc(hidden)]
 pub fn relational_checkpoint_metadata(body: &str) -> Result<Option<DurableArtifactMetadata>> {
     let mut encoded_len = None;
     let mut encoded_checksum = None;
     let mut encoded_sha256 = None;
     for line in body.lines() {
-        let fields = line.split('\t').collect::<Vec<_>>();
-        match fields.as_slice() {
-            ["relational_checkpoint_encoded_len", raw] if encoded_len.is_none() => {
+        let Some((key, raw)) = line.split_once('\t') else {
+            continue;
+        };
+        if raw.contains('\t') {
+            continue;
+        }
+        match key {
+            "relational_checkpoint_encoded_len" if encoded_len.is_none() => {
                 encoded_len = Some(crate::text::parse_u64(
                     raw,
                     "relational checkpoint encoded length",
                 )?);
             }
-            ["relational_checkpoint_encoded_checksum", raw] if encoded_checksum.is_none() => {
+            "relational_checkpoint_encoded_checksum" if encoded_checksum.is_none() => {
                 encoded_checksum = Some(crate::text::parse_u64(
                     raw,
                     "relational checkpoint encoded checksum",
                 )?);
             }
-            ["relational_checkpoint_encoded_sha256", raw] if encoded_sha256.is_none() => {
+            "relational_checkpoint_encoded_sha256" if encoded_sha256.is_none() => {
                 encoded_sha256 = Some(raw.parse().map_err(|error| {
                     HawDBError::or_stop(&error, || {
                         HawDBError::Storage(format!(
@@ -746,9 +770,9 @@ pub fn relational_checkpoint_metadata(body: &str) -> Result<Option<DurableArtifa
                     })
                 })?);
             }
-            ["relational_checkpoint_encoded_len", _]
-            | ["relational_checkpoint_encoded_checksum", _]
-            | ["relational_checkpoint_encoded_sha256", _] => {
+            "relational_checkpoint_encoded_len"
+            | "relational_checkpoint_encoded_checksum"
+            | "relational_checkpoint_encoded_sha256" => {
                 return Err(HawDBError::Storage(
                     "checkpoint contains duplicate relational artifact metadata".to_string(),
                 ));
@@ -944,8 +968,13 @@ pub fn parse_checkpoint(
         ));
     }
     for line in lines {
-        let fields = line.split('\t').collect::<Vec<_>>();
-        match fields.as_slice() {
+        let (fields, field_count) = split_line_fields(line);
+        let fields = if field_count <= MAX_STACK_FIELDS {
+            &fields[..field_count]
+        } else {
+            &[]
+        };
+        match fields {
             ["version", version] => {
                 if saw_storage_version {
                     return Err(HawDBError::Storage(
@@ -1763,5 +1792,81 @@ mod shared_change_tests {
             ..v2_image
         };
         assert!(encode_checkpoint_body(&unordered_image, 1).is_err());
+    }
+
+    #[test]
+    fn metadata_scan_and_parse_avoid_per_line_field_vec_allocations() {
+        use std::fmt::Write;
+        let mut body = String::new();
+        writeln!(body, "{CHECKPOINT_HEADER_V1}").unwrap();
+        writeln!(
+            body,
+            "version\t{}",
+            crate::durable_manifest::STORAGE_VERSION
+        )
+        .unwrap();
+        writeln!(body, "generation\t1").unwrap();
+        writeln!(body, "commit_epoch\t128").unwrap();
+        writeln!(body, "next_node_id\t129").unwrap();
+        writeln!(body, "next_rel_id\t1").unwrap();
+        writeln!(body, "canonical_records\ttrue").unwrap();
+        writeln!(body, "search_projection_change_log_start_epoch\t0").unwrap();
+        for i in 1..=128u64 {
+            writeln!(body, "search_projection_change\t{i}\t{i}\t\texact\t").unwrap();
+        }
+        writeln!(body, "stat_commit_epoch\t128").unwrap();
+        writeln!(body, "stat_node_count\t128").unwrap();
+        writeln!(body, "stat_relationship_count\t0").unwrap();
+
+        let obs = crate::test_allocator::AllocationObservation::start_all();
+        let meta = relational_checkpoint_metadata(&body).unwrap();
+        let meta_stats = obs.finish_stats();
+        assert!(meta.is_none());
+        assert_eq!(
+            meta_stats.allocations, 0,
+            "relational_checkpoint_metadata allocated on heap: {meta_stats:?}"
+        );
+
+        let mut catalog = Catalog::default();
+        let mut state = DecodedCheckpoint::default();
+        state.search_projection_graph_changes.reserve(128);
+        let obs = crate::test_allocator::AllocationObservation::start_all();
+        parse_checkpoint(&body, &mut catalog, &mut state).unwrap();
+        let parse_stats = obs.finish_stats();
+        assert_eq!(state.search_projection_graph_changes.len(), 128);
+        // Each change legitimately allocates its 1-element upsert_node_ids Vec;
+        // zero extra per-line Vec<&str> allocations remain.
+        assert_eq!(
+            parse_stats.allocations, 128,
+            "unexpected extra allocations in parse_checkpoint: {parse_stats:?}"
+        );
+
+        // Overlong lines (> MAX_STACK_FIELDS) still fail closed without allocating.
+        let overlong = format!("{body}a\tb\tc\td\te\tf\tg\th\ti\n");
+        let obs = crate::test_allocator::AllocationObservation::start_all();
+        let err = relational_checkpoint_metadata(&overlong);
+        let err_stats = obs.finish_stats();
+        assert!(err.unwrap().is_none());
+        assert_eq!(err_stats.allocations, 0);
+        assert!(parse_checkpoint(
+            &overlong,
+            &mut Catalog::default(),
+            &mut DecodedCheckpoint::default()
+        )
+        .unwrap_err()
+        .to_string()
+        .contains("invalid checkpoint line"));
+        // 3-field metadata lines are still ignored, and duplicate 2-field keys fail closed.
+        let extra_tab = format!("{body}relational_checkpoint_encoded_len\t1\textra\n");
+        assert!(relational_checkpoint_metadata(&extra_tab)
+            .unwrap()
+            .is_none());
+        let dup_meta = format!(
+            "{body}relational_checkpoint_encoded_len\t1\nrelational_checkpoint_encoded_len\t2\n"
+        );
+        assert!(relational_checkpoint_metadata(&dup_meta)
+            .unwrap_err()
+            .to_string()
+            .contains("duplicate relational artifact metadata"));
     }
 }

@@ -351,6 +351,7 @@ impl SearchOutOfCoreReader {
                         candidate_window: None,
                         query: None,
                         overlay,
+                        allowed_overlay_ids: None,
                         predicates: &predicate_pushdown.predicates,
                         typed_predicates: &empty_typed,
                     },
@@ -559,6 +560,7 @@ impl SearchOutOfCoreReader {
                     scoring,
                     &predicate_pushdown.predicates,
                     &empty_typed,
+                    None,
                     &mut ov_count,
                     task_context,
                     |id, raw_score| {
@@ -1911,6 +1913,7 @@ mod tests {
                 reader.vector_scoring(),
                 &empty_predicates,
                 &empty_typed,
+                None,
                 &mut scored_docs,
                 None,
                 |_id, _score| {

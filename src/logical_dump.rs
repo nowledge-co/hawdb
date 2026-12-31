@@ -276,7 +276,24 @@ impl Database {
         destination: impl AsRef<Path>,
         options: &LogicalDumpOptions,
     ) -> Result<LogicalDumpImportReport> {
-        import::import(source.as_ref(), destination.as_ref(), options, None)
+        Self::import_logical_dump_with_index_mode(
+            source,
+            destination,
+            options,
+            crate::RelationalIndexMode::default(),
+        )
+    }
+
+    /// Imports into a private staging database. Persistent modes publish and
+    /// verify a checkpoint index generation before exposing the destination.
+    /// Open the result with the desired read mode on each handle.
+    pub fn import_logical_dump_with_index_mode(
+        source: impl AsRef<Path>,
+        destination: impl AsRef<Path>,
+        options: &LogicalDumpOptions,
+        mode: crate::RelationalIndexMode,
+    ) -> Result<LogicalDumpImportReport> {
+        import::import(source.as_ref(), destination.as_ref(), options, None, mode)
     }
 
     /// Imports like [`Database::import_logical_dump_with_options`], and first
@@ -298,6 +315,7 @@ impl Database {
             destination.as_ref(),
             options,
             Some(registries),
+            crate::RelationalIndexMode::default(),
         )
     }
 

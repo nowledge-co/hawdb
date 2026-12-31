@@ -26,12 +26,6 @@ use std::cmp::Ordering;
 
 pub(super) const BATCHED_INDEX_JOIN_CACHE_ENTRY_OVERHEAD_BYTES: usize = 128;
 
-#[derive(Debug, Clone)]
-pub(super) struct BatchedIndexJoinLocator {
-    pub(super) primary_key: RelationalKey,
-    pub(super) index_key: Option<RelationalKey>,
-}
-
 /// Borrowed probe-side scalar matching `access::bound_join_key` semantics
 /// (including `Decimal`/`BigInt` cross-domain coercion and bit-exact `-0.0`
 /// ordering) without cloning strings or allocating a key `Vec` on cache hits.
@@ -436,8 +430,59 @@ fn filter_and_admit_right_row<'a>(
     Ok(Some(bound))
 }
 
+fn resolve_pair_column_with_type<'r, 'b>(
+    left: &'r BoundRow<'b>,
+    right: &'r BoundRow<'b>,
+    column: &SqlColumnRef,
+) -> Result<(&'r RelationalValue, RelationalScalarType)> {
+    let mut matched: Option<(&'r super::Binding<'b>, usize)> = None;
+    for binding in left.bindings.iter().chain(right.bindings.iter()) {
+        if column.qualifier.as_deref().is_some_and(|qualifier| {
+            qualifier != binding.qualifier() && qualifier != binding.table()
+        }) {
+            continue;
+        }
+        if let Some(position) = binding.schema().column_position(&column.name) {
+            if matched.is_some() {
+                return Err(HawDBError::Semantic(format!(
+                    "column {} is unknown or ambiguous",
+                    column.name
+                )));
+            }
+            matched = Some((binding, position));
+        }
+    }
+    let Some((binding, position)) = matched else {
+        return Err(HawDBError::Semantic(format!(
+            "column {} is unknown or ambiguous",
+            column.name
+        )));
+    };
+    Ok((
+        binding.value(position)?,
+        binding.schema().columns[position].scalar_type,
+    ))
+}
+
+fn pair_predicates_match(
+    predicates: &[SqlPredicate],
+    left: &BoundRow<'_>,
+    right: &BoundRow<'_>,
+    parameters: &[hawdb_core::Value],
+) -> Result<bool> {
+    for predicate in predicates {
+        if crate::predicate::predicate_truth_with(predicate, parameters, &|column| {
+            resolve_pair_column_with_type(left, right, column)
+        })? != Some(true)
+        {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
 fn flush_batched_index_join_rows<'a>(
-    batch: &[(BoundRow<'a>, Option<usize>)],
+    batch: &mut Vec<(BoundRow<'a>, Option<usize>)>,
     unique_keys: &[RelationalKey],
     sorted_key_ids: &[usize],
     batch_tracker: &mut OperatorMemoryTracker,
@@ -482,11 +527,15 @@ fn flush_batched_index_join_rows<'a>(
     };
 
     let is_primary_key = matches!(access.access, RelationalJoinAccess::PrimaryKey(_));
-    let mut locators_by_key_id: Vec<Vec<BatchedIndexJoinLocator>> = if is_primary_key {
+    let covering = access.descriptor.covering;
+    let mut locator_offsets: Vec<usize> = if is_primary_key {
         Vec::new()
     } else {
-        (0..unique_keys.len()).map(|_| Vec::new()).collect()
+        vec![0usize; unique_keys.len() + 1]
     };
+    let mut flat_key_ids: Vec<usize> = Vec::new();
+    let mut flat_primary_keys: Vec<RelationalKey> = Vec::new();
+    let mut flat_index_keys: Vec<RelationalKey> = Vec::new();
     for probe_key in unique_keys {
         if batch_tracker.would_exceed(BATCHED_INDEX_JOIN_CACHE_ENTRY_OVERHEAD_BYTES) {
             return Err(HawDBError::Execution(format!(
@@ -518,8 +567,12 @@ fn flush_batched_index_join_rows<'a>(
             name,
             unique_keys,
             |prefix, index_key, primary_key| {
-                let bytes = relational_key_resident_bytes(index_key)
-                    .saturating_add(relational_key_resident_bytes(primary_key));
+                let bytes = if covering {
+                    relational_key_resident_bytes(index_key)
+                } else {
+                    0
+                }
+                .saturating_add(relational_key_resident_bytes(primary_key));
                 if batch_tracker.would_exceed(bytes) {
                     return Err(HawDBError::Execution(format!(
                         "RelationalBatchedIndexJoin cache exceeds batch_payload_bytes {}",
@@ -534,10 +587,13 @@ fn flush_batched_index_join_rows<'a>(
                             "batch index reader emitted an unknown requested prefix".to_string(),
                         )
                     })?;
-                locators_by_key_id[sorted_key_ids[pos]].push(BatchedIndexJoinLocator {
-                    primary_key: primary_key.clone(),
-                    index_key: Some(index_key.clone()),
-                });
+                let key_id = sorted_key_ids[pos];
+                locator_offsets[key_id + 1] += 1;
+                flat_key_ids.push(key_id);
+                flat_primary_keys.push(primary_key.clone());
+                if covering {
+                    flat_index_keys.push(index_key.clone());
+                }
                 Ok(true)
             },
         )?;
@@ -547,7 +603,7 @@ fn flush_batched_index_join_rows<'a>(
     let mut secondary_rows: Vec<BoundRow<'a>> = Vec::new();
     let mut secondary_offsets: Vec<usize> = Vec::new();
     if is_primary_key {
-        if access.descriptor.covering {
+        if covering {
             return Err(HawDBError::StorageIntegrity(format!(
                 "relational primary-key probe on table {} cannot claim secondary-index coverage",
                 right_relation.table
@@ -571,75 +627,82 @@ fn flush_batched_index_join_rows<'a>(
             )?;
         }
     } else {
-        let mut index_primary_keys = Vec::new();
-        let mut read_sources = None;
-        if !access.descriptor.covering {
-            let total_locators = locators_by_key_id.iter().map(Vec::len).sum();
-            index_primary_keys.reserve(total_locators);
-            for locator in locators_by_key_id.iter().flatten() {
-                index_primary_keys.push(locator.primary_key.clone());
+        let total_locators = flat_primary_keys.len();
+        if total_locators == 0 {
+            secondary_offsets = vec![0; unique_keys.len() + 1];
+        } else {
+            secondary_offsets = Vec::with_capacity(unique_keys.len() + 1);
+            // Prefix-sum and scatter arrival indices into flat CSR order,
+            // preserving exact per-key index-scan ordering with zero per-key Vecs.
+            for key_id in 0..unique_keys.len() {
+                locator_offsets[key_id + 1] += locator_offsets[key_id];
             }
-            index_primary_keys.sort_unstable();
-            index_primary_keys.dedup();
-            let index_sorted_ids: Vec<usize> = (0..index_primary_keys.len()).collect();
-            read_sources = Some(row_runtime.read_points_sources(
-                &right_relation.table,
-                &index_primary_keys,
-                &index_sorted_ids,
-            )?);
-        }
-        secondary_offsets = Vec::with_capacity(unique_keys.len() + 1);
-        secondary_offsets.push(0);
-        let total_locators = locators_by_key_id.iter().map(Vec::len).sum();
-        secondary_rows.reserve(total_locators);
-        for locators in locators_by_key_id {
-            for locator in locators {
-                let row_source = match (&locator.index_key, &read_sources) {
-                    (Some(index_key), None) => row_runtime
-                        .read_index_covered(
-                            &right_relation.table,
-                            &access.descriptor.name,
-                            &access.descriptor.index_columns,
-                            index_key,
-                            &locator.primary_key,
-                        )?
-                        .map(RelationalRowSource::Owned),
-                    (_, Some(sources)) => index_primary_keys
-                        .binary_search(&locator.primary_key)
-                        .ok()
-                        .and_then(|idx| sources[idx].clone()),
-                    (None, None) => {
+            let mut locator_order = vec![0usize; total_locators];
+            for (entry_idx, &key_id) in flat_key_ids.iter().enumerate() {
+                let slot = locator_offsets[key_id];
+                locator_order[slot] = entry_idx;
+                locator_offsets[key_id] = slot + 1;
+            }
+            locator_offsets.copy_within(0..unique_keys.len(), 1);
+            locator_offsets[0] = 0;
+
+            let mut read_sources = if covering {
+                None
+            } else {
+                let mut pk_sorted_ids: Vec<usize> = (0..total_locators).collect();
+                pk_sorted_ids
+                    .sort_unstable_by(|&a, &b| flat_primary_keys[a].cmp(&flat_primary_keys[b]));
+                Some(row_runtime.read_points_sources(
+                    &right_relation.table,
+                    &flat_primary_keys,
+                    &pk_sorted_ids,
+                )?)
+            };
+
+            secondary_offsets.push(0);
+            secondary_rows.reserve(total_locators);
+            for key_id in 0..unique_keys.len() {
+                let start = locator_offsets[key_id];
+                let end = locator_offsets[key_id + 1];
+                for &entry_idx in &locator_order[start..end] {
+                    let row_source = match read_sources.as_mut() {
+                        None => row_runtime
+                            .read_index_covered(
+                                &right_relation.table,
+                                &access.descriptor.name,
+                                &access.descriptor.index_columns,
+                                &flat_index_keys[entry_idx],
+                                &flat_primary_keys[entry_idx],
+                            )?
+                            .map(RelationalRowSource::Owned),
+                        Some(sources) => sources[entry_idx].take(),
+                    };
+                    let Some(row_source) = row_source else {
                         return Err(HawDBError::StorageIntegrity(format!(
-                            "relational primary-key probe on table {} cannot claim secondary-index coverage",
-                            right_relation.table
+                            "relational index probe on table {} points to missing or non-coverable row {:?}",
+                            right_relation.table, flat_primary_keys[entry_idx]
                         )));
+                    };
+                    if let Some(bound) = filter_and_admit_right_row(
+                        row_source,
+                        right_relation,
+                        right_meta,
+                        bound_pushed,
+                        parameters,
+                        batch_tracker,
+                        execution.memory.batch_payload_bytes,
+                    )? {
+                        secondary_rows.push(bound);
                     }
-                };
-                let Some(row_source) = row_source else {
-                    return Err(HawDBError::StorageIntegrity(format!(
-                        "relational index probe on table {} points to missing or non-coverable row {:?}",
-                        right_relation.table, locator.primary_key
-                    )));
-                };
-                if let Some(bound) = filter_and_admit_right_row(
-                    row_source,
-                    right_relation,
-                    right_meta,
-                    bound_pushed,
-                    parameters,
-                    batch_tracker,
-                    execution.memory.batch_payload_bytes,
-                )? {
-                    secondary_rows.push(bound);
                 }
+                secondary_offsets.push(secondary_rows.len());
             }
-            secondary_offsets.push(secondary_rows.len());
         }
     }
 
-    for (left_row, probe_key_id) in batch {
+    'batch: for (mut left_row, probe_key_id) in batch.drain(..) {
         pipeline.borrow_mut().account_candidate_work()?;
-        let Some(probe_key_id) = *probe_key_id else {
+        let Some(probe_key_id) = probe_key_id else {
             if kind != SqlJoinKind::Left {
                 continue;
             }
@@ -648,11 +711,10 @@ fn flush_batched_index_join_rows<'a>(
                     "left batched index join has no null extension".to_string(),
                 ));
             };
-            let mut combined = left_row.clone();
-            combined.bindings.append_cloned(&null_right.bindings);
-            output_schema.ensure_matches(combined.schema_bindings())?;
+            left_row.bindings.append_cloned(&null_right.bindings);
+            output_schema.ensure_matches(left_row.schema_bindings())?;
             pipeline.borrow_mut().account_operator_row(operator_id)?;
-            if !visit(combined)? {
+            if !visit(left_row)? {
                 return Ok(false);
             }
             continue;
@@ -682,20 +744,28 @@ fn flush_batched_index_join_rows<'a>(
             };
             &secondary_rows[start..end]
         };
-        for right_row in rows {
+        let last_idx = rows.len().saturating_sub(1);
+        for (idx, right_row) in rows.iter().enumerate() {
             pipeline.borrow_mut().account_candidate_work()?;
-            let mut combined = left_row.clone();
-            combined.bindings.append_cloned(&right_row.bindings);
-            let mut predicates_match = true;
-            for predicate in predicates {
-                if predicate_truth(predicate, &combined, parameters)? != Some(true) {
-                    predicates_match = false;
-                    break;
-                }
-            }
-            if !predicates_match {
+            if !predicates.is_empty()
+                && !pair_predicates_match(predicates, &left_row, right_row, parameters)?
+            {
                 continue;
             }
+            // On the final candidate row after predicates pass, `left_row` is
+            // never reused (and `matched` becomes true so LEFT JOIN's trailing
+            // unmatched path will not run), allowing a zero-clone move.
+            if idx == last_idx {
+                left_row.bindings.append_cloned(&right_row.bindings);
+                output_schema.ensure_matches(left_row.schema_bindings())?;
+                pipeline.borrow_mut().account_operator_row(operator_id)?;
+                if !visit(left_row)? {
+                    return Ok(false);
+                }
+                continue 'batch;
+            }
+            let mut combined = left_row.clone();
+            combined.bindings.append_cloned(&right_row.bindings);
             output_schema.ensure_matches(combined.schema_bindings())?;
             matched = true;
             pipeline.borrow_mut().account_operator_row(operator_id)?;
@@ -709,11 +779,10 @@ fn flush_batched_index_join_rows<'a>(
                     "left batched index join has no null extension".to_string(),
                 ));
             };
-            let mut combined = left_row.clone();
-            combined.bindings.append_cloned(&null_right.bindings);
-            output_schema.ensure_matches(combined.schema_bindings())?;
+            left_row.bindings.append_cloned(&null_right.bindings);
+            output_schema.ensure_matches(left_row.schema_bindings())?;
             pipeline.borrow_mut().account_operator_row(operator_id)?;
-            if !visit(combined)? {
+            if !visit(left_row)? {
                 return Ok(false);
             }
         }
@@ -851,7 +920,7 @@ pub(super) fn visit_batched_index_nested_loop<'a>(
                     )));
                 }
                 fully_consumed = flush_batched_index_join_rows(
-                    &batch,
+                    &mut batch,
                     &unique_keys[..active_unique_keys],
                     &sorted_key_ids,
                     &mut batch_tracker,
@@ -910,7 +979,7 @@ pub(super) fn visit_batched_index_nested_loop<'a>(
             batch.push((left_row, final_key_id));
             if batch.len() == execution.memory.batch_rows.get() {
                 fully_consumed = flush_batched_index_join_rows(
-                    &batch,
+                    &mut batch,
                     &unique_keys[..active_unique_keys],
                     &sorted_key_ids,
                     &mut batch_tracker,
@@ -930,7 +999,7 @@ pub(super) fn visit_batched_index_nested_loop<'a>(
     }
     if !batch.is_empty() {
         fully_consumed = flush_batched_index_join_rows(
-            &batch,
+            &mut batch,
             &unique_keys[..active_unique_keys],
             &sorted_key_ids,
             &mut batch_tracker,
@@ -1800,5 +1869,93 @@ mod tests {
         )
         .expect("single-batch text join");
         assert_eq!(tight_ok.rows, full_txt.rows);
+    }
+
+    #[test]
+    fn batched_index_join_flat_locators_cover_covering_non_covering_dups_and_left_null() {
+        let state = exec_ddl(
+            RelationalState::default(),
+            &[
+                "CREATE TABLE lf (id BIGINT PRIMARY KEY, k BIGINT, tag BIGINT)",
+                "CREATE TABLE rd (id BIGINT PRIMARY KEY, k BIGINT, v TEXT)",
+                "CREATE INDEX idx_rd_k ON rd (k)",
+                "CREATE INDEX idx_rd_k_cov ON rd (k, v)",
+                "INSERT INTO lf (id, k, tag) VALUES (1, 10, 1), (2, NULL, 1), (3, 10, 1), (4, 99, 1), (5, 20, 1)",
+                "INSERT INTO rd (id, k, v) VALUES (100, 10, 'a'), (101, 10, 'b'), (102, 20, 'c'), (103, 30, 'd')",
+            ],
+        );
+        let single = ExecutionMemoryConfig {
+            batch_rows: NonZeroUsize::new(16).expect("non-zero"),
+            ..ExecutionMemoryConfig::default()
+        };
+        let multi = ExecutionMemoryConfig {
+            batch_rows: NonZeroUsize::new(2).expect("non-zero"),
+            ..ExecutionMemoryConfig::default()
+        };
+        for query in [
+            // Non-covering secondary index (reads rd.id, rd.k, rd.v) with duplicate keys & LEFT/NULL.
+            "SELECT lf.id, rd.id AS rid, rd.v FROM lf LEFT JOIN rd ON rd.k = lf.k AND lf.tag <> 999 ORDER BY lf.id, rid",
+            // Covering secondary index (reads only rd.k, rd.v) with duplicate keys & INNER.
+            "SELECT lf.id, rd.v FROM lf JOIN rd ON rd.k = lf.k AND lf.tag <> 999 ORDER BY lf.id, rd.v",
+            // Unmatched batch (total_locators == 0) under LEFT JOIN.
+            "SELECT lf.id, rd.id AS rid FROM lf LEFT JOIN rd ON rd.k = lf.k AND lf.tag <> 999 WHERE lf.k = 99 ORDER BY lf.id",
+        ] {
+            let a = run_sql(&state, query, &single).expect("single batch");
+            let b = run_sql(&state, query, &multi).expect("multi batch");
+            assert_eq!(a.rows, b.rows, "mismatch for {query}");
+        }
+    }
+
+    #[test]
+    fn batched_index_join_borrowed_predicates_and_left_row_move_cover_all_paths() {
+        let state = exec_ddl(
+            RelationalState::default(),
+            &[
+                "CREATE TABLE lf (id BIGINT PRIMARY KEY, k BIGINT, tag BIGINT)",
+                "CREATE TABLE rd (id BIGINT PRIMARY KEY, k BIGINT, bonus BIGINT, v TEXT)",
+                "CREATE INDEX idx_rd_k ON rd (k)",
+                // Covers NULL key (1), missing probe key (2), all-filtered (3, k=10 tag=0),
+                // partial match keeping last row (4, k=10 tag=5), keeping non-last row (5, k=20),
+                // and PK join match + miss.
+                "INSERT INTO lf (id, k, tag) VALUES (1, NULL, 5), (2, 999, 5), (3, 10, 0), (4, 10, 5), (5, 20, 5), (6, 100, 5), (7, 101, 5)",
+                "INSERT INTO rd (id, k, bonus, v) VALUES (100, 10, 1, 'drop'), (101, 10, 7, 'keep'), (102, 20, 8, 'first'), (103, 20, 0, 'last')",
+            ],
+        );
+        let single = ExecutionMemoryConfig {
+            batch_rows: NonZeroUsize::new(16).expect("non-zero"),
+            ..ExecutionMemoryConfig::default()
+        };
+        let multi = ExecutionMemoryConfig {
+            batch_rows: NonZeroUsize::new(2).expect("non-zero"),
+            ..ExecutionMemoryConfig::default()
+        };
+        for (query, expected_len) in [
+            // Cross-table residual predicate over secondary index with LEFT JOIN covering
+            // NULL key, absent index key, all-rejected candidates, last-row match, and non-last match.
+            (
+                "SELECT lf.id, rd.id AS rid, rd.v FROM lf LEFT JOIN rd ON rd.k = lf.k AND lf.tag + rd.bonus > 10 ORDER BY lf.id, rid",
+                7,
+            ),
+            // Same with INNER JOIN.
+            (
+                "SELECT lf.id, rd.id AS rid FROM lf JOIN rd ON rd.k = lf.k AND lf.tag + rd.bonus > 10 ORDER BY lf.id, rid",
+                2,
+            ),
+            // Primary-key batched index join (rows.len() == 1) with LEFT JOIN and residual predicate.
+            (
+                "SELECT lf.id, rd.id AS rid FROM lf LEFT JOIN rd ON rd.id = lf.k AND lf.tag + rd.bonus > 10 ORDER BY lf.id",
+                7,
+            ),
+            // Early stop via LIMIT across multiple flushes.
+            (
+                "SELECT lf.id, rd.id AS rid FROM lf LEFT JOIN rd ON rd.k = lf.k AND lf.tag + rd.bonus > 10 ORDER BY lf.id LIMIT 3",
+                3,
+            ),
+        ] {
+            let a = run_sql(&state, query, &single).expect("single batch");
+            let b = run_sql(&state, query, &multi).expect("multi batch");
+            assert_eq!(a.rows.len(), expected_len, "len mismatch for {query}");
+            assert_eq!(a.rows, b.rows, "batch mismatch for {query}");
+        }
     }
 }

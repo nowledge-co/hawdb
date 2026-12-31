@@ -61,6 +61,12 @@ use hawdb_storage::scan::{
 use hawdb_storage::{durability::durable_replace_file, scan::SegmentReadRange};
 use hawdb_storage::{NodeId, NodeRecord};
 use hawdb_telemetry::{KernelTelemetry, KernelTelemetryOperation, TelemetrySink};
+pub use hawdb_vector_planning::{
+    plan_hybrid_vector_search, ExcludedHybridVectorPlan, HybridVectorCostInput,
+    HybridVectorCostModel, HybridVectorPlanCostBreakdown, HybridVectorPlanDecision,
+    HybridVectorPlanError, HybridVectorPlanExclusionReason, HybridVectorPlanKind,
+    HybridVectorPlanOverride,
+};
 use hawdb_vector_planning::{
     select_adaptive_vector_backend, AdaptiveVectorBackend, AdaptiveVectorBackendDecision,
     AdaptiveVectorBackendInput, AdaptiveVectorBackendPolicy, VectorCompressionPreference,
@@ -296,17 +302,18 @@ pub use out_of_core::{
     PreparedSearchPublication, ScheduledSearchOutOfCoreSegmentCompactionReport,
     SearchAdmittedConsumerDocuments, SearchBaselineComparisonLimits,
     SearchBaselineComparisonReport, SearchBodyReadOptions, SearchComparedConsumerDocuments,
-    SearchContentVerificationReport, SearchGenerationAdmission, SearchMatchedBaseline,
-    SearchMetadataInspection, SearchMetadataInspectionLimits, SearchMetadataInspectionReport,
-    SearchMutationInspectionInput, SearchMutationInspectionStep, SearchMutationSortStep,
-    SearchMutationSortStepLimits, SearchMutationSortStepUsage, SearchOutOfCoreBaselineComparison,
-    SearchOutOfCoreCandidate, SearchOutOfCoreConfig, SearchOutOfCoreDeltaComparison,
-    SearchOutOfCoreDeltaOverlay, SearchOutOfCoreDocumentLookup, SearchOutOfCoreExecutionContext,
-    SearchOutOfCoreGenerationBuildOptions, SearchOutOfCoreGenerationBuildReport,
-    SearchOutOfCoreGenerationUpdate, SearchOutOfCoreGenerationWriter,
-    SearchOutOfCoreHydrationOutput, SearchOutOfCoreMetrics, SearchOutOfCoreMutationWriter,
-    SearchOutOfCoreOutput, SearchOutOfCorePreparedGeneration, SearchOutOfCorePreparedUpdate,
-    SearchOutOfCoreReader, SearchOutOfCoreRefreshReport, SearchOutOfCoreSegmentCompaction,
+    SearchContentVerificationReport, SearchDocumentMetadata, SearchGenerationAdmission,
+    SearchMatchedBaseline, SearchMetadataInspection, SearchMetadataInspectionLimits,
+    SearchMetadataInspectionReport, SearchMutationInspectionInput, SearchMutationInspectionStep,
+    SearchMutationSortStep, SearchMutationSortStepLimits, SearchMutationSortStepUsage,
+    SearchOutOfCoreBaselineComparison, SearchOutOfCoreCandidate, SearchOutOfCoreConfig,
+    SearchOutOfCoreDeltaComparison, SearchOutOfCoreDeltaOverlay, SearchOutOfCoreDocumentLookup,
+    SearchOutOfCoreExecutionContext, SearchOutOfCoreGenerationBuildOptions,
+    SearchOutOfCoreGenerationBuildReport, SearchOutOfCoreGenerationUpdate,
+    SearchOutOfCoreGenerationWriter, SearchOutOfCoreHydrationOutput, SearchOutOfCoreMetadataLookup,
+    SearchOutOfCoreMetrics, SearchOutOfCoreMutationWriter, SearchOutOfCoreOutput,
+    SearchOutOfCorePreparedGeneration, SearchOutOfCorePreparedUpdate, SearchOutOfCoreReader,
+    SearchOutOfCoreRefreshReport, SearchOutOfCoreSegmentCompaction,
     SearchOutOfCoreSegmentCompactionPolicy, SearchOutOfCoreSegmentCompactionReport,
     SearchOutOfCoreSegmentCompactionStopReason, SearchOutOfCoreStorageFormat,
     SearchOutOfCoreUnorderedMutationWriter, SearchOutOfCoreUnorderedReplacementWriter,
@@ -1135,6 +1142,7 @@ pub struct VectorSearchExecutionOptions<'a> {
     candidate_window: Option<NonZeroUsize>,
     #[cfg_attr(not(feature = "vector-search"), allow(dead_code))]
     release_mapped_pages: bool,
+    hybrid_plan_override: HybridVectorPlanOverride,
 }
 
 impl<'a> VectorSearchExecutionOptions<'a> {
@@ -1153,6 +1161,7 @@ impl<'a> VectorSearchExecutionOptions<'a> {
             navigation_beam: None,
             candidate_window: None,
             release_mapped_pages: false,
+            hybrid_plan_override: HybridVectorPlanOverride::Default,
         }
     }
 
@@ -1245,6 +1254,16 @@ impl<'a> VectorSearchExecutionOptions<'a> {
     pub(crate) fn releases_mapped_pages(&self) -> bool {
         self.release_mapped_pages
     }
+
+    /// Selects or overrides the hybrid vector cost-model plan policy (#2963).
+    pub fn with_hybrid_plan_override(mut self, plan_override: HybridVectorPlanOverride) -> Self {
+        self.hybrid_plan_override = plan_override;
+        self
+    }
+
+    pub fn hybrid_plan_override(&self) -> HybridVectorPlanOverride {
+        self.hybrid_plan_override
+    }
 }
 
 impl Default for VectorSearchExecutionOptions<'_> {
@@ -1259,6 +1278,7 @@ impl Default for VectorSearchExecutionOptions<'_> {
             navigation_beam: None,
             candidate_window: None,
             release_mapped_pages: false,
+            hybrid_plan_override: HybridVectorPlanOverride::Default,
         }
     }
 }
@@ -1416,6 +1436,7 @@ impl<'a> AdaptiveVectorExecutionControls<'a> {
             navigation_beam: None,
             candidate_window: None,
             release_mapped_pages: false,
+            hybrid_plan_override: HybridVectorPlanOverride::Default,
         },
     };
     const PERSISTED: Self = Self {
@@ -1431,6 +1452,7 @@ impl<'a> AdaptiveVectorExecutionControls<'a> {
             navigation_beam: None,
             candidate_window: None,
             release_mapped_pages: false,
+            hybrid_plan_override: HybridVectorPlanOverride::Default,
         },
     };
     const RECALL_CANDIDATES: Self = Self {
@@ -1446,6 +1468,7 @@ impl<'a> AdaptiveVectorExecutionControls<'a> {
             navigation_beam: None,
             candidate_window: None,
             release_mapped_pages: false,
+            hybrid_plan_override: HybridVectorPlanOverride::Default,
         },
     };
 
@@ -2223,6 +2246,7 @@ impl SearchIndex {
         }
         self.lexical_config.max_term_bytes = policy.max_term_bytes();
         self.lexical_config.oversized_term_policy = policy.oversized_term_policy();
+        self.documents.bump_state_id();
         self.sync_lexical_projection_query_config();
         Ok(())
     }
@@ -2247,6 +2271,7 @@ impl SearchIndex {
     pub fn with_analyzer_lexicon(mut self, analyzer_lexicon: SearchAnalyzerLexicon) -> Self {
         let _consumer_mutation = self.mark_untracked_consumer_mutation();
         self.analyzer_lexicon = Arc::new(analyzer_lexicon);
+        self.documents.bump_state_id();
         self.invalidate_lexical_projection();
         self
     }
@@ -2254,6 +2279,7 @@ impl SearchIndex {
     pub fn set_analyzer_lexicon(&mut self, analyzer_lexicon: SearchAnalyzerLexicon) {
         let _consumer_mutation = self.mark_untracked_consumer_mutation();
         self.analyzer_lexicon = Arc::new(analyzer_lexicon);
+        self.documents.bump_state_id();
         self.invalidate_lexical_projection();
     }
 
@@ -7069,7 +7095,7 @@ fn bounded_positive_vector_top(
     Some(top)
 }
 
-fn search_empty_reason_codes(
+pub(crate) fn search_empty_reason_codes(
     returned_empty: bool,
     document_count: usize,
     filtered_document_count: usize,
@@ -7091,12 +7117,12 @@ fn search_empty_reason_codes(
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct SearchPageWindow {
-    offset: usize,
-    limit: usize,
+pub(crate) struct SearchPageWindow {
+    pub(crate) offset: usize,
+    pub(crate) limit: usize,
 }
 
-fn search_empty_reasons(
+pub(crate) fn search_empty_reasons(
     returned_empty: bool,
     document_count: usize,
     filtered_document_count: usize,

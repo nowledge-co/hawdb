@@ -20,12 +20,14 @@ pub use compound::{
     compound_static_table_bytes, split_compound_word, supports_compound_splitting,
     MAX_COMPOUND_DEPTH, MAX_COMPOUND_PARTS, MIN_COMPOUND_PART_CHARS, MIN_COMPOUND_WORD_BYTES,
 };
+mod indic;
+pub use indic::{is_indic_joiner, is_indic_script_char, is_indic_word_mark};
 mod scanner;
 pub use scanner::{TokenScanner, MAX_TOKEN_BYTES};
 mod stemmer;
 pub use stemmer::{
     stem_lowercased_word, stem_lowercased_word_into, stem_raw_word, SearchLanguage,
-    MAX_STEM_LOWERCASED_BYTES_PER_INPUT_BYTE, MAX_STEM_SHRINK_BYTES,
+    INDIC_MAX_STEM_SHRINK_BYTES, MAX_STEM_LOWERCASED_BYTES_PER_INPUT_BYTE, MAX_STEM_SHRINK_BYTES,
 };
 
 /// Tight upper bound on UTF-8 bytes emitted by [`fold_lowercased_char_into`]

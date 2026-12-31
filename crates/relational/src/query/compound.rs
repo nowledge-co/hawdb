@@ -15,16 +15,16 @@
 use super::expression::{evaluate_projection_expression, relational_to_value};
 use super::{
     account_intermediate, bind_bound, execute_select_statement,
-    prepare_relational_select_with_snapshot, push_relational_output, select_output_schema,
-    validate_scalar_expressions, HawDBError, OperatorMemoryTracker, RelationalAccessPathDescriptor,
-    RelationalAccessPathKind, RelationalJoinEnumerationConfig, RelationalJoinPlanningOutcome,
-    RelationalJoinPlanningReason, RelationalQueryOutput, RelationalQueryReadModes,
-    RelationalQueryResourceContext, RelationalQueryStoreReader, RelationalRowExecutionEvidence,
-    RelationalSqlStageTimings, RelationalState, Result, Value,
+    prepare_relational_select_with_snapshot, select_output_schema, validate_scalar_expressions,
+    HawDBError, OperatorMemoryTracker, RelationalAccessPathDescriptor, RelationalAccessPathKind,
+    RelationalJoinEnumerationConfig, RelationalJoinPlanningOutcome, RelationalJoinPlanningReason,
+    RelationalQueryOutput, RelationalQueryReadModes, RelationalQueryResourceContext,
+    RelationalQueryStoreReader, RelationalRowExecutionEvidence, RelationalSqlStageTimings,
+    RelationalState, Result, Value,
 };
 use crate::index_runtime::RelationalIndexExecutionEvidence;
 use crate::subquery_scope::cte_display_name;
-use hawdb_executor::{QueryMemoryClass, QueryRows, QuerySchema, Row};
+use hawdb_executor::{QueryMemoryClass, QueryRows, QueryRowsBuilder, QuerySchema, Row};
 use hawdb_sql::{
     Expr, ExprKind, SelectProjection, SelectStatement, SqlBound, SqlCommonTableExpression,
     SqlCommonTableExpressionBody, SqlFunctionArgument, SqlNullOrder, SqlOrderDirection,
@@ -397,6 +397,16 @@ fn plan_body_typed<'a, R: RelationalQueryStoreReader>(
                 let schema = select_output_schema(&outer_select, &overlay_state)?;
                 let types = select_output_types(&outer_select, parameters, &overlay_state)?;
                 return Ok(PlannedOutput { schema, types });
+            } else if super::window::select_contains_window(&select) {
+                super::window::explain_window_select(
+                    &select,
+                    parameters,
+                    state,
+                    read_modes,
+                    resources,
+                    stage_timings,
+                    false,
+                )?;
             } else if select.from.is_some() {
                 prepare_relational_select_with_snapshot(
                     select.clone(),
@@ -605,22 +615,67 @@ fn execute_values(
         ),
     );
     let empty = super::BoundRow::default();
-    let mut rows = Vec::with_capacity(expressions.len());
+    let column_names_bytes = planned
+        .schema
+        .columns()
+        .iter()
+        .fold(0usize, |total, name| total.saturating_add(name.len()));
+    let width = planned.schema.len();
+    let fixed_row_bytes = size_of::<Row>().saturating_add(
+        width
+            .checked_mul(size_of::<Value>())
+            .ok_or_else(|| HawDBError::Execution("VALUES row buffer size overflow".into()))?,
+    );
+    // Start empty and grow progressively only after each row is admitted so wide
+    // all-NULL VALUES cannot pre-allocate the full output matrix before a tight
+    // memory budget rejects it. Logical `payload_bytes` stays independent of
+    // fixed `Value` cell storage.
+    let mut builder = QueryRowsBuilder::with_schema(planned.schema.clone(), 0);
+    let mut row_values = Vec::new();
     let mut payload_bytes = 0usize;
-    for expressions in &expressions {
-        let mut row = Row::new();
-        for (index, expression) in expressions.iter().enumerate() {
+    for (row_count, expressions) in expressions.iter().enumerate() {
+        let row_fixed_charge = fixed_row_bytes.saturating_add(column_names_bytes);
+        memory_tracker.try_charge(row_fixed_charge)?;
+        row_values.clear();
+        if row_values.capacity() < width {
+            row_values.reserve_exact(width.saturating_sub(row_values.capacity()));
+        }
+        let mut row_payload_bytes = column_names_bytes;
+        for expression in expressions {
             let value = relational_to_value(&evaluate_projection_expression(
                 expression, &empty, parameters,
             )?)?;
-            row.insert(format!("column{}", index + 1), value);
+            let cell_payload = hawdb_executor::binding::value_payload_bytes(&value);
+            if cell_payload > 0 {
+                memory_tracker.try_charge(cell_payload)?;
+            }
+            row_payload_bytes = row_payload_bytes.saturating_add(cell_payload);
+            row_values.push(value);
         }
-        let retained =
-            size_of::<Row>().saturating_add(hawdb_executor::binding::map_payload_bytes(&row));
-        memory_tracker.try_charge(retained)?;
-        push_relational_output(row, &mut rows, &mut payload_bytes, resources.limits)?;
+        if row_count >= resources.limits.max_output_rows {
+            return Err(HawDBError::read_budget_exceeded(
+                hawdb_core::ReadBudgetResource::Rows,
+                resources.limits.max_output_rows,
+                format!(
+                    "relational SQL output exceeds max_output_rows {}",
+                    resources.limits.max_output_rows
+                ),
+            ));
+        }
+        payload_bytes = payload_bytes.saturating_add(row_payload_bytes);
+        if payload_bytes > resources.limits.max_output_payload_bytes {
+            return Err(HawDBError::read_budget_exceeded(
+                hawdb_core::ReadBudgetResource::PayloadBytes,
+                resources.limits.max_output_payload_bytes,
+                format!(
+                    "relational SQL output exceeds max_output_payload_bytes {}",
+                    resources.limits.max_output_payload_bytes
+                ),
+            ));
+        }
+        builder.push_values(row_values.drain(..))?;
     }
-    let rows = QueryRows::try_from_named_rows(planned.schema, rows)?;
+    let rows = builder.finish();
     let rows = coerce_rows(&rows, &planned.types)?;
     let mut output = compound_plan_output(
         QueryPlanSummary {
@@ -2250,6 +2305,27 @@ fn select_output_types(
                     ExprKind::Function { name, .. } if name == "version" => {
                         Some(RelationalScalarType::Text)
                     }
+                    ExprKind::Window {
+                        function,
+                        arguments,
+                        ..
+                    } => match function {
+                        hawdb_sql::SqlWindowFunctionKind::RowNumber
+                        | hawdb_sql::SqlWindowFunctionKind::Rank
+                        | hawdb_sql::SqlWindowFunctionKind::DenseRank => {
+                            Some(RelationalScalarType::BigInt)
+                        }
+                        hawdb_sql::SqlWindowFunctionKind::Lag
+                        | hawdb_sql::SqlWindowFunctionKind::Lead => {
+                            arguments.first().and_then(|arg| {
+                                super::expression::infer_coalesce_scalar_type(
+                                    arg, select, parameters, state,
+                                )
+                                .ok()
+                                .flatten()
+                            })
+                        }
+                    },
                     ExprKind::Function {
                         name, arguments, ..
                     } if matches!(name.as_str(), "sum" | "min" | "max") => arguments
@@ -2379,34 +2455,47 @@ fn owned_values(rows: &QueryRows) -> Vec<Vec<Value>> {
     rows.value_rows().map(<[Value]>::to_vec).collect()
 }
 
+fn ordered_keys(seen: BTreeMap<Vec<Value>, usize>) -> Vec<Vec<Value>> {
+    let mut slots: Vec<Option<Vec<Value>>> = vec![None; seen.len()];
+    for (row, idx) in seen {
+        slots[idx] = Some(row);
+    }
+    slots.into_iter().flatten().collect()
+}
+
 fn set_values(
     operator: SqlSetOperator,
     all: bool,
-    left: Vec<Vec<Value>>,
+    mut left: Vec<Vec<Value>>,
     right: Vec<Vec<Value>>,
 ) -> Vec<Vec<Value>> {
     match (operator, all) {
-        (SqlSetOperator::Union, true) => left.into_iter().chain(right).collect(),
+        (SqlSetOperator::Union, true) => {
+            left.extend(right);
+            left
+        }
         (SqlSetOperator::Union, false) => {
-            let mut seen = BTreeSet::new();
-            left.into_iter()
-                .chain(right)
-                .filter(|row| seen.insert(row.clone()))
-                .collect()
+            let mut seen = BTreeMap::new();
+            for row in left.into_iter().chain(right) {
+                let next = seen.len();
+                seen.entry(row).or_insert(next);
+            }
+            ordered_keys(seen)
         }
         (SqlSetOperator::Intersect, false) => {
-            let right = right.into_iter().collect::<BTreeSet<_>>();
-            let mut emitted = BTreeSet::new();
-            left.into_iter()
-                .filter(|row| right.contains(row) && emitted.insert(row.clone()))
-                .collect()
+            let mut right = right.into_iter().collect::<BTreeSet<_>>();
+            left.into_iter().filter(|row| right.remove(row)).collect()
         }
         (SqlSetOperator::Except, false) => {
             let right = right.into_iter().collect::<BTreeSet<_>>();
-            let mut emitted = BTreeSet::new();
-            left.into_iter()
-                .filter(|row| !right.contains(row) && emitted.insert(row.clone()))
-                .collect()
+            let mut seen = BTreeMap::new();
+            for row in left {
+                if !right.contains(&row) {
+                    let next = seen.len();
+                    seen.entry(row).or_insert(next);
+                }
+            }
+            ordered_keys(seen)
         }
         (SqlSetOperator::Intersect, true) => {
             let mut right_counts = multiplicities(right);
@@ -2446,18 +2535,11 @@ fn rows_from_values(
     schema: &hawdb_executor::QuerySchema,
     rows: Vec<Vec<Value>>,
 ) -> Result<QueryRows> {
-    let rows = rows
-        .into_iter()
-        .map(|values| {
-            schema
-                .columns()
-                .iter()
-                .cloned()
-                .zip(values)
-                .collect::<Row>()
-        })
-        .collect();
-    QueryRows::try_from_named_rows(schema.clone(), rows)
+    let mut builder = QueryRowsBuilder::with_schema(schema.clone(), rows.len());
+    for values in rows {
+        builder.push_values(values)?;
+    }
+    Ok(builder.finish())
 }
 
 fn apply_query_tail(
@@ -2751,4 +2833,210 @@ fn compare_rows(left: &[Value], right: &[Value], order: &[BoundOrder]) -> Orderi
         }
     }
     Ordering::Equal
+}
+
+#[cfg(test)]
+mod compound_zero_clone_tests {
+    use super::*;
+
+    fn row(id: i64, text: &str) -> Vec<Value> {
+        vec![Value::Int(id), Value::String(text.to_owned())]
+    }
+
+    #[test]
+    fn set_values_deduplicates_and_preserves_first_seen_order() {
+        let left = vec![row(3, "c"), row(1, "a"), row(3, "c"), row(2, "b")];
+        let right = vec![row(2, "b"), row(4, "d"), row(1, "a")];
+
+        assert_eq!(
+            set_values(SqlSetOperator::Union, true, left.clone(), right.clone()),
+            vec![
+                row(3, "c"),
+                row(1, "a"),
+                row(3, "c"),
+                row(2, "b"),
+                row(2, "b"),
+                row(4, "d"),
+                row(1, "a"),
+            ]
+        );
+        assert_eq!(
+            set_values(SqlSetOperator::Union, false, left.clone(), right.clone()),
+            vec![row(3, "c"), row(1, "a"), row(2, "b"), row(4, "d")]
+        );
+        assert_eq!(
+            set_values(
+                SqlSetOperator::Intersect,
+                false,
+                left.clone(),
+                right.clone()
+            ),
+            vec![row(1, "a"), row(2, "b")]
+        );
+        assert_eq!(
+            set_values(SqlSetOperator::Except, false, left, right),
+            vec![row(3, "c")]
+        );
+    }
+
+    #[test]
+    fn rows_from_values_preserves_schema_and_width_error() {
+        let schema = QuerySchema::try_new(["id".to_owned(), "label".to_owned()]).unwrap();
+        let rows = rows_from_values(&schema, vec![row(1, "alpha"), row(2, "beta")]).unwrap();
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows.schema().columns(), &["id", "label"]);
+        assert_eq!(rows.value(1, 1).unwrap().as_str(), Some("beta"));
+
+        let error = rows_from_values(&schema, vec![row(1, "ok"), vec![Value::Int(2)]])
+            .expect_err("expected width mismatch error");
+        assert!(matches!(error, HawDBError::Execution(_)), "{error}");
+        assert_eq!(
+            error.to_string(),
+            "execution error: query result row 1 has width 1, expected 2"
+        );
+    }
+
+    #[test]
+    fn values_exec_enforces_output_row_payload_and_memory_limits() {
+        use crate::query::RelationalQueryLimits;
+        use hawdb_executor::ExecutionMemoryConfig;
+
+        let state = RelationalState::default();
+        let hawdb_sql::SqlStatement::Query(query) =
+            hawdb_sql::prepare_postgres_sql("VALUES (1, 'aaaaaa'), (2, 'bbbbbb')")
+                .unwrap()
+                .statement
+        else {
+            panic!("expected query");
+        };
+        let SqlQueryBody::Values(exprs) = query.body else {
+            panic!("expected VALUES");
+        };
+        let default_mem = ExecutionMemoryConfig::default();
+
+        let make_limits =
+            |max_output_rows: usize, max_output_payload_bytes: usize| RelationalQueryLimits {
+                max_output_rows,
+                max_output_payload_bytes,
+                max_intermediate_rows: 1_000,
+                max_candidate_work: 1_000,
+                hydration: hawdb_storage::relational::RelationalHydrationBudget::default(),
+                index_read: RelationalIndexReadLimits::default(),
+                row_read: RelationalRowPageSnapshotReadLimits::default(),
+            };
+
+        // 1. max_output_rows
+        let err = execute_values(
+            exprs.clone(),
+            &[],
+            &state,
+            RelationalQueryResourceContext::new(
+                RelationalJoinEnumerationConfig::default(),
+                make_limits(1, usize::MAX),
+                &default_mem,
+                None,
+            ),
+            RelationalSqlStageTimings::default(),
+        )
+        .err()
+        .expect("expected max_output_rows error");
+        assert!(
+            err.to_string().contains("exceeds max_output_rows 1"),
+            "{err}"
+        );
+
+        // 2. max_output_payload_bytes
+        let err = execute_values(
+            exprs.clone(),
+            &[],
+            &state,
+            RelationalQueryResourceContext::new(
+                RelationalJoinEnumerationConfig::default(),
+                make_limits(1_000, 20),
+                &default_mem,
+                None,
+            ),
+            RelationalSqlStageTimings::default(),
+        )
+        .err()
+        .expect("expected max_output_payload_bytes error");
+        assert!(
+            err.to_string()
+                .contains("exceeds max_output_payload_bytes 20"),
+            "{err}"
+        );
+
+        // 3. blocking_operator_bytes (OperatorMemoryTracker) includes fixed Value cell storage.
+        let exec_mem = ExecutionMemoryConfig {
+            blocking_operator_bytes: NonZeroUsize::new(16).unwrap(),
+            ..Default::default()
+        };
+        let err = execute_values(
+            exprs,
+            &[],
+            &state,
+            RelationalQueryResourceContext::new(
+                RelationalJoinEnumerationConfig::default(),
+                make_limits(1_000, usize::MAX),
+                &exec_mem,
+                None,
+            ),
+            RelationalSqlStageTimings::default(),
+        )
+        .err()
+        .expect("expected memory budget error");
+        let expected_fixed = size_of::<Row>() + 2 * size_of::<Value>() + "column1column2".len();
+        assert_eq!(
+            err.to_string(),
+            format!(
+                "execution error: operator state would use {expected_fixed} bytes, exceeding its 16-byte budget"
+            )
+        );
+
+        // 4. Wide all-NULL VALUES under a tight budget fails before allocating the
+        //    output matrix and releases all ledger bytes (peak_bytes == 0).
+        let nulls = vec!["NULL"; 32].join(", ");
+        let wide_sql = format!(
+            "VALUES {}",
+            (0..8)
+                .map(|_| format!("({nulls})"))
+                .collect::<Vec<_>>()
+                .join(", ")
+        );
+        let hawdb_sql::SqlStatement::Query(wide_query) = hawdb_sql::prepare_postgres_sql(&wide_sql)
+            .unwrap()
+            .statement
+        else {
+            panic!("expected query");
+        };
+        let SqlQueryBody::Values(wide_exprs) = wide_query.body else {
+            panic!("expected VALUES");
+        };
+        let tiny_mem = ExecutionMemoryConfig {
+            blocking_operator_bytes: NonZeroUsize::new(64).unwrap(),
+            ..Default::default()
+        };
+        let ledger = hawdb_executor::QueryMemoryLedger::new(tiny_mem.query_memory_bytes);
+        let err = execute_values(
+            wide_exprs,
+            &[],
+            &state,
+            RelationalQueryResourceContext::new(
+                RelationalJoinEnumerationConfig::default(),
+                make_limits(1_000, usize::MAX),
+                &tiny_mem,
+                None,
+            )
+            .with_memory_ledger(&ledger),
+            RelationalSqlStageTimings::default(),
+        )
+        .err()
+        .expect("expected wide NULL VALUES budget refusal");
+        assert!(
+            err.to_string().contains("exceeding its 64-byte budget"),
+            "{err}"
+        );
+        assert_eq!(ledger.snapshot().used_bytes, 0);
+        assert_eq!(ledger.snapshot().peak_bytes, 0);
+    }
 }

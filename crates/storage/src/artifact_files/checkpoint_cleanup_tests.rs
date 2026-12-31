@@ -43,11 +43,19 @@ fn reopen_cleanup_removes_only_known_checkpoint_temporary_files() {
             }
         }
     }
+    for generation in [0, 6, 7, 8] {
+        std::fs::write(
+            root.join(format!("append-{generation}.segment.hawdb.payload.tmp")),
+            b"interrupted payload write",
+        )
+        .unwrap();
+    }
     let retained = [
         "manifest.hawdb",
         "manifest.hawdb.tmp",
         "unrelated.hawdb.tmp",
         "checkpoint.invalid.hawdb.tmp",
+        "checkpoint.8.hawdb.payload.tmp",
         "checkpoint.8.hawdb.tmp.backup",
         "wal.7.hawdb",
         "wal.7.hawdb.sync",
@@ -76,6 +84,14 @@ fn reopen_cleanup_removes_only_known_checkpoint_temporary_files() {
                 assert_eq!(std::fs::read(root.join(name)).unwrap(), b"published data");
             }
         }
+    }
+    for generation in [0, 6, 7, 8] {
+        assert!(
+            !root
+                .join(format!("append-{generation}.segment.hawdb.payload.tmp"))
+                .exists(),
+            "append-{generation}.segment.hawdb.payload.tmp"
+        );
     }
     for name in retained {
         assert_eq!(

@@ -1148,34 +1148,192 @@ pub fn visit_bounded_expand_targets(
 }
 
 const TARGET_NODE_CACHE_LIMIT: usize = 1024;
+/// Cap strong-retained target records at one quarter of the active working-memory
+/// budget so traversal and downstream operators retain headroom.
+const TARGET_NODE_CACHE_BUDGET_DIVISOR: usize = 4;
 
-/// Bounded per-operator cache of live expanded target records. Holding only
-/// `Weak<NodeRecord>` retains zero dead payloads and adds no ledger debt while
-/// avoiding repeated `NodeRecord` deep clones when multiple edges hit the same
-/// still-live target node within a single immutable snapshot.
+enum CachedTargetNode {
+    Strong(Arc<NodeRecord>),
+    Weak(Weak<NodeRecord>),
+}
+
+impl CachedTargetNode {
+    fn upgrade(&self) -> Option<Arc<NodeRecord>> {
+        match self {
+            Self::Strong(node) => Some(Arc::clone(node)),
+            Self::Weak(weak) => weak.upgrade(),
+        }
+    }
+}
+
+fn strong_target_entry_bytes(node: &NodeRecord) -> usize {
+    // Charge the record payload, ArcInner refcounts, and a conservative 2x slot
+    // allowance for HashMap control bytes and load-factor slack.
+    node_memory_bytes(node)
+        .saturating_add(2 * std::mem::size_of::<usize>())
+        .saturating_add(std::mem::size_of::<(NodeId, CachedTargetNode)>().saturating_mul(2))
+}
+
+fn strong_target_cache_cap(
+    account: &crate::QueryMemoryAccount,
+    memory_budget_bytes: usize,
+    task_context: Option<&RuntimeTaskContext>,
+) -> usize {
+    let hard_budget = memory_budget_bytes.min(account.budget_bytes().get());
+    let effective_budget = match task_context {
+        Some(task) => {
+            let target = task.working_memory_target(hard_budget as u64);
+            usize::try_from(target)
+                .unwrap_or(hard_budget)
+                .min(hard_budget)
+        }
+        None => hard_budget,
+    };
+    effective_budget / TARGET_NODE_CACHE_BUDGET_DIVISOR
+}
+
+/// Bounded per-operator cache of expanded target records valid within one
+/// immutable `GraphStore` snapshot and one fixed property projection.
+///
+/// Entries are retained strongly under one shared [`crate::QueryMemoryLease`]
+/// only when `TARGET_NODE_CACHE_LIMIT`, the active `QueryMemoryAccount`, and
+/// the elastic `working_memory_target` cap permit reserving the full record
+/// plus map-entry overhead. Whenever memory is tight, elastic pressure lowers
+/// the target, or no account is attached, entries silently degrade to
+/// `Weak<NodeRecord>` so caching never fails a query or leaves unbudgeted
+/// payloads behind.
 #[derive(Default)]
 pub(crate) struct TargetNodeCache {
-    entries: Option<HashMap<NodeId, Weak<NodeRecord>>>,
+    entries: Option<HashMap<NodeId, CachedTargetNode>>,
+    strong_lease: Option<crate::QueryMemoryLease>,
 }
 
 impl TargetNodeCache {
+    fn strong_bytes(&self) -> usize {
+        self.strong_lease
+            .as_ref()
+            .map_or(0, crate::QueryMemoryLease::bytes)
+    }
+
     pub(crate) fn get(&mut self, id: NodeId) -> Option<Arc<NodeRecord>> {
         let map = self.entries.as_mut()?;
-        match map.get(&id).and_then(Weak::upgrade) {
-            Some(node) => Some(node),
-            None => {
-                map.remove(&id);
-                None
+        // Keep expired Weak slots as zero-byte seen-once markers so a second
+        // visit can promote them to Strong while 0-revisit scans avoid ledger
+        // reservations altogether.
+        map.get(&id).and_then(CachedTargetNode::upgrade)
+    }
+
+    fn demote_strong_to_weak(&mut self) {
+        if self.strong_lease.is_none() {
+            return;
+        }
+        if let Some(map) = self.entries.as_mut() {
+            for entry in map.values_mut() {
+                if let CachedTargetNode::Strong(node) = entry {
+                    let weak = Arc::downgrade(node);
+                    *entry = CachedTargetNode::Weak(weak);
+                }
             }
+        }
+        self.strong_lease = None;
+    }
+
+    fn demote_if_over_budget(
+        &mut self,
+        memory: AdjacencyReadMemory<'_>,
+        task_context: Option<&RuntimeTaskContext>,
+    ) {
+        let current_strong = self.strong_bytes();
+        if current_strong == 0 {
+            return;
+        }
+        let Some(account) = memory.account else {
+            self.demote_strong_to_weak();
+            return;
+        };
+        let cap = strong_target_cache_cap(account, memory.budget_bytes, task_context);
+        if current_strong > cap
+            || self
+                .strong_lease
+                .as_ref()
+                .is_some_and(|lease| !lease.belongs_to(account))
+        {
+            self.demote_strong_to_weak();
         }
     }
 
+    #[cfg(test)]
     pub(crate) fn insert(&mut self, node: &Arc<NodeRecord>) {
-        let map = self.entries.get_or_insert_with(HashMap::new);
-        if map.len() >= TARGET_NODE_CACHE_LIMIT && !map.contains_key(&node.id) {
+        self.insert_with_memory(
+            node,
+            AdjacencyReadMemory {
+                budget_bytes: 0,
+                account: None,
+            },
+            None,
+        );
+    }
+
+    pub(crate) fn insert_with_memory(
+        &mut self,
+        node: &Arc<NodeRecord>,
+        memory: AdjacencyReadMemory<'_>,
+        task_context: Option<&RuntimeTaskContext>,
+    ) {
+        let mut seen_before = false;
+        let mut at_cap = false;
+        if let Some(map) = self.entries.as_ref() {
+            match map.get(&node.id) {
+                Some(CachedTargetNode::Strong(_)) => return,
+                Some(CachedTargetNode::Weak(_)) => seen_before = true,
+                None if map.len() >= TARGET_NODE_CACHE_LIMIT => at_cap = true,
+                None => {}
+            }
+        }
+        if at_cap {
+            if self.strong_lease.is_some() && task_context.is_some() {
+                self.demote_if_over_budget(memory, task_context);
+            }
             return;
         }
-        map.insert(node.id, Arc::downgrade(node));
+        let mut new_entry = CachedTargetNode::Weak(Arc::downgrade(node));
+        if seen_before {
+            if let Some(account) = memory.account {
+                let cap = strong_target_cache_cap(account, memory.budget_bytes, task_context);
+                if self.strong_bytes() > cap
+                    || self
+                        .strong_lease
+                        .as_ref()
+                        .is_some_and(|lease| !lease.belongs_to(account))
+                {
+                    self.demote_strong_to_weak();
+                }
+                let entry_bytes = strong_target_entry_bytes(node.as_ref());
+                // Keep at least `entry_bytes` of free headroom for the next read.
+                if self.strong_bytes().saturating_add(entry_bytes) <= cap
+                    && account.available_bytes() >= entry_bytes.saturating_mul(2)
+                {
+                    let reserved = match self.strong_lease.as_mut() {
+                        Some(lease) => lease.grow(entry_bytes).is_ok(),
+                        None => match account.reserve(entry_bytes) {
+                            Ok(lease) => {
+                                self.strong_lease = Some(lease);
+                                true
+                            }
+                            Err(_) => false,
+                        },
+                    };
+                    if reserved {
+                        new_entry = CachedTargetNode::Strong(Arc::clone(node));
+                    }
+                }
+            }
+        } else if self.strong_lease.is_some() && task_context.is_some() {
+            self.demote_if_over_budget(memory, task_context);
+        }
+        self.entries
+            .get_or_insert_with(HashMap::new)
+            .insert(node.id, new_entry);
     }
 }
 
@@ -1190,6 +1348,7 @@ pub(crate) fn visit_bounded_expand_target_arcs_projected(
 ) -> Result<ScanControl> {
     let mut resolved = ResolvedBoundedExpandSpec::typed(spec, None);
     resolved.target_properties = target_properties;
+    target_cache.demote_if_over_budget(memory, task_context);
     visit_bounded_expand_inner(
         store,
         resolved,
@@ -1495,7 +1654,7 @@ fn visit_bounded_expand_inner(
                         TargetOutput::Owned(consumer) => consumer(node, depth, rels),
                         TargetOutput::Shared(cache, consumer) => {
                             let arc = Arc::new(node);
-                            cache.insert(&arc);
+                            cache.insert_with_memory(&arc, memory, task_context);
                             consumer(arc, depth)
                         }
                     }
@@ -2866,10 +3025,11 @@ mod target_node_cache_tests {
         assert!(Arc::ptr_eq(&hit, &node));
         drop((hit, node));
         assert!(cache.get(NodeId(1)).is_none());
+        // Expired Weak slot stays as a zero-byte seen-once marker.
         assert!(cache
             .entries
             .as_ref()
-            .is_some_and(|map| !map.contains_key(&NodeId(1))));
+            .is_some_and(|map| matches!(map.get(&NodeId(1)), Some(CachedTargetNode::Weak(_)))));
 
         let mut kept = Vec::with_capacity(TARGET_NODE_CACHE_LIMIT + 1);
         for id in 0..(TARGET_NODE_CACHE_LIMIT as u64 + 1) {
@@ -2882,6 +3042,145 @@ mod target_node_cache_tests {
             Some(TARGET_NODE_CACHE_LIMIT)
         );
         assert!(cache.get(NodeId(TARGET_NODE_CACHE_LIMIT as u64)).is_none());
+    }
+
+    #[derive(Debug)]
+    struct DynamicTarget(std::sync::atomic::AtomicU64);
+
+    impl hawdb_core::RuntimeMemoryTarget for DynamicTarget {
+        fn target_bytes(&self, hard_limit: u64) -> u64 {
+            self.0
+                .load(std::sync::atomic::Ordering::Relaxed)
+                .min(hard_limit)
+        }
+    }
+
+    #[test]
+    fn target_node_cache_retains_strong_within_budget_and_degrades_to_weak() {
+        let budget = std::num::NonZeroUsize::new(64 * 1024).unwrap();
+        let ledger = crate::QueryMemoryLedger::new(budget);
+        let account = ledger.account(
+            crate::QueryMemoryClass::BlockingState,
+            "target-cache",
+            budget,
+        );
+        let soft_target = Arc::new(DynamicTarget(std::sync::atomic::AtomicU64::new(64 * 1024)));
+        let task_context = RuntimeTaskContext::default().with_memory_target(soft_target.clone());
+        let memory = AdjacencyReadMemory {
+            budget_bytes: budget.get(),
+            account: Some(&account),
+        };
+
+        // (a) First visit stays Weak with zero ledger reservation; second visit
+        // promotes to Strong and survives caller drop without re-read.
+        let mut cache = TargetNodeCache::default();
+        let node_first = Arc::new(sample_node(7));
+        cache.insert_with_memory(&node_first, memory, Some(&task_context));
+        assert_eq!(cache.strong_bytes(), 0);
+        assert_eq!(ledger.snapshot().used_bytes, 0);
+        drop(node_first);
+        assert!(cache.get(NodeId(7)).is_none());
+
+        let node = Arc::new(sample_node(7));
+        let ptr = Arc::as_ptr(&node);
+        cache.insert_with_memory(&node, memory, Some(&task_context));
+        drop(node);
+        assert!(cache.strong_bytes() > 0);
+        assert_eq!(ledger.snapshot().used_bytes, cache.strong_bytes());
+        let hit = cache
+            .get(NodeId(7))
+            .expect("promoted strong entry must survive caller drop");
+        assert_eq!(Arc::as_ptr(&hit), ptr);
+        drop(hit);
+
+        // (b) Lowering elastic working_memory_target silently demotes strong -> Weak.
+        soft_target
+            .0
+            .store(128, std::sync::atomic::Ordering::Relaxed);
+        cache.demote_if_over_budget(memory, Some(&task_context));
+        assert_eq!(cache.strong_bytes(), 0);
+        assert_eq!(ledger.snapshot().used_bytes, 0);
+        assert!(cache.get(NodeId(7)).is_none());
+
+        // Tight budget rejects second-visit promotion silently and stays Weak.
+        let tight = std::num::NonZeroUsize::new(64).unwrap();
+        let tight_ledger = crate::QueryMemoryLedger::new(tight);
+        let tight_account = tight_ledger.account(
+            crate::QueryMemoryClass::BlockingState,
+            "target-cache-tight",
+            tight,
+        );
+        let tight_memory = AdjacencyReadMemory {
+            budget_bytes: tight.get(),
+            account: Some(&tight_account),
+        };
+        let node2 = Arc::new(sample_node(8));
+        cache.insert_with_memory(&node2, tight_memory, None);
+        drop(node2);
+        let node2_revisit = Arc::new(sample_node(8));
+        cache.insert_with_memory(&node2_revisit, tight_memory, None);
+        assert_eq!(cache.strong_bytes(), 0);
+        assert_eq!(tight_ledger.snapshot().used_bytes, 0);
+        assert!(cache.get(NodeId(8)).is_some());
+        drop(node2_revisit);
+        assert!(cache.get(NodeId(8)).is_none());
+
+        // (c) Dropping populated cache releases all strong reservations back to 0.
+        soft_target
+            .0
+            .store(64 * 1024, std::sync::atomic::Ordering::Relaxed);
+        for id in 10..20 {
+            let first = Arc::new(sample_node(id));
+            cache.insert_with_memory(&first, memory, Some(&task_context));
+            drop(first);
+            let second = Arc::new(sample_node(id));
+            cache.insert_with_memory(&second, memory, Some(&task_context));
+        }
+        assert!(ledger.snapshot().used_bytes > 0);
+        assert_eq!(ledger.snapshot().used_bytes, cache.strong_bytes());
+        drop(cache);
+        assert_eq!(ledger.snapshot().used_bytes, 0);
+
+        // (d) Full-cache boundary refuses entries past TARGET_NODE_CACHE_LIMIT and
+        // still demotes strong entries when elastic soft target drops at capacity.
+        let big = std::num::NonZeroUsize::new(16 * 1024 * 1024).unwrap();
+        let big_ledger = crate::QueryMemoryLedger::new(big);
+        let big_account = big_ledger.account(
+            crate::QueryMemoryClass::BlockingState,
+            "target-cache-cap",
+            big,
+        );
+        let big_soft = Arc::new(DynamicTarget(std::sync::atomic::AtomicU64::new(
+            16 * 1024 * 1024,
+        )));
+        let big_ctx = RuntimeTaskContext::default().with_memory_target(big_soft.clone());
+        let big_memory = AdjacencyReadMemory {
+            budget_bytes: big.get(),
+            account: Some(&big_account),
+        };
+        let mut capped = TargetNodeCache::default();
+        for id in 0..(TARGET_NODE_CACHE_LIMIT as u64 + 5) {
+            let arc = Arc::new(sample_node(id));
+            capped.insert_with_memory(&arc, big_memory, Some(&big_ctx));
+        }
+        assert_eq!(
+            capped.entries.as_ref().map(HashMap::len),
+            Some(TARGET_NODE_CACHE_LIMIT)
+        );
+        assert!(capped.get(NodeId(TARGET_NODE_CACHE_LIMIT as u64)).is_none());
+        // Promote node 0 on revisit, then lower soft target and hit full-cap early return.
+        let revisit0 = Arc::new(sample_node(0));
+        capped.insert_with_memory(&revisit0, big_memory, Some(&big_ctx));
+        drop(revisit0);
+        assert!(capped.strong_bytes() > 0);
+        assert_eq!(big_ledger.snapshot().used_bytes, capped.strong_bytes());
+        big_soft.0.store(128, std::sync::atomic::Ordering::Relaxed);
+        let extra = Arc::new(sample_node(TARGET_NODE_CACHE_LIMIT as u64 + 10));
+        capped.insert_with_memory(&extra, big_memory, Some(&big_ctx));
+        assert_eq!(capped.strong_bytes(), 0);
+        assert_eq!(big_ledger.snapshot().used_bytes, 0);
+        drop(capped);
+        assert_eq!(big_ledger.snapshot().used_bytes, 0);
     }
 
     #[test]

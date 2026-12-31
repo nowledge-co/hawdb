@@ -664,6 +664,7 @@ fn table_root_column_count_must_match_every_demand_loaded_page() {
         page_count: 1,
         lower_bound: vec![1],
         upper_bound: vec![2],
+        dir_root: None,
     };
     assert!(matches!(
         validate_table_column_count(&table, &page),
@@ -1395,4 +1396,217 @@ fn controlled_point_with_wide_table_bounds_denies_without_cloning_root_metadata(
     }
     drop(reader);
     fs::remove_dir_all(directory).unwrap();
+}
+
+#[test]
+fn ordinary_overlay_point_moves_resolved_row_without_deep_clone() {
+    let fixture = DemandFixture::new("overlay-point-move-no-clone");
+    let text_val = "x".repeat(128 * 1024);
+    let raw_val = vec![0xabu8; 128 * 1024];
+    let make_point = || RelationalRowPageOverlayPoint {
+        table: "documents",
+        primary_key: RelationalKey(vec![RelationalValue::Text("pk-move".to_string())]),
+        overflow_root: None,
+        value: RelationalRowPageProjectedOverlayValue::Present {
+            fields: vec![
+                RelationalProjectedField {
+                    ordinal: 1,
+                    value: RelationalValue::Text(text_val.clone()),
+                },
+                RelationalProjectedField {
+                    ordinal: 2,
+                    value: RelationalValue::Bytea(raw_val.clone()),
+                },
+            ]
+            .into_boxed_slice(),
+            binds_overlay_overflow: false,
+        },
+    };
+    let point = make_point();
+    let expected_pk = point.primary_key.clone();
+    let mut budget = RelationalHydrationBudget::default();
+    let observation = crate::test_allocator::AllocationObservation::start();
+    let (row, report) = fixture
+        .reader
+        .point_projected_overlay(
+            point,
+            RelationalRowPageDemandReadLimits::default(),
+            &mut budget,
+            &RuntimeTaskContext::default(),
+            None,
+        )
+        .unwrap();
+    let large_allocs = observation.finish();
+    assert_eq!(
+        large_allocs, 0,
+        "ordinary point_projected_overlay must move the resolved row without cloning >64 KiB columns"
+    );
+    let row = row.expect("present overlay row must be returned");
+    assert_eq!(row.primary_key, expected_pk);
+    assert_eq!(row.fields.len(), 2);
+    assert_eq!(row.fields[0].value, RelationalValue::Text(text_val));
+    assert_eq!(row.fields[1].value, RelationalValue::Bytea(raw_val));
+    assert_eq!(report.rows_decoded, 1);
+    assert_eq!(report.rows_emitted, 1);
+    assert_eq!(report.owned_rows_emitted, 1);
+
+    // Deleted tombstone returns None cleanly without cloning.
+    let mut del_budget = RelationalHydrationBudget::default();
+    let (deleted, del_report) = fixture
+        .reader
+        .point_projected_overlay(
+            RelationalRowPageOverlayPoint {
+                table: "documents",
+                primary_key: expected_pk,
+                overflow_root: None,
+                value: RelationalRowPageProjectedOverlayValue::Deleted,
+            },
+            RelationalRowPageDemandReadLimits::default(),
+            &mut del_budget,
+            &RuntimeTaskContext::default(),
+            None,
+        )
+        .unwrap();
+    assert!(deleted.is_none());
+    assert_eq!(del_report.rows_decoded, 0);
+    assert_eq!(del_report.rows_emitted, 0);
+}
+
+#[test]
+fn borrowed_overlay_and_multi_point_reads_skip_unnecessary_key_clones() {
+    let fixture = DemandFixture::new("borrowed-point-keys-demand");
+    let task = RuntimeTaskContext::default();
+    let limits = RelationalRowPageDemandReadLimits::default();
+    let large_pk = RelationalKey(vec![RelationalValue::Text("k".repeat(72 * 1024))]);
+    let large_col = "v".repeat(128 * 1024);
+
+    // Deleted tombstone borrows the key without cloning it.
+    let mut del_budget = RelationalHydrationBudget::default();
+    let observation = crate::test_allocator::AllocationObservation::start();
+    let (deleted, del_report) = fixture
+        .reader
+        .point_projected_overlay_borrowed(
+            RelationalRowPageOverlayPointRef {
+                table: "documents",
+                primary_key: &large_pk,
+                value: RelationalRowPageProjectedOverlayValue::Deleted,
+                overflow_root: None,
+            },
+            limits,
+            &mut del_budget,
+            &task,
+            None,
+        )
+        .unwrap();
+    let del_large_allocs = observation.finish();
+    assert!(deleted.is_none());
+    assert_eq!(del_report.rows_decoded, 0);
+    assert_eq!(del_large_allocs, 0);
+
+    // Missing-table error returns before cloning the borrowed key.
+    let mut err_budget = RelationalHydrationBudget::default();
+    let observation = crate::test_allocator::AllocationObservation::start();
+    let err = fixture
+        .reader
+        .point_projected_overlay_borrowed(
+            RelationalRowPageOverlayPointRef {
+                table: "missing-table",
+                primary_key: &large_pk,
+                value: RelationalRowPageProjectedOverlayValue::Present {
+                    fields: vec![RelationalProjectedField {
+                        ordinal: 1,
+                        value: RelationalValue::Text("x".to_string()),
+                    }]
+                    .into_boxed_slice(),
+                    binds_overlay_overflow: false,
+                },
+                overflow_root: None,
+            },
+            limits,
+            &mut err_budget,
+            &task,
+            None,
+        )
+        .unwrap_err();
+    let err_large_allocs = observation.finish();
+    assert!(matches!(
+        err,
+        RelationalRowPageDemandReadError::MissingTable(_)
+    ));
+    assert_eq!(err_large_allocs, 0);
+
+    // Present overlay row clones only the primary key (not the >64 KiB column).
+    let present_value = RelationalRowPageProjectedOverlayValue::Present {
+        fields: vec![RelationalProjectedField {
+            ordinal: 1,
+            value: RelationalValue::Text(large_col.clone()),
+        }]
+        .into_boxed_slice(),
+        binds_overlay_overflow: false,
+    };
+    let mut present_budget = RelationalHydrationBudget::default();
+    let observation = crate::test_allocator::AllocationObservation::start();
+    let (row, present_report) = fixture
+        .reader
+        .point_projected_overlay_borrowed(
+            RelationalRowPageOverlayPointRef {
+                table: "documents",
+                primary_key: &large_pk,
+                value: present_value,
+                overflow_root: None,
+            },
+            limits,
+            &mut present_budget,
+            &task,
+            None,
+        )
+        .unwrap();
+    let present_large_allocs = observation.finish();
+    let row = row.expect("present overlay row");
+    assert_eq!(row.primary_key, large_pk);
+    assert_eq!(row.fields[0].value, RelationalValue::Text(large_col));
+    assert_eq!(present_report.rows_emitted, 1);
+    assert_eq!(present_large_allocs, 1);
+
+    // points_projected_fields_borrowed matches owned wrapper across hits,
+    // misses, duplicates, and out-of-range keys.
+    let owned_keys = vec![key(99), key(2), key(0), key(1), key(2), key(1), key(500)];
+    let borrowed_keys: Vec<&RelationalKey> = owned_keys.iter().collect();
+    let fields = RelationalRowPageProjectedFields {
+        requested_fields: &[1],
+        hydration_fields: &[1],
+    };
+    let mut owned_budget = RelationalHydrationBudget::default();
+    let (owned_rows, owned_report) = fixture
+        .reader
+        .points_projected_fields(
+            "documents",
+            &owned_keys,
+            fields,
+            limits,
+            &mut owned_budget,
+            &task,
+        )
+        .unwrap();
+    let mut borrowed_budget = RelationalHydrationBudget::default();
+    let (borrowed_rows, borrowed_report) = fixture
+        .reader
+        .points_projected_fields_borrowed(
+            "documents",
+            &borrowed_keys,
+            fields,
+            limits,
+            &mut borrowed_budget,
+            &task,
+        )
+        .unwrap();
+    assert_eq!(borrowed_rows, owned_rows);
+    assert_eq!(borrowed_report.rows_emitted, owned_report.rows_emitted);
+    assert_eq!(borrowed_report.pages_read, owned_report.pages_read);
+    assert_eq!(
+        borrowed_rows.keys().collect::<Vec<_>>(),
+        owned_rows.keys().collect::<Vec<_>>()
+    );
+    assert_eq!(borrowed_rows.len(), 2);
+    fixture.remove();
 }

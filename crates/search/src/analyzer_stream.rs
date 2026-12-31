@@ -322,8 +322,9 @@ pub(crate) fn visit_raw_words<'a>(
 }
 
 /// Reserve bounded word, output and transient Snowball buffers before scanning.
-/// The raw cap is twice the final bound. Allow growth for UTF-8 expansion
-/// and the temporary character vector while its allocation is replaced.
+/// The raw cap is 3x the final bound for Indic legacy chillu sequences and 2x
+/// for other languages. Allow growth for UTF-8 expansion and the temporary
+/// character vector while its allocation is replaced.
 fn visit_language_chunks(
     analyzer: &SearchAnalyzerLexicon,
     language: crate::SearchLanguage,
@@ -332,11 +333,12 @@ fn visit_language_chunks(
     mut emit: impl FnMut(usize, std::ops::Range<usize>, Term) -> Result<()>,
 ) -> Result<u64> {
     use hawdb_core::text_analysis::{TokenScanner, MAX_TOKEN_BYTES};
+    let raw_cap_factor = if language.is_indic() { 3 } else { 2 };
     let _scratch = control
         .memory
         .map(|m| {
             m.input()
-                .reserve(2 * MAX_TOKEN_BYTES * (4 + 3 * size_of::<char>()))
+                .reserve(raw_cap_factor * MAX_TOKEN_BYTES * (4 + 3 * size_of::<char>()))
         })
         .transpose()?;
     let mut scanner = TokenScanner::new(Some(language), true, control.query)

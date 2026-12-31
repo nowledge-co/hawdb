@@ -1753,6 +1753,38 @@ fn estimate_template_bytes(kind: &MutationTemplateKind) -> usize {
             ExprKind::Like { left, pattern, .. } => {
                 expr_bytes(left).saturating_add(expr_bytes(pattern))
             }
+            ExprKind::Window {
+                arguments, window, ..
+            } => arguments
+                .capacity()
+                .saturating_mul(std::mem::size_of::<Expr>())
+                .saturating_add(
+                    arguments
+                        .iter()
+                        .fold(0usize, |acc, arg| acc.saturating_add(expr_bytes(arg))),
+                )
+                .saturating_add(std::mem::size_of::<hawdb_sql::SqlWindowSpec>())
+                .saturating_add(
+                    window
+                        .partition_by
+                        .capacity()
+                        .saturating_mul(std::mem::size_of::<Expr>()),
+                )
+                .saturating_add(
+                    window
+                        .partition_by
+                        .iter()
+                        .fold(0usize, |acc, expr| acc.saturating_add(expr_bytes(expr))),
+                )
+                .saturating_add(
+                    window
+                        .order_by
+                        .capacity()
+                        .saturating_mul(std::mem::size_of::<hawdb_sql::SqlOrderItem>()),
+                )
+                .saturating_add(window.order_by.iter().fold(0usize, |acc, item| {
+                    acc.saturating_add(expr_bytes(&item.expression))
+                })),
         };
         base.saturating_add(extra)
     }

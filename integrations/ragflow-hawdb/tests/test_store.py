@@ -1458,15 +1458,22 @@ def lock_file_text(store):
 
 @contextlib.contextmanager
 def drops_stopping_after_the_rename(monkeypatch, *, delete_manifest=False):
-    # Makes a drop stop after it renamed the database, as a process killed
-    # while it deletes the files would, optionally after deleting one.
-    def rmtree_partly(path, *args, **kwargs):
-        if delete_manifest:
-            os.remove(os.path.join(path, "manifest.hawdb"))
+    # Stop on either side of the durable manifest removal.
+    def stop(*args, **kwargs):
         raise OSError("injected failure while deleting")
 
     with monkeypatch.context() as patch:
-        patch.setattr(shutil, "rmtree", rmtree_partly)
+        if delete_manifest:
+            patch.setattr(shutil, "rmtree", stop)
+        else:
+            unlink = os.unlink
+
+            def before_manifest(path, *args, **kwargs):
+                if os.path.isabs(path) and os.path.basename(path) == "manifest.hawdb":
+                    stop()
+                return unlink(path, *args, **kwargs)
+
+            patch.setattr(os, "unlink", before_manifest)
         yield
 
 
@@ -1620,8 +1627,8 @@ def test_a_drop_whose_directory_sync_fails_keeps_its_record(store, monkeypatch):
         nonlocal directory_syncs
         if stat.S_ISDIR(os.fstat(fd).st_mode):
             directory_syncs += 1
-            # The barrier after the deletion. The one after the rename stands.
-            if directory_syncs >= 2:
+            # Fail after deletion, following the rename and manifest barriers.
+            if directory_syncs >= 3:
                 raise OSError(errno.EIO, "injected directory sync failure")
         real_fsync(fd)
 
@@ -1910,12 +1917,12 @@ def test_stores_on_one_path_serve_concurrent_threads(tmp_path):
     assert hub["description"].count(GRAPH_FIELD_SEP) == 5
 
 
-# Holds a database the way another RAGFlow process does: a process that has
-# run a statement on a HawDB database holds it until it closes it.
+# Direct handles bypass the store lifecycle lock. The first statement acquires
+# a shared lease for a reader or an exclusive lease for a writer.
 HOLDER = """
 import sys
 import hawdb
-database = hawdb.open(sys.argv[1], read_only=True)
+database = hawdb.open(sys.argv[1], read_only={read_only})
 database.execute("MATCH (n:Entity) RETURN count(n) AS entities").fetchall()
 print("holding", flush=True)
 sys.stdin.read()
@@ -1960,8 +1967,8 @@ def in_another_process(script, path):
         holder.stdout.close()
 
 
-def held(path):
-    return in_another_process(HOLDER, path)
+def held(path, *, read_only=True):
+    return in_another_process(HOLDER.format(read_only=read_only), path)
 
 
 # Opens a database with hawdb.open, as a program that uses no store does, and
@@ -2002,11 +2009,25 @@ def files_under(path):
     )
 
 
-def test_a_call_gives_up_on_a_database_another_process_holds(tmp_path):
+def test_store_read_shares_a_reader_but_write_times_out(tmp_path):
     store = HawDBGraphStore(tmp_path / "kb", busy_timeout=0.3)
     store.merge_subgraph(subgraph("doc1", ["A"]))
 
     with held(store.path):
+        assert set(store.get_graph().nodes) == {"A"}
+        start = time.monotonic()
+        with pytest.raises(StoreBusyError):
+            store.merge_subgraph(subgraph("doc2", ["B"]))
+        assert time.monotonic() - start >= 0.3
+
+    assert store.document_ids() == ["doc1"]
+
+
+def test_a_call_gives_up_on_a_database_another_process_holds(tmp_path):
+    store = HawDBGraphStore(tmp_path / "kb", busy_timeout=0.3)
+    store.merge_subgraph(subgraph("doc1", ["A"]))
+
+    with held(store.path, read_only=False):
         start = time.monotonic()
         with pytest.raises(StoreBusyError):
             store.get_graph()
@@ -2032,6 +2053,80 @@ def test_a_call_proceeds_once_the_other_process_closes_the_database(tmp_path):
 
     assert waited >= 0.4
     assert store.document_ids() == ["doc1", "doc2"]
+
+
+@pytest.mark.skipif(os.name == "nt", reason="no directory sync on Windows")
+def test_drop_retries_manifest_barrier_before_recursive_deletion(tmp_path, monkeypatch):
+    store = HawDBGraphStore(tmp_path / "kb")
+    store.merge_subgraph(subgraph("doc1", ["A"]))
+    sync = store_module._sync_directory
+    barriers = []
+
+    def fail_first_barrier(directory):
+        if directory in renamed_by_drops(store):
+            assert not (Path(directory) / "manifest.hawdb").exists()
+            assert (Path(directory) / "branches" / "catalog.hawdb").is_file()
+            barriers.append(directory)
+            if len(barriers) == 1:
+                raise OSError(errno.EIO, "injected manifest barrier failure")
+        sync(directory)
+
+    monkeypatch.setattr(store_module, "_sync_directory", fail_first_barrier)
+    with pytest.raises(OSError, match="injected manifest"):
+        store.drop()
+    assert json.loads(lock_file_text(store))["renamed_to"] == Path(barriers[0]).name
+    store.drop()
+    assert barriers == [barriers[0]] * 2
+    assert os.listdir(tmp_path) == []
+
+
+def test_resumed_drop_with_manifest_but_no_catalog(tmp_path, monkeypatch):
+    store = HawDBGraphStore(tmp_path / "kb", busy_timeout=0.3)
+    store.merge_subgraph(subgraph("doc1", ["A"]))
+    with (
+        drops_stopping_after_the_rename(monkeypatch),
+        pytest.raises(OSError, match="injected"),
+    ):
+        store.drop()
+
+    [retired] = map(Path, renamed_by_drops(store))
+    # Older drops could remove the catalog before the root manifest.
+    (retired / "branches" / "catalog.hawdb").unlink()
+    assert (retired / "manifest.hawdb").is_file()
+    store.drop()
+    store.drop()
+    assert os.listdir(tmp_path) == []
+
+
+@pytest.mark.parametrize("remove_catalog", [False, True])
+def test_resumed_drop_waits_for_a_reader_of_the_retired_directory(
+    tmp_path, monkeypatch, remove_catalog
+):
+    store = HawDBGraphStore(tmp_path / "kb", busy_timeout=0.3)
+    store.merge_subgraph(subgraph("doc1", ["A"]))
+    store_module._SCHEMA_READY.discard(store.path)
+    monkeypatch.setattr(
+        store_module, "_ensure_schema", lambda _: pytest.fail("drop ran DDL")
+    )
+    with (
+        drops_stopping_after_the_rename(monkeypatch),
+        pytest.raises(OSError, match="injected"),
+    ):
+        store.drop()
+
+    [retired] = renamed_by_drops(store)
+    record = lock_file_text(store)
+    with held(retired):
+        if remove_catalog:
+            (Path(retired) / "branches" / "catalog.hawdb").unlink()
+        before = files_under(tmp_path)
+        with pytest.raises(StoreBusyError):
+            store.drop()
+        assert files_under(tmp_path) == before
+        assert lock_file_text(store) == record
+
+    store.drop()
+    assert os.listdir(tmp_path) == []
 
 
 def test_drop_waits_for_another_process_to_close_the_database(tmp_path):
@@ -2096,21 +2191,31 @@ def test_drop_renames_and_deletes_the_database_while_it_holds_it(tmp_path, monke
         seen.append(grab(source))
         seen.append(grab(target))
 
+    unlink = os.unlink
+
+    def unlink_while_others_try(path, *args, **kwargs):
+        if os.path.isabs(path) and os.path.basename(path) == "manifest.hawdb":
+            seen.append(grab(os.path.dirname(path)))
+        return unlink(path, *args, **kwargs)
+
     def delete_while_others_try(target, *args, **kwargs):
-        # And once more at the new name when the drop starts deleting it.
+        # By recursive deletion the manifest must already be gone.
+        assert not (Path(target) / "manifest.hawdb").exists()
         seen.append(grab(target))
         rmtree(target, *args, **kwargs)
 
     with monkeypatch.context() as patch:
         patch.setattr(os, "rename", rename_while_others_try)
+        patch.setattr(os, "unlink", unlink_while_others_try)
         patch.setattr(shutil, "rmtree", delete_while_others_try)
         store.drop()
 
-    assert len(seen) == 4, seen
+    assert len(seen) == 5, seen
     assert seen[0].startswith("refused: branch is busy"), seen
     assert seen[1].startswith("refused:") and "does not exist" in seen[1], seen
     assert seen[2].startswith("refused: branch is busy"), seen
     assert seen[3].startswith("refused: branch is busy"), seen
+    assert seen[4].startswith("refused:") and "manifest" in seen[4], seen
     # The handle opened before the drop finds no database to take.
     with pytest.raises(HawDBError, match="No such file or directory"):
         early.execute("MATCH (n:Entity) RETURN count(n) AS entities").fetchall()

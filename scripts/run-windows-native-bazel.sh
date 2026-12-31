@@ -136,6 +136,7 @@ case "$shard" in
     rust_case serializable-transactions "$root" facade_all positive 1 ::serializable::
     ;;
   storage)
+    rust_case store-path-identity "$storage" storage_all 1 1 artifact_files::tests::windows_store_id_preserves_native_names_and_utf8_compatibility --exact
     rust_case wal-default-recovery "$storage" storage_all positive 1 recovery_995
     rust_case wal-tail-facade "$root" facade_all positive 1 api::tests::storage_recovery::wal_tail::
     rust_case descriptor-capacity "$storage" storage_all positive 1 file_descriptors::tests::

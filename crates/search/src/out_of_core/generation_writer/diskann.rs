@@ -151,6 +151,9 @@ impl DiskAnnArtifactBuilder {
         config.max_working_bytes = config
             .max_working_bytes
             .min(input.options.rabitq_build_memory_bytes.get());
+        config.max_build_threads = config
+            .max_build_threads
+            .min(input.task_context.admitted_parallelism());
         if input.options.vector_quantization
             == crate::out_of_core::SearchVectorQuantizationMode::Float16DiskAnnRaBitQ
         {

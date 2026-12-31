@@ -32,6 +32,10 @@ pub fn expression_name(expression: &SqlExpression) -> String {
             kind: ExprKind::Function { name, .. },
             ..
         } => name.clone(),
+        Expr {
+            kind: ExprKind::Window { function, .. },
+            ..
+        } => function.as_str().to_owned(),
         _ => "expression".to_owned(),
     }
 }

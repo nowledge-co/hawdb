@@ -28,6 +28,7 @@ use std::mem::size_of;
 struct SourceFile {
     file: File,
     length: u64,
+    has_io_task: std::sync::atomic::AtomicBool,
     io_task: std::sync::Mutex<Option<RuntimeTaskContext>>,
     _memory: QueryMemoryLease,
 }
@@ -74,9 +75,11 @@ impl HeldSpool {
                 "search generation spool length changed: expected {expected}, got {actual}"
             )));
         }
+        let has_io_task = io_task.is_some();
         Ok(Self(Shared::new(SourceFile {
             file,
             length: expected,
+            has_io_task: std::sync::atomic::AtomicBool::new(has_io_task),
             io_task: std::sync::Mutex::new(io_task),
             _memory: charge,
         })))
@@ -93,11 +96,15 @@ impl HeldSpool {
             .io_task
             .lock()
             .unwrap_or_else(|error| error.into_inner()) = Some(task.clone());
+        self.0.has_io_task.store(true, Ordering::Release);
     }
 }
 
 impl SourceFile {
     fn io(&self) -> Result<Option<Box<dyn hawdb_core::RuntimeIoWavePermit>>> {
+        if !self.has_io_task.load(Ordering::Acquire) {
+            return Ok(None);
+        }
         let task = self
             .io_task
             .lock()
@@ -129,7 +136,7 @@ pub(in super::super) struct SpoolRecord {
     pub(in super::super) encoded_bytes: u64,
     checksum: u64,
     body_offset: u64,
-    body_bytes: u64,
+    pub(in super::super) body_bytes: u64,
     body_is_raw: bool,
     digest_bytes: u64,
     digest_checksum: u64,
@@ -700,14 +707,15 @@ impl SpoolCursor {
 }
 
 impl SpoolSource<'_> {
-    pub(in super::super) fn range_cursor(
+    pub(in super::super) fn range_cursor_with_memory(
         &self,
         start: u64,
         end: u64,
         documents: usize,
+        memory: &BuildMemory,
         task: &RuntimeTaskContext,
     ) -> Result<SpoolCursor> {
-        let mut cursor = self.cursor(task)?;
+        let mut cursor = self.cursor_with_memory(memory, task)?;
         if start < SPOOL_HEADER.len() as u64 || end < start || end > cursor.length {
             return Err(HawDBError::Storage("invalid initial spool range".into()));
         }
@@ -718,21 +726,29 @@ impl SpoolSource<'_> {
     }
 
     pub(in super::super) fn cursor(&self, task: &RuntimeTaskContext) -> Result<SpoolCursor> {
+        self.cursor_with_memory(&self.memory, task)
+    }
+
+    pub(in super::super) fn cursor_with_memory(
+        &self,
+        memory: &BuildMemory,
+        task: &RuntimeTaskContext,
+    ) -> Result<SpoolCursor> {
         checkpoint(task)?;
-        let cursor_memory = self.memory.spool.reserve(size_of::<SpoolCursor>())?;
+        let cursor_memory = memory.spool.reserve(size_of::<SpoolCursor>())?;
         let source = match &self.held {
             Some(held) => held.0.clone(),
             None => {
-                let shared_memory = self
-                    .memory
+                let shared_memory = memory
                     .spool
                     .reserve(size_of::<SourceFile>() + 2 * size_of::<usize>())?;
-                let file = super::super::io::GenerationIo::new(&self.memory, task)
+                let file = super::super::io::GenerationIo::new(memory, task)
                     .native(&[self.path], || File::open(self.path))??;
                 let length = file.metadata()?.len();
                 Shared::new(SourceFile {
                     file,
                     length,
+                    has_io_task: std::sync::atomic::AtomicBool::new(false),
                     io_task: std::sync::Mutex::new(None),
                     _memory: shared_memory,
                 })
@@ -759,7 +775,7 @@ impl SpoolSource<'_> {
             max_record_bytes: self.max_record_bytes,
             max_metadata_fields: self.max_metadata_fields,
             previous: None,
-            memory: self.memory.clone(),
+            memory: memory.clone(),
             task: task.clone(),
             _memory: cursor_memory,
         })

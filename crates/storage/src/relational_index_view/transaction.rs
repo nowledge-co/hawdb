@@ -870,6 +870,36 @@ impl RelationalTransactionIndexView {
         report.stopped_early |= merge.stopped_early;
         Ok(report)
     }
+    pub(super) fn visit_exact_primary_keys_admitted(
+        &self,
+        table: &str,
+        index: &str,
+        key: &RelationalKey,
+        limits: RelationalIndexReadLimits,
+        visit: &mut dyn FnMut(&RelationalKey) -> bool,
+        outer_admission: IndexReadAdmission<'_>,
+    ) -> Result<RelationalIndexReadViewReport, RelationalIndexShadowError> {
+        let attempt = self
+            .read_ledger
+            .begin_native_read()
+            .map_err(relational_read_error)?;
+        let limits = intersect_read_limits(limits, attempt.limits());
+        let observer = PairedIndexReadAdmission {
+            local: IndexReadAdmission::new(&attempt),
+            outer: outer_admission,
+        };
+        let result = self
+            .visit_with_overlay(
+                table,
+                index,
+                RelationalIndexReadSelector::Prefix(key),
+                limits,
+                visit,
+                IndexReadAdmission::new(&observer),
+            )
+            .map(|report| ((), report));
+        attempt.finish(result).map(|(_, report)| report)
+    }
 }
 
 impl RelationalConstraintIndex for RelationalTransactionIndexView {

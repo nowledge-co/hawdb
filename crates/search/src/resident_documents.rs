@@ -17,7 +17,14 @@
 use crate::SearchDocument;
 use hawdb_storage::cow::{CowPageWeight, CowSegmentedMap};
 use std::collections::BTreeMap;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
+
+static NEXT_RESIDENT_DOCUMENTS_STATE_ID: AtomicU64 = AtomicU64::new(1);
+
+fn next_resident_documents_state_id() -> u64 {
+    NEXT_RESIDENT_DOCUMENTS_STATE_ID.fetch_add(1, Ordering::Relaxed)
+}
 
 pub(crate) trait DocumentView {
     fn len(&self) -> usize;
@@ -132,14 +139,35 @@ impl CowPageWeight for SharedDocument {
     }
 }
 
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone)]
 pub(crate) struct ResidentDocuments {
     pages: CowSegmentedMap<String, SharedDocument>,
     // Keep the sum wide so removing a value recovers from a saturated bound.
     retained_bytes: u128,
+    /// Globally unique per-state identity allocated on creation and rotated on
+    /// every mutation; immutable `Clone` (used by `read_snapshot`) preserves it.
+    state_id: u64,
+}
+
+impl Default for ResidentDocuments {
+    fn default() -> Self {
+        Self {
+            pages: CowSegmentedMap::default(),
+            retained_bytes: 0,
+            state_id: next_resident_documents_state_id(),
+        }
+    }
 }
 
 impl ResidentDocuments {
+    pub(crate) fn state_id(&self) -> u64 {
+        self.state_id
+    }
+
+    pub(crate) fn bump_state_id(&mut self) {
+        self.state_id = next_resident_documents_state_id();
+    }
+
     pub(crate) fn shares_storage_with(&self, other: &Self) -> bool {
         self.pages.shares_storage_with(&other.pages)
     }
@@ -189,11 +217,13 @@ impl ResidentDocuments {
         if let Some(previous) = previous {
             self.retained_bytes -= previous.retained_bytes as u128;
         }
+        self.state_id = next_resident_documents_state_id();
     }
 
     pub(crate) fn remove(&mut self, id: &str) -> Option<Arc<SearchDocument>> {
         let previous = self.pages.remove(id)?;
         self.retained_bytes -= previous.retained_bytes as u128;
+        self.state_id = next_resident_documents_state_id();
         Some(previous.document)
     }
 

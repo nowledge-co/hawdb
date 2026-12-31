@@ -1119,22 +1119,8 @@ impl SearchOutOfCoreGenerationWriter {
         self,
         build: impl FnOnce(&Self, &SpoolSource, u64) -> Result<GenerationArtifacts>,
     ) -> Result<SearchOutOfCoreGenerationBuildReport> {
-        self.finish_publication(build, None, false)
-    }
-
-    fn finish_publication(
-        self,
-        build: impl FnOnce(&Self, &SpoolSource, u64) -> Result<GenerationArtifacts>,
-        generation_override: Option<u64>,
-        private_partition: bool,
-    ) -> Result<SearchOutOfCoreGenerationBuildReport> {
-        self.prepare_publication_with_artifacts(
-            build,
-            generation_override,
-            private_partition,
-            None,
-        )?
-        .publish()
+        self.prepare_publication_with_artifacts(build, None, false, None)?
+            .publish()
     }
 
     fn input_source(&self) -> Result<SpoolSource<'_>> {

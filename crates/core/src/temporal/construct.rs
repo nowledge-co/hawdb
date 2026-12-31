@@ -79,20 +79,21 @@ enum DurationUnit {
 }
 
 fn duration_unit(key: &str) -> Option<DurationUnit> {
-    Some(match key.to_ascii_lowercase().as_str() {
-        "years" => DurationUnit::Months(12),
-        "quarters" => DurationUnit::Months(3),
-        "months" => DurationUnit::Months(1),
-        "weeks" => DurationUnit::Days(7),
-        "days" => DurationUnit::Days(1),
-        "hours" => DurationUnit::Nanos(3_600 * NANOS_PER_SECOND),
-        "minutes" => DurationUnit::Nanos(60 * NANOS_PER_SECOND),
-        "seconds" => DurationUnit::Nanos(NANOS_PER_SECOND),
-        "milliseconds" => DurationUnit::Nanos(1_000_000),
-        "microseconds" => DurationUnit::Nanos(1_000),
-        "nanoseconds" => DurationUnit::Nanos(1),
+    let unit = match key.len() {
+        4 if key.eq_ignore_ascii_case("days") => DurationUnit::Days(1),
+        5 if key.eq_ignore_ascii_case("years") => DurationUnit::Months(12),
+        5 if key.eq_ignore_ascii_case("weeks") => DurationUnit::Days(7),
+        5 if key.eq_ignore_ascii_case("hours") => DurationUnit::Nanos(3_600 * NANOS_PER_SECOND),
+        6 if key.eq_ignore_ascii_case("months") => DurationUnit::Months(1),
+        7 if key.eq_ignore_ascii_case("minutes") => DurationUnit::Nanos(60 * NANOS_PER_SECOND),
+        7 if key.eq_ignore_ascii_case("seconds") => DurationUnit::Nanos(NANOS_PER_SECOND),
+        8 if key.eq_ignore_ascii_case("quarters") => DurationUnit::Months(3),
+        11 if key.eq_ignore_ascii_case("nanoseconds") => DurationUnit::Nanos(1),
+        12 if key.eq_ignore_ascii_case("milliseconds") => DurationUnit::Nanos(1_000_000),
+        12 if key.eq_ignore_ascii_case("microseconds") => DurationUnit::Nanos(1_000),
         _ => return None,
-    })
+    };
+    Some(unit)
 }
 
 fn out_of_range() -> TemporalError {
@@ -304,25 +305,171 @@ pub(crate) fn attach(value: PlainDateTime, offset: UtcOffset) -> Option<OffsetDa
         .map(|_| value.assume_offset(offset))
 }
 
-/// Case-insensitive view of a constructor map. NULL entries are absent.
+#[derive(Clone, Copy)]
+#[repr(u8)]
+enum FieldKey {
+    Year = 0,
+    Month = 1,
+    Day = 2,
+    Week = 3,
+    DayOfWeek = 4,
+    OrdinalDay = 5,
+    Quarter = 6,
+    DayOfQuarter = 7,
+    Hour = 8,
+    Minute = 9,
+    Second = 10,
+    Millisecond = 11,
+    Microsecond = 12,
+    Nanosecond = 13,
+    Timezone = 14,
+    Date = 15,
+    Time = 16,
+    DateTime = 17,
+    EpochMillis = 18,
+    EpochSeconds = 19,
+}
+
+impl FieldKey {
+    const COUNT: usize = 20;
+
+    #[inline]
+    const fn index(self) -> usize {
+        self as usize
+    }
+
+    #[inline]
+    const fn bit(self) -> u32 {
+        1u32 << (self as u32)
+    }
+
+    #[inline]
+    const fn name(self) -> &'static str {
+        match self {
+            Self::Year => "year",
+            Self::Month => "month",
+            Self::Day => "day",
+            Self::Week => "week",
+            Self::DayOfWeek => "dayOfWeek",
+            Self::OrdinalDay => "ordinalDay",
+            Self::Quarter => "quarter",
+            Self::DayOfQuarter => "dayOfQuarter",
+            Self::Hour => "hour",
+            Self::Minute => "minute",
+            Self::Second => "second",
+            Self::Millisecond => "millisecond",
+            Self::Microsecond => "microsecond",
+            Self::Nanosecond => "nanosecond",
+            Self::Timezone => "timezone",
+            Self::Date => "date",
+            Self::Time => "time",
+            Self::DateTime => "datetime",
+            Self::EpochMillis => "epochMillis",
+            Self::EpochSeconds => "epochSeconds",
+        }
+    }
+
+    fn parse(key: &str) -> Option<Self> {
+        let field = match key.len() {
+            3 if key.eq_ignore_ascii_case("day") => Self::Day,
+            4 if key.eq_ignore_ascii_case("year") => Self::Year,
+            4 if key.eq_ignore_ascii_case("week") => Self::Week,
+            4 if key.eq_ignore_ascii_case("hour") => Self::Hour,
+            4 if key.eq_ignore_ascii_case("date") => Self::Date,
+            4 if key.eq_ignore_ascii_case("time") => Self::Time,
+            5 if key.eq_ignore_ascii_case("month") => Self::Month,
+            6 if key.eq_ignore_ascii_case("minute") => Self::Minute,
+            6 if key.eq_ignore_ascii_case("second") => Self::Second,
+            7 if key.eq_ignore_ascii_case("quarter") => Self::Quarter,
+            8 if key.eq_ignore_ascii_case("timezone") => Self::Timezone,
+            8 if key.eq_ignore_ascii_case("datetime") => Self::DateTime,
+            9 if key.eq_ignore_ascii_case("dayOfWeek") => Self::DayOfWeek,
+            10 if key.eq_ignore_ascii_case("ordinalDay") => Self::OrdinalDay,
+            10 if key.eq_ignore_ascii_case("nanosecond") => Self::Nanosecond,
+            11 if key.eq_ignore_ascii_case("millisecond") => Self::Millisecond,
+            11 if key.eq_ignore_ascii_case("microsecond") => Self::Microsecond,
+            11 if key.eq_ignore_ascii_case("epochMillis") => Self::EpochMillis,
+            12 if key.eq_ignore_ascii_case("dayOfQuarter") => Self::DayOfQuarter,
+            12 if key.eq_ignore_ascii_case("epochSeconds") => Self::EpochSeconds,
+            _ => return None,
+        };
+        Some(field)
+    }
+}
+
+const DATE_KEYS_MASK: u32 = FieldKey::Year.bit()
+    | FieldKey::Month.bit()
+    | FieldKey::Day.bit()
+    | FieldKey::Week.bit()
+    | FieldKey::DayOfWeek.bit()
+    | FieldKey::OrdinalDay.bit()
+    | FieldKey::Quarter.bit()
+    | FieldKey::DayOfQuarter.bit();
+
+const TIME_KEYS_MASK: u32 = FieldKey::Hour.bit()
+    | FieldKey::Minute.bit()
+    | FieldKey::Second.bit()
+    | FieldKey::Millisecond.bit()
+    | FieldKey::Microsecond.bit()
+    | FieldKey::Nanosecond.bit();
+
+const EPOCH_DISALLOWED_MASK: u32 = DATE_KEYS_MASK
+    | FieldKey::Hour.bit()
+    | FieldKey::Minute.bit()
+    | FieldKey::Second.bit()
+    | FieldKey::Date.bit()
+    | FieldKey::Time.bit()
+    | FieldKey::DateTime.bit();
+
+const fn allowed_fields_mask(kind: TemporalKind) -> u32 {
+    let base = FieldKey::Timezone.bit();
+    match kind {
+        TemporalKind::Date => base | DATE_KEYS_MASK | FieldKey::Date.bit(),
+        TemporalKind::LocalTime => base | TIME_KEYS_MASK | FieldKey::Time.bit(),
+        TemporalKind::LocalDateTime => {
+            base | DATE_KEYS_MASK
+                | FieldKey::Date.bit()
+                | TIME_KEYS_MASK
+                | FieldKey::Time.bit()
+                | FieldKey::DateTime.bit()
+        }
+        TemporalKind::DateTime => {
+            base | DATE_KEYS_MASK
+                | FieldKey::Date.bit()
+                | TIME_KEYS_MASK
+                | FieldKey::Time.bit()
+                | FieldKey::DateTime.bit()
+                | FieldKey::EpochMillis.bit()
+                | FieldKey::EpochSeconds.bit()
+        }
+    }
+}
+
+/// Case-insensitive zero-allocation view of a constructor map. NULL entries are absent.
 struct Fields<'a> {
     function: &'static str,
-    values: BTreeMap<String, &'a Value>,
+    values: [Option<&'a Value>; FieldKey::COUNT],
+    present_mask: u32,
 }
 
 impl<'a> Fields<'a> {
     fn new(
         function: &'static str,
         map: &'a BTreeMap<String, Value>,
-        allowed: &[&str],
+        allowed_mask: u32,
     ) -> TemporalResult<Self> {
-        let mut values = BTreeMap::new();
+        let mut values = [None; FieldKey::COUNT];
+        let mut present_mask = 0u32;
         for (key, value) in map {
-            let normalized = key.to_ascii_lowercase();
-            if !allowed
-                .iter()
-                .any(|allowed| allowed.eq_ignore_ascii_case(key))
-            {
+            // Validate key membership before skipping NULL values so disallowed keys
+            // still fail even when paired with NULL.
+            let Some(field) = FieldKey::parse(key) else {
+                return Err(TemporalError::new(format!(
+                    "{function}() does not accept the map key '{key}'"
+                )));
+            };
+            let bit = field.bit();
+            if (allowed_mask & bit) == 0 {
                 return Err(TemporalError::new(format!(
                     "{function}() does not accept the map key '{key}'"
                 )));
@@ -330,41 +477,62 @@ impl<'a> Fields<'a> {
             if matches!(value, Value::Null) {
                 continue;
             }
-            if values.insert(normalized, value).is_some() {
+            let slot = &mut values[field.index()];
+            if slot.is_some() {
                 return Err(TemporalError::new(format!(
                     "{function}() map key '{key}' is given more than once"
                 )));
             }
+            *slot = Some(value);
+            present_mask |= bit;
         }
-        Ok(Self { function, values })
+        Ok(Self {
+            function,
+            values,
+            present_mask,
+        })
     }
 
-    fn has(&self, key: &str) -> bool {
-        self.values.contains_key(&key.to_ascii_lowercase())
+    #[inline]
+    fn has(&self, key: FieldKey) -> bool {
+        (self.present_mask & key.bit()) != 0
     }
 
-    fn value(&self, key: &str) -> Option<&'a Value> {
-        self.values.get(&key.to_ascii_lowercase()).copied()
+    #[inline]
+    fn has_any(&self, mask: u32) -> bool {
+        (self.present_mask & mask) != 0
     }
 
-    fn int(&self, key: &str) -> TemporalResult<Option<i64>> {
+    #[inline]
+    fn only_timezone(&self) -> bool {
+        (self.present_mask & !FieldKey::Timezone.bit()) == 0
+    }
+
+    #[inline]
+    fn value(&self, key: FieldKey) -> Option<&'a Value> {
+        self.values[key.index()]
+    }
+
+    fn int(&self, key: FieldKey) -> TemporalResult<Option<i64>> {
         match self.value(key) {
             None => Ok(None),
             Some(Value::Int(value)) => Ok(Some(*value)),
             Some(_) => Err(TemporalError::new(format!(
-                "{}() map key '{key}' must be an integer",
-                self.function
+                "{}() map key '{}' must be an integer",
+                self.function,
+                key.name()
             ))),
         }
     }
 
-    fn small(&self, key: &str) -> TemporalResult<Option<u32>> {
+    fn small(&self, key: FieldKey) -> TemporalResult<Option<u32>> {
         self.int(key)?
             .map(|value| {
                 u32::try_from(value).map_err(|_| {
                     TemporalError::new(format!(
-                        "{}() map key '{key}' is out of range: {value}",
-                        self.function
+                        "{}() map key '{}' is out of range: {value}",
+                        self.function,
+                        key.name()
                     ))
                 })
             })
@@ -379,41 +547,22 @@ impl<'a> Fields<'a> {
     }
 }
 
-const DATE_KEYS: [&str; 8] = [
-    "year",
-    "month",
-    "day",
-    "week",
-    "dayOfWeek",
-    "ordinalDay",
-    "quarter",
-    "dayOfQuarter",
-];
-const TIME_KEYS: [&str; 6] = [
-    "hour",
-    "minute",
-    "second",
-    "millisecond",
-    "microsecond",
-    "nanosecond",
-];
-
 fn date_fields(fields: &Fields<'_>, base: Option<Date>) -> TemporalResult<Option<Date>> {
-    if !DATE_KEYS.iter().any(|key| fields.has(key)) {
+    if !fields.has_any(DATE_KEYS_MASK) {
         return Ok(base);
     }
-    let year = fields.int("year")?;
+    let year = fields.int(FieldKey::Year)?;
     let year = match year {
         Some(year) => Some(i32::try_from(year).map_err(|_| fields.invalid())?),
         None => None,
     };
-    let month = fields.small("month")?;
-    let day = fields.small("day")?;
-    let week = fields.small("week")?;
-    let day_of_week = fields.small("dayOfWeek")?;
-    let ordinal = fields.small("ordinalDay")?;
-    let quarter = fields.small("quarter")?;
-    let day_of_quarter = fields.small("dayOfQuarter")?;
+    let month = fields.small(FieldKey::Month)?;
+    let day = fields.small(FieldKey::Day)?;
+    let week = fields.small(FieldKey::Week)?;
+    let day_of_week = fields.small(FieldKey::DayOfWeek)?;
+    let ordinal = fields.small(FieldKey::OrdinalDay)?;
+    let quarter = fields.small(FieldKey::Quarter)?;
+    let day_of_quarter = fields.small(FieldKey::DayOfQuarter)?;
     let groups = [
         month.is_some() || day.is_some(),
         week.is_some() || day_of_week.is_some(),
@@ -487,15 +636,15 @@ fn date_fields(fields: &Fields<'_>, base: Option<Date>) -> TemporalResult<Option
 }
 
 fn time_fields(fields: &Fields<'_>, base: Option<Time>) -> TemporalResult<Option<Time>> {
-    if !TIME_KEYS.iter().any(|key| fields.has(key)) {
+    if !fields.has_any(TIME_KEYS_MASK) {
         return Ok(base);
     }
-    let hour = fields.small("hour")?;
-    let minute = fields.small("minute")?;
-    let second = fields.small("second")?;
-    let millisecond = fields.small("millisecond")?;
-    let microsecond = fields.small("microsecond")?;
-    let nanosecond = fields.small("nanosecond")?;
+    let hour = fields.small(FieldKey::Hour)?;
+    let minute = fields.small(FieldKey::Minute)?;
+    let second = fields.small(FieldKey::Second)?;
+    let millisecond = fields.small(FieldKey::Millisecond)?;
+    let microsecond = fields.small(FieldKey::Microsecond)?;
+    let nanosecond = fields.small(FieldKey::Nanosecond)?;
     let has_fraction = millisecond.is_some() || microsecond.is_some() || nanosecond.is_some();
     if millisecond.is_some_and(|value| value >= 1_000)
         || microsecond.is_some_and(|value| value >= 1_000_000)
@@ -550,7 +699,7 @@ fn time_fields(fields: &Fields<'_>, base: Option<Time>) -> TemporalResult<Option
 }
 
 fn base_date(fields: &Fields<'_>) -> TemporalResult<Option<Date>> {
-    match fields.value("date") {
+    match fields.value(FieldKey::Date) {
         None => Ok(None),
         Some(Value::Date(date)) => Ok(Some(*date)),
         Some(Value::LocalDateTime(value)) => Ok(Some(value.date())),
@@ -564,7 +713,7 @@ fn base_date(fields: &Fields<'_>) -> TemporalResult<Option<Date>> {
 }
 
 fn base_time(fields: &Fields<'_>) -> TemporalResult<(Option<Time>, Option<UtcOffset>)> {
-    match fields.value("time") {
+    match fields.value(FieldKey::Time) {
         None => Ok((None, None)),
         Some(Value::LocalTime(time)) => Ok((Some(*time), None)),
         Some(Value::LocalDateTime(value)) => Ok((Some(value.time()), None)),
@@ -580,7 +729,7 @@ fn base_time(fields: &Fields<'_>) -> TemporalResult<(Option<Time>, Option<UtcOff
 fn base_datetime(
     fields: &Fields<'_>,
 ) -> TemporalResult<Option<(PlainDateTime, Option<UtcOffset>)>> {
-    match fields.value("datetime") {
+    match fields.value(FieldKey::DateTime) {
         None => Ok(None),
         Some(Value::LocalDateTime(value)) => Ok(Some((*value, None))),
         Some(Value::DateTime(value)) => Ok(Some((local_datetime(*value), Some(value.offset())))),
@@ -594,7 +743,7 @@ fn base_datetime(
 }
 
 fn timezone(fields: &Fields<'_>) -> TemporalResult<Option<UtcOffset>> {
-    match fields.value("timezone") {
+    match fields.value(FieldKey::Timezone) {
         None => Ok(None),
         Some(Value::String(text)) => parse_offset(text).map(Some),
         Some(_) => Err(TemporalError::new(format!(
@@ -610,24 +759,9 @@ fn from_map(
     now: OffsetDateTime,
 ) -> TemporalResult<Value> {
     let function = kind.function_name();
-    let mut allowed: Vec<&str> = vec!["timezone"];
-    if kind.has_date() {
-        allowed.extend(DATE_KEYS);
-        allowed.push("date");
-    }
-    if kind.has_time() {
-        allowed.extend(TIME_KEYS);
-        allowed.push("time");
-    }
-    if matches!(kind, TemporalKind::LocalDateTime | TemporalKind::DateTime) {
-        allowed.push("datetime");
-    }
-    if kind == TemporalKind::DateTime {
-        allowed.extend(["epochMillis", "epochSeconds"]);
-    }
-    let fields = Fields::new(function, map, &allowed)?;
+    let fields = Fields::new(function, map, allowed_fields_mask(kind))?;
     let zone = timezone(&fields)?;
-    if fields.values.keys().all(|key| key == "timezone") {
+    if fields.only_timezone() {
         // `date({timezone: '+01:00'})`: the statement clock in that offset.
         return Ok(from_datetime(
             kind,
@@ -635,7 +769,9 @@ fn from_map(
                 .ok_or_else(|| fields.invalid())?,
         ));
     }
-    if kind == TemporalKind::DateTime && (fields.has("epochMillis") || fields.has("epochSeconds")) {
+    if kind == TemporalKind::DateTime
+        && (fields.has(FieldKey::EpochMillis) || fields.has(FieldKey::EpochSeconds))
+    {
         return epoch_from_map(&fields, zone);
     }
     if !matches!(kind, TemporalKind::DateTime) && zone.is_some() {
@@ -658,7 +794,8 @@ fn from_map(
         }
         TemporalKind::LocalDateTime | TemporalKind::DateTime => {
             let datetime_base = base_datetime(&fields)?;
-            if datetime_base.is_some() && (fields.has("date") || fields.has("time")) {
+            if datetime_base.is_some() && (fields.has(FieldKey::Date) || fields.has(FieldKey::Time))
+            {
                 return Err(TemporalError::new(format!(
                     "{function}() map cannot combine 'datetime' with 'date' or 'time'"
                 )));
@@ -684,10 +821,7 @@ fn from_map(
                 // A zoned base re-expressed in another offset keeps its instant
                 // when no local field was overridden.
                 (Some(zone), Some(offset), Some(_))
-                    if !DATE_KEYS
-                        .iter()
-                        .chain(TIME_KEYS.iter())
-                        .any(|key| fields.has(key)) =>
+                    if !fields.has_any(DATE_KEYS_MASK | TIME_KEYS_MASK) =>
                 {
                     attach(local, offset)
                         .and_then(|value| value.checked_to_offset(zone))
@@ -703,28 +837,27 @@ fn from_map(
 }
 
 fn epoch_from_map(fields: &Fields<'_>, zone: Option<UtcOffset>) -> TemporalResult<Value> {
-    if fields.has("epochMillis") && fields.has("epochSeconds") {
+    if fields.has(FieldKey::EpochMillis) && fields.has(FieldKey::EpochSeconds) {
         return Err(TemporalError::new(
             "datetime() map cannot combine 'epochMillis' and 'epochSeconds'",
         ));
     }
-    if DATE_KEYS
-        .iter()
-        .chain(["hour", "minute", "second", "date", "time", "datetime"].iter())
-        .any(|key| fields.has(key))
-    {
+    if fields.has_any(EPOCH_DISALLOWED_MASK) {
         return Err(TemporalError::new(
             "datetime() epoch maps accept only sub-second fields and 'timezone'",
         ));
     }
-    let base = match (fields.int("epochMillis")?, fields.int("epochSeconds")?) {
+    let base = match (
+        fields.int(FieldKey::EpochMillis)?,
+        fields.int(FieldKey::EpochSeconds)?,
+    ) {
         (Some(millis), None) => i128::from(millis) * 1_000_000,
         (None, Some(seconds)) => i128::from(seconds) * NANOS_PER_SECOND,
         _ => unreachable!("epoch key presence was checked"),
     };
-    let fraction = i128::from(fields.int("millisecond")?.unwrap_or(0)) * 1_000_000
-        + i128::from(fields.int("microsecond")?.unwrap_or(0)) * 1_000
-        + i128::from(fields.int("nanosecond")?.unwrap_or(0));
+    let fraction = i128::from(fields.int(FieldKey::Millisecond)?.unwrap_or(0)) * 1_000_000
+        + i128::from(fields.int(FieldKey::Microsecond)?.unwrap_or(0)) * 1_000
+        + i128::from(fields.int(FieldKey::Nanosecond)?.unwrap_or(0));
     let value = epoch_nanos(base + fraction)?;
     Ok(Value::DateTime(
         value
@@ -750,4 +883,208 @@ pub fn from_epoch(seconds: i64, nanos: i64) -> TemporalResult<Value> {
 /// `datetime.fromepochmillis(milliseconds)` in UTC.
 pub fn from_epoch_millis(millis: i64) -> TemporalResult<Value> {
     epoch_nanos(i128::from(millis) * 1_000_000).map(Value::DateTime)
+}
+
+#[cfg(test)]
+mod construct_zero_alloc_tests {
+    use super::*;
+
+    fn fixed_now() -> OffsetDateTime {
+        datetime_from_timestamp(1_735_689_600, 0).expect("fixed now") // 2025-01-01T00:00:00Z
+    }
+
+    fn map_of(entries: impl IntoIterator<Item = (&'static str, Value)>) -> Value {
+        Value::Map(
+            entries
+                .into_iter()
+                .map(|(k, v)| (k.to_owned(), v))
+                .collect(),
+        )
+    }
+
+    #[test]
+    fn field_key_bitmask_and_duration_unit_preserve_semantics_and_errors() {
+        let now = fixed_now();
+
+        // 1. Mixed-case keys across DateTime construct.
+        let dt = construct(
+            TemporalKind::DateTime,
+            Some(&map_of([
+                ("YeAr", Value::Int(2026)),
+                ("mOnTh", Value::Int(12)),
+                ("DAY", Value::Int(31)),
+                ("Hour", Value::Int(10)),
+                ("MINUTE", Value::Int(30)),
+                ("Second", Value::Int(45)),
+                ("TimeZone", Value::String("+02:00".into())),
+            ])),
+            now,
+        )
+        .unwrap();
+        let expected_dt = Value::DateTime(
+            attach(
+                date_from_ymd(2026, 12, 31)
+                    .unwrap()
+                    .with_time(time_from_hms_nano(10, 30, 45, 0).unwrap()),
+                offset_from_seconds(7_200).unwrap(),
+            )
+            .unwrap(),
+        );
+        assert_eq!(dt, expected_dt);
+
+        // 2. Duplicate non-Null case-insensitive keys fail with colliding key name.
+        let dup_err = construct(
+            TemporalKind::Date,
+            Some(&map_of([
+                ("Year", Value::Int(2026)),
+                ("year", Value::Int(2025)),
+            ])),
+            now,
+        )
+        .unwrap_err();
+        assert_eq!(
+            dup_err.to_string(),
+            "date() map key 'year' is given more than once"
+        );
+
+        // 3. One Null + one non-Null case-insensitive duplicate is tolerated.
+        let date_ok = construct(
+            TemporalKind::Date,
+            Some(&map_of([
+                ("YEAR", Value::Null),
+                ("year", Value::Int(2026)),
+                ("month", Value::Int(3)),
+                ("day", Value::Int(4)),
+            ])),
+            now,
+        )
+        .unwrap();
+        assert_eq!(date_ok, Value::Date(date_from_ymd(2026, 3, 4).unwrap()));
+
+        // 4. Disallowed / unknown key paired with Null still fails before Null skipping.
+        let bad_date_key = construct(
+            TemporalKind::Date,
+            Some(&map_of([("hour", Value::Null)])),
+            now,
+        )
+        .unwrap_err();
+        assert_eq!(
+            bad_date_key.to_string(),
+            "date() does not accept the map key 'hour'"
+        );
+        let unknown_key = construct(
+            TemporalKind::DateTime,
+            Some(&map_of([("bogus", Value::Null)])),
+            now,
+        )
+        .unwrap_err();
+        assert_eq!(
+            unknown_key.to_string(),
+            "datetime() does not accept the map key 'bogus'"
+        );
+
+        // 5. Empty map / only timezone / all-Null entries read the statement clock.
+        let clock_tz = construct(
+            TemporalKind::DateTime,
+            Some(&map_of([("TIMEZONE", Value::String("+01:00".into()))])),
+            now,
+        )
+        .unwrap();
+        assert_eq!(
+            clock_tz,
+            Value::DateTime(
+                now.checked_to_offset(offset_from_seconds(3_600).unwrap())
+                    .unwrap()
+            )
+        );
+        let all_null = construct(
+            TemporalKind::Date,
+            Some(&map_of([("year", Value::Null)])),
+            now,
+        )
+        .unwrap();
+        assert_eq!(all_null, Value::Date(now.date()));
+
+        // 6. Epoch maps (epochMillis / epochSeconds) and combined-epoch rejection.
+        let from_ms = construct(
+            TemporalKind::DateTime,
+            Some(&map_of([
+                ("EPOCHMILLIS", Value::Int(1_735_689_600_123)),
+                ("microsecond", Value::Int(456)),
+            ])),
+            now,
+        )
+        .unwrap();
+        assert_eq!(
+            from_ms,
+            Value::DateTime(datetime_from_timestamp(1_735_689_600, 123_456_000).unwrap())
+        );
+        let from_s = construct(
+            TemporalKind::DateTime,
+            Some(&map_of([("epochseconds", Value::Int(1_735_689_600))])),
+            now,
+        )
+        .unwrap();
+        assert_eq!(from_s, Value::DateTime(now));
+        let both_err = construct(
+            TemporalKind::DateTime,
+            Some(&map_of([
+                ("epochMillis", Value::Int(0)),
+                ("epochSeconds", Value::Int(0)),
+            ])),
+            now,
+        )
+        .unwrap_err();
+        assert_eq!(
+            both_err.to_string(),
+            "datetime() map cannot combine 'epochMillis' and 'epochSeconds'"
+        );
+        let epoch_mix_err = construct(
+            TemporalKind::DateTime,
+            Some(&map_of([
+                ("epochSeconds", Value::Int(0)),
+                ("year", Value::Int(2025)),
+            ])),
+            now,
+        )
+        .unwrap_err();
+        assert_eq!(
+            epoch_mix_err.to_string(),
+            "datetime() epoch maps accept only sub-second fields and 'timezone'"
+        );
+
+        // 7. Duration mixed-case units and unknown unit error (exact casing preserved).
+        let dur = duration(&map_of([
+            ("YeArS", Value::Int(1)),
+            ("QuArTeRs", Value::Int(1)),
+            ("MONTHS", Value::Int(2)),
+            ("Weeks", Value::Int(1)),
+            ("DAYS", Value::Int(2)),
+            ("Hours", Value::Int(3)),
+            ("MINUTES", Value::Int(4)),
+            ("sEcOnDs", Value::Int(5)),
+            ("MilliSeconds", Value::Int(6)),
+            ("MICROSECONDS", Value::Int(7)),
+            ("NanoSeconds", Value::Int(8)),
+        ]))
+        .unwrap();
+        assert_eq!(
+            dur,
+            Value::duration(Duration::from_parts(17, 9, 11_045_006_007_008).unwrap())
+        );
+        let bad_dur = duration(&map_of([("Decades", Value::Int(1))])).unwrap_err();
+        assert_eq!(bad_dur.to_string(), "unknown duration component 'Decades'");
+
+        // 8. Exact canonical key name in type error.
+        let type_err = construct(
+            TemporalKind::Date,
+            Some(&map_of([("DAYOFWEEK", Value::String("Mon".into()))])),
+            now,
+        )
+        .unwrap_err();
+        assert_eq!(
+            type_err.to_string(),
+            "date() map key 'dayOfWeek' must be an integer"
+        );
+    }
 }

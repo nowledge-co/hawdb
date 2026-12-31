@@ -518,6 +518,8 @@ fn search_index_definitions_round_trip_and_refuse_unknown_analyzers_and_layouts(
         SearchIndexAnalyzer::Chinese,
         SearchIndexAnalyzer::Japanese,
         SearchIndexAnalyzer::Korean,
+        SearchIndexAnalyzer::Malayalam,
+        SearchIndexAnalyzer::Tamil,
     ] {
         let name = format!("events_{}", analyzer.name());
         let lang_index = MaterializedViewDefinition {
@@ -568,7 +570,7 @@ fn search_index_definitions_round_trip_and_refuse_unknown_analyzers_and_layouts(
             state.rows(&name).collect::<Vec<_>>()
         );
     }
-    // Tag 17 is unknown and must fail closed with UnsupportedFeature.
+    // Tag 19 is unknown and must fail closed with UnsupportedFeature.
     let mut bad_tag_wal = folded_wal;
     let tag_pos = bad_tag_wal
         .windows(b"search_body_column".len())
@@ -576,7 +578,7 @@ fn search_index_definitions_round_trip_and_refuse_unknown_analyzers_and_layouts(
         .unwrap()
         + b"search_body_column".len();
     assert_eq!(bad_tag_wal[tag_pos], 2);
-    bad_tag_wal[tag_pos] = 17;
+    bad_tag_wal[tag_pos] = 19;
     let digest = integrity_digest(&bad_tag_wal[HEADER_BYTES..]);
     bad_tag_wal[28..32].copy_from_slice(&digest.crc32c.get().to_le_bytes());
     bad_tag_wal[32..64].copy_from_slice(digest.sha256.as_bytes());
@@ -585,7 +587,7 @@ fn search_index_definitions_round_trip_and_refuse_unknown_analyzers_and_layouts(
         &StorageFormatError::UnsupportedFeature {
             format: hawdb_core::RELATIONAL_SCHEMA_FORMAT,
             feature: "search index analyzer",
-            tag: 17,
+            tag: 19,
         },
     );
 }

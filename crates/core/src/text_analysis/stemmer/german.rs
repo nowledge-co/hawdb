@@ -30,11 +30,11 @@ fn is_valid_st_ending(ch: char) -> bool {
 fn prelude(buf: &mut SnowballBuf) {
     // The input capacity is measured in bytes. Each sharp s already
     // contributes two bytes, so expanding backwards needs no second buffer.
-    let expanded = &mut buf.chars;
-    let len = expanded.len();
-    let extra = expanded.iter().filter(|&&ch| ch == 'ß').count();
+    let len = buf.len();
+    let extra = buf.as_slice().iter().filter(|&&ch| ch == 'ß').count();
     if extra != 0 {
-        expanded.resize(len + extra, 's');
+        buf.resize(len + extra, 's');
+        let expanded = buf.as_mut_slice();
         let mut write = expanded.len();
         for read in (0..len).rev() {
             let ch = expanded[read];
@@ -48,6 +48,7 @@ fn prelude(buf: &mut SnowballBuf) {
         }
     }
     // 2. Protect `u` and `y` between vowels.
+    let expanded = buf.as_mut_slice();
     let len = expanded.len();
     for i in 1..len.saturating_sub(1) {
         if matches!(expanded[i], 'u' | 'y')
@@ -74,7 +75,7 @@ fn prelude(buf: &mut SnowballBuf) {
         write += 1;
         read += width;
     }
-    expanded.truncate(write);
+    buf.truncate(write);
 }
 
 pub(super) fn stem(buf: &mut SnowballBuf) {
@@ -174,15 +175,26 @@ pub(super) fn stem(buf: &mut SnowballBuf) {
 
 #[test]
 fn prelude_reuses_character_storage_for_expansion_and_compaction() {
-    for (input, expected) in [
-        ("ßßaeßoeßueß", "ssssässössüss"),
-        ("aequeoe", "äqueö"),
-        ("aueya", "aUeYa"),
+    for (input, expected, expect_inline) in [
+        ("ßßaeßoeßueß", "ssssässössüss", true),
+        ("aequeoe", "äqueö", true),
+        ("aueya", "aUeYa", true),
     ] {
         let mut buf = SnowballBuf::from_lowercased(input);
-        let original = (buf.chars.as_ptr(), buf.chars.capacity());
+        assert_eq!(buf.is_inline(), expect_inline, "input={input:?}");
+        let original = (buf.as_slice().as_ptr(), buf.capacity());
         prelude(&mut buf);
         assert_eq!(buf.as_slice().iter().collect::<String>(), expected);
-        assert_eq!((buf.chars.as_ptr(), buf.chars.capacity()), original);
+        assert_eq!((buf.as_slice().as_ptr(), buf.capacity()), original);
     }
+
+    // Heap (>32 chars) containing `ß`: byte-length capacity_hint keeps zero realloc.
+    let long_input = format!("{}ßßaeßoeßueß", "b".repeat(30));
+    let long_expected = format!("{}ssssässössüss", "b".repeat(30));
+    let mut buf = SnowballBuf::from_lowercased(&long_input);
+    assert!(!buf.is_inline());
+    let original = (buf.as_slice().as_ptr(), buf.capacity());
+    prelude(&mut buf);
+    assert_eq!(buf.as_slice().iter().collect::<String>(), long_expected);
+    assert_eq!((buf.as_slice().as_ptr(), buf.capacity()), original);
 }

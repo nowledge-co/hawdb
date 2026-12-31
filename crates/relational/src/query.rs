@@ -80,6 +80,7 @@ use crate::streaming_projection::BoundStreamingProjection;
 pub mod search_projection;
 pub mod text_search;
 pub mod vector_index;
+mod window;
 
 mod access;
 #[cfg(test)]
@@ -119,8 +120,8 @@ use expression::{
 
 mod join;
 use join::{
-    bound_relation_join_key, bound_row_resident_bytes, null_extended_tree_row,
-    relational_key_resident_bytes, visit_tree_relation_entries, RelationalPhysicalJoinExecution,
+    bound_row_resident_bytes, null_extended_tree_row, relational_key_resident_bytes,
+    visit_tree_relation_entries, RelationalPhysicalJoinExecution,
 };
 
 mod join_hash;
@@ -203,6 +204,8 @@ pub struct RelationalQueryResourceContext<'a> {
     execution_memory: &'a hawdb_executor::ExecutionMemoryConfig,
     task_context: Option<&'a hawdb_core::RuntimeTaskContext>,
     memory_ledger: Option<&'a QueryMemoryLedger>,
+    index_read_context:
+        Option<&'a hawdb_storage::relational_index_view::RelationalIndexReadContext>,
 }
 
 impl<'a> RelationalQueryResourceContext<'a> {
@@ -221,7 +224,12 @@ impl<'a> RelationalQueryResourceContext<'a> {
             execution_memory,
             task_context,
             memory_ledger: None,
+            index_read_context: None,
         }
+    }
+
+    pub const fn limits(&self) -> RelationalQueryLimits {
+        self.limits
     }
 
     pub const fn with_join_planning(
@@ -230,6 +238,23 @@ impl<'a> RelationalQueryResourceContext<'a> {
     ) -> Self {
         self.join_planning.directive = join_planning;
         self
+    }
+
+    pub const fn with_index_read_context<'b>(
+        self,
+        index_read_context: &'b hawdb_storage::relational_index_view::RelationalIndexReadContext,
+    ) -> RelationalQueryResourceContext<'b>
+    where
+        'a: 'b,
+    {
+        RelationalQueryResourceContext {
+            join_planning: self.join_planning,
+            limits: self.limits,
+            execution_memory: self.execution_memory,
+            task_context: self.task_context,
+            memory_ledger: self.memory_ledger,
+            index_read_context: Some(index_read_context),
+        }
     }
 
     pub(super) fn with_memory_ledger<'b>(
@@ -245,6 +270,7 @@ impl<'a> RelationalQueryResourceContext<'a> {
             execution_memory: self.execution_memory,
             task_context: self.task_context,
             memory_ledger: Some(memory_ledger),
+            index_read_context: self.index_read_context,
         }
     }
 
@@ -282,7 +308,9 @@ struct AdmittedRelationalExecution<'state, 'runtime, R: RelationalQueryStoreRead
     execution_memory: &'runtime hawdb_executor::ExecutionMemoryConfig,
     memory_ledger: QueryMemoryLedger,
     task_context: Option<&'runtime hawdb_core::RuntimeTaskContext>,
-    planning_snapshot: Option<RelationalQueryPlanningSnapshot>,
+    index_read_context:
+        Option<&'runtime hawdb_storage::relational_index_view::RelationalIndexReadContext>,
+    planning_snapshot: Option<RelationalQueryPlanningSnapshot<'runtime>>,
 }
 
 pub struct RelationalQueryReadModes<
@@ -656,6 +684,25 @@ pub fn execute_prepared_relational_query_with_resources<'a, R: RelationalQuerySt
                     explain.analyze,
                 );
             }
+            if window::select_contains_window(&select) {
+                crate::literal_coercion::coerce_select(&mut select, state, parameters)?;
+                return window::explain_window_select(
+                    &select,
+                    parameters,
+                    state,
+                    read_modes,
+                    if explain.analyze {
+                        resources
+                    } else {
+                        RelationalQueryResourceContext {
+                            task_context: None,
+                            ..resources
+                        }
+                    },
+                    initial_stage_timings,
+                    explain.analyze,
+                );
+            }
             if select.from.is_none() {
                 return Err(HawDBError::Semantic(
                     "EXPLAIN does not support a FROM-less SELECT".to_string(),
@@ -742,6 +789,18 @@ fn execute_select_statement_with_filter<'a, R: RelationalQueryStoreReader>(
             read_modes,
             resources,
             stage_timings,
+        );
+    }
+    if window::select_contains_window(&select) {
+        crate::literal_coercion::coerce_select(&mut select, state, parameters)?;
+        return window::execute_window_select(
+            &select,
+            parameters,
+            state,
+            read_modes,
+            resources,
+            stage_timings,
+            subquery_filter,
         );
     }
     if select.from.is_none() {

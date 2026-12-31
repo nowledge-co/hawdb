@@ -18,6 +18,8 @@ use super::*;
 
 #[path = "graph_commit/checkpoint_delta.rs"]
 mod checkpoint_delta;
+#[path = "graph_commit/prefix_updates.rs"]
+mod prefix_updates;
 use crate::mutation::MatchedNodeSet;
 use hawdb_core::error::{OutOfCoreDeltaLimitCause, OutOfCoreDeltaLimitError};
 use hawdb_storage::version::{
@@ -532,10 +534,11 @@ impl GraphStore {
                 };
                 crate::relational::admit_transaction(&transaction, self.relational_mutation_limits)
                     .map_err(map_relational_staging_error)?;
-                collect_relational_version_writes(
+                collect_relational_version_writes_with_history(
                     &mut version_writes,
                     &transaction,
                     &self.relational_state,
+                    mvcc_read_epoch.map(|epoch| (&self.version_index, epoch)),
                 )?;
                 if let Some(read_epoch) = mvcc_read_epoch {
                     self.validate_version_writes(&version_writes, read_epoch)?;
@@ -626,6 +629,7 @@ impl GraphStore {
                     &mut version_writes,
                     &pending,
                     &self.relational_state,
+                    mvcc_read_epoch.map(|epoch| (&self.version_index, epoch)),
                 )?;
                 if let Some(read_epoch) = mvcc_read_epoch {
                     self.validate_version_writes(&version_writes, read_epoch)?;
@@ -733,10 +737,11 @@ impl GraphStore {
         {
             crate::relational::admit_transaction(&transaction, self.relational_mutation_limits)
                 .map_err(map_relational_staging_error)?;
-            collect_relational_version_writes(
+            collect_relational_version_writes_with_history(
                 &mut version_writes,
                 &transaction,
                 &self.relational_state,
+                mvcc_read_epoch.map(|epoch| (&self.version_index, epoch)),
             )?;
             // Detect a stale explicit key before staging can turn its duplicate
             // INSERT into an ordinary constraint error. Staging is still private;
@@ -3385,7 +3390,7 @@ impl<F: FnMut() -> hawdb_core::temporal::PlainDateTime> MutationBatchStaging<F> 
                             );
                         }
                     } else {
-                        if store.relationship_owned(id)?.is_none() {
+                        if !relationship_exists_for_update(store, id)? {
                             return Err(HawDBError::Storage(format!(
                                 "relationship {} disappeared during property update",
                                 id.0
@@ -3638,7 +3643,7 @@ impl<F: FnMut() -> hawdb_core::temporal::PlainDateTime> MutationBatchStaging<F> 
         )?;
         let mut committed_ids = Vec::new();
         for id in &ids {
-            if store.node_owned(*id)?.is_some() {
+            if store.contains_node(*id)? {
                 committed_ids.push(*id);
             }
         }
@@ -4382,6 +4387,7 @@ fn version_key_kind(key: &VersionKey) -> &'static str {
         VersionKey::ReadRelationshipDomain(_) => "read_relationship_domain",
         VersionKey::ReadRelationalTableDomain(_) => "read_relational_table_domain",
         VersionKey::ReadNodeProperty { .. } => "read_node_property",
+        VersionKey::ReadRelationalPrimaryPrefix { .. } => "read_relational_primary_prefix",
         VersionKey::ReadRelationalIndexPrefix { .. } => "read_relational_index_prefix",
         VersionKey::GraphNode(_) => "graph_node",
         VersionKey::GraphRelationship(_) => "graph_relationship",
@@ -4965,12 +4971,14 @@ fn collect_pending_relational_version_writes(
     writes: &mut VersionWriteSet,
     pending: &[hawdb_storage::relational::PendingRelationalWrite],
     state: &RelationalState,
+    validation: Option<(&VersionIndex, u64)>,
 ) -> Result<()> {
     use hawdb_storage::relational::{
         relational_unique_index_name, BoundWritePlan, PendingRelationalWrite, RelationalInsertMode,
     };
     let mut tables = VersionTables::new();
-    for entry in pending {
+    let mut prefixes = prefix_updates::PrefixUpdates::default();
+    for (position, entry) in pending.iter().enumerate() {
         let table = match entry {
             PendingRelationalWrite::Write(write) => match write {
                 RelationalWrite::Insert { table, .. }
@@ -5180,7 +5188,10 @@ fn collect_pending_relational_version_writes(
             }
             _ => unreachable!("explicit operation was selected above"),
         };
-        if !valid_shape {
+        if !valid_shape
+            && !(preserves_constraint_keys
+                && prefixes.admit(position, state, validation, schema, entry.into()))
+        {
             return record_live_version(writes, VersionKey::Database);
         }
     }
@@ -5305,7 +5316,10 @@ fn collect_pending_relational_version_writes(
         }
         Ok(())
     };
-    for entry in pending {
+    for (position, entry) in pending.iter().enumerate() {
+        if prefixes.record(position, writes)? {
+            continue;
+        }
         match entry {
             PendingRelationalWrite::Bound(bound) => match bound.plan.as_ref() {
                 BoundWritePlan::Insert { table, .. } => {
@@ -5430,15 +5444,26 @@ fn collect_pending_relational_version_writes(
     Ok(())
 }
 
+#[cfg(test)]
 fn collect_relational_version_writes(
     writes: &mut VersionWriteSet,
     transaction: &RelationalTransaction,
     state: &RelationalState,
 ) -> Result<()> {
+    collect_relational_version_writes_with_history(writes, transaction, state, None)
+}
+
+fn collect_relational_version_writes_with_history(
+    writes: &mut VersionWriteSet,
+    transaction: &RelationalTransaction,
+    state: &RelationalState,
+    validation: Option<(&VersionIndex, u64)>,
+) -> Result<()> {
     use hawdb_storage::relational::{relational_unique_index_name, RelationalInsertMode};
 
     let mut tables = VersionTables::new();
-    for write in &transaction.writes {
+    let mut prefixes = prefix_updates::PrefixUpdates::default();
+    for (position, write) in transaction.writes.iter().enumerate() {
         let table = match write {
             RelationalWrite::Insert { table, .. }
             | RelationalWrite::DeleteByPrimaryKey { table, .. }
@@ -5589,7 +5614,16 @@ fn collect_relational_version_writes(
             }
             _ => unreachable!("explicit operation was selected above"),
         };
-        if !valid_shape {
+        if !valid_shape
+            && !(preserves_constraint_keys
+                && prefixes.admit(
+                    position,
+                    state,
+                    validation,
+                    schema,
+                    prefix_updates::Update::Owned(write),
+                ))
+        {
             return record_live_version(writes, VersionKey::Database);
         }
     }
@@ -5642,7 +5676,10 @@ fn collect_relational_version_writes(
         }
         arc
     };
-    for write in &transaction.writes {
+    for (position, write) in transaction.writes.iter().enumerate() {
+        if prefixes.record(position, writes)? {
+            continue;
+        }
         match write {
             RelationalWrite::Insert { table, rows, .. } => {
                 let metadata = tables.get(table.as_str()).expect("classified table");
@@ -5864,6 +5901,28 @@ fn map_append_staging_error(error: hawdb_storage::append_table::AppendTableError
         }
         error => HawDBError::from_storage_error(error),
     }
+}
+
+/// Checks relationship visibility without cloning resident properties or
+/// decoding canonical property maps.
+fn relationship_exists_for_update(store: &GraphStore, id: RelId) -> Result<bool> {
+    ensure_graph_read_flags_usable(&store.integrity_poisoned, &store.post_wal_apply_poisoned)?;
+    if store.relationship_tombstones.contains(&id) {
+        return Ok(false);
+    }
+    if store.relationships.contains_key(&id) {
+        return Ok(true);
+    }
+    store
+        .canonical_base
+        .as_ref()
+        .map(|reader| {
+            reader
+                .relationship_identity(id)
+                .map_err(canonical_segment_error)
+        })
+        .transpose()
+        .map(|found| found.flatten().is_some())
 }
 
 #[cfg(test)]
@@ -6800,5 +6859,110 @@ mod tests {
         assert!(collect_relational_version_writes(&mut byte_bounded, &dup_tx, &state).is_err());
         assert!(byte_bounded.is_empty());
         assert_eq!(byte_bounded.estimated_bytes(), 0);
+    }
+
+    #[test]
+    fn graph_commit_existence_checks_skip_large_property_clones() {
+        let dir = std::env::temp_dir().join(format!(
+            "hawdb-graph-commit-exists-{}",
+            hawdb_core::generate_uuidv7().unwrap()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut catalog = Catalog::default();
+        let mut store = GraphStore::open_with_durability_and_replay_config(
+            &dir,
+            &mut catalog,
+            DurabilityPolicy::SyncOnCheckpoint,
+            WalReplayConfig {
+                residency_mode: StorageResidencyMode::OutOfCore,
+                ..WalReplayConfig::default()
+            },
+        )
+        .unwrap();
+        let big = "y".repeat(64 * 1024);
+        let src = store
+            .create_node(&mut catalog, "Src", BTreeMap::new())
+            .unwrap();
+        let dst = store
+            .create_node(
+                &mut catalog,
+                "Dst",
+                BTreeMap::from([("payload".into(), Value::String(big.clone()))]),
+            )
+            .unwrap();
+        let rel = store
+            .create_relationship(
+                &mut catalog,
+                src,
+                dst,
+                "LINK",
+                BTreeMap::from([("payload".into(), Value::String(big))]),
+            )
+            .unwrap();
+
+        // Resident relationship existence check skips cloning the 64 KiB payload.
+        let obs = crate::test_allocator::AllocationObservation::start_all();
+        assert!(relationship_exists_for_update(&store, rel).unwrap());
+        let res_stats = obs.finish_stats();
+        assert_eq!(
+            res_stats.allocations, 0,
+            "resident check allocated: {res_stats:?}"
+        );
+        assert!(!relationship_exists_for_update(&store, RelId(999_999)).unwrap());
+
+        // Out-of-core canonical relationship check skips decoding the 64 KiB property map
+        // compared to relationship_owned (only reading the cached segment buffer once).
+        store.checkpoint(&catalog).unwrap();
+        assert!(store.is_out_of_core());
+        assert!(relationship_exists_for_update(&store, rel).unwrap());
+        let obs = crate::test_allocator::AllocationObservation::start_all();
+        assert!(relationship_exists_for_update(&store, rel).unwrap());
+        let ooc_exists_stats = obs.finish_stats();
+        let obs = crate::test_allocator::AllocationObservation::start_all();
+        assert!(store.relationship_owned(rel).unwrap().is_some());
+        let ooc_owned_stats = obs.finish_stats();
+        assert!(
+            ooc_exists_stats.allocations < ooc_owned_stats.allocations
+                && ooc_exists_stats.allocated_bytes + 64 * 1024 <= ooc_owned_stats.allocated_bytes,
+            "ooc check did not skip 64 KiB property decode: exists={ooc_exists_stats:?} owned={ooc_owned_stats:?}"
+        );
+
+        // Missing relationship still fails with the exact update error.
+        let err = store
+            .commit_mutations(
+                &mut catalog,
+                vec![GraphMutation::SetEntityProperties(vec![
+                    EntityPropertyUpdate {
+                        entity: MutationEntity::Relationship(RelId(999_999)),
+                        assignments: vec![("k".into(), Value::Int(1))],
+                    },
+                ])],
+            )
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("does not exist") || err.contains("disappeared"),
+            "unexpected error: {err}"
+        );
+
+        // Tombstoned relationship reports absent.
+        store
+            .commit_mutations(
+                &mut catalog,
+                vec![GraphMutation::DeleteRelationshipTargetNodes(
+                    RelationshipTargetNodeDelete {
+                        source_label: "Src".into(),
+                        source_filter: None,
+                        rel_type: "LINK".into(),
+                        rel_filter: None,
+                        target_label: "Dst".into(),
+                        target_filter: None,
+                        detach: true,
+                    },
+                )],
+            )
+            .unwrap();
+        assert!(!relationship_exists_for_update(&store, rel).unwrap());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

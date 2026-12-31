@@ -106,6 +106,8 @@ trusted-publisher setup are described in
     means no row ceiling);
   - `maxReadResultPayloadBytes?: number | bigint` (default 64 MiB; must be
     positive);
+  - `relationalIndexMode?: "materialized" | "shadow" | "demand_paged" | "authoritative"` (default `"materialized"`)
+  - `storageResidencyMode?: "auto" | "materialized" | "out_of_core"` (default `"auto"`)
   - `relationalMonotonicAppendFastPath?: boolean` (default `false`);
   - `releaseMappedPagesAfterSearch?: boolean` (default `false`).
 
@@ -226,3 +228,35 @@ await runBatch([
   { sql: "SELECT id, title FROM threads WHERE id = $1", params: [1], method: "all" },
 ]);
 ```
+
+### Persistent relational indexes
+
+To convert an existing logical dump into a new indexed database, use a fresh
+destination. Keep the source until you have verified the new database.
+
+```ts
+library.import(dump, destination, { relationalIndexMode: "authoritative" });
+const db = library.open(destination, {
+  relationalIndexMode: "authoritative",
+  storageResidencyMode: "out_of_core",
+});
+```
+
+Import accepts only `relationalIndexMode`. Each persistent mode builds index
+files in the staging directory and verifies that an authoritative reader can
+open the checkpoint before publishing the database. This adds import time and
+disk usage. A library without the new import symbol still supports the
+two-argument call and rejects explicit import modes.
+
+Select the read mode on each open. `shadow` publishes persistent indexes while
+serving resident reads. `demand_paged` can use published indexes for eligible
+queries. Pair `authoritative` with `out_of_core` for page-backed rows.
+On an older checkpoint without index files, writable authoritative recovery
+can build a new checkpoint on first access. Read-only recovery can use resident
+indexes instead. For a separate copy, export and import as above. Opening with the default mode
+again can produce future checkpoints without persistent indexes.
+
+Explicit transactions in authoritative mode share an index read budget across
+statements (4,096 visited index rows by default, plus page and byte limits).
+A large series of reads can fail admission even when each result is small.
+Use separate autocommit reads only when the queries may see different snapshots.

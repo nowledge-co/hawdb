@@ -1221,6 +1221,54 @@ fn temporal_zone_map_descriptor_round_trips_falls_back_on_v1_and_rejects_corrupt
     assert!(load(path, 9, bad_crc).is_err());
 }
 
+#[test]
+fn decode_payload_and_descriptor_avoid_per_line_field_vec_allocations() {
+    let mut text = String::from("HAWDB_SOURCE_SCAN_SEGMENT_V1\n");
+    for i in 1..=128u64 {
+        text.push_str(&format!("row\t{i}\t\n"));
+    }
+    let compressed = crate::compression::encode_all(text.as_bytes(), 3).unwrap();
+    let uck = checksum_bytes(text.as_bytes());
+    let cck = checksum_bytes(&compressed);
+    let mut envelope = format!(
+        "HAWDB_COMPRESSED_V1\ncodec\tzstd\nuncompressed_checksum\t{uck}\ncompressed_checksum\t{cck}\nuncompressed_len\t{}\ncompressed_len\t{}\n\n",
+        text.len(),
+        compressed.len()
+    )
+    .into_bytes();
+    envelope.extend_from_slice(&compressed);
+
+    // Warm once; check decode_payload does O(log N) allocs (no 128 per-line Vec<&str>).
+    assert_eq!(decode_payload(&envelope).unwrap().len(), 128);
+    let obs = crate::test_allocator::AllocationObservation::start_all();
+    let decoded = decode_payload(&envelope).unwrap();
+    let stats = obs.finish_stats();
+    assert_eq!(decoded.len(), 128);
+    assert!(
+        stats.allocations < 40,
+        "decode_payload performed per-line Vec<&str> allocations: {stats:?}"
+    );
+
+    // Overlong lines fail closed without allocating.
+    let overlong_seg = "HAWDB_SOURCE_SCAN_SEGMENT_V1\nrow\t1\t\textra\textra\n";
+    let (over_fields, over_count) = split_tab_fields::<4>(overlong_seg);
+    assert_eq!(over_count, 5);
+    let _ = over_fields;
+    let overlong_desc = format!(
+        "HAWDB_SOURCE_SCAN_SEGMENTS_V1\ngraph_epoch\t1\n{}\n",
+        (0..13)
+            .map(|i| format!("f{i}"))
+            .collect::<Vec<_>>()
+            .join("\t")
+    );
+    let crc = checksum_bytes(overlong_desc.as_bytes());
+    let full = format!("{overlong_desc}checksum\t{crc}\n");
+    assert!(decode_descriptor(&full, crc)
+        .unwrap_err()
+        .to_string()
+        .contains("invalid source scan descriptor line"));
+}
+
 struct TestDir(std::path::PathBuf);
 impl TestDir {
     fn new() -> Self {

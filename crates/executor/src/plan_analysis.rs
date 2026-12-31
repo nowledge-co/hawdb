@@ -1046,14 +1046,10 @@ pub(crate) fn hydrate_deferred_batch(
         }
         if !hydration.post_project_items.is_empty() {
             for item in &hydration.post_project_items {
-                let optional_null_var = match &item.expression {
-                    ProjectionExpression::Property { variable, .. }
-                    | ProjectionExpression::Variable { variable } => {
-                        !binding.nodes.contains_key(variable)
-                            && !binding.relationships.contains_key(variable)
-                    }
-                    _ => false,
-                };
+                let optional_null_var = deferred_entity(&item.expression).is_some_and(|variable| {
+                    !binding.nodes.contains_key(variable)
+                        && !binding.relationships.contains_key(variable)
+                });
                 let value = if optional_null_var {
                     hawdb_core::Value::Null
                 } else {
@@ -1353,6 +1349,23 @@ fn collect_sort_columns<'a>(
     expr_cols
 }
 
+// A missing optional slot also yields NULL for a coalesce of properties
+// on that same entity. Other expressions may depend on a second slot,
+// return a non-null default or raise errors even for discarded rows.
+fn deferred_entity(expr: &ProjectionExpression) -> Option<&str> {
+    match expr {
+        ProjectionExpression::Property { variable, .. }
+        | ProjectionExpression::Variable { variable } => Some(variable),
+        ProjectionExpression::Coalesce(args) => {
+            let ProjectionExpression::Property { variable, .. } = args.first()? else {
+                return None;
+            };
+            args.iter().all(|arg| matches!(arg, ProjectionExpression::Property {variable: other,..} if other == variable)).then_some(variable)
+        }
+        _ => None,
+    }
+}
+
 fn split_project_under_limit_or_topn(
     proj_items: &[Projection],
     subplan: &PhysicalPlan,
@@ -1406,24 +1419,12 @@ fn split_project_under_limit_or_topn(
             || expr_sort_columns
                 .as_ref()
                 .is_some_and(|cols| cols.contains(item.name.as_str()));
-        let is_deferrable_graph_expr = !is_sort_col
-            && match &item.expression {
-                ProjectionExpression::Property { variable, .. }
-                | ProjectionExpression::Variable { variable } => {
-                    native_nodes.contains(variable.as_str())
-                        || native_rels.contains(variable.as_str())
-                }
-                _ => false,
-            };
-        if is_deferrable_graph_expr {
+        if !is_sort_col
+            && let Some(variable) = deferred_entity(&item.expression)
+            && (native_nodes.contains(variable) || native_rels.contains(variable))
+        {
             expression_demand(&item.expression, &mut deferred_demand);
-            match &item.expression {
-                ProjectionExpression::Property { variable, .. }
-                | ProjectionExpression::Variable { variable } => {
-                    early_demand.identity(variable);
-                }
-                _ => {}
-            }
+            early_demand.identity(variable);
             deferred_items.push(item.clone());
         } else {
             expression_demand(&item.expression, &mut early_demand);

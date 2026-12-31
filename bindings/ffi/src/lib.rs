@@ -923,6 +923,10 @@ fn counters_to_json(counters: &hawdb::QueryCounters) -> serde_json::Value {
 ///   `max_read_result_rows`; 0 means no intermediate row ceiling.
 /// - `"max_read_result_payload_bytes": integer > 0` (default 67108864).
 ///   Host-wide read result payload budget; it can be tuned but not removed.
+/// - `"relational_index_mode": "materialized" | "shadow" | "demand_paged" | "authoritative"`
+///   (default "materialized"). Writable authoritative recovery can upgrade
+///   unindexed checkpoints. Read-only recovery can use resident indexes.
+/// - `"storage_residency_mode": "auto" | "materialized" | "out_of_core"` (default "auto").
 /// - `"relational_monotonic_append_fast_path": bool` (default false). Opt-in
 ///   metadata-only INSERT path for RowPage tables whose primary keys arrive
 ///   in increasing order; other inserts fall back to the ordinary path.

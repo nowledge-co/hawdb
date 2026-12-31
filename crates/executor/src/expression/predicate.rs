@@ -866,17 +866,136 @@ fn predicate_in_truth_prepared(
     predicate_in_truth_with_prepared(predicate, actual, values, context.prepared)
 }
 
+const MAX_STACK_KMP_NEEDLE_BYTES: usize = 64;
+
+#[inline]
+fn init_kmp_lps(needle: &[u8], lps: &mut [u8; MAX_STACK_KMP_NEEDLE_BYTES]) {
+    let mut prefix = 0usize;
+    for i in 1..needle.len() {
+        while prefix > 0 && needle[i] != needle[prefix] {
+            prefix = lps[prefix - 1] as usize;
+        }
+        if needle[i] == needle[prefix] {
+            prefix += 1;
+            lps[i] = prefix as u8;
+        }
+    }
+}
+
+#[inline]
+fn kmp_step(
+    needle: &[u8],
+    lps: &mut [u8; MAX_STACK_KMP_NEEDLE_BYTES],
+    lps_ready: &mut bool,
+    matched: &mut usize,
+    b: u8,
+) -> bool {
+    if *matched == 0 {
+        if b == needle[0] {
+            *matched = 1;
+            return needle.len() == 1;
+        }
+        return false;
+    }
+    if b == needle[*matched] {
+        *matched += 1;
+        return *matched == needle.len();
+    }
+    while *matched > 0 && b != needle[*matched] {
+        if *matched == 1 {
+            *matched = 0;
+            break;
+        }
+        if !*lps_ready {
+            init_kmp_lps(needle, lps);
+            *lps_ready = true;
+        }
+        *matched = lps[*matched - 1] as usize;
+    }
+    if b == needle[*matched] {
+        *matched += 1;
+        return *matched == needle.len();
+    }
+    false
+}
+
 fn contains_lowercase_needle(haystack: &str, lower_needle: &str) -> bool {
     if lower_needle.is_empty() {
         return true;
     }
-    if haystack.is_ascii() && lower_needle.is_ascii() {
+    let needle_is_ascii = lower_needle.is_ascii();
+    if haystack.is_ascii() && needle_is_ascii {
         return super::string_search::contains_ascii_lowercase(
             haystack.as_bytes(),
             lower_needle.as_bytes(),
         );
     }
-    haystack.to_lowercase().contains(lower_needle)
+    let needle = lower_needle.as_bytes();
+    // Fall back for needles larger than the stack KMP table.
+    if needle.len() > MAX_STACK_KMP_NEEDLE_BYTES {
+        return haystack.to_lowercase().contains(lower_needle);
+    }
+    let bytes = haystack.as_bytes();
+    let mut lps = [0u8; MAX_STACK_KMP_NEEDLE_BYTES];
+    let mut lps_ready = false;
+    let mut sigma_checked = false;
+    let mut matched = 0usize;
+    let mut utf8_buf = [0u8; 4];
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b < 0x80 {
+            if kmp_step(
+                needle,
+                &mut lps,
+                &mut lps_ready,
+                &mut matched,
+                b.to_ascii_lowercase(),
+            ) {
+                return true;
+            }
+            i += 1;
+            continue;
+        }
+        // U+4000..=U+9FFF (UTF-8 lead bytes 0xE4..=0xE9: CJK Ext A, Yijing
+        // Hexagrams, CJK Unified Ideographs) has zero unassigned codepoints in
+        // Unicode 16.0 and zero characters affected by `to_lowercase()`.
+        if (0xE4..=0xE9).contains(&b) && i + 3 <= bytes.len() {
+            if needle_is_ascii {
+                matched = 0;
+            } else if kmp_step(needle, &mut lps, &mut lps_ready, &mut matched, b)
+                || kmp_step(needle, &mut lps, &mut lps_ready, &mut matched, bytes[i + 1])
+                || kmp_step(needle, &mut lps, &mut lps_ready, &mut matched, bytes[i + 2])
+            {
+                return true;
+            }
+            i += 3;
+            continue;
+        }
+        // `Final_Sigma` (U+03A3, UTF-8 `[0xCE, 0xA3]`) is the sole
+        // context-sensitive mapping in `str::to_lowercase`. Scan the remaining
+        // tail at most once, only when a byte outside ASCII and
+        // U+4000..=U+9FFF is encountered, so ASCII/CJK haystacks stay
+        // single-pass while Greek inputs bail out before per-char lowercasing.
+        if !sigma_checked {
+            sigma_checked = true;
+            if bytes[i..].windows(2).any(|w| w == [0xCE, 0xA3]) {
+                return haystack.to_lowercase().contains(lower_needle);
+            }
+        }
+        let Some(ch) = haystack[i..].chars().next() else {
+            break;
+        };
+        for lower in ch.to_lowercase() {
+            for &lb in lower.encode_utf8(&mut utf8_buf).as_bytes() {
+                if kmp_step(needle, &mut lps, &mut lps_ready, &mut matched, lb) {
+                    return true;
+                }
+            }
+        }
+        i += ch.len_utf8();
+    }
+    false
 }
 
 fn evaluate_predicate_truth(
@@ -1890,5 +2009,139 @@ mod tests {
             .evaluate_pair_conjuncts_with_context(&[&missing_var_pred], &left, &right, None)
             .unwrap_err();
         assert_eq!(actual_err.to_string(), expected_err.to_string());
+    }
+
+    #[test]
+    fn contains_lowercase_needle_streaming_matches_std_to_lowercase_unicode() {
+        use hawdb_storage_contracts::NodeId;
+        use std::collections::BTreeSet;
+
+        // Explicit edge matrix: expanding U+0130 (`İ` -> `i\u{0307}`), `Final_Sigma`
+        // (`Σ`), overlapping KMP prefixes, uppercase needle chars, CJK, emoji,
+        // accented Latin, empty needle, 64-byte stack limit, and >64-byte fallback.
+        let needle_64 = "a".repeat(64);
+        let needle_65 = "a".repeat(65);
+        let hay_long = format!("中文前缀{}中文后缀", "A".repeat(70));
+        let hay_miss_long = format!("中文前缀{}中文后缀", "A".repeat(63));
+        let pairs: Vec<(&str, &str)> = vec![
+            // Empty needle
+            ("", ""),
+            ("中文", ""),
+            // Expanding U+0130 (`İ` -> `"i\u{0307}"`)
+            ("İ", "i"),
+            ("İ", "\u{0307}"),
+            ("İ", "i\u{0307}"),
+            ("İx", "ix"),
+            ("İx", "i\u{0307}x"),
+            ("İstanbul", "i\u{0307}stanbul"),
+            ("İstanbul", "istanbul"),
+            // Context-sensitive Final_Sigma (`Σ` U+03A3)
+            ("Σ", "σ"),
+            ("Σ", "ς"),
+            ("ΟΔΥΣΣΕΥΣ", "οδυσσευς"),
+            ("ΟΔΥΣΣΕΥΣ", "οδυσσευσ"),
+            ("ΣΑ", "σα"),
+            // Overlapping prefixes (must not drop match on backtrack)
+            ("中文aaab", "aab"),
+            ("中文abababac", "ababac"),
+            ("ÉÉÉx", "ééx"),
+            ("日本語αααβ", "ααβ"),
+            // Uppercase characters inside needle (must return false)
+            ("中文Abc", "Abc"),
+            ("中文abc", "ABC"),
+            ("日本語", "A"),
+            // CJK, emoji, accented Latin, Cyrillic, Greek
+            ("图数据库HawDB🔥引擎", "hawdb"),
+            ("图数据库HawDB🔥引擎", "数据库"),
+            ("图数据库HawDB🔥引擎", "🔥引擎"),
+            ("图数据库HawDB🔥引擎", "missing"),
+            ("Café 🚀 Résumé", "café"),
+            ("Café 🚀 Résumé", "résumé"),
+            ("Café 🚀 Résumé", "🚀 r"),
+            ("ПРИВЕТ мир", "привет"),
+            // UTF-8 byte expansion where haystack.len() < needle.len()
+            ("İ", "i\u{0307}"),
+            // Non-ASCII prefix before Final_Sigma (U+03A3)
+            ("İΣ", "i\u{0307}ς"),
+            ("İΣa", "i\u{0307}σa"),
+            // Kelvin sign (U+212A) lowercases to ASCII 'k'
+            ("知识K引擎", "k"),
+            ("知识K引擎", "k引"),
+            // 64-byte stack KMP boundary & 65-byte fallback
+            (&hay_long, &needle_64),
+            (&hay_long, &needle_65),
+            (&hay_miss_long, &needle_64),
+            (&hay_miss_long, &needle_65),
+        ];
+        for (haystack, needle) in &pairs {
+            let expected = haystack.to_lowercase().contains(needle);
+            let actual = contains_lowercase_needle(haystack, needle);
+            assert_eq!(
+                actual, expected,
+                "mismatch for haystack={haystack:?} needle={needle:?}"
+            );
+        }
+
+        // Verify the U+4000..=U+9FFF raw-byte fast path invariant directly
+        // against the toolchain's Unicode tables.
+        let mut utf8 = [0u8; 4];
+        for ch in '\u{4000}'..='\u{9FFF}' {
+            let lead = ch.encode_utf8(&mut utf8).as_bytes()[0];
+            assert!(
+                (0xE4..=0xE9).contains(&lead),
+                "unexpected lead byte 0x{lead:02X} for U+{:04X}",
+                ch as u32
+            );
+            let mut lower = ch.to_lowercase();
+            assert!(
+                lower.next() == Some(ch) && lower.next().is_none(),
+                "U+{:04X} changed under to_lowercase()",
+                ch as u32
+            );
+        }
+
+        // End-to-end `PropertyListContainsLower` predicate parity.
+        let mut catalog = Catalog::default();
+        let tag_node = NodeRecord {
+            id: NodeId(1),
+            labels: BTreeSet::new(),
+            properties: BTreeMap::from([(
+                "tags".to_string(),
+                Value::List(vec![
+                    Value::String("图数据库HawDB".to_string()),
+                    Value::String("İzmir".to_string()),
+                    Value::String("ΟΔΥΣΣΕΥΣ".to_string()),
+                    Value::String("🚀Alpha".to_string()),
+                    Value::Null,
+                    Value::Int(42),
+                ]),
+            )]),
+        };
+        let mut binding = Binding::values(BTreeMap::new());
+        binding.nodes.insert("n".to_string(), tag_node);
+        let store = crate::batch::tests::store::ReadFixture::default();
+        let observer = crate::observer::NoopExecutionObserver;
+        for (needle, expected) in [
+            ("hawdb", true),
+            ("数据库", true),
+            ("i\u{0307}z", true),
+            ("iz", false),
+            ("οδυσσευς", true),
+            ("🚀alpha", true),
+            ("ALPHA", false),
+            ("absent", false),
+        ] {
+            let pred = Predicate::PropertyListContainsLower {
+                variable: "n".to_string(),
+                property: "tags".to_string(),
+                value: needle.to_string(),
+            };
+            let got = evaluate_predicate(&pred, &catalog, &store, &binding, &observer).unwrap();
+            assert_eq!(
+                got, expected,
+                "PropertyListContainsLower mismatch for {needle:?}"
+            );
+        }
+        let _ = &mut catalog;
     }
 }

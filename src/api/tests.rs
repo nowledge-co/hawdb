@@ -53,6 +53,7 @@ mod anchored_match;
 mod augmentation_jobs_interrupt;
 mod augmentation_jobs_lifecycle;
 mod augmentation_jobs_reads;
+mod authoritative_transaction_index_budget;
 #[cfg(feature = "nowledge-integration")]
 mod background_maintenance;
 mod block_checkpoint;
@@ -101,6 +102,8 @@ mod graph_match_reads;
 mod graph_meta;
 mod graph_query_streaming_memory;
 mod hidden_row_id;
+#[cfg(feature = "vector-search")]
+mod hybrid_cost_model;
 mod hybrid_diagnostics;
 mod identity_columns;
 mod identity_group_keys;
@@ -239,6 +242,7 @@ mod search_projection_rebuild_facade;
 mod search_projection_schema_states;
 mod set_expressions;
 mod set_mutations;
+mod shared_eligibility;
 mod shortest_paths;
 mod simple_case_dispatch;
 mod skill_lifecycle;
@@ -278,6 +282,7 @@ mod unbounded_var_length;
 mod unlabeled_endpoint_mutations;
 mod unwind_node_match;
 mod wal_record_limit;
+mod window_functions;
 
 #[test]
 fn database_instance_identity_rejects_poisoned_store() {

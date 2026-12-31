@@ -312,6 +312,10 @@ void hawdb_boundary_profile_snapshot(struct BoundaryProfileSnapshot *out);
  *   `max_read_result_rows`; 0 means no intermediate row ceiling.
  * - `"max_read_result_payload_bytes": integer > 0` (default 67108864).
  *   Host-wide read result payload budget; it can be tuned but not removed.
+ * - `"relational_index_mode": "materialized" | "shadow" | "demand_paged" | "authoritative"`
+ *   (default "materialized"). Writable authoritative recovery can upgrade
+ *   unindexed checkpoints. Read-only recovery can use resident indexes.
+ * - `"storage_residency_mode": "auto" | "materialized" | "out_of_core"` (default "auto").
  * - `"relational_monotonic_append_fast_path": bool` (default false). Opt-in
  *   metadata-only INSERT path for RowPage tables whose primary keys arrive
  *   in increasing order; other inserts fall back to the ordinary path.
@@ -526,6 +530,25 @@ bool hawdb_import(const char *src_path,
                   struct HawdbBuffer *err_out);
 
 /**
+ * Like [`hawdb_import`] with optional UTF-8 JSON options. Only
+ * `relational_index_mode` is accepted (same values as `hawdb_open`).
+ * Persistent modes build and verify index roots before publication.
+ * Select the serving mode again when opening the destination.
+ *
+ * # Safety
+ * Same as [`hawdb_import`]. `options_json` must be NULL or readable for
+ * `options_len` bytes.
+ */
+bool hawdb_import_with_options(const char *src_path,
+                               uintptr_t src_len,
+                               const char *dest_path,
+                               uintptr_t dest_len,
+                               const char *options_json,
+                               uintptr_t options_len,
+                               struct HawdbBuffer *report_out,
+                               struct HawdbBuffer *err_out);
+
+/**
  * Verify the logical dump at `path` (`path_len` UTF-8 bytes) without
  * writing anything: every file must match its manifest length, SHA-256 and
  * record count. On success returns true and `report_out` receives
@@ -562,6 +585,18 @@ bool hawdb_verify_dump(const char *path,
 bool hawdb_confirm_dump_publication(const char *dest_path,
                                     uintptr_t dest_len,
                                     struct HawdbBuffer *err_out);
+
+/**
+ * Publish the committed state of an open persistent database and fold the
+ * WAL into a new checkpoint generation. No-op returning `true` for an
+ * in-memory handle. Read-only handles fail with `read_only`; an open
+ * transaction fails with `transaction_open`.
+ *
+ * # Safety
+ * `db` must be a live [`super::hawdb_open`] handle; `err_out` must be NULL
+ * or writable [`HawdbBuffer`] storage.
+ */
+bool hawdb_checkpoint(struct HawdbDatabase *db, struct HawdbBuffer *err_out);
 
 /**
  * Write a consistent, self-verifying backup of an open database to

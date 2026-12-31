@@ -599,3 +599,210 @@ fn out_of_core_composite_range_probe_matches_reference_across_types_and_bounds()
         }
     }
 }
+
+#[test]
+fn resident_property_index_range_and_zero_clone_probes_match_full_scan() {
+    let mut catalog = Catalog::default();
+    let mut store = GraphStore::default();
+    store
+        .create_property_index(&mut catalog, "Alpha", "score")
+        .unwrap();
+    store
+        .create_property_index(&mut catalog, "Alpha", "tag")
+        .unwrap();
+    store
+        .create_property_index(&mut catalog, "Beta", "score")
+        .unwrap();
+    store
+        .create_composite_property_index(
+            &mut catalog,
+            "Alpha",
+            &["tag".to_string(), "score".to_string()],
+        )
+        .unwrap();
+    let alpha = catalog.get_or_create_label("Alpha");
+    let beta = catalog.get_or_create_label("Beta");
+
+    // Populate enough entries across labels and properties to span multiple COW segments.
+    for i in 0..700_i64 {
+        let tag = format!("t{:02}", i % 15);
+        store
+            .create_node(
+                &mut catalog,
+                "Alpha",
+                BTreeMap::from([
+                    ("id".to_string(), Value::Int(i)),
+                    ("score".to_string(), Value::Int(i - 50)),
+                    ("tag".to_string(), Value::String(tag)),
+                ]),
+            )
+            .unwrap();
+        store
+            .create_node(
+                &mut catalog,
+                "Beta",
+                BTreeMap::from([
+                    ("id".to_string(), Value::Int(10_000 + i)),
+                    ("score".to_string(), Value::Int(i)),
+                    ("tag".to_string(), Value::String("beta".to_string())),
+                ]),
+            )
+            .unwrap();
+    }
+    // Cross-type numeric values, NULL, and missing property rows.
+    for (id, score, tag) in [
+        (20_000, Some(Value::Float(10.0)), Some("t00")),
+        (20_001, Some(Value::Float(10.5)), Some("t00")),
+        (20_002, Some(Value::Float(-0.0)), Some("t01")),
+        (
+            20_003,
+            Some(Value::Decimal(Decimal::new(1000, 2).unwrap())),
+            Some("t02"),
+        ),
+        (20_004, Some(Value::Null), Some("t03")),
+        (20_005, None, Some("t04")),
+        (20_006, Some(Value::String("not-num".to_string())), None),
+    ] {
+        let mut props = BTreeMap::from([("id".to_string(), Value::Int(id))]);
+        if let Some(score) = score {
+            props.insert("score".to_string(), score);
+        }
+        if let Some(tag) = tag {
+            props.insert("tag".to_string(), Value::String(tag.to_string()));
+        }
+        store.create_node(&mut catalog, "Alpha", props).unwrap();
+    }
+    assert!(store.property_index.segment_count() > 1);
+
+    let sorted_ids = |mut ids: Vec<NodeId>| {
+        ids.sort();
+        ids
+    };
+
+    // Single-property zero-clone point lookup.
+    for (lbl, prop, val) in [
+        (alpha, "score", Value::Int(10)),
+        (alpha, "score", Value::Float(10.5)),
+        (alpha, "tag", Value::String("t07".to_string())),
+        (alpha, "tag", Value::String("missing".to_string())),
+        (beta, "score", Value::Int(10)),
+    ] {
+        let actual = sorted_ids(
+            store
+                .seek_nodes_by_property(lbl, prop, &val)
+                .map(|n| n.id)
+                .collect(),
+        );
+        let expected = reference_ids(&store, lbl, |node| node.properties.get(prop) == Some(&val));
+        assert_eq!(actual, expected, "point seek mismatch for {prop}={val:?}");
+    }
+
+    // Composite zero-clone point lookup (hit, miss, wrong order).
+    for preds in [
+        vec![
+            ("tag".to_string(), Value::String("t00".to_string())),
+            ("score".to_string(), Value::Float(10.5)),
+        ],
+        vec![
+            ("tag".to_string(), Value::String("t05".to_string())),
+            ("score".to_string(), Value::Int(5)),
+        ],
+        vec![
+            ("score".to_string(), Value::Int(5)),
+            ("tag".to_string(), Value::String("t05".to_string())),
+        ],
+        vec![
+            ("tag".to_string(), Value::String("nope".to_string())),
+            ("score".to_string(), Value::Int(0)),
+        ],
+    ] {
+        let actual = sorted_ids(
+            store
+                .seek_nodes_by_composite_property(alpha, &preds)
+                .into_iter()
+                .map(|n| n.id)
+                .collect(),
+        );
+        let expected = reference_ids(&store, alpha, |node| {
+            preds.iter().all(|(k, v)| node.properties.get(k) == Some(v))
+        });
+        assert_eq!(actual, expected, "composite seek mismatch for {preds:?}");
+    }
+
+    // Property range scans across Included/Excluded/Unbounded/empty/cross-type bounds.
+    let v_zero = (Value::Int(0), true);
+    let v_ten_inc = (Value::Int(10), true);
+    let v_ten_exc = (Value::Int(10), false);
+    let v_twenty_exc = (Value::Int(20), false);
+    let v_dec_ten = (Value::Decimal(Decimal::new(1000, 2).unwrap()), true);
+    let v_neg_ten = (Value::Int(-10), true);
+    for (lower, upper) in [
+        (Some(&v_zero), Some(&v_twenty_exc)),
+        (Some(&v_ten_inc), Some(&v_ten_inc)),
+        (Some(&v_ten_exc), Some(&v_ten_inc)),
+        (Some(&v_twenty_exc), Some(&v_zero)),
+        (Some(&v_dec_ten), Some(&v_twenty_exc)),
+        (None, Some(&v_neg_ten)),
+        (Some(&v_zero), None),
+        (None, None),
+    ] {
+        let actual = sorted_ids(
+            store
+                .seek_nodes_by_property_range(alpha, "score", lower, upper)
+                .into_iter()
+                .map(|n| n.id)
+                .collect(),
+        );
+        let expected = reference_ids(&store, alpha, |node| {
+            node.properties
+                .get("score")
+                .is_some_and(|v| range_bounds_match(v, lower, upper))
+        });
+        assert_eq!(
+            actual, expected,
+            "range seek mismatch for lower={lower:?} upper={upper:?}"
+        );
+    }
+
+    // Full pruning filter parity across Range, IsNull, IsNotNull, In, NotEq, and DefaultIfNullOrEq.
+    let filters = [
+        PropertyFilter::Range {
+            property: "score".to_string(),
+            lower: Some((Value::Int(10), false)),
+            upper: Some((Value::Int(25), true)),
+        },
+        PropertyFilter::IsNull {
+            property: "score".to_string(),
+        },
+        PropertyFilter::IsNotNull {
+            property: "score".to_string(),
+        },
+        PropertyFilter::In {
+            property: "tag".to_string(),
+            values: vec![
+                Value::String("t00".to_string()),
+                Value::String("t07".to_string()),
+                Value::String("missing".to_string()),
+            ],
+        },
+        PropertyFilter::NotEq {
+            property: "tag".to_string(),
+            value: Value::String("t01".to_string()),
+        },
+        PropertyFilter::DefaultIfNullOrEq {
+            property: "tag".to_string(),
+            empty: Value::String("t03".to_string()),
+            default: Value::String("t03".to_string()),
+            value: Value::String("t03".to_string()),
+            negated: false,
+        },
+    ];
+    for filter in &filters {
+        let scan = store.scan_nodes_with_filter_pruning(&catalog, Some(alpha), Some(filter));
+        let actual = sorted_ids(scan.nodes.into_iter().map(|n| n.id).collect());
+        let expected = reference_ids(&store, alpha, |node| {
+            crate::predicate::property_filter_matches(filter, node.id.0, &node.properties)
+        });
+        assert_eq!(actual, expected, "pruned scan mismatch for {filter:?}");
+    }
+}

@@ -597,4 +597,80 @@ fn manual_bulk_input_admission_profile() {
     }
 }
 
+#[test]
+fn one_slot_io_scope_rejects_second_concurrent_borrow_even_with_higher_cpu_parallelism() {
+    let governor = governor();
+    let permit = Arc::new(
+        governor
+            .try_admit(RuntimeWorkRequest::background_maintenance(192 << 20).with_io_wave_slots(1))
+            .unwrap(),
+    );
+    let task = permit.bind_task_context(
+        RuntimeTaskContext::default().with_admitted_parallelism(NonZeroUsize::new(4).unwrap()),
+    );
+    let mut memory = BuildMemory::new(&task).unwrap();
+    memory.host_admission = Some(permit.clone().into());
+
+    // Holding one borrow under a one-slot storage reservation must keep any
+    // second try-acquire pending on both the main and cleanup controllers even
+    // when CPU admitted_parallelism is 4 (#3105 review P1).
+    let scope = super::super::io_phase::Scope::acquire(&task, &memory).unwrap();
+    let scoped_task = scope.task();
+    let cleanup_task = scope
+        .cleanup_task()
+        .expect("governed scope installs cleanup task")
+        .clone();
+
+    let first = match scoped_task.try_acquire_io_wave(NonZeroUsize::MIN).unwrap() {
+        hawdb_core::RuntimeIoWaveTryAcquire::Acquired(Some(permit)) => permit,
+        other => panic!("expected first one-slot borrow to succeed, got {other:?}"),
+    };
+    assert!(matches!(
+        scoped_task.try_acquire_io_wave(NonZeroUsize::MIN).unwrap(),
+        hawdb_core::RuntimeIoWaveTryAcquire::Pending
+    ));
+    assert!(matches!(
+        cleanup_task.try_acquire_io_wave(NonZeroUsize::MIN).unwrap(),
+        hawdb_core::RuntimeIoWaveTryAcquire::Pending
+    ));
+    drop(first);
+    let second = match scoped_task.try_acquire_io_wave(NonZeroUsize::MIN).unwrap() {
+        hawdb_core::RuntimeIoWaveTryAcquire::Acquired(Some(permit)) => permit,
+        other => panic!("expected borrow after release to succeed, got {other:?}"),
+    };
+    drop(second);
+    drop(cleanup_task);
+    drop(scoped_task);
+    drop(scope);
+
+    // Parallel CPU partition builds (admitted_parallelism = 4) must still
+    // complete cleanly under the strict one-slot storage I/O reservation.
+    let root = test_dir("one-slot-parallel-partitions");
+    let options = context_memory::Options::new(
+        SearchOutOfCoreGenerationBuildOptions {
+            max_content_documents: NonZeroUsize::new(4).unwrap(),
+            ..Default::default()
+        },
+        &memory,
+        &task,
+    )
+    .unwrap();
+    let mut writer = SearchOutOfCoreGenerationWriter::create_with_memory(
+        &root,
+        options,
+        task.clone(),
+        memory.clone(),
+    )
+    .unwrap();
+    for i in 0..16 {
+        writer.push(document(i)).unwrap();
+    }
+    let report = writer.finish().unwrap();
+    assert_eq!(report.document_count, 16);
+    assert_eq!(report.published_content_segments, 4);
+    assert_eq!(stage_directories(&root), 0);
+    assert_eq!(memory.ledger.snapshot().used_bytes, 0);
+    fs::remove_dir_all(root).unwrap();
+}
+
 mod mutation_phases;

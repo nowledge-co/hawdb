@@ -66,6 +66,16 @@ impl hawdb_qos::QosTelemetrySink for ReferenceMemoryProbe {
     fn record_qos(&self, _: hawdb_qos::QosTelemetryEvent) {
         self.peak.fetch_max(self.used(), Ordering::SeqCst);
     }
+
+    // A complete summary-based build can fit in one admission batch.
+    // Sample the temporary reference list before the batch releases it.
+    fn observes_units(&self) -> bool {
+        true
+    }
+
+    fn record_qos_unit(&self, _: hawdb_qos::QosUnitEvent) {
+        self.peak.fetch_max(self.used(), Ordering::SeqCst);
+    }
 }
 
 #[test]
@@ -424,6 +434,12 @@ fn scheduler() -> LocalQosScheduler {
 }
 
 fn source(rows: usize) -> RelationalState {
+    messages(rows, |seed| {
+        format!("value-{seed:04}-{}", "界🙂".repeat(800))
+    })
+}
+
+fn messages(rows: usize, payload: impl Fn(usize) -> String) -> RelationalState {
     let source = RelationalStore::new(RelationalMutationLimits::default());
     let schema = |name: &str| RelationalTableSchema {
         materialized_view: None,
@@ -460,7 +476,7 @@ fn source(rows: usize) -> RelationalState {
                     mode: RelationalInsertMode::Error,
                     rows: (0..rows)
                         .map(|seed| {
-                            let value = format!("value-{seed:04}-{}", "界🙂".repeat(800));
+                            let value = payload(seed);
                             RelationalRow::new(vec![
                                 RelationalValue::Text(format!("id-{seed:04}")),
                                 RelationalValue::Text(value.clone()),
@@ -1159,4 +1175,60 @@ fn owned_file_backed_hydration_admits_envelope_before_read_and_keeps_only_output
     }
     drop(state);
     crate::file_io::remove_dir_all(directory).unwrap();
+}
+
+#[test]
+fn checkpoint_units_follow_distinct_overflow_references_not_row_count() {
+    let measure = |state: RelationalState| {
+        let local = scheduler();
+        let probe = Arc::new(CheckpointWorkProbe::default());
+        let actual = collect(&state, None, Some(&probe.context(local.clone()))).unwrap();
+        assert_eq!(actual, collect(&state, None, None).unwrap());
+        probe.assert_released(&local);
+        probe.completed.load(Ordering::SeqCst)
+    };
+    for size in [8, 5000] {
+        let small = measure(messages(1, |_| "a".repeat(size)));
+        let large = measure(messages(256, |_| "a".repeat(size)));
+        eprintln!("payload={size} single={small} many={large}");
+        assert_eq!(large, small);
+    }
+}
+
+#[test]
+fn checkpoint_summary_and_metered_fallback_preserve_conflicts_and_snapshots() {
+    let original = source(4);
+    let work = CheckpointWorkContext::default();
+    let expected = collect(&original, None, None).unwrap();
+    let mut changed = original.clone();
+    let rows = &mut Arc::make_mut(changed.segments.get_mut("messages").unwrap()).rows;
+    let (key, first) = rows
+        .iter()
+        .next()
+        .map(|(k, r)| (k.clone(), r.clone()))
+        .unwrap();
+    let mut values = first.values().to_vec();
+    let RelationalValue::Overflow(reference) = &mut values[2] else {
+        unreachable!()
+    };
+    reference.uncompressed_bytes += 1;
+    rows.insert(key.clone(), RelationalRow::new(values));
+    let error = collect(&changed, None, None).unwrap_err();
+    assert!(error.to_string().contains("conflicting reference metadata"));
+    assert_eq!(
+        collect(&changed, None, Some(&work))
+            .unwrap_err()
+            .to_string(),
+        error.to_string()
+    );
+    let context = crate::background::CheckpointDecodeContext {
+        work: Default::default(),
+        memory: Default::default(),
+    };
+    let rows = &mut Arc::make_mut(changed.segments.get_mut("messages").unwrap()).rows;
+    rows.insert_with_allocations(key, first, Some(&context))
+        .unwrap();
+    assert!(rows.overflow_references().is_none());
+    assert_eq!(collect(&changed, None, Some(&work)).unwrap(), expected);
+    assert_eq!(collect(&original, None, Some(&work)).unwrap(), expected);
 }

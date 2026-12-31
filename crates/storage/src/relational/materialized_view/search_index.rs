@@ -129,6 +129,14 @@ pub enum SearchIndexAnalyzer {
     /// batchim-aware trailing nominal particle stripping, Hangul
     /// unigrams/bigrams, and separate Hanja runs.
     Korean,
+    /// Deterministic Malayalam analyzer: vowel-sign/virama/joiner-preserving
+    /// tokenization, split-vowel and legacy chillu canonicalization, and
+    /// suffix stripping with `-ം` sandhi restoration.
+    Malayalam,
+    /// Deterministic Tamil analyzer: vowel-sign/pulli/joiner-preserving
+    /// tokenization, split-vowel and `ஶ்ரீ` canonicalization, and
+    /// Snowball-inspired suffix stripping with sandhi restoration.
+    Tamil,
 }
 
 impl SearchIndexAnalyzer {
@@ -147,6 +155,8 @@ impl SearchIndexAnalyzer {
             SearchLanguage::Chinese => Self::Chinese,
             SearchLanguage::Japanese => Self::Japanese,
             SearchLanguage::Korean => Self::Korean,
+            SearchLanguage::Malayalam => Self::Malayalam,
+            SearchLanguage::Tamil => Self::Tamil,
         }
     }
 
@@ -164,6 +174,8 @@ impl SearchIndexAnalyzer {
             Self::Chinese => Some(SearchLanguage::Chinese),
             Self::Japanese => Some(SearchLanguage::Japanese),
             Self::Korean => Some(SearchLanguage::Korean),
+            Self::Malayalam => Some(SearchLanguage::Malayalam),
+            Self::Tamil => Some(SearchLanguage::Tamil),
         }
     }
 
@@ -219,6 +231,8 @@ impl SearchIndexAnalyzer {
             Self::Chinese => 14,
             Self::Japanese => 15,
             Self::Korean => 16,
+            Self::Malayalam => 17,
+            Self::Tamil => 18,
         }
     }
 
@@ -240,6 +254,8 @@ impl SearchIndexAnalyzer {
             14 => Some(Self::Chinese),
             15 => Some(Self::Japanese),
             16 => Some(Self::Korean),
+            17 => Some(Self::Malayalam),
+            18 => Some(Self::Tamil),
             _ => None,
         }
     }
@@ -1818,7 +1834,7 @@ mod tests {
         assert_eq!(german.name(), "german");
         assert_eq!(german.tag(), 4);
         assert_eq!(SearchIndexAnalyzer::from_tag(4), Some(german));
-        assert_eq!(SearchIndexAnalyzer::from_tag(17), None);
+        assert_eq!(SearchIndexAnalyzer::from_tag(19), None);
         assert_eq!(
             german.index_tokens("Rechnung Rechnungen"),
             ["rechnung", "rechnung"]
@@ -1960,10 +1976,47 @@ mod tests {
                 "{name}: expected {expected} in {qterms:?}"
             );
         }
-        assert_eq!(SearchIndexAnalyzer::from_tag(17), None);
+        assert_eq!(SearchIndexAnalyzer::from_tag(19), None);
         // Frozen `cjk_ngram` (tag 1) must NOT fold Traditional -> Simplified.
         let frozen_cjk = SearchIndexAnalyzer::from_tag(1).unwrap();
         assert!(frozen_cjk.index_tokens("資料庫").contains(&"資料".into()));
         assert!(!frozen_cjk.index_tokens("資料庫").contains(&"资料".into()));
+    }
+
+    #[test]
+    fn indic_analyzers_round_trip_tags_and_normalize() {
+        for (tag, name, doc, query, expected) in [
+            (
+                17u8,
+                "malayalam",
+                "കേരളം അവന\u{0D4D}\u{200D} വിഷയങ്ങൾ",
+                "കേരളത്തിൽ",
+                "കേരളം",
+            ),
+            (18u8, "tamil", "தமிழ்நாடு ஶ்ரீ புத்தகங்கள்", "தமிழ்நாட்டில்", "தமிழ்நாடு"),
+        ] {
+            let analyzer = SearchIndexAnalyzer::parse(name).expect(name);
+            assert_eq!(analyzer.name(), name);
+            assert_eq!(analyzer.tag(), tag);
+            assert_eq!(SearchIndexAnalyzer::from_tag(tag), Some(analyzer));
+            assert!(!analyzer.compound_splitting());
+            let tokens = analyzer.index_tokens(doc);
+            assert!(
+                tokens.iter().any(|t| t == expected),
+                "{name}: expected {expected} in {tokens:?}"
+            );
+            let qterms = analyzer.query_terms(query);
+            assert!(
+                qterms.iter().any(|t| t == expected),
+                "{name}: expected {expected} in {qterms:?}"
+            );
+        }
+        assert_eq!(SearchIndexAnalyzer::from_tag(19), None);
+        // Frozen `unicode_fold` (tag 2) must keep splitting Tamil on pulli.
+        let frozen_fold = SearchIndexAnalyzer::from_tag(2).unwrap();
+        assert_eq!(
+            frozen_fold.index_tokens("தமிழ்நாடு"),
+            vec!["தமிழ", "ந\u{bbe}டு"]
+        );
     }
 }

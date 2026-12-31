@@ -140,7 +140,7 @@ fn durable_single_row_commit_does_not_walk_resident_rows() {
         "single-row commit sized {small} row entries at 1,000 rows and {large} at 8,000 rows"
     );
 
-    // Positive control: a resident-row walk on this thread is observable.
+    // Checkpoint planning also reads the maintained totals.
     let before = row_entry_byte_probe::visits();
     store
         .relational_state()
@@ -148,8 +148,10 @@ fn durable_single_row_commit_does_not_walk_resident_rows() {
             Ok::<_, std::convert::Infallible>(())
         })
         .unwrap();
-    assert!(row_entry_byte_probe::visits() - before >= 8_000);
+    assert_eq!(row_entry_byte_probe::visits(), before);
+    // Positive control: assert_row_bytes_exact runs the independent full fold.
     assert_row_bytes_exact(&store);
+    assert!(row_entry_byte_probe::visits() - before >= 8_000);
 
     drop(store);
     let _ = std::fs::remove_dir_all(path);

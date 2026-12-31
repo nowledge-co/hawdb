@@ -164,4 +164,22 @@ describe("Bun backup, restore and scrub", () => {
     expect(existsSync(join(root, "from-memory"))).toBe(false);
     expect(failure(() => memory.scrub()).kind).toBe("closed");
   }, 60_000);
+
+  test("checkpoint publishes persistent state, no-ops in memory and refuses invalid states", () => {
+    const root = workspace();
+    const database = seeded(join(root, "database"));
+    expect(database.checkpoint()).toBeUndefined();
+    failure(() => database.transaction(() => database.checkpoint()));
+    database.close();
+    expect(failure(() => database.checkpoint()).kind).toBe("closed");
+
+    const reader = library.open(join(root, "database"), { readOnly: true });
+    expect(failure(() => reader.checkpoint()).kind).toBe("read_only");
+    expect(ids(reader)).toEqual([[1], [2], [3]]);
+    reader.close();
+
+    const memory = library.openInMemory();
+    expect(memory.checkpoint()).toBeUndefined();
+    memory.close();
+  }, 60_000);
 });

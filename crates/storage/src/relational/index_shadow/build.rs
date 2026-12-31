@@ -13,8 +13,8 @@
 // limitations under the License.
 
 use super::{
-    encode_relational_key, IndexLeafEntry, RelationalIndexShadowConfig, RelationalIndexShadowError,
-    TreeWriter,
+    encode_relational_key, tick_index_work, tick_index_work_now, IndexLeafEntry,
+    RelationalIndexShadowConfig, RelationalIndexShadowError, TreeWriter,
 };
 use crate::file_io::{self as fs, File};
 use crate::relational::{
@@ -49,6 +49,7 @@ pub(super) struct IndexBuildInput<'a> {
     pub root_ordinal: usize,
     pub config: RelationalIndexShadowConfig,
     pub max_spill_bytes: u64,
+    pub work: Option<&'a crate::background::CheckpointWorkContext>,
 }
 
 #[derive(Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -95,6 +96,7 @@ pub(super) fn write_index_from_rows(
         root_ordinal,
         config,
         max_spill_bytes,
+        work,
     } = input;
     debug_assert_ne!(definition.role, RelationalIndexRole::Primary);
     let positions = column_positions(schema, &definition.columns).map_err(|error| {
@@ -117,7 +119,10 @@ pub(super) fn write_index_from_rows(
         config,
         max_spill_bytes,
     );
+    let mut work_counter = 0usize;
+    tick_index_work_now(work)?;
     source.visit_rows(table, &mut |primary_key, row| {
+        tick_index_work(work, &mut work_counter)?;
         if !index_entry_includes_row(schema, definition, row, &positions).map_err(|error| {
             RelationalIndexShadowError::Corrupt(format!(
                 "cannot evaluate predicate for relational index {table}.{}: {error}",
@@ -139,8 +144,8 @@ pub(super) fn write_index_from_rows(
         })
     })?;
     sorter
-        .finish()?
-        .write(tree, definition.role, definition.columns.len())
+        .finish(work)?
+        .write(tree, definition.role, definition.columns.len(), work)
 }
 
 struct IndexEntrySorter {
@@ -204,8 +209,12 @@ impl IndexEntrySorter {
         Ok(())
     }
 
-    fn finish(mut self) -> Result<IndexEntrySource, RelationalIndexShadowError> {
+    fn finish(
+        mut self,
+        work: Option<&crate::background::CheckpointWorkContext>,
+    ) -> Result<IndexEntrySource, RelationalIndexShadowError> {
         if self.runs.paths.is_empty() {
+            tick_index_work_now(work)?;
             self.chunk.sort_unstable();
             return Ok(IndexEntrySource::Memory {
                 entries: self.chunk,
@@ -216,9 +225,10 @@ impl IndexEntrySorter {
             });
         }
         if !self.chunk.is_empty() {
+            tick_index_work_now(work)?;
             self.runs.spill(&mut self.chunk)?;
         }
-        self.runs.compact_to_one()?;
+        self.runs.compact_to_one(work)?;
         let report = IndexSortReport {
             spill_run_count: self.runs.next_run_sequence,
             spill_bytes: self.runs.spill_bytes,
@@ -252,20 +262,21 @@ impl IndexEntrySource {
         tree: &mut TreeWriter<'_>,
         role: RelationalIndexRole,
         key_column_count: usize,
+        work: Option<&crate::background::CheckpointWorkContext>,
     ) -> Result<IndexSortReport, RelationalIndexShadowError> {
         match self {
             Self::Memory { entries, report } => {
                 let mut cursor = MemoryCursor {
                     entries: entries.into_iter(),
                 };
-                write_sorted_entries(tree, role, key_column_count, &mut cursor)?;
+                write_sorted_entries(tree, role, key_column_count, &mut cursor, work)?;
                 Ok(report)
             }
             Self::Spilled { runs, report } => {
                 let path = runs.single_path()?;
                 let mut cursor =
                     RunReader::open(path, runs.config, final_reader_buffer_bytes(runs.config))?;
-                write_sorted_entries(tree, role, key_column_count, &mut cursor)?;
+                write_sorted_entries(tree, role, key_column_count, &mut cursor, work)?;
                 Ok(report)
             }
         }
@@ -286,16 +297,45 @@ impl SortedEntryCursor for MemoryCursor {
     }
 }
 
+struct UniquePrefixTracker {
+    bytes: Vec<u8>,
+    initialized: bool,
+}
+
+impl UniquePrefixTracker {
+    const fn new() -> Self {
+        Self {
+            bytes: Vec::new(),
+            initialized: false,
+        }
+    }
+
+    fn check_and_record(&mut self, prefix: &[u8]) -> Result<(), RelationalIndexShadowError> {
+        if self.initialized && self.bytes.as_slice() == prefix {
+            return Err(RelationalIndexShadowError::Corrupt(
+                "unique relational covering index contains duplicate logical keys".to_string(),
+            ));
+        }
+        self.bytes.clear();
+        self.bytes.extend_from_slice(prefix);
+        self.initialized = true;
+        Ok(())
+    }
+}
+
 fn write_sorted_entries(
     tree: &mut TreeWriter<'_>,
     role: RelationalIndexRole,
     key_column_count: usize,
     cursor: &mut dyn SortedEntryCursor,
+    work: Option<&crate::background::CheckpointWorkContext>,
 ) -> Result<(), RelationalIndexShadowError> {
     let mut pending = cursor.next_entry()?;
-    let mut previous_unique_prefix = None;
+    let mut previous_unique_prefix = UniquePrefixTracker::new();
     let mut prefix_ends = Vec::new();
+    let mut work_counter = 0usize;
     while let Some(first) = pending.take() {
+        tick_index_work(work, &mut work_counter)?;
         let index_key = first.index_key;
         if role.is_unique() {
             crate::relational::ordered_key::ordered_relational_key_prefix_ends(
@@ -311,15 +351,7 @@ fn write_sorted_entries(
                         "unique relational index key omits a declared key column".to_string(),
                     )
                 })?;
-            if previous_unique_prefix
-                .as_ref()
-                .is_some_and(|previous: &Vec<u8>| previous.as_slice() == &index_key[..end])
-            {
-                return Err(RelationalIndexShadowError::Corrupt(
-                    "unique relational covering index contains duplicate logical keys".to_string(),
-                ));
-            }
-            previous_unique_prefix = Some(index_key[..end].to_vec());
+            previous_unique_prefix.check_and_record(&index_key[..end])?;
         }
         let mut first_row_id = Some(first.row_id);
         let mut cursor_failed = false;
@@ -421,7 +453,10 @@ impl SpillRuns {
         Ok(())
     }
 
-    fn compact_to_one(&mut self) -> Result<(), RelationalIndexShadowError> {
+    fn compact_to_one(
+        &mut self,
+        work: Option<&crate::background::CheckpointWorkContext>,
+    ) -> Result<(), RelationalIndexShadowError> {
         let fan_in = self.config.max_sort_merge_fan_in.get();
         if fan_in < 2 {
             return Err(RelationalIndexShadowError::Admission(
@@ -444,7 +479,7 @@ impl SpillRuns {
                     return Err(error);
                 }
                 let path = self.next_path();
-                let result = merge_run_group(group, &path, self.config);
+                let result = merge_run_group(group, &path, self.config, work);
                 let (bytes, peak_memory_bytes) = match result {
                     Ok(report) => report,
                     Err(error) => {
@@ -627,6 +662,7 @@ fn merge_run_group(
     sources: &[PathBuf],
     destination: &Path,
     config: RelationalIndexShadowConfig,
+    work: Option<&crate::background::CheckpointWorkContext>,
 ) -> Result<(u64, usize), RelationalIndexShadowError> {
     let participant_count = sources.len().saturating_add(1);
     let io_buffer_bytes = merge_io_buffer_bytes(config, participant_count);
@@ -672,7 +708,10 @@ fn merge_run_group(
     writer.write_all(RUN_HEADER).map_err(spill_write_error)?;
     let mut written_bytes = RUN_HEADER.len() as u64;
     let mut previous: Option<(Vec<u8>, Vec<u8>)> = None;
+    let mut work_counter = 0usize;
+    tick_index_work_now(work)?;
     while let Some(Reverse((entry, run_index))) = heap.pop() {
+        tick_index_work(work, &mut work_counter)?;
         heap_entry_bytes = heap_entry_bytes.saturating_sub(entry.resident_bytes()?);
         if previous.as_ref().is_some_and(|(key, row_id)| {
             (key.as_slice(), row_id.as_slice())
@@ -957,7 +996,7 @@ mod tests {
         runs.spill(&mut vec![entry(2)]).expect("spill second run");
 
         let error = runs
-            .compact_to_one()
+            .compact_to_one(None)
             .expect_err("merge output must be admitted before it is created");
         assert!(matches!(
             error,
@@ -970,5 +1009,159 @@ mod tests {
             .next()
             .is_none());
         std::fs::remove_dir_all(directory).expect("remove relational index spill fixture");
+    }
+
+    #[test]
+    fn unique_prefix_tracker_handles_empty_duplicates_switches_and_reuses_buffer() {
+        let mut tracker = UniquePrefixTracker::new();
+        // Empty prefix must not be confused with the uninitialized state.
+        tracker
+            .check_and_record(&[])
+            .expect("first empty prefix is accepted");
+        let err = tracker
+            .check_and_record(&[])
+            .expect_err("consecutive empty prefix must be rejected");
+        assert!(matches!(
+            err,
+            RelationalIndexShadowError::Corrupt(message)
+                if message == "unique relational covering index contains duplicate logical keys"
+        ));
+
+        // Switching away from and back to empty or different-length prefixes works.
+        tracker
+            .check_and_record(&[1, 2])
+            .expect("switch from empty to non-empty prefix");
+        let err = tracker
+            .check_and_record(&[1, 2])
+            .expect_err("consecutive non-empty prefix must be rejected");
+        assert!(matches!(
+            err,
+            RelationalIndexShadowError::Corrupt(message)
+                if message == "unique relational covering index contains duplicate logical keys"
+        ));
+        tracker
+            .check_and_record(&[1, 2, 3])
+            .expect("switch to longer prefix");
+        tracker
+            .check_and_record(&[])
+            .expect("switch back to empty prefix");
+        let err = tracker
+            .check_and_record(&[])
+            .expect_err("consecutive empty prefix after switch must be rejected");
+        assert!(matches!(
+            err,
+            RelationalIndexShadowError::Corrupt(message)
+                if message == "unique relational covering index contains duplicate logical keys"
+        ));
+
+        // Fixed-width distinct keys reuse one allocation across the entire run.
+        let mut reused = UniquePrefixTracker::new();
+        let obs = crate::test_allocator::AllocationObservation::start_all();
+        for id in 0u64..1_000 {
+            reused
+                .check_and_record(&id.to_be_bytes())
+                .expect("distinct fixed-width prefix");
+        }
+        let stats = obs.finish_stats();
+        assert_eq!(
+            stats.allocations, 1,
+            "expected a single buffer allocation for 1000 distinct fixed-width prefixes"
+        );
+    }
+
+    #[test]
+    fn write_sorted_entries_rejects_duplicate_covering_prefix_and_preserves_distinct_switches() {
+        use crate::relational::index_shadow::{IndexIdentity, SlotWriter};
+        use crate::relational::{RelationalKey, RelationalValue};
+
+        let config = RelationalIndexShadowConfig::default();
+        let nonce = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let path = std::env::temp_dir().join(format!(
+            "hawdb-idx-build-dup-{}-{nonce}.tmp",
+            std::process::id()
+        ));
+
+        let encode_entry = |k: &str, inc: &str, pk: i64| EncodedIndexEntry {
+            index_key: encode_relational_key(&RelationalKey(vec![
+                RelationalValue::Text(k.to_string()),
+                RelationalValue::Text(inc.to_string()),
+            ]))
+            .expect("encode key"),
+            row_id: encode_relational_key(&RelationalKey(vec![RelationalValue::BigInt(pk)]))
+                .expect("encode pk"),
+        };
+
+        // 1) Duplicate logical prefix with different INCLUDE payload fails with exact message.
+        {
+            let file = File::create(&path).expect("create dup fixture");
+            let mut pages = SlotWriter::new(file, 1, 1, config.page_limits);
+            let mut tree = TreeWriter::new(
+                &mut pages,
+                IndexIdentity {
+                    namespace: "items".to_string(),
+                    name: "items_u_idx".to_string(),
+                },
+                RelationalIndexRole::DeclaredUnique,
+                hawdb_integrity::Sha256Digest::from_bytes([0u8; 32]),
+                1,
+                config.max_build_metadata_bytes.get(),
+            );
+            let mut cursor = MemoryCursor {
+                entries: vec![encode_entry("dup", "a", 1), encode_entry("dup", "b", 2)].into_iter(),
+            };
+            let err = write_sorted_entries(
+                &mut tree,
+                RelationalIndexRole::DeclaredUnique,
+                1,
+                &mut cursor,
+                None,
+            )
+            .expect_err("duplicate logical prefix in unique covering index must fail");
+            assert!(matches!(
+                err,
+                RelationalIndexShadowError::Corrupt(message)
+                    if message == "unique relational covering index contains duplicate logical keys"
+            ));
+        }
+
+        // 2) Distinct prefixes (including empty-string text key) succeed cleanly.
+        {
+            let file = File::create(&path).expect("create distinct fixture");
+            let mut pages = SlotWriter::new(file, 1, 1, config.page_limits);
+            let mut tree = TreeWriter::new(
+                &mut pages,
+                IndexIdentity {
+                    namespace: "items".to_string(),
+                    name: "items_u_idx".to_string(),
+                },
+                RelationalIndexRole::DeclaredUnique,
+                hawdb_integrity::Sha256Digest::from_bytes([0u8; 32]),
+                1,
+                config.max_build_metadata_bytes.get(),
+            );
+            let mut cursor = MemoryCursor {
+                entries: vec![
+                    encode_entry("", "first", 1),
+                    encode_entry("a", "second", 2),
+                    encode_entry("aa", "third", 3),
+                ]
+                .into_iter(),
+            };
+            write_sorted_entries(
+                &mut tree,
+                RelationalIndexRole::DeclaredUnique,
+                1,
+                &mut cursor,
+                None,
+            )
+            .expect("distinct prefixes including empty string succeed");
+            let (root, _peak) = tree.finish().expect("finish distinct tree");
+            assert!(root.root_page_id.get() >= 1);
+        }
+
+        let _ = std::fs::remove_file(&path);
     }
 }

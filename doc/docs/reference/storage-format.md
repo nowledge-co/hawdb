@@ -96,7 +96,8 @@ HawDB currently tracks persistent format version **`11`**. HawDB guarantees back
 | `crates/search/src/out_of_core/manifest_version.rs` | `pub(crate) const LANGUAGE_ANALYZER_VERSION: u16 = 12;` |
 | `crates/search/src/out_of_core/manifest_version.rs` | `pub(crate) const COMPOUND_SPLITTING_VERSION: u16 = 13;` |
 | `crates/search/src/out_of_core/manifest_version.rs` | `pub(crate) const CJK_LANGUAGE_ANALYZER_VERSION: u16 = 14;` |
-| `crates/search/src/out_of_core/manifest_version.rs` | `pub(super) const READER_VERSION: u16 = CJK_LANGUAGE_ANALYZER_VERSION;` |
+| `crates/search/src/out_of_core/manifest_version.rs` | `pub(crate) const INDIC_LANGUAGE_ANALYZER_VERSION: u16 = 15;` |
+| `crates/search/src/out_of_core/manifest_version.rs` | `pub(super) const READER_VERSION: u16 = INDIC_LANGUAGE_ANALYZER_VERSION;` |
 | `crates/search/src/out_of_core/metadata_blocks.rs` | `pub(super) const MAGIC: &[u8; 8] = b"HDMBLK01";` |
 | `crates/search/src/out_of_core/metadata_blocks.rs` | `pub(super) const LAYOUT_VERSION: u16 = 1;` |
 | `crates/search/src/out_of_core/mutation_run.rs` | `pub(super) const MUTATION_RUN_FORMAT: &str = "HAWDB_SEARCH_MUTATION_RUN_V1";` |
@@ -227,8 +228,11 @@ HawDB currently tracks persistent format version **`11`**. HawDB guarantees back
 | `crates/storage/src/relational/row_page/delta/codec.rs` | `const FORMAT_VERSION: u16 = 2;` |
 | `crates/storage/src/relational/row_page/publication/manifest.rs` | `const MANIFEST_MAGIC_PREFIX: &[u8; 6] = b"SKRPGM";` |
 | `crates/storage/src/relational/row_page/publication/manifest.rs` | `const MANIFEST_MAGIC: &[u8; 8] = b"SKRPGM05";` |
-| `crates/storage/src/relational/row_page/publication/manifest.rs` | `const ROW_PAGE_FORMAT_VERSION: u16 = 5;` |
+| `crates/storage/src/relational/row_page/publication/manifest.rs` | `const CHUNKED_MANIFEST_MAGIC: &[u8; 8] = b"SKRPGM06";` |
+| `crates/storage/src/relational/row_page/publication/manifest.rs` | `const ROW_PAGE_FORMAT_VERSION: u16 = 6;` |
+| `crates/storage/src/relational/row_page/publication/manifest.rs` | `const FLAT_MAX_FORMAT_VERSION: u16 = 5;` |
 | `crates/storage/src/relational/row_page/publication/manifest.rs` | `const MANIFEST_VERSION: u16 = 1;` |
+| `crates/storage/src/relational/row_page/publication/root/dir_tree.rs` | `pub(in crate::relational::row_page::publication) const CHUNKED_DIR_FORMAT_VERSION: u16 = 6;` |
 | `crates/storage/src/relational/row_page.rs` | `const ROW_PAGE_MAGIC_PREFIX: &[u8; 7] = b"SKINROW";` |
 | `crates/storage/src/relational/row_page.rs` | `const ROW_PAGE_MAGIC: &[u8; 8] = b"SKINROW1";` |
 | `crates/storage/src/relational/row_page.rs` | `const ROW_PAGE_VERSION: u16 = 1;` |
@@ -263,6 +267,8 @@ HawDB currently tracks persistent format version **`11`**. HawDB guarantees back
 | `crates/storage-codec/src/checkpoint_block_manifest.rs` | `pub const BLOCK_MANIFEST_FORMAT_VERSION: u16 = 2;` |
 | `crates/storage-codec/src/checkpoint_block_table.rs` | `pub const BLOCK_TABLE_MAGIC: &[u8; 8] = b"SKNBLT01";` |
 | `crates/storage-codec/src/checkpoint_block_table.rs` | `pub const BLOCK_TABLE_FORMAT_VERSION: u16 = 2;` |
+| `crates/storage-codec/src/row_page_dir.rs` | `pub const ROW_PAGE_DIR_MAGIC: &[u8; 8] = b"SKRPDB01";` |
+| `crates/storage-codec/src/row_page_dir.rs` | `pub const ROW_PAGE_DIR_FORMAT_VERSION: u16 = 1;` |
 
 ## `crates/vector-projection`
 

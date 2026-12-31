@@ -103,6 +103,17 @@ impl<T> CheckpointValues<T> {
         work: &CheckpointWorkContext,
     ) -> Result<(), CheckpointWorkError> {
         let unit = work.start_unit()?;
+        self.push_in_unit(value, work)?;
+        unit.finish();
+        work.checkpoint()
+    }
+
+    /// Only for callers already inside a bounded checkpoint work unit.
+    pub(crate) fn push_in_unit(
+        &mut self,
+        value: T,
+        work: &CheckpointWorkContext,
+    ) -> Result<(), CheckpointWorkError> {
         if self.values.len() == self.capacity {
             return Err(work.record_failure(CheckpointWorkError::Allocation {
                 bytes: self
@@ -113,8 +124,7 @@ impl<T> CheckpointValues<T> {
             }));
         }
         self.values.push(value);
-        unit.finish();
-        work.checkpoint()
+        Ok(())
     }
 
     pub(crate) fn share(

@@ -16,6 +16,7 @@ mod json_fuzz;
 mod relational;
 mod search_compose_fuzz;
 mod simd_and_plan_cache;
+mod window_fuzz;
 
 mod dqe;
 

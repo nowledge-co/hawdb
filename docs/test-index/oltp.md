@@ -1,0 +1,42 @@
+# OLTP workload laboratory
+
+Owner: `tools/oltp/src/tests.rs`
+Lane: Manual independent Cargo workspace; no CI, scheduled job or default suite.
+Replay: `cargo test --locked --manifest-path tools/oltp/Cargo.toml --all-targets`
+
+Owns frozen request identity/budget refusal, two-engine sequential output/content
+agreement across all five TPC-C-derived transaction types, persistent reopen,
+multi-client atomicity/ledger invariants, and both-adapter checks for expected
+New-Order rollback, remote stock effects, quantity/amount parameter positions,
+remote bad-credit Payment and Delivery, SQLite numbered/literal binding,
+commit-inclusive latency and safe-conflict versus unknown-commit retry boundaries.
+Missing early/final valid items and an early miss before a deliberate sentinel
+are fatal; only a missing final sentinel is an expected abort. An injected
+outcome mismatch is refused before commit/sample publication. Both adapters
+simulate whole lost acknowledged Payment/New-Order transactions in warmup and
+measurement across two client traces: internal ledgers/reopen hashes still agree,
+but exact frozen request-ID inventories must fail before and after reopen.
+An owned pathname collision verifies that a failed HawDB run retains its failure
+receipt and original bytes while SQLite still completes; overall qualification
+remains false. Both database adapters use synchronous
+commits. The smoke fixture uses one district/10 customers/15 items; the remote
+stock regression uses two warehouses. Tests retain their uniquely named temporary
+directories for diagnosis. No process-kill or power-loss safety claim is made.
+
+First builds compile the embedded HawDB dependency graph and bundled SQLite;
+keep compilation and fixture/validation cost distinct from measured transaction
+time. The full workload, deviations, concurrency/latency semantics, manual release
+commands and future adapter contract live in [tools/oltp/README.md](../../tools/oltp/README.md).
+
+The two-engine and concurrent fixtures also exercise saved-report comparison.
+Check commit throughput, latency, zero baselines, optional reopen timings,
+older reports and refusal of incomplete or mismatched samples, statistics,
+rounds, outputs, profiles and inconsistent or overflowing store file totals. Reuse existing small stores to avoid a second
+load. See the [manual diff workflow](../../tools/oltp/README.md#compare-two-saved-runs).
+
+Retry admission coverage lives in the native library unit suite
+(`cargo test --locked -p hawdb --lib retry_gate`). It covers concurrent
+ordinary attempts, draining, FIFO ordering, exclusion and timeout cleanup.
+The independent OLTP tests above inject repeated conflicts to check protection
+from begin through commit and reset on the next request. Manual hot replay
+uses seed 7, four clients, 125 transactions and 12 warmups per client.

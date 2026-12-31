@@ -19,6 +19,7 @@
 
 mod consumption;
 mod diagnostics;
+mod eligibility;
 mod execution;
 mod probe;
 mod report;
@@ -28,6 +29,10 @@ pub use consumption::{
     BoundedSearchCandidateOutput, ExhaustiveSearchCandidates, SearchCandidateExhaustionError,
 };
 pub use diagnostics::HybridExecutionDiagnostics;
+pub use eligibility::{ExternalEligibleIds, SharedSearchEligibility, SharedSearchEligibilityStats};
+pub(crate) use eligibility::{
+    SharedCandidateBlock, SharedEligibilityBacking, SharedEligibilityFence,
+};
 pub use probe::parse_search_candidate_shadow_probe;
 pub use report::{
     advised_compressed_vector_search_mode, effective_search_candidate_mode,

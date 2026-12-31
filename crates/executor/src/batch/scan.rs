@@ -723,25 +723,39 @@ pub(super) fn stream_filtered_adjacency_expand_batches(
             if remaining == 0 {
                 return Ok(BatchControl::Stop);
             }
-            let mut filtered = Vec::with_capacity(batch.len().min(remaining));
-            for binding in batch {
-                if evaluate_predicate_observed(
+            // Keep the expansion allocation and the projected property slots.
+            // Do not evaluate a later predicate after a stop or the first error.
+            let mut filtered = batch;
+            let mut kept = 0;
+            let mut error = None;
+            filtered.retain(|binding| {
+                if kept == remaining || error.is_some() {
+                    return false;
+                }
+                match evaluate_predicate_observed(
                     predicate,
                     catalog,
                     store,
-                    &binding,
+                    binding,
                     context.observer,
                     crate::store::AdjacencyReadMemory {
                         budget_bytes: context.memory.query_memory_bytes.get(),
                         account: Some(&predicate_account),
                     },
                     context.task_context,
-                )? {
-                    filtered.push(binding);
-                    if filtered.len() == remaining {
-                        break;
+                ) {
+                    Ok(pass) => {
+                        kept += usize::from(pass);
+                        pass
+                    }
+                    Err(e) => {
+                        error = Some(e);
+                        false
                     }
                 }
+            });
+            if let Some(error) = error {
+                return Err(error);
             }
             emitted = emitted.saturating_add(filtered.len());
             if !filtered.is_empty() && emit(filtered)? == BatchControl::Stop {
@@ -933,6 +947,7 @@ pub(super) fn stream_adjacency_expand_batches(
     let mut output = Vec::new();
     let mut output_bytes = 0usize;
     let mut output_spare_slot_bytes = 0usize;
+    let mut node_slot_pool = crate::binding::GraphSlotPairPool::new();
     let mut expand_scratch = crate::scan::ExpandScratch::default();
     let mut expand_batch = |batch: BindingBatch| -> Result<BatchControl> {
         runtime_checkpoint(context.task_context)?;
@@ -957,6 +972,7 @@ pub(super) fn stream_adjacency_expand_batches(
                 output_bytes: &mut output_bytes,
                 output_spare_slot_bytes: &mut output_spare_slot_bytes,
                 output_lease: &mut output_lease,
+                node_slot_pool: &mut node_slot_pool,
                 emit,
             };
             let source_label_mismatch = binding
@@ -1020,6 +1036,7 @@ pub(super) fn stream_adjacency_expand_batches(
         output_lease.reset();
     }
     if !output.is_empty() && emit(output)? == BatchControl::Stop {
+        node_slot_pool.clear();
         record_graph_expansion_state(
             context.observer,
             &graph_expansion,
@@ -1030,6 +1047,7 @@ pub(super) fn stream_adjacency_expand_batches(
         );
         return Ok(BatchControl::Stop);
     }
+    node_slot_pool.clear();
     record_graph_expansion_state(
         context.observer,
         &graph_expansion,
@@ -1318,6 +1336,7 @@ struct ExpandBatchConsumer<'a, 'context> {
     output_bytes: &'a mut usize,
     output_spare_slot_bytes: &'a mut usize,
     output_lease: &'a mut crate::QueryMemoryLease,
+    node_slot_pool: &'a mut crate::binding::GraphSlotPairPool<NodeRecord>,
     emit: &'a mut dyn FnMut(BindingBatch) -> Result<BatchControl>,
 }
 
@@ -1325,7 +1344,9 @@ impl crate::scan::ExpandedBindingConsumer for ExpandBatchConsumer<'_, '_> {
     fn push(
         &mut self,
         preview: crate::scan::ExpandedBindingPreview<'_>,
-        create: impl FnOnce() -> crate::scan::ExpandedBinding,
+        create: impl FnOnce(
+            Option<&mut crate::binding::GraphSlotPairPool<NodeRecord>>,
+        ) -> crate::scan::ExpandedBinding,
     ) -> Result<ScanControl> {
         runtime_checkpoint(self.context.task_context)?;
         let scoring = self.context.observer.seed_graph_scoring_input().is_some();
@@ -1368,7 +1389,14 @@ impl crate::scan::ExpandedBindingConsumer for ExpandBatchConsumer<'_, '_> {
             self.output_lease.reset();
             *self.output_bytes = 0;
             *self.output_spare_slot_bytes = 0;
-            if (self.emit)(emitted)? == BatchControl::Stop {
+            let node_pending = self
+                .node_slot_pool
+                .track_batch(emitted.iter().map(|binding| &binding.nodes));
+            let control = (self.emit)(emitted)?;
+            if let Some(pending) = node_pending {
+                self.node_slot_pool.reclaim_batch(pending);
+            }
+            if control == BatchControl::Stop {
                 return Ok(ScanControl::Stop);
             }
             net_candidate_bytes = candidate_bytes;
@@ -1385,7 +1413,7 @@ impl crate::scan::ExpandedBindingConsumer for ExpandBatchConsumer<'_, '_> {
         // The lazy constructor cannot run until its complete retained output
         // allocation is charged. This same lease then owns the buffered row.
         self.output_lease.grow(net_candidate_bytes)?;
-        let mut candidate = create();
+        let mut candidate = create(Some(self.node_slot_pool));
         if scoring {
             crate::scoring::advance_seed_hop(
                 &mut candidate.binding,
@@ -1510,6 +1538,7 @@ mod expand_output_tests {
             }
             let buffered_bytes = output_bytes;
             let mut graph_expansion = GraphExpansionExecutionState::new(None, 0, 0);
+            let mut node_slot_pool = crate::binding::GraphSlotPairPool::new();
             {
                 let mut sink = ExpandBatchConsumer {
                     context,
@@ -1519,6 +1548,7 @@ mod expand_output_tests {
                     output_bytes: &mut output_bytes,
                     output_spare_slot_bytes: &mut output_spare_slot_bytes,
                     output_lease: &mut lease,
+                    node_slot_pool: &mut node_slot_pool,
                     emit: &mut emit,
                 };
                 let mut push = || {
@@ -1530,7 +1560,7 @@ mod expand_output_tests {
                             target_id: None,
                             hop: 0,
                         },
-                        || {
+                        |_| {
                             // The complete output lease must already exist when
                             // ownership is constructed, including at the exact cap.
                             assert_eq!(ledger.snapshot().used_bytes, bytes);

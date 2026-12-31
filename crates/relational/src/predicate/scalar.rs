@@ -165,15 +165,44 @@ impl Scalar {
                 document,
                 path_elems,
             } => {
+                const MAX_INLINE_JSON_PATH_ELEMS: usize = 8;
                 let doc = document.evaluate(resolve)?;
-                let evaluated_elems = path_elems
-                    .iter()
-                    .map(|elem| elem.evaluate(resolve))
-                    .collect::<Result<Vec<_>>>()?;
-                let refs = evaluated_elems
-                    .iter()
-                    .map(EvalValue::as_ref)
-                    .collect::<Vec<_>>();
+                if path_elems.is_empty() {
+                    return Ok(EvalValue::Owned(evaluate_json_function(
+                        *kind,
+                        doc.as_ref(),
+                        &[],
+                    )?));
+                }
+                if path_elems.len() <= MAX_INLINE_JSON_PATH_ELEMS {
+                    let mut evaluated_elems: [Option<EvalValue<'_>>; MAX_INLINE_JSON_PATH_ELEMS] =
+                        [const { None }; MAX_INLINE_JSON_PATH_ELEMS];
+                    for (slot, elem) in evaluated_elems.iter_mut().zip(path_elems.iter()) {
+                        *slot = Some(elem.evaluate(resolve)?);
+                    }
+                    let mut refs = [RelationalValueRef::Null; MAX_INLINE_JSON_PATH_ELEMS];
+                    for (out, evaluated) in refs
+                        .iter_mut()
+                        .zip(evaluated_elems.iter().take(path_elems.len()))
+                    {
+                        if let Some(value) = evaluated.as_ref() {
+                            *out = value.as_ref();
+                        }
+                    }
+                    return Ok(EvalValue::Owned(evaluate_json_function(
+                        *kind,
+                        doc.as_ref(),
+                        &refs[..path_elems.len()],
+                    )?));
+                }
+                let mut evaluated_elems = Vec::with_capacity(path_elems.len());
+                for elem in path_elems {
+                    evaluated_elems.push(elem.evaluate(resolve)?);
+                }
+                let mut refs = Vec::with_capacity(evaluated_elems.len());
+                for elem in &evaluated_elems {
+                    refs.push(elem.as_ref());
+                }
                 return Ok(EvalValue::Owned(evaluate_json_function(
                     *kind,
                     doc.as_ref(),
@@ -291,5 +320,173 @@ where
         };
         value.kind()?;
         Ok(value)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::cell::Cell;
+
+    fn nested_json(depth: usize) -> String {
+        let mut s = String::new();
+        for i in 0..depth {
+            s.push_str(&format!("{{\"k{i}\":"));
+        }
+        s.push_str("\"leaf\"");
+        for _ in 0..depth {
+            s.push('}');
+        }
+        s
+    }
+
+    fn extract_scalar(kind: JsonFunctionKind, doc: Scalar, depth: usize) -> Scalar {
+        let path_elems = (0..depth)
+            .map(|i| Scalar::Value(RelationalValue::Text(format!("k{i}"))))
+            .collect::<Vec<_>>()
+            .into_boxed_slice();
+        Scalar::JsonFunction {
+            kind,
+            document: Box::new(doc),
+            path_elems,
+        }
+    }
+
+    #[test]
+    fn json_function_inline_stack_paths_match_reference_and_preserve_order() {
+        // 0-arg JSON functions: json_typeof & json_array_length (+ NULL doc).
+        for (kind, input, expected) in [
+            (
+                JsonFunctionKind::Typeof,
+                RelationalValue::Text("{\"a\":1}".into()),
+                RelationalValue::Text("object".into()),
+            ),
+            (
+                JsonFunctionKind::ArrayLength,
+                RelationalValue::Text("[1,2,3]".into()),
+                RelationalValue::BigInt(3),
+            ),
+            (
+                JsonFunctionKind::Typeof,
+                RelationalValue::Null,
+                RelationalValue::Null,
+            ),
+        ] {
+            let scalar = Scalar::JsonFunction {
+                kind,
+                document: Box::new(Scalar::Value(input)),
+                path_elems: Box::new([]),
+            };
+            let got = scalar
+                .evaluate(&|_| Err(HawDBError::Execution("unexpected column".into())))
+                .unwrap();
+            assert_eq!(got.as_ref(), expected.as_ref());
+        }
+
+        // 1 / 4 / 8 (stack boundary) / 9 (Vec fallback) path elements.
+        for depth in [1usize, 4, 8, 9] {
+            let doc = RelationalValue::Text(nested_json(depth));
+            for (kind, expected) in [
+                (
+                    JsonFunctionKind::ExtractPath,
+                    RelationalValue::Text("\"leaf\"".into()),
+                ),
+                (
+                    JsonFunctionKind::ExtractPathText,
+                    RelationalValue::Text("leaf".into()),
+                ),
+            ] {
+                let scalar =
+                    extract_scalar(kind, Scalar::Column(0, RelationalScalarType::Text), depth);
+                let got = scalar
+                    .evaluate(&|idx| {
+                        assert_eq!(idx, 0);
+                        Ok(doc.as_ref())
+                    })
+                    .unwrap();
+                assert_eq!(
+                    got.as_ref(),
+                    expected.as_ref(),
+                    "depth={depth} kind={kind:?}"
+                );
+            }
+
+            // NULL document short-circuits cleanly.
+            let null_doc = extract_scalar(
+                JsonFunctionKind::ExtractPathText,
+                Scalar::Value(RelationalValue::Null),
+                depth,
+            );
+            let got_null = null_doc
+                .evaluate(&|_| Err(HawDBError::Execution("unexpected column".into())))
+                .unwrap();
+            assert_eq!(got_null.as_ref(), RelationalValueRef::Null);
+
+            // NULL path element matches reference NULL semantics.
+            let mut elems: Vec<Scalar> = (0..depth)
+                .map(|i| Scalar::Value(RelationalValue::Text(format!("k{i}"))))
+                .collect();
+            elems[depth - 1] = Scalar::Value(RelationalValue::Null);
+            let null_elem = Scalar::JsonFunction {
+                kind: JsonFunctionKind::ExtractPathText,
+                document: Box::new(Scalar::Value(doc.clone())),
+                path_elems: elems.into_boxed_slice(),
+            };
+            let got_null_elem = null_elem
+                .evaluate(&|_| Err(HawDBError::Execution("unexpected column".into())))
+                .unwrap();
+            assert_eq!(got_null_elem.as_ref(), RelationalValueRef::Null);
+        }
+
+        // Document error prevents evaluating any path element.
+        let calls = Cell::new(0usize);
+        let doc_err = Scalar::JsonFunction {
+            kind: JsonFunctionKind::ExtractPathText,
+            document: Box::new(Scalar::Column(99, RelationalScalarType::Text)),
+            path_elems: vec![
+                Scalar::Column(0, RelationalScalarType::Text),
+                Scalar::Column(1, RelationalScalarType::Text),
+            ]
+            .into_boxed_slice(),
+        };
+        assert!(doc_err
+            .evaluate(&|idx| {
+                calls.set(calls.get() + 1);
+                if idx == 99 {
+                    Err(HawDBError::Execution("doc failed".into()))
+                } else {
+                    Ok(RelationalValueRef::Text("k"))
+                }
+            })
+            .is_err());
+        assert_eq!(calls.get(), 1);
+
+        // Path element evaluation stops left-to-right at the first error.
+        let calls = Cell::new(0usize);
+        let elem_err = Scalar::JsonFunction {
+            kind: JsonFunctionKind::ExtractPathText,
+            document: Box::new(Scalar::Value(RelationalValue::Text(
+                "{\"a\":{\"b\":1}}".into(),
+            ))),
+            path_elems: vec![
+                Scalar::Column(0, RelationalScalarType::Text),
+                Scalar::Column(1, RelationalScalarType::Text),
+                Scalar::Column(2, RelationalScalarType::Text),
+            ]
+            .into_boxed_slice(),
+        };
+        let err = elem_err
+            .evaluate(&|idx| {
+                calls.set(calls.get() + 1);
+                if idx == 1 {
+                    Err(HawDBError::Execution("elem1 failed".into()))
+                } else {
+                    Ok(RelationalValueRef::Text("a"))
+                }
+            })
+            .err()
+            .expect("expected elem1 error");
+        assert!(err.to_string().contains("elem1 failed"));
+        assert_eq!(calls.get(), 2);
     }
 }

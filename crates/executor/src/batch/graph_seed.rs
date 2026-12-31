@@ -5,10 +5,14 @@
 //! participates in identity, relevance, or the private scoring annotations.
 
 use super::*;
+use crate::expression::{
+    evaluate_predicate_with_prepared_context, PredicateEvaluationContext, PreparedPredicate,
+};
 use crate::graph_seed::GraphSeedScorer;
 use crate::store::admit_graph_read;
 use hawdb_storage_contracts::read_view::{AdmittedVec, GraphReadAdmission, GraphReadAllocation};
 use std::cmp::Ordering;
+use std::sync::Arc;
 
 pub(super) struct GraphSeedScanSpec<'a> {
     pub plan: &'a PhysicalPlan,
@@ -64,6 +68,14 @@ impl GraphSeedScanSpec<'_> {
         if scorer.is_empty() {
             return Ok(BatchControl::Continue);
         }
+        let var_key: Arc<str> = Arc::from(self.variable);
+        let prepared_predicate = self.node_visibility_predicate.map(|predicate| {
+            PreparedPredicate::with_memory_account(
+                predicate,
+                context.catalog,
+                Some(&source_account),
+            )
+        });
         let mut allocate_slots = |bytes| admit_graph_read(&account, context.task_context, bytes);
         let mut candidates =
             AdmittedVec::<Candidate>::new(&GraphReadAdmission::new(&mut allocate_slots))?;
@@ -80,95 +92,106 @@ impl GraphSeedScanSpec<'_> {
                 .ok_or_else(|| HawDBError::Execution("graph seed binding size overflow".into()))?;
             admit_graph_read(&source_account, context.task_context, bytes).map(Some)
         };
-        let mut visit_node = |node: NodeRecord, allocation: Box<dyn GraphReadAllocation>| {
-            runtime_checkpoint(context.task_context)?;
-            visited = visited.saturating_add(1);
-            let mut binding = Binding {
-                values: BTreeMap::new(),
-                nodes: BTreeMap::from([(self.variable.to_string(), node)]).into(),
-                relationships: BTreeMap::new().into(),
-            };
-            if let Some(predicate) = self.node_visibility_predicate
-                && !evaluate_predicate_observed(
-                    predicate,
-                    context.catalog,
-                    context.store,
-                    &binding,
-                    context.observer,
-                    crate::store::AdjacencyReadMemory {
-                        budget_bytes: context.memory.query_memory_bytes.get(),
-                        account: Some(&source_account),
-                    },
-                    context.task_context,
-                )?
-            {
-                return Ok(ScanControl::Continue);
-            }
-            let node = binding
-                .nodes
-                .remove(self.variable)
-                .expect("canonical producer owns its node");
-            let score = scorer.score(&node)?.score;
-            if score <= 0.0 {
-                return Ok(ScanControl::Continue);
-            }
-            let mut candidate = Candidate {
-                node,
-                score,
-                allocation,
-            };
-            if candidates.as_slice().len() < self.top_k {
-                candidate.allocation.retain_state()?;
-                candidates.try_push(candidate)?;
-            } else {
-                let (index, worst) = candidates
-                    .as_slice()
-                    .iter()
-                    .enumerate()
-                    .max_by(|(_, left), (_, right)| candidate_order(left, right))
-                    .expect("nonzero topK is full");
-                if candidate_order(&candidate, worst).is_lt() {
-                    // The displaced node is no longer retained. Drop it
-                    // before transferring the replacement so a full K-row
-                    // state is never spuriously charged as K + 1.
-                    drop(candidates.swap_remove(index));
+        {
+            let mut visit_node = |node: NodeRecord, allocation: Box<dyn GraphReadAllocation>| {
+                runtime_checkpoint(context.task_context)?;
+                visited = visited.saturating_add(1);
+                let node = if let Some(predicate) = self.node_visibility_predicate {
+                    let mut nodes = crate::binding::GraphSlots::new();
+                    nodes.insert_inline_shared(&var_key, node);
+                    let mut binding = Binding {
+                        values: BTreeMap::new(),
+                        nodes,
+                        relationships: crate::binding::GraphSlots::new(),
+                    };
+                    if !evaluate_predicate_with_prepared_context(
+                        predicate,
+                        &binding,
+                        &PredicateEvaluationContext {
+                            catalog: context.catalog,
+                            store: context.store,
+                            observer: context.observer,
+                            adjacency_memory: crate::store::AdjacencyReadMemory {
+                                budget_bytes: context.memory.query_memory_bytes.get(),
+                                account: Some(&source_account),
+                            },
+                            task_context: context.task_context,
+                            prepared: prepared_predicate.as_ref(),
+                        },
+                    )? {
+                        return Ok(ScanControl::Continue);
+                    }
+                    binding
+                        .nodes
+                        .remove(self.variable)
+                        .expect("canonical producer owns its node")
+                } else {
+                    node
+                };
+                let score = scorer.score(&node)?.score;
+                if score <= 0.0 {
+                    return Ok(ScanControl::Continue);
+                }
+                let mut candidate = Candidate {
+                    node,
+                    score,
+                    allocation,
+                };
+                if candidates.as_slice().len() < self.top_k {
                     candidate.allocation.retain_state()?;
                     candidates.try_push(candidate)?;
+                } else {
+                    let (index, worst) = candidates
+                        .as_slice()
+                        .iter()
+                        .enumerate()
+                        .max_by(|(_, left), (_, right)| candidate_order(left, right))
+                        .expect("nonzero topK is full");
+                    if candidate_order(&candidate, worst).is_lt() {
+                        // The displaced node is no longer retained. Drop it
+                        // before transferring the replacement so a full K-row
+                        // state is never spuriously charged as K + 1.
+                        drop(candidates.swap_remove(index));
+                        candidate.allocation.retain_state()?;
+                        candidates.try_push(candidate)?;
+                    }
                 }
+                Ok(ScanControl::Continue)
+            };
+            let mut allocator =
+                hawdb_storage_contracts::read_view::ControlledGraphReadAllocator::new(
+                    &mut admit_node,
+                    context.task_context,
+                );
+            if let Some(required_properties) = required_properties.as_ref() {
+                context.store.visit_projected_nodes_with_allocation(
+                    Some(label_id),
+                    required_properties,
+                    &mut allocator,
+                    &mut |input| {
+                        let (projected, allocation) = input.into_parts();
+                        visit_node(
+                            NodeRecord {
+                                id: projected.id,
+                                labels: projected.labels,
+                                properties: projected.properties,
+                            },
+                            allocation,
+                        )
+                    },
+                )?;
+            } else {
+                context.store.visit_nodes_with_allocation(
+                    Some(label_id),
+                    &mut allocator,
+                    &mut |input| {
+                        let (node, allocation) = input.into_parts();
+                        visit_node(node, allocation)
+                    },
+                )?;
             }
-            Ok(ScanControl::Continue)
-        };
-        let mut allocator = hawdb_storage_contracts::read_view::ControlledGraphReadAllocator::new(
-            &mut admit_node,
-            context.task_context,
-        );
-        if let Some(required_properties) = required_properties.as_ref() {
-            context.store.visit_projected_nodes_with_allocation(
-                Some(label_id),
-                required_properties,
-                &mut allocator,
-                &mut |input| {
-                    let (projected, allocation) = input.into_parts();
-                    visit_node(
-                        NodeRecord {
-                            id: projected.id,
-                            labels: projected.labels,
-                            properties: projected.properties,
-                        },
-                        allocation,
-                    )
-                },
-            )?;
-        } else {
-            context.store.visit_nodes_with_allocation(
-                Some(label_id),
-                &mut allocator,
-                &mut |input| {
-                    let (node, allocation) = input.into_parts();
-                    visit_node(node, allocation)
-                },
-            )?;
         }
+        drop(prepared_predicate);
         runtime_checkpoint(context.task_context)?;
         context
             .observer
@@ -207,10 +230,12 @@ impl GraphSeedScanSpec<'_> {
             if context.observer.seed_graph_scoring_input().is_some() {
                 crate::scoring::annotate_seed(&mut values, candidate.score);
             }
+            let mut nodes = crate::binding::GraphSlots::new();
+            nodes.insert_inline_shared(&var_key, candidate.node);
             let binding = Binding {
                 values,
-                nodes: BTreeMap::from([(self.variable.to_string(), candidate.node)]).into(),
-                relationships: BTreeMap::new().into(),
+                nodes,
+                relationships: crate::binding::GraphSlots::new(),
             };
             let bytes = binding_memory_bytes(&binding);
             output.check_row_size(bytes)?;
@@ -235,5 +260,121 @@ impl GraphSeedScanSpec<'_> {
         }
         runtime_checkpoint(context.task_context)?;
         output.emit(emit)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::external::NoExternalReadOperator;
+    use hawdb_storage_contracts::NodeId;
+
+    #[test]
+    fn graph_seed_prepared_predicate_and_direct_scoring_preserve_order_and_ledger() {
+        let mut catalog = Catalog::default();
+        let doc = catalog.get_or_create_label("Doc");
+        let nodes: Vec<NodeRecord> = (0u64..20)
+            .map(|id| {
+                let text = if id % 4 == 0 {
+                    "graph database"
+                } else if id % 2 == 0 {
+                    "graph"
+                } else {
+                    "unrelated topic"
+                };
+                NodeRecord {
+                    id: NodeId(id),
+                    labels: [doc].into_iter().collect(),
+                    properties: BTreeMap::from([
+                        ("tenant".to_string(), Value::String(format!("t{}", id % 16))),
+                        ("body".to_string(), Value::String(text.to_string())),
+                    ]),
+                }
+            })
+            .collect();
+        let store = crate::batch::tests::store::ReadFixture {
+            nodes,
+            ..Default::default()
+        };
+        let parameters =
+            BTreeMap::from([("q".to_string(), Value::String("graph database".to_string()))]);
+        let memory = ExecutionMemoryConfig {
+            query_memory_bytes: NonZeroUsize::new(2 * 1024 * 1024).unwrap(),
+            blocking_operator_bytes: NonZeroUsize::new(1024 * 1024).unwrap(),
+            batch_rows: NonZeroUsize::new(8).unwrap(),
+            batch_payload_bytes: NonZeroUsize::new(256 * 1024).unwrap(),
+            ..Default::default()
+        };
+        let tenants_10: Vec<Value> = [0, 2, 4, 6, 8, 10, 12, 14, 15, 13]
+            .into_iter()
+            .map(|v| Value::String(format!("t{v}")))
+            .collect();
+
+        for (predicate, top_k, expected_ids) in [
+            (
+                Some(Predicate::PropertyIn {
+                    variable: "n".into(),
+                    property: "tenant".into(),
+                    values: tenants_10,
+                }),
+                4,
+                vec![0u64, 4, 8, 12],
+            ),
+            (
+                Some(Predicate::PropertyEq {
+                    variable: "n".into(),
+                    property: "tenant".into(),
+                    value: Value::String("t2".into()),
+                }),
+                4,
+                vec![2u64, 18],
+            ),
+            (None, 6, vec![0u64, 4, 8, 12, 16, 2]),
+        ] {
+            let plan = PhysicalPlan::GraphSeedScan {
+                query_parameter: "q".into(),
+                label: "Doc".into(),
+                variable: "n".into(),
+                score_column: "score".into(),
+                top_k,
+                node_visibility_predicate: predicate,
+            };
+            let mut ext = NoExternalReadOperator;
+            let adapter = BatchExternalReadAdapter::new(&mut ext);
+            let observer = QueryExecutionObserver::new(&plan);
+            let ledger = QueryMemoryLedger::new(memory.query_memory_bytes);
+            let mut rows = Vec::new();
+            execute_binding_batches(
+                &plan,
+                BatchReadContext {
+                    catalog: &catalog,
+                    store: &store,
+                    memory: &memory,
+                    memory_ledger: &ledger,
+                    parameters: &parameters,
+                    external: &adapter,
+                    observer: &observer,
+                    host_scorer: None,
+                    task_context: None,
+                },
+                ExecutionLimit::unlimited(),
+                &mut |batch| {
+                    rows.extend(batch);
+                    Ok(BatchControl::Continue)
+                },
+            )
+            .unwrap();
+            let got_ids: Vec<u64> = rows.iter().map(|r| r.nodes["n"].id.0).collect();
+            assert_eq!(got_ids, expected_ids);
+            for window in rows.windows(2) {
+                let (Value::Float(a), Value::Float(b)) =
+                    (&window[0].values["score"], &window[1].values["score"])
+                else {
+                    panic!("expected float score");
+                };
+                assert!(a >= b);
+            }
+            assert_eq!(ledger.snapshot().used_bytes, 0);
+        }
     }
 }

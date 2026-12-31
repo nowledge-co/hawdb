@@ -27,7 +27,7 @@ Other languages have their own installation paths in [Language bindings](#langua
 
 ```toml
 [dependencies]
-hawdb = "0.58.0"
+hawdb = "0.59.0"
 ```
 
 To follow the repository tip instead of a release:
@@ -114,8 +114,7 @@ db.query_sql(
     "CREATE TABLE events (
         stream_id TEXT NOT NULL,
         sequence BIGINT NOT NULL,
-        payload BYTEA NOT NULL,
-        PRIMARY KEY (stream_id, sequence)
+        payload BYTEA NOT NULL
     ) WITH (
         storage_mode = 'strict_append',
         partition_key = 'stream_id',
@@ -124,7 +123,7 @@ db.query_sql(
 )?;
 ```
 
-Strict-append tables accept parameterized `INSERT` only. Reads name the partition, walk the order key, and set `LIMIT`. Generated `commit_sequence` keys are assigned at the durable commit boundary. The contract is in [`docs/specs/QUERY_FIRST_PUBLIC_API_SPEC.md`](docs/specs/QUERY_FIRST_PUBLIC_API_SPEC.md).
+Strict-append tables omit `PRIMARY KEY`, `UNIQUE`, and `FOREIGN KEY` constraints and accept parameterized `INSERT` only. Reads name the partition, walk the order key, and set `LIMIT`. Generated `commit_sequence` keys are assigned at the durable commit boundary. The contract is in [`docs/specs/QUERY_FIRST_PUBLIC_API_SPEC.md`](docs/specs/QUERY_FIRST_PUBLIC_API_SPEC.md).
 
 ### Python
 

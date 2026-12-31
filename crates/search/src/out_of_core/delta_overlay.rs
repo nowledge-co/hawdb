@@ -542,6 +542,7 @@ impl SearchOutOfCoreDeltaOverlay {
         stats: &LexicalCorpusStatistics,
         predicates: &SearchPredicateSet,
         typed_predicates: &hawdb_optimizer_predicate::TypedSearchPredicateSet,
+        allowed_overlay_ids: Option<&[String]>,
         mut retained: Option<&mut BoundedScoreCollector>,
         values: &mut BTreeMap<String, f64>,
         matching_count: &mut usize,
@@ -565,7 +566,11 @@ impl SearchOutOfCoreDeltaOverlay {
             if let Some(context) = context {
                 context.checkpoint()?;
             }
-            if (!predicates.is_empty()
+            if let Some(allowed) = allowed_overlay_ids {
+                if allowed.binary_search(&entry.document.id).is_err() {
+                    continue;
+                }
+            } else if (!predicates.is_empty()
                 && !search_document_matches_predicates(&entry.document, predicates))
                 || (!typed_predicates.is_empty()
                     && !crate::typed_predicates::evaluate_typed_predicates(
@@ -618,6 +623,7 @@ impl SearchOutOfCoreDeltaOverlay {
         scoring: SearchVectorScoring,
         predicates: &SearchPredicateSet,
         typed_predicates: &hawdb_optimizer_predicate::TypedSearchPredicateSet,
+        allowed_overlay_ids: Option<&[String]>,
         vector_document_count: &mut usize,
         task_context: Option<&RuntimeTaskContext>,
         mut visit: F,
@@ -637,7 +643,11 @@ impl SearchOutOfCoreDeltaOverlay {
             if let Some(task) = task_context {
                 crate::build_control::checkpoint(task)?;
             }
-            if (!predicates.is_empty()
+            if let Some(allowed) = allowed_overlay_ids {
+                if allowed.binary_search(&entry.document.id).is_err() {
+                    continue;
+                }
+            } else if (!predicates.is_empty()
                 && !search_document_matches_predicates(&entry.document, predicates))
                 || (!typed_predicates.is_empty()
                     && !crate::typed_predicates::evaluate_typed_predicates(
@@ -673,6 +683,7 @@ impl SearchOutOfCoreDeltaOverlay {
         scoring: SearchVectorScoring,
         predicates: &SearchPredicateSet,
         typed_predicates: &hawdb_optimizer_predicate::TypedSearchPredicateSet,
+        allowed_overlay_ids: Option<&[String]>,
         collector: &mut BoundedScoreCollector,
         vector_document_count: &mut usize,
         task_context: Option<&RuntimeTaskContext>,
@@ -683,6 +694,7 @@ impl SearchOutOfCoreDeltaOverlay {
             scoring,
             predicates,
             typed_predicates,
+            allowed_overlay_ids,
             vector_document_count,
             task_context,
             |id, score| collector.push_borrowed(id, score),

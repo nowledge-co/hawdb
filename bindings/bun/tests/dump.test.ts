@@ -115,3 +115,86 @@ describe("logical dump", () => {
     expect(existsSync(join(root, "revalidated"))).toBe(false);
   });
 });
+
+describe("persistent relational indexes", () => {
+  const options = { relationalIndexMode: "authoritative", storageResidencyMode: "out_of_core" } as const;
+  const select = "SELECT seq FROM events WHERE stream = 'a' ORDER BY seq";
+  const status = "SELECT relational_index_mode FROM system.runtime_status";
+
+  function exportEvents(dump: string) {
+    const source = library.openInMemory();
+    try {
+      source.querySQL("CREATE TABLE events (seq BIGINT PRIMARY KEY, stream TEXT)");
+      source.querySQL("CREATE INDEX by_stream ON events (stream, seq)");
+      source.querySQL("INSERT INTO events VALUES (1, 'a'), (2, 'b'), (3, 'a')");
+      return source.export(dump);
+    } finally {
+      source.close();
+    }
+  }
+
+  test("imports a composite index and replays subsequent writes", () => {
+    const dump = join(root, "indexed-dump");
+    const exported = exportEvents(dump);
+    const target = join(root, "indexed-import");
+    const report = library.import(dump, target, { relationalIndexMode: "authoritative" });
+    expect(report.table_row_count).toBe(exported.table_row_count);
+    const first = library.open(target, options);
+    try {
+      expect(first.querySQL(status).rows).toEqual([["authoritative"]]);
+      expect(first.querySQL(select).rows).toEqual([[1], [3]]);
+      first.querySQL("INSERT INTO events VALUES (4, 'a')");
+    } finally {
+      first.close();
+    }
+    const reopened = library.open(target, options);
+    try {
+      expect(reopened.querySQL(select).rows).toEqual([[1], [3], [4]]);
+    } finally {
+      reopened.close();
+    }
+  });
+
+  test("only writable recovery upgrades an unindexed checkpoint", () => {
+    const dump = join(root, "plain-dump");
+    exportEvents(dump);
+    const plain = join(root, "plain-import");
+    library.import(dump, plain);
+    // A read-only handle can serve the old layout in memory. A subsequent
+    // writable open upgrades the unindexed checkpoint on branch recovery.
+    for (const [readOnly, expectedMode] of [
+      [true, "materialized"],
+      [false, "authoritative"],
+      [true, "authoritative"],
+    ] as const) {
+      const handle = library.open(plain, { ...options, readOnly });
+      try {
+        expect(handle.querySQL(status).rows).toEqual([[expectedMode]]);
+        expect(handle.querySQL(select).rows).toEqual([[1], [3]]);
+      } finally {
+        handle.close();
+      }
+    }
+    const ordinary = library.open(plain);
+    try {
+      expect(ordinary.querySQL(select).rows).toEqual([[1], [3]]);
+    } finally {
+      ordinary.close();
+    }
+  });
+});
+
+test("rejects invalid index options without publishing a destination", () => {
+  const dest = join(root, "invalid-index-mode");
+  for (const options of [
+    { relationalIndexMode: "typo" },
+    { relationalIndexMode: null },
+    { readOnly: true },
+  ]) {
+    expect(thrown(() => library.import("missing", dest, options as never)).kind).toBe("invalid_argument");
+    expect(existsSync(dest)).toBe(false);
+  }
+  expect(thrown(() => library.open(dest, { storageResidencyMode: "invalid" as never })).kind)
+    .toBe("invalid_argument");
+  expect(existsSync(dest)).toBe(false);
+});

@@ -1986,11 +1986,11 @@ impl GraphStore {
         detach: bool,
         max_operations: usize,
     ) -> Result<Vec<WalOp>> {
+        ensure_graph_read_flags_usable(&self.integrity_poisoned, &self.post_wal_apply_poisoned)?;
         let mut relationship_ids = BTreeSet::new();
         for id in ids {
-            for relationship in self.relationship_records_owned() {
-                let relationship = relationship?;
-                if relationship.source == *id || relationship.target == *id {
+            for direction in [AdjacencyDirection::Outgoing, AdjacencyDirection::Incoming] {
+                self.visit_adjacent_relationship_refs(*id, None, direction, |relationship| {
                     if !detach {
                         return Err(HawDBError::Storage(format!(
                             "node {} has relationships; use DETACH DELETE",
@@ -2003,7 +2003,8 @@ impl GraphStore {
                             "mutation would exceed max_mutation_operations {max_operations}"
                         )));
                     }
-                }
+                    Ok(GraphScanControl::Continue)
+                })?;
             }
         }
         if ids.len() > max_operations {
@@ -2256,5 +2257,114 @@ mod endpoint_existence_tests {
                 .to_string(),
             format!("storage error: target node {} does not exist", b.0)
         );
+    }
+
+    #[test]
+    fn delete_node_ops_bounded_uses_adjacency_and_preserves_invariants() {
+        let dir = std::env::temp_dir().join(format!(
+            "hawdb-delete-node-ops-{}",
+            hawdb_core::generate_uuidv7().unwrap()
+        ));
+        let _fixture = Fixture(dir.clone());
+        let mut catalog = Catalog::default();
+        let mut store = GraphStore::open_with_durability_and_replay_config(
+            &dir,
+            &mut catalog,
+            DurabilityPolicy::SyncOnCheckpoint,
+            WalReplayConfig {
+                residency_mode: StorageResidencyMode::OutOfCore,
+                ..WalReplayConfig::default()
+            },
+        )
+        .unwrap();
+
+        let big = "z".repeat(64 * 1024);
+        let isolated = store
+            .create_node(&mut catalog, "Item", BTreeMap::new())
+            .unwrap();
+        let a = store
+            .create_node(&mut catalog, "Item", BTreeMap::new())
+            .unwrap();
+        let b = store
+            .create_node(&mut catalog, "Item", BTreeMap::new())
+            .unwrap();
+        let self_loop = store
+            .create_relationship(
+                &mut catalog,
+                a,
+                a,
+                "LOOP",
+                BTreeMap::from([("payload".into(), Value::String(big.clone()))]),
+            )
+            .unwrap();
+        let cross = store
+            .create_relationship(
+                &mut catalog,
+                a,
+                b,
+                "LINK",
+                BTreeMap::from([("payload".into(), Value::String(big))]),
+            )
+            .unwrap();
+
+        let assert_invariants = |s: &GraphStore, check_no_clone: bool| {
+            // !detach names the first conflicting node in input order (skipping isolated).
+            assert_eq!(
+                s.delete_node_ops_bounded(&[isolated, b, a], false, 100)
+                    .unwrap_err()
+                    .to_string(),
+                format!(
+                    "storage error: node {} has relationships; use DETACH DELETE",
+                    b.0
+                )
+            );
+            // Self-loop, dual-endpoint delete, and duplicate ids deduplicate RelIds in sorted order.
+            let obs = crate::test_allocator::AllocationObservation::start_all();
+            let ops = s.delete_node_ops_bounded(&[a, b, a], true, 5).unwrap();
+            let stats = obs.finish_stats();
+            let summary = ops
+                .into_iter()
+                .map(|op| match op {
+                    WalOp::DeleteRelationship { id } => (0u8, id.0),
+                    WalOp::DeleteNode { id } => (1u8, id.0),
+                    other => panic!("unexpected op: {other:?}"),
+                })
+                .collect::<Vec<_>>();
+            assert_eq!(
+                summary,
+                vec![(0, self_loop.0), (0, cross.0), (1, a.0), (1, b.0), (1, a.0),]
+            );
+            if check_no_clone {
+                assert!(
+                    stats.allocated_bytes < 32 * 1024,
+                    "delete_node_ops_bounded cloned 64 KiB relationship payload: {stats:?}"
+                );
+            }
+            // max_operations counts unique RelIds + ids.len(): 2 + 3 = 5 passes, 4 fails.
+            assert!(s
+                .delete_node_ops_bounded(&[a, b, a], true, 4)
+                .unwrap_err()
+                .to_string()
+                .contains("max_mutation_operations 4"));
+        };
+
+        // 1. Resident delta.
+        assert_invariants(&store, true);
+
+        // 2. Out-of-core checkpointed WITH canonical adjacency index.
+        store.checkpoint(&catalog).unwrap();
+        assert!(store.is_out_of_core());
+        assert!(store.canonical_adjacency.is_some());
+        assert_invariants(&store, false);
+
+        // 3. Out-of-core checkpointed WITHOUT canonical adjacency index (endpoint-scan fallback).
+        store.canonical_adjacency = None;
+        assert_invariants(&store, false);
+
+        // 4. Poisoned store fails closed.
+        store
+            .integrity_poisoned
+            .store(true, std::sync::atomic::Ordering::Release);
+        assert!(store.delete_node_ops_bounded(&[a], true, 100).is_err());
     }
 }

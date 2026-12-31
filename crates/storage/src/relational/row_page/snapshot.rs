@@ -15,8 +15,9 @@
 //! Snapshot-correct relational reads over checkpoint, recovery, and live rows.
 
 use super::demand::{
-    RelationalRowPageOverlayCursor, RelationalRowPageOverlayPoint, RelationalRowPageOverlayRange,
-    RelationalRowPageOverlayRead, RelationalRowPageProjectedOverlayValue,
+    RelationalRowPageOverlayCursor, RelationalRowPageOverlayPoint,
+    RelationalRowPageOverlayPointRef, RelationalRowPageOverlayRange, RelationalRowPageOverlayRead,
+    RelationalRowPageProjectedOverlayValue,
 };
 use super::live::{RelationalRowPageOverlayRangeSources, RelationalRowPageOverlayRangeValue};
 use super::{
@@ -562,7 +563,7 @@ impl RelationalRowPageSnapshotReader {
         }
 
         let mut rows = BTreeMap::new();
-        let mut base_keys = Vec::new();
+        let mut base_keys: Vec<&RelationalKey> = Vec::new();
         let mut demand = RelationalRowPageDemandReadReport::default();
         let mut live_batches_examined = 0usize;
         let mut overlay_entries = 0usize;
@@ -582,7 +583,7 @@ impl RelationalRowPageSnapshotReader {
                     )
                 })?;
             let Some(value) = overlay else {
-                base_keys.push(primary_key.clone());
+                base_keys.push(primary_key);
                 continue;
             };
 
@@ -635,10 +636,10 @@ impl RelationalRowPageSnapshotReader {
             let remaining_demand = remaining_demand_limits(limits.demand, &demand)?;
             let (row, point_demand) = self
                 .demand
-                .point_projected_overlay(
-                    RelationalRowPageOverlayPoint {
+                .point_projected_overlay_borrowed(
+                    RelationalRowPageOverlayPointRef {
                         table,
-                        primary_key: primary_key.clone(),
+                        primary_key,
                         value,
                         overflow_root: self.overlay_overflow.as_deref(),
                     },
@@ -661,7 +662,7 @@ impl RelationalRowPageSnapshotReader {
             let remaining_demand = remaining_demand_limits(limits.demand, &demand)?;
             let (base_rows, base_demand) = self
                 .demand
-                .points_projected_fields(
+                .points_projected_fields_borrowed(
                     table,
                     &base_keys,
                     RelationalRowPageProjectedFields {

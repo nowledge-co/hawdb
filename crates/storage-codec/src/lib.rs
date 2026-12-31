@@ -24,4 +24,5 @@ pub mod checkpoint_block;
 pub mod checkpoint_block_descriptor;
 pub mod checkpoint_block_manifest;
 pub mod checkpoint_block_table;
+pub mod row_page_dir;
 pub mod wire;
