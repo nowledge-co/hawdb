@@ -558,7 +558,7 @@ impl DeferredSyncScope {
             .unwrap_or_else(|error| error.into_inner());
         let files = pending.files.iter().cloned().collect();
         let mut dirs: Vec<PathBuf> = pending.dirs.iter().cloned().collect();
-        dirs.sort_by(|a, b| compare_dirs_deepest_first(a, b));
+        sort_dirs_deepest_first(&mut dirs);
         (files, dirs)
     }
 
@@ -997,18 +997,20 @@ pub(crate) fn record_deferred_rename(prepared: Option<(PathBuf, PathBuf)>) -> io
     for file in moved_files {
         sync_file_path_now(&file)?;
     }
-    moved_dirs.sort_by(|a, b| compare_dirs_deepest_first(a, b));
+    sort_dirs_deepest_first(&mut moved_dirs);
     for dir in moved_dirs {
         sync_directory_path_now(&dir)?;
     }
     Ok(())
 }
 
-fn compare_dirs_deepest_first(a: &Path, b: &Path) -> std::cmp::Ordering {
-    b.components()
-        .count()
-        .cmp(&a.components().count())
-        .then_with(|| b.cmp(a))
+fn sort_dirs_deepest_first(dirs: &mut [PathBuf]) {
+    dirs.sort_by(|a, b| {
+        b.components()
+            .count()
+            .cmp(&a.components().count())
+            .then_with(|| b.cmp(a))
+    });
 }
 
 pub(crate) fn record_deferred_hard_link(prepared: Option<(PathBuf, PathBuf)>) -> io::Result<()> {
@@ -1134,7 +1136,7 @@ fn sync_pending_paths_now(
     let mut dirs: Vec<PathBuf> = pending_dirs.into_iter().collect();
     // Sync deepest directories first so `file -> child_dir -> parent_dir`
     // crash-safety order holds across nested subdirectories.
-    dirs.sort_by(|a, b| compare_dirs_deepest_first(a, b));
+    sort_dirs_deepest_first(&mut dirs);
 
     let mut synced_files = 0u64;
     for (idx, path) in files.iter().enumerate() {
