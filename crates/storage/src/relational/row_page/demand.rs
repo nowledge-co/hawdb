@@ -722,34 +722,38 @@ impl RelationalRowPageDemandReader {
         let mut context = DemandReadContext::new(self, limits, hydration, task)?;
         context.allocations = scratch.as_ref();
         context.table_root(table)?;
-        let mut output = None;
         let mut resolve = |_: &mut RelationalProjectedRow,
                            _: &mut RelationalHydrationBudget,
                            _: &RuntimeTaskContext| { Ok(()) };
-        emit_overlay_row(
+        let output = match build_and_resolve_overlay_row(
             &mut context,
             primary_key,
             value,
             overflow_root,
             hydration_fields,
             &mut resolve,
-            &mut |row, _| {
-                let owned = match allocations {
-                    Some(context) => row.to_owned_row_with_allocations(context),
-                    None => Ok(row.to_owned_row()),
-                };
-                let succeeded = owned.is_ok();
-                output = Some(owned);
-                succeeded
-            },
-        )?;
-        let output = match output.transpose() {
-            Ok(output) => output,
-            Err(error) => {
-                *context.hydration = initial_budget;
-                return Err(RelationalRowPageDemandReadError::Admission(
-                    error.to_string(),
-                ));
+        )? {
+            None => None,
+            Some(row) => {
+                context.record_emitted_row(true)?;
+                match allocations {
+                    Some(alloc) => {
+                        match RelationalProjectedRowView::Owned(&row)
+                            .to_owned_row_with_allocations(alloc)
+                        {
+                            Ok(owned) => Some(owned),
+                            Err(error) => {
+                                *context.hydration = initial_budget;
+                                return Err(RelationalRowPageDemandReadError::Admission(
+                                    error.to_string(),
+                                ));
+                            }
+                        }
+                    }
+                    // Ordinary callers already own the freshly assembled row
+                    // and its resolved fields; move it instead of deep-cloning.
+                    None => Some(row),
+                }
             }
         };
         Ok((output, context.finish()))
@@ -1596,24 +1600,20 @@ fn emit_remaining_overlay<Cursor: RelationalRowPageOverlayCursor>(
     Ok(true)
 }
 
-fn emit_overlay_row(
+fn build_and_resolve_overlay_row(
     context: &mut DemandReadContext<'_>,
     primary_key: RelationalKey,
     value: RelationalRowPageProjectedOverlayValue,
     overflow_root: Option<&RelationalOverflowRootReader>,
     hydration_fields: Option<&[usize]>,
     resolve: &mut ProjectedRowResolver<'_>,
-    visit: &mut impl for<'row> FnMut(
-        RelationalProjectedRowView<'row>,
-        &mut RelationalHydrationBudget,
-    ) -> bool,
-) -> Result<bool, RelationalRowPageDemandReadError> {
+) -> Result<Option<RelationalProjectedRow>, RelationalRowPageDemandReadError> {
     let RelationalRowPageProjectedOverlayValue::Present {
         fields,
         binds_overlay_overflow,
     } = value
     else {
-        return Ok(true);
+        return Ok(None);
     };
     context.checkpoint()?;
     context.admit_row()?;
@@ -1638,6 +1638,32 @@ fn emit_overlay_row(
             resolve(&mut row, context.hydration, context.task)?;
         }
     }
+    Ok(Some(row))
+}
+
+fn emit_overlay_row(
+    context: &mut DemandReadContext<'_>,
+    primary_key: RelationalKey,
+    value: RelationalRowPageProjectedOverlayValue,
+    overflow_root: Option<&RelationalOverflowRootReader>,
+    hydration_fields: Option<&[usize]>,
+    resolve: &mut ProjectedRowResolver<'_>,
+    visit: &mut impl for<'row> FnMut(
+        RelationalProjectedRowView<'row>,
+        &mut RelationalHydrationBudget,
+    ) -> bool,
+) -> Result<bool, RelationalRowPageDemandReadError> {
+    let Some(row) = build_and_resolve_overlay_row(
+        context,
+        primary_key,
+        value,
+        overflow_root,
+        hydration_fields,
+        resolve,
+    )?
+    else {
+        return Ok(true);
+    };
     context.record_emitted_row(true)?;
     Ok(visit(
         RelationalProjectedRowView::Owned(&row),

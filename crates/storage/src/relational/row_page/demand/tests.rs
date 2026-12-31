@@ -1397,3 +1397,77 @@ fn controlled_point_with_wide_table_bounds_denies_without_cloning_root_metadata(
     drop(reader);
     fs::remove_dir_all(directory).unwrap();
 }
+
+#[test]
+fn ordinary_overlay_point_moves_resolved_row_without_deep_clone() {
+    let fixture = DemandFixture::new("overlay-point-move-no-clone");
+    let text_val = "x".repeat(128 * 1024);
+    let raw_val = vec![0xabu8; 128 * 1024];
+    let make_point = || RelationalRowPageOverlayPoint {
+        table: "documents",
+        primary_key: RelationalKey(vec![RelationalValue::Text("pk-move".to_string())]),
+        overflow_root: None,
+        value: RelationalRowPageProjectedOverlayValue::Present {
+            fields: vec![
+                RelationalProjectedField {
+                    ordinal: 1,
+                    value: RelationalValue::Text(text_val.clone()),
+                },
+                RelationalProjectedField {
+                    ordinal: 2,
+                    value: RelationalValue::Bytea(raw_val.clone()),
+                },
+            ]
+            .into_boxed_slice(),
+            binds_overlay_overflow: false,
+        },
+    };
+    let point = make_point();
+    let expected_pk = point.primary_key.clone();
+    let mut budget = RelationalHydrationBudget::default();
+    let observation = crate::test_allocator::AllocationObservation::start();
+    let (row, report) = fixture
+        .reader
+        .point_projected_overlay(
+            point,
+            RelationalRowPageDemandReadLimits::default(),
+            &mut budget,
+            &RuntimeTaskContext::default(),
+            None,
+        )
+        .unwrap();
+    let large_allocs = observation.finish();
+    assert_eq!(
+        large_allocs, 0,
+        "ordinary point_projected_overlay must move the resolved row without cloning >64 KiB columns"
+    );
+    let row = row.expect("present overlay row must be returned");
+    assert_eq!(row.primary_key, expected_pk);
+    assert_eq!(row.fields.len(), 2);
+    assert_eq!(row.fields[0].value, RelationalValue::Text(text_val));
+    assert_eq!(row.fields[1].value, RelationalValue::Bytea(raw_val));
+    assert_eq!(report.rows_decoded, 1);
+    assert_eq!(report.rows_emitted, 1);
+    assert_eq!(report.owned_rows_emitted, 1);
+
+    // Deleted tombstone returns None cleanly without cloning.
+    let mut del_budget = RelationalHydrationBudget::default();
+    let (deleted, del_report) = fixture
+        .reader
+        .point_projected_overlay(
+            RelationalRowPageOverlayPoint {
+                table: "documents",
+                primary_key: expected_pk,
+                overflow_root: None,
+                value: RelationalRowPageProjectedOverlayValue::Deleted,
+            },
+            RelationalRowPageDemandReadLimits::default(),
+            &mut del_budget,
+            &RuntimeTaskContext::default(),
+            None,
+        )
+        .unwrap();
+    assert!(deleted.is_none());
+    assert_eq!(del_report.rows_decoded, 0);
+    assert_eq!(del_report.rows_emitted, 0);
+}
