@@ -14,12 +14,19 @@
 
 use super::super::{RelationalIndexRangeScan, RelationalIndexScanDirection};
 use super::{
-    encode_relational_key, IndexLeafPosting, IndexPageId, RelationalIndexRootDescriptor,
-    RelationalIndexShadowError, RelationalIndexShadowReader,
+    encode_relational_key, IndexPageId, RelationalIndexRootDescriptor, RelationalIndexShadowError,
+    RelationalIndexShadowReader,
 };
-use crate::index_page::{IndexLeafEntryView, IndexLeafView, IndexPageViewBody, VerifiedIndexPage};
+use crate::index_page::{
+    IndexLeafEntryView, IndexLeafPostingView, IndexLeafView, IndexPageViewBody, InlineRowIdIter,
+    VerifiedIndexPage,
+};
 use std::collections::BTreeMap;
 use std::num::{NonZeroU32, NonZeroUsize};
+use std::ops::Range;
+
+#[cfg(test)]
+use super::IndexLeafPosting;
 
 #[cfg(test)]
 mod posting_count_tests;
@@ -487,7 +494,7 @@ impl RelationalIndexShadowReader {
             }
             encoded_prefixes
                 .entry(self.encode_lookup_key(prefix)?)
-                .or_insert_with(|| prefix.clone());
+                .or_insert(prefix);
         }
         if encoded_prefixes.is_empty() {
             return Ok(RelationalIndexReadReport::default());
@@ -502,7 +509,7 @@ impl RelationalIndexShadowReader {
                 root.height,
                 None,
                 &encoded_prefix,
-                &mut |index_key, primary_key| visit(&prefix, index_key, primary_key),
+                &mut |index_key, primary_key| visit(prefix, index_key, primary_key),
             )?;
             if outcome == VisitOutcome::Stopped {
                 context.report.stopped_early = true;
@@ -601,11 +608,123 @@ enum VisitOutcome {
     Stopped,
 }
 
+enum BufferedPosting {
+    Inline { count: usize, data: Range<usize> },
+    Page { first: IndexPageId, total_rows: u64 },
+}
+
+/// Reusable contiguous byte slab backing buffered leaf entries so leaf scans
+/// allocate `O(1)` buffers while still dropping the `SegmentCache` page pin
+/// before invoking caller callbacks.
+#[derive(Default)]
+struct BufferedLeafEntries {
+    bytes: Vec<u8>,
+    entries: Vec<(Range<usize>, BufferedPosting)>,
+}
+
+impl BufferedLeafEntries {
+    const fn new() -> Self {
+        Self {
+            bytes: Vec::new(),
+            entries: Vec::new(),
+        }
+    }
+
+    fn clear(&mut self) {
+        self.bytes.clear();
+        self.entries.clear();
+    }
+
+    fn push_entry(&mut self, entry: IndexLeafEntryView<'_>) {
+        let key_start = self.bytes.len();
+        self.bytes.extend_from_slice(entry.key);
+        let key_range = key_start..self.bytes.len();
+        let posting = match entry.posting {
+            IndexLeafPostingView::Inline { count, data } => {
+                let data_start = self.bytes.len();
+                self.bytes.extend_from_slice(data);
+                BufferedPosting::Inline {
+                    count,
+                    data: data_start..self.bytes.len(),
+                }
+            }
+            IndexLeafPostingView::Page { first, total_rows } => {
+                BufferedPosting::Page { first, total_rows }
+            }
+        };
+        self.entries.push((key_range, posting));
+    }
+}
+
+/// Reusable contiguous slab backing row locators copied out of one overflow
+/// posting page before dropping its `SegmentCache` pin.
+#[derive(Default)]
+struct PostingRowsSlab {
+    bytes: Vec<u8>,
+    offsets: Vec<Range<usize>>,
+    previous_last: Vec<u8>,
+    has_previous_last: bool,
+}
+
+impl PostingRowsSlab {
+    const fn new() -> Self {
+        Self {
+            bytes: Vec::new(),
+            offsets: Vec::new(),
+            previous_last: Vec::new(),
+            has_previous_last: false,
+        }
+    }
+
+    fn clear_page(&mut self) {
+        self.bytes.clear();
+        self.offsets.clear();
+    }
+
+    fn reset_chain(&mut self) {
+        self.clear_page();
+        self.previous_last.clear();
+        self.has_previous_last = false;
+    }
+
+    fn push_row(&mut self, row_id: &[u8]) {
+        let start = self.bytes.len();
+        self.bytes.extend_from_slice(row_id);
+        self.offsets.push(start..self.bytes.len());
+    }
+}
+
+/// Contiguous buffer for selected interior child upper bounds so descending an
+/// interior page performs at most 2 allocations instead of `1 + fanout`.
+struct BufferedChildren {
+    bytes: Vec<u8>,
+    entries: Vec<(IndexPageId, Range<usize>)>,
+}
+
+impl BufferedChildren {
+    fn with_capacity(child_count: usize) -> Self {
+        Self {
+            bytes: Vec::new(),
+            entries: Vec::with_capacity(child_count),
+        }
+    }
+
+    fn push(&mut self, child: IndexPageId, upper_bound: &[u8]) {
+        let start = self.bytes.len();
+        self.bytes.extend_from_slice(upper_bound);
+        self.entries.push((child, start..self.bytes.len()));
+    }
+}
+
 struct ReadContext<'a> {
     reader: &'a RelationalIndexShadowReader,
     read_admission: IndexReadAdmission<'a>,
     limits: RelationalIndexReadLimits,
     report: RelationalIndexReadReport,
+    leaf_slab: BufferedLeafEntries,
+    posting_slab: PostingRowsSlab,
+    upper_bound_buf: Vec<u8>,
+    exact_inline_buf: Vec<u8>,
 }
 
 impl<'a> ReadContext<'a> {
@@ -646,6 +765,10 @@ impl<'a> ReadContext<'a> {
                 rows_visited: 0,
                 stopped_early: false,
             },
+            leaf_slab: BufferedLeafEntries::new(),
+            posting_slab: PostingRowsSlab::new(),
+            upper_bound_buf: Vec::new(),
+            exact_inline_buf: Vec::new(),
         }
     }
 
@@ -697,12 +820,27 @@ impl<'a> ReadContext<'a> {
             return Ok(VisitOutcome::Continue);
         };
         self.report.matched_index_keys = 1;
-        // Extract only the matched entry and drop the SegmentCache pin before
-        // invoking the caller's row callback or reading posting pages, so shared
-        // row/index cache capacity is never reduced by a pinned index page.
-        let posting = leaf.entry_at(position).posting.to_owned_posting();
+        // Extract only the matched entry into the reusable buffer and drop the
+        // SegmentCache pin before invoking the caller's row callback or reading
+        // posting pages, so shared row/index cache capacity is never reduced.
+        let posting = match leaf.entry_at(position).posting {
+            IndexLeafPostingView::Inline { count, data } => {
+                self.exact_inline_buf.clear();
+                self.exact_inline_buf.extend_from_slice(data);
+                BufferedPosting::Inline {
+                    count,
+                    data: 0..self.exact_inline_buf.len(),
+                }
+            }
+            IndexLeafPostingView::Page { first, total_rows } => {
+                BufferedPosting::Page { first, total_rows }
+            }
+        };
         drop(leaf_page);
-        self.visit_owned_posting(&posting, visit)
+        let buf = std::mem::take(&mut self.exact_inline_buf);
+        let outcome = self.visit_buffered_posting(&buf, &posting, visit);
+        self.exact_inline_buf = buf;
+        outcome
     }
 
     fn read_root(
@@ -734,11 +872,11 @@ impl<'a> ReadContext<'a> {
         mut height: u32,
         key: &[u8],
     ) -> Result<Option<VerifiedIndexPage>, RelationalIndexShadowError> {
-        let mut expected_upper_bound: Option<Vec<u8>> = None;
+        let mut has_expected = false;
         while height > 1 {
             let page = self.read_page(page_id)?;
-            if let Some(expected) = &expected_upper_bound {
-                self.validate_page_upper_bound(&page, expected)?;
+            if has_expected {
+                self.validate_page_upper_bound(&page, &self.upper_bound_buf)?;
             }
             let IndexPageViewBody::Interior(interior) = page.view().body() else {
                 return Err(self.corrupt("index traversal expected an interior page"));
@@ -749,12 +887,14 @@ impl<'a> ReadContext<'a> {
             }
             let (upper_bound, child) = interior.entry_at(position);
             page_id = child;
-            expected_upper_bound = Some(upper_bound.to_vec());
+            self.upper_bound_buf.clear();
+            self.upper_bound_buf.extend_from_slice(upper_bound);
+            has_expected = true;
             height -= 1;
         }
         let page = self.read_page(page_id)?;
-        if let Some(expected) = &expected_upper_bound {
-            self.validate_page_upper_bound(&page, expected)?;
+        if has_expected {
+            self.validate_page_upper_bound(&page, &self.upper_bound_buf)?;
         }
         Ok(Some(page))
     }
@@ -780,23 +920,30 @@ impl<'a> ReadContext<'a> {
             };
             return self.visit_leaf_prefix(leaf, prefix, visit);
         }
-        let children: Vec<(IndexPageId, Vec<u8>)> = {
+        let children = {
             let IndexPageViewBody::Interior(interior) = page.view().body() else {
                 return Err(self.corrupt("index traversal expected an interior page"));
             };
             let start = interior.partition_point(|upper_bound| upper_bound < prefix);
-            let mut selected = Vec::with_capacity(interior.len().saturating_sub(start));
+            let mut selected =
+                BufferedChildren::with_capacity(interior.len().saturating_sub(start));
             for ordinal in start..interior.len() {
                 let (upper_bound, child) = interior.entry_at(ordinal);
-                selected.push((child, upper_bound.to_vec()));
+                selected.push(child, upper_bound);
             }
             selected
         };
         // Release the interior page pin before descending so cache capacity
         // needs at most one active pin during tree descent.
         drop(page);
-        for (child, upper_bound) in children {
-            match self.visit_prefix_subtree(child, height - 1, Some(&upper_bound), prefix, visit)? {
+        for (child, upper_bound) in children.entries {
+            match self.visit_prefix_subtree(
+                child,
+                height - 1,
+                Some(&children.bytes[upper_bound]),
+                prefix,
+                visit,
+            )? {
                 VisitOutcome::Continue => {}
                 outcome => return Ok(outcome),
             }
@@ -817,12 +964,12 @@ impl<'a> ReadContext<'a> {
             self.validate_page_upper_bound(&page, expected)?;
         }
         if height == 1 {
-            let (matched, saw_past_prefix) = {
+            self.leaf_slab.clear();
+            let saw_past_prefix = {
                 let IndexPageViewBody::Leaf(leaf) = page.view().body() else {
                     return Err(self.corrupt("index traversal expected a leaf page"));
                 };
                 let start = leaf.partition_point(|key| key < prefix);
-                let mut entries = Vec::new();
                 let mut past = false;
                 for ordinal in start..leaf.len() {
                     let entry = leaf.entry_at(ordinal);
@@ -830,32 +977,19 @@ impl<'a> ReadContext<'a> {
                         past = true;
                         break;
                     }
-                    entries.push((entry.key.to_vec(), entry.posting.to_owned_posting()));
+                    self.leaf_slab.push_entry(entry);
                 }
-                (entries, past)
+                past
             };
             // Release the leaf page pin before invoking callbacks or reading
             // posting chains so shared SegmentCache capacity remains unpinned.
             drop(page);
-            for (raw_key, posting) in matched {
-                self.report.leaf_entries_visited = self
-                    .report
-                    .leaf_entries_visited
-                    .checked_add(1)
-                    .ok_or_else(|| self.admission("leaf-entry counter overflow"))?;
-                self.report.matched_index_keys = self
-                    .report
-                    .matched_index_keys
-                    .checked_add(1)
-                    .ok_or_else(|| self.admission("matched-key counter overflow"))?;
-                let index_key =
-                    decode_relational_key(&raw_key).inspect_err(|_| self.reader.poison())?;
-                if self.visit_owned_posting(&posting, &mut |primary_key| {
-                    visit(&index_key, primary_key)
-                })? == VisitOutcome::Stopped
-                {
-                    return Ok(VisitOutcome::Stopped);
-                }
+            let mut slab = std::mem::take(&mut self.leaf_slab);
+            let outcome = self.visit_buffered_leaf_entries(&slab, visit);
+            slab.clear();
+            self.leaf_slab = slab;
+            if outcome? == VisitOutcome::Stopped {
+                return Ok(VisitOutcome::Stopped);
             }
             if saw_past_prefix {
                 self.report.leaf_entries_visited = self
@@ -867,24 +1001,25 @@ impl<'a> ReadContext<'a> {
             }
             return Ok(VisitOutcome::Continue);
         }
-        let children: Vec<(IndexPageId, Vec<u8>)> = {
+        let children = {
             let IndexPageViewBody::Interior(interior) = page.view().body() else {
                 return Err(self.corrupt("index traversal expected an interior page"));
             };
             let start = interior.partition_point(|upper_bound| upper_bound < prefix);
-            let mut selected = Vec::with_capacity(interior.len().saturating_sub(start));
+            let mut selected =
+                BufferedChildren::with_capacity(interior.len().saturating_sub(start));
             for ordinal in start..interior.len() {
                 let (upper_bound, child) = interior.entry_at(ordinal);
-                selected.push((child, upper_bound.to_vec()));
+                selected.push(child, upper_bound);
             }
             selected
         };
         drop(page);
-        for (child, upper_bound) in children {
+        for (child, upper_bound) in children.entries {
             match self.visit_prefix_postings(
                 child,
                 height - 1,
-                Some(&upper_bound),
+                Some(&children.bytes[upper_bound]),
                 prefix,
                 visit,
             )? {
@@ -909,50 +1044,35 @@ impl<'a> ReadContext<'a> {
             self.validate_page_upper_bound(&page, expected)?;
         }
         if height == 1 {
-            let (matched, past) = {
+            self.leaf_slab.clear();
+            let past = {
                 let IndexPageViewBody::Leaf(leaf) = page.view().body() else {
                     return Err(self.corrupt("index traversal expected a leaf page"));
                 };
                 let start = leaf.partition_point(|key| bounds.before(key));
                 let end = leaf.partition_point(|key| !bounds.after(key));
                 let count = end.saturating_sub(start);
-                let mut entries = Vec::with_capacity(count);
                 for offset in 0..count {
                     let ordinal = match direction {
                         RelationalIndexScanDirection::Forward => start + offset,
                         RelationalIndexScanDirection::Backward => end - 1 - offset,
                     };
-                    let entry = leaf.entry_at(ordinal);
-                    entries.push((entry.key.to_vec(), entry.posting.to_owned_posting()));
+                    self.leaf_slab.push_entry(leaf.entry_at(ordinal));
                 }
-                let past = match direction {
+                match direction {
                     RelationalIndexScanDirection::Forward => end < leaf.len(),
                     RelationalIndexScanDirection::Backward => start > 0,
-                };
-                (entries, past)
+                }
             };
             // Release the leaf page pin before invoking callbacks or reading
             // posting chains so shared SegmentCache capacity remains unpinned.
             drop(page);
-            for (raw_key, posting) in matched {
-                self.report.leaf_entries_visited = self
-                    .report
-                    .leaf_entries_visited
-                    .checked_add(1)
-                    .ok_or_else(|| self.admission("leaf-entry counter overflow"))?;
-                self.report.matched_index_keys = self
-                    .report
-                    .matched_index_keys
-                    .checked_add(1)
-                    .ok_or_else(|| self.admission("matched-key counter overflow"))?;
-                let index_key =
-                    decode_relational_key(&raw_key).inspect_err(|_| self.reader.poison())?;
-                if self.visit_owned_posting(&posting, &mut |primary_key| {
-                    visit(&index_key, primary_key)
-                })? == VisitOutcome::Stopped
-                {
-                    return Ok(VisitOutcome::Stopped);
-                }
+            let mut slab = std::mem::take(&mut self.leaf_slab);
+            let outcome = self.visit_buffered_leaf_entries(&slab, visit);
+            slab.clear();
+            self.leaf_slab = slab;
+            if outcome? == VisitOutcome::Stopped {
+                return Ok(VisitOutcome::Stopped);
             }
             return Ok(if past {
                 VisitOutcome::PastPrefix
@@ -960,7 +1080,7 @@ impl<'a> ReadContext<'a> {
                 VisitOutcome::Continue
             });
         }
-        let children: Vec<(IndexPageId, Vec<u8>)> = {
+        let children = {
             let IndexPageViewBody::Interior(interior) = page.view().body() else {
                 return Err(self.corrupt("index traversal expected an interior page"));
             };
@@ -972,23 +1092,23 @@ impl<'a> ReadContext<'a> {
                     .min(interior.len())
             });
             let count = end.saturating_sub(start);
-            let mut selected = Vec::with_capacity(count);
+            let mut selected = BufferedChildren::with_capacity(count);
             for offset in 0..count {
                 let ordinal = match direction {
                     RelationalIndexScanDirection::Forward => start + offset,
                     RelationalIndexScanDirection::Backward => end - 1 - offset,
                 };
                 let (upper_bound, child) = interior.entry_at(ordinal);
-                selected.push((child, upper_bound.to_vec()));
+                selected.push(child, upper_bound);
             }
             selected
         };
         drop(page);
-        for (child, upper_bound) in children {
+        for (child, upper_bound) in children.entries {
             match self.visit_range_subtree(
                 child,
                 height - 1,
-                Some(&upper_bound),
+                Some(&children.bytes[upper_bound]),
                 bounds,
                 direction,
                 visit,
@@ -1044,20 +1164,49 @@ impl<'a> ReadContext<'a> {
         Ok(VisitOutcome::Continue)
     }
 
-    fn visit_owned_posting(
+    fn visit_buffered_leaf_entries(
         &mut self,
-        posting: &IndexLeafPosting,
+        slab: &BufferedLeafEntries,
+        visit: &mut dyn FnMut(&super::RelationalKey, &super::RelationalKey) -> bool,
+    ) -> Result<VisitOutcome, RelationalIndexShadowError> {
+        for (key_range, posting) in &slab.entries {
+            self.report.leaf_entries_visited = self
+                .report
+                .leaf_entries_visited
+                .checked_add(1)
+                .ok_or_else(|| self.admission("leaf-entry counter overflow"))?;
+            self.report.matched_index_keys = self
+                .report
+                .matched_index_keys
+                .checked_add(1)
+                .ok_or_else(|| self.admission("matched-key counter overflow"))?;
+            let index_key = decode_relational_key(&slab.bytes[key_range.clone()])
+                .inspect_err(|_| self.reader.poison())?;
+            if self.visit_buffered_posting(&slab.bytes, posting, &mut |primary_key| {
+                visit(&index_key, primary_key)
+            })? == VisitOutcome::Stopped
+            {
+                return Ok(VisitOutcome::Stopped);
+            }
+        }
+        Ok(VisitOutcome::Continue)
+    }
+
+    fn visit_buffered_posting(
+        &mut self,
+        bytes: &[u8],
+        posting: &BufferedPosting,
         visit: &mut impl FnMut(&super::RelationalKey) -> bool,
     ) -> Result<VisitOutcome, RelationalIndexShadowError> {
         match posting {
-            IndexLeafPosting::Inline(row_ids) => {
-                for row_id in row_ids {
-                    if !self.visit_row(row_id.as_bytes(), visit)? {
+            BufferedPosting::Inline { count, data } => {
+                for row_id in InlineRowIdIter::new(*count, &bytes[data.clone()]) {
+                    if !self.visit_row(row_id, visit)? {
                         return Ok(VisitOutcome::Stopped);
                     }
                 }
             }
-            IndexLeafPosting::Page { first, total_rows } => {
+            BufferedPosting::Page { first, total_rows } => {
                 return self.visit_posting_chain(*first, *total_rows, visit);
             }
         }
@@ -1072,59 +1221,71 @@ impl<'a> ReadContext<'a> {
     ) -> Result<VisitOutcome, RelationalIndexShadowError> {
         let mut next = Some(first);
         let mut remaining = total_rows;
-        let mut previous_page_last: Option<Vec<u8>> = None;
-        while let Some(page_id) = next {
-            let (following, row_ids) = {
-                let page = self.read_page(page_id)?;
-                let IndexPageViewBody::Posting(posting) = page.view().body() else {
-                    return Err(self.corrupt("posting reference points to a non-posting page"));
+        let mut slab = std::mem::take(&mut self.posting_slab);
+        slab.reset_chain();
+        let outcome = (|| -> Result<VisitOutcome, RelationalIndexShadowError> {
+            while let Some(page_id) = next {
+                slab.clear_page();
+                let following = {
+                    let page = self.read_page(page_id)?;
+                    let IndexPageViewBody::Posting(posting) = page.view().body() else {
+                        return Err(self.corrupt("posting reference points to a non-posting page"));
+                    };
+                    let following = posting.next();
+                    let row_count = u64::try_from(posting.len())
+                        .map_err(|_| self.corrupt("posting row count does not fit u64"))?;
+                    if row_count > remaining {
+                        return Err(self.corrupt("posting chain exceeds its declared cardinality"));
+                    }
+                    if posting.len() > 0
+                        && slab.has_previous_last
+                        && slab.previous_last.as_slice() >= posting.row_id_at(0)
+                    {
+                        return Err(
+                            self.corrupt("posting chain row locators are not strictly ordered")
+                        );
+                    }
+                    for ordinal in 0..posting.len() {
+                        slab.push_row(posting.row_id_at(ordinal));
+                    }
+                    following
                 };
-                let following = posting.next();
-                let row_count = u64::try_from(posting.len())
+                // `page` (and its SegmentCache pin) is dropped before invoking
+                // `visit` so caller row-page reads share full SegmentCache capacity.
+                let row_count = u64::try_from(slab.offsets.len())
                     .map_err(|_| self.corrupt("posting row count does not fit u64"))?;
-                if row_count > remaining {
-                    return Err(self.corrupt("posting chain exceeds its declared cardinality"));
+                for range in &slab.offsets {
+                    if !self.visit_row(&slab.bytes[range.clone()], visit)? {
+                        return Ok(VisitOutcome::Stopped);
+                    }
                 }
-                if posting.len() > 0
-                    && previous_page_last
-                        .as_ref()
-                        .is_some_and(|previous| previous.as_slice() >= posting.row_id_at(0))
+                if following.is_some()
+                    && let Some(last) = slab.offsets.last()
                 {
-                    return Err(self.corrupt("posting chain row locators are not strictly ordered"));
+                    slab.previous_last.clear();
+                    slab.previous_last
+                        .extend_from_slice(&slab.bytes[last.clone()]);
+                    slab.has_previous_last = true;
                 }
-                let mut rows = Vec::with_capacity(posting.len());
-                for ordinal in 0..posting.len() {
-                    rows.push(posting.row_id_at(ordinal).to_vec());
+                remaining -= row_count;
+                if remaining == 0 && following.is_some() {
+                    return Err(
+                        self.corrupt("posting chain continues past its declared cardinality")
+                    );
                 }
-                (following, rows)
-            };
-            // `page` (and its SegmentCache pin) is dropped before invoking `visit`
-            // so caller row-page reads share full SegmentCache capacity.
-            let row_count = u64::try_from(row_ids.len())
-                .map_err(|_| self.corrupt("posting row count does not fit u64"))?;
-            for row_id in &row_ids {
-                if !self.visit_row(row_id, visit)? {
-                    return Ok(VisitOutcome::Stopped);
+                if remaining > 0 && following.is_none() {
+                    return Err(self.corrupt("posting chain ends before its declared cardinality"));
                 }
+                next = following;
             }
-            if following.is_some()
-                && let Some(last) = row_ids.into_iter().last()
-            {
-                previous_page_last = Some(last);
+            if remaining != 0 {
+                return Err(self.corrupt("posting chain has an incomplete declared cardinality"));
             }
-            remaining -= row_count;
-            if remaining == 0 && following.is_some() {
-                return Err(self.corrupt("posting chain continues past its declared cardinality"));
-            }
-            if remaining > 0 && following.is_none() {
-                return Err(self.corrupt("posting chain ends before its declared cardinality"));
-            }
-            next = following;
-        }
-        if remaining != 0 {
-            return Err(self.corrupt("posting chain has an incomplete declared cardinality"));
-        }
-        Ok(VisitOutcome::Continue)
+            Ok(VisitOutcome::Continue)
+        })();
+        slab.reset_chain();
+        self.posting_slab = slab;
+        outcome
     }
 
     fn visit_row(
@@ -1451,6 +1612,238 @@ mod tests {
             assert_eq!(r4.cache_admission_rejections, 0);
         }
 
+        assert_eq!(cache.snapshot().pinned_bytes, 0);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn slab_buffering_preserves_results_and_cuts_allocations() {
+        use crate::cache::{SegmentCache, StoreId};
+        use crate::relational::{
+            RelationalColumnSchema, RelationalIndexRangeScan, RelationalIndexReadLimits,
+            RelationalIndexScanDirection, RelationalIndexSchema, RelationalIndexShadowConfig,
+            RelationalIndexShadowWriter, RelationalInsertMode, RelationalKey, RelationalRow,
+            RelationalScalarType, RelationalState, RelationalTableSchema, RelationalTransaction,
+            RelationalValue, RelationalWrite,
+        };
+        use std::sync::Arc;
+
+        let dir = std::env::temp_dir().join(format!(
+            "hawdb-index-slab-alloc-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let schema = RelationalTableSchema {
+            materialized_view: None,
+            name: "items".to_string(),
+            columns: vec![
+                RelationalColumnSchema {
+                    name: "id".to_string(),
+                    scalar_type: RelationalScalarType::BigInt,
+                    nullable: false,
+                    default: None,
+                },
+                RelationalColumnSchema {
+                    name: "bucket".to_string(),
+                    scalar_type: RelationalScalarType::BigInt,
+                    nullable: false,
+                    default: None,
+                },
+                RelationalColumnSchema {
+                    name: "code".to_string(),
+                    scalar_type: RelationalScalarType::Text,
+                    nullable: false,
+                    default: None,
+                },
+            ],
+            primary_key: vec!["id".to_string()],
+            unique_constraints: Vec::new(),
+            foreign_keys: Vec::new(),
+            indexes: vec![
+                RelationalIndexSchema {
+                    name: "items_bucket_code_idx".to_string(),
+                    columns: vec!["bucket".to_string(), "code".to_string()],
+                    included_columns: Vec::new(),
+                    unique: false,
+                    predicate: None,
+                },
+                RelationalIndexSchema {
+                    name: "items_bucket_idx".to_string(),
+                    columns: vec!["bucket".to_string()],
+                    included_columns: Vec::new(),
+                    unique: false,
+                    predicate: None,
+                },
+            ],
+        };
+        let mut rows = Vec::new();
+        for id in 0..240_i64 {
+            let bucket = if id < 160 { 0 } else { id % 8 + 1 };
+            rows.push(RelationalRow::new(vec![
+                RelationalValue::BigInt(id),
+                RelationalValue::BigInt(bucket),
+                RelationalValue::Text(format!("code-{id:04}-{}", "x".repeat(48))),
+            ]));
+        }
+        let state = RelationalState::default()
+            .stage_transaction(
+                RelationalTransaction {
+                    writes: vec![
+                        RelationalWrite::CreateTable(schema),
+                        RelationalWrite::Insert {
+                            table: "items".to_string(),
+                            rows,
+                            mode: RelationalInsertMode::Error,
+                        },
+                    ],
+                },
+                crate::relational::RelationalMutationLimits::default(),
+                crate::relational::RelationalOverflowConfig::default(),
+            )
+            .unwrap();
+        let mut config = RelationalIndexShadowConfig::default();
+        config.page_limits.max_inline_postings = NonZeroUsize::new(8).unwrap();
+        RelationalIndexShadowWriter::new(config)
+            .publish(&dir, &state, 1, 7, None)
+            .unwrap();
+        let cache = Arc::new(SegmentCache::new(16 * 1024 * 1024));
+        let reader = RelationalIndexShadowReader::open_latest_with_cache(
+            &dir,
+            config,
+            Arc::clone(&cache),
+            StoreId(19),
+        )
+        .unwrap();
+        let limits = RelationalIndexReadLimits::default();
+
+        // Warm cache once before measuring allocations.
+        let prefix = RelationalKey(vec![RelationalValue::BigInt(0)]);
+        let mut warm = 0usize;
+        reader
+            .visit_prefix_entries("items", "items_bucket_code_idx", &prefix, limits, |_, _| {
+                warm += 1;
+                true
+            })
+            .unwrap();
+        assert_eq!(warm, 160);
+
+        let obs_prefix = crate::test_allocator::AllocationObservation::start_all();
+        let mut prefix_ids = Vec::with_capacity(160);
+        reader
+            .visit_prefix_entries(
+                "items",
+                "items_bucket_code_idx",
+                &prefix,
+                limits,
+                |_, pk| {
+                    let RelationalValue::BigInt(id) = pk.0[0] else {
+                        panic!("expected BigInt pk");
+                    };
+                    prefix_ids.push(id);
+                    true
+                },
+            )
+            .unwrap();
+        let stats_prefix = obs_prefix.finish_stats();
+        assert_eq!(prefix_ids.len(), 160);
+
+        let obs_range = crate::test_allocator::AllocationObservation::start_all();
+        let mut range_ids = Vec::with_capacity(160);
+        reader
+            .visit_range_entries(
+                "items",
+                "items_bucket_code_idx",
+                &RelationalIndexRangeScan {
+                    prefix: prefix.clone(),
+                    bounds: None,
+                    exclusive_bound: None,
+                    direction: RelationalIndexScanDirection::Backward,
+                },
+                limits,
+                |_, pk| {
+                    let RelationalValue::BigInt(id) = pk.0[0] else {
+                        panic!("expected BigInt pk");
+                    };
+                    range_ids.push(id);
+                    true
+                },
+            )
+            .unwrap();
+        let stats_range = obs_range.finish_stats();
+        let mut rev = prefix_ids.clone();
+        rev.reverse();
+        assert_eq!(range_ids, rev);
+
+        let obs_chain = crate::test_allocator::AllocationObservation::start_all();
+        let mut chain_ids = Vec::with_capacity(160);
+        reader
+            .visit_exact_postings("items", "items_bucket_idx", &prefix, limits, |pk| {
+                let RelationalValue::BigInt(id) = pk.0[0] else {
+                    panic!("expected BigInt pk");
+                };
+                chain_ids.push(id);
+                true
+            })
+            .unwrap();
+        let stats_chain = obs_chain.finish_stats();
+        assert_eq!(chain_ids.len(), 160);
+
+        let prefixes: Vec<RelationalKey> = (1..=8)
+            .map(|b| RelationalKey(vec![RelationalValue::BigInt(b)]))
+            .collect();
+        let obs_batch = crate::test_allocator::AllocationObservation::start_all();
+        let mut batch_count = 0usize;
+        reader
+            .visit_prefix_entries_many(
+                "items",
+                "items_bucket_code_idx",
+                &prefixes,
+                limits,
+                |_, _, _| {
+                    batch_count += 1;
+                    true
+                },
+            )
+            .unwrap();
+        let stats_batch = obs_batch.finish_stats();
+        assert_eq!(batch_count, 80);
+
+        eprintln!(
+            "SLAB_STATS prefix={}/{}B range={}/{}B chain={}/{}B batch={}/{}B",
+            stats_prefix.allocations,
+            stats_prefix.allocated_bytes,
+            stats_range.allocations,
+            stats_range.allocated_bytes,
+            stats_chain.allocations,
+            stats_chain.allocated_bytes,
+            stats_batch.allocations,
+            stats_batch.allocated_bytes,
+        );
+        // Baseline before slab buffering: prefix=1455, range=1451, chain=350, batch=774.
+        assert!(
+            stats_prefix.allocations <= 1050,
+            "prefix allocs regressed: {}",
+            stats_prefix.allocations
+        );
+        assert!(
+            stats_range.allocations <= 1050,
+            "range allocs regressed: {}",
+            stats_range.allocations
+        );
+        assert!(
+            stats_chain.allocations <= 250,
+            "chain allocs regressed: {}",
+            stats_chain.allocations
+        );
+        assert!(
+            stats_batch.allocations <= 560,
+            "batch allocs regressed: {}",
+            stats_batch.allocations
+        );
         assert_eq!(cache.snapshot().pinned_bytes, 0);
         let _ = std::fs::remove_dir_all(&dir);
     }
