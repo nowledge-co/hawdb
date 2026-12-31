@@ -194,8 +194,8 @@ impl<'a> Lowerer<'a> {
                     .alias
                     .columns
                     .iter()
-                    .map(|column| self.ident(column))
-                    .collect();
+                    .map(|column| super::user_column_name(self.ident(column)))
+                    .collect::<Result<_>>()?;
                 Ok((
                     SqlTableName {
                         schema: None,
@@ -252,8 +252,8 @@ impl<'a> Lowerer<'a> {
                 let columns = cte
                     .columns
                     .iter()
-                    .map(|column| self.ident(column))
-                    .collect();
+                    .map(|column| super::user_column_name(self.ident(column)))
+                    .collect::<Result<_>>()?;
                 Ok(SqlCommonTableExpression {
                     name,
                     columns,
@@ -394,7 +394,11 @@ impl<'a> Lowerer<'a> {
                 }
                 Ok(SelectProjection::Expression {
                     expression: self.lower(&item.expression, ExpressionPosition::Scalar)?,
-                    alias: item.alias.as_ref().map(|alias| self.ident(alias)),
+                    alias: item
+                        .alias
+                        .as_ref()
+                        .map(|alias| super::user_column_name(self.ident(alias)))
+                        .transpose()?,
                 })
             })
             .collect::<Result<_>>()?;
@@ -501,7 +505,21 @@ impl<'a> Lowerer<'a> {
             order_by: select
                 .order_by
                 .iter()
-                .map(|item| self.order_item(item, allow_positional_order))
+                .map(|item| {
+                    let lowered = self.order_item(item, allow_positional_order)?;
+                    let mut has_window = false;
+                    lowered.expression.visit(&mut |node| {
+                        if matches!(node.kind, ExprKind::Window { .. }) {
+                            has_window = true;
+                        }
+                    });
+                    if has_window {
+                        return Err(HawDBError::Semantic(
+                            "window functions are not supported in ORDER BY; reference a projection alias instead".into(),
+                        ));
+                    }
+                    Ok(lowered)
+                })
                 .collect::<Result<_>>()?,
             limit: select
                 .limit
@@ -562,6 +580,17 @@ impl<'a> Lowerer<'a> {
                 function,
                 predicate,
             } => self.contains_subquery(function) || self.contains_subquery(predicate),
+            E::Over { function, window } => {
+                self.contains_subquery(function)
+                    || window
+                        .partition_by
+                        .iter()
+                        .any(|expr| self.contains_subquery(expr))
+                    || window
+                        .order_by
+                        .iter()
+                        .any(|item| self.contains_subquery(&item.expression))
+            }
             E::InList {
                 expression, values, ..
             } => {

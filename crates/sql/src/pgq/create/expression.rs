@@ -369,6 +369,7 @@ impl Binder<'_> {
             }
             Syntax::Like { .. }
             | Syntax::Filtered { .. }
+            | Syntax::Over { .. }
             | Syntax::Exists { .. }
             | Syntax::InSubquery { .. }
             | Syntax::Row(_)

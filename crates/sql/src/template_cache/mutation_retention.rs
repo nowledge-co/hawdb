@@ -182,6 +182,14 @@ fn expression(expr: &Expr) -> Option<usize> {
             }),
             optional(filter, |expr| boxed_expression(expr)),
         ]),
+        ExprKind::Window {
+            arguments, window, ..
+        } => sum([
+            Some(size_of::<crate::SqlWindowSpec>()),
+            vector(arguments, expression),
+            vector(&window.partition_by, expression),
+            vector(&window.order_by, |item| expression(&item.expression)),
+        ]),
         ExprKind::InList { left, values, .. } => {
             sum([boxed_expression(left), vector(values, expression)])
         }

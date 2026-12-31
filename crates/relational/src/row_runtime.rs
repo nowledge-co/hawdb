@@ -407,6 +407,18 @@ pub struct RelationalReadRow {
 }
 
 impl RelationalReadRow {
+    pub(crate) fn from_values(values: Vec<RelationalValue>) -> Self {
+        let fields = values
+            .into_iter()
+            .enumerate()
+            .map(|(ordinal, value)| RelationalProjectedField { ordinal, value })
+            .collect();
+        Self::from_projected(RelationalProjectedRow {
+            primary_key: RelationalKey(Vec::new()),
+            fields,
+        })
+    }
+
     fn from_projected(row: RelationalProjectedRow) -> Self {
         Self {
             inner: Arc::new(RelationalReadRowInner::Projected(row)),
