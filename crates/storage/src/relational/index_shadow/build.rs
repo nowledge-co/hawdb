@@ -297,6 +297,32 @@ impl SortedEntryCursor for MemoryCursor {
     }
 }
 
+struct UniquePrefixTracker {
+    bytes: Vec<u8>,
+    initialized: bool,
+}
+
+impl UniquePrefixTracker {
+    const fn new() -> Self {
+        Self {
+            bytes: Vec::new(),
+            initialized: false,
+        }
+    }
+
+    fn check_and_record(&mut self, prefix: &[u8]) -> Result<(), RelationalIndexShadowError> {
+        if self.initialized && self.bytes.as_slice() == prefix {
+            return Err(RelationalIndexShadowError::Corrupt(
+                "unique relational covering index contains duplicate logical keys".to_string(),
+            ));
+        }
+        self.bytes.clear();
+        self.bytes.extend_from_slice(prefix);
+        self.initialized = true;
+        Ok(())
+    }
+}
+
 fn write_sorted_entries(
     tree: &mut TreeWriter<'_>,
     role: RelationalIndexRole,
@@ -305,7 +331,7 @@ fn write_sorted_entries(
     work: Option<&crate::background::CheckpointWorkContext>,
 ) -> Result<(), RelationalIndexShadowError> {
     let mut pending = cursor.next_entry()?;
-    let mut previous_unique_prefix = None;
+    let mut previous_unique_prefix = UniquePrefixTracker::new();
     let mut prefix_ends = Vec::new();
     let mut work_counter = 0usize;
     while let Some(first) = pending.take() {
@@ -325,15 +351,7 @@ fn write_sorted_entries(
                         "unique relational index key omits a declared key column".to_string(),
                     )
                 })?;
-            if previous_unique_prefix
-                .as_ref()
-                .is_some_and(|previous: &Vec<u8>| previous.as_slice() == &index_key[..end])
-            {
-                return Err(RelationalIndexShadowError::Corrupt(
-                    "unique relational covering index contains duplicate logical keys".to_string(),
-                ));
-            }
-            previous_unique_prefix = Some(index_key[..end].to_vec());
+            previous_unique_prefix.check_and_record(&index_key[..end])?;
         }
         let mut first_row_id = Some(first.row_id);
         let mut cursor_failed = false;
@@ -991,5 +1009,159 @@ mod tests {
             .next()
             .is_none());
         std::fs::remove_dir_all(directory).expect("remove relational index spill fixture");
+    }
+
+    #[test]
+    fn unique_prefix_tracker_handles_empty_duplicates_switches_and_reuses_buffer() {
+        let mut tracker = UniquePrefixTracker::new();
+        // Empty prefix must not be confused with the uninitialized state.
+        tracker
+            .check_and_record(&[])
+            .expect("first empty prefix is accepted");
+        let err = tracker
+            .check_and_record(&[])
+            .expect_err("consecutive empty prefix must be rejected");
+        assert!(matches!(
+            err,
+            RelationalIndexShadowError::Corrupt(message)
+                if message == "unique relational covering index contains duplicate logical keys"
+        ));
+
+        // Switching away from and back to empty or different-length prefixes works.
+        tracker
+            .check_and_record(&[1, 2])
+            .expect("switch from empty to non-empty prefix");
+        let err = tracker
+            .check_and_record(&[1, 2])
+            .expect_err("consecutive non-empty prefix must be rejected");
+        assert!(matches!(
+            err,
+            RelationalIndexShadowError::Corrupt(message)
+                if message == "unique relational covering index contains duplicate logical keys"
+        ));
+        tracker
+            .check_and_record(&[1, 2, 3])
+            .expect("switch to longer prefix");
+        tracker
+            .check_and_record(&[])
+            .expect("switch back to empty prefix");
+        let err = tracker
+            .check_and_record(&[])
+            .expect_err("consecutive empty prefix after switch must be rejected");
+        assert!(matches!(
+            err,
+            RelationalIndexShadowError::Corrupt(message)
+                if message == "unique relational covering index contains duplicate logical keys"
+        ));
+
+        // Fixed-width distinct keys reuse one allocation across the entire run.
+        let mut reused = UniquePrefixTracker::new();
+        let obs = crate::test_allocator::AllocationObservation::start_all();
+        for id in 0u64..1_000 {
+            reused
+                .check_and_record(&id.to_be_bytes())
+                .expect("distinct fixed-width prefix");
+        }
+        let stats = obs.finish_stats();
+        assert_eq!(
+            stats.allocations, 1,
+            "expected a single buffer allocation for 1000 distinct fixed-width prefixes"
+        );
+    }
+
+    #[test]
+    fn write_sorted_entries_rejects_duplicate_covering_prefix_and_preserves_distinct_switches() {
+        use crate::relational::index_shadow::{IndexIdentity, SlotWriter};
+        use crate::relational::{RelationalKey, RelationalValue};
+
+        let config = RelationalIndexShadowConfig::default();
+        let nonce = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let path = std::env::temp_dir().join(format!(
+            "hawdb-idx-build-dup-{}-{nonce}.tmp",
+            std::process::id()
+        ));
+
+        let encode_entry = |k: &str, inc: &str, pk: i64| EncodedIndexEntry {
+            index_key: encode_relational_key(&RelationalKey(vec![
+                RelationalValue::Text(k.to_string()),
+                RelationalValue::Text(inc.to_string()),
+            ]))
+            .expect("encode key"),
+            row_id: encode_relational_key(&RelationalKey(vec![RelationalValue::BigInt(pk)]))
+                .expect("encode pk"),
+        };
+
+        // 1) Duplicate logical prefix with different INCLUDE payload fails with exact message.
+        {
+            let file = File::create(&path).expect("create dup fixture");
+            let mut pages = SlotWriter::new(file, 1, 1, config.page_limits);
+            let mut tree = TreeWriter::new(
+                &mut pages,
+                IndexIdentity {
+                    namespace: "items".to_string(),
+                    name: "items_u_idx".to_string(),
+                },
+                RelationalIndexRole::DeclaredUnique,
+                hawdb_integrity::Sha256Digest::from_bytes([0u8; 32]),
+                1,
+                config.max_build_metadata_bytes.get(),
+            );
+            let mut cursor = MemoryCursor {
+                entries: vec![encode_entry("dup", "a", 1), encode_entry("dup", "b", 2)].into_iter(),
+            };
+            let err = write_sorted_entries(
+                &mut tree,
+                RelationalIndexRole::DeclaredUnique,
+                1,
+                &mut cursor,
+                None,
+            )
+            .expect_err("duplicate logical prefix in unique covering index must fail");
+            assert!(matches!(
+                err,
+                RelationalIndexShadowError::Corrupt(message)
+                    if message == "unique relational covering index contains duplicate logical keys"
+            ));
+        }
+
+        // 2) Distinct prefixes (including empty-string text key) succeed cleanly.
+        {
+            let file = File::create(&path).expect("create distinct fixture");
+            let mut pages = SlotWriter::new(file, 1, 1, config.page_limits);
+            let mut tree = TreeWriter::new(
+                &mut pages,
+                IndexIdentity {
+                    namespace: "items".to_string(),
+                    name: "items_u_idx".to_string(),
+                },
+                RelationalIndexRole::DeclaredUnique,
+                hawdb_integrity::Sha256Digest::from_bytes([0u8; 32]),
+                1,
+                config.max_build_metadata_bytes.get(),
+            );
+            let mut cursor = MemoryCursor {
+                entries: vec![
+                    encode_entry("", "first", 1),
+                    encode_entry("a", "second", 2),
+                    encode_entry("aa", "third", 3),
+                ]
+                .into_iter(),
+            };
+            write_sorted_entries(
+                &mut tree,
+                RelationalIndexRole::DeclaredUnique,
+                1,
+                &mut cursor,
+                None,
+            )
+            .expect("distinct prefixes including empty string succeed");
+            let (root, _peak) = tree.finish().expect("finish distinct tree");
+            assert!(root.root_page_id.get() >= 1);
+        }
+
+        let _ = std::fs::remove_file(&path);
     }
 }
