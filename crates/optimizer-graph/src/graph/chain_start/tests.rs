@@ -142,3 +142,41 @@ fn union_all_reorders_both_chains() {
         "{explain}"
     );
 }
+
+#[test]
+fn reverse_only_selective_hub_pages() {
+    use crate::graph::{OptimizerCatalogIndexes, OptimizerCatalogStatistics};
+    let key = ("Person".to_string(), "id".to_string());
+    let path = (
+        "Person".to_string(),
+        "KNOWS".to_string(),
+        "Person".to_string(),
+    );
+    let catalog = OptimizerCatalog::new(
+        OptimizerCatalogIndexes::new([key.clone()], [], [key.clone()], []),
+        OptimizerCatalogStatistics::new(
+            [("Person".into(), 1000)],
+            [("KNOWS".into(), 999)],
+            [],
+            [(path.clone(), 999)],
+            [],
+            [(key.clone(), 1000)],
+            [(key, (0..1000).map(hawdb_core::Value::Int).collect())],
+        )
+        .with_path_source_distinct_counts([(path.clone(), 1)])
+        .with_path_target_distinct_counts([(path, 999)]),
+    );
+    for (cursor, reverse) in [(1, false), (990, true), (1000, true)] {
+        let plan=logical(&format!("MATCH (a:Person {{id:0}})-[:KNOWS]-(b:Person) WHERE b.id > {cursor} RETURN b.id AS x ORDER BY x LIMIT 10"));
+        let (physical, trace) = CascadesOptimizer::default().optimize_with_catalog(&plan, &catalog);
+        let explain = physical.explain(0);
+        assert_eq!(
+            explain.contains("AdjacencyExpandExec source=b:Person"),
+            reverse,
+            "{explain} {trace:?}"
+        );
+        if reverse {
+            assert!(explain.contains("Range"), "{explain}");
+        }
+    }
+}
