@@ -222,6 +222,117 @@ fn serializable_empty_prefix_predicate_payload_aba_and_schema_changes_conflict()
 }
 
 #[test]
+fn serializable_exact_mutations_allow_disjoint_writers() {
+    for statement in [
+        "UPDATE inputs SET payload = 11 WHERE id = $1",
+        "DELETE FROM inputs WHERE id = $1",
+    ] {
+        let db = ConcurrentDatabase::new(fixture());
+        let mut first = db
+            .begin_transaction(options(crate::ConcurrentTransactionMode::Optimistic))
+            .unwrap();
+        first
+            .query_sql_with_params(statement, &[Value::Int(1)])
+            .unwrap();
+        update_input(&db, "UPDATE inputs SET payload = 21 WHERE id = 2", &[]);
+        first.commit().unwrap();
+        assert_eq!(
+            db.query_sql("SELECT payload FROM inputs WHERE id = 2")
+                .unwrap()
+                .rows[0]["payload"],
+            Value::Int(21)
+        );
+        let rows = db
+            .query_sql("SELECT payload FROM inputs WHERE id = 1")
+            .unwrap()
+            .rows;
+        if statement.starts_with("DELETE") {
+            assert!(rows.is_empty());
+        } else {
+            assert_eq!(rows[0]["payload"], Value::Int(11));
+        }
+    }
+}
+
+#[test]
+fn serializable_composite_writes_require_the_complete_key() {
+    for (predicate, conflict) in [
+        ("account = 1 AND tenant = 1", false),
+        ("tenant = 1", true),
+        ("tenant = 1 AND account = 2", true),
+    ] {
+        let mut initial = fixture();
+        initial.query_sql("CREATE TABLE balances (tenant BIGINT, account BIGINT, amount BIGINT, PRIMARY KEY (tenant, account))").unwrap();
+        initial
+            .query_sql("INSERT INTO balances VALUES (1, 1, 10), (1, 2, 20)")
+            .unwrap();
+        let db = ConcurrentDatabase::new(initial);
+        let mut first = db
+            .begin_transaction(options(crate::ConcurrentTransactionMode::Optimistic))
+            .unwrap();
+        first
+            .query_sql(&format!(
+                "UPDATE balances SET amount = 11 WHERE {predicate}"
+            ))
+            .unwrap();
+        update_input(
+            &db,
+            "UPDATE balances SET amount = 22 WHERE tenant = 1 AND account = 2",
+            &[],
+        );
+        let result = first.commit();
+        if conflict {
+            assert!(result.unwrap_err().is_retryable_transaction_conflict());
+        } else {
+            result.unwrap();
+        }
+        let rows = db
+            .query_sql("SELECT amount FROM balances ORDER BY account")
+            .unwrap()
+            .rows;
+        assert_eq!(
+            rows[0]["amount"],
+            Value::Int(if conflict { 10 } else { 11 })
+        );
+        assert_eq!(rows[1]["amount"], Value::Int(22));
+    }
+}
+
+#[test]
+fn serializable_mutations_guard_absent_keys_and_predicates() {
+    for (predicate, concurrent) in [
+        ("id = 9", "INSERT INTO inputs VALUES (9, 7, 10)"),
+        (
+            "id = 1 AND team = 9",
+            "UPDATE inputs SET team = 9 WHERE id = 1",
+        ),
+        (
+            "id = 9 OR team = 9",
+            "UPDATE inputs SET team = 9 WHERE id = 2",
+        ),
+    ] {
+        let db = ConcurrentDatabase::new(fixture());
+        let mut first = db
+            .begin_transaction(options(crate::ConcurrentTransactionMode::Optimistic))
+            .unwrap();
+        first
+            .query_sql(&format!("UPDATE inputs SET payload = 11 WHERE {predicate}"))
+            .unwrap();
+        stage_output(&mut first);
+        update_input(&db, concurrent, &[]);
+        assert!(first
+            .commit()
+            .unwrap_err()
+            .is_retryable_transaction_conflict());
+        assert!(db
+            .query_sql("SELECT value FROM outputs")
+            .unwrap()
+            .rows
+            .is_empty());
+    }
+}
+
+#[test]
 fn serializable_disjoint_exact_and_table_scopes_allow_progress() {
     for read in [
         "SELECT payload FROM inputs WHERE id = 1",
