@@ -234,6 +234,39 @@ fn pg_cmp_f64(a: f64, b: f64) -> Ordering {
     }
 }
 
+fn decimal_to_f64(value: &hawdb_core::Decimal) -> Option<f64> {
+    use std::fmt::Write as _;
+
+    struct StackFmt {
+        buf: [u8; 64],
+        len: usize,
+    }
+
+    impl std::fmt::Write for StackFmt {
+        fn write_str(&mut self, s: &str) -> std::fmt::Result {
+            let bytes = s.as_bytes();
+            if self.len + bytes.len() > self.buf.len() {
+                return Err(std::fmt::Error);
+            }
+            self.buf[self.len..self.len + bytes.len()].copy_from_slice(bytes);
+            self.len += bytes.len();
+            Ok(())
+        }
+    }
+
+    let mut stack = StackFmt {
+        buf: [0u8; 64],
+        len: 0,
+    };
+    if write!(&mut stack, "{value}").is_ok() {
+        return std::str::from_utf8(&stack.buf[..stack.len])
+            .ok()?
+            .parse::<f64>()
+            .ok();
+    }
+    value.to_string().parse::<f64>().ok()
+}
+
 fn pg_compare_non_null(a: &RelationalValue, b: &RelationalValue) -> Result<Ordering> {
     use RelationalValue as RV;
     match (a, b) {
@@ -246,11 +279,11 @@ fn pg_compare_non_null(a: &RelationalValue, b: &RelationalValue) -> Result<Order
         (RV::BigInt(x), RV::DoublePrecision(y)) => Ok(pg_cmp_f64(*x as f64, *y)),
         (RV::DoublePrecision(x), RV::BigInt(y)) => Ok(pg_cmp_f64(*x, *y as f64)),
         (RV::Decimal(x), RV::DoublePrecision(y)) => {
-            let x_f64 = x.to_string().parse::<f64>().unwrap_or(f64::NAN);
+            let x_f64 = decimal_to_f64(x).unwrap_or(f64::NAN);
             Ok(pg_cmp_f64(x_f64, *y))
         }
         (RV::DoublePrecision(x), RV::Decimal(y)) => {
-            let y_f64 = y.to_string().parse::<f64>().unwrap_or(f64::NAN);
+            let y_f64 = decimal_to_f64(y).unwrap_or(f64::NAN);
             Ok(pg_cmp_f64(*x, y_f64))
         }
         (RV::Text(x), RV::Text(y)) => Ok(x.cmp(y)),
@@ -367,10 +400,7 @@ fn coerce_window_default(
             Ok(RelationalValue::DoublePrecision(value as f64))
         }
         (RelationalScalarType::DoublePrecision, RelationalValue::Decimal(value)) => {
-            let float = value
-                .to_string()
-                .parse::<f64>()
-                .ok()
+            let float = decimal_to_f64(&value)
                 .filter(|v| v.is_finite())
                 .ok_or_else(|| {
                     HawDBError::Semantic(
@@ -523,65 +553,100 @@ fn evaluate_window_call(
     //   variable-width payloads) and stays alive with its owner in the caller.
     let mut scratch_lease = account.reserve(n.saturating_mul(std::mem::size_of::<usize>() * 2))?;
 
-    // 1) Evaluate PARTITION BY keys (charging variable-width payloads before storing)
-    let mut part_keys: Vec<Vec<RelationalValue>> = if call.window.partition_by.is_empty() {
-        Vec::new()
-    } else {
-        scratch_lease.grow(n.saturating_mul(std::mem::size_of::<Vec<RelationalValue>>()))?;
-        Vec::with_capacity(n)
-    };
-    if !call.window.partition_by.is_empty() {
+    // 1) Evaluate PARTITION BY and ORDER BY keys in a single pass into flat
+    //    stride-indexed buffers, charging fixed slots BEFORE `Vec::with_capacity`
+    //    and charging variable-width payloads BEFORE storing each key.
+    let part_stride = call.window.partition_by.len();
+    let order_stride = call.window.order_by.len();
+    let part_slots = n.checked_mul(part_stride).ok_or_else(|| {
+        HawDBError::Execution("window PARTITION BY key buffer size overflow".into())
+    })?;
+    let order_slots = n
+        .checked_mul(order_stride)
+        .ok_or_else(|| HawDBError::Execution("window ORDER BY key buffer size overflow".into()))?;
+    let total_slots = part_slots
+        .checked_add(order_slots)
+        .ok_or_else(|| HawDBError::Execution("window key buffer size overflow".into()))?;
+    if total_slots > 0 {
+        let fixed_bytes = total_slots
+            .checked_mul(std::mem::size_of::<RelationalValue>())
+            .ok_or_else(|| HawDBError::Execution("window key buffer byte size overflow".into()))?;
+        scratch_lease.grow(fixed_bytes)?;
+    }
+    let mut part_keys: Vec<RelationalValue> = Vec::with_capacity(part_slots);
+    let mut order_keys: Vec<RelationalValue> = Vec::with_capacity(order_slots);
+    if part_stride > 0 || order_stride > 0 {
         for row_bindings in input_rows {
             hawdb_executor::pipeline::runtime_checkpoint(task)?;
             let bound = build_bound_row(layouts, row_bindings);
-            let mut key = Vec::with_capacity(call.window.partition_by.len());
             for expr in &call.window.partition_by {
                 let val = evaluate_scalar(expr, &bound, parameters, Some(&inputs))?;
-                scratch_lease.grow(
-                    std::mem::size_of::<RelationalValue>()
-                        .saturating_add(val.estimated_payload_bytes()),
-                )?;
-                key.push(val);
+                let payload_bytes = val.estimated_payload_bytes();
+                if payload_bytes > 0 {
+                    scratch_lease.grow(payload_bytes)?;
+                }
+                part_keys.push(val);
             }
-            part_keys.push(key);
-        }
-    }
-
-    // 2) Evaluate ORDER BY keys (charging variable-width payloads before storing)
-    let mut order_keys: Vec<Vec<RelationalValue>> = if call.window.order_by.is_empty() {
-        Vec::new()
-    } else {
-        scratch_lease.grow(n.saturating_mul(std::mem::size_of::<Vec<RelationalValue>>()))?;
-        Vec::with_capacity(n)
-    };
-    if !call.window.order_by.is_empty() {
-        for row_bindings in input_rows {
-            hawdb_executor::pipeline::runtime_checkpoint(task)?;
-            let bound = build_bound_row(layouts, row_bindings);
-            let mut key = Vec::with_capacity(call.window.order_by.len());
             for item in &call.window.order_by {
                 let val = evaluate_scalar(&item.expression, &bound, parameters, Some(&inputs))?;
-                scratch_lease.grow(
-                    std::mem::size_of::<RelationalValue>()
-                        .saturating_add(val.estimated_payload_bytes()),
-                )?;
-                key.push(val);
+                let payload_bytes = val.estimated_payload_bytes();
+                if payload_bytes > 0 {
+                    scratch_lease.grow(payload_bytes)?;
+                }
+                order_keys.push(val);
             }
-            order_keys.push(key);
         }
     }
+    fn key_slice(keys: &[RelationalValue], stride: usize, row: usize) -> &[RelationalValue] {
+        let start = row * stride;
+        &keys[start..start + stride]
+    }
 
-    // 3) Build partitions (PostgreSQL IS NOT DISTINCT FROM semantics)
+    // 2) Build partitions (PostgreSQL IS NOT DISTINCT FROM semantics) and sort
+    //    `indices` in place without allocating a second index vector.
     let mut indices: Vec<usize> = (0..n).collect();
     let mut sort_error: Option<HawDBError> = None;
-    let partitions: Vec<&[usize]> = if call.window.partition_by.is_empty() {
-        vec![&indices[..]]
+    let sort_by_order = |slice: &mut [usize], sort_error: &mut Option<HawDBError>| {
+        slice.sort_by(|&a, &b| {
+            if sort_error.is_some() {
+                return Ordering::Equal;
+            }
+            for ((ka, kb), item) in key_slice(&order_keys, order_stride, a)
+                .iter()
+                .zip(key_slice(&order_keys, order_stride, b).iter())
+                .zip(call.window.order_by.iter())
+            {
+                match pg_compare_value(ka, kb, item.direction, item.nulls) {
+                    Ok(Ordering::Equal) => continue,
+                    Ok(ord) => return ord,
+                    Err(err) => {
+                        *sort_error = Some(err);
+                        return Ordering::Equal;
+                    }
+                }
+            }
+            Ordering::Equal
+        });
+    };
+    let full_range = 0..n;
+    let owned_ranges: Vec<std::ops::Range<usize>>;
+    let ranges: &[std::ops::Range<usize>] = if part_stride == 0 {
+        if order_stride > 0 {
+            sort_by_order(&mut indices, &mut sort_error);
+            if let Some(err) = sort_error.take() {
+                return Err(err);
+            }
+        }
+        std::slice::from_ref(&full_range)
     } else {
         indices.sort_by(|&a, &b| {
             if sort_error.is_some() {
                 return Ordering::Equal;
             }
-            for (ka, kb) in part_keys[a].iter().zip(part_keys[b].iter()) {
+            for (ka, kb) in key_slice(&part_keys, part_stride, a)
+                .iter()
+                .zip(key_slice(&part_keys, part_stride, b).iter())
+            {
                 match pg_compare_value(ka, kb, SqlOrderDirection::Asc, SqlNullOrder::Last) {
                     Ok(Ordering::Equal) => continue,
                     Ok(ord) => return ord,
@@ -599,79 +664,28 @@ fn evaluate_window_call(
         let mut ranges = Vec::new();
         let mut start = 0usize;
         for i in 1..n {
-            if !pg_slice_peer_equal(&part_keys[indices[i - 1]], &part_keys[indices[i]])? {
+            if !pg_slice_peer_equal(
+                key_slice(&part_keys, part_stride, indices[i - 1]),
+                key_slice(&part_keys, part_stride, indices[i]),
+            )? {
                 ranges.push(start..i);
                 start = i;
             }
         }
         ranges.push(start..n);
-        // Sort each partition in-place by window ORDER BY
-        if !call.window.order_by.is_empty() {
+        if order_stride > 0 {
             for range in &ranges {
-                let slice = &mut indices[range.clone()];
-                slice.sort_by(|&a, &b| {
-                    if sort_error.is_some() {
-                        return Ordering::Equal;
-                    }
-                    for ((ka, kb), item) in order_keys[a]
-                        .iter()
-                        .zip(order_keys[b].iter())
-                        .zip(call.window.order_by.iter())
-                    {
-                        match pg_compare_value(ka, kb, item.direction, item.nulls) {
-                            Ok(Ordering::Equal) => continue,
-                            Ok(ord) => return ord,
-                            Err(err) => {
-                                sort_error = Some(err);
-                                return Ordering::Equal;
-                            }
-                        }
-                    }
-                    Ordering::Equal
-                });
+                sort_by_order(&mut indices[range.clone()], &mut sort_error);
                 if let Some(err) = sort_error.take() {
                     return Err(err);
                 }
             }
         }
-        ranges.into_iter().map(|r| &indices[r]).collect()
+        owned_ranges = ranges;
+        &owned_ranges
     };
 
-    // Sort single unpartitioned slice if ORDER BY is present
-    let single_sorted;
-    let partitions: Vec<&[usize]> =
-        if call.window.partition_by.is_empty() && !call.window.order_by.is_empty() {
-            let mut all: Vec<usize> = (0..n).collect();
-            all.sort_by(|&a, &b| {
-                if sort_error.is_some() {
-                    return Ordering::Equal;
-                }
-                for ((ka, kb), item) in order_keys[a]
-                    .iter()
-                    .zip(order_keys[b].iter())
-                    .zip(call.window.order_by.iter())
-                {
-                    match pg_compare_value(ka, kb, item.direction, item.nulls) {
-                        Ok(Ordering::Equal) => continue,
-                        Ok(ord) => return ord,
-                        Err(err) => {
-                            sort_error = Some(err);
-                            return Ordering::Equal;
-                        }
-                    }
-                }
-                Ordering::Equal
-            });
-            if let Some(err) = sort_error.take() {
-                return Err(err);
-            }
-            single_sorted = all;
-            vec![&single_sorted[..]]
-        } else {
-            partitions
-        };
-
-    // 4) Compute window output per partition.
+    // 3) Compute window output per partition.
     //    For LAG/LEAD, evaluate offset on the current row first; if NULL return
     //    NULL without evaluating value or default. Otherwise evaluate argument 0
     //    lazily on the selected target row only (cached per targeted row), and
@@ -692,7 +706,8 @@ fn evaluate_window_call(
         Vec::new()
     };
     let mut pending_default_rows: Vec<usize> = Vec::new();
-    for part in partitions {
+    for range in ranges {
+        let part = &indices[range.clone()];
         hawdb_executor::pipeline::runtime_checkpoint(task)?;
         match call.function {
             SqlWindowFunctionKind::RowNumber => {
@@ -704,8 +719,11 @@ fn evaluate_window_call(
                 let mut rank = 1i64;
                 for (pos, &row_idx) in part.iter().enumerate() {
                     if pos > 0
-                        && !call.window.order_by.is_empty()
-                        && !pg_slice_peer_equal(&order_keys[part[pos - 1]], &order_keys[row_idx])?
+                        && order_stride > 0
+                        && !pg_slice_peer_equal(
+                            key_slice(&order_keys, order_stride, part[pos - 1]),
+                            key_slice(&order_keys, order_stride, row_idx),
+                        )?
                     {
                         rank = (pos + 1) as i64;
                     }
@@ -716,8 +734,11 @@ fn evaluate_window_call(
                 let mut rank = 1i64;
                 for (pos, &row_idx) in part.iter().enumerate() {
                     if pos > 0
-                        && !call.window.order_by.is_empty()
-                        && !pg_slice_peer_equal(&order_keys[part[pos - 1]], &order_keys[row_idx])?
+                        && order_stride > 0
+                        && !pg_slice_peer_equal(
+                            key_slice(&order_keys, order_stride, part[pos - 1]),
+                            key_slice(&order_keys, order_stride, row_idx),
+                        )?
                     {
                         rank += 1;
                     }
@@ -1417,6 +1438,167 @@ mod tests {
         assert_eq!(out.rows.len(), 2);
         assert_eq!(out.rows[0]["v"], Value::Null);
         assert_eq!(out.rows[1]["v"], Value::String(wide));
+        assert_eq!(ledger.snapshot().used_bytes, 0);
+    }
+
+    #[test]
+    fn flat_keys_single_pass_and_stack_decimal_match_window_semantics() {
+        let mut state = RelationalState::default();
+        for sql in [
+            "CREATE TABLE w (id BIGINT PRIMARY KEY, grp TEXT, subgrp BIGINT, d DECIMAL(18, 2), f DOUBLE PRECISION, label TEXT)",
+            "INSERT INTO w (id, grp, subgrp, d, f, label) VALUES \
+             (1, 'a', 1, 10.50, 2.0, 'r1'), \
+             (2, 'a', 1, 10.50, 5.0, 'r2'), \
+             (3, 'a', 2, 3.00, 1.0, 'r3'), \
+             (4, 'b', 1, 7.25, 0.0, 'r4'), \
+             (5, 'b', 1, 7.25, -0.0, 'r5'), \
+             (6, 'b', 1, NULL, 9.0, 'r6')",
+        ] {
+            let tx = compile_relational_statement_sql(sql, &[], &state).unwrap();
+            state = state
+                .stage_transaction(
+                    tx,
+                    RelationalMutationLimits::default(),
+                    RelationalOverflowConfig::default(),
+                )
+                .unwrap();
+        }
+        let memory = ExecutionMemoryConfig::default();
+        let limits = RelationalQueryLimits {
+            max_output_rows: 1024,
+            max_intermediate_rows: 1024,
+            max_output_payload_bytes: 1024 * 1024,
+            max_candidate_work: 10_000,
+            hydration: RelationalHydrationBudget::default(),
+            index_read: RelationalIndexReadLimits::default(),
+            row_read: RelationalRowPageSnapshotReadLimits::default(),
+        };
+        let run = |sql: &str| {
+            let ledger = QueryMemoryLedger::new(memory.query_memory_bytes);
+            let prepared = hawdb_sql::RelationalPlanTemplateCache::new(Some(4))
+                .prepare(sql)
+                .unwrap();
+            let out = execute_prepared_relational_query_with_resources(
+                prepared,
+                &[],
+                &state,
+                RelationalQueryReadModes::new(
+                    RelationalIndexReadMode::<RelationalMaterializedReader>::Materialized,
+                    RelationalRowReadMode::<RelationalMaterializedReader>::CanonicalMemory,
+                ),
+                RelationalQueryResourceContext::new(
+                    RelationalJoinEnumerationConfig::default(),
+                    limits,
+                    &memory,
+                    None,
+                )
+                .with_memory_ledger(&ledger),
+            )
+            .unwrap();
+            assert_eq!(ledger.snapshot().used_bytes, 0);
+            out.rows
+        };
+
+        // Multi-column PARTITION BY + ORDER BY with RANK / DENSE_RANK / LAG / LEAD.
+        let rows = run(
+            "SELECT id, \
+                    ROW_NUMBER() OVER (PARTITION BY grp, subgrp ORDER BY d, id) AS rn, \
+                    RANK() OVER (PARTITION BY grp, subgrp ORDER BY d) AS rk, \
+                    DENSE_RANK() OVER (PARTITION BY grp, subgrp ORDER BY d) AS dr, \
+                    LAG(label, 1, 'none') OVER (PARTITION BY grp, subgrp ORDER BY d, id) AS prev_l, \
+                    LEAD(label, 1, 'none') OVER (PARTITION BY grp, subgrp ORDER BY d, id) AS next_l \
+             FROM w ORDER BY id",
+        );
+        assert_eq!(rows.len(), 6);
+        assert_eq!(rows[0]["rn"], Value::Int(1));
+        assert_eq!(rows[1]["rk"], Value::Int(1));
+        assert_eq!(rows[1]["prev_l"], Value::String("r1".into()));
+        assert_eq!(rows[3]["rk"], Value::Int(1));
+        assert_eq!(rows[4]["dr"], Value::Int(1));
+        assert_eq!(rows[5]["rn"], Value::Int(3));
+        assert_eq!(rows[5]["next_l"], Value::String("none".into()));
+
+        // Unpartitioned ORDER BY reuses `indices` in place.
+        let unpart = run("SELECT id, ROW_NUMBER() OVER (ORDER BY f, id) AS rn FROM w ORDER BY id");
+        assert_eq!(unpart[3]["rn"], Value::Int(1));
+        assert_eq!(unpart[4]["rn"], Value::Int(2));
+
+        // Stack Decimal -> f64 conversion matches std Display/parse bit-for-bit including NaN/-0.0.
+        for s in [
+            "0.00",
+            "-0.00",
+            "123456789012345.67",
+            "-9999999999999999.99",
+        ] {
+            let dec: hawdb_core::Decimal = s.parse().unwrap();
+            assert_eq!(decimal_to_f64(&dec), dec.to_string().parse::<f64>().ok());
+        }
+        assert_eq!(
+            pg_compare_non_null(
+                &RelationalValue::Decimal("10.50".parse().unwrap()),
+                &RelationalValue::DoublePrecision(10.5),
+            )
+            .unwrap(),
+            Ordering::Equal
+        );
+        assert_eq!(
+            pg_compare_non_null(
+                &RelationalValue::Decimal("10.50".parse().unwrap()),
+                &RelationalValue::DoublePrecision(f64::NAN),
+            )
+            .unwrap(),
+            Ordering::Less
+        );
+        assert_eq!(
+            pg_compare_non_null(
+                &RelationalValue::DoublePrecision(f64::NAN),
+                &RelationalValue::Decimal("10.50".parse().unwrap()),
+            )
+            .unwrap(),
+            Ordering::Greater
+        );
+        assert_eq!(
+            pg_compare_non_null(
+                &RelationalValue::Decimal("0.00".parse().unwrap()),
+                &RelationalValue::DoublePrecision(-0.0),
+            )
+            .unwrap(),
+            Ordering::Equal
+        );
+
+        // Tight budget rejects fixed key-slot reservation BEFORE allocating key Vecs
+        // and releases all ledger bytes.
+        let tiny_mem = ExecutionMemoryConfig {
+            blocking_operator_bytes: NonZeroUsize::new(1024).unwrap(),
+            query_memory_bytes: NonZeroUsize::new(32 * 1024 * 1024).unwrap(),
+            ..ExecutionMemoryConfig::default()
+        };
+        let ledger = QueryMemoryLedger::new(tiny_mem.query_memory_bytes);
+        let prepared = hawdb_sql::RelationalPlanTemplateCache::new(Some(4))
+            .prepare("SELECT id, ROW_NUMBER() OVER (PARTITION BY grp, subgrp ORDER BY d, id) AS rn FROM w")
+            .unwrap();
+        let err = execute_prepared_relational_query_with_resources(
+            prepared,
+            &[],
+            &state,
+            RelationalQueryReadModes::new(
+                RelationalIndexReadMode::<RelationalMaterializedReader>::Materialized,
+                RelationalRowReadMode::<RelationalMaterializedReader>::CanonicalMemory,
+            ),
+            RelationalQueryResourceContext::new(
+                RelationalJoinEnumerationConfig::default(),
+                limits,
+                &tiny_mem,
+                None,
+            )
+            .with_memory_ledger(&ledger),
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(
+            err.contains("WindowExec") && err.contains("budget"),
+            "{err}"
+        );
         assert_eq!(ledger.snapshot().used_bytes, 0);
     }
 }
