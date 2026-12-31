@@ -4387,6 +4387,7 @@ fn version_key_kind(key: &VersionKey) -> &'static str {
         VersionKey::ReadRelationshipDomain(_) => "read_relationship_domain",
         VersionKey::ReadRelationalTableDomain(_) => "read_relational_table_domain",
         VersionKey::ReadNodeProperty { .. } => "read_node_property",
+        VersionKey::ReadRelationalPointColumn { .. } => "read_relational_point_column",
         VersionKey::ReadRelationalPrimaryPrefix { .. } => "read_relational_primary_prefix",
         VersionKey::ReadRelationalIndexPrefix { .. } => "read_relational_index_prefix",
         VersionKey::GraphNode(_) => "graph_node",

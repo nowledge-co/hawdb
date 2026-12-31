@@ -132,7 +132,12 @@ impl GraphReadDependencies {
     pub fn exact_relational_row_count(&self) -> usize {
         self.keys
             .iter()
-            .filter(|(key, _)| matches!(key, VersionKey::RelationalRow { .. }))
+            .filter(|(key, _)| {
+                matches!(
+                    key,
+                    VersionKey::RelationalRow { .. } | VersionKey::ReadRelationalPointColumn { .. }
+                )
+            })
             .count()
     }
 
@@ -185,7 +190,8 @@ impl GraphReadDependencies {
         // subsume arbitrary physical node or adjacency reads.
         if !self.refused {
             let covering_scope = match &key {
-                VersionKey::RelationalRow { table, .. } => Some(
+                VersionKey::ReadRelationalPointColumn { table, .. }
+                | VersionKey::RelationalRow { table, .. } => Some(
                     VersionKey::ReadRelationalTableDomain(table.as_ref().to_owned()),
                 ),
                 VersionKey::ReadRelationalPrimaryPrefix { table, .. }
@@ -298,6 +304,7 @@ impl ValidationFailureCounters {
                 VersionKey::GraphNode(_)
                 | VersionKey::GraphRelationship(_)
                 | VersionKey::GraphAdjacency { .. }
+                | VersionKey::ReadRelationalPointColumn { .. }
                 | VersionKey::RelationalRow { .. }
                 | VersionKey::RelationalIndex { .. }
                 | VersionKey::ForeignKey { .. }
@@ -449,6 +456,26 @@ impl GraphStore {
             .chain(has_read_summary.then_some(&VersionKey::ReadBarrier));
         let mut remaining = 4096usize;
         for key in keys {
+            if let VersionKey::ReadRelationalPointColumn {
+                table,
+                key: id,
+                column: Some(_),
+            } = key
+            {
+                let all = VersionKey::ReadRelationalPointColumn {
+                    table: Arc::clone(table),
+                    key: *id,
+                    column: None,
+                };
+                if let Some(stamp) = self.version_index.stamp(&all)
+                    && stamp.commit_epoch > captured.source_epoch
+                {
+                    return Err(GraphReadDependencyError::Conflict(VersionConflict {
+                        key: all,
+                        committed_epoch: stamp.commit_epoch,
+                    }));
+                }
+            }
             if let VersionKey::ReadRelationalPrimaryPrefix {
                 table,
                 prefix,

@@ -79,6 +79,63 @@ impl Budget {
         self.work += 1;
         self.work <= MAX_WORK
     }
+    // Emit at most one summary per point. A missing preimage, membership
+    // change or multiple changed fields invalidates all projections.
+    fn point_column(
+        &mut self,
+        before: &RelationalState,
+        change: &crate::relational::RelationalRowChange,
+        stamps: &mut VersionWriteSet,
+    ) -> Result<bool> {
+        let [RelationalValue::BigInt(key)] = change.primary_key.0.as_slice() else {
+            return Ok(true);
+        };
+        let Some(schema) = before.table_schema(&change.table) else {
+            return Ok(false);
+        };
+        if schema.columns.len() > crate::version::MAX_POINT_COLUMNS {
+            return Ok(true);
+        }
+        let mut column = None;
+        if let Some(after) = &change.row
+            && before.materialized_rows_resident()
+            && let Some(old) = before.row(&change.table, &change.primary_key)
+            && old.values().len() == schema.columns.len()
+            && after.values().len() == schema.columns.len()
+        {
+            for (index, field) in schema.columns.iter().enumerate() {
+                if !self.visit() {
+                    return Ok(false);
+                }
+                if field.scalar_type == crate::relational::RelationalScalarType::BigInt
+                    && old.values()[index] != after.values()[index]
+                {
+                    if column.is_some() {
+                        column = None;
+                        break;
+                    }
+                    column = Some(index);
+                }
+            }
+        }
+        self.bytes = self
+            .bytes
+            .saturating_add(std::mem::size_of::<VersionKey>())
+            .saturating_add(change.table.len());
+        if self.bytes > MAX_METADATA_BYTES {
+            return Ok(false);
+        }
+        record_stamp(
+            stamps,
+            VersionKey::ReadRelationalPointColumn {
+                table: Arc::from(change.table.as_str()),
+                key: *key,
+                column,
+            },
+        )?;
+        Ok(true)
+    }
+
     fn primary_prefixes(
         &mut self,
         before: &RelationalState,
@@ -270,7 +327,9 @@ impl GraphStore {
                 )?;
                 previous_table = Some(change.table.as_str());
             }
-            if !budget.primary_prefixes(&self.relational_state, change, stamps)? {
+            if !budget.point_column(&self.relational_state, change, stamps)?
+                || !budget.primary_prefixes(&self.relational_state, change, stamps)?
+            {
                 return record_stamp(stamps, VersionKey::ReadBarrier);
             }
             let Some(row) = &change.row else {

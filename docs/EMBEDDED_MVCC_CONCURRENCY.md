@@ -82,6 +82,24 @@ independent progress rather than depending on benchmark timing thresholds.
 The [2026-11-22 local comparison](benchmarks/embedded_mvcc_macos_2026_11_22/README.md)
 records all samples, source/binary identity and both gains and regressions.
 
+## Serializable SQL point projections
+
+For a table with at most 16 columns and a single BIGINT primary key,
+a bare query such as `SELECT tax FROM warehouse WHERE id = $1` can track
+one non-key BIGINT column. A concurrent change to another BIGINT field
+can then leave the read valid. Extra predicates, ordering, joins, locks
+and multiple projections retain broader checks. Row write intents are
+unchanged.
+
+While dependency readers are active, each qualifying row change adds at
+most one read stamp. A single changed BIGINT field gets its own stamp.
+Insertion, deletion, missing source rows and ambiguous changes invalidate
+all projections at that key. Validation checks both stamps so later
+unrelated changes cannot hide an earlier conflict. Summary budget overflow
+uses the shared read barrier and can cause conservative retries. Each
+distinct point projection counts toward the exact relational row metric
+and the read dependency limits.
+
 ## Serializable SQL reads over composite primary keys
 
 A single-table SELECT with necessary equalities on a leading part of the
