@@ -203,6 +203,7 @@ _LOCK_SUFFIX = ".lock"
 # the token and the directory's identity in the lock file, and the next drop
 # deletes the directory it recorded and nothing else.
 _DROPPING_SUFFIX = ".dropping-"
+_BRANCH_ID = re.compile(r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}")
 _TOKEN = re.compile(r"[0-9a-f]{32}")
 # The lock file holds nothing, or the record of a drop, which is far shorter.
 _RECORD_LIMIT = 4096
@@ -1283,6 +1284,8 @@ class HawDBGraphStore:
                 busy = None
                 try:
                     return attempt(lock)
+                except _RetiredBusy as error:
+                    busy = error
                 except BranchError as error:
                     if not str(error).startswith("branch is busy"):
                         raise
@@ -1332,6 +1335,10 @@ _SCHEMA_READY: set[str] = set()
 def _path_lock(path: str) -> threading.Lock:
     with _PATH_LOCKS_GUARD:
         return _PATH_LOCKS.setdefault(path, threading.Lock())
+
+
+class _RetiredBusy(Exception):
+    """The retired directory still has a HawDB owner."""
 
 
 class _LockTimeout(Exception):
@@ -1567,34 +1574,75 @@ def _retire(path: str, lock: _LifecycleLock) -> None:
 def _delete_renamed(
     path: str, record: dict[str, Any], *, resume: bool = False
 ) -> None:
-    # Deletes the directory a drop of path renamed, now or before it stopped,
-    # if it is still there and is still the directory the drop renamed.
-    renamed = os.path.join(os.path.dirname(path), record["renamed_to"])
     parent = os.path.dirname(path)
-    try:
+    renamed = os.path.join(parent, record["renamed_to"])
+
+    def check_identity() -> None:
         found = os.lstat(renamed)
+        if not stat.S_ISDIR(found.st_mode) or (found.st_dev, found.st_ino) != (
+            record["device"],
+            record["inode"],
+        ):
+            raise StoreFormatError(
+                f"{renamed} is not the directory a drop of {path} renamed, "
+                "so the store does not delete it"
+            )
+
+    try:
+        check_identity()
     except FileNotFoundError:
-        # Already gone. The parent barrier may not have finished, and the
-        # caller clears the drop record only after this returns.
+        # Already gone. Finish the parent barrier before clearing the record.
         _sync_directory(parent)
         return
-    if not stat.S_ISDIR(found.st_mode) or (found.st_dev, found.st_ino) != (
-        record["device"],
-        record["inode"],
-    ):
-        raise StoreFormatError(
-            f"{renamed} is not the directory a drop of {path} renamed, "
-            "so the store does not delete it"
-        )
-    if resume and os.path.lexists(os.path.join(renamed, _DATABASE_FILE)):
-        # A reader may have opened the retired path since the interruption.
-        # Recheck its identity under the lease. Never reopen a manifest-less
-        # remnant as a writable database: doing so could create a new store.
-        _check_database_directory(renamed)
-        _with_exclusive_database(renamed, lambda: _delete_renamed(path, record))
+
+    with contextlib.ExitStack() as owners:
+        manifest = os.path.join(renamed, _DATABASE_FILE)
+        try:
+            os.lstat(manifest)
+        except FileNotFoundError:
+            pass
+        else:
+            _check_database_directory(renamed)
+            if resume:
+                _lock_retired_branches(renamed, owners)
+                check_identity()
+            os.unlink(manifest)
+        # Repeat the barrier if a previous attempt stopped just after unlink.
+        _sync_directory(renamed)
+        if os.name == "nt":
+            # Windows cannot unlink open files. With the manifest gone, new
+            # readers can no longer open the retired database.
+            owners.close()
+        shutil.rmtree(renamed)
+        _sync_directory(parent)
+
+
+def _lock_retired_branches(renamed: str, owners: contextlib.ExitStack) -> None:
+    # Older drops could remove the catalog before the manifest. A retired
+    # directory has a recorded identity, but may no longer support queries.
+    # DatabaseDirectoryLease locks each branch, not just the project root.
+    branches = os.path.join(renamed, "branches")
+    try:
+        info = os.lstat(branches)
+    except FileNotFoundError:
         return
-    shutil.rmtree(renamed)
-    _sync_directory(parent)
+    if not stat.S_ISDIR(info.st_mode):
+        raise StoreFormatError(f"{branches} is not a branch directory")
+    with os.scandir(branches) as entries:
+        for entry in entries:
+            # Skip shared storage such as branches/objects.
+            if not _BRANCH_ID.fullmatch(entry.name):
+                continue
+            if not entry.is_dir(follow_symlinks=False):
+                raise StoreFormatError(f"{entry.path} is not a branch directory")
+            owner = os.path.join(entry.path, "owner.hawdb.lock")
+            flags = os.O_RDWR | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0)
+            fd = os.open(owner, flags, 0o600)
+            owners.callback(os.close, fd)
+            if not _try_lock(fd):
+                raise _RetiredBusy
+            if not _is_file_at(fd, owner) or os.path.islink(owner):
+                raise StoreFormatError(f"{owner} changed during drop")
 
 
 # A directory sync a file system does not support. PostgreSQL ignores EINVAL

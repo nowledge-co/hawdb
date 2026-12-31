@@ -221,10 +221,12 @@ Before the rename, `drop` writes the new name and the directory's device and
 inode numbers to `<path>.lock` and syncs the file. A drop that stops after
 the rename leaves nothing at the path, and the next drop deletes the recorded
 directory if it is still a directory with those numbers. If its manifest
-remains, the retry first reacquires exclusive ownership. If deletion already
-removed the manifest, cleanup does not reopen or recreate the database.
-It deletes no other
-directory: it raises `StoreFormatError` and deletes nothing if the new name
+remains, the retry locks the retired branches and checks the directory
+identity again without querying the database. This also works if an older
+drop already removed the branch catalog. Before recursive deletion, the
+store removes the root manifest and syncs the retired directory. A retry
+repeats that sync even if the manifest is already gone.
+It deletes no other directory: it raises `StoreFormatError` and deletes nothing if the new name
 is taken, if the recorded name holds another directory or a link, or if
 `<path>.lock` holds anything but such a record. After the rename and after
 the deletion, `drop` syncs the parent directory. A file system that cannot

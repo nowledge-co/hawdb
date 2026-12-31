@@ -7,5 +7,7 @@ Replay: From the repository root with the local wheel and dependencies installed
 Direct readers share reads while writers and drop require exclusive access.
 Exercise same-process and child-process handles, timeout without mutation,
 rename and removal, and interrupted deletion with and without a manifest.
-A busy retry must preserve the retirement record. The subprocess cases
+Cover missing catalogs with and without a live reader, repeated drops,
+and an interrupted directory sync after manifest removal. A busy retry
+must preserve the retirement record. The subprocess cases
 include real timeout waits. See #3146 for the shared-reader regression.
