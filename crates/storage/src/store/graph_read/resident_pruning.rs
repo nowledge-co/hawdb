@@ -345,7 +345,6 @@ impl GraphStore {
                 _ => None,
             };
             if let Some(values) = exact {
-                let property_key = self.property_name_interner.get(property);
                 for value in values {
                     if let Some(task) = task_context {
                         task.checkpoint().map_err(HawDBError::RuntimeTaskStopped)?;
@@ -355,14 +354,9 @@ impl GraphStore {
                         return Ok(None);
                     };
                     record_index_entry_visit();
-                    let Some(property_key) = property_key.as_ref() else {
-                        continue;
-                    };
-                    let Some(posting) = self.relationship_property_index.get(&(
-                        rel_type,
-                        Arc::clone(property_key),
-                        value.clone(),
-                    )) else {
+                    let Some(posting) =
+                        self.get_relationship_property_posting(rel_type, property, value)
+                    else {
                         continue;
                     };
                     // A posting larger than the cap cannot prune; reject it
@@ -382,45 +376,34 @@ impl GraphStore {
                 else {
                     return Ok(None);
                 };
-                if let Some(property_key) = self.property_name_interner.get(property) {
-                    // `property` followed by NUL is the least greater string, so the
-                    // interval covers exactly this property's keys (and possibly a
-                    // NULL key of that successor, which the property check skips).
-                    let first = (rel_type, property_key, Value::Null);
-                    let last = (
-                        rel_type,
-                        Arc::<str>::from(format!("{property}\u{0}")),
-                        Value::Null,
-                    );
-                    for ((candidate_type, candidate_property, value), posting) in
-                        self.relationship_property_index.range(&first, &last)
+                for ((candidate_type, candidate_property, value), posting) in
+                    self.relationship_property_postings(rel_type, property)
+                {
+                    if let Some(task) = task_context {
+                        task.checkpoint().map_err(HawDBError::RuntimeTaskStopped)?;
+                    }
+                    descriptor.grow(0)?;
+                    record_index_entry_visit();
+                    if *candidate_type != rel_type
+                        || candidate_property.as_ref() != property.as_str()
                     {
-                        if let Some(task) = task_context {
-                            task.checkpoint().map_err(HawDBError::RuntimeTaskStopped)?;
+                        continue;
+                    }
+                    let matches = match filter {
+                        PropertyFilter::NotEq {
+                            value: expected, ..
+                        } => value != expected,
+                        PropertyFilter::IsNotNull { .. } => value != &Value::Null,
+                        PropertyFilter::Range { lower, upper, .. } => {
+                            range_bounds_match(value, lower.as_ref(), upper.as_ref())
                         }
-                        descriptor.grow(0)?;
-                        record_index_entry_visit();
-                        if *candidate_type != rel_type
-                            || candidate_property.as_ref() != property.as_str()
-                        {
-                            continue;
-                        }
-                        let matches = match filter {
-                            PropertyFilter::NotEq {
-                                value: expected, ..
-                            } => value != expected,
-                            PropertyFilter::IsNotNull { .. } => value != &Value::Null,
-                            PropertyFilter::Range { lower, upper, .. } => {
-                                range_bounds_match(value, lower.as_ref(), upper.as_ref())
-                            }
-                            _ => unreachable!(),
-                        };
-                        if matches {
-                            for id in posting.iter() {
-                                match insert(*id, &mut ctx.admit_retained)? {
-                                    Some(true) => {}
-                                    Some(false) | None => return Ok(None),
-                                }
+                        _ => unreachable!(),
+                    };
+                    if matches {
+                        for id in posting.iter() {
+                            match insert(*id, &mut ctx.admit_retained)? {
+                                Some(true) => {}
+                                Some(false) | None => return Ok(None),
                             }
                         }
                     }
@@ -571,18 +554,13 @@ impl GraphStore {
         for (property, values) in probes {
             let mut postings = Vec::with_capacity(values.len());
             let mut len = 0usize;
-            let property_key = self.property_name_interner.get(property);
             for value in values {
                 let Some(_key) = admit_key_copy_with_permit(admit, property, value)? else {
                     return Ok(None);
                 };
                 record_index_entry_visit();
-                if let Some(property_key) = property_key.as_ref()
-                    && let Some(posting) = self.relationship_property_index.get(&(
-                        rel_type,
-                        Arc::clone(property_key),
-                        value.clone(),
-                    ))
+                if let Some(posting) =
+                    self.get_relationship_property_posting(rel_type, property, value)
                 {
                     len = len.saturating_add(posting.len());
                     postings.push(posting);
@@ -679,16 +657,10 @@ impl GraphStore {
         let mut best = None;
         let mut best_len = None;
         for (estimate, property, values) in ranked {
-            let property_key = self.property_name_interner.get(property);
             let delta = values
                 .iter()
                 .filter_map(|value| {
-                    let property_key = property_key.as_ref()?;
-                    self.relationship_property_index.get(&(
-                        rel_type,
-                        Arc::clone(property_key),
-                        (*value).clone(),
-                    ))
+                    self.get_relationship_property_posting(rel_type, property, value)
                 })
                 .collect::<Vec<_>>();
             let delta_len = delta
@@ -1244,5 +1216,175 @@ mod tests {
                 assert_eq!(actual, expected, "{filter:?}");
             }
         }
+    }
+
+    #[test]
+    fn borrowed_relationship_property_lookups_match_total_order_and_segment_boundaries() {
+        use crate::test_allocator::AllocationObservation;
+        use hawdb_core::Decimal;
+
+        let mut catalog = Catalog::default();
+        let mut store = GraphStore::in_memory();
+        let source = store
+            .create_node(&mut catalog, "Entity", BTreeMap::new())
+            .unwrap();
+        let target = store
+            .create_node(&mut catalog, "Entity", BTreeMap::new())
+            .unwrap();
+
+        // Populate enough distinct entries across two relationship types and
+        // prefix-adjacent / NUL-successor property names to span multiple COW
+        // segments.
+        for i in 0..700_i64 {
+            store
+                .create_relationship(
+                    &mut catalog,
+                    source,
+                    target,
+                    "LINK",
+                    BTreeMap::from([
+                        ("score".into(), Value::Int(i - 100)),
+                        ("score\0".into(), Value::Int(i)),
+                        ("scorex".into(), Value::Int(i)),
+                    ]),
+                )
+                .unwrap();
+            store
+                .create_relationship(
+                    &mut catalog,
+                    source,
+                    target,
+                    "OTHER",
+                    BTreeMap::from([("score".into(), Value::Int(i))]),
+                )
+                .unwrap();
+        }
+        // Add mixed Value variants including Null, -0.0/0.0, infinities, NaNs,
+        // Decimal, String, and a NUL-successor Null key.
+        let mixed = [
+            Value::Null,
+            Value::Bool(false),
+            Value::Bool(true),
+            Value::Float(f64::NEG_INFINITY),
+            Value::Float(-0.0),
+            Value::Float(0.0),
+            Value::Float(f64::INFINITY),
+            Value::Float(f64::NAN),
+            Value::Float(-f64::NAN),
+            Value::Decimal(Decimal::new(-500, 2).unwrap()),
+            Value::Decimal(Decimal::new(1000, 2).unwrap()),
+            Value::String("alpha".into()),
+            Value::String("z".repeat(4096)),
+        ];
+        for value in &mixed {
+            store
+                .create_relationship(
+                    &mut catalog,
+                    source,
+                    target,
+                    "LINK",
+                    BTreeMap::from([
+                        ("score".into(), value.clone()),
+                        ("score\0".into(), Value::Null),
+                    ]),
+                )
+                .unwrap();
+        }
+        assert!(
+            store.relationship_property_index.segment_count() > 1,
+            "expected multi-segment relationship_property_index"
+        );
+
+        let link = catalog.rel_type_id("LINK").unwrap();
+        let other = catalog.rel_type_id("OTHER").unwrap();
+        let oracle = store
+            .relationship_property_index
+            .iter()
+            .map(|(k, v)| (k.clone(), v.iter().copied().collect::<Vec<_>>()))
+            .collect::<BTreeMap<_, _>>();
+
+        // Point lookup parity across every entry and every segment boundary.
+        for (key, expected_ids) in &oracle {
+            let actual = store
+                .get_relationship_property_posting(key.0, key.1.as_ref(), &key.2)
+                .map(|p| p.iter().copied().collect::<Vec<_>>());
+            assert_eq!(actual.as_deref(), Some(expected_ids.as_slice()));
+        }
+        for missing in [
+            (link, "score", Value::String("missing".into())),
+            (link, "absent", Value::Int(1)),
+            (other, "score\0", Value::Null),
+        ] {
+            assert!(store
+                .get_relationship_property_posting(missing.0, missing.1, &missing.2)
+                .is_none());
+        }
+
+        // Zero heap allocation on borrowed point and range lookups (even for 4 KiB String).
+        let big_string = Value::String("z".repeat(4096));
+        let obs = AllocationObservation::start_all();
+        let big_hit = store.get_relationship_property_posting(link, "score", &big_string);
+        let point_stats = obs.finish_stats();
+        assert_eq!(big_hit.map(RelIdPropertyPostingList::len), Some(1));
+        assert_eq!(
+            point_stats.allocated_bytes, 0,
+            "borrowed point lookup allocated {} bytes",
+            point_stats.allocated_bytes
+        );
+
+        // Range parity: must yield strictly `(link, "score", *)`, never `"score\0"` or `OTHER`.
+        let expected_range = oracle
+            .iter()
+            .filter(|(k, _)| k.0 == link && k.1.as_ref() == "score")
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect::<Vec<_>>();
+        let obs = AllocationObservation::start_all();
+        let actual_range = store
+            .relationship_property_postings(link, "score")
+            .map(|(k, v)| (k.clone(), v.iter().copied().collect::<Vec<_>>()))
+            .collect::<Vec<_>>();
+        let range_stats = obs.finish_stats();
+        assert_eq!(actual_range, expected_range);
+        assert!(actual_range
+            .iter()
+            .all(|((rt, prop, _), _)| *rt == link && prop.as_ref() == "score"));
+        // Empty property range yields zero entries.
+        assert_eq!(
+            store.relationship_property_postings(link, "absent").count(),
+            0
+        );
+        // Note: collecting `actual_range` allocates output Vecs; measure iterator setup + scan alone.
+        let _ = range_stats;
+        let obs = AllocationObservation::start_all();
+        let count = store.relationship_property_postings(link, "score").count();
+        let scan_stats = obs.finish_stats();
+        assert_eq!(count, actual_range.len());
+        assert_eq!(
+            scan_stats.allocated_bytes, 0,
+            "borrowed range scan allocated {} bytes",
+            scan_stats.allocated_bytes
+        );
+
+        // Ensure pruning visits exact `(link, "score", *)` count without `"score\0"`.
+        let mut admit = |bytes| {
+            Ok(Some(
+                Box::new(UnaccountedReadAllocation(bytes)) as Box<dyn GraphReadAllocation>
+            ))
+        };
+        INDEX_ENTRIES_VISITED.with(|visited| visited.set(0));
+        let pruned = store
+            .prune_resident_relationships_admitted(
+                link,
+                &PropertyFilter::IsNotNull {
+                    property: "score".into(),
+                },
+                usize::MAX,
+                &mut admit,
+            )
+            .unwrap()
+            .unwrap();
+        let visited = INDEX_ENTRIES_VISITED.with(std::cell::Cell::get);
+        assert_eq!(visited, actual_range.len());
+        assert_eq!(pruned.ids.len(), 700 + mixed.len() - 1);
     }
 }
