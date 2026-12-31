@@ -78,6 +78,7 @@ struct PreparationStage {
     armed: bool,
     clear_row_dir_migrate: bool,
     staged_migrated_dir_gen: Option<u64>,
+    relational_row_dir_chunked: Option<bool>,
     unpublished: Option<crate::branch_root_pins::UnpublishedRootGuard>,
     // Last: Drop::drop discards `path` before this lease clears the slot.
     staging_lease: Option<durable::StagedDirectoryLease>,
@@ -1078,9 +1079,15 @@ impl GraphStore {
         let Some(durable) = self.durable.as_ref() else {
             return Ok(None);
         };
-        if durable.read_only || durable.relational_row_generation_artifacts.is_none() {
+        if durable.read_only
+            || durable.relational_row_generation_artifacts.is_none()
+            || durable.relational_row_dir_chunked == Some(true)
+        {
             return Ok(None);
         }
+        // Background migration probes must not consume foreground descriptor
+        // capacity or increment foreground budget rejections under strict limits.
+        let _internal = durable.file_descriptor_context().internal_operation()?;
         let Some(overflow) = durable
             .relational_overflow_generation_artifacts
             .map(|_| durable.open_bound_relational_overflow())
@@ -1443,6 +1450,7 @@ impl GraphStore {
                 armed: true,
                 clear_row_dir_migrate: false,
                 staged_migrated_dir_gen: None,
+                relational_row_dir_chunked: None,
                 unpublished,
                 staging_lease,
             });
@@ -1927,11 +1935,18 @@ impl GraphStore {
                     .as_ref()
                     .filter(|pb| pb.dir_bytes > 0)
                     .map(|pb| pb.dir_generation);
-                if prebuilt_chunked_base.is_some()
-                    && let Some(stage) = plan.stage.as_mut()
-                {
-                    stage.clear_row_dir_migrate = true;
-                    stage.staged_migrated_dir_gen = staged_dir_gen;
+                let published_chunked_row_dir = prebuilt_chunked_base.is_some()
+                    || row_plan.base.as_deref().is_none_or(|base| {
+                        !hawdb_storage::relational::RowPageDirMigrator::needs_migration(
+                            base.manifest(),
+                        )
+                    });
+                if let Some(stage) = plan.stage.as_mut() {
+                    stage.relational_row_dir_chunked = Some(published_chunked_row_dir);
+                    if prebuilt_chunked_base.is_some() {
+                        stage.clear_row_dir_migrate = true;
+                        stage.staged_migrated_dir_gen = staged_dir_gen;
+                    }
                 }
                 let row_publisher = RelationalRowPagePublisher::new(row_publication_config)
                     .with_chunked_directory(row_plan.base.is_none())
@@ -2121,6 +2136,10 @@ impl GraphStore {
                     .stage
                     .as_ref()
                     .and_then(|stage| stage.staged_migrated_dir_gen),
+                relational_row_dir_chunked: plan
+                    .stage
+                    .as_ref()
+                    .and_then(|stage| stage.relational_row_dir_chunked),
                 staging_lease: None,
             })
         });
@@ -2334,6 +2353,7 @@ impl GraphStore {
             oldest_reader_commit_epoch,
             prepared.source_scan_publication,
         )?;
+        durable.relational_row_dir_chunked = prepared.relational_row_dir_chunked;
         if prepared.clear_row_dir_migrate {
             let _ = hawdb_storage::relational::RowPageDirMigrator::discard(durable.root_path());
         }

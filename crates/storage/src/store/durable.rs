@@ -128,6 +128,10 @@ pub(super) struct DurableStore {
     property_projection_manifest_encoded_checksum: Option<u64>,
     property_projection_manifest_encoded_sha256: Option<Sha256Digest>,
     pub(super) relational_row_generation_artifacts: Option<RelationalRowPageGenerationArtifacts>,
+    /// Cached in-memory flag for whether the bound row-page manifest is already
+    /// chunked (`SKRPGM06`), avoiding background manifest reopens and transient
+    /// FD usage on migrated stores.
+    pub(super) relational_row_dir_chunked: Option<bool>,
     pub(super) relational_overflow_generation_artifacts:
         Option<RelationalOverflowGenerationArtifacts>,
     pub(super) relational_index_generation_artifacts: Option<RelationalIndexGenerationArtifacts>,
@@ -320,6 +324,7 @@ pub struct PreparedCheckpoint {
     pub(super) staging_path: PathBuf,
     pub(super) clear_row_dir_migrate: bool,
     pub(super) staged_migrated_dir_gen: Option<u64>,
+    pub(super) relational_row_dir_chunked: Option<bool>,
     // Last: cleared only after publication or discard removes staging_path.
     pub(super) staging_lease: Option<StagedDirectoryLease>,
 }
@@ -953,6 +958,7 @@ impl DurableStore {
             property_projection_manifest_encoded_sha256: manifest
                 .property_projection_manifest_encoded_sha256,
             relational_row_generation_artifacts: manifest.relational_row_generation_artifacts,
+            relational_row_dir_chunked: None,
             relational_overflow_generation_artifacts: manifest
                 .relational_overflow_generation_artifacts,
             relational_index_generation_artifacts: manifest.relational_index_generation_artifacts,

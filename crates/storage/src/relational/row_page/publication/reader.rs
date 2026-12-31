@@ -442,6 +442,99 @@ impl RelationalRowPageRootReader {
         Ok(())
     }
 
+    /// Sequentially verifies every `SKRPDB01` block (magic, version, framing,
+    /// CRC32C, SHA-256, and key-range invariants) inside historical directory
+    /// block files retained by this `SKRPGM06` manifest.
+    pub fn scrub_dir_blocks(&self) -> Result<(usize, u64), RelationalRowPagePublicationError> {
+        use hawdb_storage_codec::row_page_dir::{
+            decode_block, MAX_ROW_PAGE_DIR_BLOCK_BYTES, ROW_PAGE_DIR_FORMAT_VERSION,
+            ROW_PAGE_DIR_HEADER_BYTES, ROW_PAGE_DIR_MAGIC, ROW_PAGE_DIR_TRAILER_BYTES,
+        };
+        if self.manifest.format_version != root::dir_tree::CHUNKED_DIR_FORMAT_VERSION {
+            return Ok((0, 0));
+        }
+        let mut verified_files = 0_usize;
+        let mut verified_bytes = 0_u64;
+        let mut header = [0_u8; ROW_PAGE_DIR_HEADER_BYTES];
+        let mut block_buf = Vec::new();
+        for entry in &self.manifest.dir_generations {
+            if entry.generation == self.manifest.generation {
+                continue;
+            }
+            let path = self
+                .directory
+                .join(relational_row_page_dir_blocks_file(entry.generation));
+            let file = File::open(&path)
+                .map_err(durability("open historical row-page directory blocks"))?;
+            let actual_len = file
+                .metadata()
+                .map_err(durability("stat historical row-page directory blocks"))?
+                .len();
+            if actual_len != entry.allocated_bytes {
+                return Err(RelationalRowPagePublicationError::Corrupt(format!(
+                    "historical row-page directory blocks length mismatch for {}: expected {}, got {actual_len}",
+                    path.display(),
+                    entry.allocated_bytes,
+                )));
+            }
+            let mut offset = 0_u64;
+            while offset < actual_len {
+                let remaining = actual_len - offset;
+                if remaining < (ROW_PAGE_DIR_HEADER_BYTES + ROW_PAGE_DIR_TRAILER_BYTES) as u64 {
+                    return Err(RelationalRowPagePublicationError::Corrupt(format!(
+                        "truncated row-page directory block in {} at offset {offset}",
+                        path.display(),
+                    )));
+                }
+                read_exact_at(&file, &mut header, offset)
+                    .map_err(durability("read row-page directory block header"))?;
+                if &header[0..8] != ROW_PAGE_DIR_MAGIC {
+                    return Err(RelationalRowPagePublicationError::Corrupt(format!(
+                        "invalid row-page directory block magic in {} at offset {offset}",
+                        path.display(),
+                    )));
+                }
+                let version = u16::from_le_bytes([header[8], header[9]]);
+                if version != ROW_PAGE_DIR_FORMAT_VERSION {
+                    return Err(RelationalRowPagePublicationError::Corrupt(format!(
+                        "unsupported row-page directory block version {version} in {} at offset {offset}",
+                        path.display(),
+                    )));
+                }
+                let payload_len =
+                    u32::from_le_bytes([header[16], header[17], header[18], header[19]]) as usize;
+                let total_len = ROW_PAGE_DIR_HEADER_BYTES
+                    .checked_add(payload_len)
+                    .and_then(|v| v.checked_add(ROW_PAGE_DIR_TRAILER_BYTES))
+                    .ok_or_else(|| {
+                        RelationalRowPagePublicationError::Corrupt(
+                            "row-page directory block length overflow".to_string(),
+                        )
+                    })?;
+                if total_len > MAX_ROW_PAGE_DIR_BLOCK_BYTES || total_len as u64 > remaining {
+                    return Err(RelationalRowPagePublicationError::Corrupt(format!(
+                        "row-page directory block length {total_len} out of bounds in {} at offset {offset}",
+                        path.display(),
+                    )));
+                }
+                block_buf.clear();
+                block_buf.resize(total_len, 0);
+                read_exact_at(&file, &mut block_buf, offset)
+                    .map_err(durability("read row-page directory block"))?;
+                decode_block(&block_buf).map_err(|error| {
+                    RelationalRowPagePublicationError::Corrupt(format!(
+                        "corrupt row-page directory block in {} at offset {offset}: {error}",
+                        path.display(),
+                    ))
+                })?;
+                offset = offset.saturating_add(total_len as u64);
+            }
+            verified_files = verified_files.saturating_add(1);
+            verified_bytes = verified_bytes.saturating_add(actual_len);
+        }
+        Ok((verified_files, verified_bytes))
+    }
+
     pub(crate) const fn publication_config(&self) -> RelationalRowPagePublicationConfig {
         self.config
     }

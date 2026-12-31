@@ -2565,7 +2565,9 @@ fn backup_restore_publishes_one_verified_generation() {
         store.backup_to(&catalog, &backup).unwrap()
     };
     assert!(report.generation > 0);
-    assert_eq!(report.file_count, 26);
+    // SKRPGM06 omits the two legacy flat row-page descriptor/key files and has
+    // no directory block file when no relational tables exist (26 - 2 = 24).
+    assert_eq!(report.file_count, 24);
     assert!(backup
         .join(hawdb_storage::append_table::append_generation_manifest_file(report.generation))
         .exists());
