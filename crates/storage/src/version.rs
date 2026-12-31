@@ -177,6 +177,9 @@ pub enum PrimaryPrefixScope {
     Rows,
     /// Only the set of primary keys is observable.
     Membership,
+    /// Reader-only bound for ascending BIGINT LIMIT 1. Writers continue to
+    /// stamp Membership. Validation refines a changed prefix using row history.
+    ThroughFirst(i64),
 }
 
 impl CowPageWeight for VersionKey {

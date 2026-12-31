@@ -100,11 +100,32 @@ rows. These checks apply even when the original result was empty.
 
 Membership tracking requires direct unaliased, unqualified key projections,
 simple key equality filters and optional direct key ordering. It excludes
-joins, aggregates, DISTINCT, LIMIT, OFFSET and key types whose equality can
+joins, aggregates, DISTINCT, OFFSET and key types whose equality can
 hide representation changes. Full keys retain the exact-row path. General
 reads may use a declared secondary index or a conservative table dependency.
-The `relational_index_prefixes` counter includes both kinds of primary prefix
-as well as secondary index prefixes.
+The `relational_index_prefixes` counter includes primary prefixes, ordered
+first-key bounds and secondary index prefixes.
+
+Most LIMIT queries retain broad protection. A key-only query with a literal
+`LIMIT 1` can use a narrower dependency when equality filters fix every
+primary-key component except the final BIGINT and the only ordering is
+ascending on that component. For example, given PRIMARY KEY (w, d, o),
+
+```sql
+SELECT o FROM pending_orders WHERE w = $1 AND d = $2 ORDER BY o LIMIT 1
+```
+
+If the statement sees order 10 first, adding order 11 cannot change the
+answer. Adding order 9 or deleting order 10 invalidates the read. An empty
+result protects the whole prefix against insertions. The endpoint comes
+from the statement's resident snapshot, including earlier private writes.
+Other shapes and nonresident views keep conservative dependencies.
+
+When membership changes, validation checks retained row versions through
+the observed first key, including tombstones. All such checks in one
+validation share a budget of 4,096 version entries. Incomplete history or
+an exhausted budget leaves the membership conflict in force. The same
+summary and schema barriers still apply.
 
 The same bounded key admission applies to read and commit. Only proper
 prefixes of composite keys up to 32 columns qualify. While readers are

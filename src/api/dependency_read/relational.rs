@@ -126,7 +126,7 @@ pub(in crate::api) fn collect_transaction(
             let schema = transaction_schema(state, table)?;
             let key = primary_key(select, schema, parameters)?;
             let key = if matches!(key, VersionKey::Database) {
-                indexed::prefix_key(select, schema, parameters)?
+                indexed::prefix_key(select, schema, parameters, state)?
                     .unwrap_or_else(|| VersionKey::ReadRelationalTableDomain(schema.name.clone()))
             } else {
                 key
@@ -310,8 +310,13 @@ impl PreparedRead {
             .ok_or_else(|| refusal("noncanonical or unknown relational table"))?;
         let key = primary_key(select, schema, parameters)?;
         let key = if matches!(key, VersionKey::Database) {
-            indexed::prefix_key(select, schema, parameters)?
-                .unwrap_or_else(|| VersionKey::ReadRelationalTableDomain(schema.name.clone()))
+            indexed::prefix_key(
+                select,
+                schema,
+                parameters,
+                self.read.store.relational_state(),
+            )?
+            .unwrap_or_else(|| VersionKey::ReadRelationalTableDomain(schema.name.clone()))
         } else {
             key
         };

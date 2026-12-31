@@ -447,7 +447,25 @@ impl GraphStore {
             .map(|(key, _)| key)
             .chain(barrier_keys.iter())
             .chain(has_read_summary.then_some(&VersionKey::ReadBarrier));
+        let mut remaining = 4096usize;
         for key in keys {
+            if let VersionKey::ReadRelationalPrimaryPrefix {
+                table,
+                prefix,
+                scope: crate::version::PrimaryPrefixScope::ThroughFirst(first),
+            } = key
+            {
+                if self.commit_epoch != captured.source_epoch {
+                    self.validate_first_key(
+                        captured.source_epoch,
+                        table,
+                        prefix,
+                        *first,
+                        &mut remaining,
+                    )?;
+                }
+                continue;
+            }
             if let Some(stamp) = self.version_index.stamp(key)
                 && stamp.commit_epoch > captured.source_epoch
             {

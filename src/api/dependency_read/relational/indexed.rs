@@ -12,6 +12,7 @@ pub(super) fn prefix_key(
     select: &SelectStatement,
     schema: &RelationalTableSchema,
     parameters: &[Value],
+    state: &hawdb_storage::relational::RelationalState,
 ) -> Result<Option<VersionKey>> {
     // Exact row dependencies have already taken precedence. Keep joins on
     // their existing collector: their predicates have multiple binding scopes.
@@ -32,17 +33,14 @@ pub(super) fn prefix_key(
         if values.len() < schema.primary_key.len()
             && relational_index_prefix_read_key_bytes(&schema.name, "", values.iter()).is_some()
         {
-            let scope = if key_only(select, schema) {
-                PrimaryPrefixScope::Membership
-            } else {
-                PrimaryPrefixScope::Rows
-            };
+            let prefix = RelationalKey(values);
+            let scope = primary_scope(select, schema, &prefix, state);
             let key = VersionKey::ReadRelationalPrimaryPrefix {
                 table: schema.name.clone(),
-                prefix: RelationalKey(values),
+                prefix,
                 scope,
             };
-            if scope == PrimaryPrefixScope::Membership {
+            if scope != PrimaryPrefixScope::Rows {
                 return Ok(Some(key));
             }
             Some(key)
@@ -157,10 +155,60 @@ fn leading_values(
     Ok(values)
 }
 
+// With exactly one free BIGINT column, the first key in the private
+// transaction view bounds the entire observable gap. Never use a key from
+// the next prefix as an endpoint for an empty result.
+fn primary_scope(
+    select: &SelectStatement,
+    schema: &RelationalTableSchema,
+    prefix: &RelationalKey,
+    state: &hawdb_storage::relational::RelationalState,
+) -> PrimaryPrefixScope {
+    use crate::sql::{SqlBound, SqlOrderDirection};
+    use hawdb_storage::relational::RelationalScalarType;
+    if select.limit.is_none() {
+        return if key_only(select, schema, &schema.primary_key) {
+            PrimaryPrefixScope::Membership
+        } else {
+            PrimaryPrefixScope::Rows
+        };
+    }
+    let Some((last, leading)) = schema.primary_key.split_last() else {
+        return PrimaryPrefixScope::Rows;
+    };
+    if !matches!(select.limit, Some(SqlBound::Literal(1)))
+        || leading.len() != prefix.0.len()
+        || !matches!(select.order_by.as_slice(), [item]
+            if item.direction == SqlOrderDirection::Asc
+                && item.expression.as_column().is_some_and(|c| c.name == *last))
+        || !schema
+            .column_position(last)
+            .is_some_and(|i| schema.columns[i].scalar_type == RelationalScalarType::BigInt)
+        || !key_only(select, schema, leading)
+        || !state.materialized_rows_resident()
+    {
+        return PrimaryPrefixScope::Rows;
+    }
+    match state.first_primary_key_after(&schema.name, Some(prefix)) {
+        Ok(Some(key)) if key.0.starts_with(&prefix.0) => match key.0.last() {
+            Some(RelationalValue::BigInt(first)) if key.0.len() == schema.primary_key.len() => {
+                PrimaryPrefixScope::ThroughFirst(*first)
+            }
+            _ => PrimaryPrefixScope::Rows,
+        },
+        Ok(_) => PrimaryPrefixScope::Membership,
+        Err(_) => PrimaryPrefixScope::Rows,
+    }
+}
+
 // Only direct key projections and ordering with simple key equality filters
 // observe membership alone. Residual payload predicates, wildcard projections
 // and more complex expressions keep the payload-sensitive dependency.
-fn key_only(select: &SelectStatement, schema: &RelationalTableSchema) -> bool {
+fn key_only(
+    select: &SelectStatement,
+    schema: &RelationalTableSchema,
+    filter_columns: &[String],
+) -> bool {
     use hawdb_storage::relational::RelationalScalarType;
     let key_column = |expr: &Expr| {
         expr.as_column().is_some_and(|column| {
@@ -200,13 +248,14 @@ fn key_only(select: &SelectStatement, schema: &RelationalTableSchema) -> bool {
     select.group_by.is_empty()
         && select.having.is_none()
         && select.lock_strength.is_none()
-        && select.limit.is_none()
         && select.offset.is_none()
         && !select.distinct
-        && select
-            .selection
-            .as_ref()
-            .is_some_and(|p| filter(p, &key_column))
+        && select.selection.as_ref().is_some_and(|p| {
+            filter(p, &|expr| {
+                expr.as_column()
+                    .is_some_and(|c| c.qualifier.is_none() && filter_columns.contains(&c.name))
+            })
+        })
         && select.projection.iter().all(|p| match p {
             SelectProjection::Expression {
                 expression,
