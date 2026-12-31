@@ -10,6 +10,119 @@ use std::collections::{BTreeMap, BTreeSet};
 use super::Transformer;
 use crate::*;
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ProcedureKind {
+    VectorSearch,
+    TextSearch,
+    GraphSeedSearch,
+    VectorIndexSearch,
+    PageRank,
+    Louvain,
+    ProjectGraph,
+    Unknown,
+}
+
+impl ProcedureKind {
+    fn parse(name: &str) -> Self {
+        match name.len() {
+            7 if name.eq_ignore_ascii_case("louvain") => Self::Louvain,
+            8 if name.eq_ignore_ascii_case("pagerank") => Self::PageRank,
+            9 if name.eq_ignore_ascii_case("page_rank") => Self::PageRank,
+            11 if name.eq_ignore_ascii_case("text_search") => Self::TextSearch,
+            13 if name.eq_ignore_ascii_case("project_graph") => Self::ProjectGraph,
+            13 if name.eq_ignore_ascii_case("vector_search") => Self::VectorSearch,
+            17 if name.eq_ignore_ascii_case("graph_seed_search") => Self::GraphSeedSearch,
+            19 if name.eq_ignore_ascii_case("vector_index_search") => Self::VectorIndexSearch,
+            _ => Self::Unknown,
+        }
+    }
+
+    const fn positional_args(self) -> usize {
+        match self {
+            Self::VectorIndexSearch => 2,
+            Self::ProjectGraph => 3,
+            _ => 1,
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+#[repr(u8)]
+enum OptionKey {
+    TopK = 0,
+    Complete = 1,
+    MaxCandidates = 2,
+    Label = 3,
+    Candidates = 4,
+    Mode = 5,
+    Eligible = 6,
+    MaxWork = 7,
+    Damping = 8,
+    Iterations = 9,
+    Levels = 10,
+    Phases = 11,
+    Tolerance = 12,
+    NormalizeInitial = 13,
+    Resolution = 14,
+}
+
+impl OptionKey {
+    const COUNT: usize = 15;
+
+    #[inline]
+    const fn index(self) -> usize {
+        self as usize
+    }
+
+    fn parse(procedure: ProcedureKind, raw: &str) -> Option<Self> {
+        let len = raw.len();
+        let key = match procedure {
+            ProcedureKind::VectorSearch => match len {
+                4 if raw.eq_ignore_ascii_case("topk") => Self::TopK,
+                5 if raw.eq_ignore_ascii_case("limit") => Self::TopK,
+                _ => return None,
+            },
+            ProcedureKind::TextSearch => match len {
+                4 if raw.eq_ignore_ascii_case("topk") => Self::TopK,
+                5 if raw.eq_ignore_ascii_case("limit") => Self::TopK,
+                8 if raw.eq_ignore_ascii_case("complete") => Self::Complete,
+                13 if raw.eq_ignore_ascii_case("maxcandidates") => Self::MaxCandidates,
+                _ => return None,
+            },
+            ProcedureKind::GraphSeedSearch => match len {
+                4 if raw.eq_ignore_ascii_case("topk") => Self::TopK,
+                5 if raw.eq_ignore_ascii_case("limit") => Self::TopK,
+                5 if raw.eq_ignore_ascii_case("label") => Self::Label,
+                _ => return None,
+            },
+            ProcedureKind::VectorIndexSearch => match len {
+                4 if raw.eq_ignore_ascii_case("topk") => Self::TopK,
+                4 if raw.eq_ignore_ascii_case("mode") => Self::Mode,
+                7 if raw.eq_ignore_ascii_case("maxwork") => Self::MaxWork,
+                8 if raw.eq_ignore_ascii_case("eligible") => Self::Eligible,
+                10 if raw.eq_ignore_ascii_case("candidates") => Self::Candidates,
+                _ => return None,
+            },
+            ProcedureKind::PageRank | ProcedureKind::Louvain => match len {
+                6 if raw.eq_ignore_ascii_case("levels") => Self::Levels,
+                6 if raw.eq_ignore_ascii_case("phases") => Self::Phases,
+                7 if raw.eq_ignore_ascii_case("damping") => Self::Damping,
+                9 if raw.eq_ignore_ascii_case("maxlevels") => Self::Levels,
+                9 if raw.eq_ignore_ascii_case("maxphases") => Self::Phases,
+                9 if raw.eq_ignore_ascii_case("tolerance") => Self::Tolerance,
+                10 if raw.eq_ignore_ascii_case("iterations") => Self::Iterations,
+                10 if raw.eq_ignore_ascii_case("resolution") => Self::Resolution,
+                13 if raw.eq_ignore_ascii_case("dampingfactor") => Self::Damping,
+                13 if raw.eq_ignore_ascii_case("maxiterations") => Self::Iterations,
+                16 if raw.eq_ignore_ascii_case("normalizeinitial") => Self::NormalizeInitial,
+                _ => return None,
+            },
+            ProcedureKind::ProjectGraph | ProcedureKind::Unknown => return None,
+        };
+        Some(key)
+    }
+}
+
 impl Transformer<'_> {
     fn procedure_value(&mut self, option: NodeId, depth: usize) -> Result<ValueExpression> {
         let node = self.tree.required(option, rule_id!("v_value"));
@@ -132,26 +245,22 @@ impl Transformer<'_> {
     }
     pub(super) fn procedure_clause(&mut self, node: NodeId, depth: usize) -> Result<Clause> {
         let procedure = self.tree.required(node, rule_id!("u_procedure"));
-        let name = self
-            .text(self.tree.required(procedure, rule_id!("v_identifier")))
-            .to_ascii_lowercase();
+        let procedure_kind = ProcedureKind::parse(
+            self.text(self.tree.required(procedure, rule_id!("v_identifier"))),
+        );
         let args = self.named_children(procedure, rule_id!("u_arg"));
-        let positional = match name.as_str() {
-            "vector_index_search" => 2,
-            "project_graph" => 3,
-            _ => 1,
-        };
+        let positional = procedure_kind.positional_args();
         if args.len() < positional {
             return Err(self.error(procedure, "missing procedure arguments"));
         }
-        let mut positions = Vec::new();
-        for arg in &args[..positional] {
+        let mut positions = [procedure; 3];
+        for (slot, arg) in positions[..positional].iter_mut().zip(&args[..positional]) {
             let Some(value) = self.tree.child(*arg, rule_id!("u_option")) else {
                 return Err(self.error(*arg, "expected positional argument"));
             };
-            positions.push(value);
+            *slot = value;
         }
-        let kind = if name == "project_graph" {
+        let kind = if procedure_kind == ProcedureKind::ProjectGraph {
             let name = self.string_value(positions[0], depth)?;
             let (node_labels, _) = self.projected_labels(positions[1], false, depth)?;
             let (rel_types, relationship_predicates) =
@@ -169,90 +278,69 @@ impl Transformer<'_> {
                 relationship_predicates,
             }
         } else {
-            let mut options = BTreeMap::new();
+            let duplicate_error = if procedure_kind == ProcedureKind::VectorIndexSearch {
+                "duplicate vector index search option"
+            } else {
+                "duplicate procedure option"
+            };
+            let mut option_slots: [Option<NodeId>; OptionKey::COUNT] = [None; OptionKey::COUNT];
+            let mut unknown_keys: Vec<&str> = Vec::new();
             for arg in &args[positional..] {
                 let Some(named) = self.tree.child(*arg, rule_id!("u_named")) else {
                     return Err(self.error(*arg, "expected named procedure option"));
                 };
-                let raw = self
-                    .text(self.tree.required(named, rule_id!("v_identifier")))
-                    .to_ascii_lowercase();
-                let canonical = match (name.as_str(), raw.as_str()) {
-                    ("vector_search" | "text_search" | "graph_seed_search", "topk" | "limit") => {
-                        "topk"
+                let raw = self.text(self.tree.required(named, rule_id!("v_identifier")));
+                let option_node = self.tree.required(named, rule_id!("u_option"));
+                if let Some(key) = OptionKey::parse(procedure_kind, raw) {
+                    let slot = &mut option_slots[key.index()];
+                    if slot.is_some() {
+                        return Err(self.error(named, duplicate_error));
                     }
-                    ("page_rank" | "pagerank" | "louvain", "dampingfactor" | "damping") => {
-                        "damping"
+                    *slot = Some(option_node);
+                } else {
+                    if unknown_keys
+                        .iter()
+                        .any(|seen| seen.eq_ignore_ascii_case(raw))
+                    {
+                        return Err(self.error(named, duplicate_error));
                     }
-                    ("page_rank" | "pagerank" | "louvain", "maxiterations" | "iterations") => {
-                        "iterations"
-                    }
-                    ("page_rank" | "pagerank" | "louvain", "maxlevels" | "levels") => "levels",
-                    ("page_rank" | "pagerank" | "louvain", "maxphases" | "phases") => "phases",
-                    _ => raw.as_str(),
-                }
-                .to_owned();
-                if options
-                    .insert(canonical, self.tree.required(named, rule_id!("u_option")))
-                    .is_some()
-                {
-                    return Err(self.error(
-                        named,
-                        if name == "vector_index_search" {
-                            "duplicate vector index search option"
-                        } else {
-                            "duplicate procedure option"
-                        },
-                    ));
+                    unknown_keys.push(raw);
                 }
             }
-            let allowed: &[&str] = match name.as_str() {
-                "vector_search" => &["topk"],
-                "text_search" => &["topk", "complete", "maxcandidates"],
-                "graph_seed_search" => &["label", "topk"],
-                "vector_index_search" => &["candidates", "topk", "mode", "eligible", "maxwork"],
-                "page_rank" | "pagerank" | "louvain" => &[
-                    "damping",
-                    "iterations",
-                    "levels",
-                    "phases",
-                    "tolerance",
-                    "normalizeinitial",
-                    "resolution",
-                ],
-                _ => return Err(self.error(procedure, "unsupported procedure")),
-            };
-            if options.keys().any(|key| !allowed.contains(&key.as_str())) {
+            if procedure_kind == ProcedureKind::Unknown {
+                return Err(self.error(procedure, "unsupported procedure"));
+            }
+            if !unknown_keys.is_empty() {
                 return Err(self.error(
                     procedure,
-                    match name.as_str() {
-                        "vector_index_search" => "unsupported vector index search option",
-                        "page_rank" | "pagerank" | "louvain" => {
+                    match procedure_kind {
+                        ProcedureKind::VectorIndexSearch => {
+                            "unsupported vector index search option"
+                        }
+                        ProcedureKind::PageRank | ProcedureKind::Louvain => {
                             "unsupported graph algorithm option"
                         }
                         _ => "unsupported procedure option",
                     },
                 ));
             }
-            let mut value = |key: &str| {
-                options
-                    .get(key)
-                    .copied()
+            let mut value = |key: OptionKey| {
+                option_slots[key.index()]
                     .map(|id| self.required_procedure_value(id, depth))
                     .transpose()
             };
-            match name.as_str() {
-                "vector_search" => {
-                    let top_k = value("topk")?;
+            match procedure_kind {
+                ProcedureKind::VectorSearch => {
+                    let top_k = value(OptionKey::TopK)?;
                     ProcedureCallKind::VectorSearch(VectorSearch {
                         embedding: self.required_procedure_value(positions[0], depth)?,
                         top_k,
                     })
                 }
-                "text_search" => {
-                    let top_k = value("topk")?;
-                    let complete = value("complete")?;
-                    let max_candidates = value("maxcandidates")?;
+                ProcedureKind::TextSearch => {
+                    let top_k = value(OptionKey::TopK)?;
+                    let complete = value(OptionKey::Complete)?;
+                    let max_candidates = value(OptionKey::MaxCandidates)?;
                     ProcedureCallKind::TextSearch(TextSearch {
                         query: self.required_procedure_value(positions[0], depth)?,
                         top_k,
@@ -260,9 +348,9 @@ impl Transformer<'_> {
                         max_candidates,
                     })
                 }
-                "graph_seed_search" => {
-                    let label = value("label")?;
-                    let top_k = value("topk")?;
+                ProcedureKind::GraphSeedSearch => {
+                    let label = value(OptionKey::Label)?;
+                    let top_k = value(OptionKey::TopK)?;
                     let label = label
                         .ok_or_else(|| self.error(procedure, "graph seed search requires label"))?;
                     ProcedureCallKind::GraphSeedSearch(GraphSeedSearch {
@@ -271,11 +359,11 @@ impl Transformer<'_> {
                         top_k,
                     })
                 }
-                "vector_index_search" => {
-                    let candidates = value("candidates")?;
-                    let top_k = value("topk")?;
-                    let max_work = value("maxwork")?;
-                    let mode = match value("mode")? {
+                ProcedureKind::VectorIndexSearch => {
+                    let candidates = value(OptionKey::Candidates)?;
+                    let top_k = value(OptionKey::TopK)?;
+                    let max_work = value(OptionKey::MaxWork)?;
+                    let mode = match value(OptionKey::Mode)? {
                         None => VectorIndexQueryMode::AnnWindow,
                         Some(ValueExpression {
                             kind: ValueExpressionKind::Literal(Value::String(mode)),
@@ -287,8 +375,8 @@ impl Transformer<'_> {
                             )
                         }
                     };
-                    let eligible = if let Some(id) = options.get("eligible") {
-                        let selected = self.tree.children(*id)[0];
+                    let eligible = if let Some(id) = option_slots[OptionKey::Eligible.index()] {
+                        let selected = self.tree.children(id)[0];
                         let span = &self.tree.node(selected);
                         if span.end != span.start + 1 || self.tokens[span.start].kind != T::Word {
                             return Err(self.error(selected, "expected identifier"));
@@ -326,13 +414,13 @@ impl Transformer<'_> {
                     })
                 }
                 _ => {
-                    let damping = value("damping")?;
-                    let max_iterations = value("iterations")?;
-                    let max_levels = value("levels")?;
-                    let max_phases = value("phases")?;
-                    let tolerance = value("tolerance")?;
-                    let normalize_initial = value("normalizeinitial")?;
-                    let resolution = value("resolution")?;
+                    let damping = value(OptionKey::Damping)?;
+                    let max_iterations = value(OptionKey::Iterations)?;
+                    let max_levels = value(OptionKey::Levels)?;
+                    let max_phases = value(OptionKey::Phases)?;
+                    let tolerance = value(OptionKey::Tolerance)?;
+                    let normalize_initial = value(OptionKey::NormalizeInitial)?;
+                    let resolution = value(OptionKey::Resolution)?;
                     if max_levels.is_some() && max_phases.is_some() {
                         return Err(self.error(
                             procedure,
@@ -340,7 +428,7 @@ impl Transformer<'_> {
                         ));
                     }
                     ProcedureCallKind::GraphAlgorithm {
-                        algorithm: if name == "louvain" {
+                        algorithm: if procedure_kind == ProcedureKind::Louvain {
                             GraphAlgorithmKind::Louvain
                         } else {
                             GraphAlgorithmKind::PageRank
@@ -512,14 +600,7 @@ impl Transformer<'_> {
                                 .map_or(0, char::len_utf8);
                         return Err(self.error_at(after, "expected ','"));
                     }
-                    let names = plain_columns(projection);
-                    if names.as_deref().map(|items| {
-                        items
-                            .iter()
-                            .map(|s| s.to_ascii_lowercase())
-                            .collect::<Vec<_>>()
-                    }) != Some(vec!["id".into(), "score".into()])
-                    {
+                    if !is_vector_search_return(projection) {
                         // The public two-column contract is decided after the second
                         // matched identifier, before any additional return columns.
                         let position = projection
@@ -642,7 +723,7 @@ impl Transformer<'_> {
                                     "unexpected trailing input",
                                 ));
                             }
-                            (score.clone(), return_node_identity)
+                            ((*score).to_owned(), return_node_identity)
                         } else {
                             (default.to_owned(), false)
                         };
@@ -672,7 +753,8 @@ impl Transformer<'_> {
         if projection.distinct {
             return true;
         }
-        let mut columns = Vec::new();
+        let mut columns = [""; 5];
+        let mut column_len = 0usize;
         for item in &projection.items {
             let span = item.span.expect("source return item");
             let start = self
@@ -692,21 +774,39 @@ impl Transformer<'_> {
             {
                 return true;
             }
-            let name = first.text(self.input).to_ascii_lowercase();
-            let category = match name.as_str() {
-                "node" => "node",
-                "node_id" => "node_id",
-                "node_label" => "node_label",
-                "node_labels" => "node_labels",
-                "rank" | "pagerank_score" if algorithm == GraphAlgorithmKind::PageRank => "score",
-                "louvain_id" if algorithm == GraphAlgorithmKind::Louvain => "score",
-                "level" if algorithm == GraphAlgorithmKind::Louvain => "level",
+            let name = first.text(self.input);
+            let category = match name.len() {
+                4 if name.eq_ignore_ascii_case("node") => "node",
+                4 if algorithm == GraphAlgorithmKind::PageRank
+                    && name.eq_ignore_ascii_case("rank") =>
+                {
+                    "score"
+                }
+                5 if algorithm == GraphAlgorithmKind::Louvain
+                    && name.eq_ignore_ascii_case("level") =>
+                {
+                    "level"
+                }
+                7 if name.eq_ignore_ascii_case("node_id") => "node_id",
+                10 if name.eq_ignore_ascii_case("node_label") => "node_label",
+                10 if algorithm == GraphAlgorithmKind::Louvain
+                    && name.eq_ignore_ascii_case("louvain_id") =>
+                {
+                    "score"
+                }
+                11 if name.eq_ignore_ascii_case("node_labels") => "node_labels",
+                14 if algorithm == GraphAlgorithmKind::PageRank
+                    && name.eq_ignore_ascii_case("pagerank_score") =>
+                {
+                    "score"
+                }
                 _ => return self.tokens[start + 1].kind == T::LeftParen,
             };
-            if columns.len() == 5 {
+            if column_len == columns.len() {
                 return true;
             }
-            columns.push(category);
+            columns[column_len] = category;
+            column_len += 1;
             if item.alias.is_some()
                 || !matches!(
                     item.expression.kind,
@@ -726,7 +826,7 @@ impl Transformer<'_> {
             return true;
         }
         !matches!(
-            columns.as_slice(),
+            &columns[..column_len],
             ["node", "score"]
                 | ["node", "node_id", "node_label", "score"]
                 | ["node", "level", "score"]
@@ -734,29 +834,126 @@ impl Transformer<'_> {
         )
     }
 }
-fn plain_columns(projection: &ProjectionClause) -> Option<Vec<String>> {
-    if projection.distinct
-        || projection.predicate.is_some()
-        || !projection.order_by.is_empty()
-        || projection.offset.is_some()
-        || projection.limit.is_some()
-    {
+fn plain_column_name(item: &ReturnItem) -> Option<&str> {
+    if item.alias.is_some() {
         return None;
     }
-    projection
-        .items
-        .iter()
-        .map(|item| {
-            if item.alias.is_some() {
-                return None;
-            }
-            match &item.expression.kind {
-                ReturnExpressionKind::Value(ScalarExpression {
-                    kind: ScalarExpressionKind::Variable(name),
-                    ..
-                }) => Some(name.clone()),
-                _ => None,
-            }
-        })
-        .collect()
+    match &item.expression.kind {
+        ReturnExpressionKind::Value(ScalarExpression {
+            kind: ScalarExpressionKind::Variable(name),
+            ..
+        }) => Some(name.as_str()),
+        _ => None,
+    }
+}
+
+fn is_plain_projection(projection: &ProjectionClause) -> bool {
+    !projection.distinct
+        && projection.predicate.is_none()
+        && projection.order_by.is_empty()
+        && projection.offset.is_none()
+        && projection.limit.is_none()
+}
+
+fn is_vector_search_return(projection: &ProjectionClause) -> bool {
+    if !is_plain_projection(projection) {
+        return false;
+    }
+    let [id, score] = projection.items.as_slice() else {
+        return false;
+    };
+    matches!(
+        (plain_column_name(id), plain_column_name(score)),
+        (Some(id), Some(score))
+            if id.eq_ignore_ascii_case("id") && score.eq_ignore_ascii_case("score")
+    )
+}
+
+fn plain_columns(projection: &ProjectionClause) -> Option<Vec<&str>> {
+    if !is_plain_projection(projection) {
+        return None;
+    }
+    projection.items.iter().map(plain_column_name).collect()
+}
+
+#[cfg(test)]
+mod procedures_zero_alloc_tests {
+    use super::*;
+
+    #[test]
+    fn procedure_lowering_preserves_case_insensitive_options_returns_and_errors() {
+        // 1. Mixed-case vector_search + limit alias + mixed-case RETURN id, score.
+        let vs = parse("CALL Vector_Search([1.0, 2.0], Limit := 5) RETURN ID, Score").unwrap();
+        let Statement::VectorSearch(search) = vs else {
+            panic!("expected VectorSearch");
+        };
+        assert!(search.top_k.is_some());
+
+        // 2. vector_search RETURN error keeps exact message and anchor position.
+        let bad_vs = parse("CALL vector_search([1.0, 2.0]) RETURN id, extra").unwrap_err();
+        assert!(bad_vs
+            .to_string()
+            .contains("vector search RETURN must be id, score"));
+        let bad_vs_3 = parse("CALL vector_search([1.0, 2.0]) RETURN id, score, extra").unwrap_err();
+        assert!(bad_vs_3
+            .to_string()
+            .contains("vector search RETURN must be id, score"));
+
+        // 3. Mixed-case page_rank with dampingFactor & maxIterations aliases.
+        let pr = parse(
+            "CALL Page_Rank('g', DampingFactor := 0.85, MaxIterations := 10) RETURN NODE, PageRank_Score",
+        )
+        .unwrap();
+        let Statement::GraphAlgorithm(algo) = pr else {
+            panic!("expected GraphAlgorithm");
+        };
+        assert_eq!(algo.algorithm, GraphAlgorithmKind::PageRank);
+        assert!(algo.options.damping.is_some());
+        assert!(algo.options.max_iterations.is_some());
+        assert_eq!(algo.score_column, "PageRank_Score");
+
+        // 4. Duplicate canonical alias option (dampingFactor + damping) rejected.
+        let dup_pr =
+            parse("CALL page_rank('g', dampingFactor := 0.85, Damping := 0.9)").unwrap_err();
+        assert!(dup_pr.to_string().contains("duplicate procedure option"));
+
+        // 5. Unknown option rejected with category-specific message; duplicate unknown first.
+        let unk_pr = parse("CALL page_rank('g', bogus := 1)").unwrap_err();
+        assert!(unk_pr
+            .to_string()
+            .contains("unsupported graph algorithm option"));
+        let dup_unk = parse("CALL page_rank('g', bogus := 1, BOGUS := 2)").unwrap_err();
+        assert!(dup_unk.to_string().contains("duplicate procedure option"));
+
+        // 6. Unknown procedure checks duplicate option before unsupported procedure.
+        let unk_proc = parse("CALL mystery_proc('g', opt := 1)").unwrap_err();
+        assert!(unk_proc.to_string().contains("unsupported procedure"));
+        let dup_unk_proc = parse("CALL mystery_proc('g', opt := 1, OPT := 2)").unwrap_err();
+        assert!(dup_unk_proc
+            .to_string()
+            .contains("duplicate procedure option"));
+
+        // 7. vector_index_search does NOT alias `limit` to `topK`.
+        let vis_limit =
+            parse("CALL vector_index_search('idx', [1.0], limit := 5, candidates := 10)")
+                .unwrap_err();
+        assert!(vis_limit
+            .to_string()
+            .contains("unsupported vector index search option"));
+
+        // 8. maxLevels + maxPhases rejected after allowed-options check.
+        let both_lp = parse("CALL louvain('g', maxLevels := 2, maxPhases := 3)").unwrap_err();
+        assert!(both_lp
+            .to_string()
+            .contains("duplicate graph algorithm option: maxLevels and maxPhases"));
+
+        // 9. project_graph positional stack array [NodeId; 3] parity.
+        let pg = parse("CALL Project_Graph('g', ['Person'], ['KNOWS'])").unwrap();
+        let Statement::ProjectGraph(project) = pg else {
+            panic!("expected ProjectGraph");
+        };
+        assert_eq!(project.name, "g");
+        assert_eq!(project.node_labels, vec!["Person"]);
+        assert_eq!(project.rel_types, vec!["KNOWS"]);
+    }
 }
