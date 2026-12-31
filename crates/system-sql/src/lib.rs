@@ -3258,6 +3258,19 @@ fn expr_references_column(expr: &Expr, name: &str) -> bool {
             expr_references_column(left, name)
                 || values.iter().any(|e| expr_references_column(e, name))
         }
+        ExprKind::Window {
+            arguments, window, ..
+        } => {
+            arguments.iter().any(|e| expr_references_column(e, name))
+                || window
+                    .partition_by
+                    .iter()
+                    .any(|e| expr_references_column(e, name))
+                || window
+                    .order_by
+                    .iter()
+                    .any(|item| expr_references_column(&item.expression, name))
+        }
         ExprKind::Function {
             arguments, filter, ..
         } => {

@@ -27,7 +27,8 @@ mod view;
 #[cfg(test)]
 mod view_tests;
 pub(crate) use view::{
-    IndexLeafEntryView, IndexLeafView, IndexPageDirectory, IndexPageViewBody, VerifiedIndexPage,
+    IndexLeafEntryView, IndexLeafPostingView, IndexLeafView, IndexPageDirectory, IndexPageViewBody,
+    InlineRowIdIter, VerifiedIndexPage,
 };
 const FIELD_HEADER_BYTES: usize = 6;
 

@@ -139,7 +139,13 @@ impl GraphReadDependencies {
     pub fn relational_index_prefix_count(&self) -> usize {
         self.keys
             .iter()
-            .filter(|(key, _)| matches!(key, VersionKey::ReadRelationalIndexPrefix { .. }))
+            .filter(|(key, _)| {
+                matches!(
+                    key,
+                    VersionKey::ReadRelationalIndexPrefix { .. }
+                        | VersionKey::ReadRelationalPrimaryPrefix { .. }
+                )
+            })
             .count()
     }
 
@@ -182,7 +188,8 @@ impl GraphReadDependencies {
                 VersionKey::RelationalRow { table, .. } => Some(
                     VersionKey::ReadRelationalTableDomain(table.as_ref().to_owned()),
                 ),
-                VersionKey::ReadRelationalIndexPrefix { table, .. } => {
+                VersionKey::ReadRelationalPrimaryPrefix { table, .. }
+                | VersionKey::ReadRelationalIndexPrefix { table, .. } => {
                     Some(VersionKey::ReadRelationalTableDomain(table.clone()))
                 }
                 VersionKey::ReadNodeProperty { label, .. } => {
@@ -285,6 +292,7 @@ impl ValidationFailureCounters {
                 | VersionKey::ReadRelationshipDomain(_)
                 | VersionKey::ReadRelationalTableDomain(_)
                 | VersionKey::ReadNodeProperty { .. }
+                | VersionKey::ReadRelationalPrimaryPrefix { .. }
                 | VersionKey::ReadRelationalIndexPrefix { .. } => &self.domain,
                 VersionKey::Schema => &self.schema,
                 VersionKey::GraphNode(_)

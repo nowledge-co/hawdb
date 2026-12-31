@@ -119,7 +119,7 @@ impl Manifest {
         Ok(())
     }
 }
-#[derive(Debug, Serialize)]
+#[derive(Debug, Serialize, Deserialize)]
 pub struct Sample {
     pub client: usize,
     pub index: usize,
@@ -129,7 +129,7 @@ pub struct Sample {
     pub expected_rollback: bool,
     pub output: Vec<Cell>,
 }
-#[derive(Debug, Serialize)]
+#[derive(Debug, Serialize, Deserialize, PartialEq)]
 pub struct Stats {
     pub committed: usize,
     pub expected_rollbacks: usize,
@@ -138,11 +138,14 @@ pub struct Stats {
     pub p95_ns: Option<u64>,
     pub p99_ns: Option<u64>,
 }
-#[derive(Debug, Serialize)]
+#[derive(Debug, Serialize, Deserialize)]
 pub struct Run {
     pub backend: String,
     pub round: usize,
     pub load_ns: u64,
+    pub validation_ns: Option<u64>,
+    pub reopen_connect_ns: Option<u64>,
+    pub reopen_validation_ns: Option<u64>,
     pub elapsed_ns: u64,
     pub new_order_per_minute: f64,
     pub stats: BTreeMap<String, Stats>,
@@ -152,7 +155,7 @@ pub struct Run {
     pub logical_store_bytes: u64,
     pub store_files: Vec<(String, u64)>,
 }
-#[derive(Debug, Serialize)]
+#[derive(Debug, Serialize, Deserialize)]
 pub struct FailedRun {
     pub backend: String,
     pub round: usize,
@@ -160,7 +163,7 @@ pub struct FailedRun {
     pub completed_requests: Option<usize>,
     pub reason: String,
 }
-#[derive(Debug, Serialize)]
+#[derive(Debug, Serialize, Deserialize)]
 pub struct Report {
     pub protocol: String,
     pub manifest_digest: String,
@@ -239,7 +242,7 @@ fn execute(
                     session.rollback().map_err(|rollback| {
                         Error::fatal(format!("rollback failed after {e}: {rollback}"))
                     })?;
-                    if !e.retryable || retries >= 20 {
+                    if !e.retryable || retries >= MAX_RETRIES {
                         return Err(Error::fatal(format!(
                             "client={client} index={index} kind={} retries={retries}: {e}",
                             request.name()
@@ -320,7 +323,7 @@ fn phase(factory: &Factory, m: &Manifest) -> Result<Phase> {
     })
 }
 
-fn stats(samples: &[Sample]) -> BTreeMap<String, Stats> {
+pub(crate) fn stats(samples: &[Sample]) -> BTreeMap<String, Stats> {
     [
         "new_order",
         "payment",
@@ -330,33 +333,38 @@ fn stats(samples: &[Sample]) -> BTreeMap<String, Stats> {
     ]
     .into_iter()
     .map(|name| {
-        let selected = samples
-            .iter()
-            .filter(|s| s.kind == name)
-            .collect::<Vec<_>>();
-        let mut latencies = selected.iter().map(|s| s.elapsed_ns).collect::<Vec<_>>();
-        latencies.sort_unstable();
-        let percentile = |p: usize| {
-            if latencies.is_empty() {
-                None
-            } else {
-                Some(latencies[(latencies.len() * p).div_ceil(100) - 1])
-            }
-        };
-        let rollbacks = selected.iter().filter(|s| s.expected_rollback).count();
         (
             name.into(),
-            Stats {
-                committed: selected.len() - rollbacks,
-                expected_rollbacks: rollbacks,
-                retries: selected.iter().map(|s| s.retries).sum(),
-                p50_ns: percentile(50),
-                p95_ns: percentile(95),
-                p99_ns: percentile(99),
-            },
+            summarize(samples.iter().filter(|s| s.kind == name)),
         )
     })
     .collect()
+}
+
+pub(crate) const MAX_RETRIES: usize = 20;
+
+pub(crate) fn summarize<'a>(samples: impl Iterator<Item = &'a Sample>) -> Stats {
+    let mut retries = 0;
+    let mut rollbacks = 0;
+    let mut latencies = samples
+        .map(|s| {
+            retries += s.retries;
+            rollbacks += usize::from(s.expected_rollback);
+            s.elapsed_ns
+        })
+        .collect::<Vec<_>>();
+    latencies.sort_unstable();
+    let percentile = |p: usize| {
+        (!latencies.is_empty()).then(|| latencies[(latencies.len() * p).div_ceil(100) - 1])
+    };
+    Stats {
+        committed: latencies.len() - rollbacks,
+        expected_rollbacks: rollbacks,
+        retries,
+        p50_ns: percentile(50),
+        p95_ns: percentile(95),
+        p99_ns: percentile(99),
+    }
 }
 fn run(m: &Manifest, root: &Path, backend: &str, round: usize) -> Result<Run> {
     let path = root.join(format!("{backend}-{round}"));
@@ -375,14 +383,23 @@ fn run(m: &Manifest, root: &Path, backend: &str, round: usize) -> Result<Run> {
         return Err(Error::fatal("incomplete measured inventory"));
     }
     let expected = m.commit_inventory();
-    let validation_digest =
-        workload.validate(&mut *factory.connect()?, &m.scale, Some(&expected))?;
+    let mut session = factory.connect()?;
+    let start = Instant::now();
+    let validation_digest = workload.validate(&mut *session, &m.scale, Some(&expected))?;
+    let validation_ns = Some(ns(start));
+    drop(session);
     let store_files = store_files(&path, backend)?;
-    let logical_store_bytes = store_files.iter().map(|(_, bytes)| bytes).sum();
+    let logical_store_bytes = store_size(&store_files)?;
     drop(sessions);
     drop(factory);
+    let start = Instant::now();
     let reopened = Factory::open(backend, &path)?;
-    let reopen_digest = workload.validate(&mut *reopened.connect()?, &m.scale, Some(&expected))?;
+    let mut session = reopened.connect()?;
+    let reopen_connect_ns = Some(ns(start));
+    let start = Instant::now();
+    let reopen_digest = workload.validate(&mut *session, &m.scale, Some(&expected))?;
+    let reopen_validation_ns = Some(ns(start));
+    drop(session);
     if validation_digest != reopen_digest {
         return Err(Error::fatal("reopen changed logical contents"));
     }
@@ -393,6 +410,9 @@ fn run(m: &Manifest, root: &Path, backend: &str, round: usize) -> Result<Run> {
         backend: backend.into(),
         round,
         load_ns,
+        validation_ns,
+        reopen_connect_ns,
+        reopen_validation_ns,
         elapsed_ns,
         new_order_per_minute,
         stats,
@@ -403,6 +423,13 @@ fn run(m: &Manifest, root: &Path, backend: &str, round: usize) -> Result<Run> {
         store_files,
     })
 }
+pub(crate) fn store_size(files: &[(String, u64)]) -> Result<u64> {
+    files.iter().try_fold(0u64, |sum, (_, bytes)| {
+        sum.checked_add(*bytes)
+            .ok_or_else(|| Error::fatal("store file size sum overflow"))
+    })
+}
+
 fn store_files(path: &Path, backend: &str) -> Result<Vec<(String, u64)>> {
     fn collect(path: &Path, root: &Path, files: &mut Vec<(String, u64)>) -> Result<()> {
         let metadata = std::fs::symlink_metadata(path).map_err(Error::fatal)?;

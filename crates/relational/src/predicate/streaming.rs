@@ -424,7 +424,8 @@ impl LikePlan {
             return None;
         }
         if case_insensitive {
-            if !value.is_ascii() {
+            let is_ascii = value.is_ascii();
+            if !is_ascii && !can_use_ascii_pattern_utf8_ilike(value) {
                 return None;
             }
             let vb = value.as_bytes();
@@ -455,7 +456,11 @@ impl LikePlan {
                         SqlLikeEscape::Disabled => None,
                         SqlLikeEscape::Character(ch) => Some(ch as u8),
                     };
-                    general_ascii_like_matches(vb, pb, escape_byte, true)
+                    if is_ascii {
+                        general_ascii_like_matches(vb, pb, escape_byte, true)
+                    } else {
+                        general_utf8_ilike_ascii_pattern(value, pb, escape_byte)
+                    }
                 }
                 Self::Fallback => return None,
             };
@@ -489,6 +494,110 @@ impl LikePlan {
         };
         Some(matched)
     }
+}
+
+#[inline]
+fn is_safe_ascii_pattern_ilike_char(ch: char) -> bool {
+    // Reject every non-ASCII scalar value whose Unicode 16.0 Full Case Folding
+    // (`caseless::default_case_fold`) either emits multiple chars (breaking `_`
+    // width) or emits an ASCII char (colliding with ASCII pattern literals).
+    // Fast-path: 0x212B..=0xFAFF (CJK, Kana, Hangul, symbols) and > 0xFB17
+    // (emoji, fullwidth, supplementary planes) contain none.
+    let code = ch as u32;
+    if code > 0xFB17 || (0x212B..=0xFAFF).contains(&code) {
+        return true;
+    }
+    !matches!(
+        code,
+        0x00DF
+            | 0x0130
+            | 0x0149
+            | 0x017F
+            | 0x01F0
+            | 0x0390
+            | 0x03B0
+            | 0x0587
+            | 0x1E96..=0x1E9A
+            | 0x1E9E
+            | 0x1F50
+            | 0x1F52
+            | 0x1F54
+            | 0x1F56
+            | 0x1F80..=0x1FAF
+            | 0x1FB2..=0x1FB4
+            | 0x1FB6..=0x1FB7
+            | 0x1FBC
+            | 0x1FC2..=0x1FC4
+            | 0x1FC6..=0x1FC7
+            | 0x1FCC
+            | 0x1FD2..=0x1FD3
+            | 0x1FD6..=0x1FD7
+            | 0x1FE2..=0x1FE4
+            | 0x1FE6..=0x1FE7
+            | 0x1FF2..=0x1FF4
+            | 0x1FF6..=0x1FF7
+            | 0x1FFC
+            | 0x212A
+            | 0xFB00..=0xFB06
+            | 0xFB13..=0xFB17
+    )
+}
+
+fn can_use_ascii_pattern_utf8_ilike(value: &str) -> bool {
+    let bytes = value.as_bytes();
+    let mut index = 0;
+    while index < bytes.len() {
+        if bytes[index] >= 0x80 {
+            return value[index..]
+                .chars()
+                .all(|ch| ch.is_ascii() || is_safe_ascii_pattern_ilike_char(ch));
+        }
+        index += 1;
+    }
+    true
+}
+
+fn general_utf8_ilike_ascii_pattern(value: &str, pattern: &[u8], escape: Option<u8>) -> bool {
+    let mut vi = 0usize;
+    let mut pi = 0usize;
+    let mut star_pi: Option<usize> = None;
+    let mut star_vi = 0usize;
+    while let Some((v_ch, v_len)) = next_utf8_char(value, vi) {
+        if pi < pattern.len() {
+            let pb = pattern[pi];
+            if Some(pb) == escape {
+                // Guaranteed pi + 1 < pattern.len() because trailing escape returned Fallback.
+                if v_ch.is_ascii() && (v_ch as u8).eq_ignore_ascii_case(&pattern[pi + 1]) {
+                    vi += v_len;
+                    pi += 2;
+                    continue;
+                }
+            } else if pb == b'%' {
+                star_pi = Some(pi);
+                star_vi = vi;
+                pi += 1;
+                continue;
+            } else if pb == b'_' || (v_ch.is_ascii() && (v_ch as u8).eq_ignore_ascii_case(&pb)) {
+                vi += v_len;
+                pi += 1;
+                continue;
+            }
+        }
+        if let Some(sp) = star_pi {
+            let Some((_, step)) = next_utf8_char(value, star_vi) else {
+                return false;
+            };
+            star_vi += step;
+            vi = star_vi;
+            pi = sp + 1;
+        } else {
+            return false;
+        }
+    }
+    while pi < pattern.len() && pattern[pi] == b'%' && Some(pattern[pi]) != escape {
+        pi += 1;
+    }
+    pi == pattern.len()
 }
 
 #[inline]
@@ -1815,6 +1924,14 @@ mod tests {
             ("tag ILIKE 'kelvin_'", "KelvinK", Some(true)),
             ("tag ILIKE 's'", "ſ", Some(true)),
             ("tag ILIKE '%STRASSE%'", "Straße", Some(true)),
+            ("tag ILIKE '%FI%'", "ﬁ", Some(true)),
+            ("tag ILIKE '_'", "ﬁ", Some(true)),
+            ("tag ILIKE 'caf_'", "café", Some(true)),
+            ("tag ILIKE 'caf__'", "café", Some(false)),
+            ("tag ILIKE '%HELLO%'", "你好Hello世界🚀", Some(true)),
+            ("tag ILIKE '%HELLO%'", "你好World世界🚀", Some(false)),
+            ("tag ILIKE 'a_%b'", "a你好世界🚀B", Some(true)),
+            ("tag ILIKE 'a\\%%b' ESCAPE '\\'", "a%中文B", Some(true)),
         ] {
             let p = parse_predicate(sql);
             let b = BoundStreamingPredicate::bind(&p, &[], &schema, "items", "items").unwrap();
@@ -1823,6 +1940,110 @@ mod tests {
                     .unwrap(),
                 expected,
                 "sql={sql:?} value={value:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn utf8_ilike_ascii_pattern_fast_path_matches_sql_like_for_all_unicode_scalars() {
+        let mut buf = [0u8; 4];
+        let pat_one = RelationalValue::Text("_".to_string());
+        let plan_one = LikePlan::compile(&pat_one, SqlLikeEscape::Disabled, true);
+        let pat_ascii_letters: Vec<(String, LikePlan)> = ('a'..='z')
+            .map(|ch| {
+                let s = ch.to_string();
+                let plan = LikePlan::compile(
+                    &RelationalValue::Text(s.clone()),
+                    SqlLikeEscape::Disabled,
+                    true,
+                );
+                (s, plan)
+            })
+            .collect();
+        let pat_contains_a = RelationalValue::Text("%a%".to_string());
+        let plan_contains_a = LikePlan::compile(&pat_contains_a, SqlLikeEscape::Disabled, true);
+        let mut safe_count = 0usize;
+        let mut fallback_count = 0usize;
+
+        for ch in '\u{0080}'..=char::MAX {
+            let s = ch.encode_utf8(&mut buf);
+            let is_safe = can_use_ascii_pattern_utf8_ilike(s);
+            if is_safe {
+                safe_count += 1;
+                // Must match `_` with exact 1-char fold width.
+                let fast_one = plan_one.matches(s, "_", SqlLikeEscape::Disabled, true);
+                assert_eq!(fast_one, Some(true), "ch=U+{:04X}", ch as u32);
+                assert!(
+                    hawdb_sql::sql_like_matches(s, "_", SqlLikeEscape::Disabled, true).unwrap(),
+                    "safe char folded to multi-char: U+{:04X}",
+                    ch as u32
+                );
+                // Must never match any ASCII letter in Exact or Contains.
+                assert_eq!(
+                    plan_contains_a.matches(s, "%a%", SqlLikeEscape::Disabled, true),
+                    Some(false),
+                    "ch=U+{:04X}",
+                    ch as u32
+                );
+                for (pat, plan) in &pat_ascii_letters {
+                    let fast = plan.matches(s, pat, SqlLikeEscape::Disabled, true);
+                    assert_eq!(fast, Some(false), "ch=U+{:04X} pat={pat:?}", ch as u32);
+                }
+                // Check ascii-collision directly against sql_like_matches for
+                // every scalar in the Latin/Greek/symbol blocks where case
+                // folding entries live, plus sampled high planes.
+                let code = ch as u32;
+                if code <= 0x2200 || (0xFA00..=0xFC00).contains(&code) {
+                    for b in b' '..=b'~' {
+                        if matches!(b, b'%' | b'_') {
+                            continue;
+                        }
+                        let ascii = [b];
+                        let ascii_pat = std::str::from_utf8(&ascii).unwrap();
+                        assert!(
+                            !hawdb_sql::sql_like_matches(
+                                s,
+                                ascii_pat,
+                                SqlLikeEscape::Disabled,
+                                true
+                            )
+                            .unwrap(),
+                            "safe char U+{code:04X} collided with ASCII {ascii_pat:?}"
+                        );
+                    }
+                }
+            } else {
+                fallback_count += 1;
+                assert_eq!(
+                    plan_one.matches(s, "_", SqlLikeEscape::Disabled, true),
+                    None,
+                    "fallback char unexpectedly accepted: U+{:04X}",
+                    ch as u32
+                );
+            }
+        }
+        assert_eq!(fallback_count, 106);
+        assert!(safe_count > 1_100_000);
+
+        // Verify exact parity on representative fallback strings (multi-char & ASCII-colliding).
+        for (value, pattern) in [
+            ("Straße", "%STRASSE%"),
+            ("Straße", "stra_e"),
+            ("ẞ", "ss"),
+            ("ﬁle", "FILE"),
+            ("ﬁle", "_le"),
+            ("KelvinK", "kelvink"),
+            ("ſimple", "SIMPLE"),
+            ("İ", "i\u{0307}"),
+            ("ŉ", "'n"),
+            ("և", "եւ"),
+        ] {
+            let rel_pat = RelationalValue::Text(pattern.to_string());
+            let plan = LikePlan::compile(&rel_pat, SqlLikeEscape::Disabled, true);
+            assert_eq!(
+                plan.matches(value, pattern, SqlLikeEscape::Disabled, true),
+                None,
+                "expected fallback for value={value:?} pattern={pattern:?}"
             );
         }
     }

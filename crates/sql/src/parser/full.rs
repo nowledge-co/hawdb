@@ -774,7 +774,7 @@ impl Fold<'_> {
         let type_node = self.child(node, "HawType");
         let is_serial = self.tree.nodes[self.first(type_node)].name == Some("HawSerialType");
         let mut column = SqlColumnDefinition {
-            name: self.ident(self.child(node, "Identifier")),
+            name: super::user_column_name(self.ident(self.child(node, "Identifier")))?,
             data_type: self.data_type(type_node)?,
             nullable: !is_serial,
             default: is_serial.then_some(SqlColumnDefault::Identity(SqlIdentitySpec {
@@ -1331,7 +1331,7 @@ impl Fold<'_> {
                         table,
                         if_exists: table_if_exists,
                         old_column: self.ident(*old_column),
-                        new_column: self.ident(*new_column),
+                        new_column: super::user_column_name(self.ident(*new_column))?,
                     },
                 ))
             }

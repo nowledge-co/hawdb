@@ -258,6 +258,7 @@ fn both_engines_match_all_five_transactions_and_reopen() {
     m.freeze().unwrap();
     let report = runner::compare(&m, &root, "compare", 1).unwrap();
     assert!(report.verified);
+    diff::tests::check_report(&m, &report);
     for run in report.runs {
         if run.backend == "sqlite" {
             assert!(run
@@ -289,6 +290,7 @@ fn two_clients_share_storage_without_partial_transactions() {
     m.freeze().unwrap();
     let report = runner::compare(&m, &root, "compare", 1).unwrap();
     assert_eq!(report.runs.len(), 2);
+    assert!(diff::compare(&m, &report, &report).is_ok());
     assert!(report.runs.iter().all(|r| r.samples.len() == 40));
 }
 

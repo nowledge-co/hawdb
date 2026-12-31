@@ -105,6 +105,9 @@ impl Lowerer<'_> {
             return Err(semantic("expected a column reference"));
         };
         let parts: Vec<_> = name.parts.iter().map(|part| self.ident(part)).collect();
+        if parts.iter().any(|part| part.contains('\0')) {
+            return Err(semantic("column references cannot contain a null byte"));
+        }
         match parts.as_slice() {
             [name] => Ok(SqlColumnRef {
                 qualifier: None,
@@ -611,6 +614,7 @@ impl Lowerer<'_> {
                     ))
                 }
                 E::Function { .. } | E::Filtered { .. } => self.function(value, position),
+                E::Over { function, window } => self.window_function(function, window, position),
                 _ => Err(semantic("unsupported PostgreSQL projection expression")),
             },
             Predicate | Having => match &value.kind {
@@ -764,6 +768,9 @@ impl Lowerer<'_> {
                         span,
                     ))
                 }
+                E::Over { .. } => Err(semantic(
+                    "window functions are not allowed in WHERE or HAVING",
+                )),
                 _ if having => self.lower(value, HavingScalar),
                 _ => Err(semantic("unsupported PostgreSQL predicate expression")),
             },
@@ -862,6 +869,11 @@ impl Lowerer<'_> {
                         "FILTER is supported only for COUNT and SUM aggregates",
                     ))
                 }
+                _ if crate::SqlWindowFunctionKind::from_name(&name).is_some() => {
+                    return Err(semantic(format!(
+                        "window function {name} requires an OVER clause"
+                    )))
+                }
                 _ => return Err(semantic(format!("unsupported PostgreSQL function {name}"))),
             }
         }
@@ -871,6 +883,136 @@ impl Lowerer<'_> {
                 arguments,
                 distinct: *distinct,
                 filter,
+            },
+            span,
+        ))
+    }
+
+    fn window_function(
+        &self,
+        function: &S,
+        window: &syntax::WindowSpecSyntax,
+        position: P,
+    ) -> Result<crate::Expr> {
+        if !matches!(position, P::Scalar) {
+            return Err(semantic(
+                "window functions are only allowed in SELECT projections",
+            ));
+        }
+        if matches!(function.kind, E::Filtered { .. }) {
+            return Err(semantic(
+                "FILTER is not implemented for non-aggregate window functions",
+            ));
+        }
+        let E::Function {
+            name,
+            arguments,
+            distinct,
+        } = &function.kind
+        else {
+            return Err(semantic("OVER requires a window function"));
+        };
+        if *distinct {
+            return Err(semantic("DISTINCT is not implemented for window functions"));
+        }
+        let [identifier] = name.parts.as_slice() else {
+            return Err(semantic(
+                "qualified PostgreSQL window function names are not supported",
+            ));
+        };
+        let fn_name = self.ident(identifier);
+        let Some(kind) = crate::SqlWindowFunctionKind::from_name(&fn_name) else {
+            return Err(semantic(format!(
+                "unsupported PostgreSQL window function {fn_name}"
+            )));
+        };
+        let mut lowered_args = Vec::with_capacity(arguments.len());
+        for arg in arguments {
+            if matches!(arg.kind, E::Wildcard(_)) {
+                return Err(semantic(format!(
+                    "window function {fn_name} does not accept wildcard arguments"
+                )));
+            }
+            let lowered = self.lower(arg, P::Scalar)?;
+            let mut nested = false;
+            lowered.visit(&mut |node| {
+                if matches!(node.kind, ExprKind::Window { .. }) {
+                    nested = true;
+                }
+            });
+            if nested {
+                return Err(semantic("window function calls cannot be nested"));
+            }
+            lowered_args.push(lowered);
+        }
+        match kind {
+            crate::SqlWindowFunctionKind::RowNumber
+            | crate::SqlWindowFunctionKind::Rank
+            | crate::SqlWindowFunctionKind::DenseRank => {
+                if !lowered_args.is_empty() {
+                    return Err(semantic(format!(
+                        "window function {fn_name} takes 0 arguments"
+                    )));
+                }
+            }
+            crate::SqlWindowFunctionKind::Lag | crate::SqlWindowFunctionKind::Lead => {
+                if lowered_args.is_empty() || lowered_args.len() > 3 {
+                    return Err(semantic(format!(
+                        "window function {fn_name} takes between 1 and 3 arguments"
+                    )));
+                }
+            }
+        }
+        let mut partition_by = Vec::with_capacity(window.partition_by.len());
+        for expr in &window.partition_by {
+            let lowered = self.lower(expr, P::Scalar)?;
+            let mut nested = false;
+            lowered.visit(&mut |node| {
+                if matches!(node.kind, ExprKind::Window { .. }) {
+                    nested = true;
+                }
+            });
+            if nested {
+                return Err(semantic("window function calls cannot be nested"));
+            }
+            partition_by.push(lowered);
+        }
+        let mut order_by = Vec::with_capacity(window.order_by.len());
+        for item in &window.order_by {
+            let lowered = self.lower(&item.expression, P::Scalar)?;
+            let mut nested = false;
+            lowered.visit(&mut |node| {
+                if matches!(node.kind, ExprKind::Window { .. }) {
+                    nested = true;
+                }
+            });
+            if nested {
+                return Err(semantic("window function calls cannot be nested"));
+            }
+            order_by.push(crate::SqlOrderItem {
+                expression: lowered,
+                direction: match item.direction {
+                    Some(syntax::OrderDirectionSyntax::Descending) => {
+                        crate::SqlOrderDirection::Desc
+                    }
+                    _ => crate::SqlOrderDirection::Asc,
+                },
+                nulls: match item.nulls {
+                    Some(syntax::NullOrderSyntax::First) => crate::SqlNullOrder::First,
+                    Some(syntax::NullOrderSyntax::Last) => crate::SqlNullOrder::Last,
+                    None => crate::SqlNullOrder::DialectDefault,
+                },
+            });
+        }
+        let span = union(self.span(function.span), self.span(window.span));
+        Ok(expression(
+            ExprKind::Window {
+                function: kind,
+                arguments: lowered_args,
+                window: Box::new(crate::SqlWindowSpec {
+                    partition_by,
+                    order_by,
+                }),
             },
             span,
         ))

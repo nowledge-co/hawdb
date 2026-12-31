@@ -36,6 +36,8 @@ pub struct TokenScanner {
     kr_pending_jamo: Option<(usize, usize, char)>,
     kr_word: Vec<(usize, usize, char)>,
     kr_streaming: bool,
+    // Reused compound-splitting output buffer across words.
+    compound_parts: Vec<String>,
 }
 
 impl TokenScanner {
@@ -57,6 +59,7 @@ impl TokenScanner {
             kr_pending_jamo: None,
             kr_word: Vec::new(),
             kr_streaming: false,
+            compound_parts: Vec::new(),
         }
     }
 
@@ -114,14 +117,18 @@ impl TokenScanner {
                 if self.compound_splitting
                     && let Some(language) = self.language
                 {
-                    let mut parts = Vec::new();
-                    if split_compound_word(language, &self.word, &mut parts) {
-                        for part in parts {
-                            if part != *token && part.len() <= MAX_TOKEN_BYTES {
-                                emit(self.start..self.offset, &part)?;
-                            }
-                        }
-                    }
+                    let mut parts = std::mem::take(&mut self.compound_parts);
+                    let did_split = split_compound_word(language, &self.word, &mut parts);
+                    let result = if did_split {
+                        parts
+                            .iter()
+                            .filter(|part| part.as_str() != token && part.len() <= MAX_TOKEN_BYTES)
+                            .try_for_each(|part| emit(self.start..self.offset, part))
+                    } else {
+                        Ok(())
+                    };
+                    self.compound_parts = parts;
+                    result?;
                 }
             }
             self.word.clear();
@@ -171,7 +178,9 @@ impl TokenScanner {
             if self.word.is_empty() {
                 self.start = self.offset;
             }
-            if self.fold && self.language.is_none() {
+            if ch.is_ascii() {
+                self.word.push(ch.to_ascii_lowercase());
+            } else if self.fold && self.language.is_none() {
                 fold_char_into(ch, &mut |c| self.word.push(c));
             } else {
                 self.word.extend(ch.to_lowercase());
@@ -410,6 +419,18 @@ impl TokenScanner {
                 return Ok(());
             }
             _ => {}
+        }
+        if raw.is_ascii() {
+            if self.previous.is_some() {
+                self.flush_run(emit)?;
+            }
+            if raw.is_ascii_alphanumeric() {
+                self.push_word_char(raw);
+            } else if !self.word.is_empty() || self.oversized {
+                self.flush_word(emit)?;
+            }
+            self.offset = end;
+            return Ok(());
         }
         let ch = fold_fullwidth(raw);
         if is_ideographic(ch) {
@@ -774,5 +795,193 @@ mod tests {
                 .collect();
             assert_eq!(actual, want, "input={input:?} query={query}");
         }
+    }
+
+    #[test]
+    fn scanner_ascii_fast_paths_and_compound_reuse_match_legacy() {
+        // Exhaustively verify ASCII invariants assumed by `push` and `push_word_char`.
+        for b in 0u8..=127u8 {
+            let ch = char::from(b);
+            assert_eq!(fold_fullwidth(ch), ch, "fold_fullwidth changed {b:#x}");
+            assert!(!is_ideographic(ch), "is_ideographic true for {b:#x}");
+            assert!(
+                !is_word_combining_mark(ch),
+                "is_word_combining_mark true for {b:#x}"
+            );
+            let mut folded = String::new();
+            fold_char_into(ch, &mut |c| folded.push(c));
+            let expected = ch.to_ascii_lowercase();
+            assert_eq!(
+                folded.as_str(),
+                expected.encode_utf8(&mut [0u8; 4]),
+                "fold_char_into mismatch for {b:#x}"
+            );
+        }
+
+        // Exact legacy scanner simulation for `(Range<usize>, String)` parity.
+        fn legacy_scan(
+            language: Option<SearchLanguage>,
+            fold: bool,
+            query: bool,
+            compound_splitting: bool,
+            text: &str,
+        ) -> Vec<(Range<usize>, String)> {
+            let mut scanner = TokenScanner::new(language, fold, query)
+                .with_compound_splitting(compound_splitting);
+            let mut out = Vec::new();
+            for raw in text.chars() {
+                let end = scanner.offset + raw.len_utf8();
+                if matches!(
+                    scanner.language,
+                    Some(SearchLanguage::Japanese | SearchLanguage::Korean)
+                ) {
+                    scanner
+                        .push(raw, &mut |r, t| {
+                            out.push((r, t.to_owned()));
+                            Ok::<(), ()>(())
+                        })
+                        .unwrap();
+                    continue;
+                }
+                let ch = fold_fullwidth(raw);
+                if is_ideographic(ch) {
+                    scanner
+                        .flush_word(&mut |r, t| {
+                            out.push((r, t.to_owned()));
+                            Ok::<(), ()>(())
+                        })
+                        .unwrap();
+                    let normalized = if scanner.language == Some(SearchLanguage::Chinese) {
+                        normalize_chinese_char(ch)
+                    } else {
+                        ch
+                    };
+                    scanner
+                        .push_ideograph_char(scanner.offset, end, normalized, &mut |r, t| {
+                            out.push((r, t.to_owned()));
+                            Ok::<(), ()>(())
+                        })
+                        .unwrap();
+                } else {
+                    scanner
+                        .flush_run(&mut |r, t| {
+                            out.push((r, t.to_owned()));
+                            Ok::<(), ()>(())
+                        })
+                        .unwrap();
+                    if scanner.fold && is_word_combining_mark(ch) {
+                        if scanner.language.is_some() && !scanner.word.is_empty() {
+                            scanner.word.push(ch);
+                        }
+                    } else if ch.is_alphanumeric() {
+                        if !scanner.oversized {
+                            if scanner.word.is_empty() {
+                                scanner.start = scanner.offset;
+                            }
+                            if scanner.fold && scanner.language.is_none() {
+                                fold_char_into(ch, &mut |c| scanner.word.push(c));
+                            } else {
+                                scanner.word.extend(ch.to_lowercase());
+                            }
+                        }
+                    } else {
+                        scanner
+                            .flush_word(&mut |r, t| {
+                                out.push((r, t.to_owned()));
+                                Ok::<(), ()>(())
+                            })
+                            .unwrap();
+                    }
+                    let cap = if scanner.language.is_some() {
+                        MAX_TOKEN_BYTES * 2
+                    } else {
+                        MAX_TOKEN_BYTES
+                    };
+                    if scanner.word.len() > cap {
+                        scanner.word.clear();
+                        scanner.oversized = true;
+                    }
+                }
+                scanner.offset = end;
+            }
+            scanner
+                .finish(|r, t| {
+                    out.push((r, t.to_owned()));
+                    Ok::<(), ()>(())
+                })
+                .unwrap();
+            out
+        }
+
+        let long_ascii_word = "A".repeat(MAX_TOKEN_BYTES + 10);
+        let samples = [
+            "Hello, WORLD! 123...   GraphDB_Engine   v2.0\t\nRunning Queries",
+            "中英混排AlphaBeta测试数据123   END",
+            "Stromrechnung Arbeitsplatz Hauptbahnhof Kindergarten Computer",
+            "stroomrekening ziekenhuis arbeidsplaats rekening",
+            "日本語テストHello123ワールド",
+            "한국어테스트Alpha456서울",
+        ];
+        let oversized_doc = format!("prefix {long_ascii_word}   suffix");
+        for text in samples
+            .iter()
+            .copied()
+            .chain(std::iter::once(oversized_doc.as_str()))
+        {
+            for &lang in [
+                None,
+                Some(SearchLanguage::English),
+                Some(SearchLanguage::German),
+                Some(SearchLanguage::Dutch),
+                Some(SearchLanguage::Chinese),
+                Some(SearchLanguage::Japanese),
+                Some(SearchLanguage::Korean),
+            ]
+            .iter()
+            {
+                for fold in [false, true] {
+                    for query in [false, true] {
+                        for compound in [false, true] {
+                            let mut actual = Vec::new();
+                            TokenScanner::new(lang, fold, query)
+                                .with_compound_splitting(compound)
+                                .scan(text, |r, t| {
+                                    actual.push((r, t.to_owned()));
+                                    Ok::<(), ()>(())
+                                })
+                                .unwrap();
+                            let expected = legacy_scan(lang, fold, query, compound, text);
+                            assert_eq!(
+                                actual, expected,
+                                "mismatch lang={lang:?} fold={fold} query={query} compound={compound} text={text:?}"
+                            );
+                        }
+                    }
+                }
+            }
+        }
+
+        // Verify `compound_parts` buffer is reused across consecutive compound words.
+        let mut scanner = TokenScanner::new(Some(SearchLanguage::German), true, false)
+            .with_compound_splitting(true);
+        let mut emitted = Vec::new();
+        for ch in "Stromrechnung Arbeitsplatz Hauptbahnhof".chars() {
+            scanner
+                .push(ch, &mut |r, t| {
+                    emitted.push((r, t.to_owned()));
+                    Ok::<(), ()>(())
+                })
+                .unwrap();
+        }
+        scanner
+            .flush_word(&mut |r, t| {
+                emitted.push((r, t.to_owned()));
+                Ok::<(), ()>(())
+            })
+            .unwrap();
+        assert!(scanner.compound_parts.capacity() >= 2);
+        assert!(emitted.iter().any(|(_, t)| t == "strom"));
+        assert!(emitted.iter().any(|(_, t)| t == "arbeit"));
+        assert!(emitted.iter().any(|(_, t)| t == "haupt"));
     }
 }

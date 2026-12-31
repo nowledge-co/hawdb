@@ -1528,3 +1528,61 @@ fn compound_explain_is_observable_and_plain_explain_does_not_execute() {
         Some(Value::Int(estimate)) if *estimate >= 1
     ));
 }
+
+#[test]
+fn window_legacy_source_names_remain_readable() {
+    let mut state = RelationalState::default();
+    // Model a schema persisted before the SQL declaration restriction.
+    let mut tx = compile_relational_statement_sql(
+        "CREATE TABLE items (id BIGINT PRIMARY KEY, stored BIGINT)",
+        &[],
+        &state,
+    )
+    .unwrap();
+    let hawdb_storage::relational::RelationalWrite::CreateTable(schema) = &mut tx.writes[0] else {
+        panic!("expected CREATE TABLE")
+    };
+    schema.columns[1].name = "__hawdb_win_0".into();
+    state = state
+        .stage_transaction(
+            tx,
+            RelationalMutationLimits::default(),
+            RelationalOverflowConfig::default(),
+        )
+        .unwrap();
+    for populated in [false, true] {
+        if populated {
+            let tx =
+                compile_relational_statement_sql("INSERT INTO items VALUES (42, 99)", &[], &state)
+                    .unwrap();
+            state = state
+                .stage_transaction(
+                    tx,
+                    RelationalMutationLimits::default(),
+                    RelationalOverflowConfig::default(),
+                )
+                .unwrap();
+        }
+        let out = query(
+            &state,
+            "SELECT DISTINCT *, ROW_NUMBER() OVER (ORDER BY id) AS rn FROM items",
+        );
+        assert_eq!(out.rows.schema().columns(), ["id", "__hawdb_win_0", "rn"]);
+        assert_eq!(out.rows.len(), usize::from(populated));
+        if populated {
+            assert_eq!(
+                values(&out),
+                vec![vec![Value::Int(42), Value::Int(99), Value::Int(1)]]
+            );
+        }
+        let out = query(&state, "SELECT __hawdb_win_0 AS stored, __hawdb_win_0 + 1 AS extra, __hawdb_window.__hawdb_win_0 + ROW_NUMBER() OVER (ORDER BY id) AS n FROM items AS __hawdb_window");
+        assert_eq!(out.rows.schema().columns(), ["stored", "extra", "n"]);
+        assert_eq!(out.rows.len(), usize::from(populated));
+        if populated {
+            assert_eq!(
+                values(&out),
+                vec![vec![Value::Int(99), Value::Int(100), Value::Int(100)]]
+            );
+        }
+    }
+}

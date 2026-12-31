@@ -80,6 +80,7 @@ use crate::streaming_projection::BoundStreamingProjection;
 pub mod search_projection;
 pub mod text_search;
 pub mod vector_index;
+mod window;
 
 mod access;
 #[cfg(test)]
@@ -683,6 +684,25 @@ pub fn execute_prepared_relational_query_with_resources<'a, R: RelationalQuerySt
                     explain.analyze,
                 );
             }
+            if window::select_contains_window(&select) {
+                crate::literal_coercion::coerce_select(&mut select, state, parameters)?;
+                return window::explain_window_select(
+                    &select,
+                    parameters,
+                    state,
+                    read_modes,
+                    if explain.analyze {
+                        resources
+                    } else {
+                        RelationalQueryResourceContext {
+                            task_context: None,
+                            ..resources
+                        }
+                    },
+                    initial_stage_timings,
+                    explain.analyze,
+                );
+            }
             if select.from.is_none() {
                 return Err(HawDBError::Semantic(
                     "EXPLAIN does not support a FROM-less SELECT".to_string(),
@@ -769,6 +789,18 @@ fn execute_select_statement_with_filter<'a, R: RelationalQueryStoreReader>(
             read_modes,
             resources,
             stage_timings,
+        );
+    }
+    if window::select_contains_window(&select) {
+        crate::literal_coercion::coerce_select(&mut select, state, parameters)?;
+        return window::execute_window_select(
+            &select,
+            parameters,
+            state,
+            read_modes,
+            resources,
+            stage_timings,
+            subquery_filter,
         );
     }
     if select.from.is_none() {

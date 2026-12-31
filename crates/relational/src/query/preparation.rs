@@ -147,6 +147,13 @@ pub(super) fn prepare_relational_select_with_snapshot<'runtime>(
                 .into(),
         ));
     }
+    if super::window::select_contains_window(&select) {
+        return Err(HawDBError::Semantic(
+            "window functions support SELECT and EXPLAIN through the relational query entrypoint; \
+             prepared plan reuse is not supported"
+                .into(),
+        ));
+    }
     let limits = resources.limits;
     let join_planning = resources.join_planning;
     let prepare_started = Instant::now();
@@ -296,6 +303,7 @@ pub(super) struct BorrowedPreparedSelect {
 pub(super) fn is_cacheable_bound_select(select: &SelectStatement, parameters: &[Value]) -> bool {
     select.vector_index().is_none()
         && select.text_search().is_none()
+        && !super::window::select_contains_window(select)
         && select.from.is_some()
         && select.subquery_predicate.is_none()
         && select.joins.is_empty()
