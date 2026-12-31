@@ -364,10 +364,22 @@ impl RelationalJoinKeyHash for BuildBucketKey {
                 std::slice::from_ref(&V::TimestampTz(i128::from_le_bytes(*bytes).into()))
                     .hash(state)
             }
-            // Spill-only path: delegate directly to `RelationalKey`'s slice `Hash`
-            // so recorded hashes always match `validate_spill_record` bit-for-bit.
-            Self::Text(v) => std::slice::from_ref(&V::Text(v.as_ref().to_owned())).hash(state),
-            Self::Bytea(v) => std::slice::from_ref(&V::Bytea(v.as_ref().to_vec())).hash(state),
+            // Spill-only path: hash via `hash_relational_value_ref` (same slice
+            // prefix + variant discriminant as `RelationalKey`) with zero alloc.
+            Self::Text(v) => {
+                1usize.hash(state);
+                hash_relational_value_ref(
+                    hawdb_storage::relational::RelationalValueRef::Text(v.as_ref()),
+                    state,
+                );
+            }
+            Self::Bytea(v) => {
+                1usize.hash(state);
+                hash_relational_value_ref(
+                    hawdb_storage::relational::RelationalValueRef::Bytea(v.as_ref()),
+                    state,
+                );
+            }
             Self::Full(values) => values.as_ref().hash(state),
         }
     }
@@ -547,37 +559,39 @@ fn resolve_build_join_key<'a>(
     }
 }
 
-fn bound_relation_join_key_with_positions(
-    row: &BoundRow<'_>,
-    relation: &RelationalPhysicalRelation,
-    keys: &RelationalEquiJoinKeys,
-    positions: &[Option<usize>],
-) -> Result<Option<RelationalKey>> {
-    let binding = row
-        .bindings
-        .iter()
-        .find(|binding| binding.binding() == relation.binding)
-        .ok_or_else(|| {
-            HawDBError::Execution(format!(
-                "equi-join relation {} is missing from its row",
-                relation.qualifier
-            ))
-        })?;
-    let mut values = Vec::with_capacity(keys.columns.len());
-    for ((column, _), position) in keys.columns.iter().zip(positions.iter().copied()) {
-        let position = position.ok_or_else(|| {
-            HawDBError::Semantic(format!(
-                "equi-join relation {} has no column {column}",
-                relation.table
-            ))
-        })?;
-        let value = binding.value(position)?.clone();
-        if matches!(value, hawdb_storage::relational::RelationalValue::Null) {
-            return Ok(None);
-        }
-        values.push(value);
+#[inline]
+fn probe_value_matches_relational(
+    probe: &super::access::ProbeValue<'_>,
+    build: &hawdb_storage::relational::RelationalValue,
+) -> bool {
+    use hawdb_storage::relational::RelationalValueRef as V;
+    match probe {
+        super::access::ProbeValue::Ref(r) => build.as_ref() == *r,
+        super::access::ProbeValue::Decimal(r) => build.as_ref() == V::Decimal(*r),
+        super::access::ProbeValue::BigInt(r) => build.as_ref() == V::BigInt(*r),
     }
-    Ok(Some(RelationalKey(values)))
+}
+
+#[inline]
+fn probe_key_matches_build(left: &ProbeJoinKey<'_>, right: &BuildJoinKey<'_>) -> bool {
+    let slice = left.as_slice();
+    match right {
+        BuildJoinKey::One(value) => {
+            slice.len() == 1 && probe_value_matches_relational(&slice[0], value)
+        }
+        BuildJoinKey::Two([v0, v1]) => {
+            slice.len() == 2
+                && probe_value_matches_relational(&slice[0], v0)
+                && probe_value_matches_relational(&slice[1], v1)
+        }
+        BuildJoinKey::Many(values) => {
+            slice.len() == values.len()
+                && slice
+                    .iter()
+                    .zip(values.iter())
+                    .all(|(probe, build)| probe_value_matches_relational(probe, build))
+        }
+    }
 }
 
 #[cfg(test)]
@@ -1554,18 +1568,18 @@ impl<'state, 'context, 'runtime, 'pipeline>
         hash_join_spill_locator(binding)
     }
 
-    fn key_for_locator(
+    fn hash_for_locator(
         &self,
         side: AdmittedHashJoinSide,
         locator: &RelationalRowSetLocator,
-    ) -> Result<RelationalKey> {
+    ) -> Result<u64> {
         match side {
             AdmittedHashJoinSide::Build => with_typed_locator_bound_row_for_scan(
                 locator,
                 self.right_locator_layout,
                 self.row_runtime,
                 |row| {
-                    bound_relation_join_key_with_positions(
+                    let key = resolve_build_join_key(
                         row,
                         self.right_relation,
                         self.equi_join_keys,
@@ -1575,7 +1589,8 @@ impl<'state, 'context, 'runtime, 'pipeline>
                         HawDBError::StorageIntegrity(
                             "hash join spill build row has a null join key".to_string(),
                         )
-                    })
+                    })?;
+                    Ok(relational_hash_join_hash_build(&key))
                 },
             ),
             AdmittedHashJoinSide::Probe => with_typed_locator_bound_row_for_scan(
@@ -1590,7 +1605,7 @@ impl<'state, 'context, 'runtime, 'pipeline>
                                 "hash join spill probe row has a null join key".to_string(),
                             )
                         })?;
-                    Ok(key.to_owned_key())
+                    Ok(relational_hash_join_hash_probe(&key))
                 },
             ),
         }
@@ -1764,7 +1779,7 @@ impl AdmittedHashJoinAdapter for RelationalHashJoinAdapter<'_, '_, '_, '_> {
         binding: &ExecutorBinding,
     ) -> Result<()> {
         let locator = self.locator(binding)?;
-        if relational_hash_join_hash(&self.key_for_locator(side, &locator)?) != hash {
+        if self.hash_for_locator(side, &locator)? != hash {
             return Err(HawDBError::StorageIntegrity(
                 "hash join spill key does not match its recorded hash".to_string(),
             ));
@@ -1798,7 +1813,7 @@ impl AdmittedHashJoinAdapter for RelationalHashJoinAdapter<'_, '_, '_, '_> {
                     self.row_runtime,
                     self.binding_metas,
                     |right_row| {
-                        let right_key = bound_relation_join_key_with_positions(
+                        let right_key = resolve_build_join_key(
                             right_row,
                             self.right_relation,
                             self.equi_join_keys,
@@ -1809,7 +1824,7 @@ impl AdmittedHashJoinAdapter for RelationalHashJoinAdapter<'_, '_, '_, '_> {
                                 "hash join spill build row has a null join key".to_string(),
                             )
                         })?;
-                        if !left_key.matches_owned(&right_key) {
+                        if !probe_key_matches_build(&left_key, &right_key) {
                             return Ok(AdmittedHashJoinCandidate::rejected());
                         }
                         let mut matched = false;
@@ -2224,6 +2239,25 @@ mod build_bucket_key_tests {
                 }
                 let probe = ProbeJoinKey::from_inline(inline, key.0.len());
                 assert!(bucket.matches_probe(&probe), "probe mismatch for {key:?}");
+                let build_key = match key.0.as_slice() {
+                    [one] => BuildJoinKey::One(one),
+                    [a, b] => BuildJoinKey::Two([a, b]),
+                    many => BuildJoinKey::Many(many.iter().collect()),
+                };
+                assert_eq!(
+                    relational_hash_join_hash_build(&build_key),
+                    relational_hash_join_hash(key),
+                    "build hash mismatch for {key:?}"
+                );
+                assert_eq!(
+                    relational_hash_join_hash_probe(&probe),
+                    relational_hash_join_hash(key),
+                    "probe hash mismatch for {key:?}"
+                );
+                assert!(
+                    probe_key_matches_build(&probe, &build_key),
+                    "probe_key_matches_build mismatch for {key:?}"
+                );
                 for (j, other_bucket) in buckets.iter().enumerate() {
                     assert_eq!(
                         other_bucket.matches_probe(&probe),
@@ -2231,7 +2265,220 @@ mod build_bucket_key_tests {
                         "probe pairwise mismatch for ({i}, {j})"
                     );
                 }
+                for (j, other_key) in keys.iter().enumerate() {
+                    let other_build = match other_key.0.as_slice() {
+                        [one] => BuildJoinKey::One(one),
+                        [a, b] => BuildJoinKey::Two([a, b]),
+                        many => BuildJoinKey::Many(many.iter().collect()),
+                    };
+                    assert_eq!(
+                        probe_key_matches_build(&probe, &other_build),
+                        i == j,
+                        "probe_key_matches_build pairwise mismatch for ({i}, {j})"
+                    );
+                }
             }
+        }
+
+        // Cross-type coerced ProbeValue::BigInt / ProbeValue::Decimal parity.
+        let int_val = V::BigInt(42);
+        let dec_val = V::Decimal(decimal);
+        let probe_int = ProbeJoinKey::from_inline(
+            [
+                crate::query::access::ProbeValue::BigInt(42),
+                crate::query::access::ProbeValue::Ref(
+                    hawdb_storage::relational::RelationalValueRef::Null,
+                ),
+                crate::query::access::ProbeValue::Ref(
+                    hawdb_storage::relational::RelationalValueRef::Null,
+                ),
+                crate::query::access::ProbeValue::Ref(
+                    hawdb_storage::relational::RelationalValueRef::Null,
+                ),
+            ],
+            1,
+        );
+        assert!(probe_key_matches_build(
+            &probe_int,
+            &BuildJoinKey::One(&int_val)
+        ));
+        assert!(!probe_key_matches_build(
+            &probe_int,
+            &BuildJoinKey::One(&dec_val)
+        ));
+        assert_eq!(
+            relational_hash_join_hash_probe(&probe_int),
+            relational_hash_join_hash_build(&BuildJoinKey::One(&int_val))
+        );
+        let probe_dec = ProbeJoinKey::from_inline(
+            [
+                crate::query::access::ProbeValue::Decimal(decimal),
+                crate::query::access::ProbeValue::Ref(
+                    hawdb_storage::relational::RelationalValueRef::Null,
+                ),
+                crate::query::access::ProbeValue::Ref(
+                    hawdb_storage::relational::RelationalValueRef::Null,
+                ),
+                crate::query::access::ProbeValue::Ref(
+                    hawdb_storage::relational::RelationalValueRef::Null,
+                ),
+            ],
+            1,
+        );
+        assert!(probe_key_matches_build(
+            &probe_dec,
+            &BuildJoinKey::One(&dec_val)
+        ));
+        assert!(!probe_key_matches_build(
+            &probe_dec,
+            &BuildJoinKey::One(&int_val)
+        ));
+        assert_eq!(
+            relational_hash_join_hash_probe(&probe_dec),
+            relational_hash_join_hash_build(&BuildJoinKey::One(&dec_val))
+        );
+    }
+
+    #[test]
+    fn spilled_hash_join_borrowed_keys_preserve_multi_col_left_join_and_dup_buckets() {
+        use hawdb_storage::relational::{
+            RelationalColumnSchema, RelationalHydrationBudget, RelationalIndexReadLimits,
+            RelationalInsertMode, RelationalMutationLimits, RelationalOverflowConfig,
+            RelationalRow, RelationalRowPageSnapshotReadLimits, RelationalScalarType,
+            RelationalState, RelationalTableSchema, RelationalTransaction, RelationalWrite,
+        };
+        let col = |name: &str, ty: RelationalScalarType, nullable: bool| RelationalColumnSchema {
+            name: name.into(),
+            scalar_type: ty,
+            nullable,
+            default: None,
+        };
+        let left_table = RelationalTableSchema {
+            materialized_view: None,
+            name: "l".into(),
+            columns: vec![
+                col("id", RelationalScalarType::BigInt, false),
+                col("k1", RelationalScalarType::Text, true),
+                col("k2", RelationalScalarType::BigInt, true),
+                col("k3", RelationalScalarType::Bytea, true),
+            ],
+            primary_key: vec!["id".into()],
+            unique_constraints: Vec::new(),
+            foreign_keys: Vec::new(),
+            indexes: Vec::new(),
+        };
+        let right_table = RelationalTableSchema {
+            name: "r".into(),
+            ..left_table.clone()
+        };
+        let mut l_rows = Vec::new();
+        let mut r_rows = Vec::new();
+        for i in 0..80_i64 {
+            let key = format!("tenant-key-{:02}-{}", i % 16, "x".repeat(48));
+            let bin = vec![(i % 16) as u8; 16];
+            l_rows.push(RelationalRow::new(vec![
+                V::BigInt(i),
+                if i % 19 == 0 {
+                    V::Null
+                } else {
+                    V::Text(key.clone())
+                },
+                V::BigInt(i % 4),
+                V::Bytea(bin.clone()),
+            ]));
+            // Duplicate build keys + unmatched left keys (i % 16 >= 12 skipped on right).
+            if i % 16 < 12 {
+                r_rows.push(RelationalRow::new(vec![
+                    V::BigInt(i),
+                    V::Text(key),
+                    V::BigInt(i % 4),
+                    V::Bytea(bin),
+                ]));
+            }
+        }
+        let state = RelationalState::default()
+            .stage_transaction(
+                RelationalTransaction {
+                    writes: vec![
+                        RelationalWrite::CreateTable(left_table),
+                        RelationalWrite::CreateTable(right_table),
+                        RelationalWrite::Insert {
+                            table: "l".into(),
+                            rows: l_rows,
+                            mode: RelationalInsertMode::Error,
+                        },
+                        RelationalWrite::Insert {
+                            table: "r".into(),
+                            rows: r_rows,
+                            mode: RelationalInsertMode::Error,
+                        },
+                    ],
+                },
+                RelationalMutationLimits::default(),
+                RelationalOverflowConfig::default(),
+            )
+            .unwrap();
+        let run = |sql: &str, blocking_bytes: usize| {
+            let spill_dir = std::env::temp_dir().join(format!(
+                "hawdb_join_hash_spill_test_{}_{}",
+                std::process::id(),
+                blocking_bytes
+            ));
+            let _ = std::fs::create_dir_all(&spill_dir);
+            let memory = ExecutionMemoryConfig {
+                blocking_operator_bytes: std::num::NonZeroUsize::new(blocking_bytes).unwrap(),
+                query_memory_bytes: std::num::NonZeroUsize::new(32 * 1024 * 1024).unwrap(),
+                batch_payload_bytes: std::num::NonZeroUsize::new(8 * 1024 * 1024).unwrap(),
+                max_spill_runs: std::num::NonZeroUsize::new(512).unwrap(),
+                min_spill_free_bytes: std::num::NonZeroU64::MIN,
+                spill_directory: spill_dir.clone(),
+                ..Default::default()
+            };
+            let mut row_read = RelationalRowPageSnapshotReadLimits::default();
+            row_read.demand.max_rows = std::num::NonZeroUsize::new(100_000).unwrap();
+            let limits = crate::query::RelationalQueryLimits {
+                max_output_rows: 100_000,
+                max_intermediate_rows: 100_000,
+                max_output_payload_bytes: 32 * 1024 * 1024,
+                max_candidate_work: 200_000,
+                index_read: RelationalIndexReadLimits::default(),
+                row_read,
+                hydration: RelationalHydrationBudget::default(),
+            };
+            let out = crate::query::execute_relational_query_sql_with_runtime(
+                sql,
+                &[],
+                &state,
+                crate::query::RelationalQueryReadModes::new(
+                    crate::index_access::RelationalIndexReadMode::Materialized,
+                    crate::row_access::RelationalRowReadMode::CanonicalMemory,
+                ),
+                limits,
+                &memory,
+                None,
+            )
+            .unwrap();
+            let _ = std::fs::remove_dir_all(&spill_dir);
+            let spilled = out
+                .blocking_operator_memory_reports
+                .iter()
+                .any(|r| r.spill_run_count > 0);
+            let mut rows = out.rows.into_rows();
+            rows.sort_by_key(|r| format!("{r:?}"));
+            (rows, spilled)
+        };
+
+        for sql in [
+            "SELECT l.id, r.id AS rid FROM l INNER JOIN r ON l.k1 = r.k1",
+            "SELECT l.id, r.id AS rid FROM l LEFT JOIN r ON l.k1 = r.k1",
+            "SELECT l.id, r.id AS rid FROM l INNER JOIN r ON l.k1 = r.k1 AND l.k2 = r.k2",
+            "SELECT l.id, r.id AS rid FROM l LEFT JOIN r ON l.k1 = r.k1 AND l.k2 = r.k2 AND l.k3 = r.k3",
+        ] {
+            let (mem_rows, mem_spilled) = run(sql, 16 * 1024 * 1024);
+            assert!(!mem_spilled, "expected in-memory for {sql}");
+            let (spill_rows, spilled) = run(sql, 24 * 1024);
+            assert!(spilled, "expected spill for {sql}");
+            assert_eq!(spill_rows, mem_rows, "spill/mem mismatch for {sql}");
         }
     }
 }
