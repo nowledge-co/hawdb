@@ -520,6 +520,104 @@ fn variable_length_expand_reads_id_only_adjacency_entries() {
 }
 
 #[test]
+fn incoming_anonymous_parallel_edges_share_projected_targets() {
+    let mut catalog = Catalog::default();
+    let label = catalog.get_or_create_label("Node");
+    let rel = catalog.get_or_create_rel_type("LINK");
+    let wide_edge_payload = "e".repeat(4096);
+    // Two incoming edges have the same source and separate identities.
+    let store = store::ReadFixture {
+        nodes: (0..4)
+            .map(|id| NodeRecord {
+                id: NodeId(id),
+                labels: [label].into_iter().collect(),
+                properties: BTreeMap::from([("id".into(), Value::Int(id as i64))]),
+            })
+            .collect(),
+        relationships: vec![
+            RelRecord {
+                id: RelId(12),
+                source: NodeId(2),
+                target: NodeId(0),
+                rel_type: rel,
+                properties: BTreeMap::from([(
+                    "blob".into(),
+                    Value::String(wide_edge_payload.clone()),
+                )]),
+            },
+            RelRecord {
+                id: RelId(13),
+                source: NodeId(2),
+                target: NodeId(0),
+                rel_type: rel,
+                properties: BTreeMap::from([("blob".into(), Value::String(wide_edge_payload))]),
+            },
+        ],
+        ..Default::default()
+    };
+    let plan = PhysicalPlan::AdjacencyExpandExec {
+        source_variable: "a".into(),
+        source_label: "Node".into(),
+        rel_variable: None,
+        rel_type: "LINK".into(),
+        rel_properties: BTreeMap::new(),
+        target_variable: "b".into(),
+        target_label: "Node".into(),
+        direction: RelationshipDirection::Incoming,
+        min_hops: 1,
+        max_hops: 1,
+        optional: false,
+        graph_budget: None,
+        input: Box::new(PhysicalPlan::FilterExec {
+            predicate: Predicate::PropertyEq {
+                variable: "a".into(),
+                property: "id".into(),
+                value: Value::Int(0),
+            },
+            input: Box::new(PhysicalPlan::SeqNodeScan {
+                variable: "a".into(),
+                label: "Node".into(),
+            }),
+        }),
+    };
+    let plan = PhysicalPlan::FilterExec {
+        predicate: Predicate::PropertyEq {
+            variable: "b".into(),
+            property: "id".into(),
+            value: Value::Int(2),
+        },
+        input: Box::new(plan),
+    };
+    let memory = ExecutionMemoryConfig::default();
+    let ledger = QueryMemoryLedger::new(memory.query_memory_bytes);
+    let observer = QueryExecutionObserver::new(&plan);
+    let mut targets = Vec::new();
+    run_plan_with_observer(
+        &plan,
+        TestRun {
+            catalog: &catalog,
+            store: &store,
+            memory: &memory,
+            ledger: &ledger,
+            observer: &observer,
+            host_scorer: None,
+            execution_limit: ExecutionLimit::unlimited(),
+        },
+        &mut |batch| {
+            for row in batch {
+                targets.push(row.nodes["b"].id.0);
+            }
+            Ok(BatchControl::Continue)
+        },
+    )
+    .unwrap();
+    assert_eq!(targets, vec![2, 2]);
+    assert!(store.adjacency_entry_reads.get() > 0);
+    assert_eq!(store.relationship_copies.get(), 0);
+    assert_eq!(ledger.snapshot().used_bytes, 0);
+}
+
+#[test]
 fn streaming_operators_reuse_ledger_accounts_across_many_batches() {
     let mut catalog = Catalog::default();
     let label = catalog.get_or_create_label("Doc");

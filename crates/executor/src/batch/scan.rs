@@ -723,25 +723,39 @@ pub(super) fn stream_filtered_adjacency_expand_batches(
             if remaining == 0 {
                 return Ok(BatchControl::Stop);
             }
-            let mut filtered = Vec::with_capacity(batch.len().min(remaining));
-            for binding in batch {
-                if evaluate_predicate_observed(
+            // Keep the expansion allocation and the projected property slots.
+            // Do not evaluate a later predicate after a stop or the first error.
+            let mut filtered = batch;
+            let mut kept = 0;
+            let mut error = None;
+            filtered.retain(|binding| {
+                if kept == remaining || error.is_some() {
+                    return false;
+                }
+                match evaluate_predicate_observed(
                     predicate,
                     catalog,
                     store,
-                    &binding,
+                    binding,
                     context.observer,
                     crate::store::AdjacencyReadMemory {
                         budget_bytes: context.memory.query_memory_bytes.get(),
                         account: Some(&predicate_account),
                     },
                     context.task_context,
-                )? {
-                    filtered.push(binding);
-                    if filtered.len() == remaining {
-                        break;
+                ) {
+                    Ok(pass) => {
+                        kept += usize::from(pass);
+                        pass
+                    }
+                    Err(e) => {
+                        error = Some(e);
+                        false
                     }
                 }
+            });
+            if let Some(error) = error {
+                return Err(error);
             }
             emitted = emitted.saturating_add(filtered.len());
             if !filtered.is_empty() && emit(filtered)? == BatchControl::Stop {

@@ -368,7 +368,9 @@ pub(crate) fn stream_expand_binding_admitted_cached(
         || spec.rel_variable.is_some()
         || !spec.rel_properties.is_empty()
         || filters.relationship_scan_filter.is_some()
-        || (spec.direction != RelationshipDirection::Outgoing
+        // Directed anonymous one-hop matches need only neighbor and edge IDs.
+        // Share the batch's projected target cache for incoming edges too.
+        || (spec.direction == RelationshipDirection::Undirected
             && spec.min_hops == 1
             && spec.max_hops == 1)
     {

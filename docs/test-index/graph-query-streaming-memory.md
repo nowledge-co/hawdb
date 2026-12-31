@@ -6,6 +6,8 @@ Replay: `cargo test --locked -p hawdb-executor --lib batch::tests::streaming_mem
 
 ## Purpose & Failure Modes
 
+Incoming anonymous one-hop expansion retains parallel message edges and residual filters without copying wide relationship records.
+
 Verifies the Phase 1 graph query streaming and memory-footprint optimizations specified in [GRAPH_QUERY_STREAMING_MEMORY_SPEC.md](../specs/GRAPH_QUERY_STREAMING_MEMORY_SPEC.md) for `#2341`:
 
 - **Dead graph-slot pruning**: `ProjectExec` drops `Binding.nodes` and `Binding.relationships` entries that are dead above the projection so downstream `DistinctExec`, `TopNExec`, `SortExec`, and `AggregateExec` do not retain or spill unreferenced wide entity records.
