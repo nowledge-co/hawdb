@@ -398,6 +398,7 @@ impl RelationalRowDeltaBuilder {
                 config: self.config,
             },
             &self.runs,
+            None,
             table,
             primary_key,
             allocations,
