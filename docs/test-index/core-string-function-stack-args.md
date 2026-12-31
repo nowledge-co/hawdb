@@ -9,10 +9,13 @@ Protects two allocation/CPU optimizations in `crates/core/src/string_function.rs
 - `Trim` and `RegexpReplace` unwrap string arguments into a stack array
   `[&str; 4]` (bounded by `arity().1 <= 4`) instead of allocating a temporary
   `Vec<&str>` via `.collect::<Result<Vec<_>>>()?` on every invocation.
-- `Substring` takes an `O(1)` byte-slicing fast path when `text.is_ascii()`
-  (with `start_usize >= text.len()` early exit and
-  `start_usize.saturating_add(len_usize).min(text.len())` overflow/wasm32
-  safety), keeping `char_indices().nth(...)` for non-ASCII inputs.
+- `Substring` checks ASCII only on the needed byte prefix (`bytes[..prefix_end]`,
+  where `prefix_end` is `start_usize` for unbounded suffixes and
+  `start_usize.saturating_add(len_usize).min(bytes.len())` for bounded slices)
+  and exits early when `start_usize >= bytes.len()`. This keeps short prefix
+  slices on large strings `O(start + len)` without splitting UTF-8, while
+  falling back to `char_indices().nth(...)` whenever any byte before
+  `prefix_end` is non-ASCII.
 
 Verifies:
 - `Trim` (empty, whitespace, non-ASCII, non-string error message, `admit`
@@ -20,5 +23,7 @@ Verifies:
 - `RegexpReplace` (3-arg, 4-arg `'g'`, invalid flag, invalid escape,
   non-string error message).
 - `Substring` (ASCII in-bounds, out-of-bounds, `len == 0`, `i64::MAX`,
-  `admit` rejection before allocation, and multibyte Unicode parity).
+  `admit` rejection before allocation, multibyte Unicode parity including
+  boundaries right at/before/after `prefix_end`, and a 1 MiB ASCII prefix with
+  a trailing multibyte suffix).
 No lane, profile, or persistent format changes.

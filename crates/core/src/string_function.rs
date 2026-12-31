@@ -97,17 +97,26 @@ impl StringFunction {
                 return Ok(Value::String(String::new()));
             }
             let start_usize = usize::try_from(start).unwrap_or(usize::MAX);
-            let slice = if text.is_ascii() {
-                if start_usize >= text.len() {
-                    return Ok(Value::String(String::new()));
+            let bytes = text.as_bytes();
+            if start_usize >= bytes.len() {
+                return Ok(Value::String(String::new()));
+            }
+            // Check ASCII only over the needed byte prefix (`0..start` for unbounded
+            // suffix, `0..min(start + len, bytes.len())` for bounded slice) so short
+            // prefix reads on large strings stay O(start + len) instead of scanning
+            // the full string. Every byte before `prefix_end` being < 0x80 guarantees
+            // both `start_usize` and `prefix_end` are valid UTF-8 char boundaries.
+            let prefix_end = match length {
+                None => start_usize,
+                Some(len) => {
+                    let len_usize = usize::try_from(len).unwrap_or(usize::MAX);
+                    start_usize.saturating_add(len_usize).min(bytes.len())
                 }
+            };
+            let slice = if bytes[..prefix_end].is_ascii() {
                 match length {
                     None => &text[start_usize..],
-                    Some(len) => {
-                        let len_usize = usize::try_from(len).unwrap_or(usize::MAX);
-                        let end = start_usize.saturating_add(len_usize).min(text.len());
-                        &text[start_usize..end]
-                    }
+                    Some(_) => &text[start_usize..prefix_end],
                 }
             } else {
                 let Some((start_byte, _)) = text.char_indices().nth(start_usize) else {
@@ -623,6 +632,64 @@ mod prepared_tests {
                 .apply(&[&unicode_val, &us, &ul], |_| Ok(()))
                 .unwrap(),
             Value::String("éllo🚀".into())
+        );
+
+        // Multibyte boundary cases:
+        // 1. ASCII prefix followed immediately by multibyte UTF-8 takes fast path safely.
+        // 2. Multibyte char ending/starting right at `prefix_end` falls back to `char_indices`.
+        // 3. Multibyte char inside `0..start` falls back to `char_indices`.
+        // 4. Unbounded suffix after ASCII prefix with trailing multibyte UTF-8.
+        let boundary_cases = [
+            ("abcdefé", 0_i64, Some(6_i64), "abcdef"),
+            ("abcdeé", 0, Some(6), "abcdeé"),
+            ("abcdeé", 0, Some(5), "abcde"),
+            ("abcdeé", 0, Some(10), "abcdeé"),
+            ("abcde🚀z", 0, Some(6), "abcde🚀"),
+            ("abcde🚀z", 0, Some(5), "abcde"),
+            ("abcde🚀z", 5, Some(1), "🚀"),
+            ("aé", 1, None, "é"),
+            ("éa", 1, None, "a"),
+            ("éa", 2, Some(1), ""),
+            ("éa", 3, Some(1), ""),
+            ("éabcdef", 1, Some(4), "abcd"),
+            ("éabcdef", 0, None, "éabcdef"),
+        ];
+        for (input, start, len, expected) in boundary_cases {
+            let input_v = Value::String(input.into());
+            let start_v = Value::Int(start);
+            let got = match len {
+                Some(l) => {
+                    let len_v = Value::Int(l);
+                    StringFunction::Substring
+                        .apply(&[&input_v, &start_v, &len_v], |_| Ok(()))
+                        .unwrap()
+                }
+                None => StringFunction::Substring
+                    .apply(&[&input_v, &start_v], |_| Ok(()))
+                    .unwrap(),
+            };
+            assert_eq!(
+                got,
+                Value::String(expected.into()),
+                "input={input:?} start={start} len={len:?}"
+            );
+        }
+
+        // Large ASCII string with short prefix and multibyte tail past `prefix_end`.
+        let mut large_with_tail = "a".repeat(1 << 20);
+        large_with_tail.push_str("🚀尾");
+        let large_val = Value::String(large_with_tail.clone());
+        assert_eq!(
+            StringFunction::Substring
+                .apply(&[&large_val, &Value::Int(0), &Value::Int(8)], |_| Ok(()))
+                .unwrap(),
+            Value::String("aaaaaaaa".into())
+        );
+        assert_eq!(
+            StringFunction::Substring
+                .apply(&[&large_val, &Value::Int(0)], |_| Ok(()))
+                .unwrap(),
+            Value::String(large_with_tail)
         );
     }
 }
