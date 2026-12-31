@@ -540,8 +540,9 @@ struct FusedDistinctNodeScan<'a> {
 /// Returns `true` only when `property_filter_from_predicate(predicate)` has
 /// exact three-valued Kleene parity with `PreparedPredicate` over a resident
 /// `&NodeRecord` reading only `id` or properties in `required_properties` from
-/// `scan_variable` (#2341). Explicitly excludes `PropertyNotEq` and `Value::Null`
-/// literals until `storage-contracts`'s `leaf_truth` fix lands.
+/// `scan_variable` (#2341). Allows `PropertyNotEq` and `Value::Null` literals on
+/// `PropertyEq`/`PropertyNotEq`/`PropertyCompare` (both `storage-contracts` and
+/// `PreparedPredicate` return `None`/`Unknown` before matching).
 fn fused_distinct_predicate_exact(
     predicate: &hawdb_plan_cypher::Predicate,
     scan_variable: &str,
@@ -566,17 +567,15 @@ fn fused_distinct_predicate_exact(
             variable == scan_variable && values.len() <= MAX_INLINE_IN_VALUES
         }
         Predicate::PropertyEq {
-            variable,
-            property,
-            value,
+            variable, property, ..
+        }
+        | Predicate::PropertyNotEq {
+            variable, property, ..
         }
         | Predicate::PropertyCompare {
-            variable,
-            property,
-            value,
-            ..
-        }
-        | Predicate::PropertyListContains {
+            variable, property, ..
+        } => variable == scan_variable && has_prop(property),
+        Predicate::PropertyListContains {
             variable,
             property,
             value,
@@ -605,7 +604,6 @@ fn fused_distinct_predicate_exact(
             variable == scan_variable && has_prop(property) && values.len() <= MAX_INLINE_IN_VALUES
         }
         Predicate::ConstantBool(_)
-        | Predicate::PropertyNotEq { .. }
         | Predicate::PropertyListContainsLower { .. }
         | Predicate::ExpressionEq { .. }
         | Predicate::ExpressionNotEq { .. }
@@ -2669,8 +2667,10 @@ mod tests {
         assert_eq!(null_rows[0].get("grp"), Some(&Value::Int(3)));
         assert_eq!(null_rows[1].get("grp"), Some(&Value::Int(4)));
 
-        // Allow-list exclusions: PropertyNotEq, NULL literal, multi-label, unprojected filter col,
-        // cross-variable, and PropertyIn > 16 must decline fused scan cleanly.
+        // `PropertyNotEq` and `Value::Null` literals on `PropertyEq`/`PropertyNotEq`/
+        // `PropertyCompare` are allowed; multi-label, `PropertyListContainsLower`,
+        // `PropertyListContains` with `Value::Null`, unprojected filter col, cross-variable,
+        // and `PropertyIn` > 16 must decline fused scan cleanly.
         let budget = std::num::NonZeroUsize::new(1024 * 1024).unwrap();
         let ledger = QueryMemoryLedger::new(budget);
         let memory = ExecutionMemoryConfig {
@@ -2693,17 +2693,17 @@ mod tests {
             ("N:M", gte_zero.clone()),
             (
                 "N",
-                Predicate::PropertyNotEq {
+                Predicate::PropertyListContainsLower {
                     variable: "a".into(),
-                    property: "x".into(),
-                    value: Value::Int(10),
+                    property: "tag".into(),
+                    value: "ok".into(),
                 },
             ),
             (
                 "N",
-                Predicate::PropertyEq {
+                Predicate::PropertyListContains {
                     variable: "a".into(),
-                    property: "x".into(),
+                    property: "tag".into(),
                     value: Value::Null,
                 },
             ),
@@ -2742,6 +2742,34 @@ mod tests {
             "a",
             &["grp".to_string(), "tag".to_string()]
         ));
+        for allowed in [
+            Predicate::PropertyNotEq {
+                variable: "a".into(),
+                property: "x".into(),
+                value: Value::Int(10),
+            },
+            Predicate::PropertyNotEq {
+                variable: "a".into(),
+                property: "x".into(),
+                value: Value::Null,
+            },
+            Predicate::PropertyEq {
+                variable: "a".into(),
+                property: "x".into(),
+                value: Value::Null,
+            },
+            Predicate::PropertyCompare {
+                variable: "a".into(),
+                property: "x".into(),
+                op: ComparisonOp::Gt,
+                value: Value::Null,
+            },
+        ] {
+            assert!(
+                fused_distinct_predicate_exact(&allowed, "a", &req),
+                "expected allow for {allowed:?}"
+            );
+        }
 
         // Ordered DISTINCT `Vec<(String, Value)>` buffer reuse preserves dedup, key order,
         // varying key counts, empty rows, and zero leaked ledger bytes.
@@ -2833,5 +2861,267 @@ mod tests {
         );
         assert!(tight_err.is_err());
         assert_eq!(tight_ledger.snapshot().used_bytes, 0);
+    }
+
+    #[test]
+    fn fused_distinct_property_not_eq_and_null_literal_kleene_matrix_matches_fallback() {
+        use hawdb_plan_cypher::{ComparisonOp, Predicate, ProjectionExpression};
+        use hawdb_storage_contracts::{NodeId, NodeRecord};
+        use std::collections::BTreeSet;
+
+        struct PanicSource;
+        impl BindingBatchSource for PanicSource {
+            fn execute(
+                &mut self,
+                _: &PhysicalPlan,
+                _: ExecutionLimit,
+                _: &mut dyn FnMut(BindingBatch) -> Result<BatchControl>,
+            ) -> Result<BatchControl> {
+                panic!("fused distinct path must bypass fallback source");
+            }
+            fn allows_fused_resident_node_scan(&self) -> bool {
+                true
+            }
+        }
+
+        let mut catalog = Catalog::default();
+        let label = catalog.get_or_create_label("N");
+        let make_node = |id: u64, props: Vec<(&str, Value)>| NodeRecord {
+            id: NodeId(id),
+            labels: BTreeSet::from([label]),
+            properties: props.into_iter().map(|(k, v)| (k.to_string(), v)).collect(),
+        };
+        let nodes = vec![
+            make_node(
+                1,
+                vec![
+                    ("x", Value::Int(10)),
+                    ("grp", Value::Int(1)),
+                    ("tag", Value::String("eq".into())),
+                ],
+            ),
+            make_node(
+                2,
+                vec![
+                    ("x", Value::Int(20)),
+                    ("grp", Value::Int(2)),
+                    ("tag", Value::String("ne".into())),
+                ],
+            ),
+            make_node(
+                3,
+                vec![
+                    ("x", Value::Int(20)),
+                    ("grp", Value::Int(2)),
+                    ("tag", Value::String("ne".into())),
+                ],
+            ),
+            make_node(
+                4,
+                vec![
+                    ("x", Value::Null),
+                    ("grp", Value::Int(3)),
+                    ("tag", Value::String("null".into())),
+                ],
+            ),
+            make_node(
+                5,
+                vec![
+                    ("grp", Value::Int(4)),
+                    ("tag", Value::String("miss".into())),
+                ],
+            ),
+            make_node(
+                6,
+                vec![
+                    ("x", Value::String("10".into())),
+                    ("grp", Value::Int(5)),
+                    ("tag", Value::String("str".into())),
+                ],
+            ),
+            make_node(
+                7,
+                vec![
+                    ("x", Value::Float(10.0)),
+                    ("grp", Value::Int(6)),
+                    ("tag", Value::String("flt".into())),
+                ],
+            ),
+            make_node(
+                8,
+                vec![
+                    ("x", Value::Float(f64::NAN)),
+                    ("grp", Value::Int(7)),
+                    ("tag", Value::String("nan".into())),
+                ],
+            ),
+        ];
+        let store = crate::batch::tests::store::ReadFixture {
+            nodes: nodes.clone(),
+            supports_projected_node_scans: true,
+            ..Default::default()
+        };
+        let req = vec!["grp".to_string(), "tag".to_string(), "x".to_string()];
+        let items = vec![Projection {
+            name: "grp".into(),
+            expression: ProjectionExpression::Property {
+                variable: "a".into(),
+                property: "grp".into(),
+            },
+        }];
+
+        let neq_10 = Predicate::PropertyNotEq {
+            variable: "a".into(),
+            property: "x".into(),
+            value: Value::Int(10),
+        };
+        let neq_null = Predicate::PropertyNotEq {
+            variable: "a".into(),
+            property: "x".into(),
+            value: Value::Null,
+        };
+        let predicates = [
+            neq_10.clone(),
+            Predicate::Not(Box::new(neq_10.clone())),
+            Predicate::Or(vec![
+                neq_10.clone(),
+                Predicate::PropertyEq {
+                    variable: "a".into(),
+                    property: "grp".into(),
+                    value: Value::Int(3),
+                },
+            ]),
+            Predicate::And(vec![
+                neq_10.clone(),
+                Predicate::PropertyEq {
+                    variable: "a".into(),
+                    property: "grp".into(),
+                    value: Value::Int(999),
+                },
+            ]),
+            Predicate::And(vec![
+                neq_10.clone(),
+                Predicate::PropertyIsNotNull {
+                    variable: "a".into(),
+                    property: "tag".into(),
+                },
+            ]),
+            Predicate::PropertyNotEq {
+                variable: "a".into(),
+                property: "x".into(),
+                value: Value::Float(f64::NAN),
+            },
+            Predicate::PropertyNotEq {
+                variable: "a".into(),
+                property: "x".into(),
+                value: Value::Float(10.0),
+            },
+            Predicate::PropertyNotEq {
+                variable: "a".into(),
+                property: "x".into(),
+                value: Value::String("10".into()),
+            },
+            neq_null.clone(),
+            Predicate::Not(Box::new(neq_null.clone())),
+            Predicate::Or(vec![
+                neq_null.clone(),
+                Predicate::PropertyEq {
+                    variable: "a".into(),
+                    property: "grp".into(),
+                    value: Value::Int(3),
+                },
+            ]),
+            Predicate::And(vec![
+                neq_null.clone(),
+                Predicate::PropertyEq {
+                    variable: "a".into(),
+                    property: "grp".into(),
+                    value: Value::Int(999),
+                },
+            ]),
+            Predicate::PropertyEq {
+                variable: "a".into(),
+                property: "x".into(),
+                value: Value::Null,
+            },
+            Predicate::PropertyCompare {
+                variable: "a".into(),
+                property: "x".into(),
+                op: ComparisonOp::Gt,
+                value: Value::Null,
+            },
+            Predicate::Not(Box::new(Predicate::PropertyCompare {
+                variable: "a".into(),
+                property: "x".into(),
+                op: ComparisonOp::Gt,
+                value: Value::Null,
+            })),
+        ];
+
+        for predicate in &predicates {
+            assert!(
+                fused_distinct_predicate_exact(predicate, "a", &req),
+                "expected fused distinct allow for {predicate:?}"
+            );
+            let plan = PhysicalPlan::NodeProjectionScanExec {
+                variable: "a".into(),
+                label: "N".into(),
+                access: hawdb_plan_cypher::NodeProjectionAccess::LabelScan,
+                required_properties: req.clone(),
+                predicate: Some(predicate.clone()),
+                items: items.clone(),
+            };
+            let budget = std::num::NonZeroUsize::new(1024 * 1024).unwrap();
+            let ledger = QueryMemoryLedger::new(budget);
+            let memory = ExecutionMemoryConfig {
+                query_memory_bytes: budget,
+                blocking_operator_bytes: budget,
+                batch_payload_bytes: budget,
+                ..Default::default()
+            };
+            let observer = crate::observer::QueryExecutionObserver::default();
+            let context = BlockingExecutionContext {
+                catalog: &catalog,
+                graph: Some(&store),
+                memory: &memory,
+                memory_ledger: &ledger,
+                observer: &observer,
+                task_context: None,
+            };
+            let mut source = PanicSource;
+            let mut actual = Vec::new();
+            let ctrl = stream_distinct_batches_plan(
+                &plan,
+                &mut source,
+                context,
+                ExecutionLimit::unlimited(),
+                &mut |batch| {
+                    actual.extend(batch.into_iter().map(|b| b.values));
+                    Ok(BatchControl::Continue)
+                },
+            )
+            .unwrap();
+            assert_eq!(ctrl, BatchControl::Continue);
+            assert_eq!(ledger.snapshot().used_bytes, 0);
+
+            let mut expected = BTreeSet::new();
+            for node in &nodes {
+                let mut binding = Binding::values(BTreeMap::new());
+                binding.nodes.insert("a".into(), node.clone());
+                if crate::expression::evaluate_predicate(
+                    predicate, &catalog, &store, &binding, &observer,
+                )
+                .unwrap()
+                {
+                    let grp = node.properties.get("grp").cloned().unwrap_or(Value::Null);
+                    expected.insert(grp);
+                }
+            }
+            let actual_grps: BTreeSet<Value> = actual
+                .into_iter()
+                .map(|m| m.get("grp").cloned().unwrap_or(Value::Null))
+                .collect();
+            assert_eq!(actual_grps, expected, "Kleene mismatch for {predicate:?}");
+        }
     }
 }

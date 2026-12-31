@@ -58,7 +58,7 @@ pub fn is_indic_joiner(ch: char) -> bool {
 /// - Compose split 2-part vowel signs (`െ`+`ാ` → `ൊ`, `േ`+`ാ` → `ോ`,
 ///   `െ`+`ൗ` → `ൗ`) on the joiner-free buffer with left-peephole reduction so
 ///   chained sequences reach their fixed point in one O(n) pass.
-pub(super) fn canonicalize_malayalam(chars: &mut Vec<char>) {
+pub(super) fn canonicalize_malayalam(chars: &mut [char]) -> usize {
     // Pass 1: keep Malayalam chillu composition strictly before joiner removal
     // (only ZWJ, never ZWNJ, triggers chillu folding).
     let mut read = 0usize;
@@ -92,10 +92,9 @@ pub(super) fn canonicalize_malayalam(chars: &mut Vec<char>) {
         chars[write] = if ch == '\u{0D4C}' { '\u{0D57}' } else { ch };
         write += 1;
     }
-    chars.truncate(write);
 
     // Pass 2: compose split 2-part vowel signs on the joiner-free buffer.
-    let len = chars.len();
+    let len = write;
     let mut write = 0usize;
     for read in 0..len {
         let mut ch = chars[read];
@@ -116,7 +115,7 @@ pub(super) fn canonicalize_malayalam(chars: &mut Vec<char>) {
         chars[write] = ch;
         write += 1;
     }
-    chars.truncate(write);
+    write
 }
 
 /// Canonicalize Tamil text in place:
@@ -126,13 +125,20 @@ pub(super) fn canonicalize_malayalam(chars: &mut Vec<char>) {
 ///   `ெ`+`ௗ` → `ௌ`, `ஒ`+`ௗ` → `ஔ`).
 /// - Normalize `ஶ்ரீ` (`U+0BB6 U+0BCD U+0BB0 U+0BC0`) to `ஸ்ரீ`
 ///   (`U+0BB8 U+0BCD U+0BB0 U+0BC0`).
-pub(super) fn canonicalize_tamil(chars: &mut Vec<char>) {
+pub(super) fn canonicalize_tamil(chars: &mut [char]) -> usize {
     // Compact joiners before matching canonical sequences so a single pass is
     // strictly idempotent (Tamil has no ZWJ-based chillu letters).
-    chars.retain(|&ch| !is_indic_joiner(ch));
+    let mut compact_len = 0usize;
+    for read in 0..chars.len() {
+        let ch = chars[read];
+        if !is_indic_joiner(ch) {
+            chars[compact_len] = ch;
+            compact_len += 1;
+        }
+    }
     let mut read = 0usize;
     let mut write = 0usize;
-    let len = chars.len();
+    let len = compact_len;
     while read < len {
         // ஶ்ரீ -> ஸ்ரீ (equal UTF-8 length: 12 bytes -> 12 bytes).
         if read + 3 < len
@@ -168,16 +174,17 @@ pub(super) fn canonicalize_tamil(chars: &mut Vec<char>) {
         write += 1;
         read += 1;
     }
-    chars.truncate(write);
+    write
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    fn apply(f: fn(&mut Vec<char>), s: &str) -> String {
+    fn apply(f: fn(&mut [char]) -> usize, s: &str) -> String {
         let mut chars: Vec<char> = s.chars().collect();
-        f(&mut chars);
+        let len = f(&mut chars);
+        chars.truncate(len);
         chars.into_iter().collect()
     }
 
@@ -236,9 +243,13 @@ mod tests {
 
         // Single-scalar non-expansion & idempotence across Tamil and Malayalam.
         for (f, lo, hi) in [
-            (canonicalize_tamil as fn(&mut Vec<char>), 0x0B80u32, 0x0BFF),
             (
-                canonicalize_malayalam as fn(&mut Vec<char>),
+                canonicalize_tamil as fn(&mut [char]) -> usize,
+                0x0B80u32,
+                0x0BFF,
+            ),
+            (
+                canonicalize_malayalam as fn(&mut [char]) -> usize,
                 0x0D00u32,
                 0x0D7F,
             ),

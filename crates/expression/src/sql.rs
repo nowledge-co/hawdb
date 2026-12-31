@@ -89,6 +89,12 @@ pub enum ExprKind {
         distinct: bool,
         filter: Option<Box<Expr>>,
     },
+    /// PostgreSQL 18.0 window function call (`fn(...) OVER (...)`).
+    Window {
+        function: SqlWindowFunctionKind,
+        arguments: Vec<Expr>,
+        window: Box<SqlWindowSpec>,
+    },
     And(Box<Expr>, Box<Expr>),
     Or(Box<Expr>, Box<Expr>),
     Not(Box<Expr>),
@@ -201,6 +207,19 @@ impl Expr {
                     filter.try_visit_mut(visitor)?;
                 }
             }
+            ExprKind::Window {
+                arguments, window, ..
+            } => {
+                for argument in arguments {
+                    argument.try_visit_mut(visitor)?;
+                }
+                for expression in &mut window.partition_by {
+                    expression.try_visit_mut(visitor)?;
+                }
+                for item in &mut window.order_by {
+                    item.expression.try_visit_mut(visitor)?;
+                }
+            }
             ExprKind::And(left, right)
             | ExprKind::Or(left, right)
             | ExprKind::Compare { left, right, .. }
@@ -255,6 +274,19 @@ impl Expr {
                     filter.visit(visitor);
                 }
             }
+            ExprKind::Window {
+                arguments, window, ..
+            } => {
+                for argument in arguments {
+                    argument.visit(visitor);
+                }
+                for expression in &window.partition_by {
+                    expression.visit(visitor);
+                }
+                for item in &window.order_by {
+                    item.expression.visit(visitor);
+                }
+            }
             ExprKind::And(left, right)
             | ExprKind::Or(left, right)
             | ExprKind::Compare { left, right, .. }
@@ -304,6 +336,44 @@ pub struct SqlOrderItem {
     pub expression: Expr,
     pub direction: SqlOrderDirection,
     pub nulls: SqlNullOrder,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SqlWindowFunctionKind {
+    RowNumber,
+    Rank,
+    DenseRank,
+    Lag,
+    Lead,
+}
+
+impl SqlWindowFunctionKind {
+    pub fn from_name(name: &str) -> Option<Self> {
+        match name {
+            "row_number" => Some(Self::RowNumber),
+            "rank" => Some(Self::Rank),
+            "dense_rank" => Some(Self::DenseRank),
+            "lag" => Some(Self::Lag),
+            "lead" => Some(Self::Lead),
+            _ => None,
+        }
+    }
+
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::RowNumber => "row_number",
+            Self::Rank => "rank",
+            Self::DenseRank => "dense_rank",
+            Self::Lag => "lag",
+            Self::Lead => "lead",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SqlWindowSpec {
+    pub partition_by: Vec<Expr>,
+    pub order_by: Vec<SqlOrderItem>,
 }
 
 /// A column-only index DDL specification, independent of query order expressions.

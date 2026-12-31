@@ -1434,25 +1434,25 @@ impl GraphStore {
             // Probing the index turns per-statement validation from O(N log K) into
             // O(K log N).
             if catalog.has_scalar_property_index(label_id, &constraint.property) {
-                let property_key = self.property_name_interner.get(&constraint.property);
                 let mut first_violation: Option<(NodeId, NodeId)> = None;
-                if let Some(property_key) = property_key {
-                    for (value, touched_id) in touched_values {
-                        #[cfg(test)]
-                        record_unique_index_probe();
-                        let key = (label_id, Arc::clone(&property_key), value.clone());
-                        let Some(posting) = self.property_index.get(&key) else {
+                for (value, touched_id) in touched_values {
+                    #[cfg(test)]
+                    record_unique_index_probe();
+                    let Some(posting) = self.property_index.get_node_property(
+                        label_id,
+                        &constraint.property,
+                        value,
+                    ) else {
+                        continue;
+                    };
+                    for existing_id in posting.iter() {
+                        if touched.nodes.contains(existing_id) {
                             continue;
-                        };
-                        for existing_id in posting.iter() {
-                            if touched.nodes.contains(existing_id) {
-                                continue;
-                            }
-                            if first_violation.is_none_or(|(best, _)| *existing_id < best) {
-                                first_violation = Some((*existing_id, touched_id));
-                            }
-                            break;
                         }
+                        if first_violation.is_none_or(|(best, _)| *existing_id < best) {
+                            first_violation = Some((*existing_id, touched_id));
+                        }
+                        break;
                     }
                 }
                 if let Some((existing_id, touched_id)) = first_violation {
@@ -1534,25 +1534,25 @@ impl GraphStore {
             }
             // In materialized mode, `relationship_property_index` always indexes
             // every property of every resident relationship.
-            let property_key = self.property_name_interner.get(&constraint.property);
             let mut first_violation: Option<(RelId, RelId)> = None;
-            if let Some(property_key) = property_key {
-                for (value, touched_id) in touched_values {
-                    #[cfg(test)]
-                    record_unique_index_probe();
-                    let key = (rel_type_id, Arc::clone(&property_key), value.clone());
-                    let Some(posting) = self.relationship_property_index.get(&key) else {
+            for (value, touched_id) in touched_values {
+                #[cfg(test)]
+                record_unique_index_probe();
+                let Some(posting) = self.get_relationship_property_posting(
+                    rel_type_id,
+                    &constraint.property,
+                    value,
+                ) else {
+                    continue;
+                };
+                for existing_id in posting.iter() {
+                    if touched.relationships.contains(existing_id) {
                         continue;
-                    };
-                    for existing_id in posting.iter() {
-                        if touched.relationships.contains(existing_id) {
-                            continue;
-                        }
-                        if first_violation.is_none_or(|(best, _)| *existing_id < best) {
-                            first_violation = Some((*existing_id, touched_id));
-                        }
-                        break;
                     }
+                    if first_violation.is_none_or(|(best, _)| *existing_id < best) {
+                        first_violation = Some((*existing_id, touched_id));
+                    }
+                    break;
                 }
             }
             if let Some((existing_id, touched_id)) = first_violation {
@@ -2089,5 +2089,219 @@ mod node_borrow_index_tests {
             .checkpoint_statistics
             .index_samples
             .contains_key(&composite_id));
+    }
+
+    #[test]
+    fn unique_constraint_validation_borrows_keys_and_preserves_conflicts() {
+        let mut catalog = Catalog::default();
+        let mut store = GraphStore::in_memory();
+        store
+            .create_property_index(&mut catalog, "User", "email")
+            .unwrap();
+        store
+            .create_unique_constraint(&mut catalog, "User", "email")
+            .unwrap();
+        store
+            .create_relationship_unique_constraint(&mut catalog, "FOLLOWS", "code")
+            .unwrap();
+
+        let existing_email = format!("existing-{}", "a".repeat(4096));
+        let u1 = store
+            .create_node(
+                &mut catalog,
+                "User",
+                BTreeMap::from([("email".into(), Value::String(existing_email.clone()))]),
+            )
+            .unwrap();
+        let u2 = store
+            .create_node(
+                &mut catalog,
+                "User",
+                BTreeMap::from([("email".into(), Value::String("other".into()))]),
+            )
+            .unwrap();
+        let existing_code = format!("rel-{}", "b".repeat(4096));
+        let r1 = store
+            .create_relationship(
+                &mut catalog,
+                u1,
+                u2,
+                "FOLLOWS",
+                BTreeMap::from([("code".into(), Value::String(existing_code.clone()))]),
+            )
+            .unwrap();
+
+        // Direct borrowed validation of touched unique nodes/rels allocates
+        // far less than the 4 KiB key payload (zero Value::clone()).
+        let mut touched_node_state = store.nodes.clone();
+        let new_node_id = NodeId(u2.0 + 10);
+        let new_email = format!("fresh-{}", "c".repeat(4096));
+        touched_node_state.insert(
+            new_node_id,
+            NodeRecord {
+                id: new_node_id,
+                labels: BTreeSet::from([catalog.label_id("User").unwrap()]),
+                properties: BTreeMap::from([("email".into(), Value::String(new_email))]),
+            },
+        );
+        let mut touched = crate::graph_constraints::TouchedRecords::default();
+        touched.nodes.insert(new_node_id);
+        let obs = AllocationObservation::start_all();
+        store
+            .validate_unique_constraints_for_touched_nodes(&catalog, &touched_node_state, &touched)
+            .unwrap();
+        let node_stats = obs.finish_stats();
+        assert!(
+            node_stats.allocated_bytes < 1024,
+            "node unique probe allocated {} bytes (expected zero key clone)",
+            node_stats.allocated_bytes
+        );
+
+        let mut touched_rel_state = store.relationships.clone();
+        let new_rel_id = RelId(r1.0 + 10);
+        let new_code = format!("fresh-rel-{}", "d".repeat(4096));
+        touched_rel_state.insert(
+            new_rel_id,
+            RelRecord {
+                id: new_rel_id,
+                rel_type: catalog.rel_type_id("FOLLOWS").unwrap(),
+                source: u1,
+                target: u2,
+                properties: BTreeMap::from([("code".into(), Value::String(new_code))]),
+            },
+        );
+        let mut touched = crate::graph_constraints::TouchedRecords::default();
+        touched.relationships.insert(new_rel_id);
+        let obs = AllocationObservation::start_all();
+        store
+            .validate_relationship_unique_constraints_for_touched(
+                &catalog,
+                &touched_rel_state,
+                &touched,
+            )
+            .unwrap();
+        let rel_stats = obs.finish_stats();
+        assert!(
+            rel_stats.allocated_bytes < 1024,
+            "relationship unique probe allocated {} bytes (expected zero key clone)",
+            rel_stats.allocated_bytes
+        );
+
+        // Updating an existing record with its own unchanged value succeeds.
+        store
+            .set_node_property(
+                &mut catalog,
+                "User",
+                Some(&PropertyFilter::Eq {
+                    property: "email".into(),
+                    value: Value::String(existing_email.clone()),
+                }),
+                "email",
+                Value::String(existing_email.clone()),
+            )
+            .unwrap();
+
+        // Pre-existing node conflict preserves exact message.
+        let err = store
+            .create_node(
+                &mut catalog,
+                "User",
+                BTreeMap::from([("email".into(), Value::String(existing_email.clone()))]),
+            )
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains(&format!(
+                "unique constraint violation on :User(email) for nodes {} and",
+                u1.0
+            )),
+            "unexpected error: {err}"
+        );
+
+        // Same-transaction duplicate node conflict preserves exact message.
+        let dup_email = "dup-in-tx".to_string();
+        let mut dup_state = store.nodes.clone();
+        let n_a = NodeId(u2.0 + 20);
+        let n_b = NodeId(u2.0 + 21);
+        for id in [n_a, n_b] {
+            dup_state.insert(
+                id,
+                NodeRecord {
+                    id,
+                    labels: BTreeSet::from([catalog.label_id("User").unwrap()]),
+                    properties: BTreeMap::from([(
+                        "email".into(),
+                        Value::String(dup_email.clone()),
+                    )]),
+                },
+            );
+        }
+        let mut dup_touched = crate::graph_constraints::TouchedRecords::default();
+        dup_touched.nodes.extend([n_a, n_b]);
+        let err = store
+            .validate_unique_constraints_for_touched_nodes(&catalog, &dup_state, &dup_touched)
+            .unwrap_err()
+            .to_string();
+        assert_eq!(
+            err,
+            format!(
+                "storage error: unique constraint violation on :User(email) for nodes {} and {}",
+                n_a.0, n_b.0
+            )
+        );
+
+        // Pre-existing relationship conflict preserves exact message.
+        let err = store
+            .create_relationship(
+                &mut catalog,
+                u1,
+                u2,
+                "FOLLOWS",
+                BTreeMap::from([("code".into(), Value::String(existing_code))]),
+            )
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains(&format!(
+                "relationship unique constraint violation on :FOLLOWS(code) for relationships {} and",
+                r1.0
+            )),
+            "unexpected error: {err}"
+        );
+
+        // Same-transaction duplicate relationship conflict preserves exact message.
+        let dup_code = "dup-rel-in-tx".to_string();
+        let mut dup_rel_state = store.relationships.clone();
+        let r_a = RelId(r1.0 + 20);
+        let r_b = RelId(r1.0 + 21);
+        for id in [r_a, r_b] {
+            dup_rel_state.insert(
+                id,
+                RelRecord {
+                    id,
+                    rel_type: catalog.rel_type_id("FOLLOWS").unwrap(),
+                    source: u1,
+                    target: u2,
+                    properties: BTreeMap::from([("code".into(), Value::String(dup_code.clone()))]),
+                },
+            );
+        }
+        let mut dup_rel_touched = crate::graph_constraints::TouchedRecords::default();
+        dup_rel_touched.relationships.extend([r_a, r_b]);
+        let err = store
+            .validate_relationship_unique_constraints_for_touched(
+                &catalog,
+                &dup_rel_state,
+                &dup_rel_touched,
+            )
+            .unwrap_err()
+            .to_string();
+        assert_eq!(
+            err,
+            format!(
+                "storage error: relationship unique constraint violation on :FOLLOWS(code) for relationships {} and {}",
+                r_a.0, r_b.0
+            )
+        );
     }
 }

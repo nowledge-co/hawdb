@@ -169,6 +169,264 @@ impl InstalledGeneration {
     }
 }
 
+pub(super) struct InstalledPartitionSegment {
+    pub(super) segment: SearchOutOfCoreSegmentManifest,
+    pub(super) content_bytes: u64,
+}
+
+/// Seals a single partition's stage artifacts, hard-links them into the
+/// writer's private staging directory under unique `generation`-suffixed names,
+/// and verifies every installed artifact without touching any shared manifest.
+///
+/// Safe to invoke concurrently from multiple partition workers because every
+/// output filename embeds its unique `generation` (#3079).
+pub(super) fn install_partition_segment(
+    input: PublishGenerationInput<'_>,
+    memory: &BuildMemory,
+    task: &RuntimeTaskContext,
+) -> Result<InstalledPartitionSegment> {
+    let io = GenerationIo::new(memory, task);
+    let stage_generation = input.generation;
+    let presealed = preseal_stage(
+        input.stage,
+        stage_generation,
+        input.layout,
+        input.lexical_artifact_name,
+        input.rabitq,
+        input.payload_bytes,
+        input.metadata_payload_bytes,
+        input.vector_payload_bytes,
+        None,
+        None,
+        memory,
+        task,
+    )?;
+    let PresealedStage {
+        descriptor_file,
+        payload_file,
+        metadata_payload_file,
+        vector_payload_file,
+        layout_file,
+        lexical_manifest_file,
+        descriptor_seal,
+        descriptor_checksum,
+        payload_seal,
+        metadata_seal,
+        vector_seal,
+        lexical_manifest_seal,
+        lexical_manifest_checksum,
+        lexical_artifact_seal,
+        rabitq_seal,
+        layout_len,
+        layout_checksum,
+        layout_reference,
+        layout_bytes,
+        preencoded_mutation: _,
+    } = presealed;
+    let descriptor_len = descriptor_seal.length;
+    let payload_len = payload_seal.length;
+    let metadata_payload_len = metadata_seal.length;
+    let vector_payload_len = vector_seal.length;
+    let lexical_manifest_len = lexical_manifest_seal.length;
+    let lexical_artifact_len = lexical_artifact_seal.length;
+
+    let descriptor_source = io.path(input.stage, Path::new(SEARCH_SEGMENT_DESCRIPTOR_FILE))?;
+    let payload_source = io.path(input.stage, Path::new(SEARCH_SEGMENT_PAYLOAD_FILE))?;
+    let metadata_source = io.path(input.stage, Path::new(STAGE_METADATA_FILE))?;
+    let vector_source = io.path(input.stage, Path::new(STAGE_VECTOR_FILE))?;
+    let lexical_artifact_source = io.path(input.stage, Path::new(input.lexical_artifact_name))?;
+    let lexical_manifest_source = io.path(input.stage, Path::new(LEXICAL_MANIFEST_FILE))?;
+
+    let objects = super::super::SegmentObjects {
+        lexical_generation: match super::super::artifact_key::ArtifactKey::from_file_name(
+            input.lexical_artifact_name,
+        ) {
+            Some(super::super::artifact_key::ArtifactKey::Lexical(generation)) => generation,
+            _ => {
+                return Err(HawDBError::StorageIntegrity(
+                    "invalid staged lexical name".into(),
+                ))
+            }
+        },
+        descriptor: super::super::ArtifactObject::from_reference(descriptor_seal.reference)?,
+        payload: super::super::ArtifactObject::from_reference(payload_seal.reference)?,
+        metadata: super::super::ArtifactObject::from_reference(metadata_seal.reference)?,
+        vector: super::super::ArtifactObject::from_reference(vector_seal.reference)?,
+        layout: super::super::ArtifactObject::from_reference(layout_reference)?,
+        lexical_manifest: super::super::ArtifactObject::from_reference(
+            lexical_manifest_seal.reference,
+        )?,
+        lexical_payload: super::super::ArtifactObject::from_reference(
+            lexical_artifact_seal.reference,
+        )?,
+        rabitq: rabitq_seal
+            .map(|seal| super::super::ArtifactObject::from_reference(seal.reference))
+            .transpose()?,
+    };
+    let segment = SearchOutOfCoreSegmentManifest {
+        objects,
+        segment_id: 0,
+        level: 0,
+        generation: stage_generation,
+        descriptor_file: descriptor_file.as_str().to_string(),
+        descriptor_len,
+        descriptor_checksum,
+        payload_file: payload_file.as_str().to_string(),
+        payload_len,
+        metadata_payload_file: metadata_payload_file.as_str().to_string(),
+        metadata_payload_len,
+        vector_payload_file: vector_payload_file.as_str().to_string(),
+        vector_payload_len,
+        layout_file: layout_file.as_str().to_string(),
+        layout_len,
+        layout_checksum,
+        lexical_manifest_file: lexical_manifest_file.as_str().to_string(),
+        lexical_manifest_len,
+        lexical_manifest_checksum,
+        rabitq_artifact_file: input
+            .rabitq
+            .map(|artifact| artifact.file_name.as_str().to_string()),
+        rabitq_artifact_len: input.rabitq.map(|artifact| artifact.artifact_bytes),
+        rabitq_artifact_checksum: input.rabitq.map(|artifact| artifact.artifact_checksum),
+        rabitq_source_digest: input.rabitq.map(|artifact| artifact.source_digest),
+        diskann_source_digest: input
+            .rabitq
+            .and_then(|artifact| artifact.diskann_source_digest),
+        rabitq_vector_document_count: input.rabitq.map(|artifact| artifact.document_count),
+        rabitq_payload_checksum: input.rabitq.map(|artifact| artifact.payload_checksum),
+        rabitq_peak_build_working_bytes: input
+            .rabitq
+            .map(|artifact| artifact.peak_build_working_bytes),
+        document_count: input.document_count,
+        documents_digest: input.documents_digest,
+        source_graph_commit_epoch: input.source_graph_commit_epoch,
+        descriptor_version: input.descriptor_version,
+        content_encoding: super::super::content_blocks::written_content_encoding(),
+        metadata_encoding: input.storage_format.metadata_encoding(),
+        vector_storage: input.storage_format.vector_storage_mode(),
+        vector_quantization: input.vector_quantization,
+    };
+    let content_bytes = [
+        descriptor_len,
+        payload_len,
+        metadata_payload_len,
+        vector_payload_len,
+        layout_len,
+        lexical_manifest_len,
+        lexical_artifact_len,
+        input.rabitq.map_or(0, |artifact| artifact.artifact_bytes),
+    ]
+    .into_iter()
+    .try_fold(0u64, |total, bytes| total.checked_add(bytes))
+    .ok_or_else(|| HawDBError::Storage("search partition size overflow".to_string()))?;
+
+    io.link_no_dir_sync(
+        &descriptor_source,
+        &io.path(input.root, descriptor_file.as_ref())?,
+    )?;
+    io.link_no_dir_sync(
+        &payload_source,
+        &io.path(input.root, payload_file.as_ref())?,
+    )?;
+    io.link_no_dir_sync(
+        &metadata_source,
+        &io.path(input.root, metadata_payload_file.as_ref())?,
+    )?;
+    io.link_no_dir_sync(
+        &vector_source,
+        &io.path(input.root, vector_payload_file.as_ref())?,
+    )?;
+    io.link_no_dir_sync(
+        &lexical_artifact_source,
+        &io.path(input.root, Path::new(input.lexical_artifact_name))?,
+    )?;
+    if let Some(rabitq) = input.rabitq {
+        io.link_no_dir_sync(
+            &io.path(input.stage, rabitq.file_name.as_ref())?,
+            &io.path(input.root, rabitq.file_name.as_ref())?,
+        )?;
+    }
+    io.link_no_dir_sync(
+        &lexical_manifest_source,
+        &io.path(input.root, lexical_manifest_file.as_ref())?,
+    )?;
+    io.write_no_dir_sync(
+        &io.path(input.root, layout_file.as_ref())?,
+        &layout_bytes.bytes,
+    )?;
+
+    #[cfg(test)]
+    let after_install_ran = AFTER_CONTENT_INSTALL.with(|hook| {
+        let callback = hook.borrow_mut().take();
+        if let Some(callback) = callback {
+            callback(input.root);
+            true
+        } else {
+            false
+        }
+    });
+    #[cfg(not(test))]
+    let after_install_ran = false;
+    let allow_cached = !after_install_ran;
+
+    io.verify_artifact_or_cached(
+        &io.path(input.root, descriptor_file.as_ref())?,
+        descriptor_len,
+        objects.descriptor,
+        Some(descriptor_checksum),
+        "descriptor",
+        allow_cached,
+    )?;
+    if let Some(rabitq) = input.rabitq {
+        io.verify_artifact_or_cached(
+            &io.path(input.root, rabitq.file_name.as_ref())?,
+            rabitq.artifact_bytes,
+            objects.rabitq.expect("validated vector reference"),
+            Some(rabitq.artifact_checksum),
+            "RaBitQ artifact",
+            allow_cached,
+        )?;
+    }
+    io.verify_seal_or_cached(
+        &io.path(input.root, payload_file.as_ref())?,
+        payload_seal,
+        "document payload",
+        allow_cached,
+    )?;
+    io.verify_seal_or_cached(
+        &io.path(input.root, metadata_payload_file.as_ref())?,
+        metadata_seal,
+        "metadata payload",
+        allow_cached,
+    )?;
+    io.verify_seal_or_cached(
+        &io.path(input.root, vector_payload_file.as_ref())?,
+        vector_seal,
+        "vector payload",
+        allow_cached,
+    )?;
+    io.verify_artifact_or_cached(
+        &io.path(input.root, lexical_manifest_file.as_ref())?,
+        lexical_manifest_len,
+        objects.lexical_manifest,
+        Some(lexical_manifest_checksum),
+        "lexical manifest",
+        allow_cached,
+    )?;
+    io.verify_seal_or_cached(
+        &io.path(input.root, Path::new(input.lexical_artifact_name))?,
+        lexical_artifact_seal,
+        "lexical artifact",
+        allow_cached,
+    )?;
+    io.verify_object(&io.path(input.root, layout_file.as_ref())?, objects.layout)?;
+
+    Ok(InstalledPartitionSegment {
+        segment,
+        content_bytes,
+    })
+}
+
 pub(super) fn publish_generation(
     input: PublishGenerationInput<'_>,
     memory: &BuildMemory,

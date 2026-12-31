@@ -15,7 +15,7 @@
 pub use hawdb_expression::sql::{
     Expr, ExprKind, SqlColumnRef, SqlComparisonOp, SqlExpression, SqlFunctionArgument,
     SqlIndexColumn, SqlLikeEscape, SqlNullOrder, SqlOrderDirection, SqlOrderItem, SqlPredicate,
-    SqlSourceLocation, SqlSourceSpan, SqlValue,
+    SqlSourceLocation, SqlSourceSpan, SqlValue, SqlWindowFunctionKind, SqlWindowSpec,
 };
 
 use caseless::Caseless;

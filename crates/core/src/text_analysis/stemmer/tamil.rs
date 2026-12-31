@@ -16,7 +16,8 @@ use super::SnowballBuf;
 const MIN_STEM_CHARS: usize = 3;
 
 pub(super) fn stem(buf: &mut SnowballBuf) {
-    canonicalize_tamil(&mut buf.chars);
+    let len = canonicalize_tamil(buf.as_mut_slice());
+    buf.truncate(len);
     if buf.len() <= MIN_STEM_CHARS {
         return;
     }

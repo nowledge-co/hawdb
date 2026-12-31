@@ -253,6 +253,14 @@ fn first_subquery_span(expression: &crate::ExpressionSyntax) -> Option<crate::Sp
             function,
             predicate,
         } => first_subquery_span(function).or_else(|| first_subquery_span(predicate)),
+        E::Over { function, window } => first_subquery_span(function)
+            .or_else(|| window.partition_by.iter().find_map(first_subquery_span))
+            .or_else(|| {
+                window
+                    .order_by
+                    .iter()
+                    .find_map(|item| first_subquery_span(&item.expression))
+            }),
         E::InList {
             expression, values, ..
         } => {

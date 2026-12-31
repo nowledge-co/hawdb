@@ -2228,7 +2228,9 @@ struct TreeWriter<'a> {
     child_metadata_bytes: usize,
     peak_metadata_bytes: usize,
     max_metadata_bytes: usize,
-    last_key: Option<Vec<u8>>,
+    last_key: Vec<u8>,
+    has_last_key: bool,
+    previous_row_id: Vec<u8>,
     statistics: LeadingPrefixStatisticsBuilder,
 }
 
@@ -2252,17 +2254,16 @@ impl<'a> TreeWriter<'a> {
             child_metadata_bytes: 0,
             peak_metadata_bytes: 0,
             max_metadata_bytes,
-            last_key: None,
+            last_key: Vec::new(),
+            has_last_key: false,
+            previous_row_id: Vec::new(),
             statistics: LeadingPrefixStatisticsBuilder::new(prefix_count),
         }
     }
 
     fn push(&mut self, entry: IndexLeafEntry) -> Result<(), RelationalIndexShadowError> {
-        if self
-            .last_key
-            .as_ref()
-            .is_some_and(|previous| previous.as_slice() >= entry.key.as_slice())
-        {
+        let previous_key = self.has_last_key.then_some(self.last_key.as_slice());
+        if previous_key.is_some_and(|previous| previous >= entry.key.as_slice()) {
             return Err(RelationalIndexShadowError::Corrupt(format!(
                 "index {}.{} does not encode to strictly ordered keys",
                 self.identity.namespace, self.identity.name
@@ -2279,7 +2280,7 @@ impl<'a> TreeWriter<'a> {
         self.statistics.push(
             &entry.key,
             index_leaf_posting_rows(&entry.posting)?,
-            self.last_key.as_deref(),
+            previous_key,
         )?;
         if !self.leaf_entries.is_empty()
             && (self.leaf_entries.len() >= self.pages.limits.max_entries.get()
@@ -2287,7 +2288,9 @@ impl<'a> TreeWriter<'a> {
         {
             self.flush_leaf()?;
         }
-        self.last_key = Some(entry.key.clone());
+        self.last_key.clear();
+        self.last_key.extend_from_slice(&entry.key);
+        self.has_last_key = true;
         self.leaf_payload_bytes = self.leaf_payload_bytes.saturating_add(entry_bytes);
         self.leaf_entries.push(entry);
         Ok(())
@@ -2304,11 +2307,13 @@ impl<'a> TreeWriter<'a> {
         let limits = self.pages.limits;
         let max_inline_postings = limits.max_inline_postings.get();
         let max_inline_bytes = max_page_payload(limits)? / 2;
-        let identity = (self.identity.namespace.clone(), self.identity.name.clone());
+        let namespace = &self.identity.namespace;
+        let name = &self.identity.name;
+        let previous = &mut self.previous_row_id;
+        let mut has_previous = false;
         let mut inline = Vec::new();
         let mut inline_bytes = 0usize;
         let mut paged = None;
-        let mut previous = None;
         let mut total_rows = 0u64;
         for row_id in row_ids {
             let row_id = row_id?;
@@ -2319,10 +2324,7 @@ impl<'a> TreeWriter<'a> {
                     limits.max_row_id_bytes
                 )));
             }
-            if previous
-                .as_ref()
-                .is_some_and(|previous: &Vec<u8>| previous.as_slice() >= row_id.as_slice())
-            {
+            if has_previous && previous.as_slice() >= row_id.as_slice() {
                 return Err(RelationalIndexShadowError::Corrupt(
                     "relational index posting row ids are not strictly ordered".to_string(),
                 ));
@@ -2334,8 +2336,7 @@ impl<'a> TreeWriter<'a> {
             })?;
             if unique && total_rows > 1 {
                 return Err(RelationalIndexShadowError::Corrupt(format!(
-                    "unique relational index {}.{} contains duplicate keys",
-                    identity.0, identity.1
+                    "unique relational index {namespace}.{name} contains duplicate keys"
                 )));
             }
             let row_id = IndexRowId::new(row_id);
@@ -2346,7 +2347,9 @@ impl<'a> TreeWriter<'a> {
                 && inline.len() < max_inline_postings
                 && inline_bytes.saturating_add(entry_bytes) <= max_inline_bytes
             {
-                previous = Some(row_id.as_bytes().to_vec());
+                previous.clear();
+                previous.extend_from_slice(row_id.as_bytes());
+                has_previous = true;
                 inline_bytes = inline_bytes.saturating_add(entry_bytes);
                 inline.push(row_id);
                 continue;
@@ -2358,7 +2361,9 @@ impl<'a> TreeWriter<'a> {
                 }
                 paged = Some(stream);
             }
-            previous = Some(row_id.as_bytes().to_vec());
+            previous.clear();
+            previous.extend_from_slice(row_id.as_bytes());
+            has_previous = true;
             paged
                 .as_mut()
                 .expect("posting page stream was initialized")
@@ -3791,5 +3796,135 @@ mod lock_tests {
             )),
             RelationalIndexShadowError::FileDescriptors(_)
         ));
+    }
+
+    #[test]
+    fn tree_writer_reuses_buffers_and_preserves_order_and_empty_key_errors() {
+        let config = RelationalIndexShadowConfig::default();
+        let nonce = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let path = std::env::temp_dir().join(format!(
+            "hawdb-tree-writer-reuse-test-{}-{nonce}.tmp",
+            std::process::id()
+        ));
+
+        // 1) Empty key boundary + exact ordering error messages + error precedence.
+        {
+            let file = File::create(&path).expect("create test file");
+            let mut pages = SlotWriter::new(file, 1, 1, config.page_limits);
+            let mut tree = TreeWriter::new(
+                &mut pages,
+                IndexIdentity {
+                    namespace: "items".to_string(),
+                    name: "u_idx".to_string(),
+                },
+                RelationalIndexRole::DeclaredUnique,
+                Sha256Digest::from_bytes([0u8; 32]),
+                0,
+                config.max_build_metadata_bytes.get(),
+            );
+            // Manually mark an empty last key to assert has_last_key rejects a subsequent empty key.
+            tree.has_last_key = true;
+            tree.last_key.clear();
+            let err = tree
+                .push(IndexLeafEntry {
+                    key: Vec::new(),
+                    posting: IndexLeafPosting::Inline(vec![IndexRowId::new(vec![1])]),
+                })
+                .expect_err("empty key following empty last_key must be rejected");
+            assert!(matches!(
+                err,
+                RelationalIndexShadowError::Corrupt(message)
+                    if message == "index items.u_idx does not encode to strictly ordered keys"
+            ));
+
+            // Reset and verify valid key followed by duplicate/smaller key fails with exact message.
+            let sample_key =
+                encode_ordered_relational_key(&RelationalKey(vec![RelationalValue::BigInt(2)]))
+                    .expect("encode sample key");
+            tree.has_last_key = false;
+            tree.push(IndexLeafEntry {
+                key: sample_key.clone(),
+                posting: IndexLeafPosting::Inline(vec![IndexRowId::new(vec![1])]),
+            })
+            .expect("first non-empty key succeeds");
+            let err = tree
+                .push(IndexLeafEntry {
+                    key: sample_key,
+                    posting: IndexLeafPosting::Inline(vec![IndexRowId::new(vec![2])]),
+                })
+                .expect_err("duplicate key must fail");
+            assert!(matches!(
+                err,
+                RelationalIndexShadowError::Corrupt(message)
+                    if message == "index items.u_idx does not encode to strictly ordered keys"
+            ));
+
+            // Unique out-of-order row_ids keep "not strictly ordered" precedence over "duplicate keys".
+            let err = tree
+                .write_encoded_postings([Ok(vec![5]), Ok(vec![3])], true)
+                .expect_err("out-of-order unique row_ids must fail");
+            assert!(matches!(
+                err,
+                RelationalIndexShadowError::Corrupt(message)
+                    if message == "relational index posting row ids are not strictly ordered"
+            ));
+
+            // Unique strictly increasing row_ids fail with exact duplicate-key message using borrowed identity.
+            let err = tree
+                .write_encoded_postings([Ok(vec![1]), Ok(vec![2])], true)
+                .expect_err("multiple unique row_ids must fail");
+            assert!(matches!(
+                err,
+                RelationalIndexShadowError::Corrupt(message)
+                    if message == "unique relational index items.u_idx contains duplicate keys"
+            ));
+        }
+
+        // 2) Allocation check: 1,000 distinct unique keys reuse last_key & previous_row_id and never clone identity.
+        {
+            let keys: Vec<Vec<u8>> = (0..1_000i64)
+                .map(|k| {
+                    encode_ordered_relational_key(&RelationalKey(vec![RelationalValue::BigInt(k)]))
+                        .expect("encode key")
+                })
+                .collect();
+            let row_ids: Vec<Vec<u8>> = keys.clone();
+            let file = File::create(&path).expect("create alloc test file");
+            let mut pages = SlotWriter::new(file, 1, 1, config.page_limits);
+            let mut tree = TreeWriter::new(
+                &mut pages,
+                IndexIdentity {
+                    namespace: "items".to_string(),
+                    name: "u_idx".to_string(),
+                },
+                RelationalIndexRole::DeclaredUnique,
+                Sha256Digest::from_bytes([0u8; 32]),
+                1,
+                config.max_build_metadata_bytes.get(),
+            );
+            let obs = crate::test_allocator::AllocationObservation::start_all();
+            for (key, row_id) in keys.into_iter().zip(row_ids) {
+                let posting = tree
+                    .write_encoded_postings([Ok(row_id)], true)
+                    .expect("write single unique posting");
+                tree.push(IndexLeafEntry { key, posting })
+                    .expect("push ordered leaf entry");
+            }
+            let stats = obs.finish_stats();
+            // Previously: ~5,000+ allocations (last_key clone + 2 identity String clones + previous row_id clone + inline Vec).
+            // Now: only 1 inline Vec per key + leaf/page Vecs + 2 reused scratch buffers (last_key, previous_row_id).
+            assert!(
+                stats.allocations <= 1_100,
+                "expected reused buffers to keep allocations <= 1100 for 1000 unique keys, got {}",
+                stats.allocations
+            );
+            let (root, _peak) = tree.finish().expect("finish tree");
+            assert!(root.root_page_id.get() >= 1);
+        }
+
+        let _ = std::fs::remove_file(&path);
     }
 }

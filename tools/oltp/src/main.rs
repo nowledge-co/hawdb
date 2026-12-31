@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 mod backend;
+mod diff;
 mod runner;
 #[cfg(test)]
 mod tests;
@@ -32,10 +33,11 @@ fn main() {
 fn cli() -> Result<()> {
     let args = std::env::args().skip(1).collect::<Vec<_>>();
     if args.is_empty() || args[0] == "--help" {
-        println!("oltp freeze MANIFEST.json [--warehouses N --districts N --customers N --items N --clients N --transactions N --warmup N --seed N]\noltp run MANIFEST.json NEW_RUN_DIR [--backend compare|hawdb|sqlite --rounds N]\nAll runs use synchronous persistent commits. Reports and failure evidence are retained in NEW_RUN_DIR. See tools/oltp/README.md for TPC-C deviations.");
+        println!("oltp freeze MANIFEST.json [--warehouses N --districts N --customers N --items N --clients N --transactions N --warmup N --seed N]\noltp run MANIFEST.json NEW_RUN_DIR [--backend compare|hawdb|sqlite --rounds N]\noltp diff BASE_DIR CANDIDATE_DIR [--json]\nAll runs use synchronous persistent commits. Reports and failure evidence are retained in NEW_RUN_DIR. See tools/oltp/README.md for TPC-C deviations.");
         return Ok(());
     }
     match args[0].as_str() {
+        "diff" => diff::run(&args[1..])?,
         "freeze" => {
             let mut m = Manifest::default();
             let path = args

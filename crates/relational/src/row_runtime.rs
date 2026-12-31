@@ -407,6 +407,18 @@ pub struct RelationalReadRow {
 }
 
 impl RelationalReadRow {
+    pub(crate) fn from_values(values: Vec<RelationalValue>) -> Self {
+        let fields = values
+            .into_iter()
+            .enumerate()
+            .map(|(ordinal, value)| RelationalProjectedField { ordinal, value })
+            .collect();
+        Self::from_projected(RelationalProjectedRow {
+            primary_key: RelationalKey(Vec::new()),
+            fields,
+        })
+    }
+
     fn from_projected(row: RelationalProjectedRow) -> Self {
         Self {
             inner: Arc::new(RelationalReadRowInner::Projected(row)),
@@ -1345,14 +1357,25 @@ impl<'a> RelationalRowRuntime<'a> {
         // Covering index values still belong to the pinned row snapshot.
         self.bind_snapshot_identity()?;
 
-        let mut values = BTreeMap::new();
+        // `RelationalFieldPlan::scan_fields` is guaranteed strictly sorted and deduplicated.
+        let scan_fields = self.fields.scan_fields(table)?;
+        let slot_of = |ordinal: usize| {
+            if scan_fields.len() <= 8 {
+                scan_fields.iter().position(|&field| field == ordinal)
+            } else {
+                scan_fields.binary_search(&ordinal).ok()
+            }
+        };
+        let mut slots = CoveredSlotSink::new(scan_fields);
         for (column, value) in index_columns.iter().zip(&index_key.0) {
             let ordinal = schema.column_position(column).ok_or_else(|| {
                 HawDBError::StorageIntegrity(format!(
                     "relational index coverage references unknown column {column} on table {table}"
                 ))
             })?;
-            values.insert(ordinal, value.clone());
+            if let Some(slot) = slot_of(ordinal) {
+                slots.set(slot, value.clone());
+            }
         }
         for (column, payload) in included_columns
             .iter()
@@ -1389,7 +1412,9 @@ impl<'a> RelationalRowRuntime<'a> {
                     "relational index {index_name} has an invalid INCLUDE value type for column {column}"
                 )));
             }
-            values.insert(ordinal, value);
+            if let Some(slot) = slot_of(ordinal) {
+                slots.set(slot, value);
+            }
         }
         for (column, value) in schema.primary_key.iter().zip(&primary_key.0) {
             let ordinal = schema.column_position(column).ok_or_else(|| {
@@ -1397,26 +1422,11 @@ impl<'a> RelationalRowRuntime<'a> {
                     "relational primary-key coverage references unknown column {column} on table {table}"
                 ))
             })?;
-            values.entry(ordinal).or_insert_with(|| value.clone());
+            if let Some(slot) = slot_of(ordinal) {
+                slots.set_if_empty(slot, || value.clone());
+            }
         }
-        let fields = self.fields.scan_fields(table)?;
-        let fields = fields
-            .iter()
-            .map(|ordinal| {
-                values
-                    .get(ordinal)
-                    .cloned()
-                    .map(|value| RelationalProjectedField {
-                        ordinal: *ordinal,
-                        value,
-                    })
-                    .ok_or_else(|| {
-                        HawDBError::StorageIntegrity(format!(
-                            "relational index coverage omitted required field {ordinal} on table {table}"
-                        ))
-                    })
-            })
-            .collect::<Result<Vec<_>>>()?;
+        let fields = slots.finish(table, scan_fields)?;
         let mut projected = RelationalProjectedRow {
             primary_key: primary_key.clone(),
             fields,
@@ -2874,5 +2884,344 @@ mod memory_field_set_tests {
             .read_output_point_source_for_projection("op_test", &k_missing)
             .expect("missing")
             .is_none());
+    }
+}
+
+enum CoveredSlotSink {
+    Inline {
+        fields: Vec<RelationalProjectedField>,
+        filled: u64,
+    },
+    Heap {
+        slots: Vec<Option<RelationalValue>>,
+    },
+}
+
+impl CoveredSlotSink {
+    fn new(scan_fields: &[usize]) -> Self {
+        if scan_fields.len() <= u64::BITS as usize {
+            let fields = scan_fields
+                .iter()
+                .copied()
+                .map(|ordinal| RelationalProjectedField {
+                    ordinal,
+                    value: RelationalValue::Null,
+                })
+                .collect();
+            Self::Inline { fields, filled: 0 }
+        } else {
+            Self::Heap {
+                slots: vec![None; scan_fields.len()],
+            }
+        }
+    }
+
+    fn set(&mut self, slot: usize, value: RelationalValue) {
+        match self {
+            Self::Inline { fields, filled } => {
+                fields[slot].value = value;
+                *filled |= 1u64 << slot;
+            }
+            Self::Heap { slots } => {
+                slots[slot] = Some(value);
+            }
+        }
+    }
+
+    fn set_if_empty(&mut self, slot: usize, value: impl FnOnce() -> RelationalValue) {
+        match self {
+            Self::Inline { fields, filled } => {
+                let bit = 1u64 << slot;
+                if (*filled & bit) == 0 {
+                    fields[slot].value = value();
+                    *filled |= bit;
+                }
+            }
+            Self::Heap { slots } => {
+                if slots[slot].is_none() {
+                    slots[slot] = Some(value());
+                }
+            }
+        }
+    }
+
+    fn finish(self, table: &str, scan_fields: &[usize]) -> Result<Vec<RelationalProjectedField>> {
+        match self {
+            Self::Inline { fields, filled } => {
+                let required = if scan_fields.len() == u64::BITS as usize {
+                    u64::MAX
+                } else {
+                    (1u64 << scan_fields.len()) - 1
+                };
+                if filled != required {
+                    let missing = (!filled & required).trailing_zeros() as usize;
+                    let ordinal = scan_fields[missing];
+                    return Err(HawDBError::StorageIntegrity(format!(
+                        "relational index coverage omitted required field {ordinal} on table {table}"
+                    )));
+                }
+                Ok(fields)
+            }
+            Self::Heap { slots } => scan_fields
+                .iter()
+                .copied()
+                .zip(slots)
+                .map(|(ordinal, value)| {
+                    value
+                        .map(|value| RelationalProjectedField { ordinal, value })
+                        .ok_or_else(|| {
+                            HawDBError::StorageIntegrity(format!(
+                                "relational index coverage omitted required field {ordinal} on table {table}"
+                            ))
+                        })
+                })
+                .collect(),
+        }
+    }
+}
+
+#[cfg(test)]
+mod index_covered_slot_tests {
+    use super::*;
+    use hawdb_storage::relational::{RelationalMutationLimits, RelationalOverflowConfig};
+
+    fn apply_sql(state: RelationalState, sql: &str) -> RelationalState {
+        let tx = crate::compile_relational_statement_sql(sql, &[], &state)
+            .unwrap_or_else(|e| panic!("compile '{sql}': {e}"));
+        state
+            .stage_transaction(
+                tx,
+                RelationalMutationLimits::default(),
+                RelationalOverflowConfig::default(),
+            )
+            .unwrap_or_else(|e| panic!("apply '{sql}': {e}"))
+    }
+
+    fn plan(state: &RelationalState, sql: &str) -> RelationalFieldPlan {
+        let hawdb_sql::SqlStatement::Select(select) =
+            hawdb_sql::prepare_postgres_sql(sql).unwrap().statement
+        else {
+            panic!("expected SELECT");
+        };
+        crate::field_plan::plan_relational_field_plan(&select, state).unwrap()
+    }
+
+    fn first_index_entry(
+        state: &RelationalState,
+        table: &str,
+        index: &str,
+    ) -> (RelationalKey, RelationalKey) {
+        let mut found = None;
+        state
+            .visit_index_prefix_entries(table, index, &RelationalKey(vec![]), |ik, pk| {
+                found = Some((ik.clone(), pk.clone()));
+                false
+            })
+            .expect("index exists");
+        found.expect("index entry exists")
+    }
+
+    #[test]
+    fn covered_slots_preserve_precedence_partial_projection_and_error_order() {
+        let mut state = RelationalState::default();
+        state = apply_sql(
+            state,
+            "CREATE TABLE cov (id BIGINT PRIMARY KEY, k1 TEXT, k2 TEXT, inc_req TEXT NOT NULL, inc_opt TEXT)",
+        );
+        state = apply_sql(
+            state,
+            "CREATE INDEX cov_idx ON cov (k1, k2) INCLUDE (inc_req, inc_opt)",
+        );
+        state = apply_sql(
+            state,
+            "CREATE INDEX cov_pk_idx ON cov (id, k1) INCLUDE (inc_req)",
+        );
+        state = apply_sql(
+            state,
+            "INSERT INTO cov (id, k1, k2, inc_req, inc_opt) VALUES (7, 'alpha', 'beta', 'required', NULL)",
+        );
+        let (cov_ik, cov_pk) = first_index_entry(&state, "cov", "cov_idx");
+        let (pk_ik, _) = first_index_entry(&state, "cov", "cov_pk_idx");
+        let inc_null_payload = cov_ik.0[3].clone();
+        let inc_text_payload = cov_ik.0[2].clone();
+        // Borrow a valid encoded BIGINT payload from an auxiliary table for the wrong-type test.
+        let mut int_state = RelationalState::default();
+        int_state = apply_sql(
+            int_state,
+            "CREATE TABLE aux_int (id BIGINT PRIMARY KEY, v BIGINT)",
+        );
+        int_state = apply_sql(
+            int_state,
+            "CREATE INDEX aux_idx ON aux_int (id) INCLUDE (v)",
+        );
+        int_state = apply_sql(int_state, "INSERT INTO aux_int (id, v) VALUES (1, 123)");
+        let (aux_ik, _) = first_index_entry(&int_state, "aux_int", "aux_idx");
+        let inc_bigint_payload = aux_ik.0[1].clone();
+
+        let task = RuntimeTaskContext::default();
+
+        // 1. Partial projection (id + inc_opt only; k1, k2, inc_req unprojected) + NULL INCLUDE value.
+        let runtime_partial = RelationalRowRuntime::new(
+            &state,
+            None,
+            None,
+            plan(&state, "SELECT id, inc_opt FROM cov"),
+            RelationalRowPageSnapshotReadLimits::default(),
+            RelationalHydrationBudget::default(),
+            &task,
+        );
+        let row = runtime_partial
+            .read_index_covered(
+                "cov",
+                "cov_idx",
+                &["k1".into(), "k2".into()],
+                &cov_ik,
+                &cov_pk,
+            )
+            .unwrap()
+            .unwrap();
+        assert_eq!(row.value(0).unwrap(), &RelationalValue::BigInt(7));
+        assert_eq!(row.value(4).unwrap(), &RelationalValue::Null);
+        assert!(row.value(1).is_err());
+
+        // 2. Primary key backfill must NOT overwrite an existing index-column value.
+        let runtime_pk = RelationalRowRuntime::new(
+            &state,
+            None,
+            None,
+            plan(&state, "SELECT id, k1, inc_req FROM cov"),
+            RelationalRowPageSnapshotReadLimits::default(),
+            RelationalHydrationBudget::default(),
+            &task,
+        );
+        let row_pk = runtime_pk
+            .read_index_covered(
+                "cov",
+                "cov_pk_idx",
+                &["id".into(), "k1".into()],
+                &pk_ik,
+                &RelationalKey(vec![RelationalValue::BigInt(999)]),
+            )
+            .unwrap()
+            .unwrap();
+        assert_eq!(row_pk.value(0).unwrap(), &RelationalValue::BigInt(7));
+        assert_eq!(
+            row_pk.value(1).unwrap(),
+            &RelationalValue::Text("alpha".into())
+        );
+        assert_eq!(
+            row_pk.value(3).unwrap(),
+            &RelationalValue::Text("required".into())
+        );
+
+        // 3. Unprojected INCLUDE columns are still validated in original order.
+        let runtime_key_only = RelationalRowRuntime::new(
+            &state,
+            None,
+            None,
+            plan(&state, "SELECT id, k1 FROM cov"),
+            RelationalRowPageSnapshotReadLimits::default(),
+            RelationalHydrationBudget::default(),
+            &task,
+        );
+        // Happy path pure-key projection over key+INCLUDE index.
+        let key_only_row = runtime_key_only
+            .read_index_covered(
+                "cov",
+                "cov_idx",
+                &["k1".into(), "k2".into()],
+                &cov_ik,
+                &cov_pk,
+            )
+            .unwrap()
+            .unwrap();
+        assert_eq!(key_only_row.value(0).unwrap(), &RelationalValue::BigInt(7));
+        assert_eq!(
+            key_only_row.value(1).unwrap(),
+            &RelationalValue::Text("alpha".into())
+        );
+
+        let err_non_payload = runtime_key_only
+            .read_index_covered(
+                "cov",
+                "cov_idx",
+                &["k1".into(), "k2".into()],
+                &RelationalKey(vec![
+                    RelationalValue::Text("a".into()),
+                    RelationalValue::Text("b".into()),
+                    RelationalValue::Text("raw".into()),
+                    inc_null_payload.clone(),
+                ]),
+                &cov_pk,
+            )
+            .unwrap_err();
+        assert!(err_non_payload
+            .to_string()
+            .contains("non-payload INCLUDE value"));
+
+        let err_not_null = runtime_key_only
+            .read_index_covered(
+                "cov",
+                "cov_idx",
+                &["k1".into(), "k2".into()],
+                &RelationalKey(vec![
+                    RelationalValue::Text("a".into()),
+                    RelationalValue::Text("b".into()),
+                    inc_null_payload.clone(),
+                    inc_null_payload.clone(),
+                ]),
+                &cov_pk,
+            )
+            .unwrap_err();
+        assert!(err_not_null
+            .to_string()
+            .contains("NULL for NOT NULL INCLUDE column inc_req"));
+
+        let err_type = runtime_key_only
+            .read_index_covered(
+                "cov",
+                "cov_idx",
+                &["k1".into(), "k2".into()],
+                &RelationalKey(vec![
+                    RelationalValue::Text("a".into()),
+                    RelationalValue::Text("b".into()),
+                    inc_bigint_payload,
+                    inc_text_payload,
+                ]),
+                &cov_pk,
+            )
+            .unwrap_err();
+        assert!(err_type
+            .to_string()
+            .contains("invalid INCLUDE value type for column inc_req"));
+
+        // 4. Both Inline (<=64) and Heap (>64) sinks report the lowest missing ordinal identically.
+        let mut inline_sink = CoveredSlotSink::new(&[0, 2, 5]);
+        inline_sink.set(0, RelationalValue::BigInt(1));
+        inline_sink.set_if_empty(0, || RelationalValue::BigInt(99));
+        assert!(inline_sink
+            .finish("cov", &[0, 2, 5])
+            .unwrap_err()
+            .to_string()
+            .contains("omitted required field 2 on table cov"));
+
+        let wide_ordinals: Vec<usize> = (0..66).collect();
+        let mut heap_sink = CoveredSlotSink::new(&wide_ordinals);
+        for slot in 0..66 {
+            heap_sink.set(slot, RelationalValue::BigInt(slot as i64));
+        }
+        heap_sink.set_if_empty(3, || RelationalValue::BigInt(999));
+        let finished = heap_sink.finish("cov", &wide_ordinals).unwrap();
+        assert_eq!(finished.len(), 66);
+        assert_eq!(finished[3].value, RelationalValue::BigInt(3));
+        assert_eq!(finished[65].value, RelationalValue::BigInt(65));
+
+        let mut heap_missing = CoveredSlotSink::new(&wide_ordinals);
+        heap_missing.set(0, RelationalValue::BigInt(0));
+        assert!(heap_missing
+            .finish("cov", &wide_ordinals)
+            .unwrap_err()
+            .to_string()
+            .contains("omitted required field 1 on table cov"));
     }
 }

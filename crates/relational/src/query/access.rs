@@ -1446,6 +1446,7 @@ impl<'a> ProbeValue<'a> {
         hash_relational_value_ref(self.as_ref(), state);
     }
 
+    #[cfg(test)]
     #[inline]
     fn eq_owned(self, other: &RelationalValue) -> bool {
         self.as_ref() == other.as_ref()
@@ -1544,6 +1545,7 @@ impl<'a> ProbeJoinKey<'a> {
         }
     }
 
+    #[cfg(test)]
     #[inline]
     pub(super) fn matches_owned(&self, key: &RelationalKey) -> bool {
         let slice = self.as_slice();
@@ -1552,20 +1554,6 @@ impl<'a> ProbeJoinKey<'a> {
                 .iter()
                 .zip(key.0.iter())
                 .all(|(left, right)| left.eq_owned(right))
-    }
-
-    #[inline]
-    pub(super) fn to_owned_key(&self) -> RelationalKey {
-        RelationalKey(
-            self.as_slice()
-                .iter()
-                .map(|value| match value {
-                    ProbeValue::Ref(borrowed) => borrowed.to_owned_value(),
-                    ProbeValue::Decimal(value) => RelationalValue::Decimal(*value),
-                    ProbeValue::BigInt(value) => RelationalValue::BigInt(*value),
-                })
-                .collect(),
-        )
     }
 }
 

@@ -170,10 +170,17 @@ pub(in crate::api) fn collect_transaction(
             if let Some(predicate) = &statement.selection {
                 qualify_expression(predicate, &mut 0, 0)?;
             }
+            let schema = transaction_schema(state, &statement.table)?;
+            let changes_key = statement
+                .assignments
+                .iter()
+                .any(|assignment| schema.primary_key.contains(&assignment.column));
             record(
                 dependencies,
-                VersionKey::ReadRelationalTableDomain(
-                    transaction_schema(state, &statement.table)?.name.clone(),
+                mutation_dependency(
+                    schema,
+                    statement.selection.as_ref().filter(|_| !changes_key),
+                    parameters,
                 ),
             )
         }
@@ -183,8 +190,10 @@ pub(in crate::api) fn collect_transaction(
             }
             record(
                 dependencies,
-                VersionKey::ReadRelationalTableDomain(
-                    transaction_schema(state, &statement.table)?.name.clone(),
+                mutation_dependency(
+                    transaction_schema(state, &statement.table)?,
+                    statement.selection.as_ref(),
+                    parameters,
                 ),
             )
         }
@@ -417,6 +426,20 @@ fn qualify_expression(expression: &Expr, nodes: &mut usize, depth: usize) -> Res
             }
             Ok(())
         }
+        ExprKind::Window {
+            arguments, window, ..
+        } => {
+            for arg in arguments {
+                qualify_expression(arg, nodes, depth + 1)?;
+            }
+            for expr in &window.partition_by {
+                qualify_expression(expr, nodes, depth + 1)?;
+            }
+            for item in &window.order_by {
+                qualify_expression(&item.expression, nodes, depth + 1)?;
+            }
+            Ok(())
+        }
         ExprKind::RowCompare { left, right, .. } => {
             for expression in left.iter().chain(right) {
                 qualify_expression(expression, nodes, depth + 1)?;
@@ -432,6 +455,49 @@ fn primary_key(
     schema: &RelationalTableSchema,
     parameters: &[Value],
 ) -> Result<VersionKey> {
+    exact_key(schema, parameters, |name| {
+        select
+            .selection
+            .as_ref()
+            .and_then(|p| necessary_equality(p, select, name))
+    })
+}
+
+// Only a necessary equality on every component proves a single candidate.
+// Missing rows use the same identity, so a concurrent insert still conflicts.
+// Keep expression evaluation and its errors in the mutation executor.
+fn mutation_dependency(
+    schema: &RelationalTableSchema,
+    predicate: Option<&Expr>,
+    parameters: &[Value],
+) -> VersionKey {
+    fn equality<'a>(expr: &'a Expr, name: &str) -> Option<&'a SqlValue> {
+        match &expr.kind {
+            ExprKind::And(left, right) => equality(left, name).or_else(|| equality(right, name)),
+            ExprKind::Compare {
+                left,
+                op: SqlComparisonOp::Eq,
+                right,
+            } => {
+                let column = left.as_column()?;
+                (column.name == name && column.qualifier.is_none())
+                    .then(|| right.as_value())
+                    .flatten()
+            }
+            _ => None,
+        }
+    }
+    match exact_key(schema, parameters, |name| equality(predicate?, name)) {
+        Ok(key @ VersionKey::RelationalRow { .. }) => key,
+        _ => VersionKey::ReadRelationalTableDomain(schema.name.clone()),
+    }
+}
+
+fn exact_key<'a>(
+    schema: &RelationalTableSchema,
+    parameters: &[Value],
+    equality: impl Fn(&str) -> Option<&'a SqlValue>,
+) -> Result<VersionKey> {
     if schema.primary_key.is_empty() || schema.primary_key.len() > MAX_KEY_COLUMNS {
         return Ok(VersionKey::Database);
     }
@@ -445,11 +511,7 @@ fn primary_key(
         );
     let mut values = Vec::new();
     for name in &schema.primary_key {
-        let Some(value) = select
-            .selection
-            .as_ref()
-            .and_then(|predicate| necessary_equality(predicate, select, name))
-        else {
+        let Some(value) = equality(name) else {
             return Ok(VersionKey::Database);
         };
         let value = match value {

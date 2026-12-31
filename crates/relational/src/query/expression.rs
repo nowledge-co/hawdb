@@ -24,6 +24,7 @@ pub(super) use crate::query_value::{
     value_to_relational_as,
 };
 use hawdb_sql::{Expr, ExprKind};
+use std::borrow::Cow;
 
 pub(super) fn projection_uses_non_aggregate_scalar_function(
     projection: &[SelectProjection],
@@ -188,6 +189,25 @@ pub(super) fn infer_coalesce_scalar_type(
             )?;
             Ok(Some(RelationalScalarType::Text))
         }
+        Expr {
+            kind:
+                ExprKind::Window {
+                    function,
+                    arguments,
+                    ..
+                },
+            ..
+        } => match function {
+            hawdb_sql::SqlWindowFunctionKind::RowNumber
+            | hawdb_sql::SqlWindowFunctionKind::Rank
+            | hawdb_sql::SqlWindowFunctionKind::DenseRank => Ok(Some(RelationalScalarType::BigInt)),
+            hawdb_sql::SqlWindowFunctionKind::Lag | hawdb_sql::SqlWindowFunctionKind::Lead => {
+                match arguments.first() {
+                    Some(arg) => infer_coalesce_scalar_type(arg, select, parameters, state),
+                    None => Ok(None),
+                }
+            }
+        },
         Expr {
             kind:
                 ExprKind::Function {
@@ -504,6 +524,55 @@ pub(super) fn project_bound_row(
     projection: &[SelectProjection],
     parameters: &[Value],
 ) -> Result<Row> {
+    project_row(row, projection, parameters, None)
+}
+
+/// Plan-local identity. A window result never participates in SQL name lookup.
+#[derive(Clone, Copy)]
+pub(super) enum ColumnId {
+    Source {
+        binding: super::BindingId,
+        ordinal: usize,
+    },
+    Window(usize),
+}
+
+// Keys identify occurrences in the immutable projection, including identical
+// calls in different positions. They are never dereferenced or cached across plans.
+pub(super) type ColumnIds = std::collections::HashMap<*const SqlExpression, ColumnId>;
+
+pub(super) struct ProjectionSlots<'a> {
+    pub ids: &'a ColumnIds,
+    pub results: &'a [(Vec<RelationalValue>, super::QueryMemoryLease)],
+    pub row_index: usize,
+}
+
+impl ProjectionSlots<'_> {
+    fn value<'a>(
+        &'a self,
+        row: &'a BoundRow<'_>,
+        expression: &SqlExpression,
+    ) -> Result<&'a RelationalValue> {
+        match self.ids.get(&std::ptr::from_ref(expression)) {
+            Some(ColumnId::Source { binding, ordinal }) => {
+                row.bindings[binding.get() as usize].value(*ordinal)
+            }
+            Some(ColumnId::Window(id)) => self
+                .results
+                .get(*id)
+                .and_then(|(column, _)| column.get(self.row_index))
+                .ok_or_else(|| HawDBError::Execution("window result is unavailable".into())),
+            None => Err(HawDBError::Execution("unbound projection column".into())),
+        }
+    }
+}
+
+pub(super) fn project_row(
+    row: &BoundRow<'_>,
+    projection: &[SelectProjection],
+    parameters: &[Value],
+    slots: Option<&ProjectionSlots<'_>>,
+) -> Result<Row> {
     let mut output = Row::new();
     for item in projection {
         match item {
@@ -515,29 +584,31 @@ pub(super) fn project_bound_row(
                     }
                 }
             }
-            SelectProjection::Expression {
-                expression:
-                    Expr {
-                        kind: ExprKind::Column(name),
-                        ..
-                    },
-                alias,
-                ..
-            } => {
-                let (_, binding, position) = resolve_binding(row, name)?;
-                let value = projected_value(position, binding)?;
+            SelectProjection::Expression { expression, alias }
+                if matches!(
+                    expression.kind,
+                    ExprKind::Column(_) | ExprKind::Window { .. }
+                ) =>
+            {
+                let value = if let Some(slots) = slots {
+                    relational_to_value(slots.value(row, expression)?)?
+                } else {
+                    let (_, binding, position) =
+                        resolve_binding(row, expression.require_column()?)?;
+                    projected_value(position, binding)?
+                };
                 insert_output(
                     &mut output,
-                    alias.clone().unwrap_or_else(|| name.name.clone()),
+                    alias.clone().unwrap_or_else(|| expression_name(expression)),
                     value,
                 )?;
             }
             SelectProjection::Expression { expression, alias } => insert_output(
                 &mut output,
                 alias.clone().unwrap_or_else(|| expression_name(expression)),
-                relational_to_value(&evaluate_projection_expression(
-                    expression, row, parameters,
-                )?)?,
+                relational_to_value(
+                    evaluate_scalar_cow(expression, row, parameters, slots)?.as_ref(),
+                )?,
             )?,
         }
     }
@@ -549,13 +620,40 @@ pub(super) fn evaluate_projection_expression(
     row: &BoundRow<'_>,
     parameters: &[Value],
 ) -> Result<RelationalValue> {
+    evaluate_scalar(expression, row, parameters, None)
+}
+
+pub(super) fn evaluate_scalar(
+    expression: &SqlExpression,
+    row: &BoundRow<'_>,
+    parameters: &[Value],
+    slots: Option<&ProjectionSlots<'_>>,
+) -> Result<RelationalValue> {
+    evaluate_scalar_cow(expression, row, parameters, slots).map(Cow::into_owned)
+}
+
+fn evaluate_scalar_cow<'a>(
+    expression: &SqlExpression,
+    row: &'a BoundRow<'_>,
+    parameters: &[Value],
+    slots: Option<&'a ProjectionSlots<'_>>,
+) -> Result<Cow<'a, RelationalValue>> {
+    if let Some(slots) = slots
+        && matches!(
+            expression.kind,
+            ExprKind::Column(_) | ExprKind::Window { .. }
+        )
+    {
+        return slots.value(row, expression).map(Cow::Borrowed);
+    }
     match expression {
         Expr {
             kind: ExprKind::Arithmetic { .. } | ExprKind::Negate(_) | ExprKind::Cast { .. },
             ..
         } => crate::query_value::evaluate_numeric_with(expression, &|child| {
-            evaluate_projection_expression(child, row, parameters).map(std::borrow::Cow::Owned)
-        }),
+            evaluate_scalar_cow(child, row, parameters, slots)
+        })
+        .map(Cow::Owned),
         Expr {
             kind:
                 ExprKind::TimestampCast {
@@ -563,18 +661,18 @@ pub(super) fn evaluate_projection_expression(
                     target,
                 },
             ..
-        } => crate::query_value::evaluate_timestamp_cast(
-            &evaluate_projection_expression(inner, row, parameters)?,
-            *target,
-        ),
+        } => {
+            let value = evaluate_scalar_cow(inner, row, parameters, slots)?;
+            crate::query_value::evaluate_timestamp_cast(value.as_ref(), *target).map(Cow::Owned)
+        }
         Expr {
             kind: ExprKind::Column(column),
             ..
-        } => Ok(resolve_column(row, column)?.clone()),
+        } => resolve_column(row, column).map(Cow::Borrowed),
         Expr {
             kind: ExprKind::Value(value),
             ..
-        } => value_to_relational(bind_sql_value(value, parameters)?),
+        } => value_to_relational(bind_sql_value(value, parameters)?).map(Cow::Owned),
         Expr {
             kind:
                 ExprKind::Function {
@@ -584,21 +682,8 @@ pub(super) fn evaluate_projection_expression(
                     filter: None,
                 },
             ..
-        } if name == "uuidv7" && arguments.is_empty() => {
-            Ok(RelationalValue::Uuid(hawdb_core::generate_uuidv7()?))
-        }
-        Expr {
-            kind:
-                ExprKind::Function {
-                    name,
-                    arguments,
-                    distinct: false,
-                    filter: None,
-                },
-            ..
-        } if name == "version" && arguments.is_empty() => Ok(RelationalValue::Text(format!(
-            "HawDB {} (PostgreSQL-dialect SQL)",
-            env!("CARGO_PKG_VERSION")
+        } if name == "uuidv7" && arguments.is_empty() => Ok(Cow::Owned(RelationalValue::Uuid(
+            hawdb_core::generate_uuidv7()?,
         ))),
         Expr {
             kind:
@@ -609,7 +694,22 @@ pub(super) fn evaluate_projection_expression(
                     filter: None,
                 },
             ..
-        } if name == "coalesce" => evaluate_coalesce(arguments, row, parameters),
+        } if name == "version" && arguments.is_empty() => {
+            Ok(Cow::Owned(RelationalValue::Text(format!(
+                "HawDB {} (PostgreSQL-dialect SQL)",
+                env!("CARGO_PKG_VERSION")
+            ))))
+        }
+        Expr {
+            kind:
+                ExprKind::Function {
+                    name,
+                    arguments,
+                    distinct: false,
+                    filter: None,
+                },
+            ..
+        } if name == "coalesce" => evaluate_coalesce_cow(arguments, row, parameters, slots),
         Expr {
             kind:
                 ExprKind::Function {
@@ -621,8 +721,10 @@ pub(super) fn evaluate_projection_expression(
             ..
         } if name == "octet_length" => {
             let argument = crate::query_value::octet_length_argument(arguments)?;
-            let value = evaluate_projection_expression(argument, row, parameters)?;
-            crate::query_value::octet_length(value.as_ref()).map(|value| value.to_owned_value())
+            let value = evaluate_scalar_cow(argument, row, parameters, slots)?;
+            let val_ref: &RelationalValue = value.as_ref();
+            crate::query_value::octet_length(val_ref.as_ref())
+                .map(|value| Cow::Owned(value.to_owned_value()))
         }
         Expr {
             kind:
@@ -633,13 +735,16 @@ pub(super) fn evaluate_projection_expression(
                 },
             ..
         } => {
-            let doc_value = evaluate_projection_expression(left, row, parameters)?;
-            let key_value = evaluate_projection_expression(right, row, parameters)?;
+            let doc_value = evaluate_scalar_cow(left, row, parameters, slots)?;
+            let key_value = evaluate_scalar_cow(right, row, parameters, slots)?;
+            let doc_ref: &RelationalValue = doc_value.as_ref();
+            let key_ref: &RelationalValue = key_value.as_ref();
             crate::json_extract::evaluate_json_operator(
-                doc_value.as_ref(),
-                key_value.as_ref(),
+                doc_ref.as_ref(),
+                key_ref.as_ref(),
                 *as_text,
             )
+            .map(Cow::Owned)
         }
         Expr {
             kind:
@@ -655,16 +760,39 @@ pub(super) fn evaluate_projection_expression(
                 .expect("recognized JSON function");
             let (document, path_elems) =
                 crate::json_extract::extract_function_arguments(kind, arguments)?;
-            let doc_value = evaluate_projection_expression(document, row, parameters)?;
-            let elem_values = path_elems
-                .into_iter()
-                .map(|elem| evaluate_projection_expression(elem, row, parameters))
-                .collect::<Result<Vec<_>>>()?;
-            let elem_refs = elem_values
-                .iter()
-                .map(RelationalValue::as_ref)
-                .collect::<Vec<_>>();
-            crate::json_extract::evaluate_json_function(kind, doc_value.as_ref(), &elem_refs)
+            let doc_value = evaluate_scalar_cow(document, row, parameters, slots)?;
+            let doc_ref: &RelationalValue = doc_value.as_ref();
+            if path_elems.len() <= 8 {
+                let mut elem_values: [Option<Cow<'a, RelationalValue>>; 8] = Default::default();
+                for (slot, elem) in elem_values.iter_mut().zip(path_elems.iter()) {
+                    *slot = Some(evaluate_scalar_cow(elem, row, parameters, slots)?);
+                }
+                let mut elem_refs = [hawdb_storage::relational::RelationalValueRef::Null; 8];
+                for (dst, src) in elem_refs.iter_mut().zip(elem_values.iter().flatten()) {
+                    let val: &RelationalValue = src.as_ref();
+                    *dst = val.as_ref();
+                }
+                crate::json_extract::evaluate_json_function(
+                    kind,
+                    doc_ref.as_ref(),
+                    &elem_refs[..path_elems.len()],
+                )
+                .map(Cow::Owned)
+            } else {
+                let elem_values = path_elems
+                    .into_iter()
+                    .map(|elem| evaluate_scalar_cow(elem, row, parameters, slots))
+                    .collect::<Result<Vec<_>>>()?;
+                let elem_refs = elem_values
+                    .iter()
+                    .map(|value| {
+                        let val: &RelationalValue = value.as_ref();
+                        val.as_ref()
+                    })
+                    .collect::<Vec<_>>();
+                crate::json_extract::evaluate_json_function(kind, doc_ref.as_ref(), &elem_refs)
+                    .map(Cow::Owned)
+            }
         }
         Expr {
             kind:
@@ -682,6 +810,7 @@ pub(super) fn evaluate_projection_expression(
                 parameters,
                 |column| resolve_column(row, column),
             )
+            .map(Cow::Owned)
         }
         Expr {
             kind: ExprKind::Function { name, .. },
@@ -695,11 +824,12 @@ pub(super) fn evaluate_projection_expression(
     }
 }
 
-pub(super) fn evaluate_coalesce(
+fn evaluate_coalesce_cow<'a>(
     arguments: &[SqlFunctionArgument],
-    row: &BoundRow<'_>,
+    row: &'a BoundRow<'_>,
     parameters: &[Value],
-) -> Result<RelationalValue> {
+    slots: Option<&'a ProjectionSlots<'_>>,
+) -> Result<Cow<'a, RelationalValue>> {
     for argument in arguments {
         let SqlFunctionArgument::Expression(expression) = argument else {
             return Err(HawDBError::Semantic(
@@ -708,13 +838,13 @@ pub(super) fn evaluate_coalesce(
         };
         let value = match expression {
             Expr {
-                kind: ExprKind::Column(column),
+                kind: ExprKind::Column(_) | ExprKind::Window { .. },
                 ..
-            } => resolve_column(row, column)?.clone(),
+            } => evaluate_scalar_cow(expression, row, parameters, slots)?,
             Expr {
                 kind: ExprKind::Value(value),
                 ..
-            } => value_to_relational(bind_sql_value(value, parameters)?)?,
+            } => Cow::Owned(value_to_relational(bind_sql_value(value, parameters)?)?),
             Expr {
                 kind:
                     ExprKind::Function {
@@ -724,7 +854,7 @@ pub(super) fn evaluate_coalesce(
                         filter: None,
                     },
                 ..
-            } if name == "coalesce" => evaluate_coalesce(arguments, row, parameters)?,
+            } if name == "coalesce" => evaluate_coalesce_cow(arguments, row, parameters, slots)?,
             Expr {
                 kind: ExprKind::Function { name, .. },
                 ..
@@ -732,7 +862,7 @@ pub(super) fn evaluate_coalesce(
                 || crate::json_extract::JsonFunctionKind::from_name(name).is_some()
                 || hawdb_core::VectorDistance::from_function_name(name).is_some() =>
             {
-                evaluate_projection_expression(expression, row, parameters)?
+                evaluate_scalar_cow(expression, row, parameters, slots)?
             }
             Expr {
                 kind: ExprKind::Function { name, .. },
@@ -750,18 +880,18 @@ pub(super) fn evaluate_coalesce(
                     | ExprKind::TimestampCast { .. }
                     | ExprKind::JsonExtract { .. },
                 ..
-            } => evaluate_projection_expression(expression, row, parameters)?,
+            } => evaluate_scalar_cow(expression, row, parameters, slots)?,
             _ => {
                 return Err(HawDBError::Semantic(
                     "unsupported COALESCE argument expression".into(),
                 ))
             }
         };
-        if !matches!(value, RelationalValue::Null) {
+        if !matches!(value.as_ref(), RelationalValue::Null) {
             return Ok(value);
         }
     }
-    Ok(RelationalValue::Null)
+    Ok(Cow::Owned(RelationalValue::Null))
 }
 
 pub(super) fn resolve_binding<'a>(
@@ -854,4 +984,160 @@ pub(super) fn reject_non_public_schema(schema: Option<&str>) -> Result<()> {
         ));
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod cow_eval_tests {
+    use super::*;
+    use crate::query::{BindingId, BindingMeta, BoundRowBindings};
+    use crate::row_runtime::{RelationalReadRow, RelationalRowSource};
+    use hawdb_storage::relational::{RelationalColumnSchema, RelationalTableSchema};
+
+    fn fixture_schema() -> RelationalTableSchema {
+        RelationalTableSchema {
+            name: "docs".to_owned(),
+            columns: vec![
+                RelationalColumnSchema {
+                    name: "id".to_owned(),
+                    scalar_type: RelationalScalarType::BigInt,
+                    nullable: false,
+                    default: None,
+                },
+                RelationalColumnSchema {
+                    name: "body".to_owned(),
+                    scalar_type: RelationalScalarType::Text,
+                    nullable: true,
+                    default: None,
+                },
+                RelationalColumnSchema {
+                    name: "doc".to_owned(),
+                    scalar_type: RelationalScalarType::Text,
+                    nullable: true,
+                    default: None,
+                },
+                RelationalColumnSchema {
+                    name: "num".to_owned(),
+                    scalar_type: RelationalScalarType::BigInt,
+                    nullable: true,
+                    default: None,
+                },
+                RelationalColumnSchema {
+                    name: "ts".to_owned(),
+                    scalar_type: RelationalScalarType::Timestamp(
+                        hawdb_core::TimestampPrecision::DEFAULT,
+                    ),
+                    nullable: true,
+                    default: None,
+                },
+            ],
+            primary_key: vec!["id".to_owned()],
+            unique_constraints: Vec::new(),
+            foreign_keys: Vec::new(),
+            indexes: Vec::new(),
+            materialized_view: None,
+        }
+    }
+
+    fn parse_expr(sql: &str) -> SqlExpression {
+        let hawdb_sql::SqlStatement::Select(select) =
+            hawdb_sql::prepare_postgres_sql(sql).unwrap().statement
+        else {
+            panic!("expected SELECT");
+        };
+        match select.projection.into_iter().next().unwrap() {
+            SelectProjection::Expression { expression, .. } => expression,
+            SelectProjection::Wildcard => panic!("expected expression"),
+        }
+    }
+
+    #[test]
+    fn evaluate_scalar_cow_borrows_and_preserves_json_coalesce_and_cast_semantics() {
+        let schema = fixture_schema();
+        let meta = BindingMeta {
+            binding: BindingId::new(0),
+            qualifier: "docs",
+            schema: &schema,
+        };
+        let nested_json = r#"{"a":{"b":{"c":{"d":{"e":{"f":{"g":{"h":{"i":"deep"}}}}}}}}}"#;
+        let wide_body = "x".repeat(256);
+        let read_row = RelationalReadRow::from_values(vec![
+            RelationalValue::BigInt(42),
+            RelationalValue::Text(wide_body.clone()),
+            RelationalValue::Text(nested_json.to_owned()),
+            RelationalValue::BigInt(7),
+            RelationalValue::Text("2026-10-30T12:34:56Z".to_owned()),
+        ]);
+        let mut bindings = BoundRowBindings::with_capacity(1);
+        bindings.push(Binding::new(
+            &meta,
+            Some(RelationalRowSource::Owned(read_row)),
+        ));
+        let bound = BoundRow { bindings };
+
+        // 1. Direct column & COALESCE borrow without cloning.
+        let body_expr = parse_expr("SELECT body FROM docs");
+        assert!(matches!(
+            evaluate_scalar_cow(&body_expr, &bound, &[], None).unwrap(),
+            Cow::Borrowed(RelationalValue::Text(s)) if s == &wide_body
+        ));
+        let coalesce_expr = parse_expr("SELECT COALESCE(NULL, body, 'fallback') FROM docs");
+        assert!(matches!(
+            evaluate_scalar_cow(&coalesce_expr, &bound, &[], None).unwrap(),
+            Cow::Borrowed(RelationalValue::Text(s)) if s == &wide_body
+        ));
+
+        // 2. octet_length, JsonExtract, JsonFunction (<=8 and >8 path elements), Cast, TimestampCast.
+        let len_expr = parse_expr("SELECT octet_length(body) FROM docs");
+        assert_eq!(
+            evaluate_scalar(&len_expr, &bound, &[], None).unwrap(),
+            RelationalValue::BigInt(256)
+        );
+        let json_op_expr = parse_expr("SELECT doc -> 'a' ->> 'b' FROM docs");
+        assert!(matches!(
+            evaluate_scalar(&json_op_expr, &bound, &[], None).unwrap(),
+            RelationalValue::Text(s) if s.contains("\"c\"")
+        ));
+        let json_8_expr = parse_expr(
+            "SELECT json_extract_path_text(doc, 'a', 'b', 'c', 'd', 'e', 'f', 'g', 'h') FROM docs",
+        );
+        assert_eq!(
+            evaluate_scalar(&json_8_expr, &bound, &[], None).unwrap(),
+            RelationalValue::Text(r#"{"i":"deep"}"#.to_owned())
+        );
+        let json_9_expr = parse_expr(
+            "SELECT json_extract_path_text(doc, 'a', 'b', 'c', 'd', 'e', 'f', 'g', 'h', 'i') FROM docs",
+        );
+        assert_eq!(
+            evaluate_scalar(&json_9_expr, &bound, &[], None).unwrap(),
+            RelationalValue::Text("deep".to_owned())
+        );
+        let cast_expr = parse_expr(
+            "SELECT CAST(num AS DOUBLE PRECISION) + CAST(0.5 AS DOUBLE PRECISION) FROM docs",
+        );
+        assert_eq!(
+            evaluate_scalar(&cast_expr, &bound, &[], None).unwrap(),
+            RelationalValue::DoublePrecision(7.5)
+        );
+        let ts_expr = parse_expr("SELECT CAST(ts AS TIMESTAMPTZ) FROM docs");
+        assert!(matches!(
+            evaluate_scalar(&ts_expr, &bound, &[], None).unwrap(),
+            RelationalValue::TimestampTz(_)
+        ));
+
+        // 3. COALESCE error messages remain byte-identical.
+        let err_star = parse_expr("SELECT COALESCE(*) FROM docs");
+        assert_eq!(
+            evaluate_scalar(&err_star, &bound, &[], None)
+                .unwrap_err()
+                .to_string(),
+            "semantic error: COALESCE does not accept wildcard"
+        );
+        let err_fn = parse_expr("SELECT COALESCE(version()) FROM docs");
+        assert_eq!(
+            evaluate_scalar(&err_fn, &bound, &[], None)
+                .unwrap_err()
+                .to_string(),
+            "semantic error: unsupported COALESCE argument function version"
+        );
+    }
 }
