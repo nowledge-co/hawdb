@@ -172,16 +172,14 @@ pub(super) fn stem(buf: &mut SnowballBuf) {
         return;
     }
     // Note: handle `ações`/`ação` before sentinel conversion so `ã` matches
-    // cleanly, then apply nasal sentinel for R1/R2/RV.
-    let mut work = buf.as_slice().to_vec();
-    for ch in &mut work {
+    // cleanly, then apply nasal sentinel for R1/R2/RV in place.
+    for ch in buf.as_mut_slice() {
         if *ch == 'ã' {
             *ch = 'Ã';
         } else if *ch == 'õ' {
             *ch = 'Õ';
         }
     }
-    buf.replace_all_chars(work);
     let r1 = buf.find_r1(is_vowel);
     let r2 = buf.find_r2(r1, is_vowel);
     let rv = buf.find_rv_romance(is_vowel);
@@ -204,4 +202,96 @@ pub(super) fn stem(buf: &mut SnowballBuf) {
         step4(buf, rv);
     }
     step5(buf, rv);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::text_analysis::{stem_lowercased_word, stem_raw_word, SearchLanguage};
+
+    #[test]
+    fn portuguese_stem_reuses_buffer_and_preserves_nasal_semantics() {
+        fn legacy_stem(buf: &mut SnowballBuf) {
+            if buf.len() <= 2 {
+                return;
+            }
+            let mut work = buf.as_slice().to_vec();
+            for ch in &mut work {
+                if *ch == 'ã' {
+                    *ch = 'Ã';
+                } else if *ch == 'õ' {
+                    *ch = 'Õ';
+                }
+            }
+            buf.replace_all_chars(work);
+            let r1 = buf.find_r1(is_vowel);
+            let r2 = buf.find_r2(r1, is_vowel);
+            let rv = buf.find_rv_romance(is_vowel);
+            for ch in buf.as_mut_slice() {
+                *ch = match *ch {
+                    'Ã' => 'ã',
+                    'Õ' => 'õ',
+                    other => other,
+                };
+            }
+            let modified_s1 = step1(buf, r1, r2);
+            let modified_s2 = if !modified_s1 { step2(buf, rv) } else { false };
+            if modified_s1 || modified_s2 {
+                step3(buf, rv);
+            } else {
+                step4(buf, rv);
+            }
+            step5(buf, rv);
+        }
+
+        let long_nasal = format!("{}ações", "falando".repeat(5)); // 40 chars (> 32)
+        for input in [
+            "a",
+            "o",
+            "as",
+            "ão",
+            "falou",
+            "falando",
+            "falarem",
+            "notables",
+            "ação",
+            "ações",
+            "coração",
+            "corações",
+            "nação",
+            "nações",
+            "põe",
+            "botões",
+            "informação",
+            "informações",
+            long_nasal.as_str(),
+        ] {
+            let mut got_buf = SnowballBuf::from_lowercased(input);
+            let original_ptr = got_buf.as_slice().as_ptr();
+            stem(&mut got_buf);
+            assert_eq!(
+                got_buf.as_slice().as_ptr(),
+                original_ptr,
+                "unexpected backing-buffer reallocation for input={input:?}"
+            );
+
+            let mut expected_buf = SnowballBuf::from_lowercased(input);
+            legacy_stem(&mut expected_buf);
+            assert_eq!(
+                got_buf.as_slice(),
+                expected_buf.as_slice(),
+                "stem mismatch for input={input:?}"
+            );
+
+            let via_api = stem_lowercased_word(SearchLanguage::Portuguese, input);
+            let mut folded_len = 0usize;
+            for ch in input.chars() {
+                crate::text_analysis::fold_lowercased_char_into(ch, &mut |f| {
+                    folded_len += f.len_utf8();
+                });
+            }
+            let via_raw = stem_raw_word(SearchLanguage::Portuguese, input, folded_len);
+            assert_eq!(via_raw, via_api, "raw parity input={input:?}");
+        }
+    }
 }
