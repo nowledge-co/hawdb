@@ -70,7 +70,7 @@ pub(super) fn keys(
     }
     let root = primary_key(select, child, parameters)?;
     let root = if matches!(root, VersionKey::Database) {
-        indexed::prefix_key(select, child, parameters)?.unwrap_or(root)
+        indexed::prefix_key(select, child, parameters, state)?.unwrap_or(root)
     } else {
         root
     };

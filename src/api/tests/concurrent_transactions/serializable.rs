@@ -2142,3 +2142,153 @@ fn serializable_composite_insert_distinguishes_unique_constraints() {
         }
     }
 }
+
+const OLDEST: &str = "SELECT o FROM pending_orders WHERE w=$1 AND d=$2 ORDER BY o LIMIT 1";
+
+fn pending_orders() -> ConcurrentDatabase {
+    let mut db = fixture();
+    db.query_sql("CREATE TABLE pending_orders (w BIGINT, d BIGINT, o BIGINT, amount BIGINT, PRIMARY KEY(w,d,o))").unwrap();
+    db.query_sql("INSERT INTO pending_orders VALUES (1,1,10,100),(1,1,20,200),(1,3,30,300)")
+        .unwrap();
+    ConcurrentDatabase::new(db)
+}
+
+#[test]
+fn serializable_first_key_protects_an_inclusive_gap() {
+    for (district, write, conflict) in [
+        (1, "INSERT INTO pending_orders VALUES (1,1,11,0)", false),
+        (1, "INSERT INTO pending_orders VALUES (1,1,9,0)", true),
+        (
+            1,
+            "DELETE FROM pending_orders WHERE w=1 AND d=1 AND o=20",
+            false,
+        ),
+        (
+            1,
+            "DELETE FROM pending_orders WHERE w=1 AND d=1 AND o=10",
+            true,
+        ),
+        (
+            1,
+            "UPDATE pending_orders SET amount=1 WHERE w=1 AND d=1 AND o=10",
+            false,
+        ),
+        (1, "INSERT INTO pending_orders VALUES (1,2,1,0)", false),
+        (2, "INSERT INTO pending_orders VALUES (1,2,99,0)", true),
+        (2, "INSERT INTO pending_orders VALUES (1,3,1,0)", false),
+    ] {
+        let db = pending_orders();
+        let mut tx = db
+            .begin_transaction(options(crate::ConcurrentTransactionMode::Optimistic))
+            .unwrap();
+        let rows = tx
+            .query_sql_with_params(OLDEST, &[Value::Int(1), Value::Int(district)])
+            .unwrap()
+            .rows;
+        if district == 1 {
+            assert_eq!(rows[0]["o"], Value::Int(10));
+        } else {
+            assert!(rows.is_empty());
+        }
+        assert_eq!(
+            tx.read_dependency_usage()
+                .unwrap()
+                .relational_index_prefixes,
+            1
+        );
+        stage_output(&mut tx);
+        update_input(&db, write, &[]);
+        let result = tx.commit();
+        if conflict {
+            assert!(
+                result.unwrap_err().is_retryable_transaction_conflict(),
+                "{write}"
+            );
+        } else {
+            result.unwrap();
+        }
+        assert_eq!(
+            db.query_sql("SELECT value FROM outputs")
+                .unwrap()
+                .rows
+                .is_empty(),
+            conflict
+        );
+    }
+}
+
+#[test]
+fn serializable_first_key_uses_private_rows_and_retains_prior_reads() {
+    let db = pending_orders();
+    let mut tx = db
+        .begin_transaction(options(crate::ConcurrentTransactionMode::Optimistic))
+        .unwrap();
+    let params = [Value::Int(1), Value::Int(1)];
+    assert_eq!(
+        tx.query_sql_with_params(OLDEST, &params).unwrap().rows[0]["o"],
+        Value::Int(10)
+    );
+    tx.query_sql("DELETE FROM pending_orders WHERE w=1 AND d=1 AND o=10")
+        .unwrap();
+    assert_eq!(
+        tx.query_sql_with_params(OLDEST, &params).unwrap().rows[0]["o"],
+        Value::Int(20)
+    );
+    assert_eq!(
+        tx.read_dependency_usage()
+            .unwrap()
+            .relational_index_prefixes,
+        2
+    );
+    update_input(&db, "INSERT INTO pending_orders VALUES (1,1,15,0)", &[]);
+    assert!(tx.commit().unwrap_err().is_retryable_transaction_conflict());
+    assert_eq!(
+        db.query_sql_with_params(OLDEST, &params).unwrap().rows[0]["o"],
+        Value::Int(10)
+    );
+}
+
+#[test]
+fn serializable_first_key_rejects_gap_aba_and_keeps_broader_shapes() {
+    let db = pending_orders();
+    let mut tx = db
+        .begin_transaction(options(crate::ConcurrentTransactionMode::Optimistic))
+        .unwrap();
+    tx.query_sql_with_params(OLDEST, &[Value::Int(1), Value::Int(1)])
+        .unwrap();
+    stage_output(&mut tx);
+    update_input(
+        &db,
+        "INSERT INTO pending_orders VALUES (1,1,$1,0)",
+        &[Value::Int(i64::MIN)],
+    );
+    update_input(
+        &db,
+        "DELETE FROM pending_orders WHERE w=1 AND d=1 AND o=$1",
+        &[Value::Int(i64::MIN)],
+    );
+    assert!(tx.commit().unwrap_err().is_retryable_transaction_conflict());
+
+    for query in [
+        "SELECT o FROM pending_orders WHERE w=1 AND d=1 ORDER BY o DESC LIMIT 1",
+        "SELECT o FROM pending_orders WHERE w=1 AND d=1 ORDER BY o LIMIT 2",
+        "SELECT o FROM pending_orders WHERE w=1 AND d=1 ORDER BY o LIMIT 1 OFFSET 1",
+        "SELECT o FROM pending_orders WHERE w=1 AND d=1 AND amount=0 ORDER BY o LIMIT 1",
+        "SELECT o FROM pending_orders WHERE w=1 AND d=1 AND o>10 ORDER BY o LIMIT 1",
+        "SELECT o FROM pending_orders WHERE w=1 ORDER BY o LIMIT 1",
+        "SELECT o FROM pending_orders WHERE w=1 AND d=1 ORDER BY amount LIMIT 1",
+        "SELECT amount FROM pending_orders WHERE w=1 AND d=1 ORDER BY o LIMIT 1",
+    ] {
+        let db = pending_orders();
+        let mut tx = db
+            .begin_transaction(options(crate::ConcurrentTransactionMode::Optimistic))
+            .unwrap();
+        tx.query_sql(query).unwrap();
+        stage_output(&mut tx);
+        update_input(&db, "INSERT INTO pending_orders VALUES (1,1,15,0)", &[]);
+        assert!(
+            tx.commit().unwrap_err().is_retryable_transaction_conflict(),
+            "{query}"
+        );
+    }
+}

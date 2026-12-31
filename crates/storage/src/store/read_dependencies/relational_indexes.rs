@@ -11,6 +11,62 @@ use crate::version::{
     relational_index_prefix_read_key, relational_index_prefix_read_key_bytes, PrimaryPrefixScope,
 };
 
+impl GraphStore {
+    // Membership is the cheap common-case check. When it changes, only a
+    // mutation at or before the selected key can change the ordered result.
+    // The outer validator still checks schema, database and summary barriers.
+    pub(super) fn validate_first_key(
+        &self,
+        epoch: u64,
+        table: &str,
+        prefix: &crate::relational::RelationalKey,
+        first: i64,
+        remaining: &mut usize,
+    ) -> std::result::Result<(), GraphReadDependencyError> {
+        let membership = VersionKey::ReadRelationalPrimaryPrefix {
+            table: table.to_owned(),
+            prefix: prefix.clone(),
+            scope: PrimaryPrefixScope::Membership,
+        };
+        let Some(stamp) = self
+            .version_index
+            .stamp(&membership)
+            .filter(|s| s.commit_epoch > epoch)
+        else {
+            return Ok(());
+        };
+        let changed = || {
+            GraphReadDependencyError::Conflict(VersionConflict {
+                key: membership,
+                committed_epoch: stamp.commit_epoch,
+            })
+        };
+        if self.version_index.history_reclaimed_after(epoch) || *remaining == 0 {
+            return Err(changed());
+        }
+        let table: Arc<str> = Arc::from(table);
+        let lower = VersionKey::RelationalRow {
+            table: Arc::clone(&table),
+            primary_key: prefix.clone(),
+        };
+        let mut end = prefix.clone();
+        end.0.push(RelationalValue::BigInt(first));
+        let upper = VersionKey::RelationalRow {
+            table,
+            primary_key: end,
+        };
+        // Include tombstones, even if the prefix looks unchanged after ABA.
+        // Exhaustion restores the original whole-prefix conflict.
+        for (_, row) in self.version_index.stamps_in_range(&lower, &upper) {
+            if *remaining == 0 || row.commit_epoch > epoch {
+                return Err(changed());
+            }
+            *remaining -= 1;
+        }
+        Ok(())
+    }
+}
+
 const MAX_WORK: usize = 65536;
 const MAX_METADATA_BYTES: usize = 64 * 1024;
 
@@ -276,6 +332,43 @@ mod tests {
         RelationalRow, RelationalScalarType, RelationalTableSchema, RelationalTransaction,
         RelationalWrite,
     };
+    #[test]
+    fn first_key_bounds_share_work_and_fall_back_on_exhaustion() {
+        let mut store = GraphStore::default();
+        let prefix = RelationalKey(vec![RelationalValue::BigInt(1)]);
+        let row = |suffix| VersionKey::RelationalRow {
+            table: Arc::from("orders"),
+            primary_key: RelationalKey(vec![
+                RelationalValue::BigInt(1),
+                RelationalValue::BigInt(suffix),
+            ]),
+        };
+        let mut stamps = VersionWriteSet::default();
+        stamps.record_tombstone(row(3)).unwrap();
+        stamps.record_live(row(8)).unwrap();
+        store.version_index = store.version_index.stage(&stamps, 1).unwrap();
+        let mut appended = VersionWriteSet::default();
+        appended.record_live(row(10)).unwrap();
+        appended
+            .record_live(VersionKey::ReadRelationalPrimaryPrefix {
+                table: "orders".into(),
+                prefix: prefix.clone(),
+                scope: PrimaryPrefixScope::Membership,
+            })
+            .unwrap();
+        store.version_index = store.version_index.stage(&appended, 2).unwrap();
+        let mut remaining = 3;
+        store
+            .validate_first_key(1, "orders", &prefix, 8, &mut remaining)
+            .unwrap();
+        assert_eq!(remaining, 1);
+        assert!(matches!(
+            store.validate_first_key(1, "orders", &prefix, 8, &mut remaining),
+            Err(GraphReadDependencyError::Conflict(_))
+        ));
+        assert_eq!(remaining, 0);
+    }
+
     #[test]
     fn repeated_primary_prefixes_share_budget_and_exhaustion_is_reported() {
         let before = RelationalState::default();
