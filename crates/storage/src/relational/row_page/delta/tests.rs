@@ -859,6 +859,27 @@ fn published_run_seeks_reuse_validation_and_check_adjacent_entries() {
         assert_eq!(present_text(value.as_ref().unwrap()), Some("payload"));
         assert!(report.entries_visited <= 9);
     }
+    for (lower, expected) in [
+        (Bound::Included(key(115)), 115),
+        (Bound::Excluded(key(115)), 116),
+    ] {
+        let (mut sources, _) = reader
+            .range_sources(
+                "documents",
+                lower.as_ref(),
+                Bound::Included(&key(118)),
+                &[0],
+                false,
+                1,
+            )
+            .unwrap();
+        let source = &mut sources[0];
+        for id in expected..=118 {
+            assert_eq!(source.next().unwrap().unwrap().0, key(id));
+        }
+        assert!(source.next().unwrap().is_none());
+        assert!(source.next().unwrap().is_none());
+    }
     let run = directory.join(relational_row_delta_run_file(1, 1, 0));
     flip_byte(&run, fs::metadata(&run).unwrap().len() - 1);
     assert!(matches!(

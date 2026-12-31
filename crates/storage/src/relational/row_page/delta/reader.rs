@@ -461,6 +461,16 @@ impl RelationalRowDeltaReader {
                 upper: encoded_upper.clone(),
                 requested_fields: Arc::clone(&requested_fields),
                 binds_overlay_overflow,
+                // Only skip the prefix of a fully validated immutable run.
+                // Cold and full scans still exercise complete digest checks.
+                seek_from: self
+                    .seeks
+                    .get(run.ordinal as usize)
+                    .filter(|slot| slot.load(Ordering::Acquire) != 0)
+                    .filter(|_| {
+                        table_ordinal > run.lower_bound.table_ordinal || encoded_lower.is_some()
+                    })
+                    .map(|_| 0),
                 exhausted: false,
             });
         }
@@ -1665,6 +1675,7 @@ pub(in crate::relational::row_page) struct RelationalRowDeltaRunRangeCursor<'a> 
     upper: Option<(Arc<[u8]>, bool)>,
     requested_fields: Arc<[usize]>,
     binds_overlay_overflow: bool,
+    seek_from: Option<u32>,
     exhausted: bool,
 }
 
@@ -1688,6 +1699,41 @@ impl RelationalRowDeltaRunRangeCursor<'_> {
         result
     }
 
+    fn next_in_range(
+        &mut self,
+    ) -> Result<Option<EncodedRowDeltaRunEntry>, RelationalRowDeltaError> {
+        let Some(next) = &mut self.seek_from else {
+            return self.run.next_encoded_entry();
+        };
+        let file = self.run.file.open()?;
+        if !self.run.initialized {
+            self.run.read_header(&file)?;
+            let mut hi = self.run.run.entry_count;
+            while *next < hi {
+                let mid = *next + (hi - *next) / 2;
+                let entry = self.run.read_bound_entry(mid, None, false, &file)?;
+                let before = entry.table_ordinal < self.table_ordinal
+                    || (entry.table_ordinal == self.table_ordinal
+                        && self.lower.as_ref().is_some_and(|(bound, inclusive)| {
+                            let key = entry.encoded_primary_key.as_slice();
+                            key < bound.as_ref() || (!inclusive && key == bound.as_ref())
+                        }));
+                if before {
+                    *next = mid + 1;
+                } else {
+                    hi = mid;
+                }
+            }
+            self.run.initialized = true;
+        }
+        if *next == self.run.run.entry_count {
+            return Ok(None);
+        }
+        let entry = self.run.read_bound_entry(*next, None, false, &file)?;
+        *next += 1;
+        Ok(Some(entry))
+    }
+
     fn next_inner(
         &mut self,
     ) -> Result<
@@ -1697,7 +1743,7 @@ impl RelationalRowDeltaRunRangeCursor<'_> {
         if self.exhausted {
             return Ok(None);
         }
-        while let Some(entry) = self.run.next_encoded_entry()? {
+        while let Some(entry) = self.next_in_range()? {
             match entry.table_ordinal.cmp(&self.table_ordinal) {
                 std::cmp::Ordering::Less => continue,
                 std::cmp::Ordering::Greater => {
