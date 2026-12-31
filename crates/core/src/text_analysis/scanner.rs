@@ -16,6 +16,14 @@ use std::ops::Range;
 
 pub const MAX_TOKEN_BYTES: usize = 128;
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum OversizedTail {
+    #[default]
+    Other,
+    IndicScript,
+    IndicJoiner,
+}
+
 /// SQL and language projections share this scanner. Offsets refer to the
 /// original UTF-8 field, even when folding changes the encoded length.
 pub struct TokenScanner {
@@ -26,6 +34,7 @@ pub struct TokenScanner {
     word: String,
     stem: String,
     oversized: bool,
+    oversized_tail: OversizedTail,
     start: usize,
     offset: usize,
     previous: Option<(usize, usize, char)>,
@@ -49,6 +58,7 @@ impl TokenScanner {
             word: String::new(),
             stem: String::new(),
             oversized: false,
+            oversized_tail: OversizedTail::Other,
             start: 0,
             offset: 0,
             previous: None,
@@ -85,6 +95,7 @@ impl TokenScanner {
         emit: &mut impl FnMut(Range<usize>, &str) -> Result<(), E>,
     ) -> Result<(), E> {
         self.oversized = false;
+        self.oversized_tail = OversizedTail::Other;
         if !self.word.is_empty() {
             let token = if let Some(language) = self.language {
                 self.stem.clear();
@@ -180,6 +191,20 @@ impl TokenScanner {
         }
     }
 
+    fn mark_oversized_if_needed(&mut self) {
+        // Allow decomposed / legacy-chillu input before normalization, then enforce
+        // the same final byte limit. Never index a truncated prefix.
+        if self.word.len() > self.raw_word_cap() {
+            self.oversized_tail = match self.word.chars().next_back() {
+                Some(prev) if is_indic_joiner(prev) => OversizedTail::IndicJoiner,
+                Some(prev) if is_indic_script_char(prev) => OversizedTail::IndicScript,
+                _ => OversizedTail::Other,
+            };
+            self.word.clear();
+            self.oversized = true;
+        }
+    }
+
     fn push_word_char(&mut self, ch: char) {
         if !self.oversized {
             if self.word.is_empty() {
@@ -190,12 +215,13 @@ impl TokenScanner {
             } else {
                 self.word.extend(ch.to_lowercase());
             }
-        }
-        // Allow decomposed / legacy-chillu input before normalization, then enforce
-        // the same final byte limit. Never index a truncated prefix.
-        if self.word.len() > self.raw_word_cap() {
-            self.word.clear();
-            self.oversized = true;
+            self.mark_oversized_if_needed();
+        } else {
+            self.oversized_tail = if is_indic_script_char(ch) {
+                OversizedTail::IndicScript
+            } else {
+                OversizedTail::Other
+            };
         }
     }
 
@@ -435,9 +461,11 @@ impl TokenScanner {
             // Never let a trailing Indic joiner glue a following non-Indic word.
             // The trailing joiner stays inside the emitted UTF-8 source span
             // (so chillu spans like `"അവന\u{0D4D}\u{200D}foo"` stay intact)
-            // and is stripped during canonicalization.
+            // and is stripped during canonicalization. Preserve the same
+            // boundary while discarding an oversized Indic word.
             if is_indic
-                && self.word.ends_with(['\u{200C}', '\u{200D}'])
+                && (self.word.ends_with(['\u{200C}', '\u{200D}'])
+                    || (self.oversized && self.oversized_tail == OversizedTail::IndicJoiner))
                 && !is_indic_script_char(ch)
                 && !is_indic_joiner(ch)
             {
@@ -451,18 +479,34 @@ impl TokenScanner {
                 // Joiners are only pushed after an Indic script char, so
                 // accepting a mark after either keeps joiner-split vowel signs
                 // and virama sequences intact (e.g. `ஶ\u{200C}்\u{200D}ர\u{200C}ீ`).
-                if !self.oversized
-                    && self
-                        .word
-                        .chars()
-                        .next_back()
-                        .is_some_and(|prev| is_indic_script_char(prev) || is_indic_joiner(prev))
+                if self.oversized {
+                    if matches!(
+                        self.oversized_tail,
+                        OversizedTail::IndicScript | OversizedTail::IndicJoiner
+                    ) {
+                        self.oversized_tail = OversizedTail::IndicScript;
+                    }
+                } else if self
+                    .word
+                    .chars()
+                    .next_back()
+                    .is_some_and(|prev| is_indic_script_char(prev) || is_indic_joiner(prev))
                 {
                     self.word.push(ch);
                 }
             } else if is_indic && is_indic_joiner(ch) {
                 if self.oversized {
-                    // Stay in discard state across intra-word joiners until a real boundary.
+                    if matches!(
+                        self.oversized_tail,
+                        OversizedTail::IndicScript | OversizedTail::IndicJoiner
+                    ) {
+                        // Stay in discard state across intra-word joiners while
+                        // remembering the trailing joiner so a following non-Indic
+                        // word still splits cleanly.
+                        self.oversized_tail = OversizedTail::IndicJoiner;
+                    } else {
+                        self.flush_word(emit)?;
+                    }
                 } else if self
                     .word
                     .chars()
@@ -478,12 +522,7 @@ impl TokenScanner {
             } else {
                 self.flush_word(emit)?;
             }
-            // Allow decomposed / legacy-chillu input before normalization, then enforce
-            // the same final byte limit. Never index a truncated prefix.
-            if self.word.len() > self.raw_word_cap() {
-                self.word.clear();
-                self.oversized = true;
-            }
+            self.mark_oversized_if_needed();
         }
         self.offset = end;
         Ok(())
@@ -1073,6 +1112,61 @@ mod tests {
                     over.len()
                 );
             }
+        }
+
+        // Oversized Indic prefix ending in ZWJ/ZWNJ followed directly by a
+        // Latin word (no intervening space) drops the oversized prefix while
+        // preserving the trailing Latin word and its exact UTF-8 span in both
+        // document and query modes.
+        let legacy_42 = "ന\u{0D4D}\u{200D}".repeat(42);
+        let legacy_42_foo = format!("{legacy_42}foo");
+        for query in [false, true] {
+            assert_eq!(
+                scan_spans(&legacy_42_foo, query),
+                vec![
+                    (0..legacy_42.len(), "ൻ".repeat(42)),
+                    (legacy_42.len()..legacy_42_foo.len(), "foo".to_owned()),
+                ],
+                "legacy_42+foo query={query}"
+            );
+        }
+        let legacy_44 = "ന\u{0D4D}\u{200D}".repeat(44);
+        let atomic_130_zwj = format!("{}\u{200D}", "ൻ".repeat(130));
+        for prefix in [
+            legacy_43.as_str(),
+            legacy_44.as_str(),
+            legacy_45.as_str(),
+            oversized_with_consecutive_joiners.as_str(),
+            atomic_130_zwj.as_str(),
+        ] {
+            let text = format!("{prefix}foo");
+            let expected_span = prefix.len()..text.len();
+            for query in [false, true] {
+                assert_eq!(
+                    scan_spans(&text, query),
+                    vec![(expected_span.clone(), "foo".to_owned())],
+                    "oversized+joiner+foo prefix_len={} query={query}",
+                    prefix.len()
+                );
+            }
+        }
+        let tamil_over_zwnj = format!("{}\u{200C}", "தமிழ்நாடு".repeat(20));
+        let tamil_over_zwnj_bar = format!("{tamil_over_zwnj}bar");
+        for query in [false, true] {
+            let mut out = Vec::new();
+            let Ok(()) = TokenScanner::new(Some(SearchLanguage::Tamil), true, query)
+                .scan::<std::convert::Infallible>(&tamil_over_zwnj_bar, |span, tok| {
+                out.push((span, tok.to_owned()));
+                Ok(())
+            });
+            assert_eq!(
+                out,
+                vec![(
+                    tamil_over_zwnj.len()..tamil_over_zwnj_bar.len(),
+                    "bar".to_owned()
+                )],
+                "tamil oversized+zwnj+bar query={query}"
+            );
         }
 
         // Char-by-char push() parity with exact original UTF-8 spans.
