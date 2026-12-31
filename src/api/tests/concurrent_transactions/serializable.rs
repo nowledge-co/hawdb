@@ -1925,3 +1925,220 @@ fn serializable_primary_prefix_keeps_every_constrained_component() {
         }
     }
 }
+
+fn order_writer(
+    sql: &str,
+    params: &[Value],
+) -> (ConcurrentDatabase, crate::ConcurrentDatabaseTransaction) {
+    let mut db = fixture();
+    db.query_sql("CREATE TABLE lines (w BIGINT, d BIGINT, o BIGINT, n BIGINT, amount BIGINT, PRIMARY KEY(w,d,o,n))").unwrap();
+    db.query_sql("INSERT INTO lines VALUES (1,2,3,1,10),(1,2,4,1,20)")
+        .unwrap();
+    let db = ConcurrentDatabase::new(db);
+    let mut tx = db
+        .begin_transaction(options(crate::ConcurrentTransactionMode::Optimistic))
+        .unwrap();
+    tx.query_sql_with_params(sql, params).unwrap();
+    (db, tx)
+}
+
+#[test]
+fn serializable_prefix_mutations_protect_matching_rows_and_gaps() {
+    let sql = "UPDATE lines SET amount=11 WHERE d=$2 AND o=$3 AND w=$1 AND amount=10";
+    for (order, concurrent, conflict) in [
+        (3, "INSERT INTO lines VALUES (1,2,4,2,30)", false),
+        (
+            3,
+            "UPDATE lines SET amount=22 WHERE w=1 AND d=2 AND o=4 AND n=1",
+            false,
+        ),
+        (3, "INSERT INTO lines VALUES (1,2,3,2,10)", true),
+        (3, "UPDATE lines SET amount=22 WHERE o=3", true),
+        (3, "UPDATE lines SET o=3, n=2 WHERE o=4", true),
+        (5, "INSERT INTO lines VALUES (1,2,5,1,10)", true),
+        (4, "UPDATE lines SET amount=10 WHERE o=4", true),
+    ] {
+        let (db, mut tx) = order_writer(sql, &[Value::Int(1), Value::Int(2), Value::Int(order)]);
+        let usage = tx.read_dependency_usage().unwrap();
+        assert_eq!(usage.relational_index_prefixes, 1);
+        assert_eq!(usage.relational_table_domains, 0);
+        stage_output(&mut tx);
+        update_input(&db, concurrent, &[]);
+        let result = tx.commit();
+        if conflict {
+            assert!(
+                result.unwrap_err().is_retryable_transaction_conflict(),
+                "{sql}: {concurrent}"
+            );
+        } else {
+            result.unwrap();
+            let rows = db
+                .query_sql("SELECT amount FROM lines WHERE o=3")
+                .unwrap()
+                .rows;
+            assert_eq!(rows[0]["amount"], Value::Int(11));
+        }
+        assert_eq!(
+            db.query_sql("SELECT value FROM outputs")
+                .unwrap()
+                .rows
+                .is_empty(),
+            conflict
+        );
+    }
+}
+
+#[test]
+fn serializable_composite_insert_guards_only_its_absent_key() {
+    for sql in [
+        "INSERT INTO lines VALUES (1,2,$1,2,30)",
+        "INSERT INTO lines (amount,n,o,d,w) VALUES (30,2,$1,2,1)",
+    ] {
+        for (concurrent, conflict) in [
+            ("INSERT INTO lines VALUES (1,2,3,3,40)", false),
+            ("INSERT INTO lines VALUES (1,2,3,2,40)", true),
+        ] {
+            let (db, tx) = order_writer(sql, &[Value::Int(3)]);
+            let usage = tx.read_dependency_usage().unwrap();
+            assert_eq!(usage.exact_relational_rows, 1);
+            assert_eq!(usage.relational_table_domains, 0);
+            update_input(&db, concurrent, &[]);
+            let result = tx.commit();
+            if conflict {
+                assert!(result.unwrap_err().is_retryable_transaction_conflict());
+            } else {
+                result.unwrap();
+            }
+            let rows = db
+                .query_sql("SELECT amount FROM lines WHERE o=3 AND n=2")
+                .unwrap()
+                .rows;
+            assert_eq!(
+                rows[0]["amount"],
+                Value::Int(if conflict { 40 } else { 30 })
+            );
+        }
+    }
+}
+
+#[test]
+fn serializable_unbounded_composite_mutations_keep_table_scope() {
+    for sql in [
+        "UPDATE lines SET o=9 WHERE w=1 AND o=3",
+        "UPDATE lines SET amount=12 WHERE d=2",
+        "DELETE FROM lines WHERE w=2 OR o=9",
+        "INSERT INTO lines VALUES (1,2,5,1,10),(1,2,6,1,20)",
+    ] {
+        let (_, tx) = order_writer(sql, &[]);
+        assert_eq!(
+            tx.read_dependency_usage().unwrap().relational_table_domains,
+            1,
+            "{sql}"
+        );
+    }
+}
+
+// Use ordinary snapshot isolation so serializable read validation cannot
+// mask a missing write intent or a skipped history check.
+#[test]
+fn optimistic_prefix_updates_validate_tombstones_and_publish_row_intents() {
+    let mut initial = fixture();
+    initial
+        .query_sql("CREATE TABLE parts (p BIGINT, n BIGINT, amount BIGINT, PRIMARY KEY(p,n))")
+        .unwrap();
+    initial
+        .query_sql("INSERT INTO parts VALUES (1,1,0),(1,2,0),(2,1,0)")
+        .unwrap();
+    let db = ConcurrentDatabase::new(initial);
+    let start = || {
+        db.begin_transaction(ConcurrentTransactionOptions::optimistic())
+            .unwrap()
+    };
+    let prefix = "UPDATE parts SET amount=1 WHERE p=1";
+    let mut first = start();
+    let mut stale = start();
+    first.query_sql(prefix).unwrap();
+    stale
+        .query_sql("UPDATE parts SET amount=2 WHERE p=1 AND n=2")
+        .unwrap();
+    update_input(&db, "UPDATE parts SET amount=3 WHERE p=2 AND n=1", &[]);
+    first.commit().unwrap();
+    assert!(stale
+        .commit()
+        .unwrap_err()
+        .is_retryable_transaction_conflict());
+    for n in [i64::MIN, i64::MAX] {
+        let mut tx = start();
+        tx.query_sql(prefix).unwrap();
+        update_input(&db, "INSERT INTO parts VALUES (1,$1,0)", &[Value::Int(n)]);
+        update_input(
+            &db,
+            "DELETE FROM parts WHERE p=1 AND n=$1",
+            &[Value::Int(n)],
+        );
+        assert!(tx.commit().unwrap_err().is_retryable_transaction_conflict());
+    }
+    let mut tx = start();
+    tx.query_sql(prefix).unwrap();
+    update_input(&db, "DELETE FROM parts WHERE p=1 AND n=1", &[]);
+    assert!(tx.commit().unwrap_err().is_retryable_transaction_conflict());
+}
+
+#[test]
+fn optimistic_prefix_update_budget_never_admits_a_partial_range() {
+    let mut initial = fixture();
+    initial
+        .query_sql("CREATE TABLE parts (p BIGINT, n BIGINT, amount BIGINT, PRIMARY KEY(p,n))")
+        .unwrap();
+    for batch in 0..11 {
+        let rows = (0..100)
+            .map(|n| format!("(1,{},0)", batch * 100 + n))
+            .collect::<Vec<_>>()
+            .join(",");
+        initial
+            .query_sql(&format!("INSERT INTO parts VALUES {rows}"))
+            .unwrap();
+    }
+    let db = ConcurrentDatabase::new(initial);
+    let mut tx = db
+        .begin_transaction(ConcurrentTransactionOptions::optimistic())
+        .unwrap();
+    tx.query_sql("UPDATE parts SET amount=1 WHERE p=1").unwrap();
+    update_input(&db, "INSERT INTO parts VALUES (2,1,0)", &[]);
+    assert!(tx.commit().unwrap_err().is_retryable_transaction_conflict());
+    assert_eq!(
+        db.query_sql("SELECT amount FROM parts WHERE p=1 AND n=1099")
+            .unwrap()
+            .rows[0]["amount"],
+        Value::Int(0)
+    );
+}
+
+#[test]
+fn serializable_composite_insert_distinguishes_unique_constraints() {
+    for (index, exact) in [
+        ("CREATE INDEX by_amount ON parts(amount)", true),
+        ("CREATE UNIQUE INDEX by_amount ON parts(amount)", false),
+    ] {
+        let mut initial = fixture();
+        initial
+            .query_sql("CREATE TABLE parts (p BIGINT, n BIGINT, amount BIGINT, PRIMARY KEY(p,n))")
+            .unwrap();
+        initial.query_sql(index).unwrap();
+        let db = ConcurrentDatabase::new(initial);
+        let mut tx = db
+            .begin_transaction(options(crate::ConcurrentTransactionMode::Optimistic))
+            .unwrap();
+        tx.query_sql("INSERT INTO parts VALUES (1,1,10)").unwrap();
+        let usage = tx.read_dependency_usage().unwrap();
+        assert_eq!(usage.exact_relational_rows, usize::from(exact));
+        assert_eq!(usage.relational_table_domains, usize::from(!exact));
+        update_input(&db, "INSERT INTO parts VALUES (2,1,20)", &[]);
+        let result = tx.commit();
+        if exact {
+            result.unwrap();
+        } else {
+            assert!(result.unwrap_err().is_retryable_transaction_conflict());
+        }
+    }
+}

@@ -133,3 +133,32 @@ Use a separate gate for independent workloads only when they do not need
 mutual exclusion. A protected attempt can delay unrelated writers sharing
 the gate. Bound both admission and retries, and bound execution separately.
 Existing database entry points do not implicitly queue.
+
+## Composite primary-key mutations
+
+A serializable plain single-row INSERT can track the absence of its full
+composite BIGINT key. This includes reordered column lists and ordinary
+non-unique secondary indexes. The row must supply all columns with scalar
+literals or parameters. Conflict handlers, defaults, additional uniqueness
+or foreign-key constraints and multi-row statements retain table scope.
+Distinct inserted keys consume distinct entries in the transaction's
+read-dependency budget.
+
+A payload UPDATE with necessary leading equalities under AND can depend
+on the matching primary-key prefix. This includes rows currently rejected
+by residual filters and empty ranges. For example, with a primary key of
+`(warehouse, district, order_id, line)`, updating all lines of one order
+can commit alongside an insert into another order.
+
+Optimistic write validation independently checks that the primary key and
+constraint keys are preserved. The bounded path covers resident tables
+with two to four BIGINT primary-key columns, equality on all but the last
+column and table names up to 256 bytes. Under the commit owner it checks
+retained versions across the interval, including tombstones, and records
+intents for all current candidate keys. Previous explicit intents remain
+in force. This applies under snapshot isolation too. A shared limit of
+1,024 visits per transaction counts seeks, version stamps and candidate
+rows. Insufficient history, missing resident rows, broader ranges or
+exceeding that limit preserve conservative database validation. Partial-key
+DELETE and primary-key changes keep their previous behavior. WAL encoding
+and recovery are unchanged.
