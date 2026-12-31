@@ -349,100 +349,176 @@ pub(crate) fn between(left: &Value, right: &Value, mode: BetweenMode) -> Tempora
     duration.map(Value::duration).ok_or_else(overflow)
 }
 
-fn truncate_date(date: Date, unit: &str) -> Option<Date> {
-    let year_start = |year: i32| date_from_ymd(year, 1, 1);
-    match unit {
-        "millennium" => year_start(date.year() - date.year().rem_euclid(1000)),
-        "century" => year_start(date.year() - date.year().rem_euclid(100)),
-        "decade" => year_start(date.year() - date.year().rem_euclid(10)),
-        "year" => year_start(date.year()),
-        "weekyear" => date_from_iso_week(date.to_iso_week_date().0, 1, Weekday::Monday),
-        "quarter" => date_from_ymd(date.year(), (date.month() as u32 - 1) / 3 * 3 + 1, 1),
-        "month" => date_from_ymd(date.year(), date.month() as u32, 1),
-        "week" => date.checked_sub(SignedDuration::days(i64::from(
-            date.weekday().number_days_from_monday(),
-        ))),
-        "day" => Some(date),
-        _ => None,
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TruncateDateUnit {
+    Millennium,
+    Century,
+    Decade,
+    Year,
+    WeekYear,
+    Quarter,
+    Month,
+    Week,
+    Day,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TruncateTimeUnit {
+    Hour,
+    Minute,
+    Second,
+    Millisecond,
+    Microsecond,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TruncateUnit {
+    Date(TruncateDateUnit),
+    Time(TruncateTimeUnit),
+}
+
+impl TruncateUnit {
+    fn parse(unit: &str) -> Option<Self> {
+        match unit.len() {
+            3 if unit.eq_ignore_ascii_case("day") => Some(Self::Date(TruncateDateUnit::Day)),
+            4 => {
+                if unit.eq_ignore_ascii_case("year") {
+                    Some(Self::Date(TruncateDateUnit::Year))
+                } else if unit.eq_ignore_ascii_case("week") {
+                    Some(Self::Date(TruncateDateUnit::Week))
+                } else if unit.eq_ignore_ascii_case("hour") {
+                    Some(Self::Time(TruncateTimeUnit::Hour))
+                } else {
+                    None
+                }
+            }
+            5 if unit.eq_ignore_ascii_case("month") => Some(Self::Date(TruncateDateUnit::Month)),
+            6 => {
+                if unit.eq_ignore_ascii_case("decade") {
+                    Some(Self::Date(TruncateDateUnit::Decade))
+                } else if unit.eq_ignore_ascii_case("minute") {
+                    Some(Self::Time(TruncateTimeUnit::Minute))
+                } else if unit.eq_ignore_ascii_case("second") {
+                    Some(Self::Time(TruncateTimeUnit::Second))
+                } else {
+                    None
+                }
+            }
+            7 => {
+                if unit.eq_ignore_ascii_case("century") {
+                    Some(Self::Date(TruncateDateUnit::Century))
+                } else if unit.eq_ignore_ascii_case("quarter") {
+                    Some(Self::Date(TruncateDateUnit::Quarter))
+                } else {
+                    None
+                }
+            }
+            8 if unit.eq_ignore_ascii_case("weekyear") => {
+                Some(Self::Date(TruncateDateUnit::WeekYear))
+            }
+            10 if unit.eq_ignore_ascii_case("millennium") => {
+                Some(Self::Date(TruncateDateUnit::Millennium))
+            }
+            11 => {
+                if unit.eq_ignore_ascii_case("millisecond") {
+                    Some(Self::Time(TruncateTimeUnit::Millisecond))
+                } else if unit.eq_ignore_ascii_case("microsecond") {
+                    Some(Self::Time(TruncateTimeUnit::Microsecond))
+                } else {
+                    None
+                }
+            }
+            _ => None,
+        }
     }
 }
 
-fn truncate_time(time: Time, unit: &str) -> Option<Time> {
+fn truncate_date(date: Date, unit: TruncateDateUnit) -> Option<Date> {
+    let year_start = |year: i32| date_from_ymd(year, 1, 1);
+    match unit {
+        TruncateDateUnit::Millennium => year_start(date.year() - date.year().rem_euclid(1000)),
+        TruncateDateUnit::Century => year_start(date.year() - date.year().rem_euclid(100)),
+        TruncateDateUnit::Decade => year_start(date.year() - date.year().rem_euclid(10)),
+        TruncateDateUnit::Year => year_start(date.year()),
+        TruncateDateUnit::WeekYear => {
+            date_from_iso_week(date.to_iso_week_date().0, 1, Weekday::Monday)
+        }
+        TruncateDateUnit::Quarter => {
+            date_from_ymd(date.year(), (date.month() as u32 - 1) / 3 * 3 + 1, 1)
+        }
+        TruncateDateUnit::Month => date_from_ymd(date.year(), date.month() as u32, 1),
+        TruncateDateUnit::Week => date.checked_sub(SignedDuration::days(i64::from(
+            date.weekday().number_days_from_monday(),
+        ))),
+        TruncateDateUnit::Day => Some(date),
+    }
+}
+
+fn truncate_time(time: Time, unit: TruncateTimeUnit) -> Option<Time> {
     let nanos = time.nanosecond();
     match unit {
-        "hour" => Time::from_hms(time.hour(), 0, 0).ok(),
-        "minute" => Time::from_hms(time.hour(), time.minute(), 0).ok(),
-        "second" => Time::from_hms(time.hour(), time.minute(), time.second()).ok(),
-        "millisecond" => time_from_hms_nano(
+        TruncateTimeUnit::Hour => Time::from_hms(time.hour(), 0, 0).ok(),
+        TruncateTimeUnit::Minute => Time::from_hms(time.hour(), time.minute(), 0).ok(),
+        TruncateTimeUnit::Second => Time::from_hms(time.hour(), time.minute(), time.second()).ok(),
+        TruncateTimeUnit::Millisecond => time_from_hms_nano(
             u32::from(time.hour()),
             u32::from(time.minute()),
             u32::from(time.second()),
             nanos - nanos % 1_000_000,
         ),
-        "microsecond" => time_from_hms_nano(
+        TruncateTimeUnit::Microsecond => time_from_hms_nano(
             u32::from(time.hour()),
             u32::from(time.minute()),
             u32::from(time.second()),
             nanos - nanos % 1_000,
         ),
-        _ => None,
     }
 }
-
-const DATE_UNITS: [&str; 9] = [
-    "millennium",
-    "century",
-    "decade",
-    "year",
-    "weekyear",
-    "quarter",
-    "month",
-    "week",
-    "day",
-];
-const TIME_UNITS: [&str; 5] = ["hour", "minute", "second", "millisecond", "microsecond"];
 
 /// `date.truncate(unit, value)` and its `localtime`, `localdatetime` and
 /// `datetime` siblings. Zoned results keep the input offset (UTC for local
 /// inputs).
 pub fn truncate(kind: TemporalKind, unit: &str, value: &Value) -> TemporalResult<Value> {
-    let function = format!("{}.truncate", kind.function_name());
-    let unit_lower = unit.to_ascii_lowercase();
     let Some(source) = parts(value) else {
         return Err(TemporalError::new(format!(
-            "{function}() expects a temporal instant, got {}",
+            "{}.truncate() expects a temporal instant, got {}",
+            kind.function_name(),
             kind_name(value)
         )));
     };
     if kind.has_date() && source.date.is_none() {
         return Err(TemporalError::new(format!(
-            "{function}() cannot truncate a {} value",
+            "{}.truncate() cannot truncate a {} value",
+            kind.function_name(),
             kind_name(value)
         )));
     }
-    let (date, time) = if DATE_UNITS.contains(&unit_lower.as_str()) {
-        if kind == TemporalKind::LocalTime && unit_lower != "day" {
+    let (date, time) = match TruncateUnit::parse(unit) {
+        Some(TruncateUnit::Date(unit_kind)) => {
+            if kind == TemporalKind::LocalTime && unit_kind != TruncateDateUnit::Day {
+                return Err(TemporalError::new(format!(
+                    "{}.truncate() does not support unit '{unit}'",
+                    kind.function_name()
+                )));
+            }
+            (
+                source
+                    .date
+                    .map(|date| truncate_date(date, unit_kind).ok_or_else(overflow))
+                    .transpose()?,
+                Time::MIDNIGHT,
+            )
+        }
+        Some(TruncateUnit::Time(unit_kind)) if kind.has_time() => (
+            source.date,
+            truncate_time(source.time.unwrap_or(Time::MIDNIGHT), unit_kind).ok_or_else(overflow)?,
+        ),
+        _ => {
             return Err(TemporalError::new(format!(
-                "{function}() does not support unit '{unit}'"
+                "{}.truncate() does not support unit '{unit}'",
+                kind.function_name()
             )));
         }
-        (
-            source
-                .date
-                .map(|date| truncate_date(date, &unit_lower).ok_or_else(overflow))
-                .transpose()?,
-            Time::MIDNIGHT,
-        )
-    } else if TIME_UNITS.contains(&unit_lower.as_str()) && kind.has_time() {
-        (
-            source.date,
-            truncate_time(source.time.unwrap_or(Time::MIDNIGHT), &unit_lower)
-                .ok_or_else(overflow)?,
-        )
-    } else {
-        return Err(TemporalError::new(format!(
-            "{function}() does not support unit '{unit}'"
-        )));
     };
     Ok(match kind {
         TemporalKind::Date => Value::Date(date.expect("date kinds have a date")),
@@ -459,4 +535,147 @@ pub fn truncate(kind: TemporalKind, unit: &str, value: &Value) -> TemporalResult
         .map(Value::DateTime)
         .ok_or_else(overflow)?,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn truncate_matches_units_case_insensitively_and_preserves_errors() {
+        let dt = Value::DateTime(
+            attach(
+                date_from_ymd(2026, 10, 30)
+                    .unwrap()
+                    .with_time(time_from_hms_nano(12, 34, 56, 789_654_321).unwrap()),
+                offset_from_seconds(7_200).unwrap(),
+            )
+            .unwrap(),
+        );
+        let iso_edge = Value::Date(date_from_ymd(2027, 1, 1).unwrap());
+        let local_time = Value::LocalTime(time_from_hms_nano(12, 34, 56, 789_654_321).unwrap());
+        let local_dt = Value::LocalDateTime(
+            date_from_ymd(2026, 10, 30)
+                .unwrap()
+                .with_time(time_from_hms_nano(12, 34, 56, 789_654_321).unwrap()),
+        );
+
+        let date_cases = [
+            ("MiLlEnNiUm", date_from_ymd(2000, 1, 1).unwrap()),
+            ("CENTURY", date_from_ymd(2000, 1, 1).unwrap()),
+            ("Decade", date_from_ymd(2020, 1, 1).unwrap()),
+            ("YEAR", date_from_ymd(2026, 1, 1).unwrap()),
+            ("QuArTeR", date_from_ymd(2026, 10, 1).unwrap()),
+            ("MONTH", date_from_ymd(2026, 10, 1).unwrap()),
+            ("WeEk", date_from_ymd(2026, 10, 26).unwrap()),
+            ("Day", date_from_ymd(2026, 10, 30).unwrap()),
+        ];
+        for (unit, expected) in date_cases {
+            assert_eq!(
+                truncate(TemporalKind::Date, unit, &dt).unwrap(),
+                Value::Date(expected),
+                "date.truncate({unit})"
+            );
+        }
+        assert_eq!(
+            truncate(TemporalKind::Date, "weekYear", &iso_edge).unwrap(),
+            Value::Date(date_from_ymd(2025, 12, 29).unwrap())
+        );
+
+        let time_cases = [
+            ("HOUR", time_from_hms_nano(12, 0, 0, 0).unwrap()),
+            ("MiNuTe", time_from_hms_nano(12, 34, 0, 0).unwrap()),
+            ("SECOND", time_from_hms_nano(12, 34, 56, 0).unwrap()),
+            (
+                "MilliSecond",
+                time_from_hms_nano(12, 34, 56, 789_000_000).unwrap(),
+            ),
+            (
+                "MICROSECOND",
+                time_from_hms_nano(12, 34, 56, 789_654_000).unwrap(),
+            ),
+        ];
+        for (unit, expected) in time_cases {
+            assert_eq!(
+                truncate(TemporalKind::LocalTime, unit, &dt).unwrap(),
+                Value::LocalTime(expected),
+                "localtime.truncate({unit})"
+            );
+            assert_eq!(
+                truncate(TemporalKind::LocalDateTime, unit, &local_dt).unwrap(),
+                Value::LocalDateTime(date_from_ymd(2026, 10, 30).unwrap().with_time(expected)),
+                "localdatetime.truncate({unit})"
+            );
+            assert_eq!(
+                truncate(TemporalKind::DateTime, unit, &dt).unwrap(),
+                Value::DateTime(
+                    attach(
+                        date_from_ymd(2026, 10, 30).unwrap().with_time(expected),
+                        offset_from_seconds(7_200).unwrap(),
+                    )
+                    .unwrap()
+                ),
+                "datetime.truncate({unit})"
+            );
+        }
+
+        // LocalTime allows `day` (truncating to midnight) and rejects every other date unit.
+        assert_eq!(
+            truncate(TemporalKind::LocalTime, "Day", &local_time).unwrap(),
+            Value::LocalTime(Time::MIDNIGHT)
+        );
+        for unit in [
+            "millennium",
+            "CENTURY",
+            "decade",
+            "YEAR",
+            "weekYear",
+            "quarter",
+            "month",
+            "week",
+        ] {
+            assert_eq!(
+                truncate(TemporalKind::LocalTime, unit, &local_time)
+                    .unwrap_err()
+                    .to_string(),
+                format!("localtime.truncate() does not support unit '{unit}'")
+            );
+        }
+
+        // Error message byte-for-byte parity across all 4 error branches.
+        assert_eq!(
+            truncate(TemporalKind::Date, "day", &Value::Int(1))
+                .unwrap_err()
+                .to_string(),
+            "date.truncate() expects a temporal instant, got INTEGER"
+        );
+        for (kind, name) in [
+            (TemporalKind::Date, "date"),
+            (TemporalKind::LocalDateTime, "localdatetime"),
+            (TemporalKind::DateTime, "datetime"),
+        ] {
+            assert_eq!(
+                truncate(kind, "day", &local_time).unwrap_err().to_string(),
+                format!("{name}.truncate() cannot truncate a LOCAL TIME value")
+            );
+        }
+        assert_eq!(
+            truncate(TemporalKind::Date, "HOUR", &dt)
+                .unwrap_err()
+                .to_string(),
+            "date.truncate() does not support unit 'HOUR'"
+        );
+        assert_eq!(
+            truncate(TemporalKind::DateTime, "FortNight", &dt)
+                .unwrap_err()
+                .to_string(),
+            "datetime.truncate() does not support unit 'FortNight'"
+        );
+        assert_eq!(
+            truncate(TemporalKind::Date, "yeár", &dt)
+                .unwrap_err()
+                .to_string(),
+            "date.truncate() does not support unit 'yeár'"
+        );
+    }
 }
