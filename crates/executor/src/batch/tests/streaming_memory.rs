@@ -2563,6 +2563,54 @@ fn deferred_hydration_applies_to_seed_vector_and_relationship_scans() {
         .peak_tracked_bytes;
     assert!(seed_topn_peak < 8 * 1024, "TopN peak {seed_topn_peak}");
 
+    // IC9-shaped payload fallback belongs after the bounded sort.
+    let prop = |name: &str| ProjectionExpression::Property {
+        variable: "n".into(),
+        property: name.into(),
+    };
+    let fallback = PhysicalPlan::TopNExec {
+        items: vec![SortItem {
+            key: SortKey::Column("rank".into()),
+            direction: SortDirection::Desc,
+        }],
+        offset: 1,
+        limit: 2,
+        input: Box::new(PhysicalPlan::ProjectExec {
+            items: vec![
+                Projection {
+                    name: "rank".into(),
+                    expression: prop("rank"),
+                },
+                Projection {
+                    name: "payload".into(),
+                    expression: ProjectionExpression::Coalesce(vec![
+                        prop("missing"),
+                        prop("embedding_blob"),
+                    ]),
+                },
+            ],
+            input: scan.clone(),
+        }),
+    };
+    let ann =
+        crate::plan_analysis::PlanMemoryAnnotations::analyze(&fallback, &catalog, &store, true);
+    let deferred = ann
+        .deferred_hydration(&fallback)
+        .expect("coalesced payload deferred");
+    assert_eq!(
+        deferred.nodes["n"],
+        Some(BTreeSet::from(["missing".into(), "embedding_blob".into()]))
+    );
+    store.projected_node_reads.set(0);
+    let ledger = QueryMemoryLedger::new(memory.query_memory_bytes);
+    let (rows, _) = run(&fallback, &ledger);
+    assert_eq!(rows.len(), 2);
+    assert_eq!(rows[0].values["rank"], Value::Int(4));
+    assert!(rows
+        .iter()
+        .all(|row| row.values["payload"] == Value::String(wide_blob.clone())));
+    assert_eq!(store.projected_node_reads.get(), 2);
+
     // Aliasing guard: score_column == variable declines deferred hydration.
     let aliased_seed_plan = PhysicalPlan::ProjectExec {
         items: vec![Projection {

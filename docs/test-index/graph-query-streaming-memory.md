@@ -25,3 +25,5 @@ Verifies the Phase 1 graph query streaming and memory-footprint optimizations sp
 
 - Default-feature unit tests in `hawdb-executor` (`batch::tests::streaming_memory`) and end-to-end Cypher / embedded API integration tests in `hawdb` (`api::tests::graph_query_streaming_memory`).
 - No new CI lane, profile, timeout, or Cargo feature required.
+
+The seed Top-N fixture also checks same-entity COALESCE fallback properties, offset and winner-only hydration.
