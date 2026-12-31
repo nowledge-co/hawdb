@@ -357,7 +357,9 @@ queries may refill caches during eviction.
 The graph optimizer retains a current schema snapshot and a current statistics
 snapshot. Schema and lifecycle revisions determine plan validity. Statistics
 generations affect cost and plan selection. An explicit graph statistics
-refresh invalidates graph planning state while retaining SQL templates.
+refresh drops cost-dependent plans, environments, optimizer catalog and statistics.
+It retains SQL templates, graph query identities, logical parameter bindings and
+independently validated schema, proof and index capability snapshots.
 Relational bound plans check their own schema epoch and parameter shape.
 Evicting an SQL template releases its cached bindings with it.
 

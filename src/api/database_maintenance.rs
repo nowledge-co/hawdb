@@ -1762,12 +1762,21 @@ impl Database {
 
     fn evict_planning_caches(&self, scope: PlanningEviction) -> Result<()> {
         let runtime = self.runtime.get()?;
-        runtime.optimizer_planning_cache.borrow_mut().invalidate();
-        *runtime.plan_cache.borrow_mut() = PlanCache::with_byte_limits(
+        {
+            let mut planning = runtime.optimizer_planning_cache.borrow_mut();
+            match scope {
+                PlanningEviction::GraphStatistics => planning.invalidate_statistics(),
+                PlanningEviction::All => planning.invalidate(),
+            }
+        }
+        let fresh = PlanCache::with_byte_limits(
             self.config.max_plan_cache_entries,
             Some(self.config.max_physical_plan_cache_bytes),
             Some(self.config.max_physical_plan_cache_entry_bytes),
         );
+        // Release potentially large plan trees after releasing the shared guard.
+        let retired = std::mem::replace(&mut *runtime.plan_cache.borrow_mut(), fresh);
+        drop(retired);
         // Graph statistics affect graph plan cost. SQL templates bind
         // independently against a relational schema epoch and parameter shape.
         if matches!(scope, PlanningEviction::All) {

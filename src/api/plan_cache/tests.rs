@@ -1799,7 +1799,25 @@ fn planning_eviction_scopes_graph_statistics_and_explicit_clear() {
     let query = "MATCH (n:Item) WHERE n.id = $id RETURN n.id AS id";
     let params = BTreeMap::from([("id".into(), Value::Int(1))]);
     db.query_with_params(query, &params).unwrap();
+    let snapshot = |db: &crate::Database| {
+        let runtime = db.runtime.get().unwrap();
+        let planning = runtime.optimizer_planning_cache.borrow();
+        (
+            Arc::clone(&planning.cached_schema.as_ref().unwrap().schema),
+            planning.parameter_bindings.as_ref().unwrap().stats().hits,
+        )
+    };
+    let (schema, binding_hits) = snapshot(&db);
     db.refresh_optimizer_statistics_now().unwrap();
+    assert_eq!(db.plan_cache_stats().unwrap().entries, 0);
+    {
+        let runtime = db.runtime.get().unwrap();
+        let planning = runtime.optimizer_planning_cache.borrow();
+        assert!(planning.statistics.is_none());
+        assert!(planning.catalog.is_none());
+        assert!(planning.cached_environments.iter().all(Option::is_none));
+        assert!(planning.query_identities.is_some());
+    }
     let hits = db.relational_plan_template_cache_stats().unwrap().hits;
     db.query_sql(sql).unwrap();
     assert_eq!(
@@ -1808,6 +1826,9 @@ fn planning_eviction_scopes_graph_statistics_and_explicit_clear() {
     );
     db.query_with_params(query, &params).unwrap();
     assert!(db.plan_cache_stats().unwrap().entries > 0);
+    let (reused, hits_after_refresh) = snapshot(&db);
+    assert!(Arc::ptr_eq(&schema, &reused));
+    assert!(hits_after_refresh > binding_hits);
     db.clear_query_caches().unwrap();
     assert_eq!(db.plan_cache_stats().unwrap().entries, 0);
     assert_eq!(
@@ -1817,6 +1838,8 @@ fn planning_eviction_scopes_graph_statistics_and_explicit_clear() {
     {
         let runtime = db.runtime.get().unwrap();
         let planning = runtime.optimizer_planning_cache.borrow();
+        assert!(planning.query_identities.is_none());
+        assert!(planning.parameter_bindings.is_none());
         assert!(planning.cached_schema.is_none());
         assert!(planning.statistics.is_none());
     }
