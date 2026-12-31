@@ -12,3 +12,5 @@ three seeds with both directions and zero, small and larger limits.
 The Shiro baseline range comparison treats signed zeros as a numeric
 tie, retaining bit-sensitive equality. Replay with
 `cargo test --locked --manifest-path tools/shiro/Cargo.toml --lib cypher_simd_columnar`.
+
+IC14 checks symmetric endpoint property lookups with and without a scalar index. Invalid relationship values must only fail when a path reaches the predicate.
