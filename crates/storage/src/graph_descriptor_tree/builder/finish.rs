@@ -47,6 +47,11 @@ pub(super) fn resume(
         match progress.phase {
             0 => {
                 builder.flush_leaf_page()?;
+                // No further leaf entries can be pushed once finishing starts;
+                // release the retained leaf and last_key scratch buffers before
+                // interior page construction.
+                builder.leaf_entries = Vec::new();
+                builder.last_key = Vec::new();
                 progress.phase = 1;
             }
             1 => {
@@ -217,7 +222,7 @@ fn build_level(
             child: level.child.take().expect("captured child"),
         });
         level.child_bytes = None;
-        builder.observe_resident_interior(level.payload_bytes, &level.children);
+        builder.observe_resident_interior(level.payload_bytes, level.children.capacity());
         unit.finish();
         return Ok(());
     }

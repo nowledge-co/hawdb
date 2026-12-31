@@ -450,6 +450,7 @@ impl GraphDescriptorTreeBuilder {
             )));
         }
         let page_resident_bytes = page_body_resident_bytes(&page.body)
+            .saturating_add(self.retained_scratch_bytes())
             .saturating_add(encoded.len())
             .saturating_add(3 * TREE_IO_BUFFER_BYTES) as u64;
         self.peak_resident_bytes = self.peak_resident_bytes.max(page_resident_bytes);
@@ -517,36 +518,29 @@ impl GraphDescriptorTreeBuilder {
         Ok(())
     }
 
-    fn observe_resident_leaf(&mut self) {
-        let structural = self
-            .leaf_entries
-            .len()
-            .saturating_mul(std::mem::size_of::<GraphDescriptorLeafEntry>());
-        let bytes = GRAPH_DESCRIPTOR_PAGE_HEADER_BYTES
-            .saturating_add(self.leaf_payload_bytes)
-            .saturating_add(structural) as u64;
-        self.peak_resident_bytes = self.peak_resident_bytes.max(
-            bytes
-                .saturating_add((2 * TREE_IO_BUFFER_BYTES) as u64)
-                .saturating_add(if self.has_last_key {
-                    self.last_key.capacity() as u64
-                } else {
-                    0
-                }),
-        );
+    fn retained_scratch_bytes(&self) -> usize {
+        self.leaf_entries
+            .capacity()
+            .saturating_mul(std::mem::size_of::<GraphDescriptorLeafEntry>())
+            .saturating_add(self.last_key.capacity())
     }
 
-    fn observe_resident_interior(
-        &mut self,
-        payload_bytes: usize,
-        children: &[GraphDescriptorInteriorEntry],
-    ) {
-        let structural = children
-            .len()
-            .saturating_mul(std::mem::size_of::<GraphDescriptorInteriorEntry>());
+    fn observe_resident_leaf(&mut self) {
+        let bytes = GRAPH_DESCRIPTOR_PAGE_HEADER_BYTES
+            .saturating_add(self.leaf_payload_bytes)
+            .saturating_add(self.retained_scratch_bytes()) as u64;
+        self.peak_resident_bytes = self
+            .peak_resident_bytes
+            .max(bytes.saturating_add((2 * TREE_IO_BUFFER_BYTES) as u64));
+    }
+
+    fn observe_resident_interior(&mut self, payload_bytes: usize, children_capacity: usize) {
+        let structural =
+            children_capacity.saturating_mul(std::mem::size_of::<GraphDescriptorInteriorEntry>());
         let bytes = GRAPH_DESCRIPTOR_PAGE_HEADER_BYTES
             .saturating_add(payload_bytes)
-            .saturating_add(structural) as u64;
+            .saturating_add(structural)
+            .saturating_add(self.retained_scratch_bytes()) as u64;
         self.peak_resident_bytes = self
             .peak_resident_bytes
             .max(bytes.saturating_add((3 * TREE_IO_BUFFER_BYTES) as u64));
@@ -610,20 +604,22 @@ fn page_ref_resident_bytes(reference: &GraphDescriptorPageRef) -> usize {
 
 fn page_body_resident_bytes(body: &ImmutableGraphDescriptorPageBody) -> usize {
     match body {
-        ImmutableGraphDescriptorPageBody::Leaf(entries) => {
+        ImmutableGraphDescriptorPageBody::Leaf(entries) => entries.iter().fold(
             entries
-                .iter()
-                .fold(std::mem::size_of_val(entries.as_slice()), |bytes, entry| {
-                    bytes
-                        .saturating_add(entry.key.len())
-                        .saturating_add(entry.value.len())
-                })
-        }
-        ImmutableGraphDescriptorPageBody::Interior(entries) => entries
-            .iter()
-            .fold(std::mem::size_of_val(entries.as_slice()), |bytes, entry| {
-                bytes.saturating_add(page_ref_resident_bytes(&entry.child))
-            }),
+                .capacity()
+                .saturating_mul(std::mem::size_of::<GraphDescriptorLeafEntry>()),
+            |bytes, entry| {
+                bytes
+                    .saturating_add(entry.key.len())
+                    .saturating_add(entry.value.len())
+            },
+        ),
+        ImmutableGraphDescriptorPageBody::Interior(entries) => entries.iter().fold(
+            entries
+                .capacity()
+                .saturating_mul(std::mem::size_of::<GraphDescriptorInteriorEntry>()),
+            |bytes, entry| bytes.saturating_add(page_ref_resident_bytes(&entry.child)),
+        ),
     }
 }
 

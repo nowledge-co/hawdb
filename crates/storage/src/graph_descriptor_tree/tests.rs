@@ -283,6 +283,71 @@ fn builder_reuses_last_key_and_leaf_buffer_preserving_order_and_errors() {
 }
 
 #[test]
+fn peak_residency_accounts_for_retained_leaf_slots_across_sparse_page() {
+    use crate::graph_descriptor_page::{GraphDescriptorLeafEntry, GraphDescriptorPageLimits};
+
+    let directory = TestDirectory::new("retained-leaf-peak");
+    let dense_entries: usize = 512;
+    let large_value_bytes: usize = 28 * 1024;
+    let config = GraphDescriptorTreeBuildConfig {
+        page_limits: GraphDescriptorPageLimits {
+            max_page_bytes: NonZeroUsize::new(32 * 1024).unwrap(),
+            max_entries: NonZeroUsize::new(dense_entries).unwrap(),
+            max_key_bytes: NonZeroUsize::new(64).unwrap(),
+            max_value_bytes: NonZeroUsize::new(30 * 1024).unwrap(),
+        },
+        max_page_count: NonZeroU64::new(128).unwrap(),
+        max_page_artifact_bytes: NonZeroU64::new(8 * 1024 * 1024).unwrap(),
+        max_root_bytes: NonZeroUsize::new(64 * 1024).unwrap(),
+        max_intermediate_bytes: NonZeroU64::new(8 * 1024 * 1024).unwrap(),
+    };
+    let mut builder = GraphDescriptorTreeBuilder::create(
+        paths(directory.path()),
+        GraphDescriptorKind::CanonicalAdjacency,
+        7,
+        19,
+        0x534b_4744_4144_4a31,
+        config,
+    )
+    .unwrap();
+
+    // Fill page 1 with `dense_entries` tiny entries so `leaf_entries` grows to
+    // at least `dense_entries` slots, then flush it by pushing one sparse entry
+    // with a near-limit value on page 2.
+    for i in 0..dense_entries as u64 {
+        builder.push(i.to_be_bytes().to_vec(), vec![1u8]).unwrap();
+    }
+    builder
+        .push(
+            (dense_entries as u64).to_be_bytes().to_vec(),
+            vec![0x5Au8; large_value_bytes],
+        )
+        .unwrap();
+
+    let prepared = builder.finish().unwrap();
+    prepared.verify_encoded_root().unwrap();
+    let output = prepared.publish().unwrap();
+    assert_eq!(output.root.descriptor_count, (dense_entries + 1) as u64);
+    assert_eq!(output.root.leaf_page_count, 2);
+    assert!(output.root.height >= 1);
+
+    // While encoding sparse page 2, the reused `Vec<GraphDescriptorLeafEntry>`
+    // still owns at least `dense_entries` slots alongside the large payload,
+    // encoded page bytes (>= large_value_bytes), and 3 I/O buffers (24 KiB).
+    let retained_slots = dense_entries * std::mem::size_of::<GraphDescriptorLeafEntry>();
+    let min_expected_peak =
+        (retained_slots + 8 + large_value_bytes + large_value_bytes + 3 * 8 * 1024) as u64;
+    assert!(
+        output.report.peak_resident_bytes >= min_expected_peak,
+        "peak_resident_bytes {} must include retained leaf slots ({retained_slots} B) while encoding the sparse page (expected >= {min_expected_peak})",
+        output.report.peak_resident_bytes
+    );
+
+    let reader = GraphDescriptorTreeRootReader::open(paths(directory.path()), config).unwrap();
+    assert_eq!(reader.root(), &output.root);
+}
+
+#[test]
 fn bound_open_rejects_root_artifact_or_identity_drift() {
     let directory = TestDirectory::new("bound-root");
     let output = build(directory.path(), 32);
