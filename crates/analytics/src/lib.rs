@@ -16,7 +16,9 @@
 
 use hawdb_core::ids::{NodeId, NodeRecord, RelRecord};
 use hawdb_core::{HawDBError, LabelId, RelTypeId, Result, RuntimeTaskContext};
-use std::collections::{BTreeMap, BTreeSet};
+#[cfg(debug_assertions)]
+use std::collections::BTreeMap;
+use std::collections::BTreeSet;
 
 mod streaming;
 pub use streaming::{AnalyticsEdgeSource, GraphAdjacency, StreamingGraph};
@@ -585,17 +587,20 @@ impl ProjectedGraph {
                 let Some(target) = node_lookup.get(relationship.target) else {
                     return ProjectionScanControl::Continue;
                 };
-                if let Some((_, ref mut cursors, ref mut targets)) = outgoing {
-                    targets[cursors[source]] = target;
-                    cursors[source] += 1;
+                if let Some((ref mut offsets, ref mut targets)) = outgoing {
+                    let slot = offsets[source];
+                    targets[slot] = target;
+                    offsets[source] = slot + 1;
                     if layout == ProjectionLayout::Undirected && source != target {
-                        targets[cursors[target]] = source;
-                        cursors[target] += 1;
+                        let slot = offsets[target];
+                        targets[slot] = source;
+                        offsets[target] = slot + 1;
                     }
                 }
-                if let Some((_, ref mut cursors, ref mut sources)) = incoming {
-                    sources[cursors[target]] = source;
-                    cursors[target] += 1;
+                if let Some((ref mut offsets, ref mut sources)) = incoming {
+                    let slot = offsets[target];
+                    sources[slot] = source;
+                    offsets[target] = slot + 1;
                 }
                 ProjectionScanControl::Continue
             })
@@ -603,14 +608,14 @@ impl ProjectedGraph {
         drop(node_lookup);
 
         let (offsets, targets) = outgoing
-            .map(|(mut offsets, _, mut targets)| {
-                compact_csr_adjacency(&mut offsets, &mut targets);
+            .map(|(mut offsets, mut targets)| {
+                finalize_csr(nodes.len(), &mut offsets, &mut targets);
                 (offsets, targets)
             })
             .unwrap_or_else(|| (vec![0; nodes.len() + 1], Vec::new()));
         let (incoming_offsets, incoming_sources) = incoming
-            .map(|(mut offsets, _, mut sources)| {
-                compact_csr_adjacency(&mut offsets, &mut sources);
+            .map(|(mut offsets, mut sources)| {
+                finalize_csr(nodes.len(), &mut offsets, &mut sources);
                 (Some(offsets), Some(sources))
             })
             .unwrap_or((None, None));
@@ -875,12 +880,13 @@ impl ProjectedGraph {
     ) -> Result<Vec<HierarchicalCommunityAssignment>> {
         algorithm_checkpoint(task_context)?;
         let max_levels = options.max_levels.max(1);
-        let mut graph = self.clone();
+        let mut contracted_graph: Option<ProjectedGraph> = None;
         let mut original_to_current = (0..self.nodes.len()).collect::<Vec<_>>();
         let mut output = Vec::new();
 
         for level in 0..max_levels {
             algorithm_checkpoint(task_context)?;
+            let graph = contracted_graph.as_ref().unwrap_or(self);
             let assignments = graph.single_level_louvain(
                 LouvainOptions {
                     max_levels: 1,
@@ -903,24 +909,16 @@ impl ProjectedGraph {
             if level + 1 == max_levels {
                 break;
             }
-            let contracted = graph.contract_by_communities(&assignments, task_context)?;
-            if contracted.nodes.len() == graph.nodes.len() {
+            let Some((contracted, assignment_positions)) =
+                graph.contract_by_communities(&assignments, task_context)?
+            else {
                 break;
-            }
-            let contracted_positions = contracted
-                .nodes
-                .iter()
-                .enumerate()
-                .map(|(index, node)| (*node, index))
-                .collect::<BTreeMap<_, _>>();
-            let mut next_original_to_current = Vec::with_capacity(original_to_current.len());
-            for (ordinal, current_index) in original_to_current.into_iter().enumerate() {
+            };
+            for (ordinal, slot) in original_to_current.iter_mut().enumerate() {
                 algorithm_checkpoint_periodically(task_context, ordinal)?;
-                let community = assignments[current_index].community;
-                next_original_to_current.push(contracted_positions[&community]);
+                *slot = assignment_positions[*slot];
             }
-            original_to_current = next_original_to_current;
-            graph = contracted;
+            contracted_graph = Some(contracted);
         }
 
         algorithm_checkpoint(task_context)?;
@@ -953,7 +951,7 @@ impl ProjectedGraph {
         &self,
         assignments: &[CommunityAssignment],
         task_context: Option<&RuntimeTaskContext>,
-    ) -> Result<Self> {
+    ) -> Result<Option<(Self, Vec<usize>)>> {
         algorithm_checkpoint(task_context)?;
         #[cfg(debug_assertions)]
         {
@@ -974,6 +972,9 @@ impl ProjectedGraph {
         nodes.sort_unstable();
         nodes.dedup();
         let node_count = nodes.len();
+        if node_count == self.nodes.len() {
+            return Ok(None);
+        }
         let assignment_positions: Vec<usize> = assignments
             .iter()
             .map(|assignment| {
@@ -1082,17 +1083,20 @@ impl ProjectedGraph {
         let memory_estimate = projection_memory_estimate(self.layout, nodes.len(), edge_count);
         algorithm_checkpoint(task_context)?;
         let nodes_sorted = is_strictly_sorted_nodes(&nodes);
-        Ok(Self {
-            nodes,
-            nodes_sorted,
-            offsets,
-            targets,
-            incoming_offsets,
-            incoming_sources,
-            layout: self.layout,
-            edge_count,
-            memory_estimate,
-        })
+        Ok(Some((
+            Self {
+                nodes,
+                nodes_sorted,
+                offsets,
+                targets,
+                incoming_offsets,
+                incoming_sources,
+                layout: self.layout,
+                edge_count,
+                memory_estimate,
+            },
+            assignment_positions,
+        )))
     }
 
     fn outgoing_target_indexes(&self, index: usize) -> impl Iterator<Item = usize> + '_ {
@@ -1375,18 +1379,16 @@ fn admit_projection(
     Ok(())
 }
 
-fn prepare_csr_buffers(counts: Vec<usize>) -> (Vec<usize>, Vec<usize>, Vec<usize>) {
+fn prepare_csr_buffers(counts: Vec<usize>) -> (Vec<usize>, Vec<usize>) {
     let mut offsets = Vec::with_capacity(counts.len() + 1);
-    let mut cursors = Vec::with_capacity(counts.len());
     let mut total = 0usize;
-    offsets.push(0);
     for degree in counts {
-        cursors.push(total);
-        total += degree;
         offsets.push(total);
+        total += degree;
     }
+    offsets.push(total);
     let neighbors = vec![0usize; total];
-    (offsets, cursors, neighbors)
+    (offsets, neighbors)
 }
 
 fn compact_csr_adjacency(offsets: &mut [usize], neighbors: &mut Vec<usize>) {
@@ -2312,7 +2314,11 @@ mod tests {
                     assert_eq!(csr.row(index), expected_vec.as_slice());
                 }
             }
-            let contracted = graph.contract_by_communities(&assignments, None).unwrap();
+            let (contracted, assignment_positions) = graph
+                .contract_by_communities(&assignments, None)
+                .unwrap()
+                .expect("expected non-trivial contraction");
+            assert_eq!(assignment_positions, vec![0, 0, 1, 1, 2]);
             assert_eq!(contracted.nodes(), &[nodes[0], nodes[2], nodes[4]]);
             // Verify contracted edges between supernodes (0={0,1}, 1={2,3}, 2={4}).
             if layout == ProjectionLayout::Undirected {
@@ -2375,9 +2381,7 @@ mod tests {
                 empty.undirected_adjacency(None).unwrap().neighbors,
                 [] as [usize; 0]
             );
-            let empty_contracted = empty.contract_by_communities(&[], None).unwrap();
-            assert_eq!(empty_contracted.node_count(), 0);
-            assert_eq!(empty_contracted.edge_count(), 0);
+            assert!(empty.contract_by_communities(&[], None).unwrap().is_none());
         }
 
         // Cross-layout hierarchical Louvain equality:
@@ -2732,6 +2736,206 @@ mod tests {
             matches!(err_legacy, hawdb_core::HawDBError::RuntimeTaskStopped(_)),
             "expected RuntimeTaskStopped, got {err_legacy:?}"
         );
+    }
+
+    #[test]
+    fn hierarchical_louvain_no_clone_and_cursor_free_csr_preserve_exact_semantics() {
+        let mut catalog = Catalog::default();
+        let mut store = GraphStore::in_memory();
+        let nodes: Vec<_> = (0..7)
+            .map(|i| {
+                store
+                    .create_node(&mut catalog, "N", properties(&[("id", i)]))
+                    .unwrap()
+            })
+            .collect();
+        // Multi-level graph: two triangles joined by a bridge, plus self-loop,
+        // parallel edge, and isolated node (nodes[6]).
+        for (a, b) in [
+            (0, 1),
+            (1, 2),
+            (2, 0),
+            (2, 0), // parallel edge
+            (1, 1), // self-loop
+            (2, 3),
+            (3, 4),
+            (4, 5),
+            (5, 3),
+        ] {
+            store
+                .create_relationship(&mut catalog, nodes[a], nodes[b], "E", BTreeMap::new())
+                .unwrap();
+        }
+        let expected_out = [
+            vec![1],
+            vec![1, 2],
+            vec![0, 3],
+            vec![4],
+            vec![5],
+            vec![3],
+            vec![],
+        ];
+        let expected_in = [
+            vec![2],
+            vec![0, 1],
+            vec![1],
+            vec![2, 5],
+            vec![3],
+            vec![4],
+            vec![],
+        ];
+        let expected_undir = [
+            vec![1, 2],
+            vec![0, 1, 2],
+            vec![0, 1, 3],
+            vec![2, 4, 5],
+            vec![3, 5],
+            vec![3, 4],
+            vec![],
+        ];
+        for layout in [
+            ProjectionLayout::Outgoing,
+            ProjectionLayout::Incoming,
+            ProjectionLayout::Bidirectional,
+            ProjectionLayout::Undirected,
+        ] {
+            let graph = ProjectedGraph::try_from_store_with_node_filter_and_layout(
+                &store,
+                None,
+                |_| true,
+                layout,
+                ProjectionMemoryBudget::unlimited(),
+            )
+            .unwrap();
+            assert_eq!(graph.node_count(), 7);
+            match layout {
+                ProjectionLayout::Outgoing => {
+                    for (i, exp) in expected_out.iter().enumerate() {
+                        assert_eq!(
+                            &graph.csr_targets()
+                                [graph.csr_offsets()[i]..graph.csr_offsets()[i + 1]],
+                            exp.as_slice()
+                        );
+                    }
+                    assert!(graph.csc_offsets().is_empty());
+                }
+                ProjectionLayout::Incoming => {
+                    for (i, exp) in expected_in.iter().enumerate() {
+                        assert_eq!(
+                            &graph.csc_sources()
+                                [graph.csc_offsets()[i]..graph.csc_offsets()[i + 1]],
+                            exp.as_slice()
+                        );
+                    }
+                    assert!(graph.csr_targets().is_empty());
+                }
+                ProjectionLayout::Bidirectional => {
+                    for (i, exp) in expected_out.iter().enumerate() {
+                        assert_eq!(
+                            &graph.csr_targets()
+                                [graph.csr_offsets()[i]..graph.csr_offsets()[i + 1]],
+                            exp.as_slice()
+                        );
+                    }
+                    for (i, exp) in expected_in.iter().enumerate() {
+                        assert_eq!(
+                            &graph.csc_sources()
+                                [graph.csc_offsets()[i]..graph.csc_offsets()[i + 1]],
+                            exp.as_slice()
+                        );
+                    }
+                }
+                ProjectionLayout::Undirected => {
+                    for (i, exp) in expected_undir.iter().enumerate() {
+                        assert_eq!(
+                            &graph.csr_targets()
+                                [graph.csr_offsets()[i]..graph.csr_offsets()[i + 1]],
+                            exp.as_slice()
+                        );
+                    }
+                    assert!(graph.csc_offsets().is_empty());
+                }
+            }
+
+            // Empty graph with each layout.
+            let empty = ProjectedGraph::try_from_store_with_node_filter_and_layout(
+                &store,
+                None,
+                |_| false,
+                layout,
+                ProjectionMemoryBudget::unlimited(),
+            )
+            .unwrap();
+            assert_eq!(empty.node_count(), 0);
+            assert_eq!(empty.edge_count(), 0);
+
+            // max_levels == 1 keeps only level 0.
+            let single = graph.hierarchical_louvain_communities(LouvainOptions {
+                max_levels: 1,
+                ..LouvainOptions::default()
+            });
+            assert_eq!(single.len(), 7);
+            assert!(single.iter().all(|row| row.level == 0));
+
+            // Non-contracting (all singleton) assignments return Ok(None).
+            let singletons: Vec<_> = graph
+                .nodes()
+                .iter()
+                .copied()
+                .map(|node| hawdb_core::projection::CommunityAssignment {
+                    node,
+                    community: node,
+                })
+                .collect();
+            assert!(graph
+                .contract_by_communities(&singletons, None)
+                .unwrap()
+                .is_none());
+
+            // Multi-level Louvain produces deterministic levels including level 0.
+            let multi = graph.hierarchical_louvain_communities(LouvainOptions {
+                max_levels: 4,
+                ..LouvainOptions::default()
+            });
+            assert!(multi.len() >= 7);
+            assert_eq!(&multi[..7], single.as_slice());
+
+            // Pre-cancelled context stops cleanly.
+            let cancellation = hawdb_core::RuntimeCancellationToken::new();
+            cancellation.cancel();
+            let context = hawdb_core::RuntimeTaskContext::new(cancellation, None);
+            let err = graph
+                .hierarchical_louvain_communities_with_context(
+                    LouvainOptions::default(),
+                    Some(&context),
+                )
+                .unwrap_err();
+            assert!(matches!(err, hawdb_core::HawDBError::RuntimeTaskStopped(_)));
+        }
+
+        // Cross-layout empty-node graph & edgeless graph sanity.
+        let mut isolated_store = GraphStore::in_memory();
+        let n0 = isolated_store
+            .create_node(&mut catalog, "N", properties(&[("id", 0)]))
+            .unwrap();
+        let n1 = isolated_store
+            .create_node(&mut catalog, "N", properties(&[("id", 1)]))
+            .unwrap();
+        let iso = ProjectedGraph::try_from_store_with_node_filter_and_layout(
+            &isolated_store,
+            None,
+            |_| true,
+            ProjectionLayout::Bidirectional,
+            ProjectionMemoryBudget::unlimited(),
+        )
+        .unwrap();
+        assert_eq!(iso.nodes(), &[n0, n1]);
+        assert_eq!(iso.edge_count(), 0);
+        let iso_hier = iso.hierarchical_louvain_communities(LouvainOptions {
+            max_levels: 3,
+            ..LouvainOptions::default()
+        });
+        assert_eq!(iso_hier.len(), 2);
     }
 
     fn properties(values: &[(&str, i64)]) -> BTreeMap<String, Value> {
