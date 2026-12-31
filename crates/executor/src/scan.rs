@@ -2081,6 +2081,13 @@ pub(crate) fn execute_node_column_lookup_owned_projected(
     let mut output = Vec::new();
     let mut allocations = owned::allocation_vector(context)?;
     let mut tracker = OperatorMemoryTracker::new(context.memory_account.budget_bytes());
+    let mut target_key: Option<std::sync::Arc<str>> = None;
+    let mut node_slot_pool = crate::binding::GraphSlotPairPool::<NodeRecord>::new();
+    let mut property_access = NodeProjectionAccess::PropertyValues {
+        property: String::new(),
+        values: Vec::new(),
+    };
+    let mut property_access_initialized = false;
     for binding in input {
         let expected = binding
             .values
@@ -2109,8 +2116,14 @@ pub(crate) fn execute_node_column_lookup_owned_projected(
                 return Ok(ScanControl::Continue);
             }
             unique_ids.try_insert(node.id)?;
-            let mut next = binding.clone();
-            next.nodes.insert(spec.variable.to_owned(), node);
+            let next = owned_expanded_binding_pooled(
+                &binding,
+                Some((spec.variable, node)),
+                None,
+                Some(&mut target_key),
+                None,
+                Some(&mut node_slot_pool),
+            );
             if let Some(predicate) = spec.node_visibility_predicate
                 && !evaluate_predicate_with_context(
                     predicate,
@@ -2145,10 +2158,19 @@ pub(crate) fn execute_node_column_lookup_owned_projected(
                         std::iter::once(spec.property),
                         std::iter::once(expected),
                     )?;
-                    let access = NodeProjectionAccess::PropertyValues {
-                        property: spec.property.to_owned(),
-                        values: vec![expected.clone()],
+                    let NodeProjectionAccess::PropertyValues { property, values } =
+                        &mut property_access
+                    else {
+                        unreachable!("reused lookup access is always PropertyValues");
                     };
+                    if !property_access_initialized {
+                        property.reserve_exact(spec.property.len());
+                        property.push_str(spec.property);
+                        values.reserve_exact(1);
+                        property_access_initialized = true;
+                    }
+                    values.clear();
+                    values.push(expected.clone());
                     let mut admit_proj = |bytes: usize| {
                         crate::store::admit_graph_read(
                             context.memory_account,
@@ -2181,13 +2203,19 @@ pub(crate) fn execute_node_column_lookup_owned_projected(
                         )?;
                         accept_node(node, allocation)
                     };
-                    context.store.visit_projected_nodes_by_access_admitted(
+                    let visit_result = context.store.visit_projected_nodes_by_access_admitted(
                         label_id,
-                        &access,
+                        &property_access,
                         props,
                         &mut allocator,
                         &mut visit_proj,
-                    )?;
+                    );
+                    if let NodeProjectionAccess::PropertyValues { values, .. } =
+                        &mut property_access
+                    {
+                        values.clear();
+                    }
+                    visit_result?;
                 }
                 (Some(label_id), _) => {
                     let _access_copy = owned::admit_access_copy(
@@ -2196,24 +2224,39 @@ pub(crate) fn execute_node_column_lookup_owned_projected(
                         std::iter::once(spec.property),
                         std::iter::once(expected),
                     )?;
-                    let access = NodeProjectionAccess::PropertyValues {
-                        property: spec.property.to_owned(),
-                        values: vec![expected.clone()],
+                    let NodeProjectionAccess::PropertyValues { property, values } =
+                        &mut property_access
+                    else {
+                        unreachable!("reused lookup access is always PropertyValues");
                     };
+                    if !property_access_initialized {
+                        property.reserve_exact(spec.property.len());
+                        property.push_str(spec.property);
+                        values.reserve_exact(1);
+                        property_access_initialized = true;
+                    }
+                    values.clear();
+                    values.push(expected.clone());
                     let mut visit =
                         |input: hawdb_storage_contracts::read_view::AdmittedNodeRecord| {
                             let (node, allocation) = input.into_parts();
                             accept_node(node, allocation)
                         };
-                    context.store.visit_nodes_by_access_with_allocation(
+                    let visit_result = context.store.visit_nodes_by_access_with_allocation(
                         label_id,
-                        &access,
+                        &property_access,
                         &mut hawdb_storage_contracts::read_view::ControlledGraphReadAllocator::new(
                             &mut admit,
                             context.task_context,
                         ),
                         &mut visit,
-                    )?;
+                    );
+                    if let NodeProjectionAccess::PropertyValues { values, .. } =
+                        &mut property_access
+                    {
+                        values.clear();
+                    }
+                    visit_result?;
                 }
                 (None, Some(props)) => {
                     let mut visit_proj =
@@ -2440,6 +2483,8 @@ fn execute_batched_node_column_lookup(
     let mut output = Vec::new();
     let mut allocations = owned::allocation_vector(context)?;
     let mut tracker = OperatorMemoryTracker::new(context.memory_account.budget_bytes());
+    let mut target_key: Option<std::sync::Arc<str>> = None;
+    let mut node_slot_pool = crate::binding::GraphSlotPairPool::<NodeRecord>::new();
     'rows: for binding in input {
         runtime_checkpoint(context.task_context)?;
         let expected = binding
@@ -2454,9 +2499,14 @@ fn execute_batched_node_column_lookup(
                 .take_while(|record| property(record, key) == expected)
             {
                 let node = &record.node;
-                let mut next = binding.clone();
-                next.nodes
-                    .insert_arc(spec.variable.to_owned(), std::sync::Arc::clone(node));
+                let next = owned_expanded_binding_arc(
+                    &binding,
+                    Some((spec.variable, std::sync::Arc::clone(node))),
+                    None,
+                    Some(&mut target_key),
+                    None,
+                    Some(&mut node_slot_pool),
+                );
                 if let Some(predicate) = spec.node_visibility_predicate
                     && !evaluate_predicate_with_context(
                         predicate,
@@ -4388,5 +4438,229 @@ mod tests {
         assert!(predicate_matches_exact_property_filter(
             gte_zero, "a", &req_set
         ));
+    }
+
+    #[test]
+    fn node_column_lookup_reuses_key_pool_and_property_values_buffer() {
+        use hawdb_core::ids::NodeId;
+        use std::num::NonZeroUsize;
+
+        let mut catalog = Catalog::default();
+        let label = catalog.get_or_create_label("Item");
+        let make_node = |id: u64, key: &str| NodeRecord {
+            id: NodeId(id),
+            labels: BTreeSet::from([label]),
+            properties: BTreeMap::from([
+                ("k".to_string(), Value::String(key.to_string())),
+                ("payload".to_string(), Value::Int(id as i64)),
+            ]),
+        };
+        let store = crate::batch::tests::store::ReadFixture {
+            nodes: vec![
+                make_node(1, "a"),
+                make_node(2, "b"),
+                make_node(3, "b"),
+                make_node(4, "c"),
+            ],
+            supports_projected_node_scans: true,
+            ..Default::default()
+        };
+        let sentinel_a = make_node(90, "sa");
+        let sentinel_b = make_node(91, "sb");
+        let make_inputs = || {
+            let mut overwrite = Binding::values(BTreeMap::from([(
+                "key".to_string(),
+                Value::String("a".to_string()),
+            )]));
+            overwrite
+                .nodes
+                .insert("target".to_string(), sentinel_a.clone());
+
+            let mut two_existing = Binding::values(BTreeMap::from([(
+                "key".to_string(),
+                Value::String("b".to_string()),
+            )]));
+            two_existing
+                .nodes
+                .insert("first".to_string(), sentinel_a.clone());
+            two_existing
+                .nodes
+                .insert("second".to_string(), sentinel_b.clone());
+
+            let miss = Binding::values(BTreeMap::from([(
+                "key".to_string(),
+                Value::String("missing".to_string()),
+            )]));
+
+            vec![
+                Binding::values(BTreeMap::from([(
+                    "key".to_string(),
+                    Value::String("a".to_string()),
+                )])),
+                overwrite,
+                two_existing,
+                miss,
+                Binding::values(BTreeMap::from([("key".to_string(), Value::Null)])),
+            ]
+        };
+
+        let budget = NonZeroUsize::new(1024 * 1024).unwrap();
+        let req = BTreeSet::from(["k".to_string(), "payload".to_string()]);
+        let observer = crate::observer::QueryExecutionObserver::default();
+        let spec = NodeColumnLookupSpec {
+            variable: "target",
+            label: "Item",
+            property: "k",
+            column: "key",
+            optional: true,
+            node_visibility_predicate: None,
+        };
+
+        // 1. Batched path (no output limit).
+        {
+            let ledger = crate::QueryMemoryLedger::new(budget);
+            let account = ledger.account_static(
+                crate::QueryMemoryClass::ExternalRead,
+                "NodeColumnLookupExec test",
+                budget,
+            );
+            let batch_account = ledger.account_static(
+                crate::QueryMemoryClass::PipelineBatch,
+                "NodeColumnLookupExec batch",
+                budget,
+            );
+            let ctx = NodeScanContext {
+                catalog: &catalog,
+                store: &store,
+                execution_limit: ExecutionLimit::unlimited(),
+                memory_budget: budget,
+                memory_account: &account,
+                batch_memory_budget: budget,
+                batch_memory_account: &batch_account,
+                batch_rows: 16,
+                task_context: None,
+            };
+            let out = execute_node_column_lookup_owned_projected(
+                spec,
+                Some(&req),
+                make_inputs(),
+                ctx,
+                &observer,
+            )
+            .unwrap();
+            let ids: Vec<Option<u64>> = out
+                .bindings
+                .iter()
+                .map(|b| b.nodes.get("target").map(|n| n.id.0))
+                .collect();
+            assert_eq!(ids, vec![Some(1), Some(1), Some(2), Some(3), None, None]);
+            assert_eq!(out.bindings[2].nodes.len(), 3);
+            assert_eq!(out.bindings[2].nodes.get("first").unwrap().id, NodeId(90));
+            assert_eq!(out.bindings[2].nodes.get("second").unwrap().id, NodeId(91));
+            assert_eq!(out.bindings[4].values.get("target"), Some(&Value::Null));
+            assert_eq!(out.bindings[5].values.get("target"), Some(&Value::Null));
+            for b in &out.bindings {
+                let expected_bytes = crate::binding::graph_slot_memory_bytes(b.nodes.len());
+                assert!(expected_bytes <= budget.get());
+            }
+            drop(out);
+            drop(batch_account);
+            drop(account);
+            assert_eq!(ledger.snapshot().used_bytes, 0);
+        }
+
+        // 2. Per-row projected path (output limit forces row-by-row PropertyValues reuse).
+        {
+            let ledger = crate::QueryMemoryLedger::new(budget);
+            let account = ledger.account_static(
+                crate::QueryMemoryClass::ExternalRead,
+                "NodeColumnLookupExec row test",
+                budget,
+            );
+            let batch_account = ledger.account_static(
+                crate::QueryMemoryClass::PipelineBatch,
+                "NodeColumnLookupExec row batch",
+                budget,
+            );
+            let ctx = NodeScanContext {
+                catalog: &catalog,
+                store: &store,
+                execution_limit: ExecutionLimit {
+                    output_rows: Some(5),
+                },
+                memory_budget: budget,
+                memory_account: &account,
+                batch_memory_budget: budget,
+                batch_memory_account: &batch_account,
+                batch_rows: 16,
+                task_context: None,
+            };
+            let out = execute_node_column_lookup_owned_projected(
+                spec,
+                Some(&req),
+                make_inputs(),
+                ctx,
+                &observer,
+            )
+            .unwrap();
+            let ids: Vec<Option<u64>> = out
+                .bindings
+                .iter()
+                .map(|b| b.nodes.get("target").map(|n| n.id.0))
+                .collect();
+            assert_eq!(ids, vec![Some(1), Some(1), Some(2), Some(3), None]);
+            assert_eq!(out.bindings[2].nodes.len(), 3);
+            assert_eq!(out.bindings[4].values.get("target"), Some(&Value::Null));
+            drop(out);
+            drop(batch_account);
+            drop(account);
+            assert_eq!(ledger.snapshot().used_bytes, 0);
+        }
+
+        // 3. Per-row non-projected path (fallback without projected node scans).
+        {
+            let ledger = crate::QueryMemoryLedger::new(budget);
+            let account = ledger.account_static(
+                crate::QueryMemoryClass::ExternalRead,
+                "NodeColumnLookupExec full test",
+                budget,
+            );
+            let batch_account = ledger.account_static(
+                crate::QueryMemoryClass::PipelineBatch,
+                "NodeColumnLookupExec full batch",
+                budget,
+            );
+            let ctx = NodeScanContext {
+                catalog: &catalog,
+                store: &store,
+                execution_limit: ExecutionLimit {
+                    output_rows: Some(4),
+                },
+                memory_budget: budget,
+                memory_account: &account,
+                batch_memory_budget: budget,
+                batch_memory_account: &batch_account,
+                batch_rows: 16,
+                task_context: None,
+            };
+            let out = execute_node_column_lookup_owned_projected(
+                spec,
+                None,
+                make_inputs(),
+                ctx,
+                &observer,
+            )
+            .unwrap();
+            let ids: Vec<Option<u64>> = out
+                .bindings
+                .iter()
+                .map(|b| b.nodes.get("target").map(|n| n.id.0))
+                .collect();
+            assert_eq!(ids, vec![Some(1), Some(1), Some(2), Some(3)]);
+            drop(out);
+            drop(batch_account);
+            drop(account);
+            assert_eq!(ledger.snapshot().used_bytes, 0);
+        }
     }
 }
