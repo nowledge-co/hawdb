@@ -1194,3 +1194,94 @@ fn multi_point_reads_dedup_unsorted_keys_before_row_limit() {
     ));
     fixture.remove();
 }
+
+#[test]
+fn multi_point_reads_skip_cloning_missing_base_keys_and_deleted_overlays() {
+    let fixture = SnapshotFixture::new("multi-point-borrowed-keys");
+    let task = RuntimeTaskContext::default();
+    let limits = RelationalRowPageSnapshotReadLimits::default();
+    let fields = RelationalRowPageProjectedFields {
+        requested_fields: &[1],
+        hydration_fields: &[1],
+    };
+
+    // Mixed batch: hit (0), recovery (1), live (2, 4, 6), deleted (3, 5),
+    // duplicate (0, 3), and missing base key (999).
+    let mut mixed_hydration = RelationalHydrationBudget::default();
+    let (rows, report) = fixture
+        .reader
+        .points_projected_fields(
+            "documents",
+            &[
+                key(999),
+                key(3),
+                key(0),
+                key(5),
+                key(3),
+                key(0),
+                key(1),
+                key(2),
+                key(4),
+                key(6),
+            ],
+            fields,
+            limits,
+            &mut mixed_hydration,
+            &task,
+        )
+        .expect("mixed multi-point read");
+    assert_eq!(
+        rows.keys().cloned().collect::<Vec<_>>(),
+        vec![key(0), key(1), key(2), key(4), key(6)]
+    );
+    assert_eq!(report.overlay_entries, 6);
+    assert_eq!(report.demand.rows_emitted, 5);
+    assert!(report.unbound_overlay_keys.contains(&key(2)));
+    assert!(!report.unbound_overlay_keys.contains(&key(0)));
+
+    // A missing 40 KiB base key (below the 64 KiB delta-lookup limit) must not
+    // trigger RelationalKey::clone() in snapshot.rs or demand.rs: total bytes
+    // allocated beyond overlay lookup + ordered-key encoding must stay tiny.
+    let key_len = 40 * 1024;
+    let missing_key = RelationalKey(vec![RelationalValue::Text("m".repeat(key_len))]);
+    let overlay_obs = crate::test_allocator::AllocationObservation::start_all();
+    let (overlay, _, _, _) = fixture
+        .reader
+        .view
+        .overlay_value_accounted("documents", &missing_key)
+        .expect("overlay lookup");
+    let overlay_bytes = overlay_obs.finish_stats().allocated_bytes;
+    assert!(overlay.is_none());
+
+    let encode_obs = crate::test_allocator::AllocationObservation::start_all();
+    let encoded = crate::relational::ordered_key::encode_ordered_relational_key(&missing_key)
+        .expect("encode missing key");
+    let encode_bytes = encode_obs.finish_stats().allocated_bytes;
+    assert!(!encoded.is_empty());
+
+    let mut miss_hydration = RelationalHydrationBudget::default();
+    let observation = crate::test_allocator::AllocationObservation::start_all();
+    let (miss_rows, miss_report) = fixture
+        .reader
+        .points_projected_fields(
+            "documents",
+            &[missing_key],
+            fields,
+            limits,
+            &mut miss_hydration,
+            &task,
+        )
+        .expect("missing 40 KiB key read");
+    let miss_stats = observation.finish_stats();
+    assert!(miss_rows.is_empty());
+    assert_eq!(miss_report.overlay_entries, 0);
+    let extra_bytes = miss_stats
+        .allocated_bytes
+        .saturating_sub(overlay_bytes.saturating_add(encode_bytes));
+    assert!(
+        extra_bytes < key_len,
+        "missing base key allocated {extra_bytes} extra bytes beyond overlay ({overlay_bytes}) + encode ({encode_bytes}); total={}",
+        miss_stats.allocated_bytes
+    );
+    fixture.remove();
+}
