@@ -1645,3 +1645,172 @@ fn serializable_borrowed_cancel_before_commit_discards_private_writes() {
         .rows
         .is_empty());
 }
+
+fn district_reader(
+    read: &str,
+    warehouse: i64,
+) -> (ConcurrentDatabase, crate::ConcurrentDatabaseTransaction) {
+    let mut db = fixture();
+    db.query_sql("CREATE TABLE district (w BIGINT, d BIGINT, amount BIGINT, PRIMARY KEY(w,d))")
+        .unwrap();
+    db.query_sql("INSERT INTO district VALUES (1,1,10),(1,2,20),(2,1,30)")
+        .unwrap();
+    let db = ConcurrentDatabase::new(db);
+    let mut reader = db
+        .begin_transaction(options(crate::ConcurrentTransactionMode::Optimistic))
+        .unwrap();
+    reader
+        .query_sql_with_params(read, &[Value::Int(warehouse)])
+        .unwrap();
+    let usage = reader.read_dependency_usage().unwrap();
+    assert_eq!(usage.relational_index_prefixes, 1, "{read}");
+    assert_eq!(usage.relational_table_domains, 0);
+    stage_output(&mut reader);
+    (db, reader)
+}
+
+#[test]
+fn serializable_primary_prefix_distinguishes_rows_and_membership() {
+    let keys = "SELECT d FROM district WHERE w=$1 ORDER BY d";
+    let payload = "SELECT amount FROM district WHERE w=$1";
+    for (read, write, conflicts) in [
+        (
+            keys,
+            "UPDATE district SET amount=11 WHERE w=1 AND d=1",
+            false,
+        ),
+        (keys, "INSERT INTO district VALUES (2,2,40)", false),
+        (
+            payload,
+            "UPDATE district SET amount=11 WHERE w=2 AND d=1",
+            false,
+        ),
+        (
+            payload,
+            "UPDATE district SET amount=11 WHERE w=1 AND d=1",
+            true,
+        ),
+        (
+            "SELECT d FROM district WHERE w=$1 AND amount=10",
+            "UPDATE district SET amount=11 WHERE w=1 AND d=1",
+            true,
+        ),
+        (
+            "SELECT d FROM district WHERE w=$1 ORDER BY amount",
+            "UPDATE district SET amount=99 WHERE w=1 AND d=1",
+            true,
+        ),
+        (
+            "SELECT * FROM district WHERE w=$1",
+            "UPDATE district SET amount=11 WHERE w=1 AND d=1",
+            true,
+        ),
+        (keys, "INSERT INTO district VALUES (1,3,40)", true),
+        (keys, "DELETE FROM district WHERE w=1 AND d=1", true),
+        (keys, "UPDATE district SET w=3 WHERE w=1 AND d=1", true),
+        (keys, "UPDATE district SET d=3 WHERE w=1 AND d=1", true),
+        (keys, "UPDATE district SET w=1,d=3 WHERE w=2 AND d=1", true),
+    ] {
+        let (db, reader) = district_reader(read, 1);
+        update_input(&db, write, &[]);
+        let result = reader.commit();
+        if conflicts {
+            assert!(
+                result.unwrap_err().is_retryable_transaction_conflict(),
+                "{read}: {write}"
+            );
+        } else {
+            result.unwrap();
+        }
+    }
+}
+
+#[test]
+fn serializable_primary_prefix_guards_absence_and_aba() {
+    for read in [
+        "SELECT d FROM district WHERE w=$1 ORDER BY d",
+        "SELECT amount FROM district WHERE w=$1",
+    ] {
+        let (db, reader) = district_reader(read, 3);
+        update_input(&db, "INSERT INTO district VALUES (3,1,10)", &[]);
+        update_input(&db, "DELETE FROM district WHERE w=3 AND d=1", &[]);
+        assert!(reader
+            .commit()
+            .unwrap_err()
+            .is_retryable_transaction_conflict());
+    }
+}
+
+#[test]
+fn serializable_primary_prefix_requires_a_necessary_leading_equality() {
+    for read in [
+        "SELECT d FROM district WHERE w=1 OR w=2",
+        "SELECT w FROM district WHERE d=1",
+    ] {
+        let mut db = fixture();
+        db.query_sql("CREATE TABLE district (w BIGINT, d BIGINT, amount BIGINT, PRIMARY KEY(w,d))")
+            .unwrap();
+        let db = ConcurrentDatabase::new(db);
+        let mut reader = db
+            .begin_transaction(options(crate::ConcurrentTransactionMode::Optimistic))
+            .unwrap();
+        reader.query_sql_with_params(read, &[]).unwrap();
+        assert_eq!(
+            reader
+                .read_dependency_usage()
+                .unwrap()
+                .relational_table_domains,
+            1
+        );
+        stage_output(&mut reader);
+        update_input(&db, "INSERT INTO district VALUES (2,1,30)", &[]);
+        assert!(reader
+            .commit()
+            .unwrap_err()
+            .is_retryable_transaction_conflict());
+    }
+}
+
+#[test]
+fn serializable_primary_prefix_keeps_every_constrained_component() {
+    for (district, conflicts) in [(1, true), (2, false)] {
+        let mut db = fixture();
+        db.query_sql(
+            "CREATE TABLE lines (w BIGINT, d BIGINT, n BIGINT, amount BIGINT, PRIMARY KEY(w,d,n))",
+        )
+        .unwrap();
+        db.query_sql("INSERT INTO lines VALUES (1,1,1,10),(1,2,1,20)")
+            .unwrap();
+        let db = ConcurrentDatabase::new(db);
+        let mut reader = db
+            .begin_transaction(options(crate::ConcurrentTransactionMode::Optimistic))
+            .unwrap();
+        for read in [
+            "SELECT n FROM lines WHERE d=$1 AND w=1 ORDER BY n",
+            "SELECT amount FROM lines WHERE w=1 AND d=$1",
+        ] {
+            reader
+                .query_sql_with_params(read, &[Value::Int(1)])
+                .unwrap();
+        }
+        assert_eq!(
+            reader
+                .read_dependency_usage()
+                .unwrap()
+                .relational_index_prefixes,
+            2
+        );
+        stage_output(&mut reader);
+        update_input(
+            &db,
+            "UPDATE lines SET amount=42 WHERE w=1 AND d=$1 AND n=1",
+            &[Value::Int(district)],
+        );
+        let result = reader.commit();
+        if conflicts {
+            assert!(result.unwrap_err().is_retryable_transaction_conflict());
+        } else {
+            result.unwrap();
+        }
+    }
+}

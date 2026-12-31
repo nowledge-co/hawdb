@@ -81,3 +81,34 @@ independent progress rather than depending on benchmark timing thresholds.
 
 The [2026-11-22 local comparison](benchmarks/embedded_mvcc_macos_2026_11_22/README.md)
 records all samples, source/binary identity and both gains and regressions.
+
+## Serializable SQL reads over composite primary keys
+
+A single-table SELECT with necessary equalities on a leading part of the
+primary key can track just that prefix. For example, with primary key
+`(warehouse, district)`, the following read observes which districts exist.
+
+```sql
+SELECT district FROM districts WHERE warehouse = $1 ORDER BY district
+```
+
+Inserting or deleting a district in that warehouse, or moving a key into
+or out of it, invalidates the read. When the committed rows are resident,
+changing a balance alone leaves this membership read valid. A SELECT that
+reads, filters or sorts by the balance still depends on changes to matching
+rows. These checks apply even when the original result was empty.
+
+Membership tracking requires direct unaliased, unqualified key projections,
+simple key equality filters and optional direct key ordering. It excludes
+joins, aggregates, DISTINCT, LIMIT, OFFSET and key types whose equality can
+hide representation changes. Full keys retain the exact-row path. General
+reads may use a declared secondary index or a conservative table dependency.
+The `relational_index_prefixes` counter includes both kinds of primary prefix
+as well as secondary index prefixes.
+
+The same bounded key admission applies to read and commit. Only proper
+prefixes of composite keys up to 32 columns qualify. While readers are
+active, a changed key can add up to two read stamps per proper prefix.
+Uncertain prior membership invalidates both scopes. Exhausted summary
+budgets or incomplete captures retain conservative invalidation. These
+stamps are transient and do not change the WAL or checkpoint format.

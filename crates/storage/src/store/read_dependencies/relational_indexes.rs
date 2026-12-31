@@ -7,7 +7,9 @@ use super::*;
 use crate::relational::{
     RelationalIndexChangeCapture, RelationalRowChangeCapture, RelationalState, RelationalValue,
 };
-use crate::version::{relational_index_prefix_read_key, relational_index_prefix_read_key_bytes};
+use crate::version::{
+    relational_index_prefix_read_key, relational_index_prefix_read_key_bytes, PrimaryPrefixScope,
+};
 
 const MAX_WORK: usize = 65536;
 const MAX_METADATA_BYTES: usize = 64 * 1024;
@@ -21,6 +23,55 @@ impl Budget {
         self.work += 1;
         self.work <= MAX_WORK
     }
+    fn primary_prefixes(
+        &mut self,
+        before: &RelationalState,
+        change: &crate::relational::RelationalRowChange,
+        stamps: &mut VersionWriteSet,
+    ) -> Result<bool> {
+        let key = &change.primary_key;
+        if !(2..=32).contains(&key.0.len()) {
+            return Ok(true);
+        }
+        // Compare with the committed source, never with the staged row.
+        // A detached source cannot prove presence. Invalidate conservatively.
+        let membership_changed = change.row.is_none()
+            || !before.materialized_rows_resident()
+            || before.row(&change.table, key).is_none();
+        for end in 1..key.0.len() {
+            let values = &key.0[..end];
+            if !self.visit() || matches!(values[end - 1], RelationalValue::Overflow(_)) {
+                return Ok(false);
+            }
+            // Admission is monotonic with prefix length and shared with
+            // the reader. No longer tuple can be observed beyond this point.
+            let Some(bytes) =
+                relational_index_prefix_read_key_bytes(&change.table, "", values.iter())
+            else {
+                break;
+            };
+            for scope in [PrimaryPrefixScope::Rows, PrimaryPrefixScope::Membership] {
+                if scope == PrimaryPrefixScope::Membership && !membership_changed {
+                    continue;
+                }
+                let stamp = VersionKey::ReadRelationalPrimaryPrefix {
+                    table: change.table.clone(),
+                    prefix: crate::relational::RelationalKey(values.to_vec()),
+                    scope,
+                };
+                if stamps.contains_key(&stamp) {
+                    continue;
+                }
+                self.bytes = self.bytes.saturating_add(bytes);
+                if self.bytes > MAX_METADATA_BYTES {
+                    return Ok(false);
+                }
+                record_stamp(stamps, stamp)?;
+            }
+        }
+        Ok(true)
+    }
+
     fn prefix<'a>(
         &mut self,
         table: &str,
@@ -163,6 +214,9 @@ impl GraphStore {
                 )?;
                 previous_table = Some(change.table.as_str());
             }
+            if !budget.primary_prefixes(&self.relational_state, change, stamps)? {
+                return record_stamp(stamps, VersionKey::ReadBarrier);
+            }
             let Some(row) = &change.row else {
                 continue;
             };
@@ -222,6 +276,37 @@ mod tests {
         RelationalRow, RelationalScalarType, RelationalTableSchema, RelationalTransaction,
         RelationalWrite,
     };
+    #[test]
+    fn repeated_primary_prefixes_share_budget_and_exhaustion_is_reported() {
+        let before = RelationalState::default();
+        let mut change = crate::relational::RelationalRowChange {
+            table: "district".into(),
+            primary_key: RelationalKey(vec![
+                RelationalValue::BigInt(1),
+                RelationalValue::BigInt(1),
+            ]),
+            row: None,
+        };
+        let mut stamps = VersionWriteSet::default();
+        let mut budget = Budget { work: 0, bytes: 0 };
+        assert!(budget
+            .primary_prefixes(&before, &change, &mut stamps)
+            .unwrap());
+        let used = budget.bytes;
+        assert!(used > 0);
+        change.primary_key.0[1] = RelationalValue::BigInt(2);
+        assert!(budget
+            .primary_prefixes(&before, &change, &mut stamps)
+            .unwrap());
+        assert_eq!(budget.bytes, used);
+        assert_eq!(stamps.iter().count(), 2);
+        budget.bytes = MAX_METADATA_BYTES;
+        change.primary_key.0[0] = RelationalValue::BigInt(2);
+        assert!(!budget
+            .primary_prefixes(&before, &change, &mut stamps)
+            .unwrap());
+    }
+
     fn setup_with_included_columns(
         store: &mut GraphStore,
         catalog: &mut Catalog,
