@@ -657,15 +657,31 @@ fn parallel_initial_and_unordered_replacement_match_serial_determinism() {
         policy_epoch: None,
     };
     let query_vec = documents[17].embedding.as_ref().unwrap();
-    let baseline_lex = reader_p1
-        .search_with_options(
+    #[cfg(feature = "full-text-search")]
+    let baseline_lex = {
+        let out = reader_p1
+            .search_with_options(
+                "知识图谱 alpha_0017",
+                Some(query_vec),
+                SearchMode::Text,
+                query_opts.clone(),
+            )
+            .unwrap();
+        assert!(!out.result.hits.is_empty());
+        out
+    };
+    #[cfg(not(feature = "full-text-search"))]
+    assert!(matches!(
+        reader_p1.search_with_options(
             "知识图谱 alpha_0017",
             Some(query_vec),
             SearchMode::Text,
             query_opts.clone(),
-        )
-        .unwrap();
-    assert!(!baseline_lex.result.hits.is_empty());
+        ),
+        Err(HawDBError::CapabilityUnavailable {
+            capability: hawdb_core::RuntimeCapability::FullTextSearch,
+        })
+    ));
     #[cfg(feature = "vector-search")]
     let baseline_vec = reader_p1
         .search_with_options(
@@ -698,17 +714,35 @@ fn parallel_initial_and_unordered_replacement_match_serial_determinism() {
             documents,
             "{label}"
         );
-        let lex = reader
-            .search_with_options(
-                "知识图谱 alpha_0017",
-                Some(query_vec),
-                SearchMode::Text,
-                query_opts.clone(),
-            )
-            .unwrap();
-        assert_eq!(lex.result.hits, baseline_lex.result.hits, "{label}");
-        assert_eq!(
-            lex.result.total_hits, baseline_lex.result.total_hits,
+        #[cfg(feature = "full-text-search")]
+        {
+            let lex = reader
+                .search_with_options(
+                    "知识图谱 alpha_0017",
+                    Some(query_vec),
+                    SearchMode::Text,
+                    query_opts.clone(),
+                )
+                .unwrap();
+            assert_eq!(lex.result.hits, baseline_lex.result.hits, "{label}");
+            assert_eq!(
+                lex.result.total_hits, baseline_lex.result.total_hits,
+                "{label}"
+            );
+        }
+        #[cfg(not(feature = "full-text-search"))]
+        assert!(
+            matches!(
+                reader.search_with_options(
+                    "知识图谱 alpha_0017",
+                    Some(query_vec),
+                    SearchMode::Text,
+                    query_opts.clone(),
+                ),
+                Err(HawDBError::CapabilityUnavailable {
+                    capability: hawdb_core::RuntimeCapability::FullTextSearch,
+                })
+            ),
             "{label}"
         );
         #[cfg(feature = "vector-search")]
@@ -1163,6 +1197,7 @@ fn parallel_initial_release_benchmark() {
 
         // Measure query latency on the published root to confirm zero read regression.
         let reader = super::super::super::SearchOutOfCoreReader::open(&root).unwrap();
+        #[cfg(any(feature = "full-text-search", feature = "vector-search"))]
         let query_opts = SearchQueryOptions {
             limit: 10,
             offset: 0,
@@ -1171,15 +1206,20 @@ fn parallel_initial_release_benchmark() {
             metadata_filters: Default::default(),
             policy_epoch: None,
         };
-        let t_lex = Instant::now();
-        for q in 0..30usize {
-            let query = format!("知识图谱 category_{} cluster_{}", q % 31, (q * 7) % 113);
-            let out = reader
-                .search_with_options(&query, None, SearchMode::Text, query_opts.clone())
-                .unwrap();
-            assert!(!out.result.hits.is_empty());
-        }
-        let lex_ms = t_lex.elapsed().as_secs_f64() * 1000.0 / 30.0;
+        #[cfg(feature = "full-text-search")]
+        let lex_ms = {
+            let t_lex = Instant::now();
+            for q in 0..30usize {
+                let query = format!("知识图谱 category_{} cluster_{}", q % 31, (q * 7) % 113);
+                let out = reader
+                    .search_with_options(&query, None, SearchMode::Text, query_opts.clone())
+                    .unwrap();
+                assert!(!out.result.hits.is_empty());
+            }
+            t_lex.elapsed().as_secs_f64() * 1000.0 / 30.0
+        };
+        #[cfg(not(feature = "full-text-search"))]
+        let lex_ms = 0.0;
 
         #[cfg(feature = "vector-search")]
         let vec_ms = {
