@@ -18,6 +18,8 @@ use super::*;
 
 #[path = "graph_commit/checkpoint_delta.rs"]
 mod checkpoint_delta;
+#[path = "graph_commit/prefix_updates.rs"]
+mod prefix_updates;
 use crate::mutation::MatchedNodeSet;
 use hawdb_core::error::{OutOfCoreDeltaLimitCause, OutOfCoreDeltaLimitError};
 use hawdb_storage::version::{
@@ -532,10 +534,11 @@ impl GraphStore {
                 };
                 crate::relational::admit_transaction(&transaction, self.relational_mutation_limits)
                     .map_err(map_relational_staging_error)?;
-                collect_relational_version_writes(
+                collect_relational_version_writes_with_history(
                     &mut version_writes,
                     &transaction,
                     &self.relational_state,
+                    mvcc_read_epoch.map(|epoch| (&self.version_index, epoch)),
                 )?;
                 if let Some(read_epoch) = mvcc_read_epoch {
                     self.validate_version_writes(&version_writes, read_epoch)?;
@@ -626,6 +629,7 @@ impl GraphStore {
                     &mut version_writes,
                     &pending,
                     &self.relational_state,
+                    mvcc_read_epoch.map(|epoch| (&self.version_index, epoch)),
                 )?;
                 if let Some(read_epoch) = mvcc_read_epoch {
                     self.validate_version_writes(&version_writes, read_epoch)?;
@@ -733,10 +737,11 @@ impl GraphStore {
         {
             crate::relational::admit_transaction(&transaction, self.relational_mutation_limits)
                 .map_err(map_relational_staging_error)?;
-            collect_relational_version_writes(
+            collect_relational_version_writes_with_history(
                 &mut version_writes,
                 &transaction,
                 &self.relational_state,
+                mvcc_read_epoch.map(|epoch| (&self.version_index, epoch)),
             )?;
             // Detect a stale explicit key before staging can turn its duplicate
             // INSERT into an ordinary constraint error. Staging is still private;
@@ -4966,12 +4971,14 @@ fn collect_pending_relational_version_writes(
     writes: &mut VersionWriteSet,
     pending: &[hawdb_storage::relational::PendingRelationalWrite],
     state: &RelationalState,
+    validation: Option<(&VersionIndex, u64)>,
 ) -> Result<()> {
     use hawdb_storage::relational::{
         relational_unique_index_name, BoundWritePlan, PendingRelationalWrite, RelationalInsertMode,
     };
     let mut tables = VersionTables::new();
-    for entry in pending {
+    let mut prefixes = prefix_updates::PrefixUpdates::default();
+    for (position, entry) in pending.iter().enumerate() {
         let table = match entry {
             PendingRelationalWrite::Write(write) => match write {
                 RelationalWrite::Insert { table, .. }
@@ -5181,7 +5188,10 @@ fn collect_pending_relational_version_writes(
             }
             _ => unreachable!("explicit operation was selected above"),
         };
-        if !valid_shape {
+        if !valid_shape
+            && !(preserves_constraint_keys
+                && prefixes.admit(position, state, validation, schema, entry.into()))
+        {
             return record_live_version(writes, VersionKey::Database);
         }
     }
@@ -5306,7 +5316,10 @@ fn collect_pending_relational_version_writes(
         }
         Ok(())
     };
-    for entry in pending {
+    for (position, entry) in pending.iter().enumerate() {
+        if prefixes.record(position, writes)? {
+            continue;
+        }
         match entry {
             PendingRelationalWrite::Bound(bound) => match bound.plan.as_ref() {
                 BoundWritePlan::Insert { table, .. } => {
@@ -5431,15 +5444,26 @@ fn collect_pending_relational_version_writes(
     Ok(())
 }
 
+#[cfg(test)]
 fn collect_relational_version_writes(
     writes: &mut VersionWriteSet,
     transaction: &RelationalTransaction,
     state: &RelationalState,
 ) -> Result<()> {
+    collect_relational_version_writes_with_history(writes, transaction, state, None)
+}
+
+fn collect_relational_version_writes_with_history(
+    writes: &mut VersionWriteSet,
+    transaction: &RelationalTransaction,
+    state: &RelationalState,
+    validation: Option<(&VersionIndex, u64)>,
+) -> Result<()> {
     use hawdb_storage::relational::{relational_unique_index_name, RelationalInsertMode};
 
     let mut tables = VersionTables::new();
-    for write in &transaction.writes {
+    let mut prefixes = prefix_updates::PrefixUpdates::default();
+    for (position, write) in transaction.writes.iter().enumerate() {
         let table = match write {
             RelationalWrite::Insert { table, .. }
             | RelationalWrite::DeleteByPrimaryKey { table, .. }
@@ -5590,7 +5614,16 @@ fn collect_relational_version_writes(
             }
             _ => unreachable!("explicit operation was selected above"),
         };
-        if !valid_shape {
+        if !valid_shape
+            && !(preserves_constraint_keys
+                && prefixes.admit(
+                    position,
+                    state,
+                    validation,
+                    schema,
+                    prefix_updates::Update::Owned(write),
+                ))
+        {
             return record_live_version(writes, VersionKey::Database);
         }
     }
@@ -5643,7 +5676,10 @@ fn collect_relational_version_writes(
         }
         arc
     };
-    for write in &transaction.writes {
+    for (position, write) in transaction.writes.iter().enumerate() {
+        if prefixes.record(position, writes)? {
+            continue;
+        }
         match write {
             RelationalWrite::Insert { table, rows, .. } => {
                 let metadata = tables.get(table.as_str()).expect("classified table");
