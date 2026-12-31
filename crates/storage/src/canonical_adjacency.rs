@@ -2160,6 +2160,12 @@ pub struct CanonicalAdjacencyReader {
     poisoned: Arc<AtomicBool>,
 }
 
+type ScanAdjacencyBlock<'a> = dyn FnMut(
+        &CanonicalAdjacencyBlockDescriptor,
+        &mut CanonicalAdjacencyReadReport,
+    ) -> Result<CanonicalScanControl, CanonicalAdjacencyError>
+    + 'a;
+
 impl CanonicalAdjacencyReader {
     pub fn open(
         path: impl Into<PathBuf>,
@@ -2435,7 +2441,7 @@ impl CanonicalAdjacencyReader {
             CanonicalAdjacencyInput<'_>,
         ) -> Result<CanonicalScanControl, CanonicalAdjacencyError>,
     ) -> Result<(CanonicalAdjacencyReadReport, CanonicalScanControl), CanonicalAdjacencyError> {
-        self.scan_endpoint_blocks_control(endpoint, direction, rel_type, |block, report| {
+        self.scan_endpoint_blocks_control(endpoint, direction, rel_type, &mut |block, report| {
             let read = self.read_accounted_block(block, report)?;
             scan_block_for_endpoint(
                 &read.payload,
@@ -2452,15 +2458,14 @@ impl CanonicalAdjacencyReader {
         })
     }
 
+    // Share descriptor traversal across callers. Dispatch once per block,
+    // keeping the per-record consumer statically dispatched inside the block.
     fn scan_endpoint_blocks_control(
         &self,
         endpoint: NodeId,
         direction: AdjacencyDirection,
         rel_type: Option<RelTypeId>,
-        mut scan_block: impl FnMut(
-            &CanonicalAdjacencyBlockDescriptor,
-            &mut CanonicalAdjacencyReadReport,
-        ) -> Result<CanonicalScanControl, CanonicalAdjacencyError>,
+        scan_block: &mut ScanAdjacencyBlock<'_>,
     ) -> Result<(CanonicalAdjacencyReadReport, CanonicalScanControl), CanonicalAdjacencyError> {
         self.ensure_healthy()?;
         let (lower_bound, upper_bound, upper_run_key) =
