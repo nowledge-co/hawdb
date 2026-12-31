@@ -627,8 +627,10 @@ fn execute_grouped_aggregate<'a>(
         input_rows = input_rows.saturating_add(1);
         Ok(true)
     })?;
-    let mut current_key = None::<Vec<RelationalValue>>;
+    let mut current_key: Vec<RelationalValue> = Vec::new();
+    let mut has_current_key = false;
     let mut current_group = None::<Vec<AggregateProjectionState>>;
+    let empty_key_template_bytes = aggregate_group_base_memory_bytes(&[], &projection_template);
     let mut tracker = OperatorMemoryTracker::with_account(
         execution_memory.blocking_operator_bytes,
         memory_ledger.account(
@@ -658,23 +660,42 @@ fn execute_grouped_aggregate<'a>(
             row_runtime,
             select.having.is_none(),
             |row| {
-                let key = select
-                    .group_by
-                    .iter()
-                    .map(|column| resolve_column(row, column).cloned())
-                    .collect::<Result<Vec<_>>>()?;
-                if current_key.as_ref() != Some(&key) {
+                // Compare borrowed key refs against `current_key` before cloning
+                // so same-group rows allocate and clone nothing.
+                let key_refs = GroupKeyRefs::resolve(row, &select.group_by)?;
+                let key_slice = key_refs.as_slice();
+                let key_changed = !has_current_key
+                    || current_key.len() != key_slice.len()
+                    || current_key
+                        .iter()
+                        .zip(key_slice.iter().copied())
+                        .any(|(left, right)| left != right);
+                if key_changed {
                     if let Some(group) = current_group.take()
                         && !writer.emit_having_group(group)?
                     {
                         return Ok(false);
                     }
+                    // Release previous key payloads before resetting and admitting
+                    // the next group so old and new keys never overlap.
+                    current_key.clear();
+                    has_current_key = false;
                     tracker.reset();
+                    let key_payload_bytes = key_slice.iter().fold(0usize, |total, value| {
+                        total.saturating_add(
+                            std::mem::size_of::<RelationalValue>()
+                                .saturating_add(value.estimated_payload_bytes()),
+                        )
+                    });
                     charge_aggregate_memory(
-                        aggregate_group_base_memory_bytes(&key, &projection_template),
+                        empty_key_template_bytes.saturating_add(key_payload_bytes),
                         &mut tracker,
                     )?;
-                    current_key = Some(key);
+                    if current_key.capacity() < key_slice.len() {
+                        current_key.reserve_exact(key_slice.len());
+                    }
+                    current_key.extend(key_slice.iter().map(|value| (*value).clone()));
+                    has_current_key = true;
                     current_group = Some(projection_template.clone());
                 }
                 let group = current_group
@@ -1589,5 +1610,169 @@ mod direct_rows_arena_tests {
             plan.duplicate_at.is_none(),
             "hidden HAVING slot name=\"\" must not collide with visible empty alias"
         );
+    }
+
+    #[test]
+    fn sort_grouped_aggregate_borrowed_key_matches_in_memory_across_types_and_width() {
+        let run_with_budget = |sql: &str, blocking_bytes: usize, include_rows: bool| {
+            let mut state = RelationalState::default();
+            let table = hawdb_storage::relational::RelationalTableSchema {
+                materialized_view: None,
+                name: "items".into(),
+                columns: vec![
+                    hawdb_storage::relational::RelationalColumnSchema {
+                        name: "id".into(),
+                        scalar_type: hawdb_storage::relational::RelationalScalarType::BigInt,
+                        nullable: false,
+                        default: None,
+                    },
+                    hawdb_storage::relational::RelationalColumnSchema {
+                        name: "tag".into(),
+                        scalar_type: hawdb_storage::relational::RelationalScalarType::Text,
+                        nullable: true,
+                        default: None,
+                    },
+                    hawdb_storage::relational::RelationalColumnSchema {
+                        name: "blob".into(),
+                        scalar_type: hawdb_storage::relational::RelationalScalarType::Bytea,
+                        nullable: true,
+                        default: None,
+                    },
+                    hawdb_storage::relational::RelationalColumnSchema {
+                        name: "score".into(),
+                        scalar_type:
+                            hawdb_storage::relational::RelationalScalarType::DoublePrecision,
+                        nullable: true,
+                        default: None,
+                    },
+                    hawdb_storage::relational::RelationalColumnSchema {
+                        name: "k1".into(),
+                        scalar_type: hawdb_storage::relational::RelationalScalarType::BigInt,
+                        nullable: true,
+                        default: None,
+                    },
+                    hawdb_storage::relational::RelationalColumnSchema {
+                        name: "k2".into(),
+                        scalar_type: hawdb_storage::relational::RelationalScalarType::BigInt,
+                        nullable: true,
+                        default: None,
+                    },
+                    hawdb_storage::relational::RelationalColumnSchema {
+                        name: "val".into(),
+                        scalar_type: hawdb_storage::relational::RelationalScalarType::BigInt,
+                        nullable: false,
+                        default: None,
+                    },
+                ],
+                primary_key: vec!["id".into()],
+                unique_constraints: Vec::new(),
+                foreign_keys: Vec::new(),
+                indexes: Vec::new(),
+            };
+            let mut rows = Vec::new();
+            if include_rows {
+                let sample_rows = [
+                    (1, Some("alpha"), Some(vec![1u8, 2]), Some(1.5), 1, 10, 5),
+                    (2, Some("alpha"), Some(vec![1u8, 2]), Some(1.5), 1, 10, 7),
+                    (3, None, None, None, 2, 20, 3),
+                    (4, None, None, None, 2, 20, 4),
+                    (5, Some("beta"), Some(vec![3u8]), Some(f64::NAN), 3, 30, 9),
+                    (6, Some("beta"), Some(vec![3u8]), Some(f64::NAN), 3, 30, 11),
+                    (7, Some("gamma"), Some(vec![4u8]), Some(-0.0), 4, 40, 2),
+                    (8, Some("gamma"), Some(vec![4u8]), Some(0.0), 4, 40, 6),
+                ];
+                for (id, tag, blob, score, k1, k2, val) in sample_rows {
+                    rows.push(hawdb_storage::relational::RelationalRow::new(vec![
+                        RelationalValue::BigInt(id),
+                        tag.map_or(RelationalValue::Null, |s| RelationalValue::Text(s.into())),
+                        blob.map_or(RelationalValue::Null, RelationalValue::Bytea),
+                        score.map_or(RelationalValue::Null, RelationalValue::DoublePrecision),
+                        RelationalValue::BigInt(k1),
+                        RelationalValue::BigInt(k2),
+                        RelationalValue::BigInt(val),
+                    ]));
+                }
+            }
+            let writes = vec![
+                hawdb_storage::relational::RelationalWrite::CreateTable(table),
+                hawdb_storage::relational::RelationalWrite::Insert {
+                    table: "items".into(),
+                    rows,
+                    mode: hawdb_storage::relational::RelationalInsertMode::Error,
+                },
+            ];
+            state = state
+                .stage_transaction(
+                    hawdb_storage::relational::RelationalTransaction { writes },
+                    hawdb_storage::relational::RelationalMutationLimits::default(),
+                    hawdb_storage::relational::RelationalOverflowConfig::default(),
+                )
+                .unwrap();
+            let memory = hawdb_executor::ExecutionMemoryConfig {
+                blocking_operator_bytes: std::num::NonZeroUsize::new(blocking_bytes).unwrap(),
+                query_memory_bytes: std::num::NonZeroUsize::new(64 * 1024 * 1024).unwrap(),
+                batch_payload_bytes: std::num::NonZeroUsize::new(8 * 1024 * 1024).unwrap(),
+                ..Default::default()
+            };
+            let limits = RelationalQueryLimits {
+                max_output_rows: 1_000,
+                max_intermediate_rows: 1_000,
+                max_output_payload_bytes: 1024 * 1024,
+                max_candidate_work: 10_000,
+                index_read: hawdb_storage::relational::RelationalIndexReadLimits::default(),
+                row_read: hawdb_storage::relational::RelationalRowPageSnapshotReadLimits::default(),
+                hydration: hawdb_storage::relational::RelationalHydrationBudget::default(),
+            };
+            let output = super::super::execute_relational_query_sql_with_runtime(
+                sql,
+                &[],
+                &state,
+                super::super::RelationalQueryReadModes::new(
+                    crate::index_access::RelationalIndexReadMode::Materialized,
+                    crate::row_access::RelationalRowReadMode::CanonicalMemory,
+                ),
+                limits,
+                &memory,
+                None,
+            )
+            .unwrap();
+            for report in &output.blocking_operator_memory_reports {
+                assert!(
+                    report.peak_tracked_bytes <= report.budget_bytes,
+                    "operator {} exceeded budget: {} > {}",
+                    report.operator,
+                    report.peak_tracked_bytes,
+                    report.budget_bytes
+                );
+            }
+            let mut rows = output.rows.into_rows();
+            rows.sort_by_key(|row| format!("{row:?}"));
+            (rows, output.blocking_operator_memory_reports)
+        };
+
+        let queries = [
+            // Single text key (inline GroupKeyRefs)
+            "SELECT tag, COUNT(*) AS c, SUM(val) AS s FROM items GROUP BY tag",
+            // Single text key with HAVING
+            "SELECT tag, COUNT(*) AS c, SUM(val) AS s FROM items GROUP BY tag HAVING SUM(val) > 5",
+            // 5-column GROUP BY (heap GroupKeyRefs > 4) incl. NULL, Bytea, DoublePrecision NaN/-0.0/+0.0
+            "SELECT tag, blob, score, k1, k2, SUM(val) AS s FROM items GROUP BY tag, blob, score, k1, k2",
+        ];
+        for sql in queries {
+            // Large budget hits in-memory hash aggregate; tight budget (enough for 1 group
+            // but below the hash table's multi-group footprint) forces sort-grouped merge.
+            let (in_mem_rows, _) = run_with_budget(sql, 4 * 1024 * 1024, true);
+            let (sort_rows, sort_reports) = run_with_budget(sql, 4096, true);
+            assert_eq!(sort_rows, in_mem_rows, "mismatch for {sql}");
+            assert!(
+                sort_reports
+                    .iter()
+                    .any(|report| report.operator == "SortExec"),
+                "expected sort-grouped fallback for {sql}, got {sort_reports:?}"
+            );
+            // Empty input on forced sort path must emit 0 rows with bounded peak memory.
+            let (empty_rows, _) = run_with_budget(sql, 4096, false);
+            assert!(empty_rows.is_empty());
+        }
     }
 }
