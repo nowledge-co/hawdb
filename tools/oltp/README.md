@@ -33,6 +33,42 @@ request index and transaction type when execution fails; the manifest retains
 all its parameters. Build/setup/validation failures are separate from measured
 transaction failures. Partial stores and existing receipts remain available.
 
+### Compare two saved runs
+
+Freeze once. Replay the same manifest in both checkouts with identical release
+profiles, backends and round counts. Use fresh directories named before and after.
+Set `OLTP_SOURCE_REVISION` at build time to label each binary, or record revisions
+separately. The read-only comparison can use a checked binary.
+
+```console
+cargo run --locked --manifest-path tools/oltp/Cargo.toml -- diff before after
+cargo run --locked --manifest-path tools/oltp/Cargo.toml -- diff before after --json
+```
+
+Keep each original manifest.json (64 MiB maximum) and report.json (256 MiB
+maximum for diff). Failure markers, unverified results, mismatched workloads,
+platforms, profiles, durability, SQL, SQLite versions, HawDB features or
+backend/round order stop comparison. Diff checks request identities, recomputes
+statistics and verifies matching pre/post-reopen digests. Single-client results
+must also agree across versions on outputs and final digest. Concurrent
+schedules may differ. Keep hardware and background load comparable.
+
+Each row pairs one backend and round. Positive change means a larger value.
+A zero baseline yields n/a (JSON null). Committed TPS excludes expected
+rollbacks from the numerator and uses measured wall time. Latency includes
+all measured samples. Check sample counts before interpreting rare-event p99.
+Diff omits timing fields missing in either report, including older reports.
+The following phases are outside measured TPS.
+
+| Metric | Report field | Timed work |
+|---|---|---|
+| validate_ms | validation_ns | Final validation on an open session |
+| reopen_ms | reopen_connect_ns | Open existing store and connect first session |
+| recheck_ms | reopen_validation_ns | Repeat final validation on that session |
+
+Validation includes workload logic and reads. A slow recheck warrants profiling
+individual queries after reopen.
+
 Defaults: one warehouse, ten districts, thirty customers/orders per district,
 100 items, one client, 20 warmup and 100 measured requests per client. Change
 `--warehouses`, `--districts`, `--customers`, `--items`, `--clients`, `--transactions`
