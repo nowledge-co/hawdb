@@ -965,25 +965,13 @@ impl ProjectedGraph {
                 debug_assert!(original_positions.contains_key(&assignment.node));
             }
         }
-        let mut nodes: Vec<_> = assignments
-            .iter()
-            .map(|assignment| assignment.community)
-            .collect();
-        nodes.sort_unstable();
-        nodes.dedup();
-        let node_count = nodes.len();
-        if node_count == self.nodes.len() {
+        let Some((nodes, assignment_positions)) =
+            compact_community_assignments(assignments, self.nodes.len())
+        else {
             return Ok(None);
-        }
-        let assignment_positions: Vec<usize> = assignments
-            .iter()
-            .map(|assignment| {
-                nodes
-                    .binary_search(&assignment.community)
-                    .expect("community present in deduplicated nodes")
-            })
-            .collect();
+        };
 
+        let node_count = nodes.len();
         let store_incoming = self.layout.stores_incoming();
         let mut offsets = vec![0usize; node_count + 1];
         let mut incoming_offsets = store_incoming.then(|| vec![0usize; node_count + 1]);
@@ -1417,6 +1405,108 @@ fn compact_csr_adjacency(offsets: &mut [usize], neighbors: &mut Vec<usize>) {
         read_start = read_end;
     }
     neighbors.truncate(write_pos);
+}
+
+fn compact_community_assignments(
+    assignments: &[CommunityAssignment],
+    current_node_count: usize,
+) -> Option<(Vec<NodeId>, Vec<usize>)> {
+    if assignments.is_empty() {
+        return (current_node_count != 0).then(|| (Vec::new(), Vec::new()));
+    }
+
+    const DENSE_MIN_SPAN: usize = 64;
+    const DENSE_MAX_SPAN: usize = 1 << 20;
+
+    let dense_limit = assignments
+        .len()
+        .saturating_mul(2)
+        .clamp(DENSE_MIN_SPAN, DENSE_MAX_SPAN);
+    let dense_limit_u64 = u64::try_from(dense_limit).expect("dense limit fits in u64");
+
+    let mut min_community = assignments[0].community.0;
+    let mut max_community = min_community;
+    let mut within_dense_limit = true;
+    for assignment in &assignments[1..] {
+        let value = assignment.community.0;
+        if value < min_community {
+            min_community = value;
+            if max_community - min_community >= dense_limit_u64 {
+                within_dense_limit = false;
+                break;
+            }
+        } else if value > max_community {
+            max_community = value;
+            if max_community - min_community >= dense_limit_u64 {
+                within_dense_limit = false;
+                break;
+            }
+        }
+    }
+
+    let dense_span = within_dense_limit
+        .then(|| max_community - min_community + 1)
+        .and_then(|span| usize::try_from(span).ok());
+
+    if let Some(span) = dense_span {
+        // Safe: span <= DENSE_MAX_SPAN (1 << 20) fits in both u32 and usize on wasm32+.
+        let mut stack_slots = [u32::MAX; DENSE_MIN_SPAN];
+        let mut heap_slots = Vec::new();
+        let slot_map: &mut [u32] = if span <= DENSE_MIN_SPAN {
+            &mut stack_slots[..span]
+        } else {
+            heap_slots.resize(span, u32::MAX);
+            &mut heap_slots[..]
+        };
+        let mut node_count = 0usize;
+        for assignment in assignments {
+            let offset = (assignment.community.0 - min_community) as usize;
+            if slot_map[offset] == u32::MAX {
+                slot_map[offset] = 0;
+                node_count += 1;
+            }
+        }
+        if node_count == current_node_count {
+            return None;
+        }
+        let mut nodes = Vec::with_capacity(node_count);
+        let mut next_position = 0u32;
+        for (offset, slot) in slot_map.iter_mut().enumerate() {
+            if *slot != u32::MAX {
+                *slot = next_position;
+                next_position += 1;
+                nodes.push(NodeId(min_community + offset as u64));
+            }
+        }
+        debug_assert_eq!(nodes.len(), node_count);
+        let mut assignment_positions = Vec::with_capacity(assignments.len());
+        for assignment in assignments {
+            let offset = (assignment.community.0 - min_community) as usize;
+            assignment_positions.push(slot_map[offset] as usize);
+        }
+        return Some((nodes, assignment_positions));
+    }
+
+    // Sparse fallback: keep the compact 8-byte NodeId sort + dedup + binary_search
+    // path so non-contracting and small sparse inputs incur zero regression.
+    let mut nodes: Vec<_> = assignments
+        .iter()
+        .map(|assignment| assignment.community)
+        .collect();
+    nodes.sort_unstable();
+    nodes.dedup();
+    if nodes.len() == current_node_count {
+        return None;
+    }
+    let assignment_positions: Vec<usize> = assignments
+        .iter()
+        .map(|assignment| {
+            nodes
+                .binary_search(&assignment.community)
+                .expect("community present in deduplicated nodes")
+        })
+        .collect();
+    Some((nodes, assignment_positions))
 }
 
 fn prefix_sum_offsets(offsets: &mut [usize]) -> usize {
@@ -2943,5 +3033,400 @@ mod tests {
             .iter()
             .map(|(key, value)| ((*key).to_string(), Value::Int(*value)))
             .collect()
+    }
+
+    fn legacy_contract_by_communities(
+        graph: &ProjectedGraph,
+        assignments: &[super::CommunityAssignment],
+    ) -> Option<(ProjectedGraph, Vec<usize>)> {
+        let mut nodes: Vec<_> = assignments
+            .iter()
+            .map(|assignment| assignment.community)
+            .collect();
+        nodes.sort_unstable();
+        nodes.dedup();
+        let node_count = nodes.len();
+        if node_count == graph.nodes.len() {
+            return None;
+        }
+        let assignment_positions: Vec<usize> = assignments
+            .iter()
+            .map(|assignment| {
+                nodes
+                    .binary_search(&assignment.community)
+                    .expect("community present in deduplicated nodes")
+            })
+            .collect();
+
+        let store_incoming = graph.layout.stores_incoming();
+        let mut offsets = vec![0usize; node_count + 1];
+        let mut incoming_offsets = store_incoming.then(|| vec![0usize; node_count + 1]);
+
+        let mut count_edge = |source: usize, target: usize| {
+            let source_position = assignment_positions[source];
+            let target_position = assignment_positions[target];
+            if source_position == target_position {
+                return;
+            }
+            offsets[source_position + 1] += 1;
+            if let Some(in_offsets) = incoming_offsets.as_mut() {
+                in_offsets[target_position + 1] += 1;
+            }
+        };
+        if graph.layout == ProjectionLayout::Incoming {
+            for target in 0..graph.nodes.len() {
+                for source in graph.incoming_source_indexes(target) {
+                    count_edge(source, target);
+                }
+            }
+        } else {
+            for source in 0..graph.nodes.len() {
+                for target in graph.outgoing_target_indexes(source) {
+                    count_edge(source, target);
+                }
+            }
+        }
+
+        let target_count = super::prefix_sum_offsets(&mut offsets);
+        let mut targets = vec![0usize; target_count];
+        let mut incoming_sources = incoming_offsets
+            .as_mut()
+            .map(|in_offsets| vec![0usize; super::prefix_sum_offsets(in_offsets)]);
+
+        let mut fill_edge = |source: usize, target: usize| {
+            let source_position = assignment_positions[source];
+            let target_position = assignment_positions[target];
+            if source_position == target_position {
+                return;
+            }
+            let out_slot = offsets[source_position];
+            targets[out_slot] = target_position;
+            offsets[source_position] = out_slot + 1;
+            if let (Some(in_offsets), Some(in_sources)) =
+                (incoming_offsets.as_mut(), incoming_sources.as_mut())
+            {
+                let in_slot = in_offsets[target_position];
+                in_sources[in_slot] = source_position;
+                in_offsets[target_position] = in_slot + 1;
+            }
+        };
+        if graph.layout == ProjectionLayout::Incoming {
+            for target in 0..graph.nodes.len() {
+                for source in graph.incoming_source_indexes(target) {
+                    fill_edge(source, target);
+                }
+            }
+        } else {
+            for source in 0..graph.nodes.len() {
+                for target in graph.outgoing_target_indexes(source) {
+                    fill_edge(source, target);
+                }
+            }
+        }
+
+        super::finalize_csr(node_count, &mut offsets, &mut targets);
+        if let (Some(in_offsets), Some(in_sources)) =
+            (incoming_offsets.as_mut(), incoming_sources.as_mut())
+        {
+            super::finalize_csr(node_count, in_offsets, in_sources);
+        }
+        let edge_count = if graph.layout == ProjectionLayout::Undirected {
+            let mut edge_count = 0usize;
+            for source in 0..nodes.len() {
+                for target in &targets[offsets[source]..offsets[source + 1]] {
+                    edge_count = edge_count.saturating_add(usize::from(source <= *target));
+                }
+            }
+            edge_count
+        } else {
+            targets.len()
+        };
+        let memory_estimate =
+            super::projection_memory_estimate(graph.layout, nodes.len(), edge_count);
+        let nodes_sorted = super::is_strictly_sorted_nodes(&nodes);
+        Some((
+            ProjectedGraph {
+                nodes,
+                nodes_sorted,
+                offsets,
+                targets,
+                incoming_offsets,
+                incoming_sources,
+                layout: graph.layout,
+                edge_count,
+                memory_estimate,
+            },
+            assignment_positions,
+        ))
+    }
+
+    fn assert_contract_parity(
+        graph: &ProjectedGraph,
+        assignments: &[super::CommunityAssignment],
+        ctx: &str,
+    ) {
+        let got = graph.contract_by_communities(assignments, None).unwrap();
+        let expected = legacy_contract_by_communities(graph, assignments);
+        match (got, expected) {
+            (None, None) => {}
+            (Some((g, gp)), Some((e, ep))) => {
+                assert_eq!(g.nodes, e.nodes, "nodes mismatch for {ctx}");
+                assert_eq!(
+                    g.nodes_sorted, e.nodes_sorted,
+                    "nodes_sorted mismatch for {ctx}"
+                );
+                assert_eq!(g.offsets, e.offsets, "offsets mismatch for {ctx}");
+                assert_eq!(g.targets, e.targets, "targets mismatch for {ctx}");
+                assert_eq!(
+                    g.incoming_offsets, e.incoming_offsets,
+                    "incoming_offsets mismatch for {ctx}"
+                );
+                assert_eq!(
+                    g.incoming_sources, e.incoming_sources,
+                    "incoming_sources mismatch for {ctx}"
+                );
+                assert_eq!(g.layout, e.layout, "layout mismatch for {ctx}");
+                assert_eq!(g.edge_count, e.edge_count, "edge_count mismatch for {ctx}");
+                assert_eq!(
+                    g.memory_estimate, e.memory_estimate,
+                    "memory_estimate mismatch for {ctx}"
+                );
+                assert_eq!(gp, ep, "assignment_positions mismatch for {ctx}");
+            }
+            (got, expected) => panic!(
+                "option mismatch for {ctx}: got_some={} expected_some={}",
+                got.is_some(),
+                expected.is_some()
+            ),
+        }
+    }
+
+    #[test]
+    fn contract_by_communities_dense_and_sparse_match_legacy_exactly() {
+        let mut catalog = Catalog::default();
+        let mut store = GraphStore::in_memory();
+        let ids: Vec<_> = (0..12_i64)
+            .map(|i| {
+                store
+                    .create_node(&mut catalog, "N", properties(&[("id", i)]))
+                    .unwrap()
+            })
+            .collect();
+        for (a, b) in [
+            (0, 1),
+            (1, 2),
+            (2, 0),
+            (2, 3),
+            (3, 4),
+            (4, 5),
+            (5, 3),
+            (5, 6),
+            (6, 7),
+            (7, 8),
+            (8, 9),
+            (9, 10),
+            (10, 11),
+            (0, 0),
+            (2, 0),
+        ] {
+            store
+                .create_relationship(&mut catalog, ids[a], ids[b], "R", BTreeMap::new())
+                .unwrap();
+        }
+
+        // Empty graph across all layouts.
+        for layout in [
+            ProjectionLayout::Outgoing,
+            ProjectionLayout::Incoming,
+            ProjectionLayout::Bidirectional,
+            ProjectionLayout::Undirected,
+        ] {
+            let empty = ProjectedGraph::try_from_store_with_node_filter_and_layout(
+                &store,
+                None,
+                |_| false,
+                layout,
+                ProjectionMemoryBudget::unlimited(),
+            )
+            .unwrap();
+            assert_contract_parity(&empty, &[], &format!("empty layout={layout:?}"));
+        }
+
+        // Single-node graph (always non-contracting -> None).
+        let single_node = ProjectedGraph::try_from_store_with_node_filter_and_layout(
+            &store,
+            None,
+            |node| node.id == ids[0],
+            ProjectionLayout::Bidirectional,
+            ProjectionMemoryBudget::unlimited(),
+        )
+        .unwrap();
+        assert_contract_parity(
+            &single_node,
+            &[super::CommunityAssignment {
+                node: ids[0],
+                community: ids[0],
+            }],
+            "single_node_self",
+        );
+        assert_contract_parity(
+            &single_node,
+            &[super::CommunityAssignment {
+                node: ids[0],
+                community: NodeId(u64::MAX),
+            }],
+            "single_node_u64_max",
+        );
+
+        // Non-empty 12-node graph tested across all 4 layouts and community shapes.
+        let dense_limit = (ids.len() * 2).clamp(64, 1 << 20) as u64; // 64
+        let dense_cases: Vec<(&str, Vec<NodeId>)> = vec![
+            (
+                "dense_contiguous",
+                vec![
+                    NodeId(2),
+                    NodeId(0),
+                    NodeId(2),
+                    NodeId(1),
+                    NodeId(1),
+                    NodeId(0),
+                    NodeId(3),
+                    NodeId(3),
+                    NodeId(2),
+                    NodeId(1),
+                    NodeId(0),
+                    NodeId(3),
+                ],
+            ),
+            (
+                "dense_gapped",
+                vec![
+                    NodeId(50),
+                    NodeId(10),
+                    NodeId(50),
+                    NodeId(25),
+                    NodeId(25),
+                    NodeId(10),
+                    NodeId(63),
+                    NodeId(63),
+                    NodeId(50),
+                    NodeId(0),
+                    NodeId(0),
+                    NodeId(63),
+                ],
+            ),
+            ("dense_all_one_community", vec![NodeId(42); ids.len()]),
+            (
+                "dense_exact_limit_span",
+                vec![
+                    NodeId(dense_limit - 1),
+                    NodeId(0),
+                    NodeId(dense_limit - 1),
+                    NodeId(17),
+                    NodeId(17),
+                    NodeId(0),
+                    NodeId(31),
+                    NodeId(31),
+                    NodeId(17),
+                    NodeId(0),
+                    NodeId(31),
+                    NodeId(dense_limit - 1),
+                ],
+            ),
+            (
+                "dense_all_unique_early_exit",
+                (0..ids.len() as u64).rev().map(NodeId).collect(),
+            ),
+            (
+                "sparse_limit_plus_one_span",
+                vec![
+                    NodeId(dense_limit),
+                    NodeId(0),
+                    NodeId(dense_limit),
+                    NodeId(17),
+                    NodeId(17),
+                    NodeId(0),
+                    NodeId(31),
+                    NodeId(31),
+                    NodeId(17),
+                    NodeId(0),
+                    NodeId(31),
+                    NodeId(dense_limit),
+                ],
+            ),
+            (
+                "sparse_zero_and_u64_max",
+                vec![
+                    NodeId(u64::MAX),
+                    NodeId(0),
+                    NodeId(u64::MAX),
+                    NodeId(1_000_000_000),
+                    NodeId(1_000_000_000),
+                    NodeId(0),
+                    NodeId(u64::MAX - 1),
+                    NodeId(u64::MAX - 1),
+                    NodeId(0),
+                    NodeId(u64::MAX),
+                    NodeId(1_000_000_000),
+                    NodeId(u64::MAX - 1),
+                ],
+            ),
+            ("sparse_all_one_u64_max", vec![NodeId(u64::MAX); ids.len()]),
+            (
+                "sparse_all_unique_early_exit",
+                (0..ids.len() as u64).map(|i| NodeId(i * 100_000)).collect(),
+            ),
+        ];
+
+        for layout in [
+            ProjectionLayout::Outgoing,
+            ProjectionLayout::Incoming,
+            ProjectionLayout::Bidirectional,
+            ProjectionLayout::Undirected,
+        ] {
+            let graph = ProjectedGraph::try_from_store_with_node_filter_and_layout(
+                &store,
+                None,
+                |_| true,
+                layout,
+                ProjectionMemoryBudget::unlimited(),
+            )
+            .unwrap();
+            for (name, communities) in &dense_cases {
+                let assignments: Vec<_> = graph
+                    .nodes()
+                    .iter()
+                    .copied()
+                    .zip(communities.iter().copied())
+                    .map(|(node, community)| super::CommunityAssignment { node, community })
+                    .collect();
+                assert_contract_parity(&graph, &assignments, &format!("{name} layout={layout:?}"));
+            }
+        }
+
+        // Direct boundary checks on compact_community_assignments including empty
+        // assignments against non-empty graph and 0..=u64::MAX extreme span.
+        assert_eq!(super::compact_community_assignments(&[], 0), None);
+        assert_eq!(
+            super::compact_community_assignments(&[], 3),
+            Some((Vec::new(), Vec::new()))
+        );
+        let at_zero_max = [
+            super::CommunityAssignment {
+                node: NodeId(0),
+                community: NodeId(u64::MAX),
+            },
+            super::CommunityAssignment {
+                node: NodeId(1),
+                community: NodeId(0),
+            },
+            super::CommunityAssignment {
+                node: NodeId(2),
+                community: NodeId(u64::MAX),
+            },
+        ];
+        let (nodes, positions) = super::compact_community_assignments(&at_zero_max, 3).unwrap();
+        assert_eq!(nodes, vec![NodeId(0), NodeId(u64::MAX)]);
+        assert_eq!(positions, vec![1, 0, 1]);
     }
 }
