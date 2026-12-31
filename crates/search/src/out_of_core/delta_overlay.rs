@@ -616,7 +616,7 @@ impl SearchOutOfCoreDeltaOverlay {
     }
 
     #[allow(clippy::too_many_arguments)]
-    pub(super) fn score_vectors_into(
+    pub(super) fn visit_scored_vectors<F>(
         &self,
         query_embedding: &[f32],
         metric: VectorDistance,
@@ -624,10 +624,13 @@ impl SearchOutOfCoreDeltaOverlay {
         predicates: &SearchPredicateSet,
         typed_predicates: &hawdb_optimizer_predicate::TypedSearchPredicateSet,
         allowed_overlay_ids: Option<&[String]>,
-        collector: &mut BoundedScoreCollector,
         vector_document_count: &mut usize,
         task_context: Option<&RuntimeTaskContext>,
-    ) -> Result<()> {
+        mut visit: F,
+    ) -> Result<()>
+    where
+        F: FnMut(&str, f64) -> Result<()>,
+    {
         if self.live_count == 0 || typed_predicates.is_unsatisfiable() {
             return Ok(());
         }
@@ -666,9 +669,35 @@ impl SearchOutOfCoreDeltaOverlay {
             if let Some(score) = query_scorer.score(embedding)
                 && score > 0.0
             {
-                collector.push_borrowed(&entry.document.id, score)?;
+                visit(&entry.document.id, score)?;
             }
         }
         Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn score_vectors_into(
+        &self,
+        query_embedding: &[f32],
+        metric: VectorDistance,
+        scoring: SearchVectorScoring,
+        predicates: &SearchPredicateSet,
+        typed_predicates: &hawdb_optimizer_predicate::TypedSearchPredicateSet,
+        allowed_overlay_ids: Option<&[String]>,
+        collector: &mut BoundedScoreCollector,
+        vector_document_count: &mut usize,
+        task_context: Option<&RuntimeTaskContext>,
+    ) -> Result<()> {
+        self.visit_scored_vectors(
+            query_embedding,
+            metric,
+            scoring,
+            predicates,
+            typed_predicates,
+            allowed_overlay_ids,
+            vector_document_count,
+            task_context,
+            |id, score| collector.push_borrowed(id, score),
+        )
     }
 }

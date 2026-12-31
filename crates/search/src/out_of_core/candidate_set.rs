@@ -886,6 +886,21 @@ impl CandidateSet<'_> {
     }
 
     #[cfg(feature = "vector-search")]
+    pub(super) fn vector_allowlist_required_bytes(&self, layer: usize) -> Result<usize> {
+        match self {
+            Self::All(_) => Ok(0),
+            Self::Spilled(set) => {
+                let (_, _, required_working_bytes) = set.vector_allowlist_layout(layer)?;
+                Ok(usize::try_from(required_working_bytes).unwrap_or(usize::MAX))
+            }
+            Self::Shared { .. } => {
+                Ok(usize::try_from(self.vector_allowlist_working_bytes(layer)?)
+                    .unwrap_or(usize::MAX))
+            }
+        }
+    }
+
+    #[cfg(feature = "vector-search")]
     pub(super) fn vector_ordinals_for_layer(
         &self,
         layer: usize,
@@ -1238,6 +1253,12 @@ impl BlockBuffer {
 pub(super) struct Ordinals {
     values: Vec<u64>,
     _memory: Option<QueryMemoryLease>,
+}
+#[cfg(feature = "vector-search")]
+impl Ordinals {
+    pub(super) fn into_vec(self) -> Vec<u64> {
+        self.values
+    }
 }
 #[cfg(feature = "vector-search")]
 impl std::ops::Deref for Ordinals {

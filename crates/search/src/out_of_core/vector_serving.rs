@@ -2947,7 +2947,7 @@ impl SearchOutOfCoreReader {
     }
 
     #[cfg(feature = "vector-search")]
-    fn layer_has_vectors(artifact: &super::SearchOutOfCoreSegmentReader) -> bool {
+    pub(super) fn layer_has_vectors(artifact: &super::SearchOutOfCoreSegmentReader) -> bool {
         artifact
             .layout
             .segments
@@ -3027,7 +3027,7 @@ impl SearchOutOfCoreReader {
     }
 
     #[cfg(feature = "vector-search")]
-    fn vector_layers_use_diskann(&self) -> bool {
+    pub(super) fn vector_layers_use_diskann(&self) -> bool {
         let mut found = false;
         for artifact in &self.segments {
             if Self::layer_has_vectors(artifact) {

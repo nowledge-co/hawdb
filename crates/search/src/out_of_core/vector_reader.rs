@@ -204,6 +204,51 @@ impl Projection {
         }
     }
 
+    pub(super) fn open_diskann_resumable_cursor(
+        &self,
+        query: &[f32],
+        allowed_ids: Option<Vec<u64>>,
+        options: hawdb_vector_projection::diskann::DiskAnnResumableCursorOptions,
+        task: Option<&hawdb_core::RuntimeTaskContext>,
+    ) -> Option<
+        hawdb_vector_projection::Result<hawdb_vector_projection::diskann::DiskAnnResumableCursor>,
+    > {
+        match self {
+            Self::DiskAnn(value) => {
+                Some(value.open_resumable_cursor(query, allowed_ids, options, task))
+            }
+            Self::AdmittedDiskAnn(value) => {
+                Some(value.open_resumable_cursor(query, allowed_ids, options, task))
+            }
+            Self::Ordinary(_) | Self::Admitted(_) => None,
+        }
+    }
+
+    pub(super) fn next_diskann_resumable_batch(
+        &self,
+        cursor: &mut hawdb_vector_projection::diskann::DiskAnnResumableCursor,
+        expected_snapshot_identity: &str,
+        batch_size: usize,
+        task: Option<&hawdb_core::RuntimeTaskContext>,
+    ) -> Option<hawdb_vector_projection::Result<hawdb_vector_projection::diskann::DiskAnnCursorBatch>>
+    {
+        match self {
+            Self::DiskAnn(value) => Some(value.next_resumable_cursor_batch(
+                cursor,
+                expected_snapshot_identity,
+                batch_size,
+                task,
+            )),
+            Self::AdmittedDiskAnn(value) => Some(value.next_resumable_cursor_batch(
+                cursor,
+                expected_snapshot_identity,
+                batch_size,
+                task,
+            )),
+            Self::Ordinary(_) | Self::Admitted(_) => None,
+        }
+    }
+
     /// Distance metric recorded in the artifact, shared by candidate selection
     /// and raw reranking. Squared L2 and Euclidean have identical ordering.
     pub(super) fn metric(&self) -> hawdb_core::VectorDistance {

@@ -41,15 +41,24 @@ impl SearchVectorScoring {
         Ok(())
     }
 
+    /// Recover the Float32 squared distance from its positive ranking key for
+    /// [`Self::LinearSquaredL2`]. Returns `None` for default scoring or
+    /// non-positive ranking keys.
+    pub(crate) fn decoded_squared_distance(self, ranking_score: f64) -> Option<f64> {
+        if self.is_default() || !ranking_score.is_finite() || ranking_score <= 0.0 {
+            return None;
+        }
+        let distance_bits = (1_u32 << 31) - (ranking_score * f64::from(1_u32 << 31)) as u32;
+        Some(f64::from(f32::from_bits(distance_bits)))
+    }
+
     /// Recover the Float32 squared distance from its positive ranking key.
     /// The key is never the public score: clipping it earlier loses Top-K order.
     pub(crate) fn exposed(self, ranking_score: f64) -> f64 {
-        if self.is_default() || ranking_score <= 0.0 {
+        let Some(squared_distance) = self.decoded_squared_distance(ranking_score) else {
             return ranking_score;
-        }
-        let distance_bits = (1_u32 << 31) - (ranking_score * f64::from(1_u32 << 31)) as u32;
-        let squared_distance = f32::from_bits(distance_bits);
-        (1.0 - f64::from(squared_distance) / 2.0).max(0.0)
+        };
+        (1.0 - squared_distance / 2.0).max(0.0)
     }
 
     pub(crate) fn ranking_score(self, left: &[f32], right: &[f32]) -> Option<f64> {

@@ -145,6 +145,11 @@ pub mod __startup_migration_internal {
         StartupSearchStorageMigration,
     };
 }
+pub use out_of_core::{
+    ResumableVectorBatch, ResumableVectorCandidate, ResumableVectorCursorOptions,
+    ResumableVectorCursorStats, ResumableVectorCursorStatus, ResumableVectorFilterResult,
+    ResumableVectorScanMode, SearchOutOfCoreResumableVectorCursor,
+};
 mod projection_catch_up;
 mod projection_delta_contracts;
 #[doc(hidden)]
