@@ -7,10 +7,10 @@ use super::cjk::{
     normalize_chinese_char, strip_korean_particle, JapaneseScript, MAX_KOREAN_WORD_SYLLABLES,
     MIN_KATAKANA_PROLONGED_STEM_LEN,
 };
+use super::indic::{is_indic_script_char_for, is_indic_word_mark_for};
 use super::{
-    fold_char_into, fold_fullwidth, is_ideographic, is_indic_joiner, is_indic_script_char,
-    is_indic_word_mark, is_word_combining_mark, split_compound_word, stem_lowercased_word_into,
-    SearchLanguage,
+    fold_char_into, fold_fullwidth, is_ideographic, is_indic_joiner, is_word_combining_mark,
+    split_compound_word, stem_lowercased_word_into, SearchLanguage,
 };
 use std::ops::Range;
 
@@ -198,13 +198,25 @@ impl TokenScanner {
         }
     }
 
+    #[inline]
+    fn is_indic_script(&self, ch: char) -> bool {
+        self.language
+            .is_some_and(|language| is_indic_script_char_for(language, ch))
+    }
+
+    #[inline]
+    fn is_indic_mark(&self, ch: char) -> bool {
+        self.language
+            .is_some_and(|language| is_indic_word_mark_for(language, ch))
+    }
+
     fn mark_oversized_if_needed(&mut self) {
         // Allow decomposed / legacy-chillu input before normalization, then enforce
         // the same final byte limit. Never index a truncated prefix.
         if self.word.len() > self.raw_word_cap() {
             self.oversized_tail = match self.word.chars().next_back() {
                 Some(prev) if is_indic_joiner(prev) => OversizedTail::IndicJoiner,
-                Some(prev) if is_indic_script_char(prev) => OversizedTail::IndicScript,
+                Some(prev) if self.is_indic_script(prev) => OversizedTail::IndicScript,
                 _ => OversizedTail::Other,
             };
             self.word.clear();
@@ -226,7 +238,7 @@ impl TokenScanner {
             }
             self.mark_oversized_if_needed();
         } else {
-            self.oversized_tail = if is_indic_script_char(ch) {
+            self.oversized_tail = if self.is_indic_script(ch) {
                 OversizedTail::IndicScript
             } else {
                 OversizedTail::Other
@@ -497,7 +509,7 @@ impl TokenScanner {
             if is_indic
                 && (self.word.ends_with(['\u{200C}', '\u{200D}'])
                     || (self.oversized && self.oversized_tail == OversizedTail::IndicJoiner))
-                && !is_indic_script_char(ch)
+                && !self.is_indic_script(ch)
                 && !is_indic_joiner(ch)
             {
                 self.flush_word(emit)?;
@@ -506,7 +518,7 @@ impl TokenScanner {
                 if self.language.is_some() && !self.word.is_empty() {
                     self.word.push(ch);
                 }
-            } else if is_indic && is_indic_word_mark(ch) {
+            } else if is_indic && self.is_indic_mark(ch) {
                 // Joiners are only pushed after an Indic script char, so
                 // accepting a mark after either keeps joiner-split vowel signs
                 // and virama sequences intact (e.g. `ஶ\u{200C}்\u{200D}ர\u{200C}ீ`).
@@ -521,7 +533,7 @@ impl TokenScanner {
                     .word
                     .chars()
                     .next_back()
-                    .is_some_and(|prev| is_indic_script_char(prev) || is_indic_joiner(prev))
+                    .is_some_and(|prev| self.is_indic_script(prev) || is_indic_joiner(prev))
                 {
                     self.word.push(ch);
                 }
@@ -542,7 +554,7 @@ impl TokenScanner {
                     .word
                     .chars()
                     .next_back()
-                    .is_some_and(is_indic_script_char)
+                    .is_some_and(|prev| self.is_indic_script(prev))
                 {
                     self.word.push(ch);
                 } else {
@@ -895,6 +907,9 @@ mod tests {
             (SearchLanguage::Malayalam, "കേരളം"),
             (SearchLanguage::Malayalam, "മലയാളം"),
             (SearchLanguage::Tamil, "தமிழ்நாடு"),
+            (SearchLanguage::Hindi, "किताबें"),
+            (SearchLanguage::Hindi, "विद्यार्थी"),
+            (SearchLanguage::Hindi, "चाँद"),
         ] {
             let tokens = scan_tokens(lang, word, true);
             assert_eq!(
@@ -932,6 +947,13 @@ mod tests {
             (SearchLanguage::Tamil, "கோ", "க\u{0BC7}\u{200C}\u{0BBE}"),
             (SearchLanguage::Tamil, "கௌ", "க\u{0BC6}\u{200D}\u{0BD7}"),
             (SearchLanguage::Tamil, "ஔ", "ஒ\u{200C}\u{0BD7}"),
+            (SearchLanguage::Hindi, "क", "क़"),
+            (SearchLanguage::Hindi, "क", "क\u{093C}"),
+            (SearchLanguage::Hindi, "चांद", "चाँद"),
+            (SearchLanguage::Hindi, "फाइल", "फ़ाइल"),
+            (SearchLanguage::Hindi, "डोक्टर", "डॉक्टर"),
+            (SearchLanguage::Hindi, "किताब", "क़\u{200D}िताब"),
+            (SearchLanguage::Hindi, "किताब", "क\u{093C}\u{200C}िताब"),
         ] {
             let ta: Vec<String> = scan_tokens(lang, a, true)
                 .into_iter()
@@ -1031,6 +1053,23 @@ mod tests {
                 "കേരളം\u{200D}മലയാളം",
                 vec!["കേരളംമലയാളം"],
             ),
+            (
+                SearchLanguage::Hindi,
+                "किताब\u{200D}foo",
+                vec!["किताब", "foo"],
+            ),
+            (
+                SearchLanguage::Hindi,
+                "foo\u{093C}\u{200D}bar",
+                vec!["foo", "bar"],
+            ),
+            (SearchLanguage::Hindi, "foo\u{200D}\u{093E}", vec!["foo"]),
+            (
+                SearchLanguage::Hindi,
+                "क\u{093C}\u{200D}\u{200C}\u{093E}",
+                vec!["क"],
+            ),
+            (SearchLanguage::Hindi, "👨‍👩‍👧 किताब", vec!["किताब"]),
         ] {
             let actual: Vec<String> = scan_tokens(lang, text, true)
                 .into_iter()
@@ -1047,6 +1086,10 @@ mod tests {
             (SearchLanguage::Malayalam, "വിഷയം", "വിഷയങ്ങൾ"),
             (SearchLanguage::Tamil, "தமிழ்நாடு", "தமிழ்நாட்டில்"),
             (SearchLanguage::Tamil, "புத்தகம்", "புத்தகங்கள்"),
+            (SearchLanguage::Hindi, "किताब", "किताबें"),
+            (SearchLanguage::Hindi, "किताब", "किताबों"),
+            (SearchLanguage::Hindi, "फाइल", "फ़ाइलें"),
+            (SearchLanguage::Hindi, "चांद", "चाँद"),
         ] {
             let doc_toks: Vec<String> = scan_tokens(lang, doc, false)
                 .into_iter()
@@ -1207,6 +1250,7 @@ mod tests {
                 "കേരളത്തിൽ അവന\u{0D4D}\u{200D}foo മലയാളം!",
             ),
             (SearchLanguage::Tamil, "தமிழ்நாட்டில் ஶ்ரீ புத்தகங்கள்!"),
+            (SearchLanguage::Hindi, "किताबें फ़ाइल\u{200D}foo चाँद!"),
         ] {
             let expected = scan_tokens(lang, text, true);
             let mut stepped = Vec::new();
@@ -1247,6 +1291,66 @@ mod tests {
                 out,
                 vec!["தமிழ", "ந\u{bbe}டு"],
                 "frozen path changed for ({language:?}, fold={fold})"
+            );
+        }
+
+        // Hindi oversized 3:1 nukta+ZWJ parity and trailing-joiner boundary across overflow.
+        let scan_hi = |text: &str, query: bool| -> Vec<(Range<usize>, String)> {
+            let mut out = Vec::new();
+            let Ok(()) = TokenScanner::new(Some(SearchLanguage::Hindi), true, query)
+                .scan::<std::convert::Infallible>(text, |span, tok| {
+                out.push((span, tok.to_owned()));
+                Ok(())
+            });
+            out
+        };
+        let hi_atomic_42 = "क".repeat(42);
+        let hi_nukta_42 = "क\u{093C}\u{200D}".repeat(42);
+        let hi_nukta_43 = "क\u{093C}\u{200D}".repeat(43);
+        let hi_nukta_45 = "क\u{093C}\u{200D}".repeat(45);
+        assert_eq!(hi_atomic_42.len(), 126);
+        assert_eq!(hi_nukta_42.len(), 378);
+        assert_eq!(hi_nukta_43.len(), 387);
+        for query in [false, true] {
+            assert_eq!(
+                scan_hi(&hi_nukta_42, query),
+                vec![(0..hi_nukta_42.len(), hi_atomic_42.clone())]
+            );
+            assert!(scan_hi(&hi_nukta_43, query).is_empty());
+            let with_next = format!("{hi_nukta_45} किताबें");
+            assert_eq!(
+                scan_hi(&with_next, query),
+                vec![((hi_nukta_45.len() + 1)..with_next.len(), "किताब".to_owned())]
+            );
+            let with_ascii = format!("{hi_nukta_43}foo");
+            assert_eq!(
+                scan_hi(&with_ascii, query),
+                vec![(hi_nukta_43.len()..with_ascii.len(), "foo".to_owned())]
+            );
+        }
+
+        // Frozen analyzers (including v15 Malayalam/Tamil) keep pre-Slice-2
+        // Devanagari splitting on virama/halant (`्`, U+094D).
+        for (language, fold) in [
+            (None, false),
+            (None, true),
+            (Some(SearchLanguage::German), true),
+            (Some(SearchLanguage::Chinese), true),
+            (Some(SearchLanguage::Malayalam), true),
+            (Some(SearchLanguage::Tamil), true),
+        ] {
+            let mut out = Vec::new();
+            let Ok(()) = TokenScanner::new(language, fold, true).scan::<std::convert::Infallible>(
+                "विद्यार्थी",
+                |_, tok| {
+                    out.push(tok.to_owned());
+                    Ok(())
+                },
+            );
+            assert_eq!(
+                out,
+                vec!["विद", "यार", "थी"],
+                "frozen Devanagari path changed for ({language:?}, fold={fold})"
             );
         }
     }

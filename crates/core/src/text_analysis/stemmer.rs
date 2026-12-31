@@ -14,6 +14,7 @@ mod dutch;
 mod english;
 mod french;
 mod german;
+mod hindi;
 mod italian;
 mod malayalam;
 mod portuguese;
@@ -36,8 +37,8 @@ pub const MAX_STEM_LOWERCASED_BYTES_PER_INPUT_BYTE: usize = 1;
 /// shrinkage is bounded independently by `FoldSource::folded_len_up_to`.
 pub const MAX_STEM_SHRINK_BYTES: usize = 32;
 
-/// Upper bound on UTF-8 byte shrinkage for Indic agglutinative stemmers
-/// (Malayalam and Tamil), where each scalar is 3 UTF-8 bytes.
+/// Upper bound on UTF-8 byte shrinkage for Indic stemmers (Malayalam, Tamil,
+/// and Hindi), where each scalar is 3 UTF-8 bytes.
 pub const INDIC_MAX_STEM_SHRINK_BYTES: usize = 64;
 
 /// Deterministic per-language text analyzer profile (European Snowball
@@ -58,10 +59,11 @@ pub enum SearchLanguage {
     Korean,
     Malayalam,
     Tamil,
+    Hindi,
 }
 
 impl SearchLanguage {
-    const ALL: [Self; 13] = [
+    const ALL: [Self; 14] = [
         Self::English,
         Self::German,
         Self::French,
@@ -75,6 +77,7 @@ impl SearchLanguage {
         Self::Korean,
         Self::Malayalam,
         Self::Tamil,
+        Self::Hindi,
     ];
 
     pub const fn as_str(self) -> &'static str {
@@ -92,6 +95,7 @@ impl SearchLanguage {
             Self::Korean => "korean",
             Self::Malayalam => "malayalam",
             Self::Tamil => "tamil",
+            Self::Hindi => "hindi",
         }
     }
 
@@ -102,10 +106,10 @@ impl SearchLanguage {
     }
 
     /// Whether this profile selects a dictionary-free Indic analyzer
-    /// (`malayalam` or `tamil`) whose word tokenizer retains Indic vowel signs,
-    /// virama, and intra-word joiners.
+    /// (`malayalam`, `tamil`, or `hindi`) whose word tokenizer retains Indic
+    /// vowel signs, virama, and intra-word joiners.
     pub const fn is_indic(self) -> bool {
-        matches!(self, Self::Malayalam | Self::Tamil)
+        matches!(self, Self::Malayalam | Self::Tamil | Self::Hindi)
     }
 
     pub fn parse(name: &str) -> Option<Self> {
@@ -135,6 +139,8 @@ impl SearchLanguage {
             Some(Self::Malayalam)
         } else if name.eq_ignore_ascii_case("tamil") {
             Some(Self::Tamil)
+        } else if name.eq_ignore_ascii_case("hindi") {
+            Some(Self::Hindi)
         } else {
             None
         }
@@ -155,6 +161,7 @@ impl SearchLanguage {
             "korean" => Some(Self::Korean),
             "malayalam" => Some(Self::Malayalam),
             "tamil" => Some(Self::Tamil),
+            "hindi" => Some(Self::Hindi),
             _ => None,
         }
     }
@@ -179,7 +186,7 @@ impl SearchLanguage {
             Self::German => limit
                 .saturating_mul(2)
                 .saturating_add(MAX_STEM_SHRINK_BYTES as u64),
-            Self::Malayalam | Self::Tamil => limit
+            Self::Malayalam | Self::Tamil | Self::Hindi => limit
                 .saturating_add(INDIC_MAX_STEM_SHRINK_BYTES as u64)
                 .saturating_mul(3),
             _ => limit.saturating_add(MAX_STEM_SHRINK_BYTES as u64),
@@ -200,6 +207,7 @@ fn stem_buf(language: SearchLanguage, buf: &mut SnowballBuf) {
         SearchLanguage::Chinese | SearchLanguage::Japanese | SearchLanguage::Korean => {}
         SearchLanguage::Malayalam => malayalam::stem(buf),
         SearchLanguage::Tamil => tamil::stem(buf),
+        SearchLanguage::Hindi => hindi::stem(buf),
     }
 }
 
@@ -718,7 +726,7 @@ mod tests {
 
     #[test]
     fn language_parsing_and_names() {
-        assert_eq!(SearchLanguage::all().len(), 13);
+        assert_eq!(SearchLanguage::all().len(), 14);
         for &lang in SearchLanguage::all() {
             let name = lang.as_str();
             assert_eq!(SearchLanguage::parse(name), Some(lang));
@@ -738,8 +746,10 @@ mod tests {
         assert!(!SearchLanguage::German.is_cjk());
         assert!(SearchLanguage::Malayalam.is_indic());
         assert!(SearchLanguage::Tamil.is_indic());
+        assert!(SearchLanguage::Hindi.is_indic());
         assert!(!SearchLanguage::Malayalam.is_cjk());
         assert!(!SearchLanguage::Tamil.is_cjk());
+        assert!(!SearchLanguage::Hindi.is_cjk());
         assert!(!SearchLanguage::Chinese.is_indic());
         assert_eq!(SearchLanguage::parse("porter"), None);
         assert_eq!(SearchLanguage::parse("unknown"), None);
@@ -823,8 +833,34 @@ mod tests {
                 "ta short noun {short:?} over-stripped"
             );
         }
+        // Hindi canonicalization, Lucene suffix stripping, and short-noun protection.
+        for (input, expected) in [
+            ("किताबें", "किताब"),
+            ("किताबों", "किताब"),
+            ("लड़कियाँ", "लडक"),
+            ("लड़कियों", "लडक"),
+            ("पढ़ाएंगे", "पढ"),
+            ("पढ़ाकर", "पढ"),
+            ("चाँद", "चांद"),
+            ("फ़ाइलें", "फाइल"),
+            ("डॉक्टरों", "डोक्टर"),
+            ("विद्यार्थियों", "विद्यार्थ"),
+        ] {
+            assert_eq!(
+                stem_text(SearchLanguage::Hindi, input),
+                expected,
+                "hi {input:?}"
+            );
+        }
+        for short in ["घर", "जल", "मन", "फल", "वन", "कर"] {
+            assert_eq!(
+                stem_text(SearchLanguage::Hindi, short),
+                short,
+                "hi short noun {short:?} over-stripped"
+            );
+        }
         // Shrink bound check: pure suffix shrink <= INDIC_MAX_STEM_SHRINK_BYTES (64 B),
-        // and canonicalized chillu 3:1 shrink stays within max_folded_bytes_for_stem_limit.
+        // and canonicalized chillu/nukta 3:1 shrink stays within max_folded_bytes_for_stem_limit.
         for (lang, word) in [
             (SearchLanguage::Malayalam, "കേരളത്തിൽനിന്നും"),
             (SearchLanguage::Malayalam, "വിഷയങ്ങളിൽനിന്നും"),
@@ -836,6 +872,8 @@ mod tests {
                 SearchLanguage::Tamil,
                 "அகத்த்க்கள்இலிருந்து\u{0BC1}\u{0BAE}\u{0BCD}",
             ),
+            (SearchLanguage::Hindi, "पढ़ाएंगे"),
+            (SearchLanguage::Hindi, "कहानियाँ"),
         ] {
             let stemmed = stem_text(lang, word);
             let shrink = word.len().saturating_sub(stemmed.len()) as u64;
@@ -852,7 +890,7 @@ mod tests {
                 stemmed.len()
             );
         }
-        // Legacy C+്+ZWJ chillu sequence shrinks 3:1 (90 B -> 30 B).
+        // Legacy C+്+ZWJ chillu and C+nukta+ZWJ sequences shrink 3:1 (90 B -> 30 B).
         let chillu_word = "ന\u{0D4D}\u{200D}".repeat(10);
         let chillu_stem = stem_text(SearchLanguage::Malayalam, &chillu_word);
         assert_eq!(chillu_word.len(), 90);
@@ -861,6 +899,15 @@ mod tests {
             chillu_word.len() as u64
                 <= SearchLanguage::Malayalam
                     .max_folded_bytes_for_stem_limit(chillu_stem.len() as u64)
+        );
+        let hi_nukta_word = "क\u{093C}\u{200D}".repeat(10);
+        let hi_nukta_stem = stem_text(SearchLanguage::Hindi, &hi_nukta_word);
+        assert_eq!(hi_nukta_word.len(), 90);
+        assert_eq!(hi_nukta_stem.len(), 30);
+        assert!(
+            hi_nukta_word.len() as u64
+                <= SearchLanguage::Hindi
+                    .max_folded_bytes_for_stem_limit(hi_nukta_stem.len() as u64)
         );
     }
 
