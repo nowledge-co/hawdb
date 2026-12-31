@@ -804,14 +804,32 @@ fn seek_published_run(
     let mut cursor = RowDeltaRunCursor::open_for_lookup(context, run, next != 0)?;
     report.runs_read += 1;
     if next == 0 {
-        while cursor.next_encoded_entry()?.is_some() {
+        // Reuse the cold scan's match, but finish validating the entire
+        // run before returning it or publishing a successor hint.
+        let mut matched = None;
+        let mut successor = 1;
+        while let Some(entry) = cursor.next_encoded_entry()? {
             report.entries_visited += 1;
+            if (entry.table_ordinal, entry.encoded_primary_key.as_slice()) == target {
+                successor = cursor.entry_ordinal.saturating_add(1);
+                matched = Some(entry);
+            }
         }
         report.bytes_read += run.encoded_len;
-        hint.store(1, Ordering::Release);
-    } else {
-        report.bytes_read += codec::RUN_HEADER_BYTES as u64;
+        let value = matched
+            .map(|entry| {
+                decode_value(
+                    entry.kind,
+                    &entry.encoded_row,
+                    &context.tables[entry.table_ordinal as usize],
+                    context.config,
+                )
+            })
+            .transpose()?;
+        hint.store(successor, Ordering::Release);
+        return Ok(value);
     }
+    report.bytes_read += codec::RUN_HEADER_BYTES as u64;
     // An adjacent key from the same page often follows the previous hit.
     // A stale hint is only a pivot, never evidence that a key is absent.
     let mut pivot = next.checked_sub(1).filter(|&n| n < run.entry_count);

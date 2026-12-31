@@ -844,7 +844,7 @@ fn published_run_seeks_reuse_validation_and_check_adjacent_entries() {
         .unwrap();
     let (first, cold) = reader.lookup("documents", &key(30)).unwrap();
     assert_eq!(present_text(first.as_ref().unwrap()), Some("payload"));
-    assert!(cold.entries_visited >= 128);
+    assert_eq!(cold.entries_visited, 128);
     let (next, adjacent) = reader.lookup("documents", &key(31)).unwrap();
     assert_eq!(present_text(next.as_ref().unwrap()), Some("payload"));
     assert_eq!(adjacent.entries_visited, 1);
