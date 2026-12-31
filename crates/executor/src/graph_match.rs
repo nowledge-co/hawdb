@@ -1144,7 +1144,8 @@ impl MatchRuntime<'_> {
                             "query memory lease account mismatch".to_string(),
                         ));
                     }
-                    row.nodes.insert(import.variable.clone(), node);
+                    let key = self.cached_variable_key(&import.variable);
+                    row.nodes.insert_inline_shared(&key, node);
                 }
                 GraphEntityKind::Node => {
                     let mut admit_node = |bytes: usize| {
@@ -1176,7 +1177,8 @@ impl MatchRuntime<'_> {
                         self.context.task_context,
                         allocation,
                     )?;
-                    row.nodes.insert(import.variable.clone(), node);
+                    let key = self.cached_variable_key(&import.variable);
+                    row.nodes.insert_inline_shared(&key, node);
                 }
                 GraphEntityKind::Relationship => {
                     let source = NodeId(
@@ -1217,8 +1219,8 @@ impl MatchRuntime<'_> {
                         self.context.task_context,
                         allocation,
                     )?;
-                    row.relationships
-                        .insert(import.variable.clone(), relationship);
+                    let key = self.cached_variable_key(&import.variable);
+                    row.relationships.insert_inline_shared(&key, relationship);
                 }
             }
         }
@@ -2218,8 +2220,15 @@ impl MatchRuntime<'_> {
                     .saturating_add(node_memory_bytes(&node))
                     .saturating_add(variable.len()),
             )?;
-            let mut next = row.clone();
-            next.nodes.insert(variable.to_string(), node);
+            let mut key_cache = Some(self.cached_variable_key(variable));
+            let nodes = row
+                .nodes
+                .with_replaced_shared(variable, Some(&mut key_cache), node);
+            let mut next = Binding {
+                values: row.values.clone(),
+                nodes,
+                relationships: row.relationships.clone(),
+            };
             if let Some(hop) = hop {
                 crate::scoring::advance_seed_hop(&mut next, hop, true)?;
             }
@@ -3856,6 +3865,230 @@ mod label_cache_tests {
         assert!(!row.values.contains_key("p"));
         assert_eq!(row.values.get("seed"), Some(&Value::Int(42)));
         assert!(used.is_empty());
+        assert_eq!(ledger.snapshot().used_bytes, 0);
+    }
+
+    #[test]
+    fn import_and_visit_bound_reuse_arc_keys_and_slot_pool() {
+        use crate::batch::tests::store::ReadFixture;
+        use crate::observer::NoopExecutionObserver;
+        use hawdb_core::Catalog;
+        use std::num::NonZeroUsize;
+
+        let mut catalog = Catalog::default();
+        let label = catalog.get_or_create_label("N");
+        let rel_type = catalog.get_or_create_rel_type("E");
+        let n1 = NodeRecord {
+            id: NodeId(1),
+            labels: BTreeSet::from([label]),
+            properties: BTreeMap::from([
+                ("k".to_string(), Value::Int(10)),
+                ("secret".to_string(), Value::String("hide".to_string())),
+            ]),
+        };
+        let n2 = NodeRecord {
+            id: NodeId(2),
+            labels: BTreeSet::from([label]),
+            properties: BTreeMap::from([("k".to_string(), Value::Int(20))]),
+        };
+        let r1 = hawdb_storage_contracts::RelRecord {
+            id: RelId(10),
+            rel_type,
+            source: NodeId(1),
+            target: NodeId(2),
+            properties: BTreeMap::from([("w".to_string(), Value::Int(7))]),
+        };
+        let fixture = ReadFixture {
+            nodes: vec![n1.clone(), n2.clone()],
+            relationships: vec![r1],
+            supports_projected_node_scans: true,
+            ..Default::default()
+        };
+        let observer = NoopExecutionObserver;
+        let budget_nz = NonZeroUsize::new(256 * 1024).unwrap();
+        let ledger = crate::QueryMemoryLedger::new(budget_nz);
+        let account = ledger.account(QueryMemoryClass::BlockingState, "import-test", budget_nz);
+        let source_account = account.clone();
+        let program = GraphMatchProgram {
+            imports: vec![
+                GraphBindingImport {
+                    variable: "p".to_string(),
+                    column: "p_id".to_string(),
+                    kind: GraphEntityKind::Node,
+                },
+                GraphBindingImport {
+                    variable: "f".to_string(),
+                    column: "f_id".to_string(),
+                    kind: GraphEntityKind::Node,
+                },
+                GraphBindingImport {
+                    variable: "r".to_string(),
+                    column: "r_id".to_string(),
+                    kind: GraphEntityKind::Relationship,
+                },
+                GraphBindingImport {
+                    variable: "opt".to_string(),
+                    column: "opt_id".to_string(),
+                    kind: GraphEntityKind::Node,
+                },
+            ],
+            introduced: vec!["p".to_string()],
+            projected_nodes: BTreeMap::from([("p".to_string(), BTreeSet::from(["k".to_string()]))]),
+            projected_relationships: BTreeMap::new(),
+            steps: Vec::new(),
+            predicate: None,
+            predicate_steps: Vec::new(),
+            edge_predicates: Vec::new(),
+            id_set_conjuncts: Vec::new(),
+            hash_join: None,
+            optional: false,
+            seeded_union: Vec::new(),
+        };
+        let placed = PlacedPredicate::new(&program).unwrap();
+        let make_runtime = |scoring: bool| MatchRuntime {
+            program: &program,
+            placed: PlacedPredicate::new(&program).unwrap(),
+            prepared_predicate: None,
+            resolved_labels: precompute_match_labels(&catalog, &program, &account),
+            variable_keys: RefCell::new(Vec::new()),
+            deferred: Cell::new(false),
+            store: &fixture,
+            context: MatchContext {
+                spill: None,
+                catalog: &catalog,
+                observer: &observer,
+                query_memory_bytes: budget_nz,
+                blocking_operator_bytes: budget_nz,
+                task_context: None,
+            },
+            account: &account,
+            source_account: &source_account,
+            indexed: indexed_node::IndexedNodeStats::default(),
+            scoring,
+            candidate: None,
+            memberships: membership::MembershipSets::default(),
+        };
+        let _ = placed;
+
+        let make_input = || {
+            let mut row = Binding::values(BTreeMap::from([("opt_id".to_string(), Value::Null)]));
+            row.nodes.insert("p".to_string(), n2.clone());
+            row
+        };
+        let ids = [
+            ImportIdentity {
+                column: "p_id",
+                identity: ResolvedImport {
+                    id: 1,
+                    source: None,
+                },
+            },
+            ImportIdentity {
+                column: "f_id",
+                identity: ResolvedImport {
+                    id: 2,
+                    source: None,
+                },
+            },
+            ImportIdentity {
+                column: "r_id",
+                identity: ResolvedImport {
+                    id: 10,
+                    source: Some(1),
+                },
+            },
+        ];
+
+        let runtime = make_runtime(false);
+        let (row_a, leases_a) = runtime.prepare(Cow::Owned(make_input()), &ids).unwrap();
+        let (row_b, leases_b) = runtime.prepare(Cow::Owned(make_input()), &ids).unwrap();
+        assert_eq!(row_a.nodes.len(), 2);
+        assert_eq!(row_a.nodes.get("p").unwrap().id, NodeId(1));
+        assert!(!row_a
+            .nodes
+            .get("p")
+            .unwrap()
+            .properties
+            .contains_key("secret"));
+        assert_eq!(row_a.nodes.get("f").unwrap().id, NodeId(2));
+        assert_eq!(row_a.relationships.get("r").unwrap().id, RelId(10));
+        assert_eq!(row_a.values.get("opt"), Some(&Value::Null));
+        assert_eq!(row_a, row_b);
+        assert_eq!(runtime.variable_keys.borrow().len(), 3);
+        let p_key_a = row_a
+            .nodes
+            .iter_arc()
+            .find_map(|(k, _)| (k.as_ref() == "p").then_some(k))
+            .unwrap();
+        let p_key_b = row_b
+            .nodes
+            .iter_arc()
+            .find_map(|(k, _)| (k.as_ref() == "p").then_some(k))
+            .unwrap();
+        assert!(std::sync::Arc::ptr_eq(&p_key_a, &p_key_b));
+        let r_key_a = row_a
+            .relationships
+            .iter_arc()
+            .find_map(|(k, _)| (k.as_ref() == "r").then_some(k))
+            .unwrap();
+        let r_key_b = row_b
+            .relationships
+            .iter_arc()
+            .find_map(|(k, _)| (k.as_ref() == "r").then_some(k))
+            .unwrap();
+        assert!(std::sync::Arc::ptr_eq(&r_key_a, &r_key_b));
+        drop((row_a, leases_a, row_b, leases_b));
+        drop(runtime);
+
+        // `visit_bound` in both normal and scoring modes reuses cached key and slot pool.
+        for scoring in [false, true] {
+            let rt = make_runtime(scoring);
+            let mut row = Binding::values(BTreeMap::new());
+            row.nodes.insert("p".to_string(), n1.clone());
+            let mut seen = Vec::new();
+            let mut used = UsedRelationships::Empty;
+            rt.visit_bound(
+                BoundNodeStep {
+                    index: 0,
+                    variable: "target",
+                    node: n2.clone(),
+                    hop: None,
+                },
+                &mut row,
+                &mut used,
+                &mut EmitSlot::Cow(&mut |binding| {
+                    seen.push(binding.into_owned());
+                    Ok(ScanControl::Continue)
+                }),
+            )
+            .unwrap();
+            assert_eq!(seen.len(), 1);
+            assert_eq!(seen[0].nodes.len(), 2);
+            assert_eq!(seen[0].nodes.get("p").unwrap().id, NodeId(1));
+            assert_eq!(seen[0].nodes.get("target").unwrap().id, NodeId(2));
+            // Same-name overwrite on `p`.
+            let mut seen_overwrite = Vec::new();
+            rt.visit_bound(
+                BoundNodeStep {
+                    index: 0,
+                    variable: "p",
+                    node: n2.clone(),
+                    hop: None,
+                },
+                &mut row,
+                &mut used,
+                &mut EmitSlot::Cow(&mut |binding| {
+                    seen_overwrite.push(binding.into_owned());
+                    Ok(ScanControl::Continue)
+                }),
+            )
+            .unwrap();
+            assert_eq!(seen_overwrite[0].nodes.len(), 1);
+            assert_eq!(seen_overwrite[0].nodes.get("p").unwrap().id, NodeId(2));
+            assert_eq!(row.nodes.get("p").unwrap().id, NodeId(1));
+        }
+        drop(source_account);
+        drop(account);
         assert_eq!(ledger.snapshot().used_bytes, 0);
     }
 }
