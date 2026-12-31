@@ -18,6 +18,14 @@ impl ConcurrentDatabaseTransaction {
     /// Prepare once and borrow this transaction until the statement is dropped.
     pub fn prepare_sql<'tx>(&'tx mut self, sql: &'tx str) -> Result<PreparedSql<'tx>> {
         self.ensure_active()?;
+        // Empty batches never bind. Admit the text before parsing or touching
+        // the shared cache, then check the combined input at each execution.
+        if let Some(dependencies) = &mut self.state.read_dependencies
+            && let Err(error) = dependencies.admit_sql(sql, &[])
+        {
+            dependencies.fail();
+            return Err(error);
+        }
         let mut template = self.runtime.relational_plan_template_cache.prepare(sql)?;
         // Parsing occurred here, outside each subsequent execution's timer.
         template.parse_nanos = 0;
@@ -115,6 +123,84 @@ mod tests {
         db.query_sql("CREATE TABLE records (id BIGINT PRIMARY KEY, body TEXT)")
             .unwrap();
         ConcurrentDatabase::new(db)
+    }
+
+    fn padded_delete() -> String {
+        format!("DELETE FROM records WHERE id = $1{}", " ".repeat(65_536))
+    }
+
+    #[test]
+    fn serializable_sql_admission_precedes_cache_lookup_even_for_empty_batches() {
+        let db = fixture();
+        let options = ConcurrentTransactionOptions::optimistic()
+            .with_isolation(crate::TransactionIsolation::Serializable);
+        let sql = padded_delete();
+        for path in ["ordinary", "prepared", "empty batch"] {
+            let mut tx = db.begin_transaction(options).unwrap();
+            tx.query_sql("INSERT INTO records (id, body) VALUES (1, 'prior')")
+                .unwrap();
+            let cache = tx.runtime.relational_plan_template_cache.clone();
+            let before = cache.stats();
+            let result = match path {
+                "ordinary" => tx.query_sql_with_params(&sql, &[Value::Int(1)]).map(drop),
+                "prepared" => tx.prepare_sql(&sql).map(drop),
+                _ => tx
+                    .execute_many(&sql, std::iter::empty::<[Value; 1]>())
+                    .map(drop),
+            };
+            assert_eq!(before, cache.stats(), "{path} touched the cache");
+            assert!(
+                matches!(
+                    result,
+                    Err(HawDBError::TransactionReadDependencyRefused { .. })
+                ),
+                "{path}: {result:?}"
+            );
+            assert!(tx.commit().is_err(), "{path} permitted a partial commit");
+            assert!(db
+                .query_sql("SELECT id FROM records")
+                .unwrap()
+                .rows
+                .is_empty());
+        }
+    }
+
+    #[test]
+    fn serializable_preparation_preserves_combined_binding_budget() {
+        let db = fixture();
+        let options = ConcurrentTransactionOptions::optimistic()
+            .with_isolation(crate::TransactionIsolation::Serializable);
+        let mut tx = db.begin_transaction(options).unwrap();
+        let mut insert = tx.prepare_sql(INSERT).unwrap();
+        insert
+            .execute(&[Value::Int(1), Value::String("small".into())])
+            .unwrap();
+        let result = insert.execute(&[Value::Int(2), Value::String("x".repeat(65_535))]);
+        assert!(matches!(
+            result,
+            Err(HawDBError::TransactionReadDependencyRefused { .. })
+        ));
+        assert!(tx.commit().is_err());
+    }
+
+    #[test]
+    fn snapshot_preparation_keeps_ordinary_sql_limits() {
+        let db = fixture();
+        let mut tx = db
+            .begin_transaction(ConcurrentTransactionOptions::optimistic())
+            .unwrap();
+        let sql = padded_delete();
+        tx.query_sql_with_params(&sql, &[Value::Int(1)]).unwrap();
+        tx.prepare_sql(&sql)
+            .unwrap()
+            .execute(&[Value::Int(1)])
+            .unwrap();
+        assert_eq!(
+            tx.execute_many(&sql, std::iter::empty::<[Value; 1]>())
+                .unwrap(),
+            0
+        );
+        tx.commit().unwrap();
     }
 
     #[test]
