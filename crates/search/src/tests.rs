@@ -2260,12 +2260,14 @@ fn search_index_indic_analyzers_and_digest_stability() {
     let ml =
         SearchAnalyzerLexicon::default().with_analyzer_language(crate::SearchLanguage::Malayalam);
     let ta = SearchAnalyzerLexicon::default().with_analyzer_language(crate::SearchLanguage::Tamil);
+    let hi = SearchAnalyzerLexicon::default().with_analyzer_language(crate::SearchLanguage::Hindi);
     let digests = [
         analyzer_digest(&legacy),
         analyzer_digest(&fold),
         analyzer_digest(&zh),
         analyzer_digest(&ml),
         analyzer_digest(&ta),
+        analyzer_digest(&hi),
     ];
     for i in 0..digests.len() {
         for j in (i + 1)..digests.len() {
@@ -2273,7 +2275,7 @@ fn search_index_indic_analyzers_and_digest_stability() {
         }
     }
     let task = hawdb_core::RuntimeTaskContext::default();
-    for lex in [&ml, &ta] {
+    for lex in [&ml, &ta, &hi] {
         assert_eq!(
             analyzer_digest_with_context(lex, &task).unwrap(),
             analyzer_digest(lex)
@@ -2303,6 +2305,12 @@ fn search_index_indic_analyzers_and_digest_stability() {
             "தமிழ்நாடு ஶ்ரீ",
             "புத்தகங்கள்",
             vec!["தமிழ்நாட்டில்", "ஸ்ரீ", "புத்தகம்"],
+        ),
+        (
+            hi,
+            "किताबें फ़ाइल",
+            "चाँद विद्यार्थी",
+            vec!["किताब", "फाइल", "चांद", "विद्यार्थियों"],
         ),
     ] {
         let mut index = SearchIndex::in_memory().with_analyzer_lexicon(lex);

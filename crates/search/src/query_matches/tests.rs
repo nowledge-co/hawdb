@@ -422,4 +422,45 @@ fn query_matches_indic_language_analyzers_keep_exact_utf8_spans() {
             term: "ஸ்ரீ".into(),
         }]
     );
+
+    let hi = SearchAnalyzerLexicon::empty().with_analyzer_language(crate::SearchLanguage::Hindi);
+    let hi_text = "किताबें क\u{093C}\u{200D}िताब फ़ाइल";
+    let hi_terms = crate::tokenize("किताब फाइल", &hi);
+    let hi_w1_end = "किताबें".len();
+    let hi_w2 = "क\u{093C}\u{200D}िताब";
+    let hi_w2_start = hi_w1_end + 1;
+    let hi_w2_end = hi_w2_start + hi_w2.len();
+    let hi_w3_start = hi_w2_end + 1;
+    let (_, hi_spans) =
+        crate::query_matches_bounded(&hi_terms, &document(hi_text, ""), &hi, 8, u64::MAX, 0)
+            .unwrap();
+    assert_eq!(
+        hi_spans,
+        [
+            (0, hi_w1_end, "किताब"),
+            (hi_w2_start, hi_w2_end, "किताब"),
+            (hi_w3_start, hi_text.len(), "फाइल"),
+        ]
+        .map(|(start, end, term)| crate::SearchMatchedSpan {
+            field: "title".into(),
+            start_byte: start,
+            end_byte: end,
+            text: hi_text[start..end].into(),
+            term: term.into(),
+        })
+    );
+    let hi_rev_terms = crate::tokenize("क़\u{200D}िताबें", &hi);
+    let (_, hi_rev_spans) =
+        crate::query_matches_bounded(&hi_rev_terms, &document("किताब", ""), &hi, 8, u64::MAX, 0)
+            .unwrap();
+    assert_eq!(
+        hi_rev_spans,
+        [crate::SearchMatchedSpan {
+            field: "title".into(),
+            start_byte: 0,
+            end_byte: "किताब".len(),
+            text: "किताब".into(),
+            term: "किताब".into(),
+        }]
+    );
 }

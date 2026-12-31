@@ -730,6 +730,11 @@ fn reader_indic_language_analyzers_match_slice_across_chunk_boundaries() {
             "தமிழ்நாட்டில் ஶ்\u{200D}ரீ புத்தகங்கள்",
             vec!["தமிழ்நாடு", "ஸ்ரீ", "புத்தகம்"],
         ),
+        (
+            crate::SearchLanguage::Hindi,
+            "किताबें क़\u{200D}िताब फ़ाइल\u{200D}foo 👨‍👩‍👧 विद्यार्थी",
+            vec!["किताब", "फाइल", "foo", "विद्यार्थ"],
+        ),
     ] {
         let analyzer = SearchAnalyzerLexicon::empty().with_analyzer_language(lang);
         let mut expected = Vec::new();

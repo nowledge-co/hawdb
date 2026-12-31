@@ -93,18 +93,25 @@ pub(crate) const CJK_LANGUAGE_ANALYZER_VERSION: u16 = 14;
 /// analyzers stay at version 14.
 pub(crate) const INDIC_LANGUAGE_ANALYZER_VERSION: u16 = 15;
 
+/// Version 16 gates the opt-in Hindi (Devanagari) language analyzer (`"hindi"`)
+/// on the selector manifest (#2826). Malayalam and Tamil analyzers stay at
+/// version 15, CJK analyzers at version 14, compound-splitting analyzers at
+/// version 13, and European language analyzers at version 12.
+pub(crate) const HINDI_LANGUAGE_ANALYZER_VERSION: u16 = 16;
+
 /// The highest selector version this reader decodes. It is also the
 /// `format_version` this writer stamps on a selector above the base version.
-pub(super) const READER_VERSION: u16 = INDIC_LANGUAGE_ANALYZER_VERSION;
+pub(super) const READER_VERSION: u16 = HINDI_LANGUAGE_ANALYZER_VERSION;
 
 /// Returns the minimum selector version required for `language`.
 pub(crate) const fn analyzer_language_min_version(language: crate::SearchLanguage) -> u16 {
-    if language.is_indic() {
-        INDIC_LANGUAGE_ANALYZER_VERSION
-    } else if language.is_cjk() {
-        CJK_LANGUAGE_ANALYZER_VERSION
-    } else {
-        LANGUAGE_ANALYZER_VERSION
+    match language {
+        crate::SearchLanguage::Hindi => HINDI_LANGUAGE_ANALYZER_VERSION,
+        crate::SearchLanguage::Malayalam | crate::SearchLanguage::Tamil => {
+            INDIC_LANGUAGE_ANALYZER_VERSION
+        }
+        _ if language.is_cjk() => CJK_LANGUAGE_ANALYZER_VERSION,
+        _ => LANGUAGE_ANALYZER_VERSION,
     }
 }
 

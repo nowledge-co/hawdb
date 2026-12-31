@@ -1274,7 +1274,9 @@ impl SearchOutOfCoreManifestBody {
     /// field is present, so a selector without one stays readable by the
     /// base reader.
     fn required_reader_version(&self) -> u16 {
-        if self
+        if self.analyzer_language == Some(crate::SearchLanguage::Hindi) {
+            manifest_version::HINDI_LANGUAGE_ANALYZER_VERSION
+        } else if self
             .analyzer_language
             .is_some_and(crate::SearchLanguage::is_indic)
         {
@@ -1578,6 +1580,14 @@ impl<S: AsRef<str>> SearchOutOfCoreManifestBody<S> {
         {
             return Err(HawDBError::Storage(
                 "search out-of-core manifest sets Indic analyzer_language below minimum reader version"
+                    .to_string(),
+            ));
+        }
+        if self.analyzer_language == Some(crate::SearchLanguage::Hindi)
+            && self.min_reader_version < manifest_version::HINDI_LANGUAGE_ANALYZER_VERSION
+        {
+            return Err(HawDBError::Storage(
+                "search out-of-core manifest sets Hindi analyzer_language below minimum reader version"
                     .to_string(),
             ));
         }

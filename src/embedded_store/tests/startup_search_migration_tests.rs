@@ -2773,3 +2773,101 @@ fn startup_v3_to_v15_indic_language_migration_and_reopen() {
     .unwrap();
     drop(ta_reopened);
 }
+
+#[test]
+fn startup_v3_to_v16_hindi_language_migration_and_reopen() {
+    use hawdb_search::{SearchAnalyzerLexicon, SearchLanguage};
+
+    let fixture = StartupFixture::new("startup-v3-to-v16-hindi");
+    let docs = vec![
+        SearchDocument {
+            id: "memory:hi".into(),
+            title: "किताबें फ़ाइल".into(),
+            content: "चाँद विद्यार्थी डॉक्टरों".into(),
+            embedding: None,
+            metadata: BTreeMap::from([
+                ("kind".into(), "memory".into()),
+                ("external_id".into(), "hi".into()),
+            ]),
+        },
+        SearchDocument {
+            id: "memory:ta".into(),
+            title: "தமிழ்நாடு ஶ்ரீ".into(),
+            content: "புத்தகங்கள்".into(),
+            embedding: None,
+            metadata: BTreeMap::from([
+                ("kind".into(), "memory".into()),
+                ("external_id".into(), "ta".into()),
+            ]),
+        },
+    ];
+    seed_bound_fixture(&fixture, &docs);
+
+    // First upgrade v3 -> v15 Tamil, then v15 Tamil -> v16 Hindi with explicit authorization.
+    let auth_ta =
+        SearchStorageMigrationOptions::new(SearchOutOfCoreStorageFormat::CompactDeduplicated, true)
+            .with_analyzer_language(SearchLanguage::Tamil);
+    let (ta_handle, _) = EmbeddedStoreHandle::open_with_options(
+        incremental_options(
+            &fixture,
+            IncrementalSearchMaintenanceOptions::default(),
+            None,
+        )
+        .with_search_storage_format_migration(auth_ta),
+    )
+    .unwrap();
+    let ta_mig = ta_handle
+        .startup_search_storage_migration_report()
+        .unwrap()
+        .expect("v15 startup migration report must be recorded");
+    assert!(ta_mig.migrated);
+    assert_eq!(ta_mig.previous_min_reader_version, 3);
+    assert_eq!(ta_mig.new_min_reader_version, 15);
+    drop(ta_handle);
+
+    let auth_hi =
+        SearchStorageMigrationOptions::new(SearchOutOfCoreStorageFormat::CompactDeduplicated, true)
+            .with_analyzer_language(SearchLanguage::Hindi);
+    let (hi_handle, _) = EmbeddedStoreHandle::open_with_options(
+        incremental_options(
+            &fixture,
+            IncrementalSearchMaintenanceOptions::default(),
+            None,
+        )
+        .with_search_storage_format_migration(auth_hi.clone()),
+    )
+    .unwrap();
+    let hi_mig = hi_handle
+        .startup_search_storage_migration_report()
+        .unwrap()
+        .expect("v16 startup migration report must be recorded");
+    assert!(hi_mig.migrated);
+    assert_eq!(hi_mig.previous_min_reader_version, 15);
+    assert_eq!(hi_mig.new_min_reader_version, 16);
+    #[cfg(feature = "full-text-search")]
+    {
+        for query in ["किताब", "फाइल", "चांद", "विद्यार्थियों"]
+        {
+            let hits = hi_handle
+                .search_candidates(&crate::SearchCandidateRequest::text(query, 10))
+                .unwrap()
+                .into_bounded();
+            assert!(
+                hits.result.hits.iter().any(|hit| hit.id == "memory:hi"),
+                "query={query} hits={:?}",
+                hits.result.hits
+            );
+        }
+    }
+    drop(hi_handle);
+
+    let mut hi_maintenance = IncrementalSearchMaintenanceOptions::default();
+    hi_maintenance.build_options.analyzer_lexicon =
+        SearchAnalyzerLexicon::default().with_analyzer_language(SearchLanguage::Hindi);
+    let (hi_reopened, _) = EmbeddedStoreHandle::open_with_options(
+        incremental_options(&fixture, hi_maintenance, None)
+            .with_search_storage_format_migration(auth_hi),
+    )
+    .unwrap();
+    drop(hi_reopened);
+}

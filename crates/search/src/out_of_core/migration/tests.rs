@@ -6498,3 +6498,157 @@ fn indic_language_v15_migration_and_guards() {
         Err(HawDBError::Semantic(_))
     ));
 }
+
+#[test]
+fn hindi_language_v16_migration_and_guards() {
+    use crate::{SearchAnalyzerLexicon, SearchLanguage};
+
+    let dir = TempDir::new("v3-to-v16-hindi");
+    let docs = vec![
+        SearchDocument {
+            id: "doc:hi".into(),
+            title: "किताबें फ़ाइल".into(),
+            content: "चाँद डॉक्टरों विद्यार्थी".into(),
+            embedding: None,
+            metadata: BTreeMap::from([("kind".into(), "memory".into())]),
+        },
+        SearchDocument {
+            id: "doc:ta".into(),
+            title: "தமிழ்நாடு ஶ்ரீ".into(),
+            content: "புத்தகங்கள்".into(),
+            embedding: None,
+            metadata: BTreeMap::from([("kind".into(), "memory".into())]),
+        },
+    ];
+    build_projection(
+        &dir.0,
+        &docs,
+        SearchOutOfCoreStorageFormat::Compatible,
+        None,
+    );
+    let v3_selector = std::fs::read(dir.0.join(OUT_OF_CORE_MANIFEST_FILE)).unwrap();
+
+    // 1. Unauthorized v3 -> v16 Hindi migration fails closed.
+    let unauth_hi =
+        SearchStorageMigrationOptions::new(SearchOutOfCoreStorageFormat::Compatible, false)
+            .with_analyzer_language(SearchLanguage::Hindi);
+    assert!(open_migrated(&dir.0, &unauth_hi)
+        .unwrap_err()
+        .to_string()
+        .contains("authorize_one_way_upgrade"));
+    assert_eq!(
+        std::fs::read(dir.0.join(OUT_OF_CORE_MANIFEST_FILE)).unwrap(),
+        v3_selector
+    );
+
+    // 2. Pre-publish failure leaves v3 intact; retry succeeds and stamps v16.
+    let auth_hi =
+        SearchStorageMigrationOptions::new(SearchOutOfCoreStorageFormat::Compatible, true)
+            .with_analyzer_language(SearchLanguage::Hindi);
+    inject_fail_before_publish(true);
+    assert!(open_migrated(&dir.0, &auth_hi)
+        .unwrap_err()
+        .to_string()
+        .contains("injected migration"));
+    assert_eq!(
+        std::fs::read(dir.0.join(OUT_OF_CORE_MANIFEST_FILE)).unwrap(),
+        v3_selector
+    );
+
+    let (hi_reader, hi_report) = open_migrated(&dir.0, &auth_hi).unwrap();
+    assert!(hi_report.migrated);
+    assert_eq!(
+        hi_report.new_min_reader_version,
+        manifest_version::HINDI_LANGUAGE_ANALYZER_VERSION
+    );
+    assert_eq!(hi_reader.analyzer_language(), Some(SearchLanguage::Hindi));
+    let v16_selector = std::fs::read(dir.0.join(OUT_OF_CORE_MANIFEST_FILE)).unwrap();
+    assert_eq!(
+        SearchOutOfCoreManifestBody::decode_for_reader_version(
+            &v16_selector,
+            None,
+            manifest_version::INDIC_LANGUAGE_ANALYZER_VERSION,
+        )
+        .unwrap_err(),
+        HawDBError::UnsupportedStorageFormat(StorageFormatError::UnsupportedVersion {
+            format: hawdb_core::SEARCH_PROJECTION_MANIFEST_FORMAT,
+            found: manifest_version::HINDI_LANGUAGE_ANALYZER_VERSION,
+            supported: manifest_version::INDIC_LANGUAGE_ANALYZER_VERSION,
+        })
+    );
+    #[cfg(feature = "full-text-search")]
+    {
+        for query in ["किताब", "फाइल", "चांद", "विद्यार्थियों"]
+        {
+            let hits = hi_reader
+                .search_hits(
+                    query,
+                    None,
+                    SearchMode::Text,
+                    query_options(10, BTreeMap::new()),
+                    SearchOutOfCoreExecutionContext::default(),
+                    SearchHitHydration::Metadata,
+                )
+                .unwrap();
+            assert_eq!(hits.result.hits[0].id, "doc:hi", "query={query}");
+        }
+    }
+    drop(hi_reader);
+
+    // 3. Reopening v16 Hindi with the same options is an idempotent no-op.
+    let (hi_again, again_report) = open_migrated(&dir.0, &auth_hi).unwrap();
+    assert!(!again_report.migrated);
+    assert_eq!(hi_again.analyzer_language(), Some(SearchLanguage::Hindi));
+    drop(hi_again);
+
+    // 4. Upgrading v15 Tamil -> v16 Hindi requires authorize_one_way_upgrade.
+    let ta_dir = TempDir::new("v15-ta-to-v16-hi");
+    let mut ta_writer = SearchOutOfCoreGenerationWriter::create(
+        &ta_dir.0,
+        SearchOutOfCoreGenerationBuildOptions {
+            analyzer_lexicon: SearchAnalyzerLexicon::default()
+                .with_analyzer_language(SearchLanguage::Tamil),
+            source_graph_commit_epoch: Some(1),
+            ..Default::default()
+        },
+    )
+    .unwrap()
+    .with_storage_format(SearchOutOfCoreStorageFormat::Compatible);
+    for doc in &docs {
+        ta_writer.push(doc.clone()).unwrap();
+    }
+    ta_writer.finish().unwrap();
+    assert!(open_migrated(&ta_dir.0, &unauth_hi)
+        .unwrap_err()
+        .to_string()
+        .contains("authorize_one_way_upgrade"));
+    let (hi2_reader, hi2_report) = open_migrated(&ta_dir.0, &auth_hi).unwrap();
+    assert!(hi2_report.migrated);
+    assert_eq!(
+        hi2_report.new_min_reader_version,
+        manifest_version::HINDI_LANGUAGE_ANALYZER_VERSION
+    );
+    assert_eq!(hi2_reader.analyzer_language(), Some(SearchLanguage::Hindi));
+    drop(hi2_reader);
+
+    // 5. Migrating German+compound (v13) to Hindi (v16) fails closed.
+    let dc_dir = TempDir::new("v13-compound-to-hi");
+    let mut dc_writer = SearchOutOfCoreGenerationWriter::create(
+        &dc_dir.0,
+        SearchOutOfCoreGenerationBuildOptions {
+            analyzer_lexicon: SearchAnalyzerLexicon::default()
+                .with_analyzer_language(SearchLanguage::German)
+                .with_compound_splitting(true),
+            source_graph_commit_epoch: Some(1),
+            ..Default::default()
+        },
+    )
+    .unwrap()
+    .with_storage_format(SearchOutOfCoreStorageFormat::Compatible);
+    dc_writer.push(docs[0].clone()).unwrap();
+    dc_writer.finish().unwrap();
+    assert!(matches!(
+        open_migrated(&dc_dir.0, &auth_hi),
+        Err(HawDBError::Semantic(_))
+    ));
+}
