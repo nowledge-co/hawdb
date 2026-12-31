@@ -1611,6 +1611,18 @@ fn validate_row_values(schema: &RelationalTableSchema, values: &[RelationalValue
                 )),
             ));
         }
+        if let RelationalValue::Overflow(reference) = value
+            && !matches!(
+                reference.scalar_type,
+                RelationalScalarType::Text | RelationalScalarType::Bytea
+            )
+        {
+            return Err(HawDBError::from_storage_error(
+                crate::relational::RelationalError::Schema(
+                    "overflow values require TEXT or BYTEA".into(),
+                ),
+            ));
+        }
         if !column.scalar_type.accepts(value.as_ref()) {
             return Err(HawDBError::from_storage_error(
                 crate::relational::RelationalError::Schema(format!(
@@ -1924,5 +1936,29 @@ mod tests {
         drop(w);
         drop(rel);
         let _ = std::fs::remove_dir_all(&err_dir);
+
+        // Defense-in-depth: validate_row_values must match validate_value_type by
+        // rejecting non-TEXT/BYTEA Overflow references directly.
+        let schema = docs_schema();
+        let table_schema = schema.table_schemas().next().unwrap();
+        let bad_overflow = RelationalValue::Overflow(crate::relational::RelationalOverflowRef {
+            digest: Sha256Digest::from_bytes([0u8; 32]),
+            scalar_type: RelationalScalarType::BigInt,
+            compressed_bytes: 8,
+            uncompressed_bytes: 8,
+        });
+        let err = validate_row_values(
+            table_schema,
+            &[
+                bad_overflow,
+                RelationalValue::Text("t".into()),
+                RelationalValue::Text("b".into()),
+                RelationalValue::Null,
+            ],
+        )
+        .unwrap_err();
+        assert!(err
+            .to_string()
+            .contains("overflow values require TEXT or BYTEA"));
     }
 }
