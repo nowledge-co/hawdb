@@ -72,7 +72,8 @@ pub struct GraphDescriptorTreeBuilder {
     finish_progress: Option<finish::Progress>,
     finished: bool,
     leaf_payload_bytes: usize,
-    last_key: Option<Vec<u8>>,
+    last_key: Vec<u8>,
+    has_last_key: bool,
     level_zero: Option<RefRunWriter>,
     total_intermediate_bytes: u64,
     peak_intermediate_level_bytes: u64,
@@ -273,7 +274,8 @@ impl GraphDescriptorTreeBuilder {
             finish_progress: None,
             finished: false,
             leaf_payload_bytes: 0,
-            last_key: None,
+            last_key: Vec::new(),
+            has_last_key: false,
             level_zero: Some(level_zero),
             total_intermediate_bytes: REF_RUN_MAGIC.len() as u64,
             peak_intermediate_level_bytes: 0,
@@ -290,11 +292,7 @@ impl GraphDescriptorTreeBuilder {
         }
         let unit = self.work.start_unit()?;
         validate_leaf_input(&key, &value, self.config.page_limits)?;
-        if self
-            .last_key
-            .as_ref()
-            .is_some_and(|previous| previous.as_slice() >= key.as_slice())
-        {
+        if self.has_last_key && self.last_key.as_slice() >= key.as_slice() {
             return Err(admission(
                 "graph descriptor keys must be supplied in strictly increasing order",
             ));
@@ -323,7 +321,9 @@ impl GraphDescriptorTreeBuilder {
             .leaf_payload_bytes
             .checked_add(entry_payload_bytes)
             .ok_or_else(|| admission("graph descriptor leaf payload length overflow"))?;
-        self.last_key = Some(key.clone());
+        self.last_key.clear();
+        self.last_key.extend_from_slice(&key);
+        self.has_last_key = true;
         self.leaf_entries
             .push(GraphDescriptorLeafEntry { key, value });
         self.descriptor_count = self
@@ -399,6 +399,11 @@ impl GraphDescriptorTreeBuilder {
         })();
         if result.is_err() {
             self.pending_leaf_page = Some(pending);
+        } else if self.leaf_entries.is_empty()
+            && let ImmutableGraphDescriptorPageBody::Leaf(mut entries) = pending.page.body
+        {
+            entries.clear();
+            self.leaf_entries = entries;
         }
         result
     }
@@ -523,7 +528,11 @@ impl GraphDescriptorTreeBuilder {
         self.peak_resident_bytes = self.peak_resident_bytes.max(
             bytes
                 .saturating_add((2 * TREE_IO_BUFFER_BYTES) as u64)
-                .saturating_add(self.last_key.as_ref().map_or(0, Vec::len) as u64),
+                .saturating_add(if self.has_last_key {
+                    self.last_key.capacity() as u64
+                } else {
+                    0
+                }),
         );
     }
 
