@@ -18,6 +18,7 @@ exclude = [
   "/tools/query-lab/**",
   "/tools/perf-bench/**",
   "/tools/oltp/**",
+  "/tools/graph-bench/**",
   "/tests/pg-regress/**",
   "/tests/zstd-consumer/**",
   "/tests/compression-consumer/**",
