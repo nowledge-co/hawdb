@@ -2169,8 +2169,7 @@ impl PersistentPropertyProjectionWriter {
                 if let Some(next) = next {
                     heap.push(Reverse((next, run_index)));
                 }
-                if previous.as_ref() != Some(&key) {
-                    previous = Some(key.clone());
+                if record_unique_entry_key(&mut previous, &key) {
                     return Some(Ok(key));
                 }
             }
@@ -2181,6 +2180,45 @@ impl PersistentPropertyProjectionWriter {
         prepared.report = metrics.into_report(&prepared, runs);
         Ok(prepared)
     }
+}
+
+fn clone_value_into(dst: &mut Value, src: &Value) {
+    match (dst, src) {
+        (Value::String(dst), Value::String(src)) => dst.clone_from(src),
+        (Value::Binary(dst), Value::Binary(src)) => dst.clone_from(src),
+        (Value::List(dst), Value::List(src)) => {
+            let shared = dst.len().min(src.len());
+            for (d, s) in dst[..shared].iter_mut().zip(&src[..shared]) {
+                clone_value_into(d, s);
+            }
+            if src.len() > shared {
+                dst.extend(src[shared..].iter().cloned());
+            } else {
+                dst.truncate(shared);
+            }
+        }
+        (dst, src) => *dst = src.clone(),
+    }
+}
+
+fn clone_entry_key_into(dst: &mut EntryKey, src: &EntryKey) {
+    dst.kind = src.kind;
+    dst.label_id = src.label_id;
+    dst.property.clone_from(&src.property);
+    clone_value_into(&mut dst.value, &src.value);
+    dst.node_id = src.node_id;
+}
+
+fn record_unique_entry_key(previous: &mut Option<EntryKey>, key: &EntryKey) -> bool {
+    if previous.as_ref() == Some(key) {
+        return false;
+    }
+    if let Some(prev) = previous.as_mut() {
+        clone_entry_key_into(prev, key);
+    } else {
+        *previous = Some(key.clone());
+    }
+    true
 }
 
 fn emit_sorted_entries_with_reuse<I>(
@@ -2894,7 +2932,7 @@ impl ProjectionArtifactBuilder {
             // Compare canonical encoded bytes so -0.0/+0.0, NaN, and Int/Float
             // retain exact last-entry min_key/max_key semantics.
             if self.pending_encoded[self.last_encoded_value.clone()] != self.encode_scratch[..] {
-                block.max_key.clone_from(value);
+                clone_value_into(&mut block.max_key, value);
             }
         } else {
             self.pending_block = Some(PendingProjectionBlock {
@@ -8216,5 +8254,176 @@ mod tests {
         assert_eq!(owned_out.manifest.entry_count, res_out.manifest.entry_count);
         assert_eq!(owned_out.manifest.block_count, res_out.manifest.block_count);
         fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn entry_key_and_value_reuse_preserves_dedup_and_artifact_bytes() {
+        // 1) Dedup + variant switching (-0.0 vs +0.0, String/Binary/List/scalar).
+        let mk = |value: Value, id: u64| EntryKey {
+            kind: PersistentPropertyProjectionKind::Equality,
+            label_id: LabelId(1),
+            property: "prop".to_string(),
+            value,
+            node_id: NodeId(id),
+        };
+        let sequence = vec![
+            mk(Value::String("a".to_string()), 1),
+            mk(Value::String("a".to_string()), 1), // dup
+            mk(Value::String("b".to_string()), 2),
+            mk(Value::Binary(vec![1, 2]), 3),
+            mk(Value::Binary(vec![1, 2]), 3), // dup
+            mk(Value::Binary(vec![1, 3]), 4),
+            mk(
+                Value::List(vec![Value::Int(1), Value::String("x".into())]),
+                5,
+            ),
+            mk(
+                Value::List(vec![Value::Int(1), Value::String("x".into())]),
+                5,
+            ), // dup
+            mk(
+                Value::List(vec![Value::Int(2), Value::String("y".into())]),
+                6,
+            ),
+            mk(Value::List(vec![Value::Int(3)]), 7), // shorter list
+            mk(Value::Int(9), 8),
+            mk(Value::Float(-0.0), 9),
+            mk(Value::Float(0.0), 10),
+        ];
+        let mut previous = None;
+        let mut kept = Vec::new();
+        for key in &sequence {
+            if record_unique_entry_key(&mut previous, key) {
+                kept.push(key.node_id.0);
+            }
+        }
+        assert_eq!(kept, vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10]);
+
+        // 2) Fixed-width String dedup: exactly 2 allocations (property + value) across 500 keys.
+        let str_keys: Vec<EntryKey> = (0..500)
+            .map(|i| EntryKey {
+                kind: PersistentPropertyProjectionKind::Equality,
+                label_id: LabelId(1),
+                property: "content".to_string(),
+                value: Value::String(format!("entry-{i:08}-{}", "x".repeat(40))),
+                node_id: NodeId(i as u64 + 1),
+            })
+            .collect();
+        let mut prev_str = None;
+        let obs = crate::test_allocator::AllocationObservation::start_all();
+        for key in &str_keys {
+            assert!(record_unique_entry_key(&mut prev_str, key));
+        }
+        let stats = obs.finish_stats();
+        assert_eq!(
+            stats.allocations, 2,
+            "expected only 2 allocations (property + String value) for 500 fixed-width String keys"
+        );
+
+        // 3) Fixed-width Binary dedup: exactly 2 allocations across 500 keys.
+        let bin_keys: Vec<EntryKey> = (0..500)
+            .map(|i| {
+                let mut bytes = vec![b'b'; 48];
+                bytes[..8].copy_from_slice(&(i as u64).to_be_bytes());
+                EntryKey {
+                    kind: PersistentPropertyProjectionKind::Equality,
+                    label_id: LabelId(1),
+                    property: "payload".to_string(),
+                    value: Value::Binary(bytes),
+                    node_id: NodeId(i as u64 + 1),
+                }
+            })
+            .collect();
+        let mut prev_bin = None;
+        let obs = crate::test_allocator::AllocationObservation::start_all();
+        for key in &bin_keys {
+            assert!(record_unique_entry_key(&mut prev_bin, key));
+        }
+        let stats = obs.finish_stats();
+        assert_eq!(
+            stats.allocations, 2,
+            "expected only 2 allocations (property + Binary value) for 500 fixed-width Binary keys"
+        );
+
+        // 4) Fixed-width List([Int, String]) dedup: exactly 4 allocations (property + Vec + elem String + nothing else).
+        let list_keys: Vec<EntryKey> = (0..500)
+            .map(|i| EntryKey {
+                kind: PersistentPropertyProjectionKind::CompositeEquality,
+                label_id: LabelId(1),
+                property: "composite".to_string(),
+                value: Value::List(vec![
+                    Value::Int(i as i64),
+                    Value::String(format!("tag-{i:08}-{}", "z".repeat(20))),
+                ]),
+                node_id: NodeId(i as u64 + 1),
+            })
+            .collect();
+        let mut prev_list = None;
+        let obs = crate::test_allocator::AllocationObservation::start_all();
+        for key in &list_keys {
+            assert!(record_unique_entry_key(&mut prev_list, key));
+        }
+        let stats = obs.finish_stats();
+        assert_eq!(
+            stats.allocations, 3,
+            "expected 3 allocations (property + List Vec + inner String) for 500 fixed-width List keys"
+        );
+
+        // 5) Artifact builder reuses block.max_key String buffer across 500 ascending String entries.
+        let root = std::env::temp_dir().join(format!(
+            "hawdb-prop-proj-reuse-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir_all(&root).unwrap();
+        let defs = vec![PersistentPropertyProjectionDefinition {
+            kind: PersistentPropertyProjectionKind::Equality,
+            label_id: LabelId(1),
+            property: "content".to_string(),
+            complete: true,
+        }];
+        let config = PersistentPropertyProjectionConfig {
+            target_block_bytes: NonZeroU64::new(1024 * 1024).unwrap(),
+            ..PersistentPropertyProjectionConfig::default()
+        };
+        let work = CheckpointWorkContext::default();
+        let tree = GraphDescriptorTreeBuilder::create_with_work_context(
+            test_descriptor_paths(&root, "t"),
+            GraphDescriptorKind::PropertyProjection,
+            1,
+            1,
+            DESCRIPTOR_ARTIFACT_ID,
+            GraphDescriptorTreeBuildConfig::default(),
+            work.clone(),
+        )
+        .unwrap();
+        let file = File::create(root.join("t.hawdb")).unwrap();
+        let mut builder =
+            ProjectionArtifactBuilder::new(file, ManifestGeneration(1), defs, config, tree, work)
+                .unwrap();
+        let obs = crate::test_allocator::AllocationObservation::start_all();
+        for key in &str_keys {
+            builder
+                .push_borrowed(
+                    key.kind,
+                    key.label_id,
+                    &key.property,
+                    &key.value,
+                    key.node_id,
+                )
+                .unwrap();
+        }
+        let stats = obs.finish_stats();
+        let prepared = builder.finish().unwrap();
+        assert_eq!(prepared.entry_count, 500);
+        assert!(
+            stats.allocations <= 32,
+            "expected reused max_key & scratch buffers to stay <= 32 allocs, got {}",
+            stats.allocations
+        );
+        let _ = fs::remove_dir_all(&root);
     }
 }
