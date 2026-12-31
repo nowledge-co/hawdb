@@ -27,7 +27,7 @@ use crate::io::read_exact_at;
 use crate::relational::{
     encode_ordered_relational_key, encoded_row_len, protected_column_positions,
     relational_index_shadow_artifact_file, relational_index_shadow_manifest_generation_file,
-    relational_row_page_artifact_file, relational_schema_digest, validate_row, BulkTableRootInput,
+    relational_row_page_artifact_file, relational_schema_digest, BulkTableRootInput,
     ImmutableRelationalRowPage, RelationalIndexGenerationArtifacts, RelationalIndexReadLimits,
     RelationalIndexRowSource, RelationalIndexShadowConfig, RelationalIndexShadowError,
     RelationalIndexShadowReader, RelationalIndexShadowWriter, RelationalKey,
@@ -489,7 +489,7 @@ impl RelationalBulkWriter {
     fn prepare_row(
         &mut self,
         table: &str,
-        values: Vec<RelationalValue>,
+        mut values: Vec<RelationalValue>,
         prev_ordered_pk: Option<&[u8]>,
     ) -> Result<(Vec<u8>, RelationalKey, RelationalRow, usize)> {
         self.ensure_not_poisoned()?;
@@ -505,8 +505,7 @@ impl RelationalBulkWriter {
             .tables
             .get(table)
             .expect("table writer references registered table");
-        let unexternalized_row = RelationalRow::new(values);
-        validate_row(&state.schema, &unexternalized_row).map_err(HawDBError::from_storage_error)?;
+        validate_row_values(&state.schema, &values)?;
 
         let (next_last_row_id, primary_key, has_explicit_pk) =
             if state.primary_key_positions.is_empty() {
@@ -521,7 +520,7 @@ impl RelationalBulkWriter {
             } else {
                 let mut key_values = Vec::with_capacity(state.primary_key_positions.len());
                 for &pos in &state.primary_key_positions {
-                    let value = unexternalized_row.values()[pos].clone();
+                    let value = values[pos].clone();
                     if matches!(value, RelationalValue::Null) {
                         return Err(HawDBError::Storage(format!(
                             "table {table} primary key contains NULL"
@@ -552,55 +551,37 @@ impl RelationalBulkWriter {
         // Compute the logical order-independent digest BEFORE overflow
         // externalization so the digest is independent of overflow threshold or
         // compression configuration (and independent of synthetic hidden rowid).
-        let row_digest = hash_relational_row(
-            has_explicit_pk.then_some(ordered_pk.as_slice()),
-            &unexternalized_row,
-        );
+        let row_digest =
+            hash_relational_row(has_explicit_pk.then_some(ordered_pk.as_slice()), &values);
 
         let threshold = self.overflow_config.threshold_bytes;
-        let has_overflow = unexternalized_row
-            .values()
-            .iter()
-            .enumerate()
-            .any(|(pos, value)| {
-                !state.protected_columns.contains(&pos)
-                    && match value {
-                        RelationalValue::Text(text) => text.len() >= threshold,
-                        RelationalValue::Bytea(bytes) => bytes.len() >= threshold,
-                        _ => false,
-                    }
-            });
         let column_count = state.column_count.get() as usize;
-        let row = if has_overflow {
-            let mut values = unexternalized_row.values().to_vec();
-            let state = &self.tables[table];
-            for (pos, (value, col)) in values.iter_mut().zip(&state.schema.columns).enumerate() {
-                if state.protected_columns.contains(&pos) {
-                    continue;
-                }
-                let (scalar_type, raw) = match (&*value, col.scalar_type) {
-                    (RelationalValue::Text(text), RelationalScalarType::Text)
-                        if text.len() >= threshold =>
-                    {
-                        (RelationalScalarType::Text, text.as_bytes())
-                    }
-                    (RelationalValue::Bytea(bytes), RelationalScalarType::Bytea)
-                        if bytes.len() >= threshold =>
-                    {
-                        (RelationalScalarType::Bytea, bytes.as_slice())
-                    }
-                    _ => continue,
-                };
-                let reference = self
-                    .overflow_writer
-                    .write_value(scalar_type, raw)
-                    .map_err(HawDBError::from_storage_error)?;
-                *value = RelationalValue::Overflow(reference);
+        // Externalize oversized columns directly in place so overflow rows never
+        // allocate a throwaway `Arc<Vec<_>>` or deep-clone the full row.
+        for (pos, (value, col)) in values.iter_mut().zip(&state.schema.columns).enumerate() {
+            if state.protected_columns.contains(&pos) {
+                continue;
             }
-            RelationalRow::new(values)
-        } else {
-            unexternalized_row
-        };
+            let (scalar_type, raw) = match (&*value, col.scalar_type) {
+                (RelationalValue::Text(text), RelationalScalarType::Text)
+                    if text.len() >= threshold =>
+                {
+                    (RelationalScalarType::Text, text.as_bytes())
+                }
+                (RelationalValue::Bytea(bytes), RelationalScalarType::Bytea)
+                    if bytes.len() >= threshold =>
+                {
+                    (RelationalScalarType::Bytea, bytes.as_slice())
+                }
+                _ => continue,
+            };
+            let reference = self
+                .overflow_writer
+                .write_value(scalar_type, raw)
+                .map_err(HawDBError::from_storage_error)?;
+            *value = RelationalValue::Overflow(reference);
+        }
+        let row = RelationalRow::new(values);
 
         let limits = self.row_page_config.page_limits;
         let encoded_len =
@@ -1607,7 +1588,44 @@ fn validate_bulk_foreign_keys(
     Ok(())
 }
 
-fn hash_relational_row(ordered_pk: Option<&[u8]>, row: &RelationalRow) -> Sha256Digest {
+fn validate_row_values(schema: &RelationalTableSchema, values: &[RelationalValue]) -> Result<()> {
+    if values.len() != schema.columns.len() {
+        return Err(HawDBError::from_storage_error(
+            crate::relational::RelationalError::Schema(format!(
+                "table {} expects {} columns but row has {}",
+                schema.name,
+                schema.columns.len(),
+                values.len()
+            )),
+        ));
+    }
+    for (column, value) in schema.columns.iter().zip(values.iter()) {
+        if matches!(value, RelationalValue::Null) {
+            if column.nullable {
+                continue;
+            }
+            return Err(HawDBError::from_storage_error(
+                crate::relational::RelationalError::Constraint(format!(
+                    "column {} is NOT NULL",
+                    column.name
+                )),
+            ));
+        }
+        if !column.scalar_type.accepts(value.as_ref()) {
+            return Err(HawDBError::from_storage_error(
+                crate::relational::RelationalError::Schema(format!(
+                    "column {} expects {:?} but received {:?}",
+                    column.name,
+                    column.scalar_type,
+                    value.scalar_type()
+                )),
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn hash_relational_row(ordered_pk: Option<&[u8]>, values: &[RelationalValue]) -> Sha256Digest {
     let mut hasher = IntegrityHasher::new();
     match ordered_pk {
         Some(pk) => {
@@ -1617,8 +1635,8 @@ fn hash_relational_row(ordered_pk: Option<&[u8]>, row: &RelationalRow) -> Sha256
         }
         None => hasher.update(&[0]),
     }
-    hasher.update(&(row.values().len() as u64).to_le_bytes());
-    for value in row.values() {
+    hasher.update(&(values.len() as u64).to_le_bytes());
+    for value in values {
         match value {
             RelationalValue::Null => hasher.update(&[0]),
             RelationalValue::Boolean(v) => hasher.update(&[1, u8::from(*v)]),
@@ -1670,4 +1688,241 @@ fn hash_relational_row(ordered_pk: Option<&[u8]>, row: &RelationalRow) -> Sha256
         }
     }
     hasher.finish().sha256
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::relational::{
+        RelationalColumnSchema, RelationalMutationLimits, RelationalTransaction, RelationalWrite,
+    };
+    use hawdb_core::Catalog;
+    use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
+
+    static TEST_DIR_SEQ: AtomicU64 = AtomicU64::new(0);
+
+    fn unique_dir(label: &str) -> PathBuf {
+        let seq = TEST_DIR_SEQ.fetch_add(1, AtomicOrdering::Relaxed);
+        std::env::temp_dir().join(format!(
+            "hawdb-bulk-rel-{label}-{}-{seq}",
+            std::process::id()
+        ))
+    }
+
+    fn docs_schema() -> RelationalState {
+        RelationalState::default()
+            .stage_transaction(
+                RelationalTransaction {
+                    writes: vec![RelationalWrite::CreateTable(RelationalTableSchema {
+                        materialized_view: None,
+                        name: "docs".to_string(),
+                        columns: vec![
+                            RelationalColumnSchema {
+                                name: "id".to_string(),
+                                scalar_type: RelationalScalarType::BigInt,
+                                nullable: false,
+                                default: None,
+                            },
+                            RelationalColumnSchema {
+                                name: "title".to_string(),
+                                scalar_type: RelationalScalarType::Text,
+                                nullable: false,
+                                default: None,
+                            },
+                            RelationalColumnSchema {
+                                name: "body".to_string(),
+                                scalar_type: RelationalScalarType::Text,
+                                nullable: false,
+                                default: None,
+                            },
+                            RelationalColumnSchema {
+                                name: "raw".to_string(),
+                                scalar_type: RelationalScalarType::Bytea,
+                                nullable: true,
+                                default: None,
+                            },
+                        ],
+                        primary_key: vec!["id".to_string()],
+                        unique_constraints: Vec::new(),
+                        foreign_keys: Vec::new(),
+                        indexes: Vec::new(),
+                    })],
+                },
+                RelationalMutationLimits::default(),
+                RelationalOverflowConfig::default(),
+            )
+            .expect("create docs schema")
+    }
+
+    fn expected_doc_digest(rows: &[(i64, String, String, Option<Vec<u8>>)]) -> Sha256Digest {
+        let mut digest = OrderIndependentDigest::default();
+        for (id, title, body, raw) in rows {
+            let pk =
+                encode_ordered_relational_key(&RelationalKey(vec![RelationalValue::BigInt(*id)]))
+                    .unwrap();
+            let row = RelationalRow::new(vec![
+                RelationalValue::BigInt(*id),
+                RelationalValue::Text(title.clone()),
+                RelationalValue::Text(body.clone()),
+                raw.clone()
+                    .map_or(RelationalValue::Null, RelationalValue::Bytea),
+            ]);
+            digest.add_digest(hash_relational_row(Some(&pk), row.values()));
+        }
+        digest.finish()
+    }
+
+    fn make_session(
+        dir: &Path,
+        overflow_threshold: usize,
+    ) -> super::super::PhysicalBulkImportSession {
+        let _ = std::fs::remove_dir_all(dir);
+        let mut options = PhysicalBulkImportOptions::default();
+        options.overflow_config.threshold_bytes = overflow_threshold;
+        super::super::PhysicalBulkImportSession::new(
+            dir,
+            docs_schema(),
+            Catalog::default(),
+            options,
+        )
+        .expect("create session")
+    }
+
+    #[test]
+    fn presorted_overflow_empty_single_and_error_semantics() {
+        // Empty table
+        let empty_dir = unique_dir("empty");
+        let (mut rel, _graph, _sealer) = make_session(&empty_dir, 64).into_writers().unwrap();
+        let summary = rel.begin_table_presorted("docs").unwrap().finish().unwrap();
+        assert_eq!(summary.row_count, 0);
+        assert_eq!(summary.page_count, 0);
+        drop(rel);
+        let _ = std::fs::remove_dir_all(&empty_dir);
+
+        // Single row with both Text and Bytea overflow columns
+        let single_dir = unique_dir("single");
+        let row_data = vec![(
+            1_i64,
+            "doc-1".to_string(),
+            "t".repeat(512),
+            Some(vec![0xabu8; 512]),
+        )];
+        let (mut rel, _graph, _sealer) = make_session(&single_dir, 64).into_writers().unwrap();
+        let mut w = rel.begin_table_presorted("docs").unwrap();
+        w.push_row(vec![
+            RelationalValue::BigInt(row_data[0].0),
+            RelationalValue::Text(row_data[0].1.clone()),
+            RelationalValue::Text(row_data[0].2.clone()),
+            RelationalValue::Bytea(row_data[0].3.clone().unwrap()),
+        ])
+        .unwrap();
+        let summary = w.finish().unwrap();
+        assert_eq!(summary.row_count, 1);
+        assert_eq!(
+            summary.order_independent_digest,
+            expected_doc_digest(&row_data)
+        );
+        drop(rel);
+        let _ = std::fs::remove_dir_all(&single_dir);
+
+        // Multiple rows with mixed inline/overflow + exact digest
+        let multi_dir = unique_dir("multi");
+        let rows = (0..10_i64)
+            .map(|id| {
+                let body = if id % 2 == 0 {
+                    "x".repeat(256)
+                } else {
+                    format!("short-{id}")
+                };
+                let raw = if id % 3 == 0 {
+                    Some(vec![id as u8; 256])
+                } else {
+                    None
+                };
+                (id, format!("title-{id}"), body, raw)
+            })
+            .collect::<Vec<_>>();
+        let (mut rel, _graph, _sealer) = make_session(&multi_dir, 64).into_writers().unwrap();
+        let mut w = rel.begin_table_presorted("docs").unwrap();
+        for (id, title, body, raw) in &rows {
+            w.push_row(vec![
+                RelationalValue::BigInt(*id),
+                RelationalValue::Text(title.clone()),
+                RelationalValue::Text(body.clone()),
+                raw.clone()
+                    .map_or(RelationalValue::Null, RelationalValue::Bytea),
+            ])
+            .unwrap();
+        }
+        let summary = w.finish().unwrap();
+        assert_eq!(summary.row_count, rows.len() as u64);
+        assert_eq!(summary.order_independent_digest, expected_doc_digest(&rows));
+        drop(rel);
+        let _ = std::fs::remove_dir_all(&multi_dir);
+
+        // Duplicate PK error
+        let dup_dir = unique_dir("dup");
+        let (mut rel, _graph, _sealer) = make_session(&dup_dir, 64).into_writers().unwrap();
+        let mut w = rel.begin_table_presorted("docs").unwrap();
+        w.push_row(vec![
+            RelationalValue::BigInt(5),
+            RelationalValue::Text("a".into()),
+            RelationalValue::Text("b".into()),
+            RelationalValue::Null,
+        ])
+        .unwrap();
+        let err = w
+            .push_row(vec![
+                RelationalValue::BigInt(5),
+                RelationalValue::Text("c".into()),
+                RelationalValue::Text("d".into()),
+                RelationalValue::Null,
+            ])
+            .unwrap_err();
+        assert!(err.to_string().contains("duplicate primary key"));
+        drop(w);
+        drop(rel);
+        let _ = std::fs::remove_dir_all(&dup_dir);
+
+        // Out-of-order PK error
+        let ooo_dir = unique_dir("ooo");
+        let (mut rel, _graph, _sealer) = make_session(&ooo_dir, 64).into_writers().unwrap();
+        let mut w = rel.begin_table_presorted("docs").unwrap();
+        w.push_row(vec![
+            RelationalValue::BigInt(10),
+            RelationalValue::Text("a".into()),
+            RelationalValue::Text("b".into()),
+            RelationalValue::Null,
+        ])
+        .unwrap();
+        let err = w
+            .push_row(vec![
+                RelationalValue::BigInt(9),
+                RelationalValue::Text("c".into()),
+                RelationalValue::Text("d".into()),
+                RelationalValue::Null,
+            ])
+            .unwrap_err();
+        assert!(err.to_string().contains("out-of-order primary key"));
+        drop(w);
+        drop(rel);
+        let _ = std::fs::remove_dir_all(&ooo_dir);
+
+        // Type mismatch & NOT NULL errors
+        let err_dir = unique_dir("typeerr");
+        let (mut rel, _graph, _sealer) = make_session(&err_dir, 64).into_writers().unwrap();
+        let mut w = rel.begin_table_presorted("docs").unwrap();
+        let err = w
+            .push_row(vec![
+                RelationalValue::BigInt(1),
+                RelationalValue::Null,
+                RelationalValue::Text("b".into()),
+                RelationalValue::Null,
+            ])
+            .unwrap_err();
+        assert!(err.to_string().contains("NOT NULL"));
+        drop(w);
+        drop(rel);
+        let _ = std::fs::remove_dir_all(&err_dir);
+    }
 }
