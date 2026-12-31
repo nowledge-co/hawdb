@@ -16,10 +16,10 @@ use super::super::OUT_OF_CORE_MANIFEST_FILE;
 use super::*;
 use crate::checksum_bytes;
 #[cfg(feature = "vector-search")]
-use crate::{CompressedVectorSearchMode, SearchMode, SearchQueryOptions};
+use crate::CompressedVectorSearchMode;
 use crate::{
-    SearchProjectionDelta, SearchProjectionKind, SearchProjectionRow,
-    SEARCH_FILTER_SEGMENT_TARGET_DOCUMENTS,
+    SearchMode, SearchProjectionDelta, SearchProjectionKind, SearchProjectionRow,
+    SearchQueryOptions, SEARCH_FILTER_SEGMENT_TARGET_DOCUMENTS,
 };
 #[cfg(feature = "vector-search")]
 use hawdb_core::{RuntimeCancellationToken, RuntimeTaskContext};
