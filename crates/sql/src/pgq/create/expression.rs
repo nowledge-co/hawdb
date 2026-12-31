@@ -566,43 +566,11 @@ impl Binder<'_> {
         let literal = match target {
             PgqDataType::String => Literal::String(value.to_owned()),
             PgqDataType::Boolean => {
-                let value = value.trim().to_ascii_lowercase();
-                let boolean = match value.as_str() {
-                    "1" => Some(true),
-                    "0" => Some(false),
-                    _ if !value.is_empty() => {
-                        let mut candidates = [
-                            ("true", true),
-                            ("false", false),
-                            ("yes", true),
-                            ("no", false),
-                            ("on", true),
-                            ("off", false),
-                        ]
-                        .into_iter()
-                        .filter(|(name, _)| name.starts_with(&value));
-                        candidates
-                            .next()
-                            .filter(|_| candidates.next().is_none())
-                            .map(|(_, value)| value)
-                    }
-                    _ => None,
-                };
-                Literal::Boolean(boolean.ok_or_else(invalid)?)
+                Literal::Boolean(parse_boolean_literal(value).ok_or_else(invalid)?)
             }
             PgqDataType::Int64 => Literal::Int64(value.trim().parse().map_err(|_| invalid())?),
             PgqDataType::Float64 => {
-                let text = value.trim();
-                let value = match text.to_ascii_lowercase().as_str() {
-                    "infinity" | "+infinity" | "inf" | "+inf" => f64::INFINITY,
-                    "-infinity" | "-inf" => f64::NEG_INFINITY,
-                    "nan" => f64::NAN,
-                    _ => text
-                        .parse::<f64>()
-                        .ok()
-                        .filter(|value| value.is_finite())
-                        .ok_or_else(invalid)?,
-                };
+                let value = parse_float64_literal(value).ok_or_else(invalid)?;
                 Literal::Float64(float_bits(value))
             }
             PgqDataType::Binary => Literal::Binary(decode_bytea(value).ok_or_else(invalid)?),
@@ -616,6 +584,47 @@ impl Binder<'_> {
             }
         };
         Ok(BoundExpression::literal(literal, target))
+    }
+}
+
+fn parse_boolean_literal(value: &str) -> Option<bool> {
+    fn is_ascii_prefix_ci(candidate: &str, prefix: &[u8]) -> bool {
+        candidate.len() >= prefix.len()
+            && candidate.as_bytes()[..prefix.len()].eq_ignore_ascii_case(prefix)
+    }
+
+    let bytes = value.trim().as_bytes();
+    match bytes.first()?.to_ascii_lowercase() {
+        b'1' if bytes.len() == 1 => Some(true),
+        b'0' if bytes.len() == 1 => Some(false),
+        b't' => is_ascii_prefix_ci("true", bytes).then_some(true),
+        b'f' => is_ascii_prefix_ci("false", bytes).then_some(false),
+        b'y' => is_ascii_prefix_ci("yes", bytes).then_some(true),
+        b'n' => is_ascii_prefix_ci("no", bytes).then_some(false),
+        b'o' if bytes.len() >= 2 => {
+            if is_ascii_prefix_ci("on", bytes) {
+                Some(true)
+            } else if is_ascii_prefix_ci("off", bytes) {
+                Some(false)
+            } else {
+                None
+            }
+        }
+        _ => None,
+    }
+}
+
+fn parse_float64_literal(value: &str) -> Option<f64> {
+    let text = value.trim();
+    match text.len() {
+        3 if text.eq_ignore_ascii_case("inf") => Some(f64::INFINITY),
+        3 if text.eq_ignore_ascii_case("nan") => Some(f64::NAN),
+        4 if text.eq_ignore_ascii_case("+inf") => Some(f64::INFINITY),
+        4 if text.eq_ignore_ascii_case("-inf") => Some(f64::NEG_INFINITY),
+        8 if text.eq_ignore_ascii_case("infinity") => Some(f64::INFINITY),
+        9 if text.eq_ignore_ascii_case("+infinity") => Some(f64::INFINITY),
+        9 if text.eq_ignore_ascii_case("-infinity") => Some(f64::NEG_INFINITY),
+        _ => text.parse::<f64>().ok().filter(|value| value.is_finite()),
     }
 }
 
@@ -705,4 +714,72 @@ fn decode_uuid(value: &str) -> Option<u128> {
         }
     }
     (digits == 32 && !previous_hyphen).then_some(output)
+}
+
+#[cfg(test)]
+mod literal_parse_tests {
+    use super::*;
+
+    #[test]
+    fn boolean_and_float64_literal_parsing_matches_legacy_semantics() {
+        for (input, expected) in [
+            ("1", Some(true)),
+            (" 0 ", Some(false)),
+            ("true", Some(true)),
+            ("TR", Some(true)),
+            ("t", Some(true)),
+            ("false", Some(false)),
+            ("Fa", Some(false)),
+            ("f", Some(false)),
+            ("YES", Some(true)),
+            ("Ye", Some(true)),
+            ("y", Some(true)),
+            ("NO", Some(false)),
+            ("n", Some(false)),
+            ("On", Some(true)),
+            ("OF", Some(false)),
+            ("off", Some(false)),
+            // Ambiguous and invalid inputs must fail closed.
+            ("o", None),
+            ("O", None),
+            ("", None),
+            ("   ", None),
+            ("truex", None),
+            ("maybe", None),
+            ("2", None),
+            ("t\u{00e9}", None),
+        ] {
+            assert_eq!(parse_boolean_literal(input), expected, "boolean({input:?})");
+        }
+
+        assert_eq!(parse_float64_literal(" 3.5 "), Some(3.5));
+        assert_eq!(
+            parse_float64_literal("0.0").map(float_bits),
+            Some(0.0_f64.to_bits())
+        );
+        assert_eq!(
+            parse_float64_literal("-0.0").map(float_bits),
+            Some(0.0_f64.to_bits())
+        );
+        for input in ["inf", "INF", " +Inf ", "infinity", "InFiNiTy", "+INFINITY"] {
+            assert_eq!(
+                parse_float64_literal(input),
+                Some(f64::INFINITY),
+                "{input:?}"
+            );
+        }
+        for input in ["-inf", "-InF", " -infinity ", "-INFINITY"] {
+            assert_eq!(
+                parse_float64_literal(input),
+                Some(f64::NEG_INFINITY),
+                "{input:?}"
+            );
+        }
+        for input in ["nan", "NaN", " NAN "] {
+            assert!(parse_float64_literal(input).unwrap().is_nan(), "{input:?}");
+        }
+        for input in ["", "nope", "1e309", "+nan", "-nan", "infx"] {
+            assert_eq!(parse_float64_literal(input), None, "float64({input:?})");
+        }
+    }
 }
