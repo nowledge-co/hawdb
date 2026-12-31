@@ -12,7 +12,7 @@ use std::{
     collections::BTreeMap,
     path::Path,
     sync::{Arc, Barrier},
-    time::Instant,
+    time::{Duration, Instant},
 };
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -198,6 +198,7 @@ fn execute(
     start_index: usize,
     scale: &Scale,
 ) -> Result<Vec<Sample>> {
+    let gate = session.retry_gate();
     let mut samples = vec![];
     for (index, request) in trace.iter().enumerate() {
         let index = start_index + index;
@@ -206,6 +207,18 @@ fn execute(
         let start = Instant::now();
         let mut retries = 0;
         loop {
+            // Queue before begin, never with a pinned snapshot. Charge the
+            // entire wait to the logical request, including failed attempts.
+            let protected = retries > 0;
+            let permit = match &gate {
+                Some(gate) if protected || !request.read_only() => Some(
+                    gate.enter(protected, ADMISSION_WAIT)
+                        .ok_or_else(|| Error::fatal(format!(
+                            "client={client} index={index} kind={} retries={retries}: transaction admission timed out", request.name()
+                        )))?,
+                ),
+                _ => None,
+            };
             let attempt: Result<(bool, Vec<Cell>)> = (|| {
                 session.begin(request.read_only())?;
                 let outcome = workload.execute(session, request, id, scale)?;
@@ -242,6 +255,7 @@ fn execute(
                     session.rollback().map_err(|rollback| {
                         Error::fatal(format!("rollback failed after {e}: {rollback}"))
                     })?;
+                    drop(permit);
                     if !e.retryable || retries >= MAX_RETRIES {
                         return Err(Error::fatal(format!(
                             "client={client} index={index} kind={} retries={retries}: {e}",
@@ -342,6 +356,7 @@ pub(crate) fn stats(samples: &[Sample]) -> BTreeMap<String, Stats> {
 }
 
 pub(crate) const MAX_RETRIES: usize = 20;
+const ADMISSION_WAIT: Duration = Duration::from_secs(30);
 
 pub(crate) fn summarize<'a>(samples: impl Iterator<Item = &'a Sample>) -> Stats {
     let mut retries = 0;
@@ -535,7 +550,7 @@ pub fn compare(m: &Manifest, root: &Path, backend: &str, rounds: usize) -> Resul
         source_revision: option_env!("OLTP_SOURCE_REVISION").unwrap_or("unattested; retain build revision with binary").into(),
         platform: format!("{}-{}",std::env::consts::OS,std::env::consts::ARCH),
         profile: if cfg!(debug_assertions){"checked"}else{"release"}.into(),
-        durability: "hawdb SyncOnEveryWrite; sqlite WAL/FULL; serializable optimistic conflicts vs write BEGIN IMMEDIATE/read BEGIN; commit included in latency".into(),
+        durability: format!("hawdb SyncOnEveryWrite; sqlite WAL/FULL; serializable optimistic conflicts with FIFO admission for retries (wait {ADMISSION_WAIT:?}) vs write BEGIN IMMEDIATE/read BEGIN; admission and commit included in latency"),
         sqlite_version: rusqlite::version().into(),
         hawdb_features: "no-default-features,test-zstd".into(),
         sql_profile: "portable bounded-row aggregates inside serializable transactions".into(),
@@ -637,6 +652,85 @@ mod boundary_tests {
         assert_eq!(s.commits, 1);
         assert_eq!(s.rollbacks, 1);
     }
+    #[test]
+    fn repeated_conflicts_protect_one_full_attempt_then_reset() {
+        #[derive(Default)]
+        struct Participant {
+            gate: Arc<hawdb::TransactionRetryGate>,
+            read_only: bool,
+            conflicts: usize,
+            commits: usize,
+        }
+        impl Participant {
+            fn check(&self) {
+                let protected = self.gate.enter(false, Duration::ZERO).is_none();
+                assert_eq!(
+                    self.gate.enter(true, Duration::ZERO).is_some(),
+                    self.read_only && !protected
+                );
+                assert_eq!(protected, self.conflicts > 0 && self.commits == 0);
+            }
+        }
+        impl Session for Participant {
+            fn retry_gate(&self) -> Option<Arc<hawdb::TransactionRetryGate>> {
+                Some(self.gate.clone())
+            }
+            fn begin(&mut self, read_only: bool) -> Result<()> {
+                assert_eq!(read_only, self.read_only);
+                self.check();
+                Ok(())
+            }
+            fn query(&mut self, _: &str, _: &[Cell]) -> Result<Vec<Vec<Cell>>> {
+                unreachable!()
+            }
+            fn commit(&mut self) -> Result<()> {
+                self.check();
+                if self.conflicts < 3 {
+                    return Err(Error {
+                        retryable: true,
+                        message: "conflict".into(),
+                    });
+                }
+                self.commits += 1;
+                Ok(())
+            }
+            fn rollback(&mut self) -> Result<()> {
+                self.check();
+                self.conflicts += 1;
+                Ok(())
+            }
+        }
+        for input in [
+            Request::Delivery {
+                warehouse: 1,
+                carrier: 1,
+            },
+            Request::StockLevel {
+                warehouse: 1,
+                district: 1,
+                threshold: 10,
+            },
+        ] {
+            let mut participant = Participant {
+                read_only: input.read_only(),
+                ..Default::default()
+            };
+            let workload = FakeWorkload(AtomicUsize::new(0));
+            let samples = execute(
+                &mut participant,
+                &workload,
+                &[input.clone(), input],
+                0,
+                0,
+                &Scale::default(),
+            )
+            .unwrap();
+            assert_eq!((samples[0].retries, samples[1].retries), (3, 0));
+            assert_eq!(participant.commits, 2);
+            assert!(participant.gate.enter(true, Duration::ZERO).is_some());
+        }
+    }
+
     struct WrongOutcome(bool);
     impl Workload for WrongOutcome {
         fn name(&self) -> &'static str {

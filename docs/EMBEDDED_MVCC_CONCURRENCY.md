@@ -112,3 +112,24 @@ active, a changed key can add up to two read stamps per proper prefix.
 Uncertain prior membership invalidates both scopes. Exhausted summary
 budgets or incomplete captures retain conservative invalidation. These
 stamps are transient and do not change the WAL or checkpoint format.
+
+## Cooperative admission for repeated write conflicts
+
+Hosts replaying optimistic writes can share a `TransactionRetryGate::default()`
+among competing workers. Before each attempt call
+`gate.enter(consecutive_conflicts > 0, wait_budget)`. The threshold is a
+host choice. Keep the returned permit until commit or rollback, then drop it
+before sleeping or retrying. A timeout returns `None` before snapshot creation.
+Never wait while holding another permit, database lock or transaction.
+
+Ordinary writers overlap until a protected retry queues. The gate lets
+in-flight writers finish, then grants queued retries exclusive turns in FIFO
+order. A turn covers one fresh attempt. Read-only work can bypass the gate.
+All normal conflict checks still apply. Only replay known retryable conflicts
+when the entire request is safe to repeat. Never replay uncertain commits.
+
+Admission is local to the gate. Other writers can still cause conflicts.
+Use a separate gate for independent workloads only when they do not need
+mutual exclusion. A protected attempt can delay unrelated writers sharing
+the gate. Bound both admission and retries, and bound execution separately.
+Existing database entry points do not implicitly queue.

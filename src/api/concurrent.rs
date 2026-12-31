@@ -30,6 +30,8 @@ mod metrics;
 mod owner;
 mod publication;
 mod range_locks;
+mod retry_gate;
+pub use retry_gate::{TransactionAttemptPermit, TransactionRetryGate};
 
 pub use metrics::{ConcurrentDatabaseMetrics, ConcurrentPhaseMetrics};
 pub(crate) use owner::{SharedDatabaseGuard, SharedDatabaseOwner};

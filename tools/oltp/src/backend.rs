@@ -3,7 +3,7 @@
 
 use hawdb::{
     ConcurrentDatabase, ConcurrentDatabaseTransaction, ConcurrentTransactionOptions,
-    TransactionIsolation, Value,
+    TransactionIsolation, TransactionRetryGate, Value,
 };
 use rusqlite::{
     types::{Value as SqlValue, ValueRef},
@@ -71,6 +71,9 @@ impl From<rusqlite::Error> for Error {
 
 /// Each worker owns a session; a workload never knows the native connection type.
 pub trait Session: Send {
+    fn retry_gate(&self) -> Option<Arc<TransactionRetryGate>> {
+        None
+    }
     fn begin(&mut self, _read_only: bool) -> Result<()>;
     fn query(&mut self, sql: &str, params: &[Cell]) -> Result<Rows>;
     fn commit(&mut self) -> Result<()>;
@@ -78,13 +81,16 @@ pub trait Session: Send {
 }
 #[derive(Clone)]
 pub enum Factory {
-    Hawdb(Arc<ConcurrentDatabase>),
+    Hawdb(Arc<ConcurrentDatabase>, Arc<TransactionRetryGate>),
     Sqlite(PathBuf),
 }
 impl Factory {
     pub fn open(backend: &str, path: &Path) -> Result<Self> {
         match backend {
-            "hawdb" => Ok(Self::Hawdb(Arc::new(ConcurrentDatabase::open(path)?))),
+            "hawdb" => Ok(Self::Hawdb(
+                Arc::new(ConcurrentDatabase::open(path)?),
+                Arc::default(),
+            )),
             "sqlite" => {
                 let c = Connection::open(path)?;
                 c.pragma_update(None, "journal_mode", "WAL")?;
@@ -96,7 +102,8 @@ impl Factory {
     }
     pub fn connect(&self) -> Result<Box<dyn Session>> {
         Ok(match self {
-            Self::Hawdb(db) => Box::new(Hawdb {
+            Self::Hawdb(db, gate) => Box::new(Hawdb {
+                gate: Arc::clone(gate),
                 db: Arc::clone(db),
                 tx: None,
             }),
@@ -110,10 +117,14 @@ impl Factory {
     }
 }
 struct Hawdb {
+    gate: Arc<TransactionRetryGate>,
     db: Arc<ConcurrentDatabase>,
     tx: Option<ConcurrentDatabaseTransaction>,
 }
 impl Session for Hawdb {
+    fn retry_gate(&self) -> Option<Arc<TransactionRetryGate>> {
+        Some(Arc::clone(&self.gate))
+    }
     fn begin(&mut self, _read_only: bool) -> Result<()> {
         if self.tx.is_some() {
             return Err(Error::fatal("nested transaction"));

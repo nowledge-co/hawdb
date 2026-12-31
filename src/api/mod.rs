@@ -336,12 +336,13 @@ pub(crate) use concurrent::is_outcome_unknown_after_boundary;
 pub use concurrent::{
     ConcurrentDatabase, ConcurrentDatabaseMetrics, ConcurrentDatabaseTransaction,
     ConcurrentPhaseMetrics, ConcurrentTransactionMode, ConcurrentTransactionOptions,
-    WalGroupCommitActivation, WalGroupCommitAdaptiveColdStartEvidence,
-    WalGroupCommitAdaptivePolicyEvidence, WalGroupCommitAdaptiveSteadyStateEvidence,
-    WalGroupCommitConfig, WalGroupCommitDelayPolicy, WalGroupCommitEvidence,
-    WalGroupCommitSnapshot, WalGroupCommitTailLatencyEvidence, WalGroupCommitWaitDecision,
-    DEFAULT_PESSIMISTIC_LOCK_TIMEOUT, DEFAULT_WAL_GROUP_COMMIT_MAX_BYTES,
-    DEFAULT_WAL_GROUP_COMMIT_MAX_DELAY, DEFAULT_WAL_GROUP_COMMIT_MAX_ENTRIES,
+    TransactionAttemptPermit, TransactionRetryGate, WalGroupCommitActivation,
+    WalGroupCommitAdaptiveColdStartEvidence, WalGroupCommitAdaptivePolicyEvidence,
+    WalGroupCommitAdaptiveSteadyStateEvidence, WalGroupCommitConfig, WalGroupCommitDelayPolicy,
+    WalGroupCommitEvidence, WalGroupCommitSnapshot, WalGroupCommitTailLatencyEvidence,
+    WalGroupCommitWaitDecision, DEFAULT_PESSIMISTIC_LOCK_TIMEOUT,
+    DEFAULT_WAL_GROUP_COMMIT_MAX_BYTES, DEFAULT_WAL_GROUP_COMMIT_MAX_DELAY,
+    DEFAULT_WAL_GROUP_COMMIT_MAX_ENTRIES,
 };
 pub use hawdb_core::QueryAccessControlContext;
 pub use hawdb_evidence::AccessControlPolicyReadiness;

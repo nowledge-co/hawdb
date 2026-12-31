@@ -133,6 +133,15 @@ The SQL profile is explicitly `portable bounded-row aggregates inside serializab
   mechanisms. Only typed HawDB transaction conflicts and SQLite BUSY/LOCKED
   outcomes allow whole-transaction retry (maximum 20 retries). Unknown commit
   outcomes and other engine errors stop the run. Rollback failure also stops it.
+  HawDB writers share a `TransactionRetryGate`. After a conflict,
+  each retry queues before taking its snapshot. Active
+  writers drain and queued retries run in FIFO order, one attempt per turn.
+  Ordinary attempts overlap when there is no protected retry. First attempts of
+  read-only requests bypass the gate. Their retries queue like writes. Each admission has a 30-second wait budget.
+  Timeout fails the run. Admission and backoff count toward request latency.
+  This is an adapter policy using an opt-in Rust API. The report records
+  the policy in its concurrency/durability description so `diff` rejects
+  comparisons across admission policies.
   Expected rollback is derived independently from the frozen request and scale:
   only the deliberate final `items + 1` sentinel qualifies. A missing valid item,
   an unexpected rollback, or an attempted commit of a sentinel request fails the
