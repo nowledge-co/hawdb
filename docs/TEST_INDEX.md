@@ -4699,7 +4699,7 @@ Focused replays: `cargo test --locked -p hawdb-storage compatibility_tests`,
 Newer-than-supported headers (#1901) extend the same owners. Storage units
 `relational::row_page::publication::tests::newer_row_page_manifest_is_unsupported_not_corrupt`
 and `wal::frame::tests::newer_wal_header_is_unsupported_format_not_corruption`
-pin that `SKRPGM06`/`SKRPGM99` and `SKWALB02`/`SKWALB99` are typed
+pin that `SKRPGM07`/`SKRPGM99` and `SKWALB02`/`SKWALB99` are typed
 `UnsupportedVersion` refusals (whatever the rest of the header holds), while
 version 0, non-digit versions and other prefixes stay corruption.
 `branch_project_open` `storage_format::newer_row_page_manifest_is_unsupported_format_not_corruption`

@@ -27,6 +27,9 @@ use std::num::{NonZeroU32, NonZeroU64};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 
+#[path = "tests/chunked_dir.rs"]
+mod chunked_dir;
+
 static TEST_SEQUENCE: AtomicU64 = AtomicU64::new(0);
 
 #[test]
@@ -879,7 +882,7 @@ fn v1_row_page_manifest_requires_recreation() {
             RelationalRowPagePublicationError::UnsupportedFormat(
                 hawdb_core::error::StorageFormatError::UnsupportedVersion {
                     found: 1,
-                    supported: 5,
+                    supported: 6,
                     ..
                 }
             )
@@ -1137,7 +1140,7 @@ fn newer_row_page_manifest_is_unsupported_not_corrupt() {
     let mut encoded = fs::read(&path).unwrap();
     // A manifest written by a newer release is refused before its body is
     // interpreted: its layout, length and digest may all differ.
-    for (magic, found) in [(b"SKRPGM06", 6), (b"SKRPGM99", 99)] {
+    for (magic, found) in [(b"SKRPGM07", 7), (b"SKRPGM99", 99)] {
         let mut future = encoded.clone();
         future[..8].copy_from_slice(magic);
         future.truncate(40);
@@ -1146,7 +1149,7 @@ fn newer_row_page_manifest_is_unsupported_not_corrupt() {
         let expected = hawdb_core::error::StorageFormatError::UnsupportedVersion {
             format: hawdb_core::RELATIONAL_ROW_PAGE_FORMAT,
             found,
-            supported: 5,
+            supported: 6,
         };
         assert!(
             matches!(

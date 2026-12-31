@@ -365,18 +365,46 @@ pub(crate) fn page_rank(
     config: PageRankConfig,
     context: Option<&RuntimeTaskContext>,
 ) -> Result<Vec<PageRankScore>> {
-    let options = config.options;
     algorithm_checkpoint(context)?;
     let count = graph.nodes().len();
     if count == 0 {
         return Ok(Vec::new());
     }
-    let mut neighbors = Vec::with_capacity(count);
+    // Grow lazily to the maximum row degree instead of allocating O(N) on sparse graphs.
+    let mut neighbors = Vec::new();
     let mut degrees = Vec::with_capacity(count);
     for index in 0..count {
         algorithm_checkpoint_periodically(context, index)?;
         graph.read_neighbors(index, &mut neighbors)?;
         degrees.push(neighbors.len());
+    }
+    page_rank_with_neighbors(
+        graph.nodes(),
+        config,
+        context,
+        |index| degrees[index],
+        |index, visit| {
+            graph.read_neighbors(index, &mut neighbors)?;
+            for &target in &neighbors {
+                visit(target)?;
+            }
+            Ok(())
+        },
+    )
+}
+
+pub(crate) fn page_rank_with_neighbors(
+    nodes: &[NodeId],
+    config: PageRankConfig,
+    context: Option<&RuntimeTaskContext>,
+    degree_of: impl Fn(usize) -> usize,
+    mut for_each_neighbor: impl FnMut(usize, &mut dyn FnMut(usize) -> Result<()>) -> Result<()>,
+) -> Result<Vec<PageRankScore>> {
+    let options = config.options;
+    algorithm_checkpoint(context)?;
+    let count = nodes.len();
+    if count == 0 {
+        return Ok(Vec::new());
     }
     let damping = options.damping.clamp(0.0, 1.0);
     let initial_rank = if options.normalize_initial {
@@ -389,33 +417,38 @@ pub(crate) fn page_rank(
     let mut next = Vec::new();
     for _ in 0..options.iterations {
         algorithm_checkpoint(context)?;
-        let mut dangling = 0.0;
-        for (index, rank) in ranks.iter().enumerate() {
-            algorithm_checkpoint_periodically(context, index)?;
-            if config.redistribute_dangling && degrees[index] == 0 {
-                dangling += rank;
-            }
-        }
         if next.is_empty() {
             next.resize(count, base_rank);
         } else {
             next.fill(base_rank);
         }
-        let share = damping * dangling / count as f64;
-        for score in &mut next {
-            *score += share;
+        if config.redistribute_dangling {
+            let mut dangling = 0.0;
+            for (index, rank) in ranks.iter().enumerate() {
+                algorithm_checkpoint_periodically(context, index)?;
+                if degree_of(index) == 0 {
+                    dangling += rank;
+                }
+            }
+            let share = damping * dangling / count as f64;
+            for score in &mut next {
+                *score += share;
+            }
         }
         for (source, rank) in ranks.iter().enumerate() {
             algorithm_checkpoint_periodically(context, source)?;
-            if degrees[source] == 0 {
+            let degree = degree_of(source);
+            if degree == 0 {
                 continue;
             }
-            let contribution = damping * rank / degrees[source] as f64;
-            graph.read_neighbors(source, &mut neighbors)?;
-            for (ordinal, target) in neighbors.iter().copied().enumerate() {
+            let contribution = damping * rank / degree as f64;
+            let mut ordinal = 0usize;
+            for_each_neighbor(source, &mut |target| {
                 algorithm_checkpoint_periodically(context, ordinal)?;
+                ordinal += 1;
                 next[target] += contribution;
-            }
+                Ok(())
+            })?;
         }
         let difference = ranks
             .iter()
@@ -427,8 +460,7 @@ pub(crate) fn page_rank(
             break;
         }
     }
-    let mut scores: Vec<_> = graph
-        .nodes()
+    let mut scores: Vec<_> = nodes
         .iter()
         .copied()
         .zip(ranks)

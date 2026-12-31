@@ -1,0 +1,21 @@
+[package]
+name = "hawdb-oltp"
+version = "0.0.0"
+edition = "2024"
+rust-version = "1.99.1"
+license = "Apache-2.0"
+publish = false
+autolib = false
+
+[[bin]]
+name = "oltp"
+path = "src/main.rs"
+
+[workspace]
+
+[dependencies]
+hawdb = { path = "../..", default-features = false, features = ["test-zstd"] }
+rusqlite = { version = "0.32.1", features = ["bundled"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.11"

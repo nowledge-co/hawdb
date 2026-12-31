@@ -14,10 +14,10 @@
 
 use super::{
     bound_join_key, visit_base_entries, Binding, BindingMetaTable, BlockingOperatorMemoryReport,
-    BoundRow, HawDBError, QueryMemoryLedger, RefCell, RelationalEquiJoinKeys,
-    RelationalIndexRuntime, RelationalJoinAccess, RelationalKey, RelationalPhysicalAccess,
-    RelationalPhysicalJoinNode, RelationalPhysicalJoinPlan, RelationalPhysicalRelation,
-    RelationalRowRuntime, RelationalRowSource, RelationalState, RelationalValue, Result,
+    BoundRow, HawDBError, QueryMemoryLedger, RefCell, RelationalIndexRuntime, RelationalJoinAccess,
+    RelationalKey, RelationalPhysicalAccess, RelationalPhysicalJoinNode,
+    RelationalPhysicalJoinPlan, RelationalPhysicalRelation, RelationalRowRuntime,
+    RelationalRowSource, RelationalState, RelationalValue, Result,
 };
 
 pub(super) struct RelationalPhysicalJoinExecution<'a> {
@@ -188,36 +188,4 @@ pub(super) fn null_extended_tree_row<'a>(
     let row = BoundRow { bindings };
     node.output_schema().ensure_matches(row.schema_bindings())?;
     Ok(row)
-}
-
-pub(super) fn bound_relation_join_key(
-    row: &BoundRow<'_>,
-    relation: &RelationalPhysicalRelation,
-    keys: &RelationalEquiJoinKeys,
-) -> Result<Option<RelationalKey>> {
-    let binding = row
-        .bindings
-        .iter()
-        .find(|binding| binding.binding() == relation.binding)
-        .ok_or_else(|| {
-            HawDBError::Execution(format!(
-                "equi-join relation {} is missing from its row",
-                relation.qualifier
-            ))
-        })?;
-    let mut values = Vec::with_capacity(keys.columns.len());
-    for (column, _) in &keys.columns {
-        let position = binding.schema().column_position(column).ok_or_else(|| {
-            HawDBError::Semantic(format!(
-                "equi-join relation {} has no column {column}",
-                relation.table
-            ))
-        })?;
-        let value = binding.value(position)?.clone();
-        if matches!(value, RelationalValue::Null) {
-            return Ok(None);
-        }
-        values.push(value);
-    }
-    Ok(Some(RelationalKey(values)))
 }

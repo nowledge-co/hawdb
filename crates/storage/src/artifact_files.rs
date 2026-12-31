@@ -251,6 +251,7 @@ pub fn parse_relational_row_generation_file(name: &str) -> Option<u64> {
             parse_hyphenated_generation_file(name, "relational-row-root-", ".descriptors.hawdb")
         })
         .or_else(|| parse_hyphenated_generation_file(name, "relational-row-root-", ".keys.hawdb"))
+        .or_else(|| parse_hyphenated_generation_file(name, "relational-row-dir-", ".blocks.hawdb"))
         .or_else(|| {
             parse_hyphenated_generation_file(name, "relational-row-pages-", ".manifest.hawdb")
         })
@@ -258,6 +259,10 @@ pub fn parse_relational_row_generation_file(name: &str) -> Option<u64> {
 
 pub fn parse_relational_row_page_artifact_generation_file(name: &str) -> Option<u64> {
     parse_hyphenated_generation_file(name, "relational-row-pages-", ".pages.hawdb")
+}
+
+pub fn parse_relational_row_page_dir_blocks_generation_file(name: &str) -> Option<u64> {
+    parse_hyphenated_generation_file(name, "relational-row-dir-", ".blocks.hawdb")
 }
 
 pub fn parse_relational_overflow_generation_file(name: &str) -> Option<u64> {
@@ -342,7 +347,11 @@ pub fn cleanup_abandoned_checkpoint_preparations(
             .strip_suffix(".tmp")
             .filter(|name| name.ends_with(".hawdb"))
             .and_then(storage_generation_for_file)
-            .is_some();
+            .is_some()
+            || name
+                .strip_suffix(".payload.tmp")
+                .and_then(parse_append_segment_generation_file)
+                .is_some();
         // A process crash bypasses writer-owned RAII cleanup. Reclaim only
         // recognized regular scratch files here, never by truncating an
         // existing path in a live writer. Unknown files, links and directories

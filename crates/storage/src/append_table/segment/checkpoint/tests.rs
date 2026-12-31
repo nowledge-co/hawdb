@@ -371,6 +371,93 @@ fn checkpoint_units_append_block_directory_compression_and_copy_cancel_then_retr
     );
 }
 
+#[test]
+fn encode_to_file_matches_encode_and_bounds_working_memory() {
+    let dir = std::env::temp_dir().join(format!(
+        "hawdb-append-encode-to-file-{}",
+        hawdb_core::generate_uuidv7().unwrap()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    let destination = dir.join("append-9.segment.hawdb");
+
+    // 128 blocks of 64 KiB pseudo-random incompressible data (~8 MiB segment).
+    let mut state: u64 = 0x9e37_79b9_7f4a_7c15;
+    let mut rows = Vec::with_capacity(128);
+    for seq in 0..128i64 {
+        let mut payload = vec![0u8; 64 * 1024];
+        for b in &mut payload {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            *b = (state >> 24) as u8;
+        }
+        rows.push(AppendTableRow {
+            table: "events".into(),
+            partition_key: RelationalKey(vec![RelationalValue::Text("s0".into())]),
+            order_key: RelationalKey(vec![RelationalValue::BigInt(seq)]),
+            row: RelationalRow::new(vec![
+                RelationalValue::Text("s0".into()),
+                RelationalValue::BigInt(seq),
+                RelationalValue::Bytea(payload),
+            ]),
+        });
+    }
+    let config = AppendSegmentConfig {
+        target_decoded_block_bytes: 64 * 1024,
+        overflow_threshold_bytes: 128 * 1024,
+        ..AppendSegmentConfig::default()
+    };
+    let expected = AppendSegmentWriter::encode(9, 77, &rows, config).unwrap();
+    assert!(
+        expected.encoded.len() > 8 * 1024 * 1024,
+        "segment should be incompressible and > 8 MiB, got {}",
+        expected.encoded.len()
+    );
+
+    // Budget (6 MiB) is strictly smaller than the encoded segment itself (~8 MiB,
+    // vs >16 MiB previously for payload + encoded in RAM) while covering zstd's
+    // level-3 native workspace.
+    let ceiling = 6 * 1024 * 1024;
+    let governor = hawdb_qos::RuntimeGovernor::new(
+        hawdb_qos::RuntimeGovernorConfig {
+            memory_budget_bytes: Some(ceiling),
+            background_task_limit: Some(std::num::NonZeroUsize::MIN),
+            ..hawdb_qos::RuntimeGovernorConfig::shared_host()
+        },
+        hawdb_qos::RuntimeResourceSnapshot::from_parts(
+            hawdb_qos::RuntimeResourceBudget::from_limits(std::num::NonZeroUsize::MIN, None, None),
+            hawdb_qos::RuntimeMemorySnapshot::from_limits(
+                Some(1 << 30),
+                Some(1 << 30),
+                None,
+                None,
+                None,
+            ),
+        ),
+        hawdb_qos::IoConcurrencyBudget::new(2, 1),
+    );
+    let permit = governor
+        .try_admit(
+            hawdb_qos::RuntimeWorkRequest::background_maintenance(ceiling).with_io_wave_slots(1),
+        )
+        .unwrap();
+    let work = CheckpointWorkContext::new(
+        permit.bind_task_context(hawdb_core::RuntimeTaskContext::default()),
+    );
+    let artifact = encode_to_file(9, 77, &rows, config, &destination, &work).unwrap();
+    assert_eq!(artifact, expected.artifact);
+    assert_eq!(
+        std::fs::read(&destination).unwrap(),
+        expected.encoded.as_ref()
+    );
+    assert!(!suffixed_temp_path(&destination, ".payload.tmp").exists());
+    assert!(!suffixed_temp_path(&destination, ".tmp").exists());
+    drop(work);
+    drop(permit);
+    assert_eq!(governor.snapshot().admitted_memory_bytes, 0);
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
 #[path = "tests/compression_memory.rs"]
 mod compression_memory;
 
