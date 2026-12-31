@@ -1190,6 +1190,24 @@ impl ConcurrentDatabaseTransaction {
         Ok(outcome.output)
     }
 
+    /// Prepare a single DML template and stage its parameter sets atomically.
+    /// See [`PreparedSql::execute_many`] for the count and rollback contract.
+    /// A preparation error also aborts this transaction.
+    pub fn execute_many<P: AsRef<[Value]>>(
+        &mut self,
+        sql: &str,
+        parameters: impl IntoIterator<Item = P>,
+    ) -> Result<usize> {
+        self.ensure_active()?;
+        match self.prepare_sql(sql) {
+            Ok(mut statement) => statement.execute_many(parameters),
+            Err(error) => {
+                self.abort_transaction(&error);
+                Err(error)
+            }
+        }
+    }
+
     pub fn query_sql(&mut self, sql_text: &str) -> Result<QueryOutput> {
         self.query_sql_with_params(sql_text, &[])
     }

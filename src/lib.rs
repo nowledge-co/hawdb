@@ -67,6 +67,8 @@ mod elastic_query;
 
 pub mod analytics;
 pub mod api;
+pub mod typed_rows;
+pub use typed_rows::{FromColumn, FromRow};
 pub mod bulk_import;
 #[cfg(feature = "nowledge-integration")]
 pub mod compat;
