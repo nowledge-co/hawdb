@@ -335,7 +335,7 @@ pub use canonical_snapshot::{
 pub(crate) use concurrent::is_outcome_unknown_after_boundary;
 pub use concurrent::{
     ConcurrentDatabase, ConcurrentDatabaseMetrics, ConcurrentDatabaseTransaction,
-    ConcurrentPhaseMetrics, ConcurrentTransactionMode, ConcurrentTransactionOptions,
+    ConcurrentPhaseMetrics, ConcurrentTransactionMode, ConcurrentTransactionOptions, PreparedSql,
     TransactionAttemptPermit, TransactionRetryGate, WalGroupCommitActivation,
     WalGroupCommitAdaptiveColdStartEvidence, WalGroupCommitAdaptivePolicyEvidence,
     WalGroupCommitAdaptiveSteadyStateEvidence, WalGroupCommitConfig, WalGroupCommitDelayPolicy,

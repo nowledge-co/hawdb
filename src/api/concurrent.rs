@@ -28,6 +28,8 @@ mod key_range_tests;
 mod lock_dependency_tests;
 mod metrics;
 mod owner;
+mod prepared;
+pub use prepared::PreparedSql;
 mod publication;
 mod range_locks;
 mod retry_gate;
@@ -1229,7 +1231,15 @@ impl ConcurrentDatabaseTransaction {
         &mut self,
         request: super::SqlQueryRequest<'_>,
     ) -> Result<super::SqlStatementResult> {
-        let result = self.query_sql_request_inner(request);
+        self.run_sql_request(request, None)
+    }
+
+    fn run_sql_request(
+        &mut self,
+        request: super::SqlQueryRequest<'_>,
+        prepared: Option<crate::relational_sql::PreparedRelationalSql>,
+    ) -> Result<super::SqlStatementResult> {
+        let result = self.query_sql_request_inner(request, prepared);
         if result.is_err() {
             self.state.fail_read_dependencies();
         }
@@ -1239,6 +1249,7 @@ impl ConcurrentDatabaseTransaction {
     fn query_sql_request_inner(
         &mut self,
         request: super::SqlQueryRequest<'_>,
+        prepared: Option<crate::relational_sql::PreparedRelationalSql>,
     ) -> Result<super::SqlStatementResult> {
         let started = Instant::now();
         self.ensure_active()?;
@@ -1256,10 +1267,13 @@ impl ConcurrentDatabaseTransaction {
             super::query_runtime::query_runtime_checkpoint(task.as_ref())?;
             dependencies.admit_sql(sql_text, parameters)?;
         }
-        let prepared = self
-            .runtime
-            .relational_plan_template_cache
-            .prepare(sql_text)?;
+        let prepared = match prepared {
+            Some(template) => template,
+            None => self
+                .runtime
+                .relational_plan_template_cache
+                .prepare(sql_text)?,
+        };
         if self.options.mode == ConcurrentTransactionMode::Pessimistic {
             self.acquire_sql_locks(&prepared, parameters, task.as_ref())?;
         } else {
@@ -1549,14 +1563,14 @@ impl ConcurrentDatabaseTransaction {
             self.task_context.as_ref(),
         ) {
             let error: HawDBError = error.into();
-            self.abort_after_lock_failure(&error);
+            self.abort_transaction(&error);
             return Err(error);
         }
 
         let database = match inner.commits.lock() {
             Ok(database) => database,
             Err(error) => {
-                self.abort_after_lock_failure(&error);
+                self.abort_transaction(&error);
                 return Err(error);
             }
         };
@@ -1608,7 +1622,7 @@ impl ConcurrentDatabaseTransaction {
                         }
                     };
                     drop(database);
-                    self.abort_after_lock_failure(&error);
+                    self.abort_transaction(&error);
                     return Err(error);
                 }
             }
@@ -1637,7 +1651,7 @@ impl ConcurrentDatabaseTransaction {
                 inner.locks.restore(self.transaction_id, lock_savepoint);
             }
             if abort_transaction {
-                self.abort_after_lock_failure(&error);
+                self.abort_transaction(&error);
             }
             return Err(error);
         }
@@ -1645,7 +1659,7 @@ impl ConcurrentDatabaseTransaction {
         let database = match inner.commits.lock() {
             Ok(database) => database,
             Err(error) => {
-                self.abort_after_lock_failure(&error);
+                self.abort_transaction(&error);
                 return Err(error);
             }
         };
@@ -1664,13 +1678,13 @@ impl ConcurrentDatabaseTransaction {
                 already_aborted: false,
             }));
             drop(database);
-            self.abort_after_lock_failure(&error);
+            self.abort_transaction(&error);
             return Err(error);
         }
         Ok(())
     }
 
-    fn abort_after_lock_failure(&mut self, error: &HawDBError) {
+    fn abort_transaction(&mut self, error: &HawDBError) {
         self.state.rollback();
         self.lock_dependencies = None;
         self.abort_reason = Some(match error {
