@@ -1270,6 +1270,11 @@ impl SearchOutOfCoreManifestBody {
     fn required_reader_version(&self) -> u16 {
         if self
             .analyzer_language
+            .is_some_and(crate::SearchLanguage::is_indic)
+        {
+            manifest_version::INDIC_LANGUAGE_ANALYZER_VERSION
+        } else if self
+            .analyzer_language
             .is_some_and(crate::SearchLanguage::is_cjk)
         {
             manifest_version::CJK_LANGUAGE_ANALYZER_VERSION
@@ -1557,6 +1562,16 @@ impl<S: AsRef<str>> SearchOutOfCoreManifestBody<S> {
         {
             return Err(HawDBError::Storage(
                 "search out-of-core manifest sets CJK analyzer_language below minimum reader version"
+                    .to_string(),
+            ));
+        }
+        if self
+            .analyzer_language
+            .is_some_and(crate::SearchLanguage::is_indic)
+            && self.min_reader_version < manifest_version::INDIC_LANGUAGE_ANALYZER_VERSION
+        {
+            return Err(HawDBError::Storage(
+                "search out-of-core manifest sets Indic analyzer_language below minimum reader version"
                     .to_string(),
             ));
         }
