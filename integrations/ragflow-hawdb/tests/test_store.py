@@ -1910,12 +1910,12 @@ def test_stores_on_one_path_serve_concurrent_threads(tmp_path):
     assert hub["description"].count(GRAPH_FIELD_SEP) == 5
 
 
-# Holds a database the way another RAGFlow process does: a process that has
-# run a statement on a HawDB database holds it until it closes it.
+# Direct handles bypass the store lifecycle lock. The first statement acquires
+# a shared lease for a reader or an exclusive lease for a writer.
 HOLDER = """
 import sys
 import hawdb
-database = hawdb.open(sys.argv[1], read_only=True)
+database = hawdb.open(sys.argv[1], read_only={read_only})
 database.execute("MATCH (n:Entity) RETURN count(n) AS entities").fetchall()
 print("holding", flush=True)
 sys.stdin.read()
@@ -1960,8 +1960,8 @@ def in_another_process(script, path):
         holder.stdout.close()
 
 
-def held(path):
-    return in_another_process(HOLDER, path)
+def held(path, *, read_only=True):
+    return in_another_process(HOLDER.format(read_only=read_only), path)
 
 
 # Opens a database with hawdb.open, as a program that uses no store does, and
@@ -2002,11 +2002,25 @@ def files_under(path):
     )
 
 
-def test_a_call_gives_up_on_a_database_another_process_holds(tmp_path):
+def test_store_read_shares_a_reader_but_write_times_out(tmp_path):
     store = HawDBGraphStore(tmp_path / "kb", busy_timeout=0.3)
     store.merge_subgraph(subgraph("doc1", ["A"]))
 
     with held(store.path):
+        assert set(store.get_graph().nodes) == {"A"}
+        start = time.monotonic()
+        with pytest.raises(StoreBusyError):
+            store.merge_subgraph(subgraph("doc2", ["B"]))
+        assert time.monotonic() - start >= 0.3
+
+    assert store.document_ids() == ["doc1"]
+
+
+def test_a_call_gives_up_on_a_database_another_process_holds(tmp_path):
+    store = HawDBGraphStore(tmp_path / "kb", busy_timeout=0.3)
+    store.merge_subgraph(subgraph("doc1", ["A"]))
+
+    with held(store.path, read_only=False):
         start = time.monotonic()
         with pytest.raises(StoreBusyError):
             store.get_graph()
@@ -2032,6 +2046,32 @@ def test_a_call_proceeds_once_the_other_process_closes_the_database(tmp_path):
 
     assert waited >= 0.4
     assert store.document_ids() == ["doc1", "doc2"]
+
+
+def test_resumed_drop_waits_for_a_reader_of_the_retired_directory(tmp_path, monkeypatch):
+    store = HawDBGraphStore(tmp_path / "kb", busy_timeout=0.3)
+    store.merge_subgraph(subgraph("doc1", ["A"]))
+    store_module._SCHEMA_READY.discard(store.path)
+    monkeypatch.setattr(
+        store_module, "_ensure_schema", lambda _: pytest.fail("drop ran DDL")
+    )
+    with (
+        drops_stopping_after_the_rename(monkeypatch),
+        pytest.raises(OSError, match="injected"),
+    ):
+        store.drop()
+
+    [retired] = renamed_by_drops(store)
+    record = lock_file_text(store)
+    with held(retired):
+        before = files_under(tmp_path)
+        with pytest.raises(StoreBusyError):
+            store.drop()
+        assert files_under(tmp_path) == before
+        assert lock_file_text(store) == record
+
+    store.drop()
+    assert os.listdir(tmp_path) == []
 
 
 def test_drop_waits_for_another_process_to_close_the_database(tmp_path):

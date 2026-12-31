@@ -195,16 +195,16 @@ parameters, and statement text comes only from constants in
 
 A store on a path opens the database for each call, on the calling thread, and
 closes it before returning, so RAGFlow's thread pool and its processes can
-share a database. Calls on one path in a process take turns. Across processes,
-a process that has run a statement on a HawDB database holds it until it closes
-it, so a call that finds the database held retries until `busy_timeout`, then
-raises `StoreBusyError`, a `TimeoutError`.
+share a database. Store calls on one path take turns. With shared read-only
+leases, a direct `hawdb.open(..., read_only=True)` reader can coexist with a
+store read. Writes and deletion require exclusive ownership. Conflicting
+calls retry until `busy_timeout`, then raise `StoreBusyError`, a `TimeoutError`.
 
 HawDB takes a database only at a handle's first statement, so each call also
 holds an advisory lock on `<path>.lock`, a file next to the database, from
 before it opens the database until after it closes it, and waits up to
 `busy_timeout` for it as well. `drop` holds the lock while it deletes the
-database. Before deleting anything, it opens the database and runs one
+database. Before renaming it, the store opens a writable handle and runs one
 statement, which fails while any other handle holds the database, in this
 process or another; it retries until `busy_timeout`, then raises
 `StoreBusyError` and deletes nothing. While its own handle still holds the
@@ -220,7 +220,10 @@ database, as Windows may, `drop` raises that error and deletes nothing.
 Before the rename, `drop` writes the new name and the directory's device and
 inode numbers to `<path>.lock` and syncs the file. A drop that stops after
 the rename leaves nothing at the path, and the next drop deletes the recorded
-directory if it is still a directory with those numbers. It deletes no other
+directory if it is still a directory with those numbers. If its manifest
+remains, the retry first reacquires exclusive ownership. If deletion already
+removed the manifest, cleanup does not reopen or recreate the database.
+It deletes no other
 directory: it raises `StoreFormatError` and deletes nothing if the new name
 is taken, if the recorded name holds another directory or a link, or if
 `<path>.lock` holds anything but such a record. After the rename and after

@@ -71,9 +71,9 @@ those limits fails without writing anything.
 
 A store opened on a path opens the database for each call, on the calling
 thread, and closes it before returning, so RAGFlow's thread pool and its API
-and task executor processes can share one database. A process that has run a
-statement on a HawDB database holds it until it closes it, so a call that
-finds the database held by another process retries until ``busy_timeout``.
+and task executor processes can share one database. Direct read-only handles
+can share the database with a store read. Writes and drops require exclusive
+ownership. Conflicting calls retry until ``busy_timeout``.
 Every call also holds an advisory lock on the file ``<path>.lock`` next to
 the database while it uses the database, and ``drop`` holds it while it
 deletes the database, so that no store in another process opens or creates a
@@ -1010,11 +1010,11 @@ class HawDBGraphStore:
             record = lock.read_drop()
             if record is not None:
                 # An earlier drop stopped after renaming the database.
-                _delete_renamed(path, record)
+                _delete_renamed(path, record, resume=True)
                 lock.record_drop(None)
             if os.path.lexists(path):
                 _check_database_directory(path)
-                _call_on(path, True, lambda database: _retire(database, path, lock))
+                _with_exclusive_database(path, lambda: _retire(path, lock))
                 lock.record_drop(None)
             lock.delete_on_release = True
 
@@ -1202,6 +1202,11 @@ class HawDBGraphStore:
             return operation(self._database)[0]
 
         def write_then_checkpoint(database: hawdb.Database) -> _T:
+            # Drop also needs a writable handle, but must never install a schema.
+            assert self._path is not None
+            if self._path not in _SCHEMA_READY:
+                _ensure_schema(database)
+                _SCHEMA_READY.add(self._path)
             result, written = operation(database)
             if written >= _CHECKPOINT_BYTES:
                 try:
@@ -1310,9 +1315,6 @@ def _call_on(
     # the references its frames hold before it leaves.
     database = hawdb.open(path, read_only=read_only)
     try:
-        if not read_only and path not in _SCHEMA_READY:
-            _ensure_schema(database)
-            _SCHEMA_READY.add(path)
         return operation(database)
     except BaseException as error:
         traceback.clear_frames(error.__traceback__)
@@ -1515,11 +1517,14 @@ def _is_file_at(fd: int, path: str) -> bool:
     return (named.st_dev, named.st_ino) == (held.st_dev, held.st_ino)
 
 
-def _take_database(database: hawdb.Database) -> None:
-    # Any statement takes the database for this handle until it closes it,
-    # and raises BranchError while another handle, in this process or
-    # another, holds it.
-    database.execute(_META).fetchall()
+def _with_exclusive_database(path: str, operation: Callable[[], None]) -> None:
+    # The lifecycle lock only coordinates stores. A writable handle takes the
+    # exclusive HawDB lease on its first statement, including against raw readers.
+    def run(database: hawdb.Database) -> None:
+        database.execute(_META).fetchall()
+        operation()
+
+    _call_on(path, False, run)
 
 
 def _check_database_directory(path: str) -> None:
@@ -1529,15 +1534,13 @@ def _check_database_directory(path: str) -> None:
         )
 
 
-def _retire(database: hawdb.Database, path: str, lock: _LifecycleLock) -> None:
-    # Takes the database, which raises BranchError while another handle holds
-    # it, and renames and deletes its directory while this handle holds it:
+def _retire(path: str, lock: _LifecycleLock) -> None:
+    # Rename and delete the directory while holding the exclusive lease:
     # HawDB finds a database by its path when a handle takes it, so a handle
     # that takes it by the old path afterwards finds nothing there, and one
     # that opens the new name is refused until the directory is gone. The
     # lock file holds the record of the rename from before the rename until
     # the drop has deleted the renamed directory.
-    _take_database(database)
     identity = os.lstat(path)
     renamed_to = os.path.basename(path) + _DROPPING_SUFFIX + _new_token()
     renamed = os.path.join(os.path.dirname(path), renamed_to)
@@ -1561,7 +1564,9 @@ def _retire(database: hawdb.Database, path: str, lock: _LifecycleLock) -> None:
     _delete_renamed(path, record)
 
 
-def _delete_renamed(path: str, record: dict[str, Any]) -> None:
+def _delete_renamed(
+    path: str, record: dict[str, Any], *, resume: bool = False
+) -> None:
     # Deletes the directory a drop of path renamed, now or before it stopped,
     # if it is still there and is still the directory the drop renamed.
     renamed = os.path.join(os.path.dirname(path), record["renamed_to"])
@@ -1581,6 +1586,13 @@ def _delete_renamed(path: str, record: dict[str, Any]) -> None:
             f"{renamed} is not the directory a drop of {path} renamed, "
             "so the store does not delete it"
         )
+    if resume and os.path.lexists(os.path.join(renamed, _DATABASE_FILE)):
+        # A reader may have opened the retired path since the interruption.
+        # Recheck its identity under the lease. Never reopen a manifest-less
+        # remnant as a writable database: doing so could create a new store.
+        _check_database_directory(renamed)
+        _with_exclusive_database(renamed, lambda: _delete_renamed(path, record))
+        return
     shutil.rmtree(renamed)
     _sync_directory(parent)
 
