@@ -22,11 +22,17 @@ use hawdb_storage::relational::{
     RelationalRowPagePublicationConfig, RelationalRowPageRootReader, RowPageDirMigrateStep,
     RowPageDirMigrator, DEFAULT_MIGRATE_LEAVES_PER_STEP,
 };
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 /// Small fixed working-memory budget charged per cooperative migration step so
 /// the background migrator defers immediately under governor pressure.
 const ROW_DIR_MIGRATE_MEMORY_BYTES: u64 = 256 * 1024;
+/// Bounded consecutive failure limit before abandoning background migration
+/// and releasing its reader pin. Foreground reads and ordinary checkpoints
+/// continue unaffected on the legacy root.
+const MAX_ROW_DIR_MIGRATE_FAILURES: u32 = 3;
+/// Cap on exponential retry backoff between transient migration failures.
+const ROW_DIR_MIGRATE_MAX_RETRY_DELAY: Duration = Duration::from_secs(5);
 
 pub(super) enum MigrationOutcome {
     /// Store is already `SKRPGM06` (or read-only / non-durable).
@@ -35,8 +41,17 @@ pub(super) enum MigrationOutcome {
     Ready,
     /// Bounded batch made progress or yielded; schedule another turn when idle.
     Continue,
-    /// Deferred because governor refused background capacity or foreground took priority.
+    /// Deferred due to governor pressure, foreground priority, or a retryable
+    /// migration error below [`MAX_ROW_DIR_MIGRATE_FAILURES`].
     Deferred,
+    /// Persistent migration failure exhausted retries; reader pin is released
+    /// and the background migrator will not re-submit for this owner.
+    Abandoned,
+}
+
+enum WorkerOutcome {
+    Step(RowPageDirMigrateStep),
+    Failed(String),
 }
 
 #[derive(Default)]
@@ -46,6 +61,9 @@ pub(super) struct MigrationCustody {
     pin: Option<ReaderPin>,
     pinned_gen: Option<u64>,
     completed_checked: bool,
+    consecutive_failures: u32,
+    abandoned: bool,
+    last_error: Option<String>,
 }
 
 impl MigrationCustody {
@@ -55,7 +73,40 @@ impl MigrationCustody {
     }
 
     pub(super) fn is_done(&self) -> bool {
-        self.completed_checked
+        self.completed_checked || self.abandoned
+    }
+
+    pub(super) fn last_error(&self) -> Option<&str> {
+        self.last_error.as_deref()
+    }
+
+    pub(super) fn retry_delay(&self) -> Duration {
+        if self.consecutive_failures == 0 {
+            return RETRY_DELAY;
+        }
+        let shift = self.consecutive_failures.saturating_sub(1).min(8);
+        RETRY_DELAY
+            .saturating_mul(1_u32 << shift)
+            .min(ROW_DIR_MIGRATE_MAX_RETRY_DELAY)
+    }
+
+    fn reset_failures(&mut self) {
+        self.consecutive_failures = 0;
+        self.last_error = None;
+    }
+
+    fn record_failure(&mut self, cause: String) -> MigrationOutcome {
+        // Release the reader pin on any error so a failing migration never
+        // retains old physical generations indefinitely.
+        self.release_pin();
+        self.consecutive_failures = self.consecutive_failures.saturating_add(1);
+        self.last_error = Some(cause);
+        if self.consecutive_failures >= MAX_ROW_DIR_MIGRATE_FAILURES {
+            self.abandoned = true;
+            MigrationOutcome::Abandoned
+        } else {
+            MigrationOutcome::Deferred
+        }
     }
 
     fn ensure_pin(&mut self, store: &GraphStore, pins: &Arc<Mutex<ReaderPins>>, gen_id: u64) {
@@ -79,49 +130,71 @@ struct RowDirMigrationTask {
     row_root: RelationalRowPageRootReader,
     config: RelationalRowPagePublicationConfig,
     task: RuntimeTaskContext,
-    sender: std::sync::mpsc::SyncSender<RowPageDirMigrateStep>,
+    sender: std::sync::mpsc::SyncSender<WorkerOutcome>,
+}
+
+fn execute_migration_step(
+    data_dir: &Path,
+    row_root: &RelationalRowPageRootReader,
+    config: RelationalRowPagePublicationConfig,
+    task: &RuntimeTaskContext,
+    should_yield: &dyn Fn() -> bool,
+    cancelled: bool,
+) -> WorkerOutcome {
+    if cancelled || task.checkpoint().is_err() {
+        return WorkerOutcome::Step(RowPageDirMigrateStep::Yield);
+    }
+    let work = CheckpointWorkContext::new(task.clone());
+    match (|| -> Result<RowPageDirMigrateStep> {
+        let Some(mut migrator) =
+            RowPageDirMigrator::open_or_create(data_dir, row_root, config, 0, 0)
+                .map_err(HawDBError::from_storage_error)?
+        else {
+            return Ok(RowPageDirMigrateStep::NotNeeded);
+        };
+        migrator
+            .step(
+                row_root,
+                DEFAULT_MIGRATE_LEAVES_PER_STEP,
+                Some(&work),
+                should_yield,
+            )
+            .map_err(HawDBError::from_storage_error)
+    })() {
+        Ok(step) => WorkerOutcome::Step(step),
+        Err(error) => WorkerOutcome::Failed(error.to_string()),
+    }
 }
 
 impl Task for RowDirMigrationTask {
     type Output = ();
 
     fn run(&mut self, dispatch: &TaskContext) -> TaskProgress<()> {
-        if dispatch.checkpoint().is_err() || self.task.checkpoint().is_err() {
-            let _ = self.sender.send(RowPageDirMigrateStep::Yield);
-            return TaskProgress::Done(());
-        }
-        let work = CheckpointWorkContext::new(self.task.clone());
-        let outcome = (|| -> Result<RowPageDirMigrateStep> {
-            let Some(mut migrator) = RowPageDirMigrator::open_or_create(
-                &self.data_dir,
-                &self.row_root,
-                self.config,
-                0,
-                0,
-            )
-            .map_err(HawDBError::from_storage_error)?
-            else {
-                return Ok(RowPageDirMigrateStep::NotNeeded);
-            };
-            migrator
-                .step(
-                    &self.row_root,
-                    DEFAULT_MIGRATE_LEAVES_PER_STEP,
-                    Some(&work),
-                    &|| dispatch.should_yield(),
-                )
-                .map_err(HawDBError::from_storage_error)
-        })();
-        match outcome {
-            Ok(step) => {
-                let _ = self.sender.send(step);
-            }
-            Err(_) => {
-                let _ = self.sender.send(RowPageDirMigrateStep::Yield);
-            }
-        }
+        let outcome = execute_migration_step(
+            &self.data_dir,
+            &self.row_root,
+            self.config,
+            &self.task,
+            &|| dispatch.should_yield(),
+            dispatch.checkpoint().is_err(),
+        );
+        let _ = self.sender.send(outcome);
         TaskProgress::Done(())
     }
+}
+
+struct MigrationSource {
+    data_dir: PathBuf,
+    row_root: RelationalRowPageRootReader,
+    config: RelationalRowPagePublicationConfig,
+}
+
+struct MigrationEnv<'a> {
+    executor: &'a Scheduler,
+    key: TaskKey,
+    governor: &'a RuntimeGovernor,
+    pins: &'a Arc<Mutex<ReaderPins>>,
+    task: &'a RuntimeTaskContext,
 }
 
 pub(super) fn scheduled_step(
@@ -133,22 +206,71 @@ pub(super) fn scheduled_step(
     task: &RuntimeTaskContext,
     custody: &mut MigrationCustody,
 ) -> MigrationOutcome {
-    if custody.completed_checked {
-        return MigrationOutcome::NotNeeded;
+    if custody.is_done() {
+        return if custody.abandoned {
+            MigrationOutcome::Abandoned
+        } else {
+            MigrationOutcome::NotNeeded
+        };
     }
     let (data_dir, row_root, config) = match store.open_row_page_dir_migration_source() {
         Ok(Some(source)) => source,
         Ok(None) => {
+            custody.reset_failures();
             custody.release_pin();
             custody.completed_checked = true;
             return MigrationOutcome::NotNeeded;
         }
-        Err(_) => {
-            return MigrationOutcome::Deferred;
+        Err(error) => {
+            return custody.record_failure(error.to_string());
         }
     };
+    scheduled_step_with_source(
+        &MigrationEnv {
+            executor,
+            key,
+            governor,
+            pins,
+            task,
+        },
+        store,
+        MigrationSource {
+            data_dir,
+            row_root,
+            config,
+        },
+        custody,
+    )
+}
+
+fn scheduled_step_with_source(
+    env: &MigrationEnv<'_>,
+    store: &GraphStore,
+    source: MigrationSource,
+    custody: &mut MigrationCustody,
+) -> MigrationOutcome {
+    let MigrationEnv {
+        executor,
+        key,
+        governor,
+        pins,
+        task,
+    } = *env;
+    let MigrationSource {
+        data_dir,
+        row_root,
+        config,
+    } = source;
+    if custody.is_done() {
+        return if custody.abandoned {
+            MigrationOutcome::Abandoned
+        } else {
+            MigrationOutcome::NotNeeded
+        };
+    }
     let base_gen = row_root.manifest().generation;
     if RowPageDirMigrator::is_ready_for_base(&data_dir, row_root.manifest()) {
+        custody.reset_failures();
         custody.release_pin();
         return MigrationOutcome::Ready;
     }
@@ -177,20 +299,226 @@ pub(super) fn scheduled_step(
     // Always wait for the worker to exit so `.row-dir-migrate/` is never
     // accessed after this step returns to `Phase::Idle`. Cancellation stops
     // the worker at the next leaf boundary.
-    let result = receiver.recv().unwrap_or(RowPageDirMigrateStep::Yield);
+    let result = receiver
+        .recv()
+        .unwrap_or_else(|_| WorkerOutcome::Failed("row-dir migration worker exited".to_string()));
     drop(permit);
     match result {
-        RowPageDirMigrateStep::Ready => {
+        WorkerOutcome::Failed(cause) => custody.record_failure(cause),
+        WorkerOutcome::Step(RowPageDirMigrateStep::Ready) => {
+            custody.reset_failures();
             custody.release_pin();
             MigrationOutcome::Ready
         }
-        RowPageDirMigrateStep::NotNeeded => {
+        WorkerOutcome::Step(RowPageDirMigrateStep::NotNeeded) => {
+            custody.reset_failures();
             custody.release_pin();
             custody.completed_checked = true;
             MigrationOutcome::NotNeeded
         }
-        RowPageDirMigrateStep::Progress | RowPageDirMigrateStep::Yield => {
+        WorkerOutcome::Step(RowPageDirMigrateStep::Progress) => {
+            custody.reset_failures();
             MigrationOutcome::Continue
         }
+        WorkerOutcome::Step(RowPageDirMigrateStep::Yield) => MigrationOutcome::Continue,
+    }
+}
+
+#[cfg(all(test, feature = "background-maintenance", not(target_arch = "wasm32")))]
+mod tests {
+    use super::*;
+    use crate::Database;
+    use hawdb_storage::relational::{
+        ImmutableRelationalRowPage, RelationalColumnSchema, RelationalKey, RelationalRow,
+        RelationalRowPageEntry, RelationalRowPageId, RelationalRowPagePublisher,
+        RelationalRowPageTableDelta, RelationalScalarType, RelationalTableSchema, RelationalValue,
+    };
+    use std::num::{NonZeroU32, NonZeroU64};
+
+    #[test]
+    fn persistent_migration_failure_backs_off_abandons_and_releases_pin() {
+        let dir =
+            std::env::temp_dir().join(format!("hawdb-row-dir-migrate-fail-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let config = RelationalRowPagePublicationConfig::default();
+
+        // Build a real legacy flat SKRPGM02..=05 root with one page.
+        let schema = RelationalTableSchema {
+            materialized_view: None,
+            name: "items".to_string(),
+            columns: vec![
+                RelationalColumnSchema {
+                    name: "id".to_string(),
+                    scalar_type: RelationalScalarType::BigInt,
+                    nullable: false,
+                    default: None,
+                },
+                RelationalColumnSchema {
+                    name: "body".to_string(),
+                    scalar_type: RelationalScalarType::Text,
+                    nullable: true,
+                    default: None,
+                },
+            ],
+            primary_key: vec!["id".to_string()],
+            unique_constraints: Vec::new(),
+            foreign_keys: Vec::new(),
+            indexes: Vec::new(),
+        };
+        // Obtain the canonical schema digest from a real database table so we
+        // can publish a genuine legacy flat SKRPGM02..=05 root with zero extra
+        // library surface.
+        let seed_dir = dir.join("seed");
+        let digest = {
+            let mut db = Database::open(&seed_dir).unwrap();
+            db.query_sql("CREATE TABLE items (id BIGINT PRIMARY KEY, body TEXT)")
+                .unwrap();
+            db.query_sql("INSERT INTO items VALUES (1, 'legacy-row')")
+                .unwrap();
+            db.checkpoint().unwrap();
+            let runtime = db.runtime.get().unwrap();
+            let root = runtime.store.durable_root_path().unwrap().to_path_buf();
+            let gen_id = std::fs::read_dir(&root)
+                .unwrap()
+                .filter_map(|e| e.ok())
+                .filter_map(|e| {
+                    e.file_name()
+                        .to_str()?
+                        .strip_prefix("relational-row-pages-")?
+                        .strip_suffix(".manifest.hawdb")?
+                        .parse::<u64>()
+                        .ok()
+                })
+                .max()
+                .unwrap();
+            RelationalRowPageRootReader::open_generation(&root, gen_id, config)
+                .unwrap()
+                .manifest()
+                .tables
+                .iter()
+                .find(|t| t.table == "items")
+                .unwrap()
+                .schema_digest
+        };
+        let delta = RelationalRowPageTableDelta {
+            last_row_id: 0,
+            table: "items".to_string(),
+            schema: Some(schema),
+            schema_digest: digest,
+            column_count: NonZeroU32::new(2).unwrap(),
+            next_page_id: NonZeroU64::new(2).unwrap(),
+            dirty_pages: vec![ImmutableRelationalRowPage {
+                generation: 1,
+                source_commit_epoch: 10,
+                page_id: RelationalRowPageId::new(NonZeroU64::new(1).unwrap()),
+                schema_digest: digest,
+                column_count: 2,
+                rows: vec![RelationalRowPageEntry {
+                    primary_key: RelationalKey(vec![RelationalValue::BigInt(1)]),
+                    row: RelationalRow::new(vec![
+                        RelationalValue::BigInt(1),
+                        RelationalValue::Text("legacy-row".to_string()),
+                    ]),
+                }],
+            }],
+            deleted_page_ids: Vec::new(),
+            replaces_base: false,
+        };
+        RelationalRowPagePublisher::new(config)
+            .publish(&dir, 1, 10, None, vec![delta])
+            .unwrap();
+        let row_root = RelationalRowPageRootReader::open_generation(&dir, 1, config).unwrap();
+        assert!(RowPageDirMigrator::needs_migration(row_root.manifest()));
+
+        // Place a regular file at `.row-dir-migrate` so create_dir_all fails
+        // persistently on every step.
+        std::fs::write(dir.join(".row-dir-migrate"), b"blocker").unwrap();
+
+        let store = GraphStore::in_memory();
+        let governor = RuntimeGovernor::new(
+            hawdb_qos::RuntimeGovernorConfig::shared_host(),
+            hawdb_qos::RuntimeResourceSnapshot::detect(),
+            hawdb_qos::IoConcurrencyBudget::new(2, 1),
+        );
+        let scheduler = Scheduler::new(SchedulerConfig::default()).unwrap();
+        let key = TaskKey::new(999);
+        let pins = Arc::new(Mutex::new(ReaderPins::default()));
+        let task = RuntimeTaskContext::default();
+        let mut custody = MigrationCustody::default();
+
+        let env = MigrationEnv {
+            executor: &scheduler,
+            key,
+            governor: &governor,
+            pins: &pins,
+            task: &task,
+        };
+        let mut prev_delay = Duration::ZERO;
+        for attempt in 1..MAX_ROW_DIR_MIGRATE_FAILURES {
+            let outcome = scheduled_step_with_source(
+                &env,
+                &store,
+                MigrationSource {
+                    data_dir: dir.clone(),
+                    row_root: row_root.clone(),
+                    config,
+                },
+                &mut custody,
+            );
+            assert!(matches!(outcome, MigrationOutcome::Deferred));
+            assert_eq!(custody.consecutive_failures, attempt);
+            assert!(!custody.abandoned);
+            assert!(custody.pin.is_none());
+            assert!(pins.lock().unwrap().active_views.is_empty());
+            assert!(custody.last_error().is_some());
+            assert!(custody.retry_delay() >= prev_delay);
+            prev_delay = custody.retry_delay();
+        }
+
+        // Final attempt exhausts retries, records typed error, abandons, and
+        // releases the reader pin.
+        let final_outcome = scheduled_step_with_source(
+            &env,
+            &store,
+            MigrationSource {
+                data_dir: dir.clone(),
+                row_root: row_root.clone(),
+                config,
+            },
+            &mut custody,
+        );
+        assert!(matches!(final_outcome, MigrationOutcome::Abandoned));
+        assert!(custody.is_done());
+        assert!(custody.abandoned);
+        assert_eq!(custody.consecutive_failures, MAX_ROW_DIR_MIGRATE_FAILURES);
+        assert!(custody.pin.is_none());
+        assert!(pins.lock().unwrap().active_views.is_empty());
+        let cause = custody.last_error().expect("typed error must be recorded");
+        assert!(
+            !cause.is_empty(),
+            "failure cause must be surfaced, got empty string"
+        );
+
+        // Subsequent calls stop immediately without incrementing failure count.
+        let stopped = scheduled_step_with_source(
+            &env,
+            &store,
+            MigrationSource {
+                data_dir: dir.clone(),
+                row_root: row_root.clone(),
+                config,
+            },
+            &mut custody,
+        );
+        assert!(matches!(stopped, MigrationOutcome::Abandoned));
+        assert_eq!(custody.consecutive_failures, MAX_ROW_DIR_MIGRATE_FAILURES);
+
+        // Legacy root remains intact and readable.
+        let reopened = RelationalRowPageRootReader::open_generation(&dir, 1, config).unwrap();
+        assert!(RowPageDirMigrator::needs_migration(reopened.manifest()));
+        assert_eq!(reopened.manifest().root_page_count, 1);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -254,6 +254,13 @@ const EXPECTED_FAMILIES: &[&str] = &[
     "relational-overflow-root-.descriptors.hawdb",
 ];
 
+/// Legacy flat `SKRPGM02..=05` row-page directory families preserved alongside
+/// the default `SKRPGM06` `blocks` family because legacy recovery remains supported.
+const LEGACY_ROW_PAGE_FAMILIES: &[&str] = &[
+    "relational-row-root-.descriptors.hawdb",
+    "relational-row-root-.keys.hawdb",
+];
+
 /// Stop sweeping only after this many consecutive cuts produce no unseen
 /// `(file kind, publication phase)` pair. Replaces the fixed 64-cut Windows
 /// rename cap (#2216): Windows keeps earlier renames pending (#2184), so
@@ -583,6 +590,40 @@ fn automatic_checkpoint_unrenamed_files_do_not_block_the_next_checkpoint() {
 #[test]
 fn automatic_checkpoint_created_files_do_not_block_the_next_checkpoint() {
     cut_every(IoEvent::CreateFile, ObservationBoundary::After, false, true);
+}
+
+#[test]
+fn legacy_row_page_leftover_families_do_not_block_recovery() {
+    let fixture = Fixture::with_max_open_files(MAX_OPEN_FILES);
+    let mut database = Database::open_with_durability_and_config(
+        &fixture.root,
+        DurabilityPolicy::SyncOnEveryWrite,
+        config(),
+    )
+    .unwrap();
+    seed(&mut database);
+    let branch = database
+        .describe_branch(BranchSelector::Name("main".into()))
+        .unwrap()
+        .id;
+    drop(database);
+
+    // Plant leftover `.tmp` files for both legacy flat row-page families
+    // alongside the active generation and verify recovery + next checkpoint
+    // succeed and remove every `.tmp` file.
+    let data = fixture.root.join(format!("branches/{branch}/data"));
+    let next_gen = 2_u64;
+    for family in LEGACY_ROW_PAGE_FAMILIES {
+        let name = family.replace("-.", &format!("-{next_gen}."));
+        std::fs::write(data.join(format!("{name}.tmp")), b"partial-legacy-write").unwrap();
+    }
+    recover(
+        &fixture.root,
+        branch,
+        Recovery::Database,
+        1,
+        "legacy row-page leftover families",
+    );
 }
 
 /// A fixture whose owner publishes as soon as `suspension` is released.

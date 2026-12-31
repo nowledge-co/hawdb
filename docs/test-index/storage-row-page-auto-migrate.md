@@ -1,8 +1,8 @@
 # Default `SKRPGM06` and Automatic Background Migration (#3081)
 
-Owner: `relational::row_page::publication::tests::chunked_dir` (hawdb-storage); `api::tests::row_dir_auto_migrate` (hawdb)
+Owner: `relational::row_page::publication::tests::chunked_dir` (hawdb-storage); `api::tests::row_dir_auto_migrate` (hawdb); `api::automatic_checkpoint::row_dir_migration::tests` (hawdb)
 Lane: `hawdb-storage` lib tests; `hawdb` lib tests; `hawdb` power-loss `checkpoint_leftovers`
-Replay: `cargo test --locked -p hawdb-storage --lib -- relational::row_page::publication::tests::chunked_dir`; `cargo test --locked -p hawdb --lib -- api::tests::row_dir_auto_migrate`; `cargo test --locked -p hawdb --features test-support --lib -- api::tests::power_loss::checkpoint_leftovers`
+Replay: `cargo test --locked -p hawdb-storage --lib -- relational::row_page::publication::tests::chunked_dir`; `cargo test --locked -p hawdb --lib -- api::tests::row_dir_auto_migrate`; `cargo test --locked -p hawdb --lib -- api::automatic_checkpoint::row_dir_migration::tests`; `cargo test --locked -p hawdb --features test-support --lib -- api::tests::power_loss::checkpoint_leftovers`
 
 ## Coverage
 
@@ -13,6 +13,12 @@ Protects B1 Phase 3B (`hawdb#3081`):
   verifies that a newly created `Database` writes `SKRPGM06` + `SKRPDB01`
   (`relational-row-dir-<gen>.blocks.hawdb`) on its first checkpoint and reopens
   read-only with `RecoveryMode::Strict` and zero mutation.
+- **Persistent migration failure backoff and pin release**:
+  `api::automatic_checkpoint::row_dir_migration::tests::persistent_migration_failure_backs_off_abandons_and_releases_pin`
+  places a regular file at `.row-dir-migrate` on a legacy `SKRPGM02..=05` root,
+  verifies typed errors are separated from cooperative `Yield`, retries back off
+  and stop after 3 consecutive failures, the reader pin is released on failure
+  and abandonment, and the legacy root remains intact and readable.
 - **Crash-resumable bounded migration**:
   `chunked_dir_migrator_resumes_after_truncation_and_publishes_atomically`
   advances `RowPageDirMigrator` one leaf at a time, appends partial crash bytes
