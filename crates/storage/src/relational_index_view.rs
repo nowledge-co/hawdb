@@ -35,7 +35,9 @@ pub use qualification::{
     RelationalIndexQualificationProbeReport, RelationalIndexViewQualificationOptions,
     RelationalIndexViewQualificationReport, RELATIONAL_INDEX_VIEW_QUALIFICATION_PROTOCOL,
 };
-pub use read_context::{RelationalIndexReadContext, RelationalIndexReadTarget};
+pub use read_context::{
+    RelationalIndexReadContext, RelationalIndexReadTarget, RelationalTransactionConstraintIndex,
+};
 pub use row_source::{map_index_row_snapshot_error, CanonicalRelationalIndexRowSource};
 pub use transaction::RelationalTransactionIndexView;
 
@@ -486,10 +488,17 @@ where
             return false;
         };
         if rows_visited > self.max_rows {
-            self.error = Some(admission(format!(
-                "relational index read exceeds row limit {} after ordered merge",
-                self.max_rows
-            )));
+            if let Err(error) = self
+                .read_admission
+                .preflight_owner_budget(IndexReadCharge::Row)
+            {
+                self.error = Some(error);
+            } else {
+                self.error = Some(admission(format!(
+                    "relational index read exceeds row limit {} after ordered merge",
+                    self.max_rows
+                )));
+            }
             return false;
         }
         if let Err(error) = self.read_admission.charge(IndexReadCharge::Row) {

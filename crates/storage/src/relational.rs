@@ -45,7 +45,8 @@ pub use index_range::{RelationalIndexBound, RelationalIndexBounds};
 #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
 pub(crate) use index_shadow::relational_schema_digest;
 pub(crate) use index_shadow::{
-    IndexReadAdmission, IndexReadCharge, IndexReadObserver, IndexReadPreflightError,
+    IndexReadAdmission, IndexReadBudgetDimension, IndexReadBudgetExhausted, IndexReadBudgetScope,
+    IndexReadCharge, IndexReadObserver, IndexReadPreflightError,
 };
 pub(crate) use materialized_view::{
     decode_search_document_ordinal, search_index_bounds_key, search_index_bounds_upper_key,
@@ -205,16 +206,16 @@ pub(crate) use row_page::{
 };
 pub use row_page::{
     relational_row_delta_manifest_generation_file, relational_row_delta_run_file,
-    relational_row_page_artifact_file, relational_row_page_manifest_generation_file,
-    relational_row_page_root_descriptor_file, relational_row_page_root_key_file,
-    ImmutableRelationalRowPage, RelationalLiveOverlayKind, RelationalLiveOverlayLimitRefusal,
-    RelationalLiveOverlayShortfall, RelationalProjectedField, RelationalProjectedFieldRef,
-    RelationalProjectedRow, RelationalProjectedRowRef, RelationalProjectedRowView,
-    RelationalRowDeltaBaseBinding, RelationalRowDeltaBuilder, RelationalRowDeltaConfig,
-    RelationalRowDeltaError, RelationalRowDeltaGeneration, RelationalRowDeltaManifest,
-    RelationalRowDeltaPublicationPhase, RelationalRowDeltaReadReport, RelationalRowDeltaReader,
-    RelationalRowDeltaReport, RelationalRowDeltaTableMetadata, RelationalRowLiveUnavailable,
-    RelationalRowPageArtifactMetadata, RelationalRowPageBootstrap,
+    relational_row_page_artifact_file, relational_row_page_dir_blocks_file,
+    relational_row_page_manifest_generation_file, relational_row_page_root_descriptor_file,
+    relational_row_page_root_key_file, ImmutableRelationalRowPage, RelationalLiveOverlayKind,
+    RelationalLiveOverlayLimitRefusal, RelationalLiveOverlayShortfall, RelationalProjectedField,
+    RelationalProjectedFieldRef, RelationalProjectedRow, RelationalProjectedRowRef,
+    RelationalProjectedRowView, RelationalRowDeltaBaseBinding, RelationalRowDeltaBuilder,
+    RelationalRowDeltaConfig, RelationalRowDeltaError, RelationalRowDeltaGeneration,
+    RelationalRowDeltaManifest, RelationalRowDeltaPublicationPhase, RelationalRowDeltaReadReport,
+    RelationalRowDeltaReader, RelationalRowDeltaReport, RelationalRowDeltaTableMetadata,
+    RelationalRowLiveUnavailable, RelationalRowPageArtifactMetadata, RelationalRowPageBootstrap,
     RelationalRowPageBootstrapReport, RelationalRowPageCheckpointError,
     RelationalRowPageCumulativeReadRemaining, RelationalRowPageCumulativeReadReport,
     RelationalRowPageDemandReadError, RelationalRowPageDemandReadLimits,
@@ -2187,8 +2188,16 @@ type RelationalRowPage = crate::cow::CowSegment<BTreeMap<Arc<RelationalKey>, Rel
 type RelationalRowDirectory = crate::cow::CowSegment<Vec<RelationalRowPage>>;
 
 fn relational_row_entry_bytes(key: &RelationalKey, row: &RelationalRow) -> usize {
-    relational_row_entry_bytes_with_visit(key, row, &mut || Ok::<_, std::convert::Infallible>(()))
-        .unwrap_or_else(|never| match never {})
+    #[cfg(test)]
+    row_entry_byte_probe::record();
+    let mut payload = 0usize;
+    for value in key.0.iter().chain(row.values.iter()) {
+        payload = payload.saturating_add(value.estimated_payload_bytes());
+    }
+    std::mem::size_of::<RelationalKey>()
+        .saturating_add(std::mem::size_of::<RelationalRow>())
+        .saturating_add(std::mem::size_of::<Vec<RelationalValue>>())
+        .saturating_add(payload)
 }
 
 /// Test-only count of row entries sized on the current thread. Regression
@@ -2232,25 +2241,6 @@ fn without_row_entry_byte_probe<T>(f: impl FnOnce() -> T) -> T {
     {
         f()
     }
-}
-
-fn relational_row_entry_bytes_with_visit<E>(
-    key: &RelationalKey,
-    row: &RelationalRow,
-    visit: &mut impl FnMut() -> std::result::Result<(), E>,
-) -> std::result::Result<usize, E> {
-    #[cfg(test)]
-    row_entry_byte_probe::record();
-    visit()?;
-    let mut payload = 0usize;
-    for value in key.0.iter().chain(row.values.iter()) {
-        visit()?;
-        payload = payload.saturating_add(value.estimated_payload_bytes());
-    }
-    Ok(std::mem::size_of::<RelationalKey>()
-        .saturating_add(std::mem::size_of::<RelationalRow>())
-        .saturating_add(std::mem::size_of::<Vec<RelationalValue>>())
-        .saturating_add(payload))
 }
 
 fn relational_key_payload_bytes(key: &RelationalKey) -> Option<usize> {
@@ -4073,7 +4063,7 @@ impl RelationalState {
         #[cfg(debug_assertions)]
         debug_assert_eq!(
             bytes,
-            self.recomputed_materialized_row_bytes(),
+            without_row_entry_byte_probe(|| self.recomputed_materialized_row_bytes()),
             "maintained relational row byte total diverged from its rows"
         );
         bytes
@@ -4085,11 +4075,9 @@ impl RelationalState {
         if !self.materialized_rows_resident {
             return 0;
         }
-        without_row_entry_byte_probe(|| {
-            self.segments.values().fold(0u64, |bytes, segment| {
-                segment.rows.iter().fold(bytes, |bytes, (key, row)| {
-                    bytes.saturating_add(relational_row_entry_bytes(key, row) as u64)
-                })
+        self.segments.values().fold(0u64, |bytes, segment| {
+            segment.rows.iter().fold(bytes, |bytes, (key, row)| {
+                bytes.saturating_add(relational_row_entry_bytes(key, row) as u64)
             })
         })
     }
@@ -4955,43 +4943,49 @@ impl RelationalState {
                         .ok_or_else(|| RelationalError::Schema(format!("unknown table {table}")))?;
                     let mut matched_rows: Vec<(RelationalKey, &RelationalRow)> = Vec::new();
                     let mut matched_inline: Option<(RelationalKey, &RelationalRow)> = None;
-                    for (old_key, row) in bound_mutation_candidate_rows(
-                        &segment.rows,
+                    let mut fallback = false;
+                    visit_bound_mutation_candidate_rows(
+                        segment,
                         &schema,
                         predicate,
                         &bound.params,
                         primary_key_lookup,
-                    )? {
-                        if bound_write::bound_predicate_truth(
-                            &schema,
-                            row,
-                            predicate,
-                            &bound.params,
-                        )? != Some(true)
-                        {
-                            continue;
-                        }
-                        matched_count += 1;
-                        if matched_count > limits.max_rows.get() {
-                            return Err(RelationalError::Admission(format!(
-                                "relational UPDATE affects more than max_rows {}",
-                                limits.max_rows
-                            )));
-                        }
-                        if max_affected_rows.is_some_and(|limit| matched_count > limit.get()) {
-                            return Ok(None);
-                        }
-                        if has_unique_secondary && matched_count > 1 {
-                            return Ok(None);
-                        }
-                        if matched_count == 1 {
-                            matched_inline = Some((old_key.clone(), row));
-                        } else {
-                            if let Some(first) = matched_inline.take() {
-                                matched_rows.push(first);
+                        |old_key, row| {
+                            if bound_write::bound_predicate_truth(
+                                &schema,
+                                row,
+                                predicate,
+                                &bound.params,
+                            )? != Some(true)
+                            {
+                                return Ok(true);
                             }
-                            matched_rows.push((old_key.clone(), row));
-                        }
+                            matched_count += 1;
+                            if matched_count > limits.max_rows.get() {
+                                return Err(RelationalError::Admission(format!(
+                                    "relational UPDATE affects more than max_rows {}",
+                                    limits.max_rows
+                                )));
+                            }
+                            if max_affected_rows.is_some_and(|limit| matched_count > limit.get())
+                                || (has_unique_secondary && matched_count > 1)
+                            {
+                                fallback = true;
+                                return Ok(false);
+                            }
+                            if matched_count == 1 {
+                                matched_inline = Some((old_key.clone(), row));
+                            } else {
+                                if let Some(first) = matched_inline.take() {
+                                    matched_rows.push(first);
+                                }
+                                matched_rows.push((old_key.clone(), row));
+                            }
+                            Ok(true)
+                        },
+                    )?;
+                    if fallback {
+                        return Ok(None);
                     }
                     if matched_count == 0 {
                         return Ok(Some((
@@ -6463,6 +6457,14 @@ impl RelationalState {
                         if !entry.1.is_empty() && !ranges.contains(&entry) {
                             ranges.push(entry);
                         }
+                    } else if let Some(SecondaryIndexLookup::Prefix { index, prefix }) =
+                        select_secondary_index_lookup(schema, None, predicate, None, true)?
+                    {
+                        index_probes.insert(RelationalSparseIndexProbe {
+                            table: table.clone(),
+                            index: index.into_owned(),
+                            index_key: prefix,
+                        });
                     } else {
                         scan_tables.insert(table.clone());
                     }
@@ -7854,8 +7856,8 @@ impl RelationalState {
         row_bytes.saturating_add(overflow_bytes)
     }
 
-    /// Computes both existing checkpoint admission terms in one borrowed,
-    /// cooperatively checked traversal. No row/value copies are created.
+    /// The resident maps maintain exact totals, so cancellation points are
+    /// needed only per table and overflow segment, never per resident cell.
     #[doc(hidden)]
     pub fn estimated_checkpoint_admission_bytes_with_visit<E>(
         &self,
@@ -7865,11 +7867,8 @@ impl RelationalState {
         if self.materialized_rows_resident {
             for segment in self.segments.values() {
                 visit()?;
-                for (key, row) in segment.rows.iter() {
-                    resident_rows = resident_rows.saturating_add(
-                        relational_row_entry_bytes_with_visit(key, row, visit)? as u64,
-                    );
-                }
+                let bytes = u64::try_from(segment.rows.entry_bytes()).unwrap_or(u64::MAX);
+                resident_rows = resident_rows.saturating_add(bytes);
             }
         }
         let mut checkpoint = if self.materialized_rows_resident {
@@ -8457,15 +8456,399 @@ fn mutation_primary_key(
 
 const SMALL_PK_REF_COLS: usize = 4;
 
-fn mutation_candidate_rows<'a>(
-    rows: &'a RelationalRowPages,
+enum SecondaryIndexLookup<'a> {
+    Prefix {
+        index: std::borrow::Cow<'a, str>,
+        prefix: RelationalKey,
+    },
+    Range {
+        index: std::borrow::Cow<'a, str>,
+        scan: RelationalIndexRangeScan,
+    },
+}
+
+fn copy_index_key<'a>(
+    values: impl Iterator<Item = &'a RelationalValue>,
+    count: usize,
+    allocations: Option<&crate::background::CheckpointDecodeContext>,
+) -> Result<RelationalKey, RelationalError> {
+    collect_results_with_allocations(
+        values.map(|value| match allocations {
+            Some(context) => value.as_ref().to_owned_value_with_allocations(context),
+            None => Ok(value.clone()),
+        }),
+        count,
+        allocations,
+    )
+    .map(RelationalKey)
+}
+
+fn bound_equality<'a>(
+    predicate: &'a bound_write::BoundPredicate,
+    params: &'a bound_write::BoundParams,
+    column: &str,
+) -> Option<&'a RelationalValue> {
+    bound_write::bound_mutation_equality(predicate, params, column)
+}
+
+fn bound_visit_comparisons<'a>(
+    predicate: &'a bound_write::BoundPredicate,
+    params: &'a bound_write::BoundParams,
+    column: &str,
+    visit: &mut (impl FnMut(RelationalComparisonOp, &'a RelationalValue) + ?Sized),
+) {
+    match predicate {
+        bound_write::BoundPredicate::And(left, right) => {
+            bound_visit_comparisons(left, params, column, visit);
+            bound_visit_comparisons(right, params, column, visit);
+        }
+        bound_write::BoundPredicate::CompareConst {
+            column: name,
+            op,
+            value,
+        } if name.as_ref() == column && !matches!(value, RelationalValue::Null) => {
+            visit(*op, value);
+        }
+        bound_write::BoundPredicate::CompareParam {
+            column: name,
+            op,
+            slot,
+        } if name.as_ref() == column => {
+            let value = params.get(*slot);
+            if !matches!(value, RelationalValue::Null) {
+                visit(*op, value);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn predicate_visit_comparisons<'a>(
+    predicate: &'a RelationalPredicate,
+    column: &str,
+    visit: &mut (impl FnMut(RelationalComparisonOp, &'a RelationalValue) + ?Sized),
+) {
+    match predicate {
+        RelationalPredicate::And(left, right) => {
+            predicate_visit_comparisons(left, column, visit);
+            predicate_visit_comparisons(right, column, visit);
+        }
+        RelationalPredicate::Compare {
+            column: name,
+            op,
+            value,
+        } if name == column && !matches!(value, RelationalValue::Null) => visit(*op, value),
+        _ => {}
+    }
+}
+
+/// Selects the strongest sound non-primary, non-partial index matching `eq` /
+/// `visit_cmp`. Unique indexes require complete non-null equality because SQL
+/// unique indexes omit rows containing `NULL` in any indexed column.
+fn select_secondary_index_with<'a, 'p>(
+    schema: &'a RelationalTableSchema,
+    segment: Option<&RelationalTableSegment>,
+    eq: impl Fn(&str) -> Option<&'p RelationalValue>,
+    visit_cmp: impl Fn(&str, &mut dyn FnMut(RelationalComparisonOp, &'p RelationalValue)),
+    allocations: Option<&crate::background::CheckpointDecodeContext>,
+    prefix_only: bool,
+) -> Result<Option<SecondaryIndexLookup<'a>>, RelationalError> {
+    struct Candidate<'a, 'p> {
+        rank: (u8, usize, bool, u8, usize),
+        name: std::borrow::Cow<'a, str>,
+        columns: &'a [String],
+        prefix_len: usize,
+        lower: Option<(&'p RelationalValue, bool)>,
+        upper: Option<(&'p RelationalValue, bool)>,
+    }
+
+    let mut best: Option<Candidate<'a, 'p>> = None;
+    let mut consider = |name: std::borrow::Cow<'a, str>,
+                        columns: &'a [String],
+                        is_unique: bool,
+                        has_predicate: bool,
+                        included_len: usize| {
+        if has_predicate || columns.is_empty() {
+            return;
+        }
+        if let Some(segment) = segment
+            && !segment.indexes.contains_key(name.as_ref())
+        {
+            return;
+        }
+        let prefix_len = columns
+            .iter()
+            .take_while(|column| eq(column.as_str()).is_some())
+            .count();
+        if is_unique && prefix_len < columns.len() {
+            return;
+        }
+        let mut lower: Option<(&'p RelationalValue, bool)> = None;
+        let mut upper: Option<(&'p RelationalValue, bool)> = None;
+        if !prefix_only
+            && !is_unique
+            && let Some(column) = columns.get(prefix_len)
+        {
+            visit_cmp(column.as_str(), &mut |op, value| match op {
+                RelationalComparisonOp::Gt | RelationalComparisonOp::Gte => {
+                    let inclusive = op == RelationalComparisonOp::Gte;
+                    if lower.is_none_or(|(old, old_inc)| {
+                        value > old || (value == old && !inclusive && old_inc)
+                    }) {
+                        lower = Some((value, inclusive));
+                    }
+                }
+                RelationalComparisonOp::Lt | RelationalComparisonOp::Lte => {
+                    let inclusive = op == RelationalComparisonOp::Lte;
+                    if upper.is_none_or(|(old, old_inc)| {
+                        value < old || (value == old && !inclusive && old_inc)
+                    }) {
+                        upper = Some((value, inclusive));
+                    }
+                }
+                _ => {}
+            });
+        }
+        let has_bounds = lower.is_some() || upper.is_some();
+        if prefix_len == 0 && !has_bounds {
+            return;
+        }
+        let tier = if is_unique && prefix_len == columns.len() {
+            3
+        } else if prefix_len == columns.len() {
+            2
+        } else if prefix_len >= 1 {
+            1
+        } else {
+            0
+        };
+        let bound_count = u8::from(lower.is_some()) + u8::from(upper.is_some());
+        let rank = (
+            tier,
+            prefix_len,
+            has_bounds,
+            bound_count,
+            usize::MAX - included_len,
+        );
+        if best.as_ref().is_none_or(|current| rank > current.rank) {
+            best = Some(Candidate {
+                rank,
+                name,
+                columns,
+                prefix_len,
+                lower,
+                upper,
+            });
+        }
+    };
+
+    for index in &schema.indexes {
+        consider(
+            std::borrow::Cow::Borrowed(index.name.as_str()),
+            &index.columns,
+            index.unique,
+            index.predicate.is_some(),
+            index.included_columns.len(),
+        );
+    }
+    for (ordinal, columns) in schema.unique_constraints.iter().enumerate() {
+        if !columns.is_empty() && columns.iter().all(|column| eq(column.as_str()).is_some()) {
+            let name = relational_unique_index_name(ordinal);
+            consider(std::borrow::Cow::Owned(name), columns, true, false, 0);
+        }
+    }
+    for (ordinal, fk) in schema.foreign_keys.iter().enumerate() {
+        if !fk.columns.is_empty() {
+            let has_eq = eq(fk.columns[0].as_str()).is_some();
+            let mut has_cmp = false;
+            if !has_eq && !prefix_only {
+                visit_cmp(fk.columns[0].as_str(), &mut |op, _| {
+                    if matches!(
+                        op,
+                        RelationalComparisonOp::Gt
+                            | RelationalComparisonOp::Gte
+                            | RelationalComparisonOp::Lt
+                            | RelationalComparisonOp::Lte
+                    ) {
+                        has_cmp = true;
+                    }
+                });
+            }
+            if has_eq || has_cmp {
+                let name = relational_foreign_key_index_name(ordinal);
+                consider(std::borrow::Cow::Owned(name), &fk.columns, false, false, 0);
+            }
+        }
+    }
+
+    let Some(candidate) = best else {
+        return Ok(None);
+    };
+    let prefix = copy_index_key(
+        candidate.columns[..candidate.prefix_len]
+            .iter()
+            .map(|column| eq(column.as_str()).expect("proven equality prefix")),
+        candidate.prefix_len,
+        allocations,
+    )?;
+    if candidate.lower.is_none() && candidate.upper.is_none() {
+        return Ok(Some(SecondaryIndexLookup::Prefix {
+            index: candidate.name,
+            prefix,
+        }));
+    }
+    let empty = match (candidate.lower, candidate.upper) {
+        (Some((lo, lo_inc)), Some((hi, hi_inc))) => lo > hi || (lo == hi && !(lo_inc && hi_inc)),
+        _ => false,
+    };
+    let lower = match candidate.lower {
+        Some((value, inclusive)) => Some(RelationalIndexBound {
+            key: copy_index_key(
+                candidate.columns[..candidate.prefix_len]
+                    .iter()
+                    .map(|column| eq(column.as_str()).expect("proven equality prefix"))
+                    .chain(std::iter::once(value)),
+                candidate.prefix_len + 1,
+                allocations,
+            )?,
+            inclusive,
+        }),
+        None => None,
+    };
+    let upper = match candidate.upper {
+        Some((value, inclusive)) => Some(RelationalIndexBound {
+            key: copy_index_key(
+                candidate.columns[..candidate.prefix_len]
+                    .iter()
+                    .map(|column| eq(column.as_str()).expect("proven equality prefix"))
+                    .chain(std::iter::once(value)),
+                candidate.prefix_len + 1,
+                allocations,
+            )?,
+            inclusive,
+        }),
+        None => None,
+    };
+    Ok(Some(SecondaryIndexLookup::Range {
+        index: candidate.name,
+        scan: RelationalIndexRangeScan {
+            prefix,
+            bounds: Some(Box::new(RelationalIndexBounds {
+                lower,
+                upper,
+                empty,
+            })),
+            exclusive_bound: None,
+            direction: RelationalIndexScanDirection::Forward,
+        },
+    }))
+}
+
+fn select_secondary_index_lookup<'a>(
+    schema: &'a RelationalTableSchema,
+    segment: Option<&RelationalTableSegment>,
+    predicate: &RelationalPredicate,
+    allocations: Option<&crate::background::CheckpointDecodeContext>,
+    prefix_only: bool,
+) -> Result<Option<SecondaryIndexLookup<'a>>, RelationalError> {
+    select_secondary_index_with(
+        schema,
+        segment,
+        |column| mutation_equality(predicate, column),
+        |column, visit| predicate_visit_comparisons(predicate, column, visit),
+        allocations,
+        prefix_only,
+    )
+}
+
+fn select_bound_secondary_index_lookup<'a>(
+    schema: &'a RelationalTableSchema,
+    segment: Option<&RelationalTableSegment>,
+    predicate: &bound_write::BoundPredicate,
+    params: &bound_write::BoundParams,
+) -> Result<Option<SecondaryIndexLookup<'a>>, RelationalError> {
+    select_secondary_index_with(
+        schema,
+        segment,
+        |column| bound_equality(predicate, params, column),
+        |column, visit| bound_visit_comparisons(predicate, params, column, visit),
+        None,
+        false,
+    )
+}
+
+fn visit_secondary_index_rows<'a>(
+    segment: &'a RelationalTableSegment,
+    lookup: SecondaryIndexLookup<'_>,
+    mut visit: impl FnMut(&'a RelationalKey, &'a RelationalRow) -> Result<bool, RelationalError>,
+) -> Result<(), RelationalError> {
+    let mut error: Option<RelationalError> = None;
+    let mut stopped = false;
+    match lookup {
+        SecondaryIndexLookup::Prefix { index, prefix } => {
+            if let Some(index_pages) = segment.read_index(index.as_ref()) {
+                index_pages.visit_prefix_entries(&prefix, |_, primary_key| {
+                    if stopped {
+                        return false;
+                    }
+                    let Some((key, row)) = segment.rows.get_key_value(primary_key) else {
+                        return true;
+                    };
+                    match visit(key, row) {
+                        Ok(true) => true,
+                        Ok(false) => {
+                            stopped = true;
+                            false
+                        }
+                        Err(err) => {
+                            error = Some(err);
+                            stopped = true;
+                            false
+                        }
+                    }
+                });
+            }
+        }
+        SecondaryIndexLookup::Range { index, scan } => {
+            if let Some(index_pages) = segment.read_index(index.as_ref()) {
+                index_pages.visit_range_entries(&scan, |_, primary_key| {
+                    if stopped {
+                        return false;
+                    }
+                    let Some((key, row)) = segment.rows.get_key_value(primary_key) else {
+                        return true;
+                    };
+                    match visit(key, row) {
+                        Ok(true) => true,
+                        Ok(false) => {
+                            stopped = true;
+                            false
+                        }
+                        Err(err) => {
+                            error = Some(err);
+                            stopped = true;
+                            false
+                        }
+                    }
+                });
+            }
+        }
+    }
+    if let Some(err) = error {
+        return Err(err);
+    }
+    Ok(())
+}
+
+fn visit_mutation_candidate_rows<'a>(
+    segment: &'a RelationalTableSegment,
     schema: &RelationalTableSchema,
     predicate: &RelationalPredicate,
     primary_key_lookup: bool,
     allocations: Option<&crate::background::CheckpointDecodeContext>,
-) -> Result<impl Iterator<Item = (&'a RelationalKey, &'a RelationalRow)> + use<'a>, RelationalError>
-{
-    let (point, scan_limit) = if primary_key_lookup {
+    mut visit: impl FnMut(&'a RelationalKey, &'a RelationalRow) -> Result<bool, RelationalError>,
+) -> Result<(), RelationalError> {
+    if primary_key_lookup {
         if allocations.is_none()
             && !schema.primary_key.is_empty()
             && schema.primary_key.len() <= SMALL_PK_REF_COLS
@@ -8484,32 +8867,51 @@ fn mutation_candidate_rows<'a>(
                 }
             }
             if complete {
-                match rows.get_key_value_by_refs(&refs[..schema.primary_key.len()]) {
-                    resident_rows::RowRefLookup::Found(key, row) => (Some((key, row)), 0),
-                    resident_rows::RowRefLookup::Missing => (None, 0),
+                match segment
+                    .rows
+                    .get_key_value_by_refs(&refs[..schema.primary_key.len()])
+                {
+                    resident_rows::RowRefLookup::Found(key, row) => {
+                        let _ = visit(key, row)?;
+                        return Ok(());
+                    }
+                    resident_rows::RowRefLookup::Missing => return Ok(()),
                     resident_rows::RowRefLookup::NeedsOwnedKey => {
-                        let key = mutation_primary_key(schema, predicate, allocations)?;
-                        let scan_limit = if key.is_some() { 0 } else { usize::MAX };
-                        (key.and_then(|key| rows.get_key_value(&key)), scan_limit)
+                        if let Some(key) = mutation_primary_key(schema, predicate, allocations)? {
+                            if let Some((k, r)) = segment.rows.get_key_value(&key) {
+                                let _ = visit(k, r)?;
+                            }
+                            return Ok(());
+                        }
                     }
                 }
-            } else {
-                (None, usize::MAX)
             }
-        } else {
-            let key = mutation_primary_key(schema, predicate, allocations)?;
-            let scan_limit = if key.is_some() { 0 } else { usize::MAX };
-            (key.and_then(|key| rows.get_key_value(&key)), scan_limit)
+        } else if let Some(key) = mutation_primary_key(schema, predicate, allocations)? {
+            if let Some((k, r)) = segment.rows.get_key_value(&key) {
+                let _ = visit(k, r)?;
+            }
+            return Ok(());
         }
-    } else {
-        (None, usize::MAX)
-    };
-    let range = if primary_key_lookup && scan_limit != 0 {
-        mutation_primary_key_range(schema, predicate, allocations)?
-    } else {
-        None
-    };
-    Ok(point.into_iter().chain(rows.range(range).take(scan_limit)))
+        if let Some(range) = mutation_primary_key_range(schema, predicate, allocations)? {
+            for (key, row) in segment.rows.range(Some(range)) {
+                if !visit(key, row)? {
+                    break;
+                }
+            }
+            return Ok(());
+        }
+        if let Some(lookup) =
+            select_secondary_index_lookup(schema, Some(segment), predicate, allocations, false)?
+        {
+            return visit_secondary_index_rows(segment, lookup, visit);
+        }
+    }
+    for (key, row) in segment.rows.range(None) {
+        if !visit(key, row)? {
+            break;
+        }
+    }
+    Ok(())
 }
 
 fn source_uses_primary_key_predicate_lookup(
@@ -8543,15 +8945,15 @@ fn source_uses_primary_key_predicate_lookup(
     }
 }
 
-fn bound_mutation_candidate_rows<'a>(
-    rows: &'a RelationalRowPages,
+fn visit_bound_mutation_candidate_rows<'a>(
+    segment: &'a RelationalTableSegment,
     schema: &RelationalTableSchema,
     predicate: &'a bound_write::BoundPredicate,
     params: &'a bound_write::BoundParams,
     primary_key_lookup: bool,
-) -> Result<impl Iterator<Item = (&'a RelationalKey, &'a RelationalRow)> + use<'a>, RelationalError>
-{
-    let (point, scan_limit) = if primary_key_lookup {
+    mut visit: impl FnMut(&'a RelationalKey, &'a RelationalRow) -> Result<bool, RelationalError>,
+) -> Result<(), RelationalError> {
+    if primary_key_lookup {
         if !schema.primary_key.is_empty() && schema.primary_key.len() <= SMALL_PK_REF_COLS {
             let mut refs = [&RelationalValue::Null; SMALL_PK_REF_COLS];
             let mut complete = true;
@@ -8568,9 +8970,15 @@ fn bound_mutation_candidate_rows<'a>(
                 }
             }
             if complete {
-                match rows.get_key_value_by_refs(&refs[..schema.primary_key.len()]) {
-                    resident_rows::RowRefLookup::Found(key, row) => (Some((key, row)), 0),
-                    resident_rows::RowRefLookup::Missing => (None, 0),
+                match segment
+                    .rows
+                    .get_key_value_by_refs(&refs[..schema.primary_key.len()])
+                {
+                    resident_rows::RowRefLookup::Found(key, row) => {
+                        let _ = visit(key, row)?;
+                        return Ok(());
+                    }
+                    resident_rows::RowRefLookup::Missing => return Ok(()),
                     resident_rows::RowRefLookup::NeedsOwnedKey => {
                         let owned = schema
                             .primary_key
@@ -8582,11 +8990,12 @@ fn bound_mutation_candidate_rows<'a>(
                             })
                             .collect::<Vec<_>>();
                         let key = RelationalKey(owned);
-                        (rows.get_key_value(&key), 0)
+                        if let Some((k, r)) = segment.rows.get_key_value(&key) {
+                            let _ = visit(k, r)?;
+                        }
+                        return Ok(());
                     }
                 }
-            } else {
-                (None, usize::MAX)
             }
         } else if !schema.primary_key.is_empty()
             && schema.primary_key.iter().all(|column| {
@@ -8603,14 +9012,23 @@ fn bound_mutation_candidate_rows<'a>(
                 })
                 .collect::<Vec<_>>();
             let key = RelationalKey(owned);
-            (rows.get_key_value(&key), 0)
-        } else {
-            (None, usize::MAX)
+            if let Some((k, r)) = segment.rows.get_key_value(&key) {
+                let _ = visit(k, r)?;
+            }
+            return Ok(());
         }
-    } else {
-        (None, usize::MAX)
-    };
-    Ok(point.into_iter().chain(rows.range(None).take(scan_limit)))
+        if let Some(lookup) =
+            select_bound_secondary_index_lookup(schema, Some(segment), predicate, params)?
+        {
+            return visit_secondary_index_rows(segment, lookup, visit);
+        }
+    }
+    for (key, row) in segment.rows.range(None) {
+        if !visit(key, row)? {
+            break;
+        }
+    }
+    Ok(())
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -9488,14 +9906,9 @@ fn apply_delete_cascades(
                 let segment = mutable_segment_with_allocations(state.segments.get_mut(child_table.as_str()).ok_or_else(|| {
                     RelationalError::Schema(format!("missing row segment for child table {child_table} during delete cascade"))
                 })?, checkpoint_allocations)?;
-                if let Some(context) = checkpoint_allocations {
-                    segment
-                        .rows
-                        .prepare_checkpoint_copy_for_key(&key, &context.work)?;
-                }
                 let row = segment
                     .rows
-                    .remove(&key)
+                    .remove_with_allocations(&key, checkpoint_allocations)?
                     .expect("cascade target was selected from the current child segment");
                 push_cascade_delete_with_allocations(
                     deleted_rows,
@@ -10349,38 +10762,40 @@ fn apply_transaction_inner_source(
                         })?;
                         let mut keys = Vec::new();
                         let mut returned_rows = Vec::new();
-                        for (key, row) in bound_mutation_candidate_rows(
-                            &segment.rows,
+                        visit_bound_mutation_candidate_rows(
+                            segment,
                             schema,
                             predicate,
                             &bound.params,
                             primary_key_lookup,
-                        )? {
-                            if let Some(tracker) = replay_access_tracker.as_mut() {
-                                tracker.record(table, key)?;
-                            }
-                            if bound_write::bound_predicate_truth(
-                                schema,
-                                row,
-                                predicate,
-                                &bound.params,
-                            )? == Some(true)
-                            {
-                                push_cloned_key_with_allocations(&mut keys, key, None)?;
-                                if capture_mutation_rows {
-                                    let logical = overflow::hydrate_row(
-                                        &next,
-                                        row,
-                                        &mut outcome_hydration,
-                                        None,
-                                    )?;
-                                    returned_rows.push(logical);
+                            |key, row| {
+                                if let Some(tracker) = replay_access_tracker.as_mut() {
+                                    tracker.record(table, key)?;
                                 }
-                                if keys.len() > limits.max_rows.get() {
-                                    break;
+                                if bound_write::bound_predicate_truth(
+                                    schema,
+                                    row,
+                                    predicate,
+                                    &bound.params,
+                                )? == Some(true)
+                                {
+                                    push_cloned_key_with_allocations(&mut keys, key, None)?;
+                                    if capture_mutation_rows {
+                                        let logical = overflow::hydrate_row(
+                                            &next,
+                                            row,
+                                            &mut outcome_hydration,
+                                            None,
+                                        )?;
+                                        returned_rows.push(logical);
+                                    }
+                                    if keys.len() > limits.max_rows.get() {
+                                        return Ok(false);
+                                    }
                                 }
-                            }
-                        }
+                                Ok(true)
+                            },
+                        )?;
                         if keys.len() > limits.max_rows.get() {
                             return Err(RelationalError::Admission(format!(
                                 "relational DELETE affects more than max_rows {}",
@@ -10452,7 +10867,10 @@ fn apply_transaction_inner_source(
                                 &key,
                                 checkpoint_allocations,
                             )?;
-                            if let Some(row) = segment.rows.remove(&key) {
+                            if let Some(row) = segment
+                                .rows
+                                .remove_with_allocations(&key, checkpoint_allocations)?
+                            {
                                 push_cascade_delete_with_allocations(
                                     &mut deleted_rows,
                                     table,
@@ -10602,12 +11020,10 @@ fn apply_transaction_inner_source(
                         key,
                         checkpoint_allocations,
                     )?;
-                    if let Some(context) = checkpoint_allocations {
-                        segment
-                            .rows
-                            .prepare_checkpoint_copy_for_key(key, &context.work)?;
-                    }
-                    if let Some(row) = segment.rows.remove(key) {
+                    if let Some(row) = segment
+                        .rows
+                        .remove_with_allocations(key, checkpoint_allocations)?
+                    {
                         push_cascade_delete_with_allocations(
                             &mut deleted_rows,
                             table,
@@ -10637,33 +11053,43 @@ fn apply_transaction_inner_source(
                 });
                 let mut keys = Vec::new();
                 let mut returned_rows = Vec::new();
-                for (key, row) in mutation_candidate_rows(
-                    &segment.rows,
+                visit_mutation_candidate_rows(
+                    segment,
                     schema,
                     predicate,
                     primary_key_lookup,
                     match_context.as_ref(),
-                )? {
-                    if let Some(tracker) = replay_access_tracker.as_mut() {
-                        tracker.record(table, key)?;
-                    }
-                    if predicate_truth(schema, row, predicate)? == Some(true) {
-                        push_cloned_key_with_allocations(&mut keys, key, match_context.as_ref())?;
-                        if capture_mutation_rows {
-                            let logical =
-                                overflow::hydrate_row(&next, row, &mut outcome_hydration, None)?;
-                            match &match_context {
-                                Some(context) => context
-                                    .push(&mut returned_rows, logical)
-                                    .map_err(RelationalError::from_admission)?,
-                                None => returned_rows.push(logical),
+                    |key, row| {
+                        if let Some(tracker) = replay_access_tracker.as_mut() {
+                            tracker.record(table, key)?;
+                        }
+                        if predicate_truth(schema, row, predicate)? == Some(true) {
+                            push_cloned_key_with_allocations(
+                                &mut keys,
+                                key,
+                                match_context.as_ref(),
+                            )?;
+                            if capture_mutation_rows {
+                                let logical = overflow::hydrate_row(
+                                    &next,
+                                    row,
+                                    &mut outcome_hydration,
+                                    None,
+                                )?;
+                                match &match_context {
+                                    Some(context) => context
+                                        .push(&mut returned_rows, logical)
+                                        .map_err(RelationalError::from_admission)?,
+                                    None => returned_rows.push(logical),
+                                }
+                            }
+                            if keys.len() > limits.max_rows.get() {
+                                return Ok(false);
                             }
                         }
-                        if keys.len() > limits.max_rows.get() {
-                            break;
-                        }
-                    }
-                }
+                        Ok(true)
+                    },
+                )?;
                 if keys.len() > limits.max_rows.get() {
                     return Err(RelationalError::Admission(format!(
                         "relational DELETE affects more than max_rows {}",
@@ -10733,12 +11159,10 @@ fn apply_transaction_inner_source(
                         &key,
                         checkpoint_allocations,
                     )?;
-                    if let Some(context) = checkpoint_allocations {
-                        segment
-                            .rows
-                            .prepare_checkpoint_copy_for_key(&key, &context.work)?;
-                    }
-                    if let Some(row) = segment.rows.remove(&key) {
+                    if let Some(row) = segment
+                        .rows
+                        .remove_with_allocations(&key, checkpoint_allocations)?
+                    {
                         push_cascade_delete_with_allocations(
                             &mut deleted_rows,
                             table,
@@ -12227,12 +12651,9 @@ fn apply_upsert(
                     .get_mut(table)
                     .ok_or_else(|| RelationalError::Schema(format!("unknown table {table}")))?;
                 let segment = mutable_segment_with_allocations(segment, checkpoint_allocations)?;
-                if let Some(context) = checkpoint_allocations {
-                    segment
-                        .rows
-                        .prepare_checkpoint_copy_for_key(&existing_primary_key, &context.work)?;
-                }
-                segment.rows.remove(&existing_primary_key);
+                segment
+                    .rows
+                    .remove_with_allocations(&existing_primary_key, checkpoint_allocations)?;
                 segment.rows.insert_with_allocations(
                     clone_key_with_allocations(&updated_primary_key, conflict_context.as_ref())?,
                     updated,
@@ -12920,62 +13341,67 @@ fn apply_update_small_source(
     let mut controlled_matched: Vec<(RelationalKey, &RelationalRow)> = Vec::new();
     let mut inline_matched = SmallUpdateEntries::Empty;
     let mut matched_count = 0usize;
-    macro_rules! collect_update_matches {
-        ($iter:expr, $truth:expr) => {
-            for (old_key, row) in $iter {
-                if let Some(tracker) = replay_access_tracker.as_deref_mut() {
-                    tracker.record(table, old_key)?;
-                }
-                if ($truth)(row)? != Some(true) {
-                    continue;
-                }
+    macro_rules! collect_match {
+        ($old_key:expr, $row:expr, $truth:expr) => {{
+            if let Some(tracker) = replay_access_tracker.as_deref_mut() {
+                tracker.record(table, $old_key)?;
+            }
+            if ($truth)($row)? != Some(true) {
+                Ok(true)
+            } else {
                 matched_count += 1;
                 if matched_count > limits.max_rows.get() {
-                    return Err(RelationalError::Admission(format!(
+                    Err(RelationalError::Admission(format!(
                         "relational UPDATE affects more than max_rows {}",
                         limits.max_rows
-                    )));
-                }
-                let matched_key = match &match_context {
-                    Some(context) => old_key.clone_with_allocations(context)?,
-                    None => old_key.clone(),
-                };
-                if let Some(context) = &match_context {
-                    context
-                        .push(&mut controlled_matched, (matched_key, row))
-                        .map_err(RelationalError::from_admission)?;
+                    )))
                 } else {
-                    inline_matched.push((matched_key, row));
+                    let matched_key = match &match_context {
+                        Some(context) => $old_key.clone_with_allocations(context)?,
+                        None => $old_key.clone(),
+                    };
+                    if let Some(context) = &match_context {
+                        context
+                            .push(&mut controlled_matched, (matched_key, $row))
+                            .map_err(RelationalError::from_admission)?;
+                    } else {
+                        inline_matched.push((matched_key, $row));
+                    }
+                    Ok(true)
                 }
             }
-        };
+        }};
     }
     match &source {
         UpdateSource::Write { predicate, .. } => {
-            let iter = mutation_candidate_rows(
-                &source_segment.rows,
+            visit_mutation_candidate_rows(
+                &source_segment,
                 &schema,
                 predicate,
                 primary_key_lookup,
                 match_context.as_ref(),
+                |old_key, row| {
+                    collect_match!(old_key, row, |r: &RelationalRow| {
+                        predicate_truth(&schema, r, predicate)
+                    })
+                },
             )?;
-            collect_update_matches!(iter, |row: &RelationalRow| {
-                predicate_truth(&schema, row, predicate)
-            });
         }
         UpdateSource::Bound {
             predicate, params, ..
         } => {
-            let iter = bound_mutation_candidate_rows(
-                &source_segment.rows,
+            visit_bound_mutation_candidate_rows(
+                &source_segment,
                 &schema,
                 predicate,
                 params,
                 primary_key_lookup,
+                |old_key, row| {
+                    collect_match!(old_key, row, |r: &RelationalRow| {
+                        bound_write::bound_predicate_truth(&schema, r, predicate, params)
+                    })
+                },
             )?;
-            collect_update_matches!(iter, |row: &RelationalRow| {
-                bound_write::bound_predicate_truth(&schema, row, predicate, params)
-            });
         }
     }
     if matched_count == 0 {
@@ -13144,12 +13570,9 @@ fn apply_update_small_source(
                 old_key,
                 checkpoint_allocations,
             )?;
-            if let Some(context) = checkpoint_allocations {
-                segment
-                    .rows
-                    .prepare_checkpoint_copy_for_key(old_key, &context.work)?;
-            }
-            segment.rows.remove(old_key);
+            segment
+                .rows
+                .remove_with_allocations(old_key, checkpoint_allocations)?;
         }
         for entry in updates.into_entries() {
             insert_changed_key_small_with_allocations(

@@ -23,23 +23,42 @@ pub(super) fn function<'a>(
     account: Option<&QueryMemoryAccount>,
     work: &ListWork,
 ) -> Result<ProjectedValue<'a>> {
-    let mut values = Vec::with_capacity(arguments.len());
-    for argument in arguments {
-        let value = evaluate(argument)?;
-        if value.as_ref() == &Value::Null {
-            return Ok(ProjectedValue::scalar(Value::Null));
+    let result = if arguments.len() <= 4 {
+        let mut values: [Option<ProjectedValue<'_>>; 4] = [const { None }; 4];
+        for (slot, argument) in values.iter_mut().zip(arguments) {
+            let value = evaluate(argument)?;
+            if value.as_ref() == &Value::Null {
+                return Ok(ProjectedValue::scalar(Value::Null));
+            }
+            *slot = Some(value);
         }
-        values.push(value);
-    }
-    // Arguments are scalars, strings or small maps; map results (e.g.
-    // `date.bounds`/`datetime.bounds`) and boxed durations are charged below.
-    let owned = values
-        .into_iter()
-        .map(ProjectedValue::into_owned)
-        .collect::<Vec<_>>();
-    let result =
-        hawdb_core::temporal::evaluate(function, &owned, hawdb_core::temporal::statement_now())
-            .map_err(HawDBError::from_execution_error)?;
+        let mut refs: [&Value; 4] = [&Value::Null; 4];
+        for (slot, value) in refs.iter_mut().zip(values.iter()).take(arguments.len()) {
+            *slot = value
+                .as_ref()
+                .expect("evaluated temporal argument")
+                .as_ref();
+        }
+        hawdb_core::temporal::evaluate_refs(
+            function,
+            &refs[..arguments.len()],
+            hawdb_core::temporal::statement_now(),
+        )
+        .map_err(HawDBError::from_execution_error)?
+    } else {
+        let mut values = Vec::with_capacity(arguments.len());
+        for argument in arguments {
+            let value = evaluate(argument)?;
+            if value.as_ref() == &Value::Null {
+                return Ok(ProjectedValue::scalar(Value::Null));
+            }
+            values.push(value);
+        }
+        let refs: Vec<&Value> = values.iter().map(ProjectedValue::as_ref).collect();
+        hawdb_core::temporal::evaluate_refs(function, &refs, hawdb_core::temporal::statement_now())
+            .map_err(HawDBError::from_execution_error)?
+    };
+    // Map results (e.g. `date.bounds`/`datetime.bounds`) are charged below.
     match result {
         Value::Map(map) => charge_map(map, account, work),
         other => Ok(ProjectedValue::scalar(other)),
@@ -120,4 +139,144 @@ pub(super) fn map_literal<'a>(
         map.insert(key.clone(), evaluate(value)?.into_owned());
     }
     charge_map(map, account, work)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{QueryMemoryClass, QueryMemoryLedger};
+    use hawdb_core::{TemporalFunction, TemporalKind};
+    use std::num::NonZeroUsize;
+
+    #[test]
+    fn temporal_function_borrows_arguments_without_cloning_and_preserves_null_and_errors() {
+        let catalog = Catalog::default();
+        let row = Binding::values(BTreeMap::from([
+            ("d".to_string(), Value::String("2026-06-15".to_string())),
+            (
+                "d_val".to_string(),
+                hawdb_core::temporal::parse_date("2026-06-15")
+                    .map(Value::Date)
+                    .expect("valid date"),
+            ),
+            (
+                "dt".to_string(),
+                Value::String("2026-06-15T12:30:45Z".to_string()),
+            ),
+            ("dur".to_string(), Value::String("P1DT2H".to_string())),
+            ("unit".to_string(), Value::String("month".to_string())),
+            ("missing".to_string(), Value::Null),
+        ]));
+        let ledger = QueryMemoryLedger::new(NonZeroUsize::new(4096).unwrap());
+        let account = ledger.account(
+            QueryMemoryClass::PipelineBatch,
+            "temporal",
+            NonZeroUsize::new(4096).unwrap(),
+        );
+        let eval_expr = |func: TemporalFunction, args: Vec<ProjectionExpression>| {
+            let expr = ProjectionExpression::TemporalFunction {
+                function: func,
+                arguments: args,
+            };
+            let work = ListWork::default();
+            let result = evaluate_scoped(&expr, &catalog, &row, None, Some(&account), &work, None)
+                .map(ProjectedValue::into_owned);
+            assert_eq!(ledger.snapshot().used_bytes, 0);
+            result
+        };
+        let col = |name: &str| ProjectionExpression::Column(name.to_string());
+
+        let date_val = eval_expr(
+            TemporalFunction::Construct(TemporalKind::Date),
+            vec![col("d")],
+        )
+        .expect("date() must succeed");
+        assert!(matches!(date_val, Value::Date(_)));
+
+        let dt_val = eval_expr(
+            TemporalFunction::Construct(TemporalKind::DateTime),
+            vec![col("dt")],
+        )
+        .expect("datetime() must succeed");
+        assert!(matches!(dt_val, Value::DateTime(_)));
+
+        let dur_val = eval_expr(TemporalFunction::Duration, vec![col("dur")])
+            .expect("duration() must succeed");
+        assert!(matches!(dur_val, Value::Duration(_)));
+
+        let trunc_val = eval_expr(
+            TemporalFunction::Truncate(TemporalKind::Date),
+            vec![col("unit"), col("d_val")],
+        )
+        .expect("date.truncate() must succeed");
+        assert_eq!(
+            trunc_val,
+            eval_expr(
+                TemporalFunction::Construct(TemporalKind::Date),
+                vec![ProjectionExpression::Literal(Value::String(
+                    "2026-06-01".to_string()
+                ))],
+            )
+            .expect("literal date() must succeed")
+        );
+
+        // NULL short-circuit precedes subsequent invalid arguments.
+        let null_short = eval_expr(
+            TemporalFunction::Truncate(TemporalKind::Date),
+            vec![col("missing"), col("dur")],
+        )
+        .expect("NULL first arg must short-circuit");
+        assert_eq!(null_short, Value::Null);
+
+        // Map return value (`date.bounds`) stays charged and releases to 0.
+        let bounds_expr = ProjectionExpression::TemporalFunction {
+            function: TemporalFunction::DateBounds,
+            arguments: vec![col("d")],
+        };
+        let projected = evaluate_scoped(
+            &bounds_expr,
+            &catalog,
+            &row,
+            None,
+            Some(&account),
+            &ListWork::default(),
+            None,
+        )
+        .expect("date.bounds() must succeed");
+        assert!(matches!(projected.as_ref(), Value::Map(_)));
+        assert!(ledger.snapshot().used_bytes > 0);
+        drop(projected);
+        assert_eq!(ledger.snapshot().used_bytes, 0);
+
+        // > 4 args exercises the Vec fallback and preserves exact arity error text.
+        let arity_err = eval_expr(
+            TemporalFunction::Construct(TemporalKind::Date),
+            vec![col("d"), col("d"), col("d"), col("d"), col("d")],
+        )
+        .expect_err("5 args must fail with arity error")
+        .to_string();
+        assert!(
+            arity_err.contains("expects 0 or 1 argument(s), got 5"),
+            "{arity_err}"
+        );
+
+        // evaluate_refs matches evaluate for owned inputs.
+        let owned_args = vec![Value::String("month".to_string()), date_val];
+        let now = hawdb_core::temporal::statement_now();
+        let ref_args = [&owned_args[0], &owned_args[1]];
+        assert_eq!(
+            hawdb_core::temporal::evaluate_refs(
+                TemporalFunction::Truncate(TemporalKind::Date),
+                &ref_args,
+                now
+            )
+            .unwrap(),
+            hawdb_core::temporal::evaluate(
+                TemporalFunction::Truncate(TemporalKind::Date),
+                &owned_args,
+                now
+            )
+            .unwrap()
+        );
+    }
 }

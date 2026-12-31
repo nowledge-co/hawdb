@@ -297,17 +297,18 @@ pub use out_of_core::{
     PreparedSearchPublication, ScheduledSearchOutOfCoreSegmentCompactionReport,
     SearchAdmittedConsumerDocuments, SearchBaselineComparisonLimits,
     SearchBaselineComparisonReport, SearchBodyReadOptions, SearchComparedConsumerDocuments,
-    SearchContentVerificationReport, SearchGenerationAdmission, SearchMatchedBaseline,
-    SearchMetadataInspection, SearchMetadataInspectionLimits, SearchMetadataInspectionReport,
-    SearchMutationInspectionInput, SearchMutationInspectionStep, SearchMutationSortStep,
-    SearchMutationSortStepLimits, SearchMutationSortStepUsage, SearchOutOfCoreBaselineComparison,
-    SearchOutOfCoreCandidate, SearchOutOfCoreConfig, SearchOutOfCoreDeltaComparison,
-    SearchOutOfCoreDeltaOverlay, SearchOutOfCoreDocumentLookup, SearchOutOfCoreExecutionContext,
-    SearchOutOfCoreGenerationBuildOptions, SearchOutOfCoreGenerationBuildReport,
-    SearchOutOfCoreGenerationUpdate, SearchOutOfCoreGenerationWriter,
-    SearchOutOfCoreHydrationOutput, SearchOutOfCoreMetrics, SearchOutOfCoreMutationWriter,
-    SearchOutOfCoreOutput, SearchOutOfCorePreparedGeneration, SearchOutOfCorePreparedUpdate,
-    SearchOutOfCoreReader, SearchOutOfCoreRefreshReport, SearchOutOfCoreSegmentCompaction,
+    SearchContentVerificationReport, SearchDocumentMetadata, SearchGenerationAdmission,
+    SearchMatchedBaseline, SearchMetadataInspection, SearchMetadataInspectionLimits,
+    SearchMetadataInspectionReport, SearchMutationInspectionInput, SearchMutationInspectionStep,
+    SearchMutationSortStep, SearchMutationSortStepLimits, SearchMutationSortStepUsage,
+    SearchOutOfCoreBaselineComparison, SearchOutOfCoreCandidate, SearchOutOfCoreConfig,
+    SearchOutOfCoreDeltaComparison, SearchOutOfCoreDeltaOverlay, SearchOutOfCoreDocumentLookup,
+    SearchOutOfCoreExecutionContext, SearchOutOfCoreGenerationBuildOptions,
+    SearchOutOfCoreGenerationBuildReport, SearchOutOfCoreGenerationUpdate,
+    SearchOutOfCoreGenerationWriter, SearchOutOfCoreHydrationOutput, SearchOutOfCoreMetadataLookup,
+    SearchOutOfCoreMetrics, SearchOutOfCoreMutationWriter, SearchOutOfCoreOutput,
+    SearchOutOfCorePreparedGeneration, SearchOutOfCorePreparedUpdate, SearchOutOfCoreReader,
+    SearchOutOfCoreRefreshReport, SearchOutOfCoreSegmentCompaction,
     SearchOutOfCoreSegmentCompactionPolicy, SearchOutOfCoreSegmentCompactionReport,
     SearchOutOfCoreSegmentCompactionStopReason, SearchOutOfCoreStorageFormat,
     SearchOutOfCoreUnorderedMutationWriter, SearchOutOfCoreUnorderedReplacementWriter,
@@ -2240,6 +2241,7 @@ impl SearchIndex {
         }
         self.lexical_config.max_term_bytes = policy.max_term_bytes();
         self.lexical_config.oversized_term_policy = policy.oversized_term_policy();
+        self.documents.bump_state_id();
         self.sync_lexical_projection_query_config();
         Ok(())
     }
@@ -2264,6 +2266,7 @@ impl SearchIndex {
     pub fn with_analyzer_lexicon(mut self, analyzer_lexicon: SearchAnalyzerLexicon) -> Self {
         let _consumer_mutation = self.mark_untracked_consumer_mutation();
         self.analyzer_lexicon = Arc::new(analyzer_lexicon);
+        self.documents.bump_state_id();
         self.invalidate_lexical_projection();
         self
     }
@@ -2271,6 +2274,7 @@ impl SearchIndex {
     pub fn set_analyzer_lexicon(&mut self, analyzer_lexicon: SearchAnalyzerLexicon) {
         let _consumer_mutation = self.mark_untracked_consumer_mutation();
         self.analyzer_lexicon = Arc::new(analyzer_lexicon);
+        self.documents.bump_state_id();
         self.invalidate_lexical_projection();
     }
 
@@ -7086,7 +7090,7 @@ fn bounded_positive_vector_top(
     Some(top)
 }
 
-fn search_empty_reason_codes(
+pub(crate) fn search_empty_reason_codes(
     returned_empty: bool,
     document_count: usize,
     filtered_document_count: usize,
@@ -7108,12 +7112,12 @@ fn search_empty_reason_codes(
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct SearchPageWindow {
-    offset: usize,
-    limit: usize,
+pub(crate) struct SearchPageWindow {
+    pub(crate) offset: usize,
+    pub(crate) limit: usize,
 }
 
-fn search_empty_reasons(
+pub(crate) fn search_empty_reasons(
     returned_empty: bool,
     document_count: usize,
     filtered_document_count: usize,

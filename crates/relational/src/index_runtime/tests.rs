@@ -687,7 +687,7 @@ fn exhausted_query_budget_falls_back_only_for_non_authoritative_modes() {
                     _ => backend.file_bytes_read = runtime.limits.max_file_bytes + 1,
                 }
                 usage.backend = RelationalIndexReadViewBackendReport::Base(backend);
-                let admitted = runtime.context.read_context.admit_reported_usage(&usage);
+                let admitted = runtime.context.read_context().admit_reported_usage(&usage);
                 assert_eq!(admitted.is_ok(), resource != 3);
                 let mut calls = 0;
                 let result = visit(&runtime, &fixture.state, kind, |_, _| {
@@ -1152,7 +1152,7 @@ fn record_identity_report(
 ) -> Result<()> {
     runtime
         .context
-        .read_context
+        .read_context()
         .admit_reported_usage(report)
         .unwrap();
     runtime.record_admitted_success(TABLE, INDEX, report, purpose)

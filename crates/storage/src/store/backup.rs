@@ -979,38 +979,77 @@ fn validate_backup_relational_roots(
     }
     row.validate_overflow_root(&overflow)
         .map_err(HawDBError::from_storage_error)?;
-    for (name, metadata) in [
-        (
-            hawdb_storage::relational::relational_row_page_artifact_file(row_binding.generation),
-            row.manifest().page_artifact,
-        ),
-        (
-            hawdb_storage::relational::relational_row_page_root_descriptor_file(
-                row_binding.generation,
-            ),
-            row.manifest().root_descriptor_artifact,
-        ),
-        (
-            hawdb_storage::relational::relational_row_page_root_key_file(row_binding.generation),
-            row.manifest().root_key_artifact,
-        ),
-    ] {
-        let file = require(&name)?;
-        if file.encoded_len != metadata.encoded_len
-            || file.encoded_checksum != u64::from(metadata.encoded_crc32c)
-            || file.sha256 != metadata.encoded_sha256
-        {
-            return Err(HawDBError::Storage(format!(
-                "backup relational row-page artifact does not match its generation manifest: {name}"
-            )));
-        }
-    }
     let mut expected_row_files = BTreeSet::from([
         row_manifest_name,
-        hawdb_storage::relational::relational_row_page_root_descriptor_file(row_binding.generation),
-        hawdb_storage::relational::relational_row_page_root_key_file(row_binding.generation),
         hawdb_storage::relational::relational_row_page_artifact_file(row_binding.generation),
     ]);
+    if row.manifest().format_version == 6 {
+        let dir_meta = row.manifest().root_descriptor_artifact;
+        if dir_meta.encoded_len > 0 {
+            let name = hawdb_storage::relational::relational_row_page_dir_blocks_file(
+                row_binding.generation,
+            );
+            let file = require(&name)?;
+            if file.encoded_len != dir_meta.encoded_len
+                || file.encoded_checksum != u64::from(dir_meta.encoded_crc32c)
+                || file.sha256 != dir_meta.encoded_sha256
+            {
+                return Err(HawDBError::Storage(format!(
+                    "backup relational row-page directory artifact does not match its generation manifest: {name}"
+                )));
+            }
+        }
+        for entry in &row.manifest().dir_generations {
+            let name =
+                hawdb_storage::relational::relational_row_page_dir_blocks_file(entry.generation);
+            let file = require(&name)?;
+            if file.encoded_len != entry.allocated_bytes {
+                return Err(HawDBError::Storage(format!(
+                    "backup relational row-page directory block file length mismatch: {name} (expected {}, got {})",
+                    entry.allocated_bytes, file.encoded_len
+                )));
+            }
+            expected_row_files.insert(name);
+        }
+    } else {
+        for (name, metadata) in [
+            (
+                hawdb_storage::relational::relational_row_page_root_descriptor_file(
+                    row_binding.generation,
+                ),
+                row.manifest().root_descriptor_artifact,
+            ),
+            (
+                hawdb_storage::relational::relational_row_page_root_key_file(
+                    row_binding.generation,
+                ),
+                row.manifest().root_key_artifact,
+            ),
+        ] {
+            let file = require(&name)?;
+            if file.encoded_len != metadata.encoded_len
+                || file.encoded_checksum != u64::from(metadata.encoded_crc32c)
+                || file.sha256 != metadata.encoded_sha256
+            {
+                return Err(HawDBError::Storage(format!(
+                    "backup relational row-page artifact does not match its generation manifest: {name}"
+                )));
+            }
+            expected_row_files.insert(name);
+        }
+    }
+    let page_meta = row.manifest().page_artifact;
+    let page_name =
+        hawdb_storage::relational::relational_row_page_artifact_file(row_binding.generation);
+    let page_file = require(&page_name)?;
+    if page_file.encoded_len != page_meta.encoded_len
+        || page_file.encoded_checksum != u64::from(page_meta.encoded_crc32c)
+        || page_file.sha256 != page_meta.encoded_sha256
+    {
+        return Err(HawDBError::Storage(format!(
+            "backup relational row-page artifact does not match its generation manifest: {page_name}"
+        )));
+    }
     let tables = row
         .manifest()
         .tables

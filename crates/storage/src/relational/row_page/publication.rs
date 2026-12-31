@@ -33,6 +33,10 @@ mod root;
 #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
 pub(crate) use bulk::{BulkTableRootInput, StreamingRowPageBulkWriter};
 pub use compaction::RelationalRowPageRewriteConfig;
+pub use hawdb_storage_codec::row_page_dir::{
+    RowPageDirBlockRef, RowPageDirTableRoot, DEFAULT_ROW_PAGE_DIR_INTERIOR_FANOUT,
+    DEFAULT_ROW_PAGE_DIR_LEAF_FANOUT,
+};
 pub(crate) use publisher::acquire_publication_lock;
 pub use publisher::RelationalRowPagePublisher;
 pub use reader::RelationalRowPageRootReader;
@@ -64,6 +68,10 @@ pub fn relational_row_page_root_descriptor_file(generation: u64) -> String {
 
 pub fn relational_row_page_root_key_file(generation: u64) -> String {
     format!("relational-row-root-{generation}.keys.hawdb")
+}
+
+pub fn relational_row_page_dir_blocks_file(generation: u64) -> String {
+    format!("relational-row-dir-{generation}.blocks.hawdb")
 }
 
 pub fn relational_row_page_manifest_generation_file(generation: u64) -> String {
@@ -182,6 +190,14 @@ pub struct RelationalRowPageTableRoot {
     pub page_count: u64,
     pub lower_bound: Vec<u8>,
     pub upper_bound: Vec<u8>,
+    /// Populated only for `SKRPGM06` chunked-directory manifests when `page_count > 0`.
+    pub dir_root: Option<RowPageDirTableRoot>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RelationalRowPageDirGeneration {
+    pub generation: u64,
+    pub allocated_bytes: u64,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -197,6 +213,7 @@ pub struct RelationalRowPagePhysicalGeneration {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RelationalRowPageRootManifest {
+    pub format_version: u16,
     pub generation: u64,
     pub source_commit_epoch: u64,
     pub previous_generation: Option<u64>,
@@ -216,6 +233,8 @@ pub struct RelationalRowPageRootManifest {
     /// Sorted occupancy for physical files referenced by this root, excluding
     /// historical files retained only by older readers or checkpoints.
     pub physical_generations: Vec<RelationalRowPagePhysicalGeneration>,
+    /// Sorted directory-block files referenced by `SKRPGM06` tables (empty for `SKRPGM02..=05`).
+    pub dir_generations: Vec<RelationalRowPageDirGeneration>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

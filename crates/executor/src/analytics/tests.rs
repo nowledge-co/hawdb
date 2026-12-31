@@ -433,6 +433,7 @@ fn storage_scan_failure_and_early_stop_preserve_adapter_control() {
         &fixture,
         None,
         None,
+        None,
         QueryMemoryLedger::new(nz(1024 * 1024)).account(
             QueryMemoryClass::BlockingState,
             "projection source test",
@@ -865,6 +866,7 @@ fn assert_empty_projection_offsets_root(unknown_label: bool, algorithm: GraphAlg
         &fixture,
         None,
         Some(&no_properties),
+        Some(&no_properties),
         account.clone(),
         Some(std::cell::RefCell::new(
             OperatorMemoryTracker::with_account(nz(1024 * 1024), account),
@@ -890,7 +892,7 @@ fn assert_empty_projection_offsets_root(unknown_label: bool, algorithm: GraphAlg
     .unwrap();
     assert_eq!(graph.csr_offsets(), &[0]);
     assert_eq!(graph.memory_estimate().estimated_bytes, footprint);
-    assert_eq!(source.4.as_ref().unwrap().borrow().used_bytes, footprint);
+    assert_eq!(source.5.as_ref().unwrap().borrow().used_bytes, footprint);
     assert_eq!(ledger.snapshot().used_bytes, footprint);
     drop(graph);
     drop(source);
@@ -919,4 +921,34 @@ fn empty_unknown_label_louvain_offsets_obey_root() {
 #[test]
 fn empty_unknown_type_louvain_offsets_obey_root() {
     assert_empty_projection_offsets_root(false, GraphAlgorithmKind::Louvain);
+}
+
+#[test]
+fn collect_projected_relationship_properties_tracks_nested_predicates() {
+    use hawdb_storage_contracts::projection::ProjectedRelationshipPredicate as P;
+    let empty = BTreeMap::new();
+    assert!(collect_projected_relationship_properties(&empty).is_empty());
+
+    let predicates = BTreeMap::from([(
+        "KNOWS".to_string(),
+        P::And(vec![
+            P::Gte {
+                property: "w".into(),
+                value: Value::Int(2),
+            },
+            P::Or(vec![
+                P::IsNull {
+                    property: "since".into(),
+                },
+                P::Eq {
+                    property: "tag".into(),
+                    value: Value::String("core".into()),
+                },
+            ]),
+        ]),
+    )]);
+    assert_eq!(
+        collect_projected_relationship_properties(&predicates),
+        BTreeSet::from(["since".into(), "tag".into(), "w".into()])
+    );
 }

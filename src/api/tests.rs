@@ -53,6 +53,7 @@ mod anchored_match;
 mod augmentation_jobs_interrupt;
 mod augmentation_jobs_lifecycle;
 mod augmentation_jobs_reads;
+mod authoritative_transaction_index_budget;
 #[cfg(feature = "nowledge-integration")]
 mod background_maintenance;
 mod block_checkpoint;
@@ -239,6 +240,7 @@ mod search_projection_rebuild_facade;
 mod search_projection_schema_states;
 mod set_expressions;
 mod set_mutations;
+mod shared_eligibility;
 mod shortest_paths;
 mod simple_case_dispatch;
 mod skill_lifecycle;

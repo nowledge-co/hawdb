@@ -151,17 +151,43 @@ fn wide_limits() -> RelationalQueryLimits {
 
 #[test]
 fn hash_buckets_preserve_full_key_equality_across_collisions_and_growth() {
-    use super::{GroupEntry, InMemoryHashAggregate};
+    use super::InMemoryHashAggregate;
     use hawdb_executor::QueryMemoryLedger;
 
     let memory = ExecutionMemoryConfig::default();
     let ledger = QueryMemoryLedger::new(memory.query_memory_bytes);
-    let mut aggregate = InMemoryHashAggregate::new(&memory, &ledger);
-    let mut keys = vec![
+    // Test 1-column keys (NULL, empty text, int 0) and cross-arity rejection.
+    let mut single = InMemoryHashAggregate::new(1, &[], &memory, &ledger);
+    let single_keys = [
         vec![RelationalValue::Null],
-        vec![RelationalValue::Null, RelationalValue::Null],
         vec![RelationalValue::Text(String::new())],
         vec![RelationalValue::BigInt(0)],
+    ];
+    for (index, key) in single_keys.iter().enumerate() {
+        let refs = key.iter().collect::<Vec<_>>();
+        assert_eq!(single.find_entry(u64::MAX, &refs), None);
+        let slot = single.key_arena.push_group(key.iter().cloned());
+        assert_eq!(slot, index);
+        single.entries.push(None);
+        single.insert_bucket(u64::MAX, slot);
+    }
+    for (index, key) in single_keys.iter().enumerate() {
+        let refs = key.iter().collect::<Vec<_>>();
+        assert_eq!(single.find_entry(u64::MAX, &refs), Some(index));
+    }
+    assert_eq!(
+        single.find_entry(u64::MAX, &[&RelationalValue::Null, &RelationalValue::Null]),
+        None
+    );
+
+    // Test 2-column keys across complete hash collisions and growth.
+    let mut aggregate = InMemoryHashAggregate::new(2, &[], &memory, &ledger);
+    let mut keys = vec![
+        vec![RelationalValue::Null, RelationalValue::Null],
+        vec![
+            RelationalValue::Text(String::new()),
+            RelationalValue::BigInt(0),
+        ],
     ];
     keys.extend((0..256).map(|index| {
         vec![
@@ -181,11 +207,10 @@ fn hash_buckets_preserve_full_key_equality_across_collisions_and_growth() {
     for (index, key) in keys.iter().enumerate() {
         let refs = key.iter().collect::<Vec<_>>();
         assert_eq!(aggregate.find_entry(hash_for(index), &refs), None);
-        aggregate.entries.push(GroupEntry {
-            key: key.clone(),
-            state: Ok(Vec::new()),
-        });
-        aggregate.insert_bucket(hash_for(index), index);
+        let slot = aggregate.key_arena.push_group(key.iter().cloned());
+        assert_eq!(slot, index);
+        aggregate.entries.push(None);
+        aggregate.insert_bucket(hash_for(index), slot);
     }
     for (index, key) in keys.iter().enumerate() {
         let refs = key.iter().collect::<Vec<_>>();
@@ -599,5 +624,147 @@ fn in_memory_hash_aggregate_matches_spill_limit_offset_having_error_boundaries()
         assert_eq!(fast_err.to_string(), spill_err.to_string(), "{sql}");
     }
 
+    let _ = std::fs::remove_dir_all(&spill_dir);
+}
+
+#[test]
+fn wide_composite_key_33rd_group_charges_new_slab_and_spills_under_tight_budget() {
+    let build_state = |groups: i64| {
+        let mut columns = vec![RelationalColumnSchema {
+            name: "id".to_string(),
+            scalar_type: RelationalScalarType::BigInt,
+            nullable: false,
+            default: None,
+        }];
+        for idx in 0..8 {
+            columns.push(RelationalColumnSchema {
+                name: format!("k{idx}"),
+                scalar_type: RelationalScalarType::BigInt,
+                nullable: false,
+                default: None,
+            });
+        }
+        columns.push(RelationalColumnSchema {
+            name: "v".to_string(),
+            scalar_type: RelationalScalarType::BigInt,
+            nullable: false,
+            default: None,
+        });
+        let schema = RelationalTableSchema {
+            materialized_view: None,
+            name: "wide_groups".to_string(),
+            columns,
+            primary_key: vec!["id".to_string()],
+            unique_constraints: Vec::new(),
+            foreign_keys: Vec::new(),
+            indexes: Vec::new(),
+        };
+        let mut rows = Vec::with_capacity(usize::try_from(groups).expect("non-negative groups"));
+        for g in 0..groups {
+            let mut values = vec![RelationalValue::BigInt(g)];
+            for idx in 0..8_i64 {
+                values.push(RelationalValue::BigInt(g * 10 + idx));
+            }
+            values.push(RelationalValue::BigInt(g + 1));
+            rows.push(RelationalRow::new(values));
+        }
+        let writes = vec![
+            RelationalWrite::CreateTable(schema),
+            RelationalWrite::Insert {
+                table: "wide_groups".to_string(),
+                rows,
+                mode: RelationalInsertMode::Error,
+            },
+        ];
+        RelationalState::default()
+            .stage_transaction(
+                RelationalTransaction { writes },
+                RelationalMutationLimits::default(),
+                RelationalOverflowConfig::default(),
+            )
+            .expect("stage wide_groups")
+    };
+
+    let sql = "SELECT k0, k1, k2, k3, k4, k5, k6, k7, SUM(v) AS total \
+               FROM wide_groups GROUP BY k0, k1, k2, k3, k4, k5, k6, k7";
+    let wide_cfg = ExecutionMemoryConfig::default();
+    let run = |state: &RelationalState, memory: &ExecutionMemoryConfig| {
+        execute_relational_query_sql_with_runtime(
+            sql,
+            &[],
+            state,
+            RelationalQueryReadModes::new(
+                RelationalIndexReadMode::Materialized,
+                RelationalRowReadMode::CanonicalMemory,
+            ),
+            wide_limits(),
+            memory,
+            None,
+        )
+        .expect("execute wide composite group by")
+    };
+    let agg_peak = |out: &crate::query::RelationalQueryOutput| {
+        out.blocking_operator_memory_reports
+            .iter()
+            .find(|r| r.operator == "RelationalAggregateExec")
+            .expect("RelationalAggregateExec report")
+            .peak_tracked_bytes
+    };
+
+    let state32 = build_state(32);
+    let state33 = build_state(33);
+    let state34 = build_state(34);
+    let out32 = run(&state32, &wide_cfg);
+    let out33 = run(&state33, &wide_cfg);
+    let out34 = run(&state34, &wide_cfg);
+    let peak32 = agg_peak(&out32);
+    let peak33 = agg_peak(&out33);
+    let peak34 = agg_peak(&out34);
+
+    // Group 33 starts chunk 6 (capacity 32 groups): peak must jump by at least
+    // 32 * 8 * size_of::<RelationalValue>() for the wide composite key slab.
+    let key_stride_bytes = 8 * std::mem::size_of::<RelationalValue>();
+    let expected_key_slab = 32 * key_stride_bytes;
+    assert!(
+        peak33.saturating_sub(peak32) >= expected_key_slab,
+        "33rd group must charge the full 32-slot wide key slab: peak32={peak32}, peak33={peak33}, expected_key_slab={expected_key_slab}"
+    );
+    // Group 34 fills an already-charged slot in chunk 6 and must not double-charge
+    // the 32-slot slab (nor re-charge the 8-column RelationalValue stride).
+    let delta34 = peak34.saturating_sub(peak33);
+    assert!(
+        delta34 < expected_key_slab / 4,
+        "34th group must not re-charge slab backing storage: delta34={delta34}, expected_key_slab={expected_key_slab}"
+    );
+
+    // Tight budget where 33 logical groups fit (peak32 + 1 logical group) but
+    // the newly allocated 32-slot slab at group 33 does not -> must spill to SortExec.
+    let tight_budget = peak32 + delta34 + key_stride_bytes + 256;
+    assert!(
+        tight_budget < peak33,
+        "tight budget ({tight_budget}) must lie between 33 logical groups and peak33 ({peak33})"
+    );
+    let spill_dir =
+        std::env::temp_dir().join(format!("hawdb-hash-agg-slab-budget-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&spill_dir);
+    let tight_cfg = ExecutionMemoryConfig {
+        blocking_operator_bytes: NonZeroUsize::new(tight_budget).unwrap(),
+        max_spill_bytes: NonZeroU64::new(4 * 1024 * 1024).unwrap(),
+        max_spill_runs: NonZeroUsize::new(64).unwrap(),
+        max_total_spill_bytes: NonZeroU64::new(8 * 1024 * 1024).unwrap(),
+        max_total_spill_runs: NonZeroUsize::new(128).unwrap(),
+        min_spill_free_bytes: NonZeroU64::new(1).unwrap(),
+        spill_directory: spill_dir.clone(),
+        ..ExecutionMemoryConfig::default()
+    };
+    let spilled33 = run(&state33, &tight_cfg);
+    assert!(
+        spilled33
+            .blocking_operator_memory_reports
+            .iter()
+            .any(|report| report.operator == "SortExec"),
+        "expected tight budget at 33rd group slab jump to fall back to SortExec"
+    );
+    assert_eq!(spilled33.rows.as_slice(), out33.rows.as_slice());
     let _ = std::fs::remove_dir_all(&spill_dir);
 }

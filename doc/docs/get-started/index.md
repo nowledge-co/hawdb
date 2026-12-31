@@ -58,8 +58,7 @@ db.query_sql(
     "CREATE TABLE events (
         stream_id TEXT NOT NULL,
         sequence BIGINT NOT NULL,
-        payload BYTEA NOT NULL,
-        PRIMARY KEY (stream_id, sequence)
+        payload BYTEA NOT NULL
     ) WITH (
         storage_mode = 'strict_append',
         partition_key = 'stream_id',

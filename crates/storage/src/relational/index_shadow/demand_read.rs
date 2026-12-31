@@ -83,19 +83,70 @@ pub(crate) trait IndexReadObserver {
     fn file_budget(&self, requested: usize) -> Result<usize, RelationalIndexShadowError>;
 }
 
+/// Budget boundary scope that refused an authoritative index read charge.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum IndexReadBudgetScope {
+    Statement,
+    Transaction,
+}
+
+impl IndexReadBudgetScope {
+    pub(crate) const fn as_str(self) -> &'static str {
+        match self {
+            Self::Statement => "statement",
+            Self::Transaction => "transaction",
+        }
+    }
+}
+
+/// Specific accounting dimension exhausted during an authoritative index read.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum IndexReadBudgetDimension {
+    Pages,
+    Rows,
+    LogicalBytes,
+    FileBytes,
+}
+
+impl IndexReadBudgetDimension {
+    pub(crate) const fn as_str(self) -> &'static str {
+        match self {
+            Self::Pages => "pages",
+            Self::Rows => "rows",
+            Self::LogicalBytes => "logical_bytes",
+            Self::FileBytes => "file_bytes",
+        }
+    }
+}
+
+/// Structured context for an authoritative index read budget refusal.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct IndexReadBudgetExhausted {
+    pub scope: IndexReadBudgetScope,
+    pub dimension: IndexReadBudgetDimension,
+    pub requested: usize,
+    pub used: usize,
+    pub limit: usize,
+}
+
 /// Only owner-budget preflight can certify refusal before an operation begins.
 /// Closed owners, cancellation and accounting failures retain their own cause.
 pub(crate) enum IndexReadPreflightError {
-    Budget,
+    Budget(IndexReadBudgetExhausted),
     Failed(RelationalIndexShadowError),
 }
 
 impl IndexReadPreflightError {
     pub(crate) fn into_error(self) -> RelationalIndexShadowError {
         match self {
-            Self::Budget => RelationalIndexShadowError::Admission(
-                "authoritative relational index reader exceeded its transaction budget".to_string(),
-            ),
+            Self::Budget(exhausted) => RelationalIndexShadowError::Admission(format!(
+                "authoritative relational index {} {} budget exhausted (requested={}, used={}, limit={})",
+                exhausted.scope.as_str(),
+                exhausted.dimension.as_str(),
+                exhausted.requested,
+                exhausted.used,
+                exhausted.limit,
+            )),
             Self::Failed(error) => error,
         }
     }
@@ -163,7 +214,25 @@ impl<'a> IndexReadAdmission<'a> {
     ) -> Result<(), RelationalIndexShadowError> {
         self.set_budget_refusal(false);
         self.check_charge(charge).map_err(|error| {
-            self.set_budget_refusal(matches!(error, IndexReadPreflightError::Budget));
+            self.set_budget_refusal(matches!(error, IndexReadPreflightError::Budget(_)));
+            error.into_error()
+        })
+    }
+
+    /// Check true owner ledgers right before emitting a local traversal limit
+    /// error (even when `charge_rows` is suppressed for merge de-duplication)
+    /// so callers receive the owning scope (`statement` vs `transaction`) and
+    /// exact dimension/usage counts.
+    pub(crate) fn preflight_owner_budget(
+        self,
+        charge: IndexReadCharge,
+    ) -> Result<(), RelationalIndexShadowError> {
+        let Some(observer) = self.observer else {
+            return Ok(());
+        };
+        observer.set_budget_refusal(false);
+        observer.check_charge(charge).map_err(|error| {
+            observer.set_budget_refusal(matches!(error, IndexReadPreflightError::Budget(_)));
             error.into_error()
         })
     }
@@ -1064,6 +1133,8 @@ impl<'a> ReadContext<'a> {
         visit: &mut impl FnMut(&super::RelationalKey) -> bool,
     ) -> Result<bool, RelationalIndexShadowError> {
         if self.report.rows_visited >= self.limits.max_rows.get() {
+            self.read_admission
+                .preflight_owner_budget(IndexReadCharge::Row)?;
             return Err(self.admission(format!(
                 "index lookup exceeds row limit {}",
                 self.limits.max_rows

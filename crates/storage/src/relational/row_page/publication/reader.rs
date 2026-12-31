@@ -13,11 +13,12 @@
 // limitations under the License.
 
 use super::{
-    durability, manifest, relational_row_page_artifact_file,
+    durability, manifest, relational_row_page_artifact_file, relational_row_page_dir_blocks_file,
     relational_row_page_manifest_generation_file, relational_row_page_root_descriptor_file,
     relational_row_page_root_key_file, root, RelationalRowPagePublicationConfig,
     RelationalRowPagePublicationError, RelationalRowPageRootDescriptor,
-    RelationalRowPageRootManifest, RelationalRowPageTableRoot, RELATIONAL_ROW_PAGE_MANIFEST_FILE,
+    RelationalRowPageRootManifest, RelationalRowPageTableRoot, RowPageDirBlockRef,
+    RELATIONAL_ROW_PAGE_MANIFEST_FILE,
 };
 use crate::cache::{
     ContentDigest, ManifestGeneration, RepresentationKind, SegmentCache, SegmentCacheError,
@@ -79,6 +80,7 @@ struct RowPageReaderCache {
     immutable_descriptors: OnceLock<Arc<File>>,
     immutable_keys: OnceLock<Arc<File>>,
     immutable_pages: Mutex<BTreeMap<u64, Arc<File>>>,
+    immutable_dir_blocks: Mutex<BTreeMap<u64, Arc<File>>>,
     descriptors: RwLock<BoundedRowDescriptorCache>,
 }
 
@@ -132,6 +134,32 @@ impl RowPageReaderCache {
                 .lock()
                 .unwrap_or_else(|error| error.into_inner())
                 .entry(physical_generation)
+                .or_insert_with(|| Arc::clone(&handle));
+        }
+        Ok(handle)
+    }
+
+    fn open_dir_blocks(
+        &self,
+        dir_generation: u64,
+        path: &Path,
+    ) -> Result<Arc<File>, RelationalRowPagePublicationError> {
+        let cached = self
+            .immutable_dir_blocks
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .get(&dir_generation)
+            .cloned();
+        if let Some(file) = cached {
+            return Ok(file);
+        }
+        let opened = File::open(path).map_err(durability("open row-page directory blocks"))?;
+        let handle = Arc::new(opened);
+        if handle.is_immutable() {
+            self.immutable_dir_blocks
+                .lock()
+                .unwrap_or_else(|error| error.into_inner())
+                .entry(dir_generation)
                 .or_insert_with(|| Arc::clone(&handle));
         }
         Ok(handle)
@@ -285,22 +313,43 @@ impl RelationalRowPageRootReader {
                 "row-page artifact",
             )
         })?;
-        super::publisher::checkpoint::io(work, || {
-            validate_artifact_length(
-                &directory.join(relational_row_page_root_descriptor_file(
-                    manifest.generation,
-                )),
-                manifest.root_descriptor_artifact.encoded_len,
-                "row-page root descriptor artifact",
-            )
-        })?;
-        super::publisher::checkpoint::io(work, || {
-            validate_artifact_length(
-                &directory.join(relational_row_page_root_key_file(manifest.generation)),
-                manifest.root_key_artifact.encoded_len,
-                "row-page root key artifact",
-            )
-        })?;
+        if manifest.format_version == root::dir_tree::CHUNKED_DIR_FORMAT_VERSION {
+            if manifest.root_descriptor_artifact.encoded_len > 0 {
+                super::publisher::checkpoint::io(work, || {
+                    validate_artifact_length(
+                        &directory.join(relational_row_page_dir_blocks_file(manifest.generation)),
+                        manifest.root_descriptor_artifact.encoded_len,
+                        "row-page directory blocks artifact",
+                    )
+                })?;
+            }
+            for entry in &manifest.dir_generations {
+                super::publisher::checkpoint::io(work, || {
+                    validate_artifact_length(
+                        &directory.join(relational_row_page_dir_blocks_file(entry.generation)),
+                        entry.allocated_bytes,
+                        "row-page directory blocks generation",
+                    )
+                })?;
+            }
+        } else {
+            super::publisher::checkpoint::io(work, || {
+                validate_artifact_length(
+                    &directory.join(relational_row_page_root_descriptor_file(
+                        manifest.generation,
+                    )),
+                    manifest.root_descriptor_artifact.encoded_len,
+                    "row-page root descriptor artifact",
+                )
+            })?;
+            super::publisher::checkpoint::io(work, || {
+                validate_artifact_length(
+                    &directory.join(relational_row_page_root_key_file(manifest.generation)),
+                    manifest.root_key_artifact.encoded_len,
+                    "row-page root key artifact",
+                )
+            })?;
+        }
         Ok(Self {
             directory: directory.to_path_buf(),
             manifest: Arc::new(manifest),
@@ -311,6 +360,26 @@ impl RelationalRowPageRootReader {
 
     pub fn manifest(&self) -> &RelationalRowPageRootManifest {
         &self.manifest
+    }
+
+    pub(crate) fn read_dir_block(
+        &self,
+        block_ref: RowPageDirBlockRef,
+    ) -> Result<hawdb_storage_codec::row_page_dir::RowPageDirBlock, RelationalRowPagePublicationError>
+    {
+        let path = self
+            .directory
+            .join(relational_row_page_dir_blocks_file(block_ref.generation));
+        let file = self.cache.open_dir_blocks(block_ref.generation, &path)?;
+        root::dir_tree::read_block_from_file(&file, block_ref)
+    }
+
+    pub(crate) fn dir_block_generations(&self) -> Vec<u64> {
+        self.manifest
+            .dir_generations
+            .iter()
+            .map(|entry| entry.generation)
+            .collect()
     }
 
     /// Verifies all referenced slots and their physical-generation accounting.
@@ -434,6 +503,22 @@ impl RelationalRowPageRootReader {
                 table_root.page_count
             )));
         }
+        if self.manifest.format_version == root::dir_tree::CHUNKED_DIR_FORMAT_VERSION {
+            let dir_root = table_root.dir_root.ok_or_else(|| {
+                RelationalRowPagePublicationError::Corrupt(format!(
+                    "chunked table {table} has page_count > 0 without dir_root"
+                ))
+            })?;
+            let descriptor = root::dir_tree::read_descriptor_by_ordinal(self, dir_root, ordinal)?;
+            if descriptor.logical_page_id.get() >= table_root.next_page_id.get() {
+                return Err(RelationalRowPagePublicationError::Corrupt(format!(
+                    "table {table} descriptor page id {} is not below next page id {}",
+                    descriptor.logical_page_id.get(),
+                    table_root.next_page_id
+                )));
+            }
+            return Ok(Arc::new(descriptor));
+        }
         let descriptor_ordinal = table_root
             .first_descriptor
             .checked_add(ordinal)
@@ -519,6 +604,45 @@ impl RelationalRowPageRootReader {
             return Ok((None, 0));
         }
 
+        if self.manifest.format_version == root::dir_tree::CHUNKED_DIR_FORMAT_VERSION {
+            let mut reads = 0usize;
+            if start_ordinal > 0 {
+                let descriptor = self.read_table_page_descriptor_cached_with_root(
+                    table,
+                    table_root,
+                    start_ordinal,
+                    session,
+                )?;
+                reads = 1;
+                if descriptor.upper_bound.as_slice() >= encoded_key {
+                    return Ok((Some((start_ordinal, descriptor)), reads));
+                }
+                if start_ordinal.saturating_add(1) == table_root.page_count {
+                    return Ok((Some((start_ordinal, descriptor)), reads));
+                }
+            }
+            let dir_root = table_root.dir_root.ok_or_else(|| {
+                RelationalRowPagePublicationError::Corrupt(format!(
+                    "chunked table {table} has page_count > 0 without dir_root"
+                ))
+            })?;
+            let (found, sub_reads) = root::dir_tree::find_descriptor(self, dir_root, encoded_key)?;
+            let total_reads = reads.checked_add(sub_reads).ok_or_else(|| {
+                RelationalRowPagePublicationError::Admission(
+                    "row-page descriptor read counter overflow".to_string(),
+                )
+            })?;
+            if let Some((ord, _)) = found.as_ref()
+                && start_ordinal > 0
+                && *ord <= start_ordinal
+            {
+                return Err(RelationalRowPagePublicationError::Corrupt(
+                    "chunked row-page directory returned ordinal preceding start_ordinal"
+                        .to_string(),
+                ));
+            }
+            return Ok((found.map(|(ord, d)| (ord, Arc::new(d))), total_reads));
+        }
         let mut lower = start_ordinal;
         let mut upper = table_root.page_count;
         let mut descriptor_reads = 0usize;
@@ -665,6 +789,26 @@ impl RelationalRowPageRootReader {
         let table_root = self.table_root(table)?;
         if table_root.page_count == 0 {
             return Ok((None, 0));
+        }
+        if self.manifest.format_version == root::dir_tree::CHUNKED_DIR_FORMAT_VERSION {
+            let dir_root = table_root.dir_root.ok_or_else(|| {
+                RelationalRowPagePublicationError::Corrupt(format!(
+                    "chunked table {table} has page_count > 0 without dir_root"
+                ))
+            })?;
+            let (found, reads) = root::dir_tree::find_descriptor(self, dir_root, encoded_key)?;
+            return Ok((
+                found.map(|(ordinal, descriptor)| {
+                    (
+                        ordinal,
+                        CheckpointRootDescriptorRead {
+                            descriptor,
+                            _memory: Default::default(),
+                        },
+                    )
+                }),
+                reads,
+            ));
         }
         let open_wave = work.io_wave().map_err(root::checkpoint::work_error)?;
         let mut descriptors = File::open(self.descriptor_path())
@@ -976,6 +1120,34 @@ impl RelationalRowPageRootReader {
         F: FnMut(&RelationalRowPageRootDescriptor) -> Result<(), RelationalRowPagePublicationError>,
     {
         let table_root = self.table_root(table)?;
+        if table_root.page_count == 0 {
+            return Ok(());
+        }
+        if self.manifest.format_version == root::dir_tree::CHUNKED_DIR_FORMAT_VERSION {
+            let dir_root = table_root.dir_root.ok_or_else(|| {
+                RelationalRowPagePublicationError::Corrupt(format!(
+                    "chunked table {table} has page_count > 0 without dir_root"
+                ))
+            })?;
+            let mut previous_upper: Option<Vec<u8>> = None;
+            return root::dir_tree::visit_table_leaves(
+                self,
+                dir_root.root,
+                dir_root.height,
+                &mut |descriptor| {
+                    if previous_upper
+                        .as_ref()
+                        .is_some_and(|upper| upper.as_slice() >= descriptor.lower_bound.as_slice())
+                    {
+                        return Err(RelationalRowPagePublicationError::Corrupt(format!(
+                            "table {table} row-page bounds overlap or are unordered"
+                        )));
+                    }
+                    previous_upper = Some(descriptor.upper_bound.clone());
+                    visitor(descriptor)
+                },
+            );
+        }
         let mut descriptors = File::open(self.descriptor_path())
             .map_err(durability("open row-page root descriptor artifact"))?;
         let mut keys =
@@ -1020,6 +1192,25 @@ impl RelationalRowPageRootReader {
         RelationalRowPagePublicationError,
     > {
         let reader = self.clone();
+        if self.manifest.format_version == root::dir_tree::CHUNKED_DIR_FORMAT_VERSION {
+            let mut gens = Vec::new();
+            for table in &self.manifest.tables {
+                if let Some(dir_root) = table.dir_root {
+                    let mut table_gens = Vec::new();
+                    root::dir_tree::visit_table_leaves(
+                        self,
+                        dir_root.root,
+                        dir_root.height,
+                        &mut |descriptor| {
+                            table_gens.push(Ok(descriptor.physical_generation));
+                            Ok(())
+                        },
+                    )?;
+                    gens.extend(table_gens);
+                }
+            }
+            return Ok(Box::new(gens.into_iter()));
+        }
         let mut descriptors = Some(
             File::open(self.descriptor_path())
                 .map_err(durability("open row-page retention descriptors"))?,
@@ -1083,6 +1274,35 @@ impl RelationalRowPageRootReader {
         let unit = work.start_unit().map_err(root::checkpoint::work_error)?;
         let table_root = self.table_root(table)?;
         unit.finish();
+        if table_root.page_count == 0 {
+            return work.checkpoint().map_err(root::checkpoint::work_error);
+        }
+        if self.manifest.format_version == root::dir_tree::CHUNKED_DIR_FORMAT_VERSION {
+            let dir_root = table_root.dir_root.ok_or_else(|| {
+                RelationalRowPagePublicationError::Corrupt(format!(
+                    "chunked table {table} has page_count > 0 without dir_root"
+                ))
+            })?;
+            let mut previous_upper: Option<Vec<u8>> = None;
+            root::dir_tree::visit_table_leaves(
+                self,
+                dir_root.root,
+                dir_root.height,
+                &mut |descriptor| {
+                    if previous_upper
+                        .as_ref()
+                        .is_some_and(|upper| upper.as_slice() >= descriptor.lower_bound.as_slice())
+                    {
+                        return Err(RelationalRowPagePublicationError::Corrupt(format!(
+                            "table {table} row-page bounds overlap or are unordered"
+                        )));
+                    }
+                    previous_upper = Some(descriptor.upper_bound.clone());
+                    visitor(descriptor)
+                },
+            )?;
+            return work.checkpoint().map_err(root::checkpoint::work_error);
+        }
         let unit = work.start_unit().map_err(root::checkpoint::work_error)?;
         let wave = work.io_wave().map_err(root::checkpoint::work_error)?;
         let mut descriptors = File::open(self.descriptor_path())
@@ -1190,6 +1410,22 @@ impl RelationalRowPageRootReader {
                 "row-page ordinal {ordinal} exceeds table {table} page count {}",
                 table_root.page_count
             )));
+        }
+        if self.manifest.format_version == root::dir_tree::CHUNKED_DIR_FORMAT_VERSION {
+            let dir_root = table_root.dir_root.ok_or_else(|| {
+                RelationalRowPagePublicationError::Corrupt(format!(
+                    "chunked table {table} has page_count > 0 without dir_root"
+                ))
+            })?;
+            let descriptor = root::dir_tree::read_descriptor_by_ordinal(self, dir_root, ordinal)?;
+            if descriptor.logical_page_id.get() >= table_root.next_page_id.get() {
+                return Err(RelationalRowPagePublicationError::Corrupt(format!(
+                    "table {table} descriptor page id {} is not below next page id {}",
+                    descriptor.logical_page_id.get(),
+                    table_root.next_page_id
+                )));
+            }
+            return Ok(descriptor);
         }
         let descriptor_ordinal = table_root
             .first_descriptor

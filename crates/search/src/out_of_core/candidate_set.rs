@@ -517,6 +517,10 @@ impl SearchOutOfCoreReader {
 pub(super) enum CandidateSet<'a> {
     All(usize),
     Spilled(SpilledCandidateOwner<'a>),
+    Shared {
+        blocks: &'a [crate::candidate_evidence::SharedCandidateBlock],
+        cardinality: usize,
+    },
 }
 
 pub(super) struct SpilledCandidateOwner<'a> {
@@ -540,6 +544,22 @@ impl CandidateSet<'_> {
             Self::Spilled(set) => set
                 .vector_allowlist_layout(layer)
                 .map(|(_, _, bytes)| bytes),
+            Self::Shared { blocks, .. } => {
+                let cardinality = blocks
+                    .iter()
+                    .filter(|block| block.layer == layer)
+                    .try_fold(0usize, |total, block| {
+                        total.checked_add(block.entries.len())
+                    })
+                    .ok_or_else(|| {
+                        HawDBError::Storage("search vector candidate count overflow".to_string())
+                    })?;
+                (cardinality as u64)
+                    .checked_mul(std::mem::size_of::<u64>() as u64)
+                    .ok_or_else(|| {
+                        HawDBError::Storage("search vector allowlist size overflow".to_string())
+                    })
+            }
         }
     }
 
@@ -547,6 +567,7 @@ impl CandidateSet<'_> {
         match self {
             Self::All(cardinality) => *cardinality,
             Self::Spilled(set) => set.cardinality,
+            Self::Shared { cardinality, .. } => *cardinality,
         }
     }
 
@@ -554,6 +575,7 @@ impl CandidateSet<'_> {
         match self {
             Self::All(_) => "all_documents",
             Self::Spilled(_) => "spilled_sorted_document_ids",
+            Self::Shared { .. } => "shared_sorted_document_ids",
         }
     }
 
@@ -561,6 +583,15 @@ impl CandidateSet<'_> {
         match self {
             Self::All(_) => Ok(true),
             Self::Spilled(set) => set.contains(id, metrics),
+            Self::Shared { blocks, .. } => Ok(blocks
+                .iter()
+                .filter(|block| !block.entries.is_empty() && block.contains_range(id))
+                .any(|block| {
+                    block
+                        .entries
+                        .binary_search_by(|(entry_id, _)| entry_id.as_str().cmp(id))
+                        .is_ok()
+                })),
         }
     }
 
@@ -568,21 +599,10 @@ impl CandidateSet<'_> {
         matches!(self, Self::All(_))
     }
 
-    pub(super) fn layer_cardinality(&self, layer: usize) -> usize {
-        match self {
-            Self::All(cardinality) => *cardinality,
-            Self::Spilled(set) => set
-                .blocks
-                .iter()
-                .filter(|block| block.layer == layer)
-                .map(|block| block.cardinality)
-                .fold(0usize, usize::saturating_add),
-        }
-    }
-
     /// Streams `(document_id, vector_ordinal)` for every eligible entry in
-    /// `layer` directly from the spilled candidate blocks without allocating
-    /// per-entry strings. Returns `Ok(false)` when unfiltered (`CandidateSet::All`).
+    /// `layer` directly from spilled or shared candidate blocks without
+    /// allocating per-entry strings. Returns `Ok(false)` when unfiltered
+    /// (`CandidateSet::All`).
     #[cfg(feature = "vector-search")]
     pub(super) fn visit_layer_entries(
         &self,
@@ -591,8 +611,28 @@ impl CandidateSet<'_> {
         metrics: &mut SearchOutOfCoreMetrics,
         mut visit: impl FnMut(&str, Option<u64>) -> Result<()>,
     ) -> Result<bool> {
-        let Self::Spilled(set) = self else {
-            return Ok(false);
+        let set = match self {
+            Self::All(_) => return Ok(false),
+            Self::Shared { blocks, .. } => {
+                for block in *blocks {
+                    if block.layer != layer || block.entries.is_empty() {
+                        continue;
+                    }
+                    if let Some(task) = task_context {
+                        crate::build_control::checkpoint(task)?;
+                    }
+                    for (count, (id, ordinal)) in block.entries.iter().enumerate() {
+                        if count & 63 == 0
+                            && let Some(task) = task_context
+                        {
+                            crate::build_control::checkpoint(task)?;
+                        }
+                        visit(id.as_str(), *ordinal)?;
+                    }
+                }
+                return Ok(true);
+            }
+            Self::Spilled(set) => set,
         };
         let mut scratch = BlockBuffer::default();
         for block in &set.blocks {
@@ -664,7 +704,185 @@ impl CandidateSet<'_> {
                 .find(|block| block.layer == layer && block.segment_id == segment_id)
                 .map(|block| block.cardinality)
                 .unwrap_or(0),
+            Self::Shared { blocks, .. } => blocks
+                .iter()
+                .find(|block| block.layer == layer && block.segment_id == segment_id)
+                .map(|block| block.entries.len())
+                .unwrap_or(0),
         }
+    }
+
+    pub(super) fn layer_cardinality(&self, layer: usize) -> usize {
+        match self {
+            Self::All(cardinality) => *cardinality,
+            Self::Spilled(set) => set
+                .blocks
+                .iter()
+                .filter(|block| block.layer == layer)
+                .map(|block| block.cardinality)
+                .sum(),
+            Self::Shared { blocks, .. } => blocks
+                .iter()
+                .filter(|block| block.layer == layer)
+                .map(|block| block.entries.len())
+                .sum(),
+        }
+    }
+
+    /// Collects strictly sorted eligible document IDs for `layer` when the
+    /// candidate set is a bounded filtered set of at most `max_ids` entries.
+    /// Returns `Ok(None)` for unfiltered (`All`) or overly dense layers so
+    /// callers keep the streaming filter path.
+    pub(super) fn collect_layer_sorted_ids(
+        &self,
+        layer: usize,
+        max_ids: usize,
+        metrics: &mut SearchOutOfCoreMetrics,
+    ) -> Result<Option<Vec<String>>> {
+        match self {
+            Self::All(_) => Ok(None),
+            Self::Shared { blocks, .. } => {
+                let layer_card = self.layer_cardinality(layer);
+                if layer_card == 0 {
+                    return Ok(Some(Vec::new()));
+                }
+                if layer_card > max_ids {
+                    return Ok(None);
+                }
+                let mut ids = Vec::with_capacity(layer_card);
+                for block in blocks
+                    .iter()
+                    .filter(|block| block.layer == layer && !block.entries.is_empty())
+                {
+                    ids.extend(block.entries.iter().map(|(id, _)| id.clone()));
+                }
+                if ids.windows(2).any(|pair| pair[0] >= pair[1]) {
+                    ids.sort_unstable();
+                    ids.dedup();
+                }
+                Ok(Some(ids))
+            }
+            Self::Spilled(set) => {
+                let layer_card = self.layer_cardinality(layer);
+                if layer_card == 0 {
+                    return Ok(Some(Vec::new()));
+                }
+                if layer_card > max_ids {
+                    return Ok(None);
+                }
+                let mut ids = Vec::with_capacity(layer_card);
+                let mut scratch = BlockBuffer::default();
+                for block in set
+                    .blocks
+                    .iter()
+                    .filter(|block| block.layer == layer && block.cardinality > 0)
+                {
+                    if let Some(context) = set.file.context() {
+                        context.checkpoint()?;
+                    }
+                    let length = set.checked_block_length(block)?;
+                    let bytes = set.read_block_bytes_into(block, length, &mut scratch, metrics)?;
+                    let entries = decode_candidate_entries(bytes, block.cardinality)?;
+                    ids.extend(entries.into_iter().map(|entry| entry.id));
+                }
+                if ids.windows(2).any(|pair| pair[0] >= pair[1]) {
+                    ids.sort_unstable();
+                    ids.dedup();
+                }
+                Ok(Some(ids))
+            }
+        }
+    }
+
+    /// Extracts pre-resolved `(document_id, vector_ordinal)` blocks for a
+    /// [`crate::candidate_evidence::SharedSearchEligibility`] handle,
+    /// optionally intersecting with a sorted external projection ID set.
+    pub(super) fn export_shared_blocks(
+        &self,
+        external_filter: Option<&BTreeSet<String>>,
+        metrics: &mut SearchOutOfCoreMetrics,
+    ) -> Result<(
+        Vec<crate::candidate_evidence::SharedCandidateBlock>,
+        usize,
+        usize,
+    )> {
+        let Self::Spilled(set) = self else {
+            return Ok((Vec::new(), 0, 0));
+        };
+        let mut out = Vec::new();
+        let mut total = 0usize;
+        let mut resident_bytes = 0usize;
+        let mut scratch = BlockBuffer::default();
+        for block in &set.blocks {
+            if let Some(context) = set.file.context() {
+                context.checkpoint()?;
+            }
+            if block.cardinality == 0 {
+                continue;
+            }
+            if let Some(ext) = external_filter
+                && !ext
+                    .range(block.first_document_id.to_string()..=block.last_document_id.to_string())
+                    .next()
+                    .is_some()
+            {
+                continue;
+            }
+            let length = set.checked_block_length(block)?;
+            let bytes = set.read_block_bytes_into(block, length, &mut scratch, metrics)?;
+            let mut offset = 0usize;
+            let mut entries = Vec::with_capacity(block.cardinality);
+            while offset < bytes.len() {
+                let len = u32::from_le_bytes(
+                    bytes[offset..offset + 4]
+                        .try_into()
+                        .map_err(|_| HawDBError::Storage("truncated candidate id len".into()))?,
+                ) as usize;
+                offset += 4;
+                let id = std::str::from_utf8(
+                    bytes
+                        .get(offset..offset + len)
+                        .ok_or_else(|| HawDBError::Storage("truncated candidate id".into()))?,
+                )
+                .map_err(|e| {
+                    HawDBError::or_stop(&e, || {
+                        HawDBError::Storage(format!("invalid candidate id utf8: {e}"))
+                    })
+                })?;
+                offset += len;
+                let raw_ord = u64::from_le_bytes(
+                    bytes[offset..offset + 8]
+                        .try_into()
+                        .map_err(|_| HawDBError::Storage("truncated candidate ordinal".into()))?,
+                );
+                offset += 8;
+                if external_filter.is_some_and(|ext| !ext.contains(id)) {
+                    continue;
+                }
+                let ordinal = (raw_ord != u64::MAX).then_some(raw_ord);
+                resident_bytes = resident_bytes
+                    .saturating_add(id.len())
+                    .saturating_add(size_of::<(String, Option<u64>)>());
+                entries.push((id.to_string(), ordinal));
+            }
+            if !entries.is_empty() {
+                let first_document_id = entries.first().expect("non-empty").0.clone();
+                let last_document_id = entries.last().expect("non-empty").0.clone();
+                total = total.saturating_add(entries.len());
+                resident_bytes = resident_bytes
+                    .saturating_add(first_document_id.len())
+                    .saturating_add(last_document_id.len())
+                    .saturating_add(size_of::<crate::candidate_evidence::SharedCandidateBlock>());
+                out.push(crate::candidate_evidence::SharedCandidateBlock {
+                    layer: block.layer,
+                    segment_id: block.segment_id,
+                    first_document_id,
+                    last_document_id,
+                    entries,
+                });
+            }
+        }
+        Ok((out, total, resident_bytes))
     }
 
     #[cfg(feature = "vector-search")]
@@ -681,6 +899,40 @@ impl CandidateSet<'_> {
             Self::Spilled(set) => set
                 .vector_ordinals_for_layer(layer, max_bytes, budget_option, task_context, metrics)
                 .map(Some),
+            Self::Shared { blocks, .. } => {
+                let required_working_bytes = self.vector_allowlist_working_bytes(layer)?;
+                if required_working_bytes > max_bytes {
+                    return Err(super::vector_serving::rabitq_working_budget_refusal(
+                        required_working_bytes,
+                        max_bytes,
+                        budget_option,
+                        format!(
+                            "search vector candidate allowlist requires {required_working_bytes} bytes, exceeding {max_bytes}"
+                        ),
+                    ));
+                }
+                let mut values = Vec::with_capacity(self.layer_cardinality(layer));
+                for block in blocks.iter().filter(|block| block.layer == layer) {
+                    if let Some(task_context) = task_context {
+                        task_context
+                            .checkpoint()
+                            .map_err(HawDBError::RuntimeTaskStopped)?;
+                    }
+                    for &(_, ordinal) in &block.entries {
+                        if let Some(ordinal) = ordinal {
+                            values.push(ordinal);
+                        }
+                    }
+                }
+                if values.windows(2).any(|pair| pair[0] >= pair[1]) {
+                    values.sort_unstable();
+                    values.dedup();
+                }
+                Ok(Some(Ordinals {
+                    values,
+                    _memory: None,
+                }))
+            }
         }
     }
 }

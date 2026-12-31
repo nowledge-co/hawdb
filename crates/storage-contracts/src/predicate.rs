@@ -170,15 +170,12 @@ pub fn property_filter_truth(
     }
 }
 
-/// A leaf that matched is true; one that did not is NULL when an operand is
-/// NULL and false otherwise.
+/// A leaf with a NULL operand is NULL; otherwise it evaluates to `matches`.
 const fn leaf_truth(matches: bool, null_operand: bool) -> Option<bool> {
-    if matches {
-        Some(true)
-    } else if null_operand {
+    if null_operand {
         None
     } else {
-        Some(false)
+        Some(matches)
     }
 }
 
@@ -434,6 +431,163 @@ mod tests {
                 values: vec![Value::Int(5), Value::Null],
             }),
             None
+        );
+    }
+
+    #[test]
+    fn leaf_truth_returns_null_for_null_operands_before_matching() {
+        let properties = BTreeMap::from([
+            ("null_prop".to_string(), Value::Null),
+            ("num".to_string(), Value::Int(10)),
+            ("text".to_string(), Value::String("ok".into())),
+        ]);
+        let not = |filter| PropertyFilter::Not(Box::new(filter));
+        let truth = |filter: &PropertyFilter| property_filter_truth(filter, 7, &properties);
+
+        // Eq: NULL == NULL, missing == NULL, non-null == NULL are all NULL.
+        for (prop, val) in [
+            ("null_prop", Value::Null),
+            ("missing", Value::Null),
+            ("num", Value::Null),
+            ("null_prop", Value::Int(10)),
+            ("missing", Value::Int(10)),
+        ] {
+            let eq = PropertyFilter::Eq {
+                property: prop.to_string(),
+                value: val,
+            };
+            assert_eq!(truth(&eq), None, "{eq:?}");
+            assert_eq!(truth(&not(eq.clone())), None, "NOT {eq:?}");
+            assert!(!property_filter_matches(&eq, 7, &properties));
+            assert!(!property_filter_matches(&not(eq), 7, &properties));
+        }
+
+        // NotEq: stored NULL != non-null, missing != non-null, NULL != NULL, non-null != NULL
+        // must all evaluate to Kleene None (not Some(true)).
+        for (prop, val) in [
+            ("null_prop", Value::Int(10)),
+            ("missing", Value::Int(10)),
+            ("null_prop", Value::Null),
+            ("num", Value::Null),
+        ] {
+            let neq = PropertyFilter::NotEq {
+                property: prop.to_string(),
+                value: val,
+            };
+            assert_eq!(truth(&neq), None, "{neq:?}");
+            assert_eq!(truth(&not(neq.clone())), None, "NOT {neq:?}");
+            assert!(!property_filter_matches(&neq, 7, &properties));
+            assert!(!property_filter_matches(&not(neq), 7, &properties));
+        }
+
+        // IdEq / IdNotEq with NULL literal are both Kleene None (and NOT preserves None).
+        let id_eq_null = PropertyFilter::IdEq { value: Value::Null };
+        let id_neq_null = PropertyFilter::IdNotEq { value: Value::Null };
+        assert_eq!(truth(&id_eq_null), None);
+        assert_eq!(truth(&not(id_eq_null)), None);
+        assert_eq!(truth(&id_neq_null), None);
+        assert_eq!(truth(&not(id_neq_null.clone())), None);
+        assert!(!property_filter_matches(&id_neq_null, 7, &properties));
+
+        // Non-null comparisons still return exact Some(true)/Some(false).
+        assert_eq!(
+            truth(&PropertyFilter::IdEq {
+                value: Value::Int(7),
+            }),
+            Some(true)
+        );
+        assert_eq!(
+            truth(&PropertyFilter::IdNotEq {
+                value: Value::Int(8),
+            }),
+            Some(true)
+        );
+        assert_eq!(
+            truth(&PropertyFilter::NotEq {
+                property: "num".to_string(),
+                value: Value::Int(99),
+            }),
+            Some(true)
+        );
+
+        // DefaultIfNullOrEq: NULL after defaulting or a NULL comparison target is Kleene None;
+        // non-null default keeps exact boolean evaluation.
+        let default_null_eq_null = PropertyFilter::DefaultIfNullOrEq {
+            property: "null_prop".to_string(),
+            empty: Value::String(String::new()),
+            default: Value::Null,
+            value: Value::Null,
+            negated: false,
+        };
+        let default_null_neq_str = PropertyFilter::DefaultIfNullOrEq {
+            property: "null_prop".to_string(),
+            empty: Value::String(String::new()),
+            default: Value::Null,
+            value: Value::String("x".into()),
+            negated: true,
+        };
+        let default_str_neq_null = PropertyFilter::DefaultIfNullOrEq {
+            property: "text".to_string(),
+            empty: Value::String(String::new()),
+            default: Value::String("fallback".into()),
+            value: Value::Null,
+            negated: true,
+        };
+        let default_str_eq_hit = PropertyFilter::DefaultIfNullOrEq {
+            property: "null_prop".to_string(),
+            empty: Value::String(String::new()),
+            default: Value::String("fallback".into()),
+            value: Value::String("fallback".into()),
+            negated: false,
+        };
+        assert_eq!(truth(&default_null_eq_null), None);
+        assert_eq!(truth(&not(default_null_eq_null)), None);
+        assert_eq!(truth(&default_null_neq_str), None);
+        assert_eq!(truth(&not(default_null_neq_str)), None);
+        assert_eq!(truth(&default_str_neq_null), None);
+        assert_eq!(truth(&not(default_str_neq_null)), None);
+        assert_eq!(truth(&default_str_eq_hit), Some(true));
+        assert_eq!(truth(&not(default_str_eq_hit)), Some(false));
+
+        // Kleene connectives propagate None accurately with NULL leaves.
+        assert_eq!(
+            truth(&PropertyFilter::And(vec![
+                PropertyFilter::NotEq {
+                    property: "null_prop".to_string(),
+                    value: Value::Int(10),
+                },
+                PropertyFilter::Eq {
+                    property: "num".to_string(),
+                    value: Value::Int(10),
+                },
+            ])),
+            None
+        );
+        assert_eq!(
+            truth(&PropertyFilter::And(vec![
+                PropertyFilter::NotEq {
+                    property: "null_prop".to_string(),
+                    value: Value::Int(10),
+                },
+                PropertyFilter::Eq {
+                    property: "num".to_string(),
+                    value: Value::Int(99),
+                },
+            ])),
+            Some(false)
+        );
+        assert_eq!(
+            truth(&PropertyFilter::Or(vec![
+                PropertyFilter::NotEq {
+                    property: "null_prop".to_string(),
+                    value: Value::Int(10),
+                },
+                PropertyFilter::Eq {
+                    property: "num".to_string(),
+                    value: Value::Int(10),
+                },
+            ])),
+            Some(true)
         );
     }
 }

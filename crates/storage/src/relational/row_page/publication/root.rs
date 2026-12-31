@@ -31,6 +31,7 @@ use std::io::{BufWriter, Write};
 
 pub(super) mod checkpoint;
 mod codec;
+pub(super) mod dir_tree;
 
 use codec::validate_descriptor;
 pub(super) use codec::{
@@ -523,6 +524,7 @@ pub(super) fn write_root_artifacts(
             page_count,
             lower_bound: bounds.lower.unwrap_or_default(),
             upper_bound: bounds.upper.unwrap_or_default(),
+            dir_root: None,
         });
         if let Some(unit) = unit {
             unit.finish();

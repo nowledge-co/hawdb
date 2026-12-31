@@ -446,6 +446,51 @@ fn maintenance_refusals_leave_state_unchanged() {
 }
 
 #[test]
+fn checkpoint_publishes_generation_noops_in_memory_and_refuses_readonly_or_tx() {
+    let directory = TestDirectory::new("checkpoint");
+    let db = open(&directory.join("database"), "{}");
+    sql(db, "CREATE TABLE events (id BIGINT PRIMARY KEY, body TEXT)").unwrap();
+    sql(db, "INSERT INTO events (id, body) VALUES (1, 'one')").unwrap();
+    let mut error = empty_buffer();
+    assert!(unsafe { hawdb_checkpoint(db, &mut error) });
+    assert!(unsafe { take(&mut error) }.is_none());
+
+    // Open transaction must refuse with transaction_open.
+    assert!(unsafe { hawdb_begin_transaction(db, &mut error) });
+    assert!(!unsafe { hawdb_checkpoint(db, &mut error) });
+    assert_eq!(
+        unsafe { take(&mut error) }.unwrap()["kind"],
+        "transaction_open"
+    );
+    assert!(unsafe { hawdb_rollback_transaction(db, &mut error) });
+    assert!(unsafe { hawdb_checkpoint(db, &mut error) });
+    unsafe { hawdb_close(db) };
+
+    // Read-only handle must refuse checkpoint.
+    let reader = open(&directory.join("database"), r#"{"read_only":true}"#);
+    assert!(!unsafe { hawdb_checkpoint(reader, &mut error) });
+    assert_eq!(unsafe { take(&mut error) }.unwrap()["kind"], "read_only");
+    assert_eq!(
+        sql(reader, "SELECT id FROM events ORDER BY id").unwrap()["rows"],
+        json!([[1]])
+    );
+    unsafe { hawdb_close(reader) };
+
+    // In-memory handle is a no-op returning true.
+    let memory = unsafe { hawdb_open_in_memory(ptr::null_mut()) };
+    assert!(unsafe { hawdb_checkpoint(memory, &mut error) });
+    assert!(unsafe { take(&mut error) }.is_none());
+    unsafe { hawdb_close(memory) };
+
+    // NULL handle fails cleanly with invalid_argument.
+    assert!(!unsafe { hawdb_checkpoint(ptr::null_mut(), &mut error) });
+    assert_eq!(
+        unsafe { take(&mut error) }.unwrap()["kind"],
+        "invalid_argument"
+    );
+}
+
+#[test]
 fn probe_storage_reports_missing_live_writer_and_damage_without_writing() {
     let directory = TestDirectory::new("probe");
 

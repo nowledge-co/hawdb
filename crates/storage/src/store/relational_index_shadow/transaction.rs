@@ -20,6 +20,16 @@ impl GraphStore {
     pub fn begin_authoritative_relational_transaction_index(
         &self,
     ) -> crate::Result<Option<RelationalTransactionIndexView>> {
+        self.begin_authoritative_relational_transaction_index_with_limits(
+            RelationalIndexReadLimits::default(),
+        )
+    }
+
+    #[doc(hidden)]
+    pub fn begin_authoritative_relational_transaction_index_with_limits(
+        &self,
+        read_limits: RelationalIndexReadLimits,
+    ) -> crate::Result<Option<RelationalTransactionIndexView>> {
         if !self
             .relational_index_shadow
             .mode
@@ -36,7 +46,7 @@ impl GraphStore {
         Ok(Some(RelationalTransactionIndexView::new(
             view,
             self.relational_index_shadow.live_limits,
-            RelationalIndexReadLimits::default(),
+            read_limits,
         )))
     }
 }

@@ -379,3 +379,80 @@ fn default_draining_fence_renews_on_work_progress_up_to_total_limit() {
         "active draining progress was cut off early at {elapsed:?}"
     );
 }
+
+#[test]
+fn default_headroom_wait_renews_on_work_progress_past_5s_limit() {
+    let control = Arc::new(Control::default());
+    let total_limit = HEADROOM_DRAIN_WAIT_LIMIT + Duration::from_secs(4);
+    let completion_after = HEADROOM_DRAIN_WAIT_LIMIT + Duration::from_millis(750);
+    {
+        let mut state = control.lock().unwrap();
+        state.phase = Phase::Preparing;
+        state.capacity_wait_total_for_test = Some(total_limit);
+        state.debt = Some(CheckpointDebtSnapshot {
+            commit_epoch: 1,
+            checkpoint_commit_epoch: 0,
+            wal_generation: 1,
+            wal_bytes: 0,
+            wal_age_millis: 0,
+            max_wal_bytes: None,
+            max_wal_record_bytes: None,
+            delta_bytes: 0,
+            max_delta_bytes: None,
+            read_only: false,
+            wal_sync_group_active: false,
+            relational_live: hawdb_storage::store::RelationalLiveOverlayDebt {
+                row_entries: 95_000,
+                max_row_entries: Some(100_000),
+                row_resident_bytes: 10_000_000,
+                max_row_resident_bytes: Some(64 * 1024 * 1024),
+                ..Default::default()
+            },
+            append_live_bytes: 0,
+            max_append_live_bytes: None,
+        });
+    }
+    let (waiting, entered) = mpsc::channel();
+    control.lock().unwrap().frontend_wait_probe = Some(waiting);
+    let progress_control = control.clone();
+    let owner = std::thread::spawn(move || {
+        let _ = entered.recv_timeout(Duration::from_secs(15));
+        let started = Instant::now();
+        while started.elapsed() < completion_after {
+            std::thread::sleep(Duration::from_millis(400));
+            progress_control
+                .work_progress
+                .fetch_add(1, Ordering::Release);
+        }
+        let mut state = progress_control.lock().unwrap();
+        state.phase = Phase::Idle;
+        state.report.completed_checkpoints += 1;
+        if let Some(debt) = state.debt.as_mut() {
+            debt.relational_live.row_entries = 0;
+            debt.relational_live.row_resident_bytes = 0;
+        }
+        progress_control.notify_all();
+    });
+    let mut drain = HeadroomDrainWait::new(None);
+    let demand = RelationalLiveOverlayShortfall {
+        overlay: hawdb_storage::relational::RelationalLiveOverlayKind::Row,
+        commit_entries: 10_000,
+        commit_bytes: 1_000_000,
+        retained_entries: 95_000,
+        retained_bytes: 10_000_000,
+        max_entries: 100_000,
+        max_bytes: 64 * 1024 * 1024,
+    };
+    let started = Instant::now();
+    let result = control.wait_for_headroom(&mut drain, demand);
+    let elapsed = started.elapsed();
+    owner.join().unwrap();
+    assert!(
+        result.is_ok(),
+        "default wait_for_headroom must renew past 5 s while progress advances, got {result:?} after {elapsed:?}"
+    );
+    assert!(
+        elapsed >= HEADROOM_DRAIN_WAIT_LIMIT + Duration::from_millis(500),
+        "expected headroom wait to outlast 5 s default limit, elapsed={elapsed:?}"
+    );
+}

@@ -1584,21 +1584,36 @@ pub fn retain_supported_property_statistics(
     statistics: &mut GraphStatistics,
     catalog: Option<&Catalog>,
 ) {
+    // Hoist schema type lookups out of per-value loops so each
+    // `(label/rel_type, property)` checks `Catalog` once instead of once per
+    // histogram boundary or sample value (#2341/#1615/#2163).
     statistics
         .property_distributions
         .retain(|(label, property), histogram| {
             histogram.is_valid()
+                && node_property_supports_optimizer_statistics(
+                    catalog,
+                    *label,
+                    property,
+                    &Value::Null,
+                )
                 && distribution_values(histogram).all(|value| {
-                    node_property_supports_optimizer_statistics(catalog, *label, property, value)
+                    node_property_supports_optimizer_statistics(None, *label, property, value)
                 })
         });
     statistics
         .rel_property_distributions
         .retain(|(rel_type, property), histogram| {
             histogram.is_valid()
+                && relationship_property_supports_optimizer_statistics(
+                    catalog,
+                    *rel_type,
+                    property,
+                    &Value::Null,
+                )
                 && distribution_values(histogram).all(|value| {
                     relationship_property_supports_optimizer_statistics(
-                        catalog, *rel_type, property, value,
+                        None, *rel_type, property, value,
                     )
                 })
         });
@@ -1606,21 +1621,27 @@ pub fn retain_supported_property_statistics(
         &mut statistics.property_distinct_counts,
         &mut statistics.property_histograms,
         &mut statistics.sampled_property_histograms,
+        |(label_id, property)| {
+            node_property_supports_optimizer_statistics(catalog, *label_id, property, &Value::Null)
+        },
         |(label_id, property), value| {
-            node_property_supports_optimizer_statistics(catalog, *label_id, property, value)
+            node_property_supports_optimizer_statistics(None, *label_id, property, value)
         },
     );
     retain_supported_property_statistics_group(
         &mut statistics.rel_property_distinct_counts,
         &mut statistics.rel_property_histograms,
         &mut statistics.sampled_rel_property_histograms,
-        |(rel_type_id, property), value| {
+        |(rel_type_id, property)| {
             relationship_property_supports_optimizer_statistics(
                 catalog,
                 *rel_type_id,
                 property,
-                value,
+                &Value::Null,
             )
+        },
+        |(rel_type_id, property), value| {
+            relationship_property_supports_optimizer_statistics(None, *rel_type_id, property, value)
         },
     );
 }
@@ -1642,7 +1663,8 @@ fn retain_supported_property_statistics_group<K: Ord + Clone>(
     distinct_counts: &mut BTreeMap<K, u64>,
     histograms: &mut BTreeMap<K, Vec<Value>>,
     sampled_histograms: &mut BTreeMap<K, bool>,
-    mut supports: impl FnMut(&K, &Value) -> bool,
+    mut supports_key: impl FnMut(&K) -> bool,
+    mut supports_value: impl FnMut(&K, &Value) -> bool,
 ) {
     let complete_groups = histograms
         .iter()
@@ -1650,13 +1672,130 @@ fn retain_supported_property_statistics_group<K: Ord + Clone>(
             distinct_counts.contains_key(*key)
                 && sampled_histograms.contains_key(*key)
                 && !values.is_empty()
-                && values.iter().all(|value| supports(key, value))
+                && supports_key(key)
+                && values.iter().all(|value| supports_value(key, value))
         })
         .map(|(key, _)| key.clone())
         .collect::<BTreeSet<_>>();
     distinct_counts.retain(|key, _| complete_groups.contains(key));
     histograms.retain(|key, _| complete_groups.contains(key));
     sampled_histograms.retain(|key, _| complete_groups.contains(key));
+}
+
+#[cfg(test)]
+mod retain_policy_tests {
+    use super::*;
+    use hawdb_core::{CompressedHistogram, HistogramBucket, PropertyType, TableKind};
+
+    fn make_histogram(values: Vec<Value>) -> CompressedHistogram {
+        let count = values.len() as u64;
+        let buckets: Vec<HistogramBucket> = values
+            .into_iter()
+            .map(|value| HistogramBucket {
+                lower: value.clone(),
+                upper: value,
+                sample_count: 1,
+                sample_distinct_count: 1,
+            })
+            .collect();
+        CompressedHistogram {
+            population_count: count,
+            non_null_count: count,
+            null_count: 0,
+            missing_count: 0,
+            sample_size: count,
+            most_common: Vec::new().into(),
+            buckets: buckets.into(),
+        }
+    }
+
+    #[test]
+    fn retain_supported_property_statistics_matches_per_value_policy() {
+        let mut catalog = Catalog::default();
+        let label = catalog.get_or_create_label("User");
+        let rel_type = catalog.get_or_create_rel_type("KNOWS");
+        let node_table = catalog.get_or_create_table(TableKind::Node, "User");
+        let rel_table = catalog.get_or_create_table(TableKind::Relationship, "KNOWS");
+        catalog.get_or_create_property(node_table, "score", PropertyType::Int, true);
+        catalog.get_or_create_property(node_table, "body", PropertyType::Text, true);
+        catalog.get_or_create_property(rel_table, "weight", PropertyType::Int, true);
+        catalog.get_or_create_property(rel_table, "tags", PropertyType::List, true);
+
+        let mut stats = GraphStatistics::default();
+        stats
+            .property_distributions
+            .insert((label, "score".into()), make_histogram(vec![Value::Int(1)]));
+        stats
+            .property_distributions
+            .insert((label, "body".into()), make_histogram(vec![Value::Int(1)]));
+        stats.property_distributions.insert(
+            (label, "mixed".into()),
+            make_histogram(vec![Value::Int(1), Value::Binary(vec![0])]),
+        );
+        stats.rel_property_distributions.insert(
+            (rel_type, "weight".into()),
+            make_histogram(vec![Value::Int(2)]),
+        );
+        stats.rel_property_distributions.insert(
+            (rel_type, "tags".into()),
+            make_histogram(vec![Value::Int(2)]),
+        );
+        for (k, vals) in [
+            ((label, "score".into()), vec![Value::Int(1), Value::Int(2)]),
+            ((label, "body".into()), vec![Value::Int(1)]),
+            (
+                (label, "bad".into()),
+                vec![Value::Int(1), Value::Map(BTreeMap::new())],
+            ),
+        ] {
+            stats.property_distinct_counts.insert(k.clone(), 2);
+            stats.sampled_property_histograms.insert(k.clone(), false);
+            stats.property_histograms.insert(k, vals);
+        }
+
+        let mut none_stats = stats.clone();
+        retain_supported_property_statistics(&mut stats, Some(&catalog));
+        assert!(stats
+            .property_distributions
+            .contains_key(&(label, "score".into())));
+        assert!(!stats
+            .property_distributions
+            .contains_key(&(label, "body".into())));
+        assert!(!stats
+            .property_distributions
+            .contains_key(&(label, "mixed".into())));
+        assert!(stats
+            .rel_property_distributions
+            .contains_key(&(rel_type, "weight".into())));
+        assert!(!stats
+            .rel_property_distributions
+            .contains_key(&(rel_type, "tags".into())));
+        assert!(stats
+            .property_histograms
+            .contains_key(&(label, "score".into())));
+        assert!(!stats
+            .property_histograms
+            .contains_key(&(label, "body".into())));
+        assert!(!stats
+            .property_histograms
+            .contains_key(&(label, "bad".into())));
+
+        // With `catalog = None`, declared Text/List types are unknown so only
+        // value-level filtering applies (Binary/Map still rejected).
+        retain_supported_property_statistics(&mut none_stats, None);
+        assert!(none_stats
+            .property_distributions
+            .contains_key(&(label, "body".into())));
+        assert!(!none_stats
+            .property_distributions
+            .contains_key(&(label, "mixed".into())));
+        assert!(none_stats
+            .rel_property_distributions
+            .contains_key(&(rel_type, "tags".into())));
+        assert!(!none_stats
+            .property_histograms
+            .contains_key(&(label, "bad".into())));
+    }
 }
 
 #[cfg(test)]

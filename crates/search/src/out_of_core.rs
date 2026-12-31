@@ -69,6 +69,9 @@ mod query_output;
 pub use query_output::{SearchQueryError, SearchQueryResult, SearchRetainedOutput};
 mod query_ranking;
 mod score_collector;
+mod shared_eligibility;
+pub(crate) use shared_eligibility::resident_document_matches_eligibility;
+pub use shared_eligibility::{SearchDocumentMetadata, SearchOutOfCoreMetadataLookup};
 mod vector_query;
 use candidate_set::CandidateSet;
 use score_collector::{score_entries_refusal, BoundedScoreCollector};
@@ -3889,6 +3892,7 @@ impl SearchOutOfCoreReader {
                 scratch: None,
                 output: None,
                 typed_predicates: None,
+                shared_eligibility: None,
             },
             SearchHitHydration::Documents,
         )?;
@@ -3959,11 +3963,90 @@ impl SearchOutOfCoreReader {
                 scratch: None,
                 output: None,
                 typed_predicates: Some(&typed_predicates),
+                shared_eligibility: None,
             },
             |candidates, context, metrics| {
                 self.hydrate_hits(candidates, context, SearchHitHydration::Documents, metrics)
             },
         )
+    }
+
+    /// Searches out-of-core segments reusing a pinned [`crate::candidate_evidence::SharedSearchEligibility`]
+    /// set under caller execution options (#2964).
+    pub fn search_with_shared_eligibility_execution_options(
+        &self,
+        overlay: Option<&SearchOutOfCoreDeltaOverlay>,
+        request: &crate::candidate_evidence::SearchCandidateRequest,
+        options: SearchQueryOptions,
+        shared: &crate::candidate_evidence::SharedSearchEligibility,
+        execution: SearchOutOfCoreExecutionContext<'_>,
+    ) -> Result<crate::TypedSearchOutOfCoreOutput> {
+        self.search_with_materializer_typed(
+            overlay,
+            &request.query_text,
+            request.query_embedding.as_deref(),
+            request.mode,
+            options,
+            query_memory::Execution {
+                base: execution,
+                query: None,
+                immutable_freshness: false,
+                scratch: None,
+                output: None,
+                typed_predicates: Some(&shared.fence.typed_predicates),
+                shared_eligibility: Some(shared),
+            },
+            |candidates, context, metrics| {
+                self.hydrate_hits(candidates, context, SearchHitHydration::Documents, metrics)
+            },
+        )
+    }
+
+    /// Searches out-of-core segments reusing a pinned [`crate::candidate_evidence::SharedSearchEligibility`]
+    /// set under caller runtime admission (#2964).
+    pub fn search_with_shared_eligibility_admitted(
+        &self,
+        overlay: Option<&SearchOutOfCoreDeltaOverlay>,
+        request: &crate::candidate_evidence::SearchCandidateRequest,
+        options: SearchQueryOptions,
+        shared: &crate::candidate_evidence::SharedSearchEligibility,
+        execution: SearchOutOfCoreExecutionContext<'_>,
+        permit: &hawdb_qos::RuntimePermit,
+    ) -> Result<crate::TypedSearchOutOfCoreOutput> {
+        let task = execution
+            .vector_execution_options
+            .task_context
+            .ok_or_else(|| {
+                HawDBError::Execution(
+                    "admitted out-of-core search requires the permit's task context".into(),
+                )
+            })?;
+        let working =
+            query_memory::Working::new(execution.vector_execution_options.max_working_bytes, task)?;
+        let io = crate::build_memory::read::QueryIoScope::acquire(task)?;
+        let (mut output, typed_report, hybrid_plan_decision) = self
+            .search_with_materializer_and_typed_report(
+                overlay,
+                &request.query_text,
+                request.query_embedding.as_deref(),
+                request.mode,
+                options,
+                query_memory::Execution {
+                    base: execution,
+                    query: Some(working.context(task, permit, &io)),
+                    immutable_freshness: false,
+                    scratch: None,
+                    output: None,
+                    typed_predicates: Some(&shared.fence.typed_predicates),
+                    shared_eligibility: Some(shared),
+                },
+                |candidates, context, metrics| {
+                    self.hydrate_hits(candidates, context, SearchHitHydration::Documents, metrics)
+                },
+            )?;
+        output.metrics.query_memory_peak_bytes = working.peak_bytes();
+        Ok(crate::TypedSearchOutOfCoreOutput::new(output, typed_report)
+            .with_hybrid_vector_plan_decision(hybrid_plan_decision))
     }
 
     /// Searches out-of-core segments with typed predicates under caller runtime admission.
@@ -4004,6 +4087,7 @@ impl SearchOutOfCoreReader {
                     scratch: None,
                     output: None,
                     typed_predicates: Some(&typed_predicates),
+                    shared_eligibility: None,
                 },
                 |candidates, context, metrics| {
                     self.hydrate_hits(candidates, context, SearchHitHydration::Documents, metrics)
@@ -4581,6 +4665,7 @@ impl SearchOutOfCoreReader {
             scratch,
             output,
             typed_predicates,
+            shared_eligibility,
         } = execution.into();
         let empty_typed = hawdb_optimizer_predicate::TypedSearchPredicateSet::empty();
         let typed_predicates = typed_predicates.unwrap_or(&empty_typed);
@@ -4674,20 +4759,78 @@ impl SearchOutOfCoreReader {
         predicate_pushdown.report.parse_error =
             output_memory.optional(predicate_pushdown.report.parse_error.as_deref())?;
         let mut metrics = SearchOutOfCoreMetrics::default();
-        let candidate_set = self.build_candidate_set_typed(
-            candidate_set::CandidateFilter {
-                predicates: &predicate_pushdown.predicates,
-                typed_predicates: Some(typed_predicates),
-                eligible: None,
+        let (candidate_set, allowed_overlay_ids, filtered_document_count) = if let Some(shared) =
+            shared_eligibility
+        {
+            self.validate_shared_eligibility_fence(
+                shared,
                 overlay,
-            },
-            &mut predicate_pushdown.report,
-            &mut typed_report,
-            &mut metrics,
-            query,
-            scratch,
-            output_memory,
-        )?;
+                policy_epoch,
+                &metadata_filters,
+                typed_predicates,
+            )?;
+            shared.record_reuse();
+            predicate_pushdown.report.segment_count = self
+                .segments
+                .iter()
+                .map(|segment| segment.descriptor.segments.len())
+                .sum();
+            predicate_pushdown
+                .report
+                .segment_pruning_candidate_document_count = self.manifest.document_count;
+            predicate_pushdown.report.persisted_segment_descriptor_used = true;
+            match &shared.backing {
+                crate::candidate_evidence::SharedEligibilityBacking::All(count) => {
+                    (CandidateSet::All(*count), None, *count)
+                }
+                crate::candidate_evidence::SharedEligibilityBacking::OutOfCore {
+                    blocks,
+                    overlay_ids,
+                    base_cardinality,
+                    total_cardinality,
+                } => (
+                    CandidateSet::Shared {
+                        blocks: blocks.as_slice(),
+                        cardinality: *base_cardinality,
+                    },
+                    Some(overlay_ids.as_slice()),
+                    *total_cardinality,
+                ),
+                crate::candidate_evidence::SharedEligibilityBacking::Resident { .. } => {
+                    return Err(HawDBError::Execution(
+                            "shared search eligibility was prepared on a resident projection and cannot be used on an out-of-core projection".into(),
+                        ));
+                }
+            }
+        } else {
+            let candidate_set = self.build_candidate_set_typed(
+                candidate_set::CandidateFilter {
+                    predicates: &predicate_pushdown.predicates,
+                    typed_predicates: Some(typed_predicates),
+                    eligible: None,
+                    overlay,
+                },
+                &mut predicate_pushdown.report,
+                &mut typed_report,
+                &mut metrics,
+                query,
+                scratch,
+                output_memory,
+            )?;
+            let filtered = match &candidate_set {
+                CandidateSet::All(count) => *count,
+                CandidateSet::Spilled(_) | CandidateSet::Shared { .. } => candidate_set
+                    .cardinality()
+                    .saturating_add(overlay.map_or(0, |overlay| {
+                        overlay.matching_predicates_count(
+                            &predicate_pushdown.predicates,
+                            typed_predicates,
+                            &mut typed_report.malformed_typed_metadata_count,
+                        )
+                    })),
+            };
+            (candidate_set, None, filtered)
+        };
         if !typed_predicates.is_empty() || typed_predicates.is_unsatisfiable() {
             let typed_count = typed_predicates.predicates().len();
             predicate_pushdown.report.input_predicate_count = predicate_pushdown
@@ -4700,20 +4843,6 @@ impl SearchOutOfCoreReader {
                 .saturating_add(typed_count);
             predicate_pushdown.report.unsatisfiable |= typed_predicates.is_unsatisfiable();
         }
-        let filtered_document_count = match &candidate_set {
-            CandidateSet::All(count) => *count,
-            CandidateSet::Spilled(_) => {
-                candidate_set
-                    .cardinality()
-                    .saturating_add(overlay.map_or(0, |overlay| {
-                        overlay.matching_predicates_count(
-                            &predicate_pushdown.predicates,
-                            typed_predicates,
-                            &mut typed_report.malformed_typed_metadata_count,
-                        )
-                    }))
-            }
-        };
         let candidate_report = SearchCandidateSetReport {
             id_space: output_memory.text("search_projection_document_id")?,
             representation: output_memory.text(candidate_set.representation())?,
@@ -4797,6 +4926,7 @@ impl SearchOutOfCoreReader {
                 &predicate_pushdown.predicates,
                 typed_predicates,
                 overlay,
+                allowed_overlay_ids,
                 &mut metrics,
                 query,
             )?)
@@ -4838,6 +4968,7 @@ impl SearchOutOfCoreReader {
                     candidate_window: options.rank_window,
                     query,
                     overlay,
+                    allowed_overlay_ids,
                     predicates: &predicate_pushdown.predicates,
                     typed_predicates,
                 },

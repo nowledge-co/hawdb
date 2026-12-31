@@ -202,16 +202,6 @@ pub struct AppendSegmentReadOutput {
 pub struct AppendSegmentWriter;
 
 impl AppendSegmentWriter {
-    pub(in crate::append_table) fn encode_with_work_context(
-        generation: u64,
-        source_commit_epoch: u64,
-        rows: &[AppendTableRow],
-        config: AppendSegmentConfig,
-        work: &crate::background::CheckpointWorkContext,
-    ) -> Result<checkpoint::CheckpointSegmentWriteOutput, AppendTableError> {
-        checkpoint::encode(generation, source_commit_epoch, rows, config, work)
-    }
-
     pub fn encode(
         generation: u64,
         source_commit_epoch: u64,

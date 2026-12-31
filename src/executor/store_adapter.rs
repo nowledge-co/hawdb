@@ -321,6 +321,25 @@ impl<S: std::ops::Deref<Target = GraphStore>> GraphExecutionRead for GraphStoreE
         .map(to_execution_control)
     }
 
+    fn visit_projected_relationships_with_lease(
+        &self,
+        rel_type: Option<RelTypeId>,
+        required_properties: &BTreeSet<String>,
+        task_context: Option<&hawdb_core::RuntimeTaskContext>,
+        admit: &mut dyn FnMut(usize) -> Result<Option<hawdb_executor::QueryMemoryLease>>,
+        consumer: &mut dyn FnMut(RelRecord) -> Result<ScanControl>,
+    ) -> Result<ScanControl> {
+        GraphStore::visit_projected_relationships_with_permit(
+            &self.0,
+            rel_type,
+            required_properties,
+            task_context,
+            admit,
+            &mut |record, _lease| consumer(record).map(to_store_control),
+        )
+        .map(to_execution_control)
+    }
+
     fn visit_nodes_with_allocation(
         &self,
         label_id: Option<LabelId>,

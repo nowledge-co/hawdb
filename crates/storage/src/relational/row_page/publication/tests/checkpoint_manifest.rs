@@ -57,10 +57,12 @@ pub(super) fn empty_manifest(count: usize) -> RelationalRowPageRootManifest {
                 page_count: 0,
                 lower_bound: Vec::new(),
                 upper_bound: Vec::new(),
+                dir_root: None,
             }
         })
         .collect();
     RelationalRowPageRootManifest {
+        format_version: manifest::flat_format_version_for_tables(&tables),
         generation: 1,
         source_commit_epoch: 10,
         previous_generation: None,
@@ -76,6 +78,7 @@ pub(super) fn empty_manifest(count: usize) -> RelationalRowPageRootManifest {
         overflow_root: None,
         tables,
         physical_generations: Vec::new(),
+        dir_generations: Vec::new(),
     }
 }
 

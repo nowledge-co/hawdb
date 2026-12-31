@@ -2894,6 +2894,31 @@ impl CanonicalSegmentReader {
         })
     }
 
+    /// Like [`Self::scan_relationship_inputs_control`], except each layout's
+    /// allocation bound covers only `required_properties`.
+    pub(crate) fn scan_projected_relationship_inputs_control(
+        &self,
+        required_properties: &BTreeSet<String>,
+        mut consumer: impl FnMut(
+            CanonicalRelationshipInput<'_>,
+        ) -> Result<CanonicalScanControl, CanonicalSegmentError>,
+    ) -> Result<(CanonicalReadReport, CanonicalScanControl), CanonicalSegmentError> {
+        self.scan_relationship_payloads_control(|id, payload| {
+            consumer(CanonicalRelationshipInput {
+                id,
+                layout: selected_relationship_payload_layout(
+                    payload,
+                    self.record_property_keys(),
+                    self.record_property_spills(),
+                    Some(required_properties),
+                )?,
+                payload,
+                property_keys: self.record_property_keys(),
+                property_spills: self.record_property_spills(),
+            })
+        })
+    }
+
     pub(crate) fn scan_relationship_layouts_control(
         &self,
         mut consumer: impl FnMut(
@@ -5082,6 +5107,36 @@ impl CanonicalRelationshipInput<'_> {
             self.property_spills,
             self.property_keys,
         )
+    }
+    /// Call only after admission of `layout.allocation_bytes` for the same
+    /// `required_properties`. Unrequested property values are validated and skipped.
+    pub(crate) fn decode_projected(
+        self,
+        required_properties: &BTreeSet<String>,
+    ) -> Result<RelRecord, CanonicalSegmentError> {
+        let mut cursor = SliceCursor::new(self.payload);
+        let source = NodeId(cursor.read_varint_u64()?);
+        let target = NodeId(cursor.read_varint_u64()?);
+        let rel_type = RelTypeId(cursor.read_varint_u32()?);
+        let properties = decode_projected_record_properties(
+            &mut cursor,
+            self.property_spills,
+            self.property_keys,
+            required_properties,
+            false,
+        )?;
+        if !cursor.is_empty() {
+            return Err(CanonicalSegmentError::Corrupt(
+                "projected relationship record has trailing bytes".to_string(),
+            ));
+        }
+        Ok(RelRecord {
+            id: self.id,
+            source,
+            target,
+            rel_type,
+            properties,
+        })
     }
 }
 

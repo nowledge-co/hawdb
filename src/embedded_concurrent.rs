@@ -201,8 +201,11 @@ impl HawDBConcurrentEmbedded {
         }
         let view = self.owner.view()?;
         let uses_snapshot = prepared.uses_snapshot();
+        // Compare the admitted plan with the published planning configuration.
+        // A read-only snapshot can use resident indexes for an unindexed
+        // checkpoint without changing the handle's requested configuration.
         let (prepared, _memory) =
-            prepared.into_statement_for(&view.sql_planning.identity, view.snapshot.config())?;
+            prepared.into_statement_for(&view.sql_planning.identity, &view.sql_planning.config)?;
         let result = if uses_snapshot {
             self.owner
                 .finish_read(view.query_sql_observed(request, prepared))

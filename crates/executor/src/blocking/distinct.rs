@@ -358,7 +358,8 @@ pub fn stream_ordered_distinct_batches<P>(
             context.memory.batch_payload_bytes,
         ),
     );
-    let mut last_values: Option<BTreeMap<String, Value>> = None;
+    let mut last_values: Vec<(String, Value)> = Vec::new();
+    let mut has_last_row = false;
     let mut last_node_ids: Vec<(Arc<str>, u64)> = Vec::new();
     let mut last_rel_ids: Vec<(Arc<str>, u64)> = Vec::new();
     let mut last_bytes = 0usize;
@@ -369,27 +370,63 @@ pub fn stream_ordered_distinct_batches<P>(
         for binding in batch {
             runtime_checkpoint(context.task_context)?;
             input_rows = input_rows.saturating_add(1);
-            if last_values.as_ref().is_some_and(|prev| {
-                prev == &binding.values
-                    && ordered_distinct_entities_match(&last_node_ids, &last_rel_ids, &binding)
-            }) {
+            let same_keys = has_last_row
+                && last_values.len() == binding.values.len()
+                && last_values
+                    .iter()
+                    .zip(binding.values.keys())
+                    .all(|((prev_k, _), cur_k)| prev_k == cur_k);
+            if same_keys
+                && last_values
+                    .iter()
+                    .zip(binding.values.values())
+                    .all(|((_, prev_v), cur_v)| prev_v == cur_v)
+                && ordered_distinct_entities_match(&last_node_ids, &last_rel_ids, &binding)
+            {
                 continue;
             }
             let next_bytes = ordered_distinct_values_bytes(&binding.values)
                 .saturating_add(ordered_distinct_entity_ids_bytes(&binding));
             ensure_operator_item_fits("DistinctExec", next_bytes, &tracker)?;
-            // Drop and release the previous comparison state before charging
-            // and cloning the next row so old and new copies never overlap in
-            // memory and budget refusal never clones `binding.values`.
-            last_values = None;
+            // Release the previous value payloads and entity IDs before charging
+            // and cloning the next row so old and new value copies never overlap in
+            // memory and budget refusal never clones `binding.values`. When column
+            // keys match identically, keep the exact-sized `String` keys in place
+            // to eliminate per-distinct-row key clones (and clear them on refusal).
+            has_last_row = false;
+            if same_keys {
+                for (_, value) in &mut last_values {
+                    *value = Value::Null;
+                }
+            } else {
+                last_values.clear();
+            }
             last_node_ids.clear();
             last_rel_ids.clear();
             if last_bytes > 0 {
                 tracker.release(last_bytes);
                 last_bytes = 0;
             }
-            tracker.try_charge(next_bytes)?;
-            last_values = Some(binding.values.clone());
+            if let Err(err) = tracker.try_charge(next_bytes) {
+                last_values.clear();
+                return Err(err);
+            }
+            if same_keys {
+                for ((_, prev_v), cur_v) in last_values.iter_mut().zip(binding.values.values()) {
+                    *prev_v = cur_v.clone();
+                }
+            } else {
+                if last_values.capacity() < binding.values.len() {
+                    last_values.reserve_exact(binding.values.len());
+                }
+                last_values.extend(
+                    binding
+                        .values
+                        .iter()
+                        .map(|(name, value)| (name.clone(), value.clone())),
+                );
+            }
+            has_last_row = true;
             if !binding.nodes.is_empty() {
                 last_node_ids.extend(
                     binding
@@ -494,11 +531,98 @@ pub fn stream_distinct_batches<P>(
 const INLINE_FUSED_DISTINCT_COLS: usize = 8;
 static NULL_VALUE: Value = Value::Null;
 
+struct FusedDistinctNodeScan<'a> {
+    label_id: hawdb_core::LabelId,
+    sorted_items: Vec<&'a Projection>,
+    property_filter: Option<hawdb_storage_contracts::mutation::PropertyFilter>,
+}
+
+/// Returns `true` only when `property_filter_from_predicate(predicate)` has
+/// exact three-valued Kleene parity with `PreparedPredicate` over a resident
+/// `&NodeRecord` reading only `id` or properties in `required_properties` from
+/// `scan_variable` (#2341). Explicitly excludes `PropertyNotEq` and `Value::Null`
+/// literals until `storage-contracts`'s `leaf_truth` fix lands.
+fn fused_distinct_predicate_exact(
+    predicate: &hawdb_plan_cypher::Predicate,
+    scan_variable: &str,
+    required_properties: &[String],
+) -> bool {
+    use hawdb_plan_cypher::Predicate;
+    const MAX_INLINE_IN_VALUES: usize = 16;
+    let has_prop = |property: &str| required_properties.iter().any(|req| req == property);
+    match predicate {
+        Predicate::And(predicates) | Predicate::Or(predicates) => predicates
+            .iter()
+            .all(|pred| fused_distinct_predicate_exact(pred, scan_variable, required_properties)),
+        Predicate::Not(predicate) => {
+            fused_distinct_predicate_exact(predicate, scan_variable, required_properties)
+        }
+        Predicate::IdEq { variable, value }
+        | Predicate::IdNotEq { variable, value }
+        | Predicate::IdCompare {
+            variable, value, ..
+        } => variable == scan_variable && !matches!(value, Value::Null),
+        Predicate::IdIn { variable, values } => {
+            variable == scan_variable && values.len() <= MAX_INLINE_IN_VALUES
+        }
+        Predicate::PropertyEq {
+            variable,
+            property,
+            value,
+        }
+        | Predicate::PropertyCompare {
+            variable,
+            property,
+            value,
+            ..
+        }
+        | Predicate::PropertyListContains {
+            variable,
+            property,
+            value,
+        } => variable == scan_variable && has_prop(property) && !matches!(value, Value::Null),
+        Predicate::PropertyContains {
+            variable, property, ..
+        }
+        | Predicate::PropertyStartsWith {
+            variable, property, ..
+        }
+        | Predicate::PropertyEndsWith {
+            variable, property, ..
+        }
+        | Predicate::PropertyRegexMatch {
+            variable, property, ..
+        }
+        | Predicate::PropertyIsNull { variable, property }
+        | Predicate::PropertyIsNotNull { variable, property } => {
+            variable == scan_variable && has_prop(property)
+        }
+        Predicate::PropertyIn {
+            variable,
+            property,
+            values,
+        } => {
+            variable == scan_variable && has_prop(property) && values.len() <= MAX_INLINE_IN_VALUES
+        }
+        Predicate::ConstantBool(_)
+        | Predicate::PropertyNotEq { .. }
+        | Predicate::PropertyListContainsLower { .. }
+        | Predicate::ExpressionEq { .. }
+        | Predicate::ExpressionNotEq { .. }
+        | Predicate::ExpressionCompare { .. }
+        | Predicate::ExpressionContains { .. }
+        | Predicate::ExpressionRegexMatch { .. }
+        | Predicate::ExpressionIn { .. }
+        | Predicate::RelationshipExists { .. }
+        | Predicate::BoundRelationshipExists { .. } => false,
+    }
+}
+
 fn fused_distinct_node_scan<'a>(
     input: &'a PhysicalPlan,
     source: &dyn BindingBatchSource,
     context: BlockingExecutionContext<'_>,
-) -> Option<(hawdb_core::LabelId, Vec<&'a Projection>)> {
+) -> Option<FusedDistinctNodeScan<'a>> {
     if !source.allows_fused_resident_node_scan() {
         return None;
     }
@@ -512,19 +636,20 @@ fn fused_distinct_node_scan<'a>(
     {
         return None;
     }
-    let (variable, label, required_properties, scan_items) = match input {
+    let (variable, label, required_properties, predicate, scan_items) = match input {
         PhysicalPlan::NodeProjectionScanExec {
             variable,
             label,
             required_properties,
             access: hawdb_plan_cypher::NodeProjectionAccess::LabelScan,
-            predicate: None,
+            predicate,
             items,
             ..
         } if !items.is_empty() => (
             variable.as_str(),
             label.as_str(),
             required_properties.as_slice(),
+            predicate.as_ref(),
             items.as_slice(),
         ),
         _ => return None,
@@ -560,9 +685,22 @@ fn fused_distinct_node_scan<'a>(
     }) {
         return None;
     }
+    let property_filter = match predicate {
+        None => None,
+        Some(pred) => {
+            if !fused_distinct_predicate_exact(pred, variable, required_properties) {
+                return None;
+            }
+            Some(crate::expression::property_filter_from_predicate(pred).ok()?)
+        }
+    };
     let mut sorted_items: Vec<&Projection> = scan_items.iter().collect();
     sorted_items.sort_by(|left, right| left.name.as_str().cmp(right.name.as_str()));
-    Some((label_id, sorted_items))
+    Some(FusedDistinctNodeScan {
+        label_id,
+        sorted_items,
+        property_filter,
+    })
 }
 
 fn simple_distinct_node_value<'a>(
@@ -589,10 +727,10 @@ fn run_fused_distinct_node_scan(
     input: &PhysicalPlan,
     operator: &mut DistinctOperator<'_>,
     context: BlockingExecutionContext<'_>,
-    label_id: hawdb_core::LabelId,
-    sorted_items: &[&Projection],
+    fused: &FusedDistinctNodeScan<'_>,
     output_limit: Option<usize>,
 ) -> Result<()> {
+    let sorted_items = fused.sorted_items.as_slice();
     context.observer.record_operator_start(input);
     let scanned_rows = {
         let scan_account = context
@@ -607,16 +745,21 @@ fn run_fused_distinct_node_scan(
         let store = context.graph.expect("checked in eligibility");
         let scan = store.scan_nodes_with_filter_pruning_admitted(
             context.catalog,
-            Some(label_id),
-            None,
+            Some(fused.label_id),
+            fused.property_filter.as_ref(),
             &mut |bytes| crate::store::admit_graph_read(&scan_account, context.task_context, bytes),
         )?;
         context.observer.record_scan_pruning_report(scan.report);
         let mut scanned_rows = 0usize;
         for node in scan.nodes {
             runtime_checkpoint(context.task_context)?;
-            scanned_rows = scanned_rows.saturating_add(1);
             let node = node.as_ref();
+            if let Some(filter) = fused.property_filter.as_ref()
+                && !crate::predicate::node_matches_property_filter(node, filter)
+            {
+                continue;
+            }
+            scanned_rows = scanned_rows.saturating_add(1);
             if sorted_items.len() <= INLINE_FUSED_DISTINCT_COLS {
                 let mut slots: [Option<crate::expression::ProjectedValue<'_>>;
                     INLINE_FUSED_DISTINCT_COLS] = std::array::from_fn(|_| None);
@@ -740,33 +883,85 @@ fn run_fused_distinct_project(
     let graph = context.expression_graph();
     context.observer.record_operator_start(project_plan);
     let mut projected_rows = 0usize;
+    let use_stack_probe = items.len() <= 8
+        && !matches!(
+            items.last().map(|item| &item.expression),
+            Some(hawdb_plan_cypher::ProjectionExpression::Variable { .. })
+        );
     source.execute(inner, ExecutionLimit::unlimited(), &mut |batch| {
         for mut binding in batch {
             runtime_checkpoint(context.task_context)?;
             let layout = working.reserve(prep_bytes)?;
-            let mut owned_values = vec![Value::Null; items.len()];
-            // Evaluate strictly left-to-right in original `items` order so
-            // error precedence is unchanged, then place each value into its
-            // sorted `Compact` column slot.
-            for (orig_idx, item) in items.iter().enumerate() {
-                let value = if orig_idx + 1 == items.len()
-                    && let hawdb_plan_cypher::ProjectionExpression::Variable { variable } =
-                        &item.expression
-                {
-                    if let Some(node) = binding.nodes.take_shared_record(variable) {
-                        let _value_lease = working
-                            .reserve(crate::expression::node_value_bytes(&node, context.catalog))?;
-                        match node.try_unwrap() {
-                            Ok(record) => {
-                                crate::expression::node_value_record_owned(record, context.catalog)
-                            }
-                            Err(shared) => crate::expression::node_value(&shared, context.catalog),
+            let (duplicate, precomputed_hash, owned_values) = if use_stack_probe {
+                let mut stack_slots: [Option<crate::expression::ProjectedValue<'_>>; 8] =
+                    [const { None }; 8];
+                for (orig_idx, item) in items.iter().enumerate() {
+                    let projected = prepared.evaluate_in_graph(
+                        &item.expression,
+                        context.catalog,
+                        &binding,
+                        Some(&working),
+                        context.observer,
+                        graph.as_ref(),
+                    )?;
+                    stack_slots[orig_idx] = Some(projected);
+                }
+                let mut refs: [&Value; 8] = [&Value::Null; 8];
+                for (orig_idx, slot) in stack_slots.iter().enumerate().take(items.len()) {
+                    refs[dest_slot[orig_idx]] = slot.as_ref().expect("evaluated slot").as_ref();
+                }
+                match operator.probe_borrowed(&refs[..items.len()]) {
+                    BorrowedProbe::Duplicate => (true, None, None),
+                    BorrowedProbe::Miss(hash) => {
+                        let mut materialized = vec![Value::Null; items.len()];
+                        for (orig_idx, slot) in stack_slots.iter_mut().enumerate().take(items.len())
+                        {
+                            materialized[dest_slot[orig_idx]] =
+                                slot.take().expect("evaluated slot").into_owned();
                         }
-                    } else if let Some(rel) = binding.relationships.remove(variable) {
-                        let _value_lease = working.reserve(
-                            crate::expression::relationship_value_bytes(&rel, context.catalog),
-                        )?;
-                        crate::expression::relationship_value_owned(rel, context.catalog)
+                        (false, hash, Some(materialized))
+                    }
+                }
+            } else {
+                let mut owned_values = vec![Value::Null; items.len()];
+                // Evaluate strictly left-to-right in original `items` order so
+                // error precedence is unchanged, then place each value into its
+                // sorted `Compact` column slot.
+                for (orig_idx, item) in items.iter().enumerate() {
+                    let value = if orig_idx + 1 == items.len()
+                        && let hawdb_plan_cypher::ProjectionExpression::Variable { variable } =
+                            &item.expression
+                    {
+                        if let Some(node) = binding.nodes.take_shared_record(variable) {
+                            let _value_lease = working.reserve(
+                                crate::expression::node_value_bytes(&node, context.catalog),
+                            )?;
+                            match node.try_unwrap() {
+                                Ok(record) => crate::expression::node_value_record_owned(
+                                    record,
+                                    context.catalog,
+                                ),
+                                Err(shared) => {
+                                    crate::expression::node_value(&shared, context.catalog)
+                                }
+                            }
+                        } else if let Some(rel) = binding.relationships.remove(variable) {
+                            let _value_lease = working.reserve(
+                                crate::expression::relationship_value_bytes(&rel, context.catalog),
+                            )?;
+                            crate::expression::relationship_value_owned(rel, context.catalog)
+                        } else {
+                            prepared
+                                .evaluate_in_graph(
+                                    &item.expression,
+                                    context.catalog,
+                                    &binding,
+                                    Some(&working),
+                                    context.observer,
+                                    graph.as_ref(),
+                                )?
+                                .into_owned()
+                        }
                     } else {
                         prepared
                             .evaluate_in_graph(
@@ -778,25 +973,21 @@ fn run_fused_distinct_project(
                                 graph.as_ref(),
                             )?
                             .into_owned()
-                    }
-                } else {
-                    prepared
-                        .evaluate_in_graph(
-                            &item.expression,
-                            context.catalog,
-                            &binding,
-                            Some(&working),
-                            context.observer,
-                            graph.as_ref(),
-                        )?
-                        .into_owned()
-                };
-                owned_values[dest_slot[orig_idx]] = value;
-            }
+                    };
+                    owned_values[dest_slot[orig_idx]] = value;
+                }
+                (false, None, Some(owned_values))
+            };
             drop(layout);
             drop(binding);
             projected_rows = projected_rows.saturating_add(1);
-            operator.push_owned(sorted_items, owned_values)?;
+            if !duplicate {
+                operator.push_owned_with_hash(
+                    sorted_items,
+                    owned_values.expect("non-duplicate row must be materialized"),
+                    precomputed_hash,
+                )?;
+            }
             if let Some(limit) = output_limit
                 && operator.runs.is_empty()
                 && operator.entries.len() >= limit
@@ -855,7 +1046,7 @@ pub(crate) fn try_stream_distinct_compact_rows(
     execution_limit: ExecutionLimit,
     emit: &mut dyn FnMut(DistinctOutputRow<'_>) -> Result<BatchControl>,
 ) -> Option<Result<BatchControl>> {
-    let (label_id, sorted_items) = fused_distinct_node_scan(input, source, context)?;
+    let fused = fused_distinct_node_scan(input, source, context)?;
     let mut operator = DistinctOperator::new_with_compact(context, true);
     context.observer.record_operator_start(plan);
     if execution_limit.output_rows == Some(0) {
@@ -869,8 +1060,7 @@ pub(crate) fn try_stream_distinct_compact_rows(
         input,
         &mut operator,
         context,
-        label_id,
-        &sorted_items,
+        &fused,
         execution_limit.output_rows,
     ) {
         return Some(Err(err));
@@ -898,15 +1088,8 @@ pub(crate) fn stream_distinct_batches_plan(
         return operator.finish(execution_limit, emit);
     }
     let output_limit = execution_limit.output_rows;
-    if let Some((label_id, sorted_items)) = fused_distinct_node_scan(input, source, context) {
-        run_fused_distinct_node_scan(
-            input,
-            &mut operator,
-            context,
-            label_id,
-            &sorted_items,
-            output_limit,
-        )?;
+    if let Some(fused) = fused_distinct_node_scan(input, source, context) {
+        run_fused_distinct_node_scan(input, &mut operator, context, &fused, output_limit)?;
         return operator.finish(execution_limit, emit);
     }
     source.execute(input, ExecutionLimit::unlimited(), &mut |batch| {
@@ -922,6 +1105,11 @@ pub(crate) fn stream_distinct_batches_plan(
         Ok(BatchControl::Continue)
     })?;
     operator.finish(execution_limit, emit)
+}
+
+enum BorrowedProbe {
+    Duplicate,
+    Miss(Option<u64>),
 }
 
 impl<'a> DistinctOperator<'a> {
@@ -1160,26 +1348,52 @@ impl<'a> DistinctOperator<'a> {
         }
     }
 
-    fn push_owned(&mut self, sorted_items: &[&Projection], values: Vec<Value>) -> Result<()> {
+    /// Probes the dedup table using borrowed projected values without
+    /// allocating a `Vec<Value>` or cloning borrowed payloads on duplicates.
+    fn probe_borrowed(&mut self, values: &[&Value]) -> BorrowedProbe {
+        let Some(schema_id) = self.last_schema_id else {
+            return BorrowedProbe::Miss(None);
+        };
+        let hash = self.hash_borrowed(schema_id, values);
+        if self.contains_borrowed(hash, schema_id, values) {
+            self.input_rows = self.input_rows.saturating_add(1);
+            BorrowedProbe::Duplicate
+        } else {
+            BorrowedProbe::Miss(Some(hash))
+        }
+    }
+
+    fn push_owned_with_hash(
+        &mut self,
+        sorted_items: &[&Projection],
+        values: Vec<Value>,
+        precomputed_hash: Option<u64>,
+    ) -> Result<()> {
         let existing_schema_id = self.last_schema_id;
         let schema_id = existing_schema_id.unwrap_or(0);
         debug_assert_eq!(
             existing_schema_id.is_some(),
             !self.schemas.schemas.is_empty()
         );
-        let hash = {
-            let mut hasher = self.key_hasher.build_hasher();
-            schema_id.hash(&mut hasher);
-            values.len().hash(&mut hasher);
-            for value in &values {
-                value.hash(&mut hasher);
+        let hash = match precomputed_hash {
+            Some(hash) => hash,
+            None => {
+                let mut hasher = self.key_hasher.build_hasher();
+                schema_id.hash(&mut hasher);
+                values.len().hash(&mut hasher);
+                for value in &values {
+                    value.hash(&mut hasher);
+                }
+                let hash = hasher.finish();
+                if existing_schema_id.is_some()
+                    && self.contains_owned_slice(hash, schema_id, &values)
+                {
+                    self.input_rows = self.input_rows.saturating_add(1);
+                    return Ok(());
+                }
+                hash
             }
-            hasher.finish()
         };
-        if existing_schema_id.is_some() && self.contains_owned_slice(hash, schema_id, &values) {
-            self.input_rows = self.input_rows.saturating_add(1);
-            return Ok(());
-        }
         let schema_bytes = if existing_schema_id.is_none() {
             DistinctSchemaInterner::sorted_names_memory_bytes(sorted_items)
         } else {
@@ -2108,5 +2322,516 @@ mod tests {
         assert_eq!(tight_out, vec![make_row(1)]);
         assert_eq!(tight_ledger.snapshot().used_bytes, 0);
         let _ = std::fs::remove_dir_all(&temp_dir);
+    }
+
+    #[test]
+    fn fused_distinct_project_borrowed_probe_handles_dups_types_wide_rows_and_spills() {
+        use hawdb_plan_cypher::ProjectionExpression;
+
+        struct VecSource(Vec<Binding>);
+        impl BindingBatchSource for VecSource {
+            fn execute(
+                &mut self,
+                _plan: &PhysicalPlan,
+                _limit: ExecutionLimit,
+                consumer: &mut dyn FnMut(BindingBatch) -> Result<BatchControl>,
+            ) -> Result<BatchControl> {
+                if self.0.is_empty() {
+                    return Ok(BatchControl::Continue);
+                }
+                consumer(std::mem::take(&mut self.0))
+            }
+        }
+
+        let catalog = Catalog::default();
+        let observer = crate::observer::NoopExecutionObserver;
+        let dummy_input = PhysicalPlan::EmptyExec;
+        let run_case = |rows: Vec<Binding>, items: Vec<Projection>, budget_bytes: usize| {
+            let temp_dir = std::env::temp_dir().join(format!(
+                "hawdb-distinct-probe-{}-{}",
+                std::process::id(),
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap()
+                    .as_nanos()
+            ));
+            std::fs::create_dir_all(&temp_dir).unwrap();
+            let memory = ExecutionMemoryConfig {
+                blocking_operator_bytes: NonZeroUsize::new(budget_bytes).unwrap(),
+                query_memory_bytes: NonZeroUsize::new(budget_bytes.max(128 * 1024)).unwrap(),
+                batch_rows: NonZeroUsize::new(16).unwrap(),
+                spill_directory: temp_dir.clone(),
+                ..ExecutionMemoryConfig::default()
+            };
+            let ledger = QueryMemoryLedger::new(memory.query_memory_bytes);
+            let ctx = BlockingExecutionContext {
+                catalog: &catalog,
+                memory: &memory,
+                memory_ledger: &ledger,
+                task_context: None,
+                observer: &observer,
+                graph: None,
+            };
+            let distinct_plan = PhysicalPlan::DistinctExec {
+                input: Box::new(dummy_input.clone()),
+            };
+            let project_plan = PhysicalPlan::ProjectExec {
+                input: Box::new(dummy_input.clone()),
+                items: items.clone(),
+            };
+            let mut source = VecSource(rows);
+            let mut out = Vec::new();
+            let result = try_stream_distinct_project_compact_rows(
+                &distinct_plan,
+                &project_plan,
+                &items,
+                &mut source,
+                ctx,
+                ExecutionLimit::unlimited(),
+                &mut |row| {
+                    let map = match row {
+                        DistinctOutputRow::OwnedProjected { columns, values } => columns
+                            .iter()
+                            .map(|(name, idx)| (name.clone(), values[*idx].clone()))
+                            .collect::<BTreeMap<_, _>>(),
+                        DistinctOutputRow::Map(map) => map,
+                    };
+                    out.push(map);
+                    Ok(BatchControl::Continue)
+                },
+            )
+            .expect("fused distinct project must apply")
+            .unwrap();
+            assert_eq!(result, BatchControl::Continue);
+            assert_eq!(ledger.snapshot().used_bytes, 0);
+            let _ = std::fs::remove_dir_all(&temp_dir);
+            out
+        };
+
+        let col = |name: &str| Projection {
+            name: name.to_string(),
+            expression: ProjectionExpression::Column(name.to_string()),
+        };
+        let row2 = |a: Value, b: Value| {
+            Binding::values(BTreeMap::from([("a".to_string(), a), ("b".to_string(), b)]))
+        };
+
+        // 1. Duplicates + NULL + -0.0/0.0 + NaN + nested List/Map equality parity.
+        let nested_list = Value::List(vec![Value::Int(1), Value::String("x".into())]);
+        let nested_map = Value::Map(BTreeMap::from([("k".to_string(), Value::Int(2))]));
+        let mixed_rows = vec![
+            row2(Value::String("paris".into()), Value::Int(1)),
+            row2(Value::String("paris".into()), Value::Int(1)),
+            row2(Value::Null, Value::Float(0.0)),
+            row2(Value::Null, Value::Float(-0.0)),
+            row2(Value::Null, Value::Float(f64::NAN)),
+            row2(Value::Null, Value::Float(f64::NAN)),
+            row2(nested_list.clone(), nested_map.clone()),
+            row2(nested_list.clone(), nested_map.clone()),
+        ];
+        let mixed_out = run_case(mixed_rows, vec![col("b"), col("a")], 64 * 1024);
+        assert_eq!(mixed_out.len(), 5, "unexpected dedup count: {mixed_out:?}");
+        assert_eq!(
+            mixed_out[0],
+            BTreeMap::from([
+                ("a".to_string(), Value::String("paris".into())),
+                ("b".to_string(), Value::Int(1)),
+            ])
+        );
+        assert_eq!(
+            mixed_out[4],
+            BTreeMap::from([
+                ("a".to_string(), nested_list),
+                ("b".to_string(), nested_map)
+            ])
+        );
+
+        // 2. Wide row (> 8 columns) exercises Vec fallback cleanly.
+        let wide_names: Vec<String> = (0..10).map(|i| format!("c{i}")).collect();
+        let wide_items: Vec<Projection> = wide_names.iter().map(|n| col(n)).collect();
+        let make_wide = |tag: i64| {
+            Binding::values(
+                wide_names
+                    .iter()
+                    .enumerate()
+                    .map(|(i, n)| (n.clone(), Value::Int(tag + i as i64)))
+                    .collect(),
+            )
+        };
+        let wide_out = run_case(
+            vec![make_wide(0), make_wide(0), make_wide(100)],
+            wide_items,
+            64 * 1024,
+        );
+        assert_eq!(wide_out.len(), 2);
+
+        // 3. Spill path preserves exact dedup results and zeroes the ledger.
+        let mut spill_rows = Vec::new();
+        for i in 0..80_i64 {
+            spill_rows.push(row2(
+                Value::String(format!("city_{:02}_{}", i % 20, "x".repeat(32))),
+                Value::Int(i % 20),
+            ));
+        }
+        let spill_out = run_case(spill_rows, vec![col("a"), col("b")], 1024);
+        assert_eq!(spill_out.len(), 20);
+    }
+
+    #[test]
+    fn filtered_fused_distinct_scan_enforces_kleene_boundaries_and_ordered_reuse() {
+        use hawdb_plan_cypher::{ComparisonOp, Predicate, ProjectionExpression};
+        use hawdb_storage_contracts::{NodeId, NodeRecord};
+        use std::collections::BTreeSet;
+
+        struct FixtureSource;
+        impl BindingBatchSource for FixtureSource {
+            fn execute(
+                &mut self,
+                _: &PhysicalPlan,
+                _: ExecutionLimit,
+                _: &mut dyn FnMut(BindingBatch) -> Result<BatchControl>,
+            ) -> Result<BatchControl> {
+                panic!("fused filtered distinct scan must not invoke fallback source")
+            }
+            fn allows_fused_resident_node_scan(&self) -> bool {
+                true
+            }
+        }
+        struct VecSource(Vec<Binding>);
+        impl BindingBatchSource for VecSource {
+            fn execute(
+                &mut self,
+                _: &PhysicalPlan,
+                _: ExecutionLimit,
+                emit: &mut dyn FnMut(BindingBatch) -> Result<BatchControl>,
+            ) -> Result<BatchControl> {
+                for row in self.0.drain(..) {
+                    if emit(vec![row])? == BatchControl::Stop {
+                        return Ok(BatchControl::Stop);
+                    }
+                }
+                Ok(BatchControl::Continue)
+            }
+        }
+
+        let mut catalog = Catalog::default();
+        let label = catalog.get_or_create_label("N");
+        let make_node = |id: u64, props: Vec<(&str, Value)>| NodeRecord {
+            id: NodeId(id),
+            labels: BTreeSet::from([label]),
+            properties: props.into_iter().map(|(k, v)| (k.to_string(), v)).collect(),
+        };
+        let store = crate::batch::tests::store::ReadFixture {
+            nodes: vec![
+                make_node(
+                    1,
+                    vec![
+                        ("x", Value::Int(10)),
+                        ("grp", Value::Int(1)),
+                        ("tag", Value::String("a".into())),
+                        ("secret", Value::String("hidden".into())),
+                    ],
+                ),
+                make_node(
+                    2,
+                    vec![
+                        ("x", Value::Int(20)),
+                        ("grp", Value::Int(1)),
+                        ("tag", Value::String("a".into())),
+                    ],
+                ),
+                make_node(
+                    3,
+                    vec![
+                        ("x", Value::Int(-5)),
+                        ("grp", Value::Int(2)),
+                        ("tag", Value::String("neg".into())),
+                    ],
+                ),
+                make_node(
+                    4,
+                    vec![
+                        ("x", Value::Null),
+                        ("grp", Value::Int(3)),
+                        ("tag", Value::String("null".into())),
+                    ],
+                ),
+                make_node(
+                    5,
+                    vec![
+                        ("grp", Value::Int(4)),
+                        ("tag", Value::String("miss".into())),
+                    ],
+                ),
+                make_node(
+                    6,
+                    vec![
+                        ("x", Value::String("10".into())),
+                        ("grp", Value::Int(5)),
+                        ("tag", Value::String("str".into())),
+                    ],
+                ),
+                make_node(
+                    7,
+                    vec![
+                        ("x", Value::Int(30)),
+                        ("grp", Value::Int(6)),
+                        ("tag", Value::String("b".into())),
+                    ],
+                ),
+            ],
+            supports_projected_node_scans: true,
+            ..Default::default()
+        };
+        let req = vec!["grp".to_string(), "tag".to_string(), "x".to_string()];
+        let items = vec![
+            Projection {
+                name: "grp".into(),
+                expression: ProjectionExpression::Property {
+                    variable: "a".into(),
+                    property: "grp".into(),
+                },
+            },
+            Projection {
+                name: "tag".into(),
+                expression: ProjectionExpression::Property {
+                    variable: "a".into(),
+                    property: "tag".into(),
+                },
+            },
+        ];
+        let run_fused = |label_name: &str, predicate: Predicate| {
+            let plan = PhysicalPlan::NodeProjectionScanExec {
+                variable: "a".into(),
+                label: label_name.into(),
+                access: hawdb_plan_cypher::NodeProjectionAccess::LabelScan,
+                required_properties: req.clone(),
+                predicate: Some(predicate),
+                items: items.clone(),
+            };
+            let budget = std::num::NonZeroUsize::new(1024 * 1024).unwrap();
+            let ledger = QueryMemoryLedger::new(budget);
+            let memory = ExecutionMemoryConfig {
+                query_memory_bytes: budget,
+                blocking_operator_bytes: budget,
+                batch_payload_bytes: budget,
+                ..Default::default()
+            };
+            let observer = crate::observer::QueryExecutionObserver::default();
+            let context = BlockingExecutionContext {
+                catalog: &catalog,
+                graph: Some(&store),
+                memory: &memory,
+                memory_ledger: &ledger,
+                observer: &observer,
+                task_context: None,
+            };
+            let mut source = FixtureSource;
+            let mut rows = Vec::new();
+            let result = stream_distinct_batches_plan(
+                &plan,
+                &mut source,
+                context,
+                ExecutionLimit::unlimited(),
+                &mut |batch| {
+                    rows.extend(batch.into_iter().map(|b| b.values));
+                    Ok(BatchControl::Continue)
+                },
+            )
+            .unwrap();
+            assert_eq!(result, BatchControl::Continue);
+            assert_eq!(ledger.snapshot().used_bytes, 0);
+            rows
+        };
+
+        // Valid range predicate: duplicates (1, "a") collapsed, -5/NULL/missing excluded,
+        // string "10" compares by HawDB total order (matches #3120), no secret leaked.
+        let gte_zero = Predicate::PropertyCompare {
+            variable: "a".into(),
+            property: "x".into(),
+            op: ComparisonOp::Gte,
+            value: Value::Int(0),
+        };
+        let rows = run_fused("N", gte_zero.clone());
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0].get("grp"), Some(&Value::Int(1)));
+        assert_eq!(rows[0].get("tag"), Some(&Value::String("a".into())));
+        assert_eq!(rows[1].get("grp"), Some(&Value::Int(6)));
+        assert!(!format!("{rows:?}").contains("hidden"));
+
+        // IS NULL matches both stored NULL (id 4) and missing (id 5).
+        let is_null = Predicate::PropertyIsNull {
+            variable: "a".into(),
+            property: "x".into(),
+        };
+        let null_rows = run_fused("N", is_null);
+        assert_eq!(null_rows.len(), 2);
+        assert_eq!(null_rows[0].get("grp"), Some(&Value::Int(3)));
+        assert_eq!(null_rows[1].get("grp"), Some(&Value::Int(4)));
+
+        // Allow-list exclusions: PropertyNotEq, NULL literal, multi-label, unprojected filter col,
+        // cross-variable, and PropertyIn > 16 must decline fused scan cleanly.
+        let budget = std::num::NonZeroUsize::new(1024 * 1024).unwrap();
+        let ledger = QueryMemoryLedger::new(budget);
+        let memory = ExecutionMemoryConfig {
+            query_memory_bytes: budget,
+            blocking_operator_bytes: budget,
+            batch_payload_bytes: budget,
+            ..Default::default()
+        };
+        let observer = crate::observer::QueryExecutionObserver::default();
+        let context = BlockingExecutionContext {
+            catalog: &catalog,
+            graph: Some(&store),
+            memory: &memory,
+            memory_ledger: &ledger,
+            observer: &observer,
+            task_context: None,
+        };
+        let source = FixtureSource;
+        for (lbl, pred) in [
+            ("N:M", gte_zero.clone()),
+            (
+                "N",
+                Predicate::PropertyNotEq {
+                    variable: "a".into(),
+                    property: "x".into(),
+                    value: Value::Int(10),
+                },
+            ),
+            (
+                "N",
+                Predicate::PropertyEq {
+                    variable: "a".into(),
+                    property: "x".into(),
+                    value: Value::Null,
+                },
+            ),
+            (
+                "N",
+                Predicate::PropertyEq {
+                    variable: "other".into(),
+                    property: "x".into(),
+                    value: Value::Int(10),
+                },
+            ),
+            (
+                "N",
+                Predicate::PropertyIn {
+                    variable: "a".into(),
+                    property: "x".into(),
+                    values: (0..17).map(Value::Int).collect(),
+                },
+            ),
+        ] {
+            let plan = PhysicalPlan::NodeProjectionScanExec {
+                variable: "a".into(),
+                label: lbl.into(),
+                access: hawdb_plan_cypher::NodeProjectionAccess::LabelScan,
+                required_properties: req.clone(),
+                predicate: Some(pred),
+                items: items.clone(),
+            };
+            assert!(
+                fused_distinct_node_scan(&plan, &source, context).is_none(),
+                "expected decline for label={lbl}"
+            );
+        }
+        assert!(!fused_distinct_predicate_exact(
+            &gte_zero,
+            "a",
+            &["grp".to_string(), "tag".to_string()]
+        ));
+
+        // Ordered DISTINCT `Vec<(String, Value)>` buffer reuse preserves dedup, key order,
+        // varying key counts, empty rows, and zero leaked ledger bytes.
+        let ordered_rows = vec![
+            Binding::values(BTreeMap::from([
+                ("a".into(), Value::Int(1)),
+                ("b".into(), Value::String("x".into())),
+            ])),
+            Binding::values(BTreeMap::from([
+                ("a".into(), Value::Int(1)),
+                ("b".into(), Value::String("x".into())),
+            ])),
+            Binding::values(BTreeMap::from([
+                ("a".into(), Value::Int(1)),
+                ("b".into(), Value::String("z".into())),
+            ])),
+            Binding::values(BTreeMap::from([
+                ("a".into(), Value::Int(1)),
+                ("b".into(), Value::String("z".into())),
+            ])),
+            Binding::values(BTreeMap::from([
+                ("a".into(), Value::Int(2)),
+                ("b".into(), Value::String("y".into())),
+                ("c".into(), Value::Null),
+            ])),
+            Binding::values(BTreeMap::from([
+                ("a".into(), Value::Int(2)),
+                ("b".into(), Value::String("y".into())),
+                ("c".into(), Value::Null),
+            ])),
+            Binding::values(BTreeMap::new()),
+            Binding::values(BTreeMap::new()),
+        ];
+        let dummy = PhysicalPlan::SeqNodeScan {
+            variable: "a".into(),
+            label: "N".into(),
+        };
+        let mut vec_source = VecSource(ordered_rows);
+        let mut out = Vec::new();
+        let res = stream_ordered_distinct_batches(
+            &dummy,
+            &mut vec_source,
+            context,
+            ExecutionLimit::unlimited(),
+            &mut |batch| {
+                out.extend(batch.into_iter().map(|b| b.values));
+                Ok(BatchControl::Continue)
+            },
+        )
+        .unwrap();
+        assert_eq!(res, BatchControl::Continue);
+        assert_eq!(out.len(), 4);
+        assert_eq!(out[0].get("b"), Some(&Value::String("x".into())));
+        assert_eq!(out[1].get("b"), Some(&Value::String("z".into())));
+        assert_eq!(out[2].len(), 3);
+        assert!(out[3].is_empty());
+        assert_eq!(ledger.snapshot().used_bytes, 0);
+
+        // Same-key budget refusal clears retained keys and leaks zero ledger bytes.
+        let tight_budget = std::num::NonZeroUsize::new(512).unwrap();
+        let tight_ledger = QueryMemoryLedger::new(tight_budget);
+        let tight_memory = ExecutionMemoryConfig {
+            query_memory_bytes: tight_budget,
+            blocking_operator_bytes: tight_budget,
+            batch_payload_bytes: tight_budget,
+            ..Default::default()
+        };
+        let tight_context = BlockingExecutionContext {
+            catalog: &catalog,
+            graph: Some(&store),
+            memory: &tight_memory,
+            memory_ledger: &tight_ledger,
+            observer: &observer,
+            task_context: None,
+        };
+        let mut tight_source = VecSource(vec![
+            Binding::values(BTreeMap::from([("k".into(), Value::String("ok".into()))])),
+            Binding::values(BTreeMap::from([(
+                "k".into(),
+                Value::String("x".repeat(600)),
+            )])),
+        ]);
+        let tight_err = stream_ordered_distinct_batches(
+            &dummy,
+            &mut tight_source,
+            tight_context,
+            ExecutionLimit::unlimited(),
+            &mut |_| Ok(BatchControl::Continue),
+        );
+        assert!(tight_err.is_err());
+        assert_eq!(tight_ledger.snapshot().used_bytes, 0);
     }
 }

@@ -158,4 +158,77 @@ describe("Bun transactions", () => {
       reopened.close();
     }, 60_000);
   }
+
+  test("reads beyond 4,096 cumulative indexed rows in one transaction on an imported database (#3074)", () => {
+    const directory = mkdtempSync(join(tmpdir(), "hawdb-bun-tx-budget-"));
+    directories.push(directory);
+    const dumpPath = join(directory, "dump");
+    const dbPath = join(directory, "db");
+
+    const src = library.openInMemory();
+    try {
+      src.querySQL("CREATE TABLE events (seq BIGINT PRIMARY KEY, stream TEXT NOT NULL)");
+      src.querySQL("CREATE INDEX events_stream ON events (stream, seq)");
+      for (let i = 0; i < 2000; i += 100) {
+        const values = Array.from({ length: 100 }, (_, j) => `(${i + j + 1},'s0')`);
+        src.querySQL(`INSERT INTO events VALUES ${values.join(",")}`);
+      }
+      src.export(dumpPath);
+    } finally {
+      src.close();
+    }
+
+    library.import(dumpPath, dbPath);
+    const db = library.open(dbPath);
+    try {
+      // Exact 4,096 and 4,097 cumulative visit counts plus three complete 2,000-row reads.
+      const counts4096 = db.transaction((tx) =>
+        [2000, 2000, 96].map(
+          (limit) =>
+            tx.querySQL(
+              `SELECT seq FROM events WHERE stream = $1 ORDER BY seq LIMIT ${limit}`,
+              ["s0"],
+            ).rows.length,
+        ),
+      );
+      expect(counts4096).toEqual([2000, 2000, 96]);
+
+      const counts4097 = db.transaction((tx) =>
+        [2000, 2000, 97].map(
+          (limit) =>
+            tx.querySQL(
+              `SELECT seq FROM events WHERE stream = $1 ORDER BY seq LIMIT ${limit}`,
+              ["s0"],
+            ).rows.length,
+        ),
+      );
+      expect(counts4097).toEqual([2000, 2000, 97]);
+
+      const counts6000 = db.transaction((tx) =>
+        [1, 2, 3].map(
+          () =>
+            tx.querySQL("SELECT seq FROM events WHERE stream = $1 ORDER BY seq", ["s0"]).rows
+              .length,
+        ),
+      );
+      expect(counts6000).toEqual([2000, 2000, 2000]);
+    } finally {
+      db.close();
+    }
+
+    // Host per-statement ceiling of 2,000 rows still permits 3 x 2,000 rows in one transaction.
+    const bounded = library.open(dbPath, { maxReadResultRows: 2000 });
+    try {
+      const counts = bounded.transaction((tx) =>
+        [1, 2, 3].map(
+          () =>
+            tx.querySQL("SELECT seq FROM events WHERE stream = $1 ORDER BY seq", ["s0"]).rows
+              .length,
+        ),
+      );
+      expect(counts).toEqual([2000, 2000, 2000]);
+    } finally {
+      bounded.close();
+    }
+  }, 60_000);
 });

@@ -3385,7 +3385,7 @@ impl<F: FnMut() -> hawdb_core::temporal::PlainDateTime> MutationBatchStaging<F> 
                             );
                         }
                     } else {
-                        if store.relationship_owned(id)?.is_none() {
+                        if !relationship_exists_for_update(store, id)? {
                             return Err(HawDBError::Storage(format!(
                                 "relationship {} disappeared during property update",
                                 id.0
@@ -3638,7 +3638,7 @@ impl<F: FnMut() -> hawdb_core::temporal::PlainDateTime> MutationBatchStaging<F> 
         )?;
         let mut committed_ids = Vec::new();
         for id in &ids {
-            if store.node_owned(*id)?.is_some() {
+            if store.contains_node(*id)? {
                 committed_ids.push(*id);
             }
         }
@@ -5866,6 +5866,28 @@ fn map_append_staging_error(error: hawdb_storage::append_table::AppendTableError
     }
 }
 
+/// Checks relationship visibility without cloning resident properties or
+/// decoding canonical property maps.
+fn relationship_exists_for_update(store: &GraphStore, id: RelId) -> Result<bool> {
+    ensure_graph_read_flags_usable(&store.integrity_poisoned, &store.post_wal_apply_poisoned)?;
+    if store.relationship_tombstones.contains(&id) {
+        return Ok(false);
+    }
+    if store.relationships.contains_key(&id) {
+        return Ok(true);
+    }
+    store
+        .canonical_base
+        .as_ref()
+        .map(|reader| {
+            reader
+                .relationship_identity(id)
+                .map_err(canonical_segment_error)
+        })
+        .transpose()
+        .map(|found| found.flatten().is_some())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -6800,5 +6822,110 @@ mod tests {
         assert!(collect_relational_version_writes(&mut byte_bounded, &dup_tx, &state).is_err());
         assert!(byte_bounded.is_empty());
         assert_eq!(byte_bounded.estimated_bytes(), 0);
+    }
+
+    #[test]
+    fn graph_commit_existence_checks_skip_large_property_clones() {
+        let dir = std::env::temp_dir().join(format!(
+            "hawdb-graph-commit-exists-{}",
+            hawdb_core::generate_uuidv7().unwrap()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut catalog = Catalog::default();
+        let mut store = GraphStore::open_with_durability_and_replay_config(
+            &dir,
+            &mut catalog,
+            DurabilityPolicy::SyncOnCheckpoint,
+            WalReplayConfig {
+                residency_mode: StorageResidencyMode::OutOfCore,
+                ..WalReplayConfig::default()
+            },
+        )
+        .unwrap();
+        let big = "y".repeat(64 * 1024);
+        let src = store
+            .create_node(&mut catalog, "Src", BTreeMap::new())
+            .unwrap();
+        let dst = store
+            .create_node(
+                &mut catalog,
+                "Dst",
+                BTreeMap::from([("payload".into(), Value::String(big.clone()))]),
+            )
+            .unwrap();
+        let rel = store
+            .create_relationship(
+                &mut catalog,
+                src,
+                dst,
+                "LINK",
+                BTreeMap::from([("payload".into(), Value::String(big))]),
+            )
+            .unwrap();
+
+        // Resident relationship existence check skips cloning the 64 KiB payload.
+        let obs = crate::test_allocator::AllocationObservation::start_all();
+        assert!(relationship_exists_for_update(&store, rel).unwrap());
+        let res_stats = obs.finish_stats();
+        assert_eq!(
+            res_stats.allocations, 0,
+            "resident check allocated: {res_stats:?}"
+        );
+        assert!(!relationship_exists_for_update(&store, RelId(999_999)).unwrap());
+
+        // Out-of-core canonical relationship check skips decoding the 64 KiB property map
+        // compared to relationship_owned (only reading the cached segment buffer once).
+        store.checkpoint(&catalog).unwrap();
+        assert!(store.is_out_of_core());
+        assert!(relationship_exists_for_update(&store, rel).unwrap());
+        let obs = crate::test_allocator::AllocationObservation::start_all();
+        assert!(relationship_exists_for_update(&store, rel).unwrap());
+        let ooc_exists_stats = obs.finish_stats();
+        let obs = crate::test_allocator::AllocationObservation::start_all();
+        assert!(store.relationship_owned(rel).unwrap().is_some());
+        let ooc_owned_stats = obs.finish_stats();
+        assert!(
+            ooc_exists_stats.allocations < ooc_owned_stats.allocations
+                && ooc_exists_stats.allocated_bytes + 64 * 1024 <= ooc_owned_stats.allocated_bytes,
+            "ooc check did not skip 64 KiB property decode: exists={ooc_exists_stats:?} owned={ooc_owned_stats:?}"
+        );
+
+        // Missing relationship still fails with the exact update error.
+        let err = store
+            .commit_mutations(
+                &mut catalog,
+                vec![GraphMutation::SetEntityProperties(vec![
+                    EntityPropertyUpdate {
+                        entity: MutationEntity::Relationship(RelId(999_999)),
+                        assignments: vec![("k".into(), Value::Int(1))],
+                    },
+                ])],
+            )
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("does not exist") || err.contains("disappeared"),
+            "unexpected error: {err}"
+        );
+
+        // Tombstoned relationship reports absent.
+        store
+            .commit_mutations(
+                &mut catalog,
+                vec![GraphMutation::DeleteRelationshipTargetNodes(
+                    RelationshipTargetNodeDelete {
+                        source_label: "Src".into(),
+                        source_filter: None,
+                        rel_type: "LINK".into(),
+                        rel_filter: None,
+                        target_label: "Dst".into(),
+                        target_filter: None,
+                        detach: true,
+                    },
+                )],
+            )
+            .unwrap();
+        assert!(!relationship_exists_for_update(&store, rel).unwrap());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

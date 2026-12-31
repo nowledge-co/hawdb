@@ -5788,11 +5788,13 @@ fn relational_sort_and_distinct_spill_and_pipeline_cancellation_are_bounded() {
         ..hawdb_executor::ExecutionMemoryConfig::default()
     };
 
-    // Compact 24 B `RelationalSortRecord` entries (#2341) allow 256 single-table
-    // scalar rows to fit inside the shared 16 KiB budget; use a tighter
-    // dedicated sort budget so this integration test continues to exercise real
-    // external spilling through `TopNExec` while leaving `memory` unchanged for
-    // the join, distinct, aggregate, and cancellation checks below.
+    // Compact `RelationalSortRecord` entries (#2341: single-table inline 24 B
+    // and 2-table scalar 56 B) allow 256 scalar rows (~6 KiB / ~14 KiB) to fit
+    // inside the shared 16 KiB budget; use a tighter dedicated 4 KiB sort
+    // budget so this integration test continues to exercise real external
+    // spilling through `TopNExec` for both single-table and 2-table join sorts
+    // while leaving `memory` unchanged for the distinct, aggregate, and
+    // cancellation checks below.
     let sort_memory = hawdb_executor::ExecutionMemoryConfig {
         blocking_operator_bytes: std::num::NonZeroUsize::new(4 * 1_024)
             .expect("non-zero blocking sort memory"),
@@ -5841,7 +5843,7 @@ fn relational_sort_and_distinct_spill_and_pipeline_cancellation_are_bounded() {
             RelationalRowReadMode::CanonicalMemory,
         ),
         limits,
-        &memory,
+        &sort_memory,
         None,
     )
     .expect("spill-backed relational left join sort");

@@ -1310,9 +1310,11 @@ impl DurableStore {
         }
         let mut writer = file.file();
         writer.flush()?;
-        self.require_captured_wal_append(file)?;
-        if let Some(group) = &mut self.wal_sync_group {
-            if created {
+        if self.wal_sync_group.is_some() {
+            // Returning early skips the trailing check below, so validate the
+            // captured WAL binding before deferring synchronization to the group.
+            self.require_captured_wal_append(file)?;
+            if created && let Some(group) = &mut self.wal_sync_group {
                 group.record_wal_created();
             }
             return Ok(0);

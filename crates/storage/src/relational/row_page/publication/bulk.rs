@@ -343,6 +343,7 @@ impl StreamingRowPageBulkWriter {
                 page_count,
                 lower_bound: table_lower.unwrap_or_default(),
                 upper_bound: table_upper.unwrap_or_default(),
+                dir_root: None,
             });
         }
 
@@ -396,6 +397,7 @@ impl StreamingRowPageBulkWriter {
             Vec::new()
         };
         let manifest = RelationalRowPageRootManifest {
+            format_version: manifest::flat_format_version_for_tables(&table_roots),
             generation: self.generation,
             source_commit_epoch: self.source_commit_epoch,
             previous_generation: None,
@@ -411,6 +413,7 @@ impl StreamingRowPageBulkWriter {
             overflow_root: Some(overflow_root.manifest().binding()),
             relocated_page_count: 0,
             physical_generations,
+            dir_generations: Vec::new(),
         };
         let encoded_manifest = manifest::encode_manifest(&manifest, self.config)?;
         {

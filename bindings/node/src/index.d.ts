@@ -168,6 +168,7 @@ export class Database implements Transaction {
   exec(cypher: string, parameters?: Parameters): void;
   /** Promises/thenables are refused and cause rollback. */
   transaction<T>(body: (transaction: Transaction) => T): T;
+  checkpoint(): void;
   backup(destination: string): Report;
   export(destination: string): Report;
   scrub(): Report;

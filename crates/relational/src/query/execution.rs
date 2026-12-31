@@ -259,6 +259,7 @@ fn execute_select_parts_with_filter<'state>(
         execution_memory,
         memory_ledger,
         task_context,
+        index_read_context,
         planning_snapshot,
     } = execution;
     let base_schema = state
@@ -341,10 +342,16 @@ fn execute_select_parts_with_filter<'state>(
                 limits.hydration,
                 row_task,
             )?,
-            crate::index_runtime::RelationalIndexRuntimeContext::new(
-                limits.index_read,
-                row_task.clone(),
-            ),
+            match index_read_context {
+                Some(shared) => crate::index_runtime::RelationalIndexRuntimeContext::with_shared(
+                    shared,
+                    row_task.clone(),
+                ),
+                None => crate::index_runtime::RelationalIndexRuntimeContext::new(
+                    limits.index_read,
+                    row_task.clone(),
+                ),
+            },
         ),
     };
     let mut pipeline = RelationalPipelineState::new(

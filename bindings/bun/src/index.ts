@@ -87,7 +87,15 @@ export type HawDBParameter = HawDBValue;
 /** Resource profile for `HawDBLibrary.open`; see the C ABI `hawdb_open` docs. */
 export type DeploymentProfile = "shared_host" | "mobile_embedded";
 
-/** WAL synchronization policy; see the C ABI `hawdb_open` documentation. */
+/** Per-handle relational index publication and read policy. */
+export type RelationalIndexMode = "materialized" | "shadow" | "demand_paged" | "authoritative";
+
+export interface ImportOptions {
+  /** Persistent modes build and verify index roots before publishing the import. */
+  relationalIndexMode?: RelationalIndexMode;
+}
+
+/** WAL synchronization policy documented by the C ABI `hawdb_open`. */
 export type Durability = "sync_on_every_write" | "sync_on_checkpoint";
 
 /**
@@ -105,6 +113,8 @@ export interface OpenOptions {
   maxReadResultRows?: number | bigint | null;
   /** Host-wide read result payload budget in bytes; must be positive. */
   maxReadResultPayloadBytes?: number | bigint;
+  relationalIndexMode?: RelationalIndexMode;
+  storageResidencyMode?: "auto" | "materialized" | "out_of_core";
   relationalMonotonicAppendFastPath?: boolean;
   releaseMappedPagesAfterSearch?: boolean;
 }
@@ -116,6 +126,8 @@ const openOptionKeys: Record<keyof OpenOptions, string> = {
   durability: "durability",
   maxReadResultRows: "max_read_result_rows",
   maxReadResultPayloadBytes: "max_read_result_payload_bytes",
+  relationalIndexMode: "relational_index_mode",
+  storageResidencyMode: "storage_residency_mode",
   relationalMonotonicAppendFastPath: "relational_monotonic_append_fast_path",
   releaseMappedPagesAfterSearch: "release_mapped_pages_after_search",
 };
@@ -719,6 +731,23 @@ export class HawDBLibrary {
     }
   }
 
+  checkpoint(handle: NativePointer): void {
+    this.liveLifetime(handle);
+    const { checkpoint } = this.native;
+    if (!checkpoint) {
+      throw new HawDBError("ffi", "HawDB library does not support checkpoint");
+    }
+    const error = outputBuffer();
+    const ok = checkpoint(handle, error);
+    if (!ok) {
+      throw this.errorFrom(error, "HawDB checkpoint failed");
+    }
+    const unexpected = this.takeBuffer(error);
+    if (unexpected !== null) {
+      throw new HawDBError("ffi", `HawDB checkpoint succeeded with an error payload: ${unexpected}`);
+    }
+  }
+
   backup(handle: NativePointer, destination: string): BackupReport {
     const lifetime = this.liveLifetime(handle);
     const destinationBytes = encoder.encode(destination);
@@ -781,12 +810,34 @@ export class HawDBLibrary {
    * logical dump at `source`. Nothing is published unless every file
    * verifies; open the result with `open`. Needs no open database.
    */
-  import(source: string, destination: string): ImportReport {
+  import(source: string, destination: string, options: ImportOptions = {}): ImportReport {
     this.assertOpen();
     const sourceBytes = encoder.encode(source);
     const destinationBytes = encoder.encode(destination);
     if (sourceBytes.length === 0 || destinationBytes.length === 0) {
       throw new TypeError("HawDB import paths must not be empty");
+    }
+    if (options === null || typeof options !== "object" || Array.isArray(options)) {
+      throw new TypeError("HawDB import options must be an object");
+    }
+    for (const key of Object.keys(options)) {
+      if (key !== "relationalIndexMode") {
+        throw new HawDBError("invalid_argument", `unknown HawDB import option "${key}"`);
+      }
+    }
+    const mode = Object.hasOwn(options, "relationalIndexMode") ? options.relationalIndexMode : undefined;
+    if (mode !== undefined) {
+      const bytes = encoder.encode(stringifyParameters({ relational_index_mode: mode }));
+      this.assertOpen();
+      const { importWithOptions } = this.native;
+      if (!importWithOptions) {
+        throw new HawDBError("ffi", "HawDB library does not support import options");
+      }
+      return this.report<ImportReport>(importReportFields, "import", (report, error) =>
+        importWithOptions(
+          sourceBytes, sourceBytes, destinationBytes, destinationBytes, bytes, bytes, report, error,
+        ),
+      );
     }
     // Path conversion may have unloaded the library.
     this.assertOpen();
@@ -1037,6 +1088,14 @@ export class Database {
    * `destination`, a directory that must not exist yet. The database stays
    * open; the backup holds everything committed before the call.
    */
+  /**
+   * Publish the committed state of a persistent database and fold the WAL into
+   * a new checkpoint generation. No-op for an in-memory database.
+   */
+  checkpoint(): void {
+    this.library.checkpoint(this.liveHandle());
+  }
+
   backup(destination: string): BackupReport {
     return this.library.backup(this.liveHandle(), destination);
   }

@@ -1288,12 +1288,18 @@ fn sparse_mutation_hydration_plan_separates_points_scans_and_upsert_probes() {
         .expect("derive sparse mutation hydration plan");
     assert_eq!(
         plan.point_access(),
-        &[RelationalReplayAccess {
-            table: "content_anchors".to_string(),
-            primary_key: RelationalKey(vec![RelationalValue::Text("anchor-1".to_string())]),
-        }]
+        &[
+            RelationalReplayAccess {
+                table: "content_anchors".to_string(),
+                primary_key: RelationalKey(vec![RelationalValue::Text("anchor-1".to_string())]),
+            },
+            RelationalReplayAccess {
+                table: "documents".to_string(),
+                primary_key: RelationalKey(vec![RelationalValue::Text("id-2".to_string())]),
+            },
+        ]
     );
-    assert_eq!(plan.scan_tables(), &["documents".to_string()]);
+    assert!(plan.scan_tables().is_empty());
     assert_eq!(
         plan.index_probes(),
         &[RelationalSparseIndexProbe {
@@ -9488,4 +9494,333 @@ fn row_root_secondary_index_initializes_per_snapshot_then_tracks_deltas() {
     assert_eq!(pages(&next), None);
     assert_eq!(count(&next), Some(3));
     assert_eq!(count(&current), Some(2));
+}
+
+#[test]
+fn secondary_index_mutations_avoid_full_scan_and_replay_access_limit() {
+    let schema = RelationalTableSchema {
+        name: "events".to_string(),
+        columns: vec![
+            RelationalColumnSchema {
+                name: "kind".to_string(),
+                scalar_type: RelationalScalarType::Text,
+                nullable: false,
+                default: None,
+            },
+            RelationalColumnSchema {
+                name: "seq".to_string(),
+                scalar_type: RelationalScalarType::BigInt,
+                nullable: false,
+                default: None,
+            },
+            RelationalColumnSchema {
+                name: "payload".to_string(),
+                scalar_type: RelationalScalarType::Text,
+                nullable: false,
+                default: None,
+            },
+        ],
+        primary_key: vec!["kind".to_string(), "seq".to_string()],
+        unique_constraints: Vec::new(),
+        foreign_keys: Vec::new(),
+        indexes: vec![RelationalIndexSchema {
+            name: "idx_events_seq".to_string(),
+            columns: vec!["seq".to_string()],
+            included_columns: Vec::new(),
+            unique: false,
+            predicate: None,
+        }],
+        materialized_view: None,
+    };
+    let mut state = RelationalState::default()
+        .stage_transaction(
+            RelationalTransaction {
+                writes: vec![RelationalWrite::CreateTable(schema)],
+            },
+            RelationalMutationLimits::default(),
+            RelationalOverflowConfig::default(),
+        )
+        .expect("create events table");
+
+    // Populate 100,050 rows (> DEFAULT_MAX_RELATIONAL_ROW_CHANGES = 100,000) in batches.
+    let batch_size = 10_000_i64;
+    let total_rows = 100_050_i64;
+    let bulk_limits = RelationalMutationLimits {
+        max_rows: std::num::NonZeroUsize::new(10_000).unwrap(),
+        ..RelationalMutationLimits::default()
+    };
+    let mut start = 0_i64;
+    while start < total_rows {
+        let end = (start + batch_size).min(total_rows);
+        let rows = (start..end)
+            .map(|seq| {
+                RelationalRow::new(vec![
+                    RelationalValue::Text("evt".to_string()),
+                    RelationalValue::BigInt(seq),
+                    RelationalValue::Text("v0".to_string()),
+                ])
+            })
+            .collect();
+        state = state
+            .stage_transaction(
+                RelationalTransaction {
+                    writes: vec![RelationalWrite::Insert {
+                        table: "events".to_string(),
+                        rows,
+                        mode: RelationalInsertMode::Error,
+                    }],
+                },
+                bulk_limits,
+                RelationalOverflowConfig::default(),
+            )
+            .expect("insert batch");
+        start = end;
+    }
+
+    let eq_pred = |seq: i64| RelationalPredicate::Compare {
+        column: "seq".to_string(),
+        op: RelationalComparisonOp::Eq,
+        value: RelationalValue::BigInt(seq),
+    };
+    let default_capture = RelationalRowChangeCaptureLimits::default();
+    let default_limits = RelationalMutationLimits::default();
+
+    // 1. Sparse hydration uses secondary index probe instead of full table scan.
+    let delete_hit_tx = RelationalTransaction {
+        writes: vec![RelationalWrite::DeleteWhere {
+            table: "events".to_string(),
+            predicate: eq_pred(42),
+        }],
+    };
+    let plan = state
+        .plan_sparse_transaction_hydration(&delete_hit_tx)
+        .expect("sparse plan");
+    assert!(plan.scan_tables().is_empty());
+    assert_eq!(
+        plan.index_probes(),
+        &[RelationalSparseIndexProbe {
+            table: "events".to_string(),
+            index: "idx_events_seq".to_string(),
+            index_key: RelationalKey(vec![RelationalValue::BigInt(42)]),
+        }]
+    );
+
+    // 2. Zero-hit DELETE on >100k table succeeds with 0 replay access entries.
+    let (state, _, miss_access) = state
+        .stage_transaction_with_row_changes_and_replay_access(
+            RelationalTransaction {
+                writes: vec![RelationalWrite::DeleteWhere {
+                    table: "events".to_string(),
+                    predicate: eq_pred(999_999),
+                }],
+            },
+            default_limits,
+            RelationalOverflowConfig::default(),
+            default_capture,
+        )
+        .expect("zero-hit delete on >100k rows must not hit replay access limit");
+    assert!(miss_access.entries().is_empty());
+
+    // 3. Single-hit DELETE on >100k table records only 1 replay access entry.
+    let (state, _, hit_access) = state
+        .stage_transaction_with_row_changes_and_replay_access(
+            delete_hit_tx,
+            default_limits,
+            RelationalOverflowConfig::default(),
+            default_capture,
+        )
+        .expect("single-hit delete on >100k rows must succeed");
+    assert_eq!(hit_access.entries().len(), 1);
+    assert_eq!(
+        hit_access.entries()[0].primary_key,
+        RelationalKey(vec![
+            RelationalValue::Text("evt".to_string()),
+            RelationalValue::BigInt(42),
+        ])
+    );
+
+    // 4. Single-hit UPDATE on >100k table records only 1 replay access entry.
+    let (state, _, upd_access) = state
+        .stage_transaction_with_row_changes_and_replay_access(
+            RelationalTransaction {
+                writes: vec![RelationalWrite::UpdateWhere {
+                    table: "events".to_string(),
+                    predicate: eq_pred(100),
+                    assignments: vec![RelationalUpdateAssignment {
+                        column: "payload".to_string(),
+                        value: RelationalUpdateValue::Value(RelationalValue::Text(
+                            "updated".to_string(),
+                        )),
+                    }],
+                }],
+            },
+            default_limits,
+            RelationalOverflowConfig::default(),
+            default_capture,
+        )
+        .expect("single-hit update on >100k rows must succeed");
+    assert_eq!(upd_access.entries().len(), 1);
+    let updated_key = RelationalKey(vec![
+        RelationalValue::Text("evt".to_string()),
+        RelationalValue::BigInt(100),
+    ]);
+    assert_eq!(
+        state.row("events", &updated_key).unwrap().values()[2],
+        RelationalValue::Text("updated".to_string())
+    );
+
+    // 5. Secondary-index range DELETE (500..=502) records exactly 3 entries.
+    let range_pred = RelationalPredicate::And(
+        Box::new(RelationalPredicate::Compare {
+            column: "seq".to_string(),
+            op: RelationalComparisonOp::Gte,
+            value: RelationalValue::BigInt(500),
+        }),
+        Box::new(RelationalPredicate::Compare {
+            column: "seq".to_string(),
+            op: RelationalComparisonOp::Lte,
+            value: RelationalValue::BigInt(502),
+        }),
+    );
+    let (_state, _, range_access) = state
+        .stage_transaction_with_row_changes_and_replay_access(
+            RelationalTransaction {
+                writes: vec![RelationalWrite::DeleteWhere {
+                    table: "events".to_string(),
+                    predicate: range_pred,
+                }],
+            },
+            default_limits,
+            RelationalOverflowConfig::default(),
+            default_capture,
+        )
+        .expect("range delete on >100k rows must succeed");
+    assert_eq!(range_access.entries().len(), 3);
+
+    // 6. Partial index and incomplete composite UNIQUE prefix must NOT be misused.
+    let partial_schema = RelationalTableSchema {
+        name: "items".to_string(),
+        columns: vec![
+            RelationalColumnSchema {
+                name: "id".to_string(),
+                scalar_type: RelationalScalarType::BigInt,
+                nullable: false,
+                default: None,
+            },
+            RelationalColumnSchema {
+                name: "a".to_string(),
+                scalar_type: RelationalScalarType::BigInt,
+                nullable: true,
+                default: None,
+            },
+            RelationalColumnSchema {
+                name: "b".to_string(),
+                scalar_type: RelationalScalarType::BigInt,
+                nullable: true,
+                default: None,
+            },
+            RelationalColumnSchema {
+                name: "active".to_string(),
+                scalar_type: RelationalScalarType::Boolean,
+                nullable: false,
+                default: None,
+            },
+        ],
+        primary_key: vec!["id".to_string()],
+        unique_constraints: vec![vec!["a".to_string(), "b".to_string()]],
+        foreign_keys: Vec::new(),
+        indexes: vec![RelationalIndexSchema {
+            name: "idx_partial_b".to_string(),
+            columns: vec!["b".to_string()],
+            included_columns: Vec::new(),
+            unique: false,
+            predicate: Some(RelationalPredicate::Compare {
+                column: "active".to_string(),
+                op: RelationalComparisonOp::Eq,
+                value: RelationalValue::Boolean(true),
+            }),
+        }],
+        materialized_view: None,
+    };
+    let items_state = RelationalState::default()
+        .stage_transaction(
+            RelationalTransaction {
+                writes: vec![
+                    RelationalWrite::CreateTable(partial_schema),
+                    RelationalWrite::Insert {
+                        table: "items".to_string(),
+                        rows: vec![
+                            RelationalRow::new(vec![
+                                RelationalValue::BigInt(1),
+                                RelationalValue::BigInt(10),
+                                RelationalValue::Null,
+                                RelationalValue::Boolean(true),
+                            ]),
+                            RelationalRow::new(vec![
+                                RelationalValue::BigInt(2),
+                                RelationalValue::BigInt(20),
+                                RelationalValue::BigInt(7),
+                                RelationalValue::Boolean(false),
+                            ]),
+                        ],
+                        mode: RelationalInsertMode::Error,
+                    },
+                ],
+            },
+            default_limits,
+            RelationalOverflowConfig::default(),
+        )
+        .expect("create items");
+
+    let del_partial = RelationalTransaction {
+        writes: vec![RelationalWrite::DeleteWhere {
+            table: "items".to_string(),
+            predicate: RelationalPredicate::Compare {
+                column: "b".to_string(),
+                op: RelationalComparisonOp::Eq,
+                value: RelationalValue::BigInt(7),
+            },
+        }],
+    };
+    let partial_plan = items_state
+        .plan_sparse_transaction_hydration(&del_partial)
+        .expect("partial plan");
+    assert_eq!(partial_plan.scan_tables(), &["items".to_string()]);
+    assert!(partial_plan.index_probes().is_empty());
+    let after_partial = items_state
+        .stage_transaction(
+            del_partial,
+            default_limits,
+            RelationalOverflowConfig::default(),
+        )
+        .expect("delete via partial fallback");
+    assert!(after_partial
+        .row("items", &RelationalKey(vec![RelationalValue::BigInt(2)]))
+        .is_none());
+
+    let del_unique_prefix = RelationalTransaction {
+        writes: vec![RelationalWrite::DeleteWhere {
+            table: "items".to_string(),
+            predicate: RelationalPredicate::Compare {
+                column: "a".to_string(),
+                op: RelationalComparisonOp::Eq,
+                value: RelationalValue::BigInt(10),
+            },
+        }],
+    };
+    let prefix_plan = after_partial
+        .plan_sparse_transaction_hydration(&del_unique_prefix)
+        .expect("unique prefix plan");
+    assert_eq!(prefix_plan.scan_tables(), &["items".to_string()]);
+    assert!(prefix_plan.index_probes().is_empty());
+    let after_prefix = after_partial
+        .stage_transaction(
+            del_unique_prefix,
+            default_limits,
+            RelationalOverflowConfig::default(),
+        )
+        .expect("delete null-containing row matching unique prefix");
+    assert!(after_prefix
+        .row("items", &RelationalKey(vec![RelationalValue::BigInt(1)]))
+        .is_none());
 }

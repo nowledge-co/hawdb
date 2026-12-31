@@ -16,7 +16,28 @@ impl Database {
     /// .. }` with no transaction open. To bound that wait by the caller's
     /// own deadline, use [`Self::begin_transaction_with_context`].
     pub fn begin_transaction(&mut self) -> Result<DatabaseTransaction<'_>> {
-        self.begin_transaction_inner(None)
+        self.begin_transaction_inner_with_options(&TransactionOptions::default(), None)
+    }
+
+    /// Begins a transaction with explicit typed [`TransactionOptions`] (for
+    /// example, a custom cumulative authoritative relational index read
+    /// budget). The begin-time wait is bounded as for
+    /// [`Self::begin_transaction`].
+    pub fn begin_transaction_with_options(
+        &mut self,
+        options: TransactionOptions,
+    ) -> Result<DatabaseTransaction<'_>> {
+        self.begin_transaction_inner_with_options(&options, None)
+    }
+
+    /// Begins a transaction with explicit typed [`TransactionOptions`] and
+    /// cooperative host cancellation.
+    pub fn begin_transaction_with_options_and_context(
+        &mut self,
+        options: TransactionOptions,
+        task_context: &hawdb_core::RuntimeTaskContext,
+    ) -> Result<DatabaseTransaction<'_>> {
+        self.begin_transaction_inner_with_options(&options, Some(task_context.clone()))
     }
 
     /// Begins a transaction with explicit isolation and retained-evidence
@@ -86,8 +107,17 @@ impl Database {
         &mut self,
         task_context: Option<hawdb_core::RuntimeTaskContext>,
     ) -> Result<DatabaseTransaction<'_>> {
+        self.begin_transaction_inner_with_options(&TransactionOptions::default(), task_context)
+    }
+
+    pub(super) fn begin_transaction_inner_with_options(
+        &mut self,
+        options: &TransactionOptions,
+        task_context: Option<hawdb_core::RuntimeTaskContext>,
+    ) -> Result<DatabaseTransaction<'_>> {
         query_runtime::query_runtime_checkpoint(task_context.as_ref())?;
-        let (runtime, state) = self.transaction_parts(task_context.as_ref())?;
+        let (runtime, state) =
+            self.transaction_parts_with_options(options, task_context.as_ref())?;
         Ok(DatabaseTransaction {
             db: self,
             runtime,
@@ -96,19 +126,29 @@ impl Database {
         })
     }
 
-    /// Builds the owned runtime and statement state for one transaction.
-    /// Embedded hosts that must own the transaction object (rather than
-    /// borrow `Database`) assemble the same parts and commit through
-    /// [`commit_database_transaction_state`]. `task` bounds the wait at the
-    /// publication barrier (see [`Self::begin_transaction_with_context`]).
+    #[cfg(test)]
     pub(crate) fn transaction_parts(
         &mut self,
+        task: Option<&hawdb_core::RuntimeTaskContext>,
+    ) -> Result<(DatabaseTransactionRuntime, DatabaseTransactionState)> {
+        self.transaction_parts_with_options(&TransactionOptions::default(), task)
+    }
+
+    /// Builds the owned runtime and statement state for one transaction with
+    /// explicit [`TransactionOptions`]. Embedded hosts that must own the
+    /// transaction object (rather than borrow `Database`) assemble the same
+    /// parts and commit through [`commit_database_transaction_state`]. `task`
+    /// bounds the wait at the publication barrier (see
+    /// [`Self::begin_transaction_with_context`]).
+    pub(crate) fn transaction_parts_with_options(
+        &mut self,
+        options: &TransactionOptions,
         task: Option<&hawdb_core::RuntimeTaskContext>,
     ) -> Result<(DatabaseTransactionRuntime, DatabaseTransactionState)> {
         self.runtime.get_mut_for_begin_transaction(task)?;
         Ok((
             DatabaseTransactionRuntime::from_database(self)?,
-            DatabaseTransactionState::from_database(self)?,
+            DatabaseTransactionState::from_database_with_options(self, options)?,
         ))
     }
 

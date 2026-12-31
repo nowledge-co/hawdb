@@ -60,18 +60,34 @@ impl References {
     ) -> Result<&[RelationalOverflowRef], RelationalError> {
         let values = self.values.as_mut_slice();
         let length = values.len();
-        // In-place heap sort requires no second database-sized allocation.
-        // Every sift step compares at most three fixed-size references and
-        // swaps at most one pair; no unit represents the entire heap or sort.
-        for root in (0..length / 2).rev() {
-            sift_down(values, root, length, work)?;
+        // Most checkpoints have one ordered reference source. Avoid sorting
+        // it again, but still validate metadata when two digests coincide.
+        let mut ordered = true;
+        for start in (0..length.saturating_sub(1)).step_by(32) {
+            let end = (start + 33).min(length);
+            if !cpu(work, || {
+                Ok(values[start..end]
+                    .windows(2)
+                    .all(|pair| pair[0].digest <= pair[1].digest))
+            })? {
+                ordered = false;
+                break;
+            }
         }
-        for end in (1..values.len()).rev() {
-            cpu(work, || {
-                values.swap(0, end);
-                Ok(())
-            })?;
-            sift_down(values, 0, end, work)?;
+        if !ordered {
+            // In-place heap sort requires no second database-sized allocation.
+            // Every sift step compares at most three fixed-size references and
+            // swaps at most one pair; no unit represents the entire heap or sort.
+            for root in (0..length / 2).rev() {
+                sift_down(values, root, length, work)?;
+            }
+            for end in (1..values.len()).rev() {
+                cpu(work, || {
+                    values.swap(0, end);
+                    Ok(())
+                })?;
+                sift_down(values, 0, end, work)?;
+            }
         }
         let mut distinct = 0;
         for index in 0..values.len() {
@@ -132,24 +148,40 @@ fn sift_down(
     Ok(())
 }
 
+// Limit each scheduler unit even for wide rows in the recovery fallback
+// and in sparse dirty pages. Empty rows must still observe cancellation.
+fn visit_overflow_batches(
+    row: &RelationalRow,
+    work: &CheckpointWorkContext,
+    mut visit: impl FnMut(&[RelationalValue]) -> Result<(), RelationalError>,
+) -> Result<(), RelationalError> {
+    if row.values().is_empty() {
+        return cpu(work, || Ok(()));
+    }
+    for batch in row.values().chunks(32) {
+        cpu(work, || visit(batch))?;
+    }
+    Ok(())
+}
+
 fn count_row(
     row: &RelationalRow,
     capacity: &mut usize,
     work: &CheckpointWorkContext,
 ) -> Result<(), RelationalError> {
-    cpu(work, || Ok(()))?;
-    for value in row.values.iter() {
-        cpu(work, || {
-            if matches!(value, RelationalValue::Overflow(_)) {
-                *capacity = capacity.checked_add(1).ok_or_else(|| {
-                    RelationalError::Admission(
-                        "checkpoint overflow reference count overflows usize".into(),
-                    )
-                })?;
-            }
-            Ok(())
-        })?;
-    }
+    visit_overflow_batches(row, work, |batch| {
+        let count = batch
+            .iter()
+            .filter(|v| matches!(v, RelationalValue::Overflow(_)))
+            .count();
+        add_capacity(capacity, count)
+    })
+}
+
+fn add_capacity(capacity: &mut usize, count: usize) -> Result<(), RelationalError> {
+    *capacity = capacity.checked_add(count).ok_or_else(|| {
+        RelationalError::Admission("checkpoint overflow reference count overflows usize".into())
+    })?;
     Ok(())
 }
 
@@ -158,19 +190,17 @@ fn collect_row(
     references: &mut References,
     work: &CheckpointWorkContext,
 ) -> Result<(), RelationalError> {
-    // Include empty rows and non-overflow values in the admitted traversal.
-    cpu(work, || Ok(()))?;
-    for value in row.values.iter() {
-        if let RelationalValue::Overflow(reference) = value {
-            references
-                .values
-                .push(*reference, work)
-                .map_err(work_error)?;
-        } else {
-            cpu(work, || Ok(()))?;
+    visit_overflow_batches(row, work, |batch| {
+        for value in batch {
+            if let RelationalValue::Overflow(reference) = value {
+                references
+                    .values
+                    .push_in_unit(*reference, work)
+                    .map_err(work_error)?;
+            }
         }
-    }
-    Ok(())
+        Ok(())
+    })
 }
 
 pub(in crate::relational) fn generation_inputs(
@@ -184,16 +214,29 @@ pub(in crate::relational) fn generation_inputs(
     })?;
     let mut capacity = 0;
     for segment in state.segments.values() {
-        cpu(work, || Ok(()))?;
-        for row in segment.rows.values() {
-            count_row(row, &mut capacity, work)?;
+        let summary = cpu(work, || Ok(segment.rows.overflow_references()))?;
+        if let Some((count, _)) = summary {
+            add_capacity(&mut capacity, count)?;
+        } else {
+            for row in segment.rows.values() {
+                count_row(row, &mut capacity, work)?;
+            }
         }
     }
     let mut references = References::new(capacity, work)?;
     for segment in state.segments.values() {
-        cpu(work, || Ok(()))?;
-        for row in segment.rows.values() {
-            collect_row(row, &mut references, work)?;
+        let summary = cpu(work, || Ok(segment.rows.overflow_references()))?;
+        if let Some((_, entries)) = summary {
+            for reference in entries {
+                references
+                    .values
+                    .push(reference, work)
+                    .map_err(work_error)?;
+            }
+        } else {
+            for row in segment.rows.values() {
+                collect_row(row, &mut references, work)?;
+            }
         }
     }
     let sorted = references.sorted_distinct(work)?;

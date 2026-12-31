@@ -251,6 +251,7 @@ pub fn parse_relational_row_generation_file(name: &str) -> Option<u64> {
             parse_hyphenated_generation_file(name, "relational-row-root-", ".descriptors.hawdb")
         })
         .or_else(|| parse_hyphenated_generation_file(name, "relational-row-root-", ".keys.hawdb"))
+        .or_else(|| parse_hyphenated_generation_file(name, "relational-row-dir-", ".blocks.hawdb"))
         .or_else(|| {
             parse_hyphenated_generation_file(name, "relational-row-pages-", ".manifest.hawdb")
         })
@@ -258,6 +259,10 @@ pub fn parse_relational_row_generation_file(name: &str) -> Option<u64> {
 
 pub fn parse_relational_row_page_artifact_generation_file(name: &str) -> Option<u64> {
     parse_hyphenated_generation_file(name, "relational-row-pages-", ".pages.hawdb")
+}
+
+pub fn parse_relational_row_page_dir_blocks_generation_file(name: &str) -> Option<u64> {
+    parse_hyphenated_generation_file(name, "relational-row-dir-", ".blocks.hawdb")
 }
 
 pub fn parse_relational_overflow_generation_file(name: &str) -> Option<u64> {
@@ -342,7 +347,11 @@ pub fn cleanup_abandoned_checkpoint_preparations(
             .strip_suffix(".tmp")
             .filter(|name| name.ends_with(".hawdb"))
             .and_then(storage_generation_for_file)
-            .is_some();
+            .is_some()
+            || name
+                .strip_suffix(".payload.tmp")
+                .and_then(parse_append_segment_generation_file)
+                .is_some();
         // A process crash bypasses writer-owned RAII cleanup. Reclaim only
         // recognized regular scratch files here, never by truncating an
         // existing path in a live writer. Unknown files, links and directories
@@ -400,18 +409,76 @@ pub fn store_id_for_path(root: &Path) -> Result<StoreId> {
         }
         Err(error) => return Err(error.into()),
     };
-    let path = canonical.to_string_lossy();
-    let lower = checksum_u64(path.as_bytes());
+    // Preserve the original UTF-8 identity. Only Windows names with unpaired
+    // surrogates need a separate encoding; 0xff cannot start a UTF-8 path.
+    #[cfg(windows)]
+    {
+        use std::os::windows::ffi::OsStrExt;
+
+        if let Some(path) = canonical.to_str() {
+            return Ok(store_id_from_bytes(path.as_bytes()));
+        }
+        let mut encoded = vec![0xff];
+        encoded.extend(
+            canonical
+                .as_os_str()
+                .encode_wide()
+                .flat_map(u16::to_le_bytes),
+        );
+        Ok(store_id_from_bytes(&encoded))
+    }
+    #[cfg(not(windows))]
+    Ok(store_id_from_bytes(canonical.to_string_lossy().as_bytes()))
+}
+
+fn store_id_from_bytes(path: &[u8]) -> StoreId {
+    let lower = checksum_u64(path);
     let mut salted = Vec::with_capacity(path.len().saturating_add(16));
     salted.extend_from_slice(b"hawdb-store-id\0");
-    salted.extend_from_slice(path.as_bytes());
+    salted.extend_from_slice(path);
     let upper = checksum_u64(&salted);
-    Ok(StoreId((u128::from(upper) << 64) | u128::from(lower)))
+    StoreId((u128::from(upper) << 64) | u128::from(lower))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_store_id_preserves_native_names_and_utf8_compatibility() {
+        use std::ffi::OsString;
+        use std::os::windows::ffi::OsStringExt;
+
+        let root = std::env::temp_dir().join(format!("hawdb-store-id-{}", std::process::id()));
+        fs::create_dir(&root).unwrap();
+        let paths = [0xd800, 0xd801, 0xfffd].map(|unit| root.join(OsString::from_wide(&[unit])));
+        let before = paths
+            .each_ref()
+            .map(|path| store_id_for_path(path).unwrap());
+        for path in &paths {
+            fs::create_dir(path).unwrap();
+        }
+        let after = paths
+            .each_ref()
+            .map(|path| store_id_for_path(path).unwrap());
+        let utf8 = fs::canonicalize(&paths[2]).unwrap();
+        for path in &paths {
+            fs::remove_dir(path).unwrap();
+        }
+        fs::remove_dir(&root).unwrap();
+
+        assert_eq!(before, after);
+        assert_ne!(after[0], after[1]);
+        assert_ne!(after[0], after[2]);
+        assert_ne!(after[1], after[2]);
+        let bytes = utf8.to_str().unwrap().as_bytes();
+        let upper = checksum_u64(&[b"hawdb-store-id\0".as_slice(), bytes].concat());
+        assert_eq!(
+            after[2],
+            StoreId((u128::from(upper) << 64) | u128::from(checksum_u64(bytes)))
+        );
+    }
 
     #[test]
     fn graph_descriptor_shadow_files_follow_generation_cleanup() {

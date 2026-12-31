@@ -33,10 +33,10 @@ use hawdb_optimizer::{RelationalAccessCostContext, RelationalJoinCostContexts};
 use hawdb_storage::relational::RelationalRowPageSnapshotReader;
 use std::num::NonZeroU64;
 
-pub(super) struct RelationalQueryPlanningSnapshot {
+pub(super) struct RelationalQueryPlanningSnapshot<'runtime> {
     pub(super) reader: Option<RelationalRowPageSnapshotReader>,
     pub(super) cost_contexts: RelationalJoinCostContexts,
-    pub(super) index_context: crate::index_runtime::RelationalIndexRuntimeContext,
+    pub(super) index_context: crate::index_runtime::RelationalIndexRuntimeContext<'runtime>,
 }
 
 struct RelationalQueryRowPlanningSnapshot {
@@ -117,20 +117,24 @@ pub(super) fn prepare_relational_select(
             execution_memory: &execution_memory,
             task_context: None,
             memory_ledger: None,
+            index_read_context: None,
         },
         initial_stage_timings,
     )?;
     Ok(prepared)
 }
 
-pub(super) fn prepare_relational_select_with_snapshot(
+pub(super) fn prepare_relational_select_with_snapshot<'runtime>(
     mut select: SelectStatement,
     parameters: &[Value],
     state: &RelationalState,
-    read_modes: RelationalQueryReadModes<'_, impl RelationalQueryStoreReader>,
-    resources: RelationalQueryResourceContext<'_>,
+    read_modes: RelationalQueryReadModes<'runtime, impl RelationalQueryStoreReader>,
+    resources: RelationalQueryResourceContext<'runtime>,
     initial_stage_timings: RelationalSqlStageTimings,
-) -> Result<(PreparedRelationalSelect, RelationalQueryPlanningSnapshot)> {
+) -> Result<(
+    PreparedRelationalSelect,
+    RelationalQueryPlanningSnapshot<'runtime>,
+)> {
     if select.vector_index().is_some() {
         return Err(HawDBError::Semantic(
             "vector index SQL requires a bound canonical/index read domain".into(),
@@ -183,13 +187,20 @@ pub(super) fn prepare_relational_select_with_snapshot(
         read_modes.row,
         resources.task_context.unwrap_or(&default_task),
     )?;
-    let index_runtime = crate::index_runtime::RelationalIndexRuntime::with_context(
-        read_modes.index,
-        limits.index_read,
-        crate::index_runtime::RelationalIndexRuntimeContext::new(
+    let index_context = match resources.index_read_context {
+        Some(shared) => crate::index_runtime::RelationalIndexRuntimeContext::with_shared(
+            shared,
+            resources.task_context.unwrap_or(&default_task).clone(),
+        ),
+        None => crate::index_runtime::RelationalIndexRuntimeContext::new(
             limits.index_read,
             resources.task_context.unwrap_or(&default_task).clone(),
         ),
+    };
+    let index_runtime = crate::index_runtime::RelationalIndexRuntime::with_context(
+        read_modes.index,
+        limits.index_read,
+        index_context,
     );
     let read_modes = read_modes
         .with_cost_contexts(&snapshot.cost_contexts)
@@ -293,15 +304,18 @@ pub(super) fn is_cacheable_bound_select(select: &SelectStatement, parameters: &[
         && parameters.len() <= hawdb_sql::BoundPlanParamShape::MAX_PARAMS
 }
 
-pub(super) fn prepare_cached_bound_select_with_snapshot(
+pub(super) fn prepare_cached_bound_select_with_snapshot<'runtime>(
     raw_select: &SelectStatement,
     slot: &hawdb_sql::BoundRelationalPlanSlot,
     parameters: &[Value],
     state: &RelationalState,
-    read_modes: RelationalQueryReadModes<'_, impl RelationalQueryStoreReader>,
-    resources: RelationalQueryResourceContext<'_>,
+    read_modes: RelationalQueryReadModes<'runtime, impl RelationalQueryStoreReader>,
+    resources: RelationalQueryResourceContext<'runtime>,
     initial_stage_timings: RelationalSqlStageTimings,
-) -> Result<(BorrowedPreparedSelect, RelationalQueryPlanningSnapshot)> {
+) -> Result<(
+    BorrowedPreparedSelect,
+    RelationalQueryPlanningSnapshot<'runtime>,
+)> {
     let limits = resources.limits;
     let prepare_started = Instant::now();
     let mut current_state_bind_nanos = 0;
@@ -384,13 +398,20 @@ pub(super) fn prepare_cached_bound_select_with_snapshot(
         read_modes.row,
         resources.task_context.unwrap_or(&default_task),
     )?;
-    let index_runtime = crate::index_runtime::RelationalIndexRuntime::with_context(
-        read_modes.index,
-        limits.index_read,
-        crate::index_runtime::RelationalIndexRuntimeContext::new(
+    let index_context = match resources.index_read_context {
+        Some(shared) => crate::index_runtime::RelationalIndexRuntimeContext::with_shared(
+            shared,
+            resources.task_context.unwrap_or(&default_task).clone(),
+        ),
+        None => crate::index_runtime::RelationalIndexRuntimeContext::new(
             limits.index_read,
             resources.task_context.unwrap_or(&default_task).clone(),
         ),
+    };
+    let index_runtime = crate::index_runtime::RelationalIndexRuntime::with_context(
+        read_modes.index,
+        limits.index_read,
+        index_context,
     );
     let read_modes = read_modes
         .with_cost_contexts(&snapshot.cost_contexts)
