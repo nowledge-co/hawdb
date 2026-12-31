@@ -620,22 +620,38 @@ fn execute_values(
         .columns()
         .iter()
         .fold(0usize, |total, name| total.saturating_add(name.len()));
-    let mut builder = QueryRowsBuilder::with_schema(planned.schema.clone(), expressions.len());
-    let mut row_values = Vec::with_capacity(planned.schema.len());
+    let width = planned.schema.len();
+    let fixed_row_bytes = size_of::<Row>().saturating_add(
+        width
+            .checked_mul(size_of::<Value>())
+            .ok_or_else(|| HawDBError::Execution("VALUES row buffer size overflow".into()))?,
+    );
+    // Start empty and grow progressively only after each row is admitted so wide
+    // all-NULL VALUES cannot pre-allocate the full output matrix before a tight
+    // memory budget rejects it. Logical `payload_bytes` stays independent of
+    // fixed `Value` cell storage.
+    let mut builder = QueryRowsBuilder::with_schema(planned.schema.clone(), 0);
+    let mut row_values = Vec::new();
     let mut payload_bytes = 0usize;
     for (row_count, expressions) in expressions.iter().enumerate() {
+        let row_fixed_charge = fixed_row_bytes.saturating_add(column_names_bytes);
+        memory_tracker.try_charge(row_fixed_charge)?;
         row_values.clear();
+        if row_values.capacity() < width {
+            row_values.reserve_exact(width.saturating_sub(row_values.capacity()));
+        }
         let mut row_payload_bytes = column_names_bytes;
         for expression in expressions {
             let value = relational_to_value(&evaluate_projection_expression(
                 expression, &empty, parameters,
             )?)?;
-            row_payload_bytes = row_payload_bytes
-                .saturating_add(hawdb_executor::binding::value_payload_bytes(&value));
+            let cell_payload = hawdb_executor::binding::value_payload_bytes(&value);
+            if cell_payload > 0 {
+                memory_tracker.try_charge(cell_payload)?;
+            }
+            row_payload_bytes = row_payload_bytes.saturating_add(cell_payload);
             row_values.push(value);
         }
-        let retained = size_of::<Row>().saturating_add(row_payload_bytes);
-        memory_tracker.try_charge(retained)?;
         if row_count >= resources.limits.max_output_rows {
             return Err(HawDBError::read_budget_exceeded(
                 hawdb_core::ReadBudgetResource::Rows,
@@ -2950,7 +2966,7 @@ mod compound_zero_clone_tests {
             "{err}"
         );
 
-        // 3. blocking_operator_bytes (OperatorMemoryTracker)
+        // 3. blocking_operator_bytes (OperatorMemoryTracker) includes fixed Value cell storage.
         let exec_mem = ExecutionMemoryConfig {
             blocking_operator_bytes: NonZeroUsize::new(16).unwrap(),
             ..Default::default()
@@ -2969,9 +2985,58 @@ mod compound_zero_clone_tests {
         )
         .err()
         .expect("expected memory budget error");
+        let expected_fixed = size_of::<Row>() + 2 * size_of::<Value>() + "column1column2".len();
         assert_eq!(
             err.to_string(),
-            "execution error: operator state would use 52 bytes, exceeding its 16-byte budget"
+            format!(
+                "execution error: operator state would use {expected_fixed} bytes, exceeding its 16-byte budget"
+            )
         );
+
+        // 4. Wide all-NULL VALUES under a tight budget fails before allocating the
+        //    output matrix and releases all ledger bytes (peak_bytes == 0).
+        let nulls = vec!["NULL"; 32].join(", ");
+        let wide_sql = format!(
+            "VALUES {}",
+            (0..8)
+                .map(|_| format!("({nulls})"))
+                .collect::<Vec<_>>()
+                .join(", ")
+        );
+        let hawdb_sql::SqlStatement::Query(wide_query) = hawdb_sql::prepare_postgres_sql(&wide_sql)
+            .unwrap()
+            .statement
+        else {
+            panic!("expected query");
+        };
+        let SqlQueryBody::Values(wide_exprs) = wide_query.body else {
+            panic!("expected VALUES");
+        };
+        let tiny_mem = ExecutionMemoryConfig {
+            blocking_operator_bytes: NonZeroUsize::new(64).unwrap(),
+            ..Default::default()
+        };
+        let ledger = hawdb_executor::QueryMemoryLedger::new(tiny_mem.query_memory_bytes);
+        let err = execute_values(
+            wide_exprs,
+            &[],
+            &state,
+            RelationalQueryResourceContext::new(
+                RelationalJoinEnumerationConfig::default(),
+                make_limits(1_000, usize::MAX),
+                &tiny_mem,
+                None,
+            )
+            .with_memory_ledger(&ledger),
+            RelationalSqlStageTimings::default(),
+        )
+        .err()
+        .expect("expected wide NULL VALUES budget refusal");
+        assert!(
+            err.to_string().contains("exceeding its 64-byte budget"),
+            "{err}"
+        );
+        assert_eq!(ledger.snapshot().used_bytes, 0);
+        assert_eq!(ledger.snapshot().peak_bytes, 0);
     }
 }

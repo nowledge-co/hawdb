@@ -8,10 +8,13 @@ Protects the row-allocation reductions in `crates/relational/src/query/compound.
 - `rows_from_values`: writes positional `Vec<Vec<Value>>` directly into
   `QueryRowsBuilder::with_schema` + `push_values`, eliminating per-row `Row`
   (`BTreeMap`) construction and column-name `String::clone()`.
-- `execute_values` (`VALUES`): reuses a single `row_values` buffer and pushes
-  directly into `QueryRowsBuilder`, eliminating per-cell `format!("column{}")`
-  and per-row `Row` maps while preserving `memory_tracker.try_charge` and
-  `max_output_rows` / `max_output_payload_bytes` checks verbatim.
+- `execute_values` (`VALUES`): starts `QueryRowsBuilder` with `0` initial
+  capacity and charges fixed row/cell storage (`size_of::<Row>() + width *
+  size_of::<Value>() + column_names_bytes`) before allocating `row_values`, then
+  charges each cell's logical payload before pushing while keeping
+  `max_output_rows` / `max_output_payload_bytes` checks independent. Eliminates
+  per-cell `format!("column{}")` and per-row `Row` maps without pre-allocating
+  un-admitted matrices for wide all-`NULL` `VALUES`.
 - `set_values`: reuses `left` in `UNION ALL`; uses `BTreeMap<Vec<Value>, usize>`
   + `ordered_keys` for `UNION` and `EXCEPT` (`0` `row.clone()`, first-seen
   order preserved); uses `right.remove(row)` for `INTERSECT` (drops the entire
