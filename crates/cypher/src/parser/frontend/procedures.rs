@@ -5,7 +5,30 @@
 use super::lexer::TokenKind as T;
 use hawdb_core::{Result, Value, VectorIndexQueryMode};
 use hawdb_sql_syntax::peg::NodeId;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::hash::{Hash, Hasher};
+
+#[derive(Clone, Copy)]
+struct AsciiCaseInsensitive<'a>(&'a str);
+
+impl PartialEq for AsciiCaseInsensitive<'_> {
+    #[inline]
+    fn eq(&self, other: &Self) -> bool {
+        self.0.eq_ignore_ascii_case(other.0)
+    }
+}
+
+impl Eq for AsciiCaseInsensitive<'_> {}
+
+impl Hash for AsciiCaseInsensitive<'_> {
+    #[inline]
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        self.0.len().hash(state);
+        for byte in self.0.bytes() {
+            byte.to_ascii_lowercase().hash(state);
+        }
+    }
+}
 
 use super::Transformer;
 use crate::*;
@@ -284,7 +307,7 @@ impl Transformer<'_> {
                 "duplicate procedure option"
             };
             let mut option_slots: [Option<NodeId>; OptionKey::COUNT] = [None; OptionKey::COUNT];
-            let mut unknown_keys: Vec<&str> = Vec::new();
+            let mut unknown_keys: Option<HashSet<AsciiCaseInsensitive<'_>>> = None;
             for arg in &args[positional..] {
                 let Some(named) = self.tree.child(*arg, rule_id!("u_named")) else {
                     return Err(self.error(*arg, "expected named procedure option"));
@@ -297,20 +320,17 @@ impl Transformer<'_> {
                         return Err(self.error(named, duplicate_error));
                     }
                     *slot = Some(option_node);
-                } else {
-                    if unknown_keys
-                        .iter()
-                        .any(|seen| seen.eq_ignore_ascii_case(raw))
-                    {
-                        return Err(self.error(named, duplicate_error));
-                    }
-                    unknown_keys.push(raw);
+                } else if !unknown_keys
+                    .get_or_insert_with(HashSet::new)
+                    .insert(AsciiCaseInsensitive(raw))
+                {
+                    return Err(self.error(named, duplicate_error));
                 }
             }
             if procedure_kind == ProcedureKind::Unknown {
                 return Err(self.error(procedure, "unsupported procedure"));
             }
-            if !unknown_keys.is_empty() {
+            if unknown_keys.is_some() {
                 return Err(self.error(
                     procedure,
                     match procedure_kind {
@@ -955,5 +975,65 @@ mod procedures_zero_alloc_tests {
         assert_eq!(project.name, "g");
         assert_eq!(project.node_labels, vec!["Person"]);
         assert_eq!(project.rel_types, vec!["KNOWS"]);
+    }
+
+    #[test]
+    fn unknown_procedure_options_scale_linearly_and_preserve_duplicate_precedence() {
+        use std::fmt::Write as _;
+
+        let build_query = |header: &str, count: usize, trailing_dup: Option<&str>| {
+            let mut query = String::with_capacity(header.len() + count * 19 + 32);
+            query.push_str(header);
+            for i in 0..count {
+                let _ = write!(&mut query, ", unknown{i:05} := 1");
+            }
+            if let Some(dup) = trailing_dup {
+                let _ = write!(&mut query, ", {dup} := 2");
+            }
+            query.push(')');
+            query
+        };
+
+        // 8,000 unique unknown options (~152 KiB) must reject cleanly in linear
+        // time without quadratic duplicate-name scans.
+        let many_unique = build_query("CALL page_rank('g'", 8_000, None);
+        let err = parse(&many_unique).unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("unsupported graph algorithm option"),
+            "unexpected error: {err}"
+        );
+
+        // Trailing mixed-case duplicate after thousands of unique unknown names
+        // must still report duplicate-option precedence.
+        let many_with_dup = build_query("CALL page_rank('g'", 8_000, Some("UNKNOWN00042"));
+        let dup_err = parse(&many_with_dup).unwrap_err();
+        assert!(
+            dup_err.to_string().contains("duplicate procedure option"),
+            "unexpected error: {dup_err}"
+        );
+
+        // Same duplicate precedence for vector_index_search and unknown procedures.
+        let vis_dup = build_query(
+            "CALL vector_index_search('idx', [1.0]",
+            2_000,
+            Some("UnKnOwN01234"),
+        );
+        let vis_err = parse(&vis_dup).unwrap_err();
+        assert!(
+            vis_err
+                .to_string()
+                .contains("duplicate vector index search option"),
+            "unexpected error: {vis_err}"
+        );
+
+        let unknown_proc_dup = build_query("CALL mystery_proc('g'", 2_000, Some("UNKNOWN00999"));
+        let unknown_proc_err = parse(&unknown_proc_dup).unwrap_err();
+        assert!(
+            unknown_proc_err
+                .to_string()
+                .contains("duplicate procedure option"),
+            "unexpected error: {unknown_proc_err}"
+        );
     }
 }
