@@ -348,6 +348,33 @@ pub(super) fn evaluate<'a>(
     // values, with its seeded program; the WHERE still decides every match
     // (#1607). Seed values that are NULL or not nodes cannot equal the node.
     let mut _seeds = account.reserve(0)?;
+    let mut endpoint_keys = None;
+    if pattern.seeds.is_none()
+        && let Some(GraphMatchStep::Node(first)) = pattern.program.steps.first()
+        && let Some(predicate) = pattern.predicate.as_ref()
+        && let Some((property, keys)) = endpoint_pair(predicate, &first.variable)
+        && let Some(label) = scope.catalog.label_id(&first.label)
+        && scope.catalog.has_scalar_property_index(label, property)
+    {
+        let read = |expr| -> Result<Option<i64>> {
+            let value = evaluate_scoped(
+                expr,
+                scope.catalog,
+                scope.binding,
+                scope.locals,
+                Some(account),
+                scope.work,
+                Some(graph),
+            )?;
+            Ok(match value.as_ref() {
+                Value::Int(v) => Some(*v),
+                _ => None,
+            })
+        };
+        if let (Some(a), Some(b)) = (read(keys[0])?, read(keys[1])?) {
+            endpoint_keys = Some((property, [a, b]));
+        }
+    }
     let runs = match &pattern.seeds {
         None => SmallRuns::Single((&pattern.program, Cow::Borrowed(&row), identities)),
         Some(seeds) => {
@@ -446,6 +473,7 @@ pub(super) fn evaluate<'a>(
                     graph.context,
                     account,
                     CorrelatedInput {
+                        endpoint_keys,
                         row,
                         identities: identities.as_slice(),
                     },
@@ -866,6 +894,63 @@ fn read_node<'a>(
     allocated(node_value_bytes(&node, catalog), Some(account), || {
         node_value(&node, catalog)
     })
+}
+
+// Restrict pruning to a symmetric pair of endpoint comparisons. No
+// arithmetic, function calls or unrelated disjuncts may be skipped.
+fn endpoint_pair<'a>(
+    predicate: &'a ProjectionExpression,
+    first: &str,
+) -> Option<(&'a str, [&'a ProjectionExpression; 2])> {
+    use ProjectionExpression as E;
+    fn arm(e: &E) -> Option<(&str, &str, &E, &str, &E)> {
+        let E::Binary {
+            left,
+            op: ScalarBinaryOp::And,
+            right,
+        } = e
+        else {
+            return None;
+        };
+        let (a, key, x) = comparison(left)?;
+        let (b, other, y) = comparison(right)?;
+        (key == other).then_some((a, key, x, b, y))
+    }
+    fn comparison(e: &E) -> Option<(&str, &str, &E)> {
+        let E::Binary {
+            left,
+            op: ScalarBinaryOp::Eq,
+            right,
+        } = e
+        else {
+            return None;
+        };
+        let E::Property { variable, property } = left.as_ref() else {
+            return None;
+        };
+        let E::PropertyAccess { expression, key } = right.as_ref() else {
+            return None;
+        };
+        let E::RelationshipValueEndpoint { relationship, .. } = expression.as_ref() else {
+            return None;
+        };
+        (property == key
+            && matches!(
+                relationship.as_ref(),
+                E::LocalVariable { property: None, .. }
+            ))
+        .then_some((variable, property, right))
+    }
+    let E::Binary {
+        left,
+        op: ScalarBinaryOp::Or,
+        right,
+    } = predicate
+    else {
+        return None;
+    };
+    let (a, key, x, b, y) = arm(left)?;
+    (first == a && arm(right)? == (a, key, y, b, x)).then_some((key, [x, y]))
 }
 
 #[cfg(test)]

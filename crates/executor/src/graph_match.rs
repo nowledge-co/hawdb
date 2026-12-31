@@ -368,6 +368,7 @@ pub(crate) fn stream_graph_match_spec(
         context: context.into(),
         account: &account,
         source_account: &source_account,
+        endpoint_keys: None,
         indexed: indexed_node::IndexedNodeStats::default(),
         // Seed scoring reads the candidate's properties and annotates each
         // hop, so it keeps whole records and per-step row copies.
@@ -563,6 +564,7 @@ pub(crate) fn visit_correlated_matches(
         context,
         account,
         source_account: account,
+        endpoint_keys: input.endpoint_keys,
         indexed: indexed_node::IndexedNodeStats::default(),
         scoring: false,
         candidate: Some(candidate),
@@ -852,6 +854,7 @@ pub(super) fn precompute_match_labels<'a>(
 /// entry in `identities` reads that entity instead of the row's column.
 #[derive(Clone, Copy)]
 pub(crate) struct CorrelatedInput<'a> {
+    pub(crate) endpoint_keys: Option<(&'a str, [i64; 2])>,
     pub(crate) row: &'a Binding,
     pub(crate) identities: &'a [ImportIdentity<'a>],
 }
@@ -905,6 +908,7 @@ struct BoundNodeStep<'a> {
 }
 
 struct MatchRuntime<'a> {
+    pub(crate) endpoint_keys: Option<(&'a str, [i64; 2])>,
     indexed: indexed_node::IndexedNodeStats<'a>,
     program: &'a GraphMatchProgram,
     placed: PlacedPredicate<'a>,
@@ -3115,6 +3119,7 @@ mod label_cache_tests {
                 context,
                 account: &account,
                 source_account: &source_account,
+                endpoint_keys: None,
                 indexed: indexed_node::IndexedNodeStats::default(),
                 scoring: false,
                 candidate: None,
@@ -3311,6 +3316,7 @@ mod label_cache_tests {
                 context,
                 account: &account,
                 source_account: &source_account,
+                endpoint_keys: None,
                 indexed: indexed_node::IndexedNodeStats::default(),
                 scoring: false,
                 candidate: None,
@@ -3416,6 +3422,7 @@ mod label_cache_tests {
                 },
                 account: &account,
                 source_account: &source_account,
+                endpoint_keys: None,
                 indexed: indexed_node::IndexedNodeStats::default(),
                 scoring: false,
                 candidate: None,
@@ -3521,6 +3528,7 @@ mod label_cache_tests {
             },
             account: &account,
             source_account: &source_account,
+            endpoint_keys: None,
             indexed: indexed_node::IndexedNodeStats::default(),
             scoring: false,
             candidate: None,
@@ -3665,6 +3673,7 @@ mod label_cache_tests {
             },
             account: &account,
             source_account: &source_account,
+            endpoint_keys: None,
             indexed: indexed_node::IndexedNodeStats::default(),
             scoring: false,
             candidate: None,
@@ -3809,6 +3818,7 @@ mod label_cache_tests {
             },
             account: &account,
             source_account: &source_account,
+            endpoint_keys: None,
             indexed: indexed_node::IndexedNodeStats::default(),
             scoring: false,
             candidate: None,
@@ -3963,6 +3973,7 @@ mod label_cache_tests {
             },
             account: &account,
             source_account: &source_account,
+            endpoint_keys: None,
             indexed: indexed_node::IndexedNodeStats::default(),
             scoring,
             candidate: None,

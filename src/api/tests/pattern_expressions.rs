@@ -218,6 +218,7 @@ fn ic10_pattern_predicate_correlates_with_a_list_comprehension_element() {
 #[test]
 fn ic14_pattern_comprehension_inside_reduce_over_path_relationships() {
     let mut db = graph();
+    db.query("CREATE INDEX ON :Person(id)").unwrap();
     // IC14: weight each KNOWS hop of the shortest path by replies between
     // its endpoints, in either direction.
     let weights = rows(
@@ -1121,4 +1122,26 @@ fn correlated_call_ranks_each_import_independently() {
             "{invalid}"
         );
     }
+}
+
+#[test]
+fn indexed_endpoint_keys_keep_duplicate_people() {
+    let mut db = graph();
+    db.query("CREATE (:Person {id:1, firstName:'duplicate'})")
+        .unwrap();
+    db.query(
+        "MATCH (d:Person {firstName:'duplicate'}), (b:Person {id:2}) CREATE (d)-[:KNOWS]->(b)",
+    )
+    .unwrap();
+    let q="MATCH (a:Person {firstName:'p1'})-[k:KNOWS]->(b:Person {id:2}) WITH [k] AS rels RETURN [r IN rels | [(x:Person)-[:KNOWS]->(y:Person) WHERE (x.id = startNode(r).id AND y.id = endNode(r).id) OR (x.id = endNode(r).id AND y.id = startNode(r).id) | 1]] AS hits";
+    let expected = rows(&mut db, q);
+    assert_eq!(
+        expected,
+        vec![vec![Value::List(vec![Value::List(vec![
+            Value::Int(1),
+            Value::Int(1)
+        ])])]]
+    );
+    db.query("CREATE INDEX ON :Person(id)").unwrap();
+    assert_eq!(rows(&mut db, q), expected);
 }
