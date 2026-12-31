@@ -594,9 +594,25 @@ fn automatic_checkpoint_created_files_do_not_block_the_next_checkpoint() {
 
 #[test]
 fn legacy_row_page_leftover_families_do_not_block_recovery() {
-    let fixture = Fixture::with_max_open_files(MAX_OPEN_FILES);
+    struct Cleanup(PathBuf);
+    impl Drop for Cleanup {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+    let root = std::env::temp_dir().join(format!(
+        "hawdb-legacy-row-page-leftover-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let _cleanup = Cleanup(root.clone());
+    std::fs::create_dir_all(&root).unwrap();
+
     let mut database = Database::open_with_durability_and_config(
-        &fixture.root,
+        &root,
         DurabilityPolicy::SyncOnEveryWrite,
         config(),
     )
@@ -608,22 +624,34 @@ fn legacy_row_page_leftover_families_do_not_block_recovery() {
         .id;
     drop(database);
 
-    // Plant leftover `.tmp` files for both legacy flat row-page families
-    // alongside the active generation and verify recovery + next checkpoint
-    // succeed and remove every `.tmp` file.
-    let data = fixture.root.join(format!("branches/{branch}/data"));
+    // Plant leftover `.tmp` files for both legacy flat row-page families on a
+    // plain directory (no attached PowerLossModel) alongside the active
+    // generation and verify recovery + next checkpoint succeed and remove every
+    // planted `.tmp` file.
+    let data = root.join(format!("branches/{branch}/data"));
     let next_gen = 2_u64;
+    let mut planted = Vec::new();
     for family in LEGACY_ROW_PAGE_FAMILIES {
         let name = family.replace("-.", &format!("-{next_gen}."));
-        std::fs::write(data.join(format!("{name}.tmp")), b"partial-legacy-write").unwrap();
+        let path = data.join(format!("{name}.tmp"));
+        std::fs::write(&path, b"partial-legacy-write").unwrap();
+        assert!(path.exists(), "expected planted leftover {name}.tmp");
+        planted.push(path);
     }
     recover(
-        &fixture.root,
+        &root,
         branch,
         Recovery::Database,
         1,
         "legacy row-page leftover families",
     );
+    for path in &planted {
+        assert!(
+            !path.exists(),
+            "leftover {} was not cleaned",
+            path.display()
+        );
+    }
 }
 
 /// A fixture whose owner publishes as soon as `suspension` is released.
