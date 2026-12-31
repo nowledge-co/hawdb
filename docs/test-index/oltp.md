@@ -33,3 +33,10 @@ Check commit throughput, latency, zero baselines, optional reopen timings,
 older reports and refusal of incomplete or mismatched samples, statistics,
 rounds, outputs, profiles and inconsistent or overflowing store file totals. Reuse existing small stores to avoid a second
 load. See the [manual diff workflow](../../tools/oltp/README.md#compare-two-saved-runs).
+
+Retry admission coverage lives in the native library unit suite
+(`cargo test --locked -p hawdb --lib retry_gate`). It covers concurrent
+ordinary attempts, draining, FIFO ordering, exclusion and timeout cleanup.
+The independent OLTP tests above inject repeated conflicts to check protection
+from begin through commit and reset on the next request. Manual hot replay
+uses seed 7, four clients, 125 transactions and 12 warmups per client.
