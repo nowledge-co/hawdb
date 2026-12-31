@@ -389,7 +389,7 @@ fn run(m: &Manifest, root: &Path, backend: &str, round: usize) -> Result<Run> {
     let validation_ns = Some(ns(start));
     drop(session);
     let store_files = store_files(&path, backend)?;
-    let logical_store_bytes = store_files.iter().map(|(_, bytes)| bytes).sum();
+    let logical_store_bytes = store_size(&store_files)?;
     drop(sessions);
     drop(factory);
     let start = Instant::now();
@@ -423,6 +423,13 @@ fn run(m: &Manifest, root: &Path, backend: &str, round: usize) -> Result<Run> {
         store_files,
     })
 }
+pub(crate) fn store_size(files: &[(String, u64)]) -> Result<u64> {
+    files.iter().try_fold(0u64, |sum, (_, bytes)| {
+        sum.checked_add(*bytes)
+            .ok_or_else(|| Error::fatal("store file size sum overflow"))
+    })
+}
+
 fn store_files(path: &Path, backend: &str) -> Result<Vec<(String, u64)>> {
     fn collect(path: &Path, root: &Path, files: &mut Vec<(String, u64)>) -> Result<()> {
         let metadata = std::fs::symlink_metadata(path).map_err(Error::fatal)?;

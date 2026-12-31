@@ -53,6 +53,11 @@ fn validate(m: &Manifest, report: &Report) -> Result<()> {
         {
             return Err(Error::fatal("invalid run or reopen evidence"));
         }
+        if crate::runner::store_size(&run.store_files)? != run.logical_store_bytes {
+            return Err(Error::fatal(
+                "logical store size disagrees with file inventory",
+            ));
+        }
         let next = inventory.entry(&run.backend).or_insert(0);
         if run.round != *next {
             return Err(Error::fatal("missing or duplicate round"));
@@ -265,6 +270,12 @@ pub(crate) mod tests {
             assert!(compare(m, original, &candidate).is_err());
         };
         reject(|r| r.verified = false);
+        reject(|r| r.runs[0].logical_store_bytes = 0);
+        reject(|r| {
+            let run = &mut r.runs[0];
+            run.store_files = vec![("a".into(), u64::MAX), ("b".into(), 1)];
+            run.logical_store_bytes = 0;
+        });
         reject(|r| r.profile.clear());
         reject(|r| r.manifest_digest.clear());
         reject(|r| r.runs[0].reopen_digest.clear());
