@@ -505,7 +505,8 @@ impl RelationalBulkWriter {
             .tables
             .get(table)
             .expect("table writer references registered table");
-        validate_row_values(&state.schema, &values)?;
+        crate::relational::validate_row_values(&state.schema, &values)
+            .map_err(HawDBError::from_storage_error)?;
 
         let (next_last_row_id, primary_key, has_explicit_pk) =
             if state.primary_key_positions.is_empty() {
@@ -1588,55 +1589,6 @@ fn validate_bulk_foreign_keys(
     Ok(())
 }
 
-fn validate_row_values(schema: &RelationalTableSchema, values: &[RelationalValue]) -> Result<()> {
-    if values.len() != schema.columns.len() {
-        return Err(HawDBError::from_storage_error(
-            crate::relational::RelationalError::Schema(format!(
-                "table {} expects {} columns but row has {}",
-                schema.name,
-                schema.columns.len(),
-                values.len()
-            )),
-        ));
-    }
-    for (column, value) in schema.columns.iter().zip(values.iter()) {
-        if matches!(value, RelationalValue::Null) {
-            if column.nullable {
-                continue;
-            }
-            return Err(HawDBError::from_storage_error(
-                crate::relational::RelationalError::Constraint(format!(
-                    "column {} is NOT NULL",
-                    column.name
-                )),
-            ));
-        }
-        if let RelationalValue::Overflow(reference) = value
-            && !matches!(
-                reference.scalar_type,
-                RelationalScalarType::Text | RelationalScalarType::Bytea
-            )
-        {
-            return Err(HawDBError::from_storage_error(
-                crate::relational::RelationalError::Schema(
-                    "overflow values require TEXT or BYTEA".into(),
-                ),
-            ));
-        }
-        if !column.scalar_type.accepts(value.as_ref()) {
-            return Err(HawDBError::from_storage_error(
-                crate::relational::RelationalError::Schema(format!(
-                    "column {} expects {:?} but received {:?}",
-                    column.name,
-                    column.scalar_type,
-                    value.scalar_type()
-                )),
-            ));
-        }
-    }
-    Ok(())
-}
-
 fn hash_relational_row(ordered_pk: Option<&[u8]>, values: &[RelationalValue]) -> Sha256Digest {
     let mut hasher = IntegrityHasher::new();
     match ordered_pk {
@@ -1947,7 +1899,7 @@ mod tests {
             compressed_bytes: 8,
             uncompressed_bytes: 8,
         });
-        let err = validate_row_values(
+        let err = crate::relational::validate_row_values(
             table_schema,
             &[
                 bad_overflow,
@@ -1956,6 +1908,7 @@ mod tests {
                 RelationalValue::Null,
             ],
         )
+        .map_err(HawDBError::from_storage_error)
         .unwrap_err();
         assert!(err
             .to_string()

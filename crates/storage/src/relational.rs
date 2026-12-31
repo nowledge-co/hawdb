@@ -15062,15 +15062,22 @@ pub(crate) fn validate_row(
     schema: &RelationalTableSchema,
     row: &RelationalRow,
 ) -> Result<(), RelationalError> {
-    if row.values.len() != schema.columns.len() {
+    validate_row_values(schema, &row.values)
+}
+
+pub(crate) fn validate_row_values(
+    schema: &RelationalTableSchema,
+    values: &[RelationalValue],
+) -> Result<(), RelationalError> {
+    if values.len() != schema.columns.len() {
         return Err(RelationalError::Schema(format!(
             "table {} expects {} columns but row has {}",
             schema.name,
             schema.columns.len(),
-            row.values.len()
+            values.len()
         )));
     }
-    for (column, value) in schema.columns.iter().zip(row.values.iter()) {
+    for (column, value) in schema.columns.iter().zip(values.iter()) {
         validate_value_type(column, value)?;
     }
     Ok(())
