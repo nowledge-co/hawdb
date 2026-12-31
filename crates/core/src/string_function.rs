@@ -97,33 +97,51 @@ impl StringFunction {
                 return Ok(Value::String(String::new()));
             }
             let start_usize = usize::try_from(start).unwrap_or(usize::MAX);
-            let Some((start_byte, _)) = text.char_indices().nth(start_usize) else {
-                return Ok(Value::String(String::new()));
-            };
-            let rest = &text[start_byte..];
-            let slice = match length {
-                None => rest,
-                Some(len) => {
-                    let len_usize = usize::try_from(len).unwrap_or(usize::MAX);
-                    match rest.char_indices().nth(len_usize) {
-                        Some((end_rel, _)) => &rest[..end_rel],
-                        None => rest,
+            let slice = if text.is_ascii() {
+                if start_usize >= text.len() {
+                    return Ok(Value::String(String::new()));
+                }
+                match length {
+                    None => &text[start_usize..],
+                    Some(len) => {
+                        let len_usize = usize::try_from(len).unwrap_or(usize::MAX);
+                        let end = start_usize.saturating_add(len_usize).min(text.len());
+                        &text[start_usize..end]
+                    }
+                }
+            } else {
+                let Some((start_byte, _)) = text.char_indices().nth(start_usize) else {
+                    return Ok(Value::String(String::new()));
+                };
+                let rest = &text[start_byte..];
+                match length {
+                    None => rest,
+                    Some(len) => {
+                        let len_usize = usize::try_from(len).unwrap_or(usize::MAX);
+                        match rest.char_indices().nth(len_usize) {
+                            Some((end_rel, _)) => &rest[..end_rel],
+                            None => rest,
+                        }
                     }
                 }
             };
             admit(slice.len())?;
             return Ok(Value::String(slice.to_owned()));
         }
-        let values = values
-            .iter()
-            .map(|value| match value {
-                Value::String(text) => Ok(text.as_str()),
-                _ => Err(HawDBError::Execution(format!(
-                    "{}() requires string arguments",
-                    self.function_name()
-                ))),
-            })
-            .collect::<Result<Vec<_>>>()?;
+        let mut string_args = [""; 4];
+        debug_assert!(values.len() <= string_args.len());
+        for (slot, value) in string_args.iter_mut().zip(values) {
+            match value {
+                Value::String(text) => *slot = text.as_str(),
+                _ => {
+                    return Err(HawDBError::Execution(format!(
+                        "{}() requires string arguments",
+                        self.function_name()
+                    )));
+                }
+            }
+        }
+        let values = &string_args[..values.len()];
         if self == Self::Trim {
             let value = values[0].trim();
             admit(value.len())?;
@@ -477,5 +495,134 @@ mod prepared_tests {
             .unwrap();
         assert_eq!(output, Value::String("1234123412341234".into()));
         assert_eq!(admissions.iter().sum::<usize>(), 16);
+    }
+
+    #[test]
+    fn stack_args_and_ascii_substring_preserve_semantics_and_errors() {
+        // Trim: empty, whitespace, non-ASCII, non-string error, admit reject.
+        for (input, expected) in [
+            ("", ""),
+            ("   \t\n  ", ""),
+            ("  hello  ", "hello"),
+            ("\u{00A0}你好世界\u{2003}", "你好世界"),
+        ] {
+            let arg = Value::String(input.into());
+            let mut admitted = 0usize;
+            let got = StringFunction::Trim
+                .apply(&[&arg], |bytes| {
+                    admitted += bytes;
+                    Ok(())
+                })
+                .unwrap();
+            assert_eq!(got, Value::String(expected.into()));
+            assert_eq!(admitted, expected.len());
+        }
+        let non_str = Value::Int(7);
+        let err = StringFunction::Trim
+            .apply(&[&non_str], |_| Ok(()))
+            .unwrap_err();
+        assert!(err.to_string().contains("trim() requires string arguments"));
+        let trim_arg = Value::String("  abc  ".into());
+        let mut trim_admitted = 0usize;
+        assert!(StringFunction::Trim
+            .apply(&[&trim_arg], |bytes| {
+                trim_admitted += bytes;
+                Err(HawDBError::Execution("budget".into()))
+            })
+            .is_err());
+        assert_eq!(trim_admitted, 3);
+
+        // RegexpReplace: 3-arg, 4-arg 'g', bad flag, bad escape, non-string error.
+        let r_args = [
+            Value::String("a1 b2 c3".into()),
+            Value::String("[0-9]".into()),
+            Value::String("#".into()),
+            Value::String("g".into()),
+        ];
+        assert_eq!(
+            StringFunction::RegexpReplace
+                .apply(&[&r_args[0], &r_args[1], &r_args[2]], |_| Ok(()))
+                .unwrap(),
+            Value::String("a# b2 c3".into())
+        );
+        assert_eq!(
+            StringFunction::RegexpReplace
+                .apply(&[&r_args[0], &r_args[1], &r_args[2], &r_args[3]], |_| {
+                    Ok(())
+                })
+                .unwrap(),
+            Value::String("a# b# c#".into())
+        );
+        let bad_flag = Value::String("i".into());
+        assert!(StringFunction::RegexpReplace
+            .apply(&[&r_args[0], &r_args[1], &r_args[2], &bad_flag], |_| Ok(()))
+            .unwrap_err()
+            .to_string()
+            .contains("supports only the 'g' flag"));
+        let bad_esc = Value::String("\\x".into());
+        assert!(StringFunction::RegexpReplace
+            .apply(&[&r_args[0], &r_args[1], &bad_esc], |_| Ok(()))
+            .unwrap_err()
+            .to_string()
+            .contains("unsupported replacement escape"));
+        let rr_err = StringFunction::RegexpReplace
+            .apply(&[&r_args[0], &r_args[1], &r_args[2], &non_str], |_| Ok(()))
+            .unwrap_err();
+        assert!(rr_err
+            .to_string()
+            .contains("regexp_replace() requires string arguments"));
+
+        // Substring: ASCII in-bounds, out-of-bounds, len=0, i64::MAX, admit reject, and Unicode.
+        let ascii_long = "0123456789abcdef".repeat(32); // 512 B
+        let ascii_val = Value::String(ascii_long.clone());
+        for (start, len, expected) in [
+            (0_i64, Some(5_i64), &ascii_long[0..5]),
+            (10, Some(16), &ascii_long[10..26]),
+            (500, Some(100), &ascii_long[500..512]),
+            (500, None, &ascii_long[500..512]),
+            (512, None, ""),
+            (i64::MAX, Some(5), ""),
+            (i64::MAX, None, ""),
+            (505, Some(i64::MAX), &ascii_long[505..512]),
+            (10, Some(0), ""),
+        ] {
+            let start_v = Value::Int(start);
+            let got = match len {
+                Some(l) => {
+                    let len_v = Value::Int(l);
+                    StringFunction::Substring
+                        .apply(&[&ascii_val, &start_v, &len_v], |_| Ok(()))
+                        .unwrap()
+                }
+                None => StringFunction::Substring
+                    .apply(&[&ascii_val, &start_v], |_| Ok(()))
+                    .unwrap(),
+            };
+            assert_eq!(
+                got,
+                Value::String(expected.into()),
+                "start={start} len={len:?}"
+            );
+        }
+        let s0 = Value::Int(2);
+        let l0 = Value::Int(4);
+        let mut ascii_admitted = 0usize;
+        assert!(StringFunction::Substring
+            .apply(&[&ascii_val, &s0, &l0], |bytes| {
+                ascii_admitted += bytes;
+                Err(HawDBError::Execution("budget".into()))
+            })
+            .is_err());
+        assert_eq!(ascii_admitted, 4);
+
+        let unicode_val = Value::String("héllo🚀世界".into());
+        let us = Value::Int(1);
+        let ul = Value::Int(5);
+        assert_eq!(
+            StringFunction::Substring
+                .apply(&[&unicode_val, &us, &ul], |_| Ok(()))
+                .unwrap(),
+            Value::String("éllo🚀".into())
+        );
     }
 }
