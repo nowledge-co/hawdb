@@ -166,6 +166,7 @@ class Database:
         max_idle_commits: int = 100,
         memory_bytes: Optional[int] = None,
         max_documents: Optional[int] = None,
+        max_generation_bytes: Optional[int] = None,
         max_degree: int = 32,
         build_beam: int = 128,
         alpha_milli: int = 1200,
@@ -174,8 +175,18 @@ class Database:
         transform_seed: int = 0,
     ) -> "VectorIndex": ...
     def open_vector_index(
-        self, name: str, directory: Union[str, "os.PathLike[str]"]
-    ) -> "VectorIndex": ...
+        self,
+        name: str,
+        directory: Union[str, "os.PathLike[str]"],
+        *,
+        memory_bytes: Optional[int] = None,
+    ) -> "VectorIndex":
+        """Reopens a vector index within ``memory_bytes`` (default 64 MiB).
+
+        The open index keeps its segment descriptors resident. At 100,000
+        rows of 768 dimensions with a BIGINT primary key they needed about
+        164 MB, so the default is enough for roughly 40,000 such rows.
+        """
     def vector_index_status(self, name: str) -> Dict[str, Any]: ...
     def unregister_vector_index(self, name: str) -> None: ...
     def catch_up_vector_index(
@@ -186,6 +197,7 @@ class Database:
         backend: Optional[str] = None,
         memory_bytes: Optional[int] = None,
         max_documents: Optional[int] = None,
+        max_generation_bytes: Optional[int] = None,
         max_degree: Optional[int] = None,
         build_beam: Optional[int] = None,
         alpha_milli: Optional[int] = None,
@@ -201,6 +213,7 @@ class Database:
         backend: Optional[str] = None,
         memory_bytes: Optional[int] = None,
         max_documents: Optional[int] = None,
+        max_generation_bytes: Optional[int] = None,
         max_degree: Optional[int] = None,
         build_beam: Optional[int] = None,
         alpha_milli: Optional[int] = None,

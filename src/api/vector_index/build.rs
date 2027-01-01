@@ -10,12 +10,14 @@ use crate::{
 };
 use hawdb_core::{RuntimeMemoryReservation, RuntimeTaskContext, Value};
 use hawdb_executor::{QueryMemoryAccount, QueryMemoryClass, QueryMemoryLease, QueryMemoryLedger};
+use hawdb_search::consumer::RegisteredConsumerLimits;
 use hawdb_search::SearchDocument;
 use hawdb_storage::store::{
-    ProjectionFeedError, ProjectionFeedLimits, ProjectionFullSourceItem, ProjectionFullSourceLimits,
+    ProjectionFeedError, ProjectionFeedLimits, ProjectionFeedResource, ProjectionFullSourceItem,
+    ProjectionFullSourceLimits,
 };
 use std::collections::BTreeMap;
-use std::num::NonZeroUsize;
+use std::num::{NonZeroU64, NonZeroUsize};
 use std::path::Path;
 
 #[cfg(all(test, feature = "vector-search"))]
@@ -32,11 +34,20 @@ pub struct VectorIndexBuildOptions {
     /// from the Consumer publication and retained-reader envelopes.
     /// A larger explicit envelope also raises canonical publication admission;
     /// publication remains a separate host charge and honors the task ceiling.
+    /// A rebuild or catch-up also opens the new generation within this budget,
+    /// which at 100,000 rows of 768 dimensions takes about 164 MB.
     pub memory_bytes: NonZeroUsize,
     pub max_documents: NonZeroUsize,
     pub max_row_payload_bytes: NonZeroUsize,
+    /// Published size of one index generation, which also bounds any single
+    /// artifact and the build's temporary files. Every create, rebuild and
+    /// catch-up applies the value it is given; reopening needs none. Older
+    /// HawDB versions cannot open an index above 256 MiB.
+    pub max_generation_bytes: NonZeroU64,
     pub source: ProjectionFullSourceLimits,
-    pub feed: ProjectionFeedLimits,
+    /// Source scan limits. `None` derives work and item limits from
+    /// `max_documents`; see [`Self::feed_limits`].
+    pub feed: Option<ProjectionFeedLimits>,
     pub task: RuntimeTaskContext,
 }
 
@@ -48,12 +59,9 @@ impl Default for VectorIndexBuildOptions {
             memory_bytes: NonZeroUsize::new(32 << 20).unwrap(),
             max_documents: NonZeroUsize::new(100_000).unwrap(),
             max_row_payload_bytes: NonZeroUsize::new(1 << 20).unwrap(),
+            max_generation_bytes: RegisteredConsumerLimits::default().generation_bytes,
             source: ProjectionFullSourceLimits::default(),
-            feed: ProjectionFeedLimits {
-                work: NonZeroUsize::new(1_000_000).unwrap(),
-                items: NonZeroUsize::new(1_000_000).unwrap(),
-                bytes: NonZeroUsize::new(64 << 20).unwrap(),
-            },
+            feed: None,
             task: RuntimeTaskContext::default(),
         }
     }
@@ -70,7 +78,21 @@ impl std::fmt::Display for VectorIndexBuildError {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::Consumer(error) => error.fmt(formatter),
-            Self::Source(error) => error.fmt(formatter),
+            Self::Source(error) => {
+                error.fmt(formatter)?;
+                match error {
+                    ProjectionFeedError::BudgetExceeded(resource)
+                    | ProjectionFeedError::StepTooSmall(resource) => {
+                        let field = match resource {
+                            ProjectionFeedResource::Work => "work",
+                            ProjectionFeedResource::Items => "items",
+                            ProjectionFeedResource::Bytes => "bytes",
+                        };
+                        write!(formatter, "; raise VectorIndexBuildOptions.feed.{field}")
+                    }
+                    _ => Ok(()),
+                }
+            }
             Self::Query(error) => error.fmt(formatter),
             Self::Admission(error) => error.fmt(formatter),
         }
@@ -115,9 +137,10 @@ impl Database {
         // Keep the producer envelope after initialization through checkpoint,
         // installation and publication, until the admitted reader owns the data.
         let mut producer_memory = None;
+        let limits = build.publication_limits();
         let result = self.create_consumer_with_initializer::<
             { hawdb_search::projection_consumer::MAX_CONSUMERS }, _
-        >(id, destination.as_ref(), consumer_options, build.task.clone(), hawdb_search::consumer::RegisteredConsumerProjector::CanonicalVectorField, |source, index, permit| {
+        >(id, destination.as_ref(), consumer_options, build.task.clone(), crate::api::search_projection_consumer::ConsumerProducer { projector: hawdb_search::consumer::RegisteredConsumerProjector::CanonicalVectorField, limits }, |source, index, permit| {
             let mapped = (|| {
                 producer_memory = Some(permit.reserve_retained_memory(build.memory_bytes.get() as u64)
                     .map_err(VectorIndexBuildError::Admission)?);
@@ -158,6 +181,7 @@ impl Database {
             let result = self.rebuild_consumer_with_initializer(
                 consumer,
                 build.task.clone(),
+                build.publication_limits(),
                 &mut admission_error,
                 |source, index, permit, previous| {
                     let mapped = (|| {
@@ -247,7 +271,7 @@ fn build_source(
         VectorIndexTarget::Relational { table, .. } => (Vec::new(), vec![table.clone()]),
     };
     let mut cursor = source.store.capture_projection_source_domains(
-        options.feed,
+        options.feed_limits(),
         options.source,
         options.task.clone(),
         Some(labels),
@@ -270,7 +294,7 @@ fn build_source(
         )?,
     )?;
     while !cursor.is_complete() {
-        cursor.visit_next(options.feed, |item| {
+        cursor.visit_next(options.feed_limits(), |item| {
             checkpoint(&options.task)?;
             let applicable = match (binding.target(), item) {
                 (
@@ -598,6 +622,27 @@ fn checkpoint(task: &RuntimeTaskContext) -> Result<()> {
 }
 
 impl VectorIndexBuildOptions {
+    /// The scan limits in effect: `feed` when set, otherwise work and items
+    /// sized for `max_documents`. A scan visits every row of the indexed
+    /// table, so a table with many more rows than indexed documents (rows
+    /// with a null vector) needs an explicit `feed`.
+    pub fn feed_limits(&self) -> ProjectionFeedLimits {
+        self.feed.unwrap_or_else(|| {
+            let floor = NonZeroUsize::new(1_000_000).unwrap();
+            let sized = |per_document| self.max_documents.saturating_mul(per_document).max(floor);
+            ProjectionFeedLimits {
+                // A row costs about 2 + log2(rows) + key columns work units.
+                work: sized(NonZeroUsize::new(64).unwrap()),
+                items: sized(NonZeroUsize::new(2).unwrap()),
+                bytes: NonZeroUsize::new(64 << 20).unwrap(),
+            }
+        })
+    }
+
+    fn publication_limits(&self) -> RegisteredConsumerLimits {
+        RegisteredConsumerLimits::default().with_generation_bytes(self.max_generation_bytes)
+    }
+
     fn bind_memory_limit(&mut self) -> Result<()> {
         if self.task.has_resource_controllers() {
             return Err(HawDBError::Semantic(

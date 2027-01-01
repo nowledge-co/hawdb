@@ -218,6 +218,7 @@ Source: `crates/core/src/error/resource.rs`.
 | `SearchOutOfCoreGenerationBuildOptionsMaxVectorSegmentBytes { ... }` | `SearchOutOfCoreGenerationBuildOptions.max_vector_segment_bytes` | — |
 | `SearchOutOfCoreGenerationBuildOptionsRabitqBuildMemoryBytes { ... }` | `SearchOutOfCoreGenerationBuildOptions.rabitq_build_memory_bytes` | — |
 | `VectorIndexBuildOptionsMaxDocuments` | `VectorIndexBuildOptions.max_documents` | — |
+| `VectorIndexBuildOptionsMaxGenerationBytes` | `VectorIndexBuildOptions.max_generation_bytes` | — |
 | `VectorIndexBuildOptionsMemoryBytes` | `VectorIndexBuildOptions.memory_bytes` | — |
 | `VectorIndexBuildOptionsSourceKeyBytes` | `VectorIndexBuildOptions.source.key_bytes` | — |
 | `VectorIndexLanguageBudgetIndexResultBytes` | `VectorIndexLanguageBudget.index_result_bytes` | — |

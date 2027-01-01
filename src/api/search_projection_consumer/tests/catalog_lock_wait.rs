@@ -28,7 +28,10 @@ fn create_with_task(
         &fixture.0.join(name),
         options(100),
         task,
-        hawdb_search::consumer::RegisteredConsumerProjector::HostMapping,
+        crate::api::search_projection_consumer::ConsumerProducer {
+            projector: hawdb_search::consumer::RegisteredConsumerProjector::HostMapping,
+            limits: Default::default(),
+        },
         |snapshot, index, _permit| initialize(snapshot, index),
     )
 }
