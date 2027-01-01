@@ -173,15 +173,23 @@ mutual exclusion. A protected attempt can delay unrelated writers sharing
 the gate. Bound both admission and retries, and bound execution separately.
 Existing database entry points do not implicitly queue.
 
-## Composite primary-key mutations
+## Serializable single-row inserts
 
-A serializable plain single-row INSERT can track the absence of its full
-composite BIGINT key. This includes reordered column lists and ordinary
+A plain single-row INSERT can track the absence of its full primary key.
+For example, two transactions inserting different IDs into a ledger can
+commit independently. A competing insert of the same ID still conflicts,
+even if another transaction subsequently deletes that row.
+
+Single and composite keys can contain BIGINT, BOOLEAN, TEXT, BYTEA and
+UUID columns in any combination, within the existing 32-column and
+4 KiB key metadata limits. This includes reordered column lists and ordinary
 non-unique secondary indexes. The row must supply all columns with scalar
 literals or parameters. Conflict handlers, defaults, additional uniqueness
 or foreign-key constraints and multi-row statements retain table scope.
 Distinct inserted keys consume distinct entries in the transaction's
 read-dependency budget.
+
+## Composite primary-key mutations
 
 A payload UPDATE with necessary leading equalities under AND can depend
 on the matching primary-key prefix. This includes rows currently rejected

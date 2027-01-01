@@ -209,7 +209,6 @@ fn key_only(
     schema: &RelationalTableSchema,
     filter_columns: &[String],
 ) -> bool {
-    use hawdb_storage::relational::RelationalScalarType;
     let key_column = |expr: &Expr| {
         expr.as_column().is_some_and(|column| {
             column.qualifier.is_none() && schema.primary_key.contains(&column.name)
@@ -232,19 +231,6 @@ fn key_only(
             _ => false,
         }
     }
-    // Key equality must also imply identical projected representation.
-    let stable_key = |name: &String| {
-        schema.column_position(name).is_some_and(|i| {
-            matches!(
-                schema.columns[i].scalar_type,
-                RelationalScalarType::Boolean
-                    | RelationalScalarType::BigInt
-                    | RelationalScalarType::Text
-                    | RelationalScalarType::Bytea
-                    | RelationalScalarType::Uuid
-            )
-        })
-    };
     select.group_by.is_empty()
         && select.having.is_none()
         && select.lock_strength.is_none()
@@ -267,5 +253,5 @@ fn key_only(
             .order_by
             .iter()
             .all(|item| key_column(&item.expression))
-        && schema.primary_key.iter().all(stable_key)
+        && stable_primary_key(schema)
 }
