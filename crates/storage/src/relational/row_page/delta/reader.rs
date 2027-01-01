@@ -643,6 +643,7 @@ impl RelationalRowDeltaReader {
         RelationalRowDeltaError,
     > {
         lookup_runs_with_allocations(
+            batch,
             RowDeltaRunContext {
                 directory: &self.directory,
                 base: self.manifest.base,
@@ -653,7 +654,6 @@ impl RelationalRowDeltaReader {
             },
             &self.manifest.runs,
             Some(&self.seeks),
-            batch,
             table,
             primary_key,
             allocations,
@@ -662,10 +662,10 @@ impl RelationalRowDeltaReader {
 }
 
 pub(super) fn lookup_runs_with_allocations(
+    mut batch: Option<&mut PointBatch>,
     context: RowDeltaRunContext<'_>,
     runs: &[RowDeltaRunDescriptor],
     seeks: Option<&[AtomicU32]>,
-    mut batch: Option<&mut PointBatch>,
     table: &str,
     primary_key: &RelationalKey,
     allocations: Option<&crate::background::CheckpointDecodeContext>,
