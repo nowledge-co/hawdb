@@ -976,6 +976,51 @@ fn range_lookup_stops_without_reading_irrelevant_suffix_runs() {
 }
 
 #[test]
+fn pooled_large_runs_never_retain_scan_windows() {
+    let directory = unique_test_dir("range-no-windows");
+    let base = publish_and_open_base(&directory);
+    let config = RelationalRowDeltaConfig {
+        max_dirty_entries: NonZeroUsize::new(32).unwrap(),
+        max_range_open_files: NonZeroUsize::new(2).unwrap(),
+        ..RelationalRowDeltaConfig::default()
+    };
+    let mut builder = builder(&directory, &base, 1, None, config);
+    for id in 2..=513 {
+        builder
+            .record(id as u64, capture(id, Some("value")))
+            .unwrap();
+    }
+    builder.finish(513, None).unwrap();
+    let reader = RelationalRowDeltaReader::open_latest(&directory, &base, 513, config)
+        .unwrap()
+        .unwrap();
+    let (mut sources, mut report) = reader
+        .range_sources(
+            "documents",
+            Bound::Unbounded,
+            Bound::Unbounded,
+            &[0],
+            false,
+            16,
+        )
+        .unwrap();
+    assert_eq!(sources.len(), 16);
+    for _ in 0..32 {
+        for source in &mut sources {
+            assert!(source.next().unwrap().is_some());
+            assert_eq!(source.retained_window_bytes(), 0);
+        }
+    }
+    sources[0]
+        .file_pool_snapshot()
+        .unwrap()
+        .apply_to(&mut report);
+    assert_eq!(report.peak_open_files, 2);
+    drop(sources);
+    fs::remove_dir_all(directory).unwrap();
+}
+
+#[test]
 fn streaming_range_sources_bound_retained_run_files() {
     let directory = unique_test_dir("range-file-pool");
     let base = publish_and_open_base(&directory);

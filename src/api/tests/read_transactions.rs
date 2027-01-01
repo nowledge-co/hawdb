@@ -1158,22 +1158,6 @@ fn recovered_sql_rows_stay_pinned_across_update_and_checkpoint() {
         drop(db);
         let mut db = open(mode);
         let reader = db.begin_read_transaction().unwrap();
-        let uses_resident_rows = |index_mode| {
-            matches!(
-                crate::api::relational_sql_row_mode(
-                    index_mode,
-                    &reader.store,
-                    reader.store.relational_state(),
-                ),
-                hawdb_relational::row_runtime::RelationalRowReadMode::CanonicalMemory
-            )
-        };
-        assert_eq!(
-            uses_resident_rows(index_mode),
-            index_mode == RelationalIndexMode::Materialized
-        );
-        assert!(!uses_resident_rows(RelationalIndexMode::Authoritative));
-        assert!(!uses_resident_rows(RelationalIndexMode::DemandPaged));
         let sql = "SELECT body FROM events WHERE id >= 1 ORDER BY id";
         let rows = reader.query_sql(sql).unwrap().rows;
         assert_eq!(rows.len(), 2);

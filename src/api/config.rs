@@ -659,27 +659,6 @@ pub(super) fn relational_plan_template_cache_from_database_config(
     ))
 }
 
-pub(super) fn relational_sql_row_mode<
-    'a,
-    R: hawdb_relational::row_runtime::RelationalRowStoreReader,
->(
-    mode: hawdb_storage::config::RelationalIndexMode,
-    store: &'a R,
-    state: &hawdb_storage::relational::RelationalState,
-) -> hawdb_relational::row_runtime::RelationalRowReadMode<'a, R> {
-    use hawdb_relational::row_runtime::RelationalRowReadMode;
-    // Match explicit transactions only when the pinned state owns complete
-    // canonical rows. Never substitute memory for a demand-paged authority.
-    if mode == hawdb_storage::config::RelationalIndexMode::Materialized
-        && state.materialized_rows_resident()
-        && !state.canonical_row_metadata_only()
-    {
-        RelationalRowReadMode::CanonicalMemory
-    } else {
-        RelationalRowReadMode::Store(store)
-    }
-}
-
 pub(super) fn relational_index_read_mode<
     'a,
     R: hawdb_relational::index_runtime::RelationalIndexStoreReader,

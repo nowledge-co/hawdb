@@ -16,3 +16,5 @@ recovery in both materialized and out-of-core modes across update and checkpoint
 Owner: `src/api/tests/read_transactions.rs`
 Lane: Existing native hawdb unit suite.
 Replay: `cargo test --locked -p hawdb --lib recovered_sql_rows_stay_pinned`
+
+Exercise 16 pooled runs at the 32-entry buffering threshold with two open files and a 16-source cap. Assert zero retained scan-window capacity across evictions.

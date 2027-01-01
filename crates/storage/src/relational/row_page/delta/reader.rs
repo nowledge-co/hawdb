@@ -1420,7 +1420,12 @@ impl<'a> RowDeltaRunCursor<'a> {
     ) -> Result<EncodedRowDeltaRunEntry, RelationalRowDeltaError> {
         let mut descriptor = [0u8; codec::ENTRY_DESCRIPTOR_BYTES];
         // Governed checkpoint work retains its admitted allocation path.
-        let buffer = sequential && work.is_none() && self.run.entry_count >= 32;
+        // Range merges retain one cursor per run even after file eviction.
+        // Never allocate scan windows in those pooled cursors.
+        let buffer = sequential
+            && work.is_none()
+            && self.run.entry_count >= 32
+            && matches!(self.file, RowDeltaRunFileSource::Dedicated(_));
         let offset = descriptor_offset(entry_ordinal)?;
         if buffer {
             self.descriptors
@@ -1765,6 +1770,11 @@ pub(in crate::relational::row_page) struct RelationalRowDeltaRunRangeCursor<'a> 
 }
 
 impl RelationalRowDeltaRunRangeCursor<'_> {
+    #[cfg(test)]
+    pub(super) fn retained_window_bytes(&self) -> usize {
+        self.run.descriptors.bytes.capacity() + self.run.payload.bytes.capacity()
+    }
+
     pub(in crate::relational::row_page) fn file_pool_snapshot(
         &self,
     ) -> Result<RowDeltaRunFilePoolSnapshot, RelationalRowDeltaError> {
