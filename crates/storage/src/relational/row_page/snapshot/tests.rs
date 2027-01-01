@@ -499,6 +499,39 @@ fn overlay_admission_and_cancellation_do_not_poison_the_reader() {
 }
 
 #[test]
+fn snapshot_projection_moves_exclusive_payloads_and_preserves_shared_versions() {
+    let body = "a".repeat(8192);
+    for shared in [false, true] {
+        let source = row(1, &body);
+        let RelationalValue::Text(text) = &source.values()[1] else {
+            panic!("text expected")
+        };
+        let original = text.as_ptr();
+        let pin = shared.then(|| source.clone());
+        let projected = project_owned_overlay_value(
+            RelationalRowPageRecoveredValue::Present(source),
+            &[1],
+            false,
+            None,
+        )
+        .unwrap();
+        let RelationalRowPageProjectedOverlayValue::Present { fields, .. } = projected else {
+            panic!("row expected")
+        };
+        let RelationalValue::Text(value) = &fields[0].value else {
+            panic!("text expected")
+        };
+        assert_eq!(value, &body);
+        if let Some(pin) = pin {
+            assert_eq!(pin, row(1, &body));
+            assert_ne!(value.as_ptr(), original);
+        } else {
+            assert_eq!(value.as_ptr(), original);
+        }
+    }
+}
+
+#[test]
 fn overlay_projection_drops_unrequested_large_values_before_residency() {
     let large = vec![7u8; 1024 * 1024];
     let value = RelationalRowPageRecoveredValue::Present(RelationalRow::new(vec![

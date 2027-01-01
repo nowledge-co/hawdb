@@ -642,8 +642,8 @@ impl RelationalRowPageSnapshotReader {
             let deleted = matches!(value, RelationalRowPageRecoveredValue::Deleted);
             let unbound_overlay =
                 selected_live || (!selected_live && self.overlay_overflow.is_none());
-            let value = project_overlay_value(
-                &value,
+            let value = project_owned_overlay_value(
+                value,
                 requested_fields,
                 !selected_live && self.overlay_overflow.is_some(),
                 None,
@@ -796,8 +796,8 @@ impl RelationalRowPageSnapshotReader {
                     .cumulative
                     .admit_overlay(1, overlay_resident_bytes)
                     .map_err(map_demand_error)?;
-                let value = project_overlay_value(
-                    &value,
+                let value = project_owned_overlay_value(
+                    value,
                     requested_fields,
                     !selected_live && self.overlay_overflow.is_some(),
                     scratch.as_ref(),
@@ -1756,6 +1756,40 @@ fn overlay_point_resident_bytes(
                 "overlay point resident-byte accounting overflow".to_string(),
             )
         })
+}
+
+fn project_owned_overlay_value(
+    mut value: RelationalRowPageRecoveredValue,
+    requested_fields: &[usize],
+    binds_overlay_overflow: bool,
+    allocations: Option<&crate::background::CheckpointDecodeContext>,
+) -> Result<RelationalRowPageProjectedOverlayValue, RelationalRowPageSnapshotReadError> {
+    // The snapshot has already checked the table, strictly increasing
+    // projection, row width and overlay budget. A freshly recovered row
+    // can transfer its payloads. Never mutate a shared live version or
+    // transfer a checkpoint allocation outside its accounting owner.
+    if allocations.is_none()
+        && let RelationalRowPageRecoveredValue::Present(row) = &mut value
+        && let Some(values) = Arc::get_mut(&mut row.values)
+    {
+        let mut fields = Vec::with_capacity(requested_fields.len());
+        for &ordinal in requested_fields {
+            fields.push(RelationalProjectedField {
+                ordinal,
+                value: std::mem::replace(&mut values[ordinal], RelationalValue::Null),
+            });
+        }
+        return Ok(RelationalRowPageProjectedOverlayValue::Present {
+            fields: fields.into_boxed_slice(),
+            binds_overlay_overflow,
+        });
+    }
+    project_overlay_value(
+        &value,
+        requested_fields,
+        binds_overlay_overflow,
+        allocations,
+    )
 }
 
 fn overlay_key_resident_bytes(
