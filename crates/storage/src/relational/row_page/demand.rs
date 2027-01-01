@@ -185,7 +185,7 @@ pub(super) struct RelationalRowPageOverlayRead<'a, Cursor> {
 /// recovery reads stay private; the caller states this explicitly because a
 /// work context alone does not identify a background read.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum ReadCacheUse {
+pub enum ReadCacheUse {
     Serving,
     Private,
 }
@@ -683,6 +683,7 @@ impl RelationalRowPageDemandReader {
         } = request;
         let mut context = DemandReadContext::new(self, limits, hydration, task)?;
         context.allocations = allocations;
+        context.cache_use = cache_use;
         let table_root = context.table_root(table)?;
         context
             .validate_requested_fields(requested_fields, table_root.column_count.get() as usize)?;
@@ -1237,6 +1238,8 @@ struct DemandReadContext<'a> {
     pending_borrowed_rows_emitted: usize,
     owned_callback: bool,
     allocations: Option<&'a crate::background::CheckpointDecodeContext>,
+    /// Whether page reads under `allocations` may use the serving cache.
+    cache_use: ReadCacheUse,
 }
 
 impl<'a> DemandReadContext<'a> {
@@ -1262,6 +1265,7 @@ impl<'a> DemandReadContext<'a> {
             task,
             owned_callback: false,
             allocations: None,
+            cache_use: ReadCacheUse::Private,
             pending_rows_decoded: 0,
             pending_rows_emitted: 0,
             pending_owned_rows_emitted: 0,
@@ -1383,11 +1387,19 @@ impl<'a> DemandReadContext<'a> {
         self.flush_pending_rows()?;
         self.reader.cumulative.admit_page(page_bytes)?;
         let read = match self.allocations {
+            Some(context) if self.cache_use == ReadCacheUse::Serving => {
+                self.reader.root.read_page_slot_admitted_serving(
+                    descriptor,
+                    &self.reader.cache,
+                    self.reader.store_id,
+                    &context.work,
+                )
+            }
             Some(context) => self.reader.root.read_page_slot_accounted_with_work_context(
                 descriptor,
                 &self.reader.cache,
                 self.reader.store_id,
-                Some(context),
+                Some(&context.work),
             ),
             None => self.reader.root.read_page_slot_accounted(
                 descriptor,

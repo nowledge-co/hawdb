@@ -36,6 +36,8 @@ const PAGE_BYTES: usize = 4096;
 
 #[path = "tests/admission.rs"]
 mod admission;
+#[path = "tests/admitted_page_cache.rs"]
+mod admitted_page_cache;
 #[path = "tests/descriptor_cache.rs"]
 mod descriptor_cache;
 #[path = "tests/dir_block_cache.rs"]
@@ -939,7 +941,7 @@ fn controlled_point_read_admits_page_and_selected_payload_then_retries_without_p
                 task: scoped.task_context(),
                 hydration_fields: None,
                 allocations: Some(&allocations),
-                cache_use: ReadCacheUse::Serving,
+                cache_use: ReadCacheUse::Private,
             })?;
             Ok::<_, RelationalRowPageDemandReadError>((row, allocations.memory.into_inner()))
         });

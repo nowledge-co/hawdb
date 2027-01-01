@@ -202,6 +202,19 @@ pub struct RelationalRowPageRootReader {
     cache: Arc<RowPageReaderCache>,
 }
 
+fn page_cache_key(
+    store_id: StoreId,
+    descriptor: &RelationalRowPageRootDescriptor,
+) -> SegmentCacheKey {
+    SegmentCacheKey {
+        store_id,
+        manifest_generation: ManifestGeneration(descriptor.physical_generation),
+        segment_id: descriptor.physical_offset,
+        content_digest: ContentDigest(descriptor.page_integrity.page_crc32c as u64),
+        representation: RepresentationKind::RelationalRowPageSlot,
+    }
+}
+
 #[derive(Debug)]
 pub(crate) struct RelationalRowPageSlotRead {
     pub page: VerifiedRowPage,
@@ -1090,13 +1103,7 @@ impl RelationalRowPageRootReader {
         if let Some(work) = work {
             return self.read_checkpoint_page_slot(descriptor, work);
         }
-        let cache_key = SegmentCacheKey {
-            store_id,
-            manifest_generation: ManifestGeneration(descriptor.physical_generation),
-            segment_id: descriptor.physical_offset,
-            content_digest: ContentDigest(descriptor.page_integrity.page_crc32c as u64),
-            representation: RepresentationKind::RelationalRowPageSlot,
-        };
+        let cache_key = page_cache_key(store_id, descriptor);
         let verification_tag = *descriptor.page_integrity.page_sha256.as_bytes();
         if let Some(lease) = cache.get_verified(&cache_key, verification_tag) {
             let bytes = lease.into_bytes();
@@ -1143,6 +1150,72 @@ impl RelationalRowPageRootReader {
                 }
             }
         }
+    }
+
+    /// A foreground read under a work context. A hit shares the resident page
+    /// and takes no query memory or I/O slot for it. A miss is read and
+    /// verified exactly like a private read, then offered to the serving cache.
+    pub(crate) fn read_page_slot_admitted_serving(
+        &self,
+        descriptor: &RelationalRowPageRootDescriptor,
+        cache: &SegmentCache,
+        store_id: StoreId,
+        work: &crate::background::CheckpointWorkContext,
+    ) -> Result<RelationalRowPageSlotRead, RelationalRowPagePublicationError> {
+        work.checkpoint().map_err(root::checkpoint::work_error)?;
+        let cache_key = page_cache_key(store_id, descriptor);
+        let verification_tag = *descriptor.page_integrity.page_sha256.as_bytes();
+        if let Some(lease) = cache.get_verified(&cache_key, verification_tag) {
+            return self.serving_page(descriptor, lease.into_bytes(), true);
+        }
+        let mut read = self.read_checkpoint_page_slot(descriptor, work)?;
+        read.cache_miss = true;
+        // The cache holds its own copy, charged to the cache before the query's
+        // buffer and its charge are released below. If the cache cannot take it,
+        // the query keeps the private page.
+        let page_bytes = descriptor.page_integrity.encoded_len as usize;
+        let Ok(mut cache_memory) = cache.reserve_read_buffer(page_bytes) else {
+            read.cache_admission_rejected = true;
+            return Ok(read);
+        };
+        work.checkpoint().map_err(root::checkpoint::work_error)?;
+        match cache.insert_verified_admitted(
+            cache_key,
+            verification_tag,
+            read.page.encoded_bytes().to_vec(),
+            &mut cache_memory,
+        ) {
+            Ok(lease) => {
+                let mut shared = self.serving_page(descriptor, lease.into_bytes(), false)?;
+                shared.cache_miss = true;
+                Ok(shared)
+            }
+            Err(rejection) => match rejection.into_parts().0 {
+                SegmentCacheError::EntryTooLarge { .. }
+                | SegmentCacheError::PinnedCapacity { .. } => {
+                    read.cache_admission_rejected = true;
+                    Ok(read)
+                }
+                error => Err(RelationalRowPagePublicationError::Corrupt(format!(
+                    "row-page cache rejected immutable slot identity: {error}"
+                ))),
+            },
+        }
+    }
+
+    fn serving_page(
+        &self,
+        descriptor: &RelationalRowPageRootDescriptor,
+        bytes: crate::cache::SegmentBytes,
+        cache_hit: bool,
+    ) -> Result<RelationalRowPageSlotRead, RelationalRowPagePublicationError> {
+        let metadata = self.validate_verified_page(descriptor, &bytes)?;
+        Ok(RelationalRowPageSlotRead {
+            page: VerifiedRowPage::new(bytes, metadata),
+            cache_hit,
+            cache_miss: false,
+            cache_admission_rejected: false,
+        })
     }
 
     fn read_checkpoint_page_slot(
