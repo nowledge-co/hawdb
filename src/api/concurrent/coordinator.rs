@@ -334,7 +334,7 @@ impl CommitSequencer {
         database.reclaim_branch_storage(limits)
     }
 
-    fn ensure_read_usable(&self, view: &PublishedConcurrentRead) -> Result<()> {
+    pub(super) fn ensure_read_owner_healthy(&self) -> Result<()> {
         self.checkpoint_control.ensure_healthy()?;
         if self.read_publication_failed.load(Ordering::Acquire)
             || self.database.is_poisoned()
@@ -342,6 +342,11 @@ impl CommitSequencer {
         {
             return Err(read_publication_poisoned_error());
         }
+        Ok(())
+    }
+
+    fn ensure_read_usable(&self, view: &PublishedConcurrentRead) -> Result<()> {
+        self.ensure_read_owner_healthy()?;
         view.snapshot.ensure_usable()
     }
 

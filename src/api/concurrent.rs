@@ -201,6 +201,7 @@ pub struct ConcurrentDatabaseTransaction {
     // Registered from the canonical owner before any future write can omit
     // read summaries. Retains the original epoch through incremental locking.
     lock_dependencies: Option<crate::store::GraphReadDependencies>,
+    initial_current_read: bool,
     successful_statements: usize,
     abort_reason: Option<TransactionAbortReason>,
     finished: bool,
@@ -669,6 +670,29 @@ impl ConcurrentDatabase {
         self.begin_transaction_with_id(options, transaction_id)
     }
 
+    /// Begins a pessimistic transaction whose first locking SQL statement can
+    /// establish its snapshot after acquiring locks. This includes UPDATE,
+    /// DELETE, INSERT and SELECT FOR UPDATE/SHARE. An ordinary first read
+    /// pins the begin-time view. A later lock never refreshes prior results.
+    ///
+    /// With Serializable, the initial epoch and dependency usage are provisional
+    /// until that first statement. The refreshed view retains the requested
+    /// dependency limits and final validation. Snapshot isolation already
+    /// supports this behavior. Optimistic options are rejected.
+    pub fn begin_transaction_with_current_read(
+        &self,
+        options: ConcurrentTransactionOptions,
+    ) -> Result<ConcurrentDatabaseTransaction> {
+        if options.mode != ConcurrentTransactionMode::Pessimistic {
+            return Err(HawDBError::Semantic(
+                "initial current read requires a pessimistic transaction".into(),
+            ));
+        }
+        let mut transaction = self.begin_transaction(options)?;
+        transaction.initial_current_read = true;
+        Ok(transaction)
+    }
+
     fn begin_transaction_with_id(
         &self,
         options: ConcurrentTransactionOptions,
@@ -689,6 +713,7 @@ impl ConcurrentDatabase {
                 options.read_dependency_limits,
             )?,
             lock_dependencies,
+            initial_current_read: false,
             successful_statements: 0,
             abort_reason: None,
             finished: false,
@@ -1572,7 +1597,12 @@ impl ConcurrentDatabaseTransaction {
     fn acquire_locks(&mut self, requests: &[LockRequest]) -> Result<()> {
         let started = Instant::now();
         let inner = Arc::clone(&self.inner);
-        let requests_already_covered = inner.locks.covers_all(self.transaction_id, requests)?;
+        let first = self.successful_statements == 0;
+        let serializable = self.options.isolation == super::TransactionIsolation::Serializable;
+        let pinned = serializable && (!first || !self.initial_current_read);
+        // The coverage check only prevents a repeated refresh during first
+        // statement lock discovery. Later SI statements still validate ranges.
+        let covered = first && !pinned && inner.locks.covers_all(self.transaction_id, requests)?;
         if let Err(error) = inner.locks.acquire_with_task(
             self.transaction_id,
             requests,
@@ -1585,6 +1615,24 @@ impl ConcurrentDatabaseTransaction {
             return Err(error);
         }
 
+        // Pinned serializable statements use the private view and validate
+        // their full read set at commit. Do not queue behind unrelated WAL
+        // flushes with these locks held just to read an unused epoch.
+        if pinned || covered {
+            let health = inner.commits.ensure_read_owner_healthy().and_then(|()| {
+                self.state
+                    .graph_transaction
+                    .as_ref()
+                    .expect("active transaction owns its workspace")
+                    .store()
+                    .ensure_usable()
+            });
+            if let Err(error) = &health {
+                self.abort_transaction(error);
+            }
+            return health;
+        }
+
         let database = match inner.commits.lock() {
             Ok(database) => database,
             Err(error) => {
@@ -1593,19 +1641,17 @@ impl ConcurrentDatabaseTransaction {
             }
         };
         let current_epoch = database.commit_epoch()?;
-        if current_epoch != self.base_commit_epoch
-            // A lock escalation can cover keys that were not validated when
-            // the table guard was granted. Coverage alone is not proof that a
-            // later statement's key still belongs to the original snapshot.
-            && (!requests_already_covered || self.successful_statements != 0)
-            && self.options.isolation == super::TransactionIsolation::SnapshotIsolation
-        {
-            if self.successful_statements == 0 {
+        if current_epoch != self.base_commit_epoch {
+            if first {
                 // Construct the complete replacement before releasing the old
                 // history lease or changing any part of the transaction view.
                 let dependencies = capture_lock_dependencies(&database, self.options)?;
                 let runtime = DatabaseTransactionRuntime::from_database(&database)?;
-                let mut state = DatabaseTransactionState::from_database(&database)?;
+                let mut state = DatabaseTransactionState::from_database_with_isolation(
+                    &database,
+                    self.options.isolation,
+                    self.options.read_dependency_limits,
+                )?;
                 // A graph change epoch the caller already read stays the
                 // commit condition; the refreshed snapshot must not reset it.
                 state.keep_graph_change_guard(&self.state);
