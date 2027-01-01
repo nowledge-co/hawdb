@@ -2361,6 +2361,52 @@ fn vector_index_hydration_does_not_require_the_query_batch_ceiling() {
     }
 }
 
+/// Graph node hydration never needed the batch ceiling free up front, so a
+/// large row limit must not require it from the default build budget.
+#[test]
+fn vector_index_node_build_with_a_large_row_limit_fits_the_default_budget() {
+    let fixture = Fixture::new();
+    let mut db = fixture.database();
+    db.query("CREATE NODE TABLE Document").unwrap();
+    db.query("CREATE PROPERTY ON NODE TABLE Document(embedding) TYPE VECTOR(2)")
+        .unwrap();
+    let insert = |db: &mut Database, id: i64| {
+        db.query_with_params(
+            "CREATE (:Document {id: $id, embedding: $embedding})",
+            &BTreeMap::from([
+                ("id".into(), Value::Int(id)),
+                (
+                    "embedding".into(),
+                    Value::Vector(Vector::new(&[1.0, id as f32]).unwrap()),
+                ),
+            ]),
+        )
+        .unwrap();
+    };
+    insert(&mut db, 0);
+    let options = || VectorIndexBuildOptions {
+        max_row_payload_bytes: NonZeroUsize::new(8 << 20).unwrap(),
+        ..Default::default()
+    };
+    let field = VectorIndexField::NodeProperty {
+        table: "Document".into(),
+        property: "embedding".into(),
+    };
+    let mut consumer = db
+        .create_vector_index(
+            "node",
+            &field,
+            fixture.0.join("node"),
+            registration(),
+            options(),
+        )
+        .unwrap_or_else(|error| panic!("build: {error}"));
+    insert(&mut db, 1);
+    db.catch_up_vector_index(&mut consumer, options())
+        .unwrap_or_else(|error| panic!("catch up: {error}"));
+    assert_eq!(consumer.document_count().unwrap(), 2);
+}
+
 #[test]
 fn vector_index_exhausted_build_budget_names_memory_bytes() {
     let fixture = Fixture::new();

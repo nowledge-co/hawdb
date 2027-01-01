@@ -117,7 +117,6 @@ fn build_delta(
         "incremental vector source",
         options.memory_bytes,
     );
-    let hydration_bytes = bound_hydration_memory(source, options)?;
     let metadata_bytes = add(
         options.source.metadata_bytes.get(),
         hawdb_core::vector_index::MAX_VECTOR_INDEX_DESCRIPTOR_BYTES * 4,
@@ -138,6 +137,7 @@ fn build_delta(
     if &binding != previous {
         return Err(invalid("canonical vector schema changed; rebuild required").into());
     }
+    let hydration_bytes = bound_hydration_memory(source, &binding, options)?;
     let (statement, _statement_memory) = source_statement(source, &binding, &account)?;
     index.bind_vector_index(binding.clone())?;
     let mut cursor = source
@@ -228,7 +228,9 @@ fn build_delta(
                 &account,
                 options,
             )?;
-            require_hydration_memory(hydration_bytes, &account, options)?;
+            if let Some(required) = hydration_bytes {
+                require_hydration_memory(required, &account, options)?;
+            }
             let task = options
                 .task
                 .clone()

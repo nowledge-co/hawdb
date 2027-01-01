@@ -207,7 +207,6 @@ fn build_source(
         "vector index source",
         options.memory_bytes,
     );
-    let hydration_bytes = bound_hydration_memory(source, options)?;
     let metadata_bytes = add(
         options.source.metadata_bytes.get(),
         hawdb_core::vector_index::MAX_VECTOR_INDEX_DESCRIPTOR_BYTES * 2,
@@ -229,6 +228,7 @@ fn build_source(
             invalid("rebuild cannot change the target identity, dimension or algorithm").into(),
         );
     }
+    let hydration_bytes = bound_hydration_memory(source, &binding, options)?;
     let (statement, _statement_memory) = source_statement(source, &binding, &account)?;
     index.bind_vector_index(binding.clone())?;
     let mut documents = DocumentMemory {
@@ -288,7 +288,9 @@ fn build_source(
             }
             let _row_memory =
                 build_memory(account.reserve(row_bytes), row_bytes, &account, options)?;
-            require_hydration_memory(hydration_bytes, &account, options)?;
+            if let Some(required) = hydration_bytes {
+                require_hydration_memory(required, &account, options)?;
+            }
             let task = options
                 .task
                 .clone()
@@ -497,13 +499,18 @@ fn source_statement(
     Ok((statement, memory))
 }
 
-/// Canonical hydration reads one row by primary key. Bound its batch ceiling by
+/// Relational hydration reads one row by primary key. Bound its batch ceiling by
 /// the row payload limit, otherwise admission asks the build budget for the
 /// general query ceiling on every row. Returns the bytes admission will require.
+/// Graph node queries have no such up-front admission, so they are left alone.
 fn bound_hydration_memory(
     source: &mut DatabaseReadTransaction,
+    binding: &VectorIndexDescriptor,
     options: &VectorIndexBuildOptions,
-) -> Result<usize> {
+) -> Result<Option<usize>> {
+    if !matches!(binding.target(), VectorIndexTarget::Relational { .. }) {
+        return Ok(None);
+    }
     let bytes = add(
         options
             .max_row_payload_bytes
@@ -514,7 +521,7 @@ fn bound_hydration_memory(
     )?;
     let batch = &mut source.config.execution_memory.batch_payload_bytes;
     *batch = (*batch).min(NonZeroUsize::new(bytes).ok_or_else(overflow)?);
-    Ok(batch.get())
+    Ok(Some(batch.get()))
 }
 
 /// Report exhaustion of the build budget by the option that raises it.
