@@ -66,6 +66,11 @@ pub(in crate::relational::row_page) struct PointBatch {
 }
 
 impl RelationalRowDeltaReader {
+    #[cfg(test)]
+    pub(super) fn overwrite_seek_hint_for_test(&self, run: usize, hint: u32) {
+        self.seeks[run].store(hint, Ordering::Release);
+    }
+
     pub(crate) fn with_routing_cache(
         mut self,
         cache: Arc<crate::cache::SegmentCache>,
@@ -748,10 +753,9 @@ pub(super) fn lookup_runs_with_allocations(
             continue;
         }
 
-        // Keep staged reads and governed checkpoint allocations on their
-        // streaming path. Tiny runs are cheaper to visit directly.
-        if allocations.is_none()
-            && run.entry_count >= 32
+        // Staged reads keep their streaming path. Tiny runs are cheaper to
+        // visit directly.
+        if run.entry_count >= 32
             && let Some(hint) = published.and_then(|reader| {
                 reader
                     .seeks
@@ -766,6 +770,7 @@ pub(super) fn lookup_runs_with_allocations(
                 target,
                 &mut report,
                 batch.as_deref_mut(),
+                allocations,
             )?;
             if result.is_some() {
                 return Ok((result, report));
@@ -856,7 +861,26 @@ fn seek_published_run(
     target: (u32, &[u8]),
     report: &mut RelationalRowDeltaReadReport,
     batch: Option<&mut PointBatch>,
+    allocations: Option<&crate::background::CheckpointDecodeContext>,
 ) -> Result<Option<RelationalRowPageRecoveredValue>, RelationalRowDeltaError> {
+    // With an allocation context, every buffer below is charged to it and a
+    // refusal is returned to the caller.
+    let work = allocations.map(|context| &context.work);
+    // The returned row stays charged to the caller's context. Entry buffers
+    // are released with their entries.
+    let decode = |entry: &EncodedRowDeltaRunEntry| {
+        let table = &context.tables[entry.table_ordinal as usize];
+        match allocations {
+            Some(allocations) => decode_value_with_allocations(
+                entry.kind,
+                &entry.encoded_row,
+                table,
+                context.config,
+                allocations,
+            ),
+            None => decode_value(entry.kind, &entry.encoded_row, table, context.config),
+        }
+    };
     let hint = published.slot;
     let next = hint.load(Ordering::Acquire);
     let mut cursor = RowDeltaRunCursor::open_for_lookup(context, run, next != 0, batch)?;
@@ -882,15 +906,29 @@ fn seek_published_run(
                 return None;
             }
             let memory = cache.reserve_read_buffer(slots * 8).ok()?;
-            Some((cache, key, tag, memory, vec![0u8; slots * 8]))
+            Some((cache, key, tag, memory))
         });
+        // The directory is also charged to the caller while it is built.
+        let building = allocations.map(|allocations| crate::background::CheckpointDecodeContext {
+            work: allocations.work.clone(),
+            memory: Default::default(),
+        });
+        let mut bytes = match (&build, &building) {
+            (Some(_), Some(building)) => building
+                .vector_capacity(slots * 8)
+                .map_err(RelationalRowDeltaError::from_admission)?,
+            _ => Vec::new(),
+        };
+        if build.is_some() {
+            bytes.resize(slots * 8, 0u8);
+        }
         // Reuse the cold scan's match, but finish validating the entire
         // run before returning it or publishing a successor hint.
         let mut matched = None;
         let mut successor = 1;
-        while let Some(entry) = cursor.next_encoded_entry()? {
+        while let Some(entry) = cursor.next_encoded_entry_with_work_context(work)? {
             report.entries_visited += 1;
-            if let Some((_, _, _, _, bytes)) = &mut build {
+            if build.is_some() {
                 let (offset, fingerprint) =
                     route_slot(entry.table_ordinal, &entry.encoded_primary_key, slots);
                 bytes[offset..offset + 4].copy_from_slice(&fingerprint.to_le_bytes());
@@ -902,17 +940,8 @@ fn seek_published_run(
             }
         }
         report.bytes_read = full_run_bytes(report.bytes_read, run)?;
-        let value = matched
-            .map(|entry| {
-                decode_value(
-                    entry.kind,
-                    &entry.encoded_row,
-                    &context.tables[entry.table_ordinal as usize],
-                    context.config,
-                )
-            })
-            .transpose()?;
-        if let Some((cache, key, tag, mut memory, bytes)) = build {
+        let value = matched.as_ref().map(decode).transpose()?;
+        if let Some((cache, key, tag, mut memory)) = build.take() {
             // Optional hints may be refused when the cache is pinned.
             if let Err(rejection) = cache.insert_verified_admitted(key, tag, bytes, &mut memory) {
                 match rejection.into_parts().0 {
@@ -947,7 +976,11 @@ fn seek_published_run(
     let (mut lo, mut hi) = (0, run.entry_count);
     while lo < hi {
         let ordinal = pivot.take().unwrap_or_else(|| lo + (hi - lo) / 2);
-        let entry = cursor.read_bound_entry(ordinal, None, false, cursor.file.open()?.as_ref())?;
+        if let Some(work) = work {
+            work.checkpoint()
+                .map_err(super::super::checkpoint::work_error)?;
+        }
+        let entry = cursor.read_bound_entry(ordinal, work, false, cursor.file.open()?.as_ref())?;
         report.entries_visited += 1;
         report.bytes_read += (codec::ENTRY_DESCRIPTOR_BYTES
             + entry.encoded_primary_key.len()
@@ -957,12 +990,7 @@ fn seek_published_run(
             std::cmp::Ordering::Less => lo = ordinal + 1,
             std::cmp::Ordering::Greater => hi = ordinal,
             std::cmp::Ordering::Equal => {
-                let value = decode_value(
-                    entry.kind,
-                    &entry.encoded_row,
-                    &context.tables[entry.table_ordinal as usize],
-                    context.config,
-                )?;
+                let value = decode(&entry)?;
                 hint.store(ordinal.saturating_add(2), Ordering::Release);
                 return Ok(Some(value));
             }
