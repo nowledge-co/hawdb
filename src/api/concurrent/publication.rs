@@ -417,17 +417,22 @@ mod tests {
         let mut second = db.begin_read_transaction().unwrap();
         let fork = first.fork_at_same_snapshot(None).unwrap();
         assert!(Arc::ptr_eq(&first.catalog, &second.catalog));
+        assert!(Arc::ptr_eq(&first.store, &second.store));
         assert!(Arc::ptr_eq(&first.catalog, &fork.catalog));
+        assert!(Arc::ptr_eq(&first.store, &fork.store));
         first.query_sql("SELECT id FROM records").unwrap();
         assert!(Arc::ptr_eq(&first.catalog, &second.catalog));
+        assert!(Arc::ptr_eq(&first.store, &second.store));
         second.query("RETURN 1 AS n").unwrap();
         assert!(!Arc::ptr_eq(&first.catalog, &second.catalog));
+        assert!(!Arc::ptr_eq(&first.store, &second.store));
         db.query_sql("CREATE TABLE added (id BIGINT PRIMARY KEY)")
             .unwrap();
         assert!(first.query_sql("SELECT id FROM added").is_err());
         assert!(fork.query_sql("SELECT id FROM added").is_err());
         let latest = db.begin_read_transaction().unwrap();
         assert!(!Arc::ptr_eq(&first.catalog, &latest.catalog));
+        assert!(!Arc::ptr_eq(&first.store, &latest.store));
         latest.query_sql("SELECT id FROM added").unwrap();
     }
 

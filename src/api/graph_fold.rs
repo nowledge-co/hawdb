@@ -415,7 +415,7 @@ impl<S: executor::ExecutionStore> DatabaseReadTransaction<S> {
             .with_optional_task_context(Some(&task)),
             executor::ExecutionResources::read_only(
                 &self.catalog,
-                &self.store,
+                self.store.as_ref(),
                 &mut executor::NoExternalReadOperator,
             ),
             executor::StreamDelivery::Incremental,
@@ -594,7 +594,7 @@ impl<S: executor::ExecutionStore> DatabaseReadTransaction<S> {
             .with_optional_task_context(Some(&task)),
             executor::ExecutionResources::read_only(
                 &self.catalog,
-                &self.store,
+                self.store.as_ref(),
                 &mut executor::NoExternalReadOperator,
             ),
             executor::StreamDelivery::Incremental,

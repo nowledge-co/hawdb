@@ -153,7 +153,7 @@ impl<S: crate::executor::ExecutionStore> DatabaseReadTransaction<S> {
         task_context: &hawdb_core::RuntimeTaskContext,
     ) -> Result<BoundedReadQueryOutput> {
         self.store.ensure_usable()?;
-        let (cypher_text, prepared) = prepared.into_execution(&self.catalog, &self.store);
+        let (cypher_text, prepared) = prepared.into_execution(&self.catalog, self.store.as_ref());
         self.query_with_params_bounded_profile_prepared_output_internal(
             &cypher_text,
             prepared,
@@ -175,7 +175,7 @@ impl<S: crate::executor::ExecutionStore> DatabaseReadTransaction<S> {
             task_context: task.as_ref(),
             ..request
         };
-        let (cypher_text, prepared) = prepared.into_execution(&self.catalog, &self.store);
+        let (cypher_text, prepared) = prepared.into_execution(&self.catalog, self.store.as_ref());
         let mut options = query_runtime::QueryExecutionOptions::for_request(request, None);
         options.capture_process_memory = false;
         self.query_prepared_request_profiled(
@@ -202,7 +202,7 @@ impl<S: crate::executor::ExecutionStore> DatabaseReadTransaction<S> {
         };
         let mut options = query_runtime::QueryExecutionOptions::for_request(request, None);
         options.capture_trace = capture_trace;
-        let (cypher_text, prepared) = prepared.into_execution(&self.catalog, &self.store);
+        let (cypher_text, prepared) = prepared.into_execution(&self.catalog, self.store.as_ref());
         self.query_prepared_request_traced_internal(
             &cypher_text,
             prepared,
@@ -464,7 +464,7 @@ impl<S: crate::executor::ExecutionStore> DatabaseReadTransaction<S> {
             ..request
         };
         let execution = query_runtime::QueryExecutionOptions::for_request(request, None);
-        let (cypher_text, prepared) = prepared.into_execution(&self.catalog, &self.store);
+        let (cypher_text, prepared) = prepared.into_execution(&self.catalog, self.store.as_ref());
         self.query_with_params_streaming_prepared_external_internal(
             &cypher_text,
             prepared,
@@ -549,7 +549,7 @@ impl<S: crate::executor::ExecutionStore> DatabaseReadTransaction<S> {
             .with_optional_host_scorer(context.scoring.and_then(BoundScoringRequest::host_scorer)),
             executor::ExecutionResources::new(
                 Arc::make_mut(&mut self.catalog),
-                &mut self.store,
+                super::detached_read_store(&mut self.store, self.snapshot_store),
                 context
                     .external
                     .unwrap_or(&mut executor::NoExternalReadOperator),
@@ -728,7 +728,7 @@ impl<S: crate::executor::ExecutionStore> DatabaseReadTransaction<S> {
             row_limit,
             executor::ExecutionResources::new(
                 Arc::make_mut(&mut self.catalog),
-                &mut self.store,
+                super::detached_read_store(&mut self.store, self.snapshot_store),
                 external,
             ),
         );
@@ -791,7 +791,7 @@ impl<S: crate::executor::ExecutionStore> DatabaseReadTransaction<S> {
                 ),
                 executor::ExecutionResources::new(
                     Arc::make_mut(&mut self.catalog),
-                    &mut self.store,
+                    super::detached_read_store(&mut self.store, self.snapshot_store),
                     external,
                 ),
             );
@@ -1200,7 +1200,7 @@ where
                 if system_sql::is_virtual_catalog_select(select)
         ) {
             let store_view = ReadTransactionSystemSqlStore {
-                store: &self.store,
+                store: self.store.as_ref(),
                 branch_catalog_path: self.branch_catalog_path.as_deref(),
                 active_branch_id: self.current_branch.as_ref().map(|branch| branch.info.id),
                 replay_config: self.config.wal_replay_config(),
@@ -1325,19 +1325,21 @@ where
         let row_read_mode = match &self.projection_relational {
             Some(projection) => {
                 hawdb_relational::row_runtime::RelationalRowReadMode::<S>::ProjectionGeneration {
-                    store: &self.store,
+                    store: self.store.as_ref(),
                     reader: &projection.reader,
                     tables: projection.binding.tables(),
                 }
             }
-            None => hawdb_relational::row_runtime::RelationalRowReadMode::<S>::Store(&self.store),
+            None => hawdb_relational::row_runtime::RelationalRowReadMode::<S>::Store(
+                self.store.as_ref(),
+            ),
         };
         let query_result = crate::relational_sql::execute_prepared_relational_query_with_resources(
             prepared,
             parameters,
             self.store.relational_state(),
             hawdb_relational::query::RelationalQueryReadModes::<S>::new(
-                relational_index_read_mode(self.config.relational_index_mode, &self.store),
+                relational_index_read_mode(self.config.relational_index_mode, self.store.as_ref()),
                 row_read_mode,
             ),
             relational_query_resource_context(
@@ -1479,7 +1481,7 @@ impl<S: crate::executor::ExecutionStore> DatabaseReadTransaction<S> {
             trace_mode,
             PlanCacheContext {
                 catalog: &self.catalog,
-                store: &self.store,
+                store: self.store.as_ref(),
                 optimizer: &self.optimizer,
                 config: &self.config,
                 cache: &self.plan_cache,
@@ -1501,9 +1503,11 @@ where
             Some(name) => self
                 .catalog
                 .rel_type_id(name)
-                .map(|rel_type_id| ProjectedGraph::from_store(&self.store, Some(rel_type_id)))
-                .unwrap_or_else(|| ProjectedGraph::from_store_without_edges(&self.store)),
-            None => ProjectedGraph::from_store(&self.store, None),
+                .map(|rel_type_id| {
+                    ProjectedGraph::from_store(self.store.as_ref(), Some(rel_type_id))
+                })
+                .unwrap_or_else(|| ProjectedGraph::from_store_without_edges(self.store.as_ref())),
+            None => ProjectedGraph::from_store(self.store.as_ref(), None),
         }
     }
 }
@@ -1511,12 +1515,15 @@ where
 impl<S: crate::executor::ExecutionStore> DatabaseReadTransaction<S> {
     #[cfg(feature = "nowledge-integration")]
     pub fn export_canonical_graph_snapshot(&self) -> CanonicalGraphSnapshotExport {
-        export_canonical_graph_snapshot_for(&self.catalog, &self.store)
+        export_canonical_graph_snapshot_for(&self.catalog, self.store.as_ref())
     }
 
     #[cfg(feature = "nowledge-integration")]
     pub fn try_export_canonical_graph_snapshot(&self) -> Result<CanonicalGraphSnapshotExport> {
-        canonical_snapshot::try_export_canonical_graph_snapshot_for(&self.catalog, &self.store)
+        canonical_snapshot::try_export_canonical_graph_snapshot_for(
+            &self.catalog,
+            self.store.as_ref(),
+        )
     }
 }
 
@@ -1529,7 +1536,7 @@ where
         search_index: &mut SearchIndex,
         options: SearchRebuildOptions,
     ) -> Result<SearchRebuildSummary> {
-        search_index.rebuild_from_graph(&self.catalog, &self.store, options)
+        search_index.rebuild_from_graph(&self.catalog, self.store.as_ref(), options)
     }
 
     pub fn repair_search_projection_metadata(
@@ -1537,7 +1544,7 @@ where
         search_index: &mut SearchIndex,
         options: MetadataRepairOptions,
     ) -> Result<MetadataRepairSummary> {
-        search_index.repair_metadata_from_graph(&self.catalog, &self.store, options)
+        search_index.repair_metadata_from_graph(&self.catalog, self.store.as_ref(), options)
     }
 }
 
@@ -1553,7 +1560,7 @@ impl DatabaseReadTransaction {
         query_runtime::RuntimePlanningContext {
             branch_id: self.current_branch.as_ref().map(|current| current.info.id),
             catalog: &self.catalog,
-            store: &self.store,
+            store: self.store.as_ref(),
             optimizer: &self.optimizer,
             config: &self.config,
             system_variables: &self.system_variables,
@@ -1594,9 +1601,11 @@ impl DatabaseReadTransaction {
                 if scanned.is_multiple_of(1024) {
                     rebuild_scan_checkpoint(task)?;
                 }
-                if let Some(row) =
-                    projection_row_from_node_with_graph_metadata(&self.catalog, &self.store, &node)?
-                {
+                if let Some(row) = projection_row_from_node_with_graph_metadata(
+                    &self.catalog,
+                    self.store.as_ref(),
+                    &node,
+                )? {
                     visitor(row)?;
                 }
                 Ok(())
@@ -1703,7 +1712,10 @@ impl<S: system_sql::SystemSqlStore> system_sql::SystemSqlStore
 impl<S: crate::executor::ExecutionStore> DatabaseReadTransaction<S> {
     #[cfg(test)]
     pub(crate) fn statistics(&self) -> GraphStatistics {
-        <S as hawdb_storage::graph_engine::GraphReadEngine>::statistics(&self.store, &self.catalog)
+        <S as hawdb_storage::graph_engine::GraphReadEngine>::statistics(
+            self.store.as_ref(),
+            &self.catalog,
+        )
     }
 
     #[cfg(test)]

@@ -136,7 +136,7 @@ impl DatabaseReadSnapshot {
         let mut options = query_runtime::QueryExecutionOptions::for_request(request, None);
         options.capture_trace = capture_trace;
         options.capture_process_memory = capture_trace;
-        let (cypher, prepared) = prepared.into_execution(&source.catalog, &source.store);
+        let (cypher, prepared) = prepared.into_execution(&source.catalog, source.store.as_ref());
         let empty_parameters = BTreeMap::new();
         let parameters = request.parameters.unwrap_or(&empty_parameters);
         let prepared = source.prepare_read_execution(&cypher, prepared, parameters, options)?;
@@ -145,7 +145,11 @@ impl DatabaseReadSnapshot {
             options,
             &source.config,
             source.read_result_row_limit(),
-            executor::ExecutionResources::read_only(&source.catalog, &source.store, external),
+            executor::ExecutionResources::read_only(
+                &source.catalog,
+                source.store.as_ref(),
+                external,
+            ),
         );
         source.store.poison_on_storage_error(&result);
         result
