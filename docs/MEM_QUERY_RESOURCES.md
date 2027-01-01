@@ -346,6 +346,11 @@ When only the entry count overflows, LFU chooses an existing resident,
 allowing the next execution to reuse the new template. Byte pressure still
 allows eviction of the incoming template.
 
+For finite query pools of at least 64 entries, the first overflow builds
+a minimum heap with one rank and shared text handle per resident. Hits update
+only the map. Eviction repairs stale minimum ranks or rebuilds the index after
+a broad change. Smaller pools and byte-limited caches keep the scan path.
+
 Use `db.clear_query_caches()?` for explicit memory reclamation on the
 selected runtime. It drops the shared graph physical plans, graph bindings,
 query identities, derived optimizer schema and statistics snapshots, and SQL
