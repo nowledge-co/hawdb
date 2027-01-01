@@ -653,7 +653,7 @@ impl RelationalRowPageDemandReader {
         })
     }
 
-    fn serving_cache(&self) -> ServingCache {
+    pub(super) fn serving_cache(&self) -> ServingCache {
         ServingCache {
             cache: Arc::clone(&self.cache),
             store_id: self.store_id,

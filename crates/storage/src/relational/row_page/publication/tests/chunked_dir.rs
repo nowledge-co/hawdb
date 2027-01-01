@@ -575,7 +575,7 @@ fn chunked_dir_retains_historical_dir_gens_across_mixed_delete_and_incremental_t
 
     // Verify 1-bit flip in beta's retained historical dir_gen 1 block is caught.
     let beta_root = reopened.table_root("beta").unwrap().dir_root.unwrap();
-    let beta_block = reopened.read_dir_block(beta_root.root, None).unwrap();
+    let beta_block = reopened.read_dir_block(beta_root.root).unwrap();
     drop(reopened);
     let gen1_child = match beta_block {
         hawdb_storage_codec::row_page_dir::RowPageDirBlock::Interior(children) => {

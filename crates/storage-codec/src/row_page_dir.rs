@@ -265,22 +265,6 @@ pub fn decode_verified_block(
 /// Decodes a self-describing directory block and verifies its trailer digest
 /// and internal key-range invariants.
 pub fn decode_block(bytes: &[u8]) -> Result<RowPageDirBlock, RowPageDirCodecError> {
-    decode_block_with(bytes, true)
-}
-
-/// Decodes bytes that already passed [`decode_verified_block`] and have been
-/// held in immutable memory since, without hashing them again. Bytes read from
-/// disk must use [`decode_verified_block`].
-pub fn decode_previously_verified_block(
-    bytes: &[u8],
-) -> Result<RowPageDirBlock, RowPageDirCodecError> {
-    decode_block_with(bytes, false)
-}
-
-fn decode_block_with(
-    bytes: &[u8],
-    verify_digest: bool,
-) -> Result<RowPageDirBlock, RowPageDirCodecError> {
     if bytes.len() < ROW_PAGE_DIR_HEADER_BYTES + ROW_PAGE_DIR_TRAILER_BYTES {
         return Err(RowPageDirCodecError::Corrupt(
             "row-page directory block is shorter than header and trailer",
@@ -329,15 +313,13 @@ fn decode_block_with(
         ));
     }
     let trailer = &bytes[body_end..];
-    if verify_digest {
-        let digest = integrity_digest(&bytes[..body_end]);
-        let stored_crc = read_u32(&trailer[0..4]);
-        let stored_sha = &trailer[4..4 + SHA256_BYTES];
-        if digest.crc32c.get() != stored_crc || digest.sha256.as_bytes() != stored_sha {
-            return Err(RowPageDirCodecError::Corrupt(
-                "row-page directory block checksum mismatch",
-            ));
-        }
+    let digest = integrity_digest(&bytes[..body_end]);
+    let stored_crc = read_u32(&trailer[0..4]);
+    let stored_sha = &trailer[4..4 + SHA256_BYTES];
+    if digest.crc32c.get() != stored_crc || digest.sha256.as_bytes() != stored_sha {
+        return Err(RowPageDirCodecError::Corrupt(
+            "row-page directory block checksum mismatch",
+        ));
     }
 
     let mut cursor = &bytes[ROW_PAGE_DIR_HEADER_BYTES..body_end];
@@ -395,9 +377,9 @@ pub enum RowPageDirSelection {
 /// Selects the first entry whose upper bound is not below `key`, or the last
 /// entry when `key` is beyond the block. Only the selected entry is copied out.
 ///
-/// Like [`decode_previously_verified_block`], this is only for bytes that
-/// already passed [`decode_verified_block`]: it neither hashes the block nor
-/// checks the ordering of its entries.
+/// Only for bytes that already passed [`decode_verified_block`] and have been
+/// held in immutable memory since: this neither hashes the block nor checks the
+/// ordering of its entries. Bytes read from disk must be verified first.
 pub fn select_in_previously_verified_block(
     bytes: &[u8],
     key: &[u8],

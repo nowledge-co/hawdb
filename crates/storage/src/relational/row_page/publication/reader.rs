@@ -377,18 +377,14 @@ impl RelationalRowPageRootReader {
         &self.manifest
     }
 
+    /// Reads and verifies a block without touching the serving cache.
     pub(crate) fn read_dir_block(
         &self,
         block_ref: RowPageDirBlockRef,
-        serving: Option<&ServingCache>,
     ) -> Result<hawdb_storage_codec::row_page_dir::RowPageDirBlock, RelationalRowPagePublicationError>
     {
-        match self.read_dir_block_source(block_ref, serving)? {
-            DirBlockSource::Cached(lease) => {
-                root::dir_tree::decode_cached_block(&lease.into_bytes())
-            }
-            DirBlockSource::Read(block) => Ok(block),
-        }
+        let file = self.open_dir_blocks(block_ref.generation)?;
+        root::dir_tree::read_block_from_file(&file, block_ref)
     }
 
     /// Returns the resident bytes of a block on a serving-cache hit, and
@@ -399,9 +395,7 @@ impl RelationalRowPageRootReader {
         serving: Option<&ServingCache>,
     ) -> Result<DirBlockSource, RelationalRowPagePublicationError> {
         let Some(serving) = serving else {
-            let file = self.open_dir_blocks(block_ref.generation)?;
-            return root::dir_tree::read_block_from_file(&file, block_ref)
-                .map(DirBlockSource::Read);
+            return self.read_dir_block(block_ref).map(DirBlockSource::Read);
         };
         let cache_key = SegmentCacheKey {
             store_id: serving.store_id,

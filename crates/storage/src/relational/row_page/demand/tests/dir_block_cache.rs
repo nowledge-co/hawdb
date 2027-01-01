@@ -16,13 +16,17 @@
 
 use super::*;
 use crate::background::{CheckpointDecodeContext, CheckpointWorkContext};
-use crate::relational::relational_row_page_dir_blocks_file;
+use crate::relational::{
+    relational_row_page_dir_blocks_file, RelationalRowPageReadView, RelationalRowPageSnapshotReader,
+};
 
 const PAGES: u64 = 40;
 
 struct Chunked {
     directory: PathBuf,
     cache: Arc<SegmentCache>,
+    root: Arc<RelationalRowPageRootReader>,
+    overflow: Arc<RelationalOverflowRootReader>,
     reader: RelationalRowPageDemandReader,
 }
 
@@ -76,12 +80,18 @@ impl Chunked {
                 .unwrap(),
         );
         let cache = Arc::new(SegmentCache::new(capacity));
-        let reader =
-            RelationalRowPageDemandReader::new(root, overflow, Arc::clone(&cache), StoreId(902))
-                .unwrap();
+        let reader = RelationalRowPageDemandReader::new(
+            Arc::clone(&root),
+            Arc::clone(&overflow),
+            Arc::clone(&cache),
+            StoreId(902),
+        )
+        .unwrap();
         Self {
             directory,
             cache,
+            root,
+            overflow,
             reader,
         }
     }
@@ -96,6 +106,24 @@ impl Chunked {
                 &RuntimeTaskContext::default(),
             )
             .map(|(row, _)| row.is_some())
+    }
+
+    /// Returns the number of rows a scan of the whole table visits.
+    fn scan(&self) -> u64 {
+        let mut rows = 0;
+        self.reader
+            .visit_projected_range(
+                projected_range(Bound::Unbounded, Bound::Unbounded, &[0]),
+                RelationalRowPageDemandReadLimits::default(),
+                &mut RelationalHydrationBudget::default(),
+                &RuntimeTaskContext::default(),
+                |_| {
+                    rows += 1;
+                    true
+                },
+            )
+            .unwrap();
+        rows
     }
 
     /// Damages every directory block on disk, so only a cached block can
@@ -173,6 +201,75 @@ fn directory_blocks_in_use_survive_a_scan_larger_than_the_cache() {
     assert!(fixture.cache.snapshot().eviction_count > 0);
     fixture.damage_directory_blocks();
     assert!(fixture.read(1).unwrap());
+    fixture.remove();
+}
+
+#[test]
+fn warm_range_scan_does_not_reread_directory_blocks() {
+    let fixture = Chunked::new("dir-block-warm-scan", 1 << 20);
+    assert_eq!(fixture.scan(), PAGES * 2);
+    fixture.damage_directory_blocks();
+    assert_eq!(fixture.scan(), PAGES * 2);
+    fixture.remove();
+}
+
+#[test]
+fn warm_multi_point_read_does_not_reread_directory_blocks() {
+    let fixture = Chunked::new("dir-block-warm-multi", 1 << 20);
+    let keys = [key(1), key(41), key(79)];
+    let read = || {
+        fixture
+            .reader
+            .points_projected_fields(
+                "documents",
+                &keys,
+                RelationalRowPageProjectedFields {
+                    requested_fields: &[3],
+                    hydration_fields: &[],
+                },
+                RelationalRowPageDemandReadLimits::default(),
+                &mut RelationalHydrationBudget::default(),
+                &RuntimeTaskContext::default(),
+            )
+            .unwrap()
+            .0
+            .len()
+    };
+    assert_eq!(read(), keys.len());
+    fixture.damage_directory_blocks();
+    assert_eq!(read(), keys.len());
+    fixture.remove();
+}
+
+#[test]
+fn warm_partition_absence_proof_does_not_reread_directory_blocks() {
+    let fixture = Chunked::new("dir-block-warm-absence", 1 << 20);
+    let snapshot = RelationalRowPageSnapshotReader::new(
+        Arc::new(RelationalRowPageReadView::from_base(Arc::clone(
+            &fixture.root,
+        ))),
+        Arc::clone(&fixture.overflow),
+        None,
+        Arc::clone(&fixture.cache),
+        StoreId(902),
+    )
+    .unwrap();
+    let prove = || {
+        snapshot
+            .prove_partition_absent_at_or_after(
+                "documents",
+                &RelationalKey(Vec::new()),
+                &key(1_000),
+                RelationalRowPageDemandReadLimits::default(),
+                &mut RelationalHydrationBudget::default(),
+                &RuntimeTaskContext::default(),
+            )
+            .unwrap()
+            .absent
+    };
+    assert!(prove());
+    fixture.damage_directory_blocks();
+    assert!(prove());
     fixture.remove();
 }
 

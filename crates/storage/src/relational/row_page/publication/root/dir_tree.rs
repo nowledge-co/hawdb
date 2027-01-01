@@ -38,10 +38,9 @@ use crate::io::read_exact_at;
 use crate::relational::RelationalRowPageId;
 use hawdb_integrity::{IntegrityHasher, Sha256Digest, SHA256_BYTES};
 use hawdb_storage_codec::row_page_dir::{
-    decode_previously_verified_block, decode_verified_block, encode_block,
-    select_in_previously_verified_block, select_ordinal_in_previously_verified_block,
-    RowPageDirBlock, RowPageDirInteriorEntry, RowPageDirLeafEntry, RowPageDirSelection,
-    MAX_ROW_PAGE_DIR_TREE_HEIGHT,
+    decode_verified_block, encode_block, select_in_previously_verified_block,
+    select_ordinal_in_previously_verified_block, RowPageDirBlock, RowPageDirInteriorEntry,
+    RowPageDirLeafEntry, RowPageDirSelection, MAX_ROW_PAGE_DIR_TREE_HEIGHT,
 };
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::{BufWriter, Write};
@@ -670,7 +669,7 @@ fn update_subtree(
     height: u8,
     dirty: &[RowPageDirLeafEntry],
 ) -> Result<Option<(Vec<RowPageDirInteriorEntry>, u64)>, RelationalRowPagePublicationError> {
-    let block = ctx.base.read_dir_block(block_ref, None)?;
+    let block = ctx.base.read_dir_block(block_ref)?;
     match (height, block) {
         (1, RowPageDirBlock::Leaf(existing)) => {
             let mut merged = Vec::with_capacity(existing.len() + dirty.len());
@@ -1000,7 +999,7 @@ fn collect_dir_generations(
     if height <= 1 {
         return Ok(());
     }
-    let block = base.read_dir_block(block_ref, None)?;
+    let block = base.read_dir_block(block_ref)?;
     if let RowPageDirBlock::Interior(children) = block {
         for child in children {
             collect_dir_generations(base, child.child, height - 1, seen)?;
@@ -1524,13 +1523,6 @@ pub(in crate::relational::row_page::publication) fn read_block_bytes_from_file(
     Ok((buf, block))
 }
 
-pub(in crate::relational::row_page::publication) fn decode_cached_block(
-    bytes: &[u8],
-) -> Result<RowPageDirBlock, RelationalRowPagePublicationError> {
-    decode_previously_verified_block(bytes)
-        .map_err(|error| RelationalRowPagePublicationError::Corrupt(error.to_string()))
-}
-
 pub(in crate::relational::row_page::publication) fn find_descriptor(
     reader: &RelationalRowPageRootReader,
     dir_root: RowPageDirTableRoot,
@@ -1692,7 +1684,7 @@ pub(in crate::relational::row_page::publication) fn visit_table_leaves<F>(
 where
     F: FnMut(&RelationalRowPageRootDescriptor) -> Result<(), RelationalRowPagePublicationError>,
 {
-    let block = reader.read_dir_block(block_ref, None)?;
+    let block = reader.read_dir_block(block_ref)?;
     match (height, block) {
         (1, RowPageDirBlock::Leaf(entries)) => {
             for entry in &entries {
