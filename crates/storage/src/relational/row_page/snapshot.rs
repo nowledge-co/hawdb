@@ -638,7 +638,7 @@ impl RelationalRowPageSnapshotReader {
             let unbound_overlay =
                 selected_live || (!selected_live && self.overlay_overflow.is_none());
             let value = project_overlay_value(
-                &value,
+                value,
                 requested_fields,
                 !selected_live && self.overlay_overflow.is_some(),
                 None,
@@ -791,7 +791,7 @@ impl RelationalRowPageSnapshotReader {
                     .admit_overlay(1, overlay_resident_bytes)
                     .map_err(map_demand_error)?;
                 let value = project_overlay_value(
-                    &value,
+                    value,
                     requested_fields,
                     !selected_live && self.overlay_overflow.is_some(),
                     scratch.as_ref(),
@@ -1415,7 +1415,7 @@ impl<'a> StreamingOverlayCursor<'a> {
         let value = match value {
             RelationalRowPageOverlayRangeValue::Projected(value) => value,
             RelationalRowPageOverlayRangeValue::Recovered(value) => {
-                project_overlay_value(&value, self.requested_fields, false, None)?
+                project_overlay_value(value, self.requested_fields, false, None)?
             }
         };
         self.heap.push(StreamingOverlayHead {
@@ -1731,12 +1731,12 @@ fn clone_projection_key(
 }
 
 fn project_overlay_value(
-    value: &RelationalRowPageRecoveredValue,
+    value: RelationalRowPageRecoveredValue,
     requested_fields: &[usize],
     binds_overlay_overflow: bool,
     allocations: Option<&crate::background::CheckpointDecodeContext>,
 ) -> Result<RelationalRowPageProjectedOverlayValue, RelationalRowPageSnapshotReadError> {
-    let RelationalRowPageRecoveredValue::Present(row) = value else {
+    let RelationalRowPageRecoveredValue::Present(mut row) = value else {
         return Ok(RelationalRowPageProjectedOverlayValue::Deleted);
     };
     let mut fields = match allocations {
@@ -1745,6 +1745,24 @@ fn project_overlay_value(
             .map_err(RelationalRowPageSnapshotReadError::from_admission)?,
         None => Vec::with_capacity(requested_fields.len()),
     };
+    // The snapshot has already checked the table, strictly increasing
+    // projection, row width and overlay budget. A freshly recovered row
+    // can transfer its payloads. Never mutate a shared live version or
+    // transfer a checkpoint allocation outside its accounting owner.
+    if allocations.is_none()
+        && let Some(values) = Arc::get_mut(&mut row.values)
+    {
+        for &ordinal in requested_fields {
+            fields.push(RelationalProjectedField {
+                ordinal,
+                value: std::mem::replace(&mut values[ordinal], RelationalValue::Null),
+            });
+        }
+        return Ok(RelationalRowPageProjectedOverlayValue::Present {
+            fields: fields.into_boxed_slice(),
+            binds_overlay_overflow,
+        });
+    }
     for ordinal in requested_fields {
         let value = match allocations {
             Some(context) => row.values()[*ordinal]
