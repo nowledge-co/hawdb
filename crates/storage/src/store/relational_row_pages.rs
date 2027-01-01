@@ -1562,6 +1562,52 @@ impl GraphStore {
             );
             return;
         };
+        match builder.verified_replay_generation(
+            self.commit_epoch,
+            recovery_source,
+            &self.relational_state,
+        ) {
+            Ok(None) => {}
+            Ok(Some((generation, bytes, peak))) => {
+                match self.open_relational_row_delta_generation(
+                    self.commit_epoch,
+                    recovery_source,
+                    Some(generation),
+                    None,
+                    None,
+                    Some(bytes),
+                ) {
+                    Ok((view, delta)) => {
+                        let manifest = delta.manifest();
+                        self.relational_row_pages.read_view = Some(view);
+                        // No new publication took place on this open.
+                        self.relational_row_pages.recovery_report = None;
+                        self.relational_row_pages.recovery_status =
+                            RelationalRowPageRecoveryStatus::WalRecovered {
+                                base_generation: generation.base_generation,
+                                delta_generation: generation.delta_generation,
+                                base_commit_epoch: manifest.base.source_commit_epoch,
+                                recovered_commit_epoch: manifest.visible_commit_epoch,
+                                delta_runs: manifest.run_count(),
+                                delta_entries: manifest.total_entries(),
+                                peak_dirty_bytes: Some(peak),
+                            };
+                    }
+                    Err(error) => self.mark_relational_row_page_recovery_unavailable(
+                        self.commit_epoch,
+                        format!("cannot pin verified recovery: {error}"),
+                    ),
+                }
+                return;
+            }
+            Err(error) => {
+                self.mark_relational_row_page_recovery_unavailable(
+                    self.commit_epoch,
+                    format!("cannot verify published recovery: {error}"),
+                );
+                return;
+            }
+        }
         match builder.finish_with_state(
             self.commit_epoch,
             recovery_source,
