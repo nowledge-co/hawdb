@@ -113,8 +113,20 @@ fn vector_index_reopen_refuses_truncated_and_altered_artifacts() {
     };
     for damaged in [&original[..original.len() - 1], &altered, &longer] {
         std::fs::write(&artifact, damaged).unwrap();
-        assert!(open().is_err(), "{} bytes", damaged.len());
+        let error = open().expect_err("damaged artifact");
+        assert!(
+            matches!(
+                error,
+                crate::SearchProjectionConsumerError::RebuildRequired(
+                    crate::SearchProjectionConsumerRebuildReason::CheckpointMismatch
+                )
+            ),
+            "{} bytes: {error}",
+            damaged.len()
+        );
     }
+    std::fs::write(&artifact, &original).unwrap();
+    assert_eq!(open().unwrap(), 16);
 }
 
 #[test]

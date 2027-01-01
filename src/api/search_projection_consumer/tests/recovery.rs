@@ -91,7 +91,7 @@ fn registered_stationary_late_generation_and_resident_refusals_retire_birth_befo
         } else {
             limits.generation_bytes = NonZeroU64::MIN;
         }
-        CREATION_LIMITS.set(Some(limits));
+        LIMITS_OVERRIDE.set(Some(limits));
         assert!(db
             .create_search_projection_consumer(id("bounds"), &path, options(100), initialize)
             .is_err());
@@ -108,6 +108,32 @@ fn registered_stationary_late_generation_and_resident_refusals_retire_birth_befo
             .unwrap();
         assert_eq!(consumer.search_index().unwrap().document_count(), 1);
     }
+}
+
+#[test]
+fn registered_stationary_reopen_ignores_the_build_generation_bound() {
+    let fixture = Fixture::new();
+    let mut db = fixture.database();
+    append(&mut db, 1);
+    let path = fixture.0.join("projection");
+    drop(
+        db.create_search_projection_consumer(id("above"), &path, options(100), initialize)
+            .unwrap(),
+    );
+    drop(db);
+    let mut db = fixture.database();
+    // Every published artifact is larger than one byte.
+    LIMITS_OVERRIDE.set(Some(
+        RegisteredConsumerLimits::default().with_generation_bytes(NonZeroU64::MIN),
+    ));
+    let consumer = db
+        .open_search_projection_consumer(&id("above"), &path)
+        .unwrap();
+    assert!(
+        LIMITS_OVERRIDE.take().is_none(),
+        "reopen must take the limit"
+    );
+    assert_eq!(consumer.search_index().unwrap().document_count(), 1);
 }
 
 #[test]

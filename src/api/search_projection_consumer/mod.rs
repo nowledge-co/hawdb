@@ -351,7 +351,7 @@ impl Database {
             RuntimeTaskContext::default(),
             ConsumerProducer {
                 projector: hawdb_search::consumer::RegisteredConsumerProjector::HostMapping,
-                limits: registered_creation_limits(),
+                limits: registered_limits(),
             },
             |snapshot, index, _permit| initialize(snapshot, index),
         )
@@ -708,7 +708,14 @@ impl Database {
     /// Reopen with an explicit working-memory ceiling and cancellation state.
     /// The task must be unbound. Its memory reservation is admitted against the
     /// host governor; an absent reservation retains the 64 MiB default.
-    /// Generation and resident compatibility limits remain unchanged.
+    ///
+    /// Reopening has no generation size limit of its own: the authenticated
+    /// metadata records every artifact's length. The open Consumer keeps its
+    /// segment descriptors resident, so the memory it needs grows with the row
+    /// count. At 100,000 rows of 768 dimensions with a `BIGINT` primary key they
+    /// needed about 164 MB, so the default is enough for roughly 40,000 such
+    /// rows. A shortfall reports the bytes needed so far and does not require a
+    /// rebuild.
     ///
     /// A registry update that finds the branch catalog metadata lock held
     /// waits for it until the task's wait deadline, or 5 s when it sets
@@ -826,7 +833,7 @@ impl Database {
                 &destination,
                 permit,
                 task,
-                RegisteredConsumerLimits::default(),
+                registered_limits(),
             )
         })() {
             Ok(projection) => projection,
@@ -1800,12 +1807,12 @@ pub(super) struct ConsumerProducer {
 
 #[cfg(test)]
 thread_local! {
-    static CREATION_LIMITS: std::cell::Cell<Option<RegisteredConsumerLimits>> = const { std::cell::Cell::new(None) };
+    static LIMITS_OVERRIDE: std::cell::Cell<Option<RegisteredConsumerLimits>> = const { std::cell::Cell::new(None) };
 }
 
-fn registered_creation_limits() -> RegisteredConsumerLimits {
+fn registered_limits() -> RegisteredConsumerLimits {
     #[cfg(test)]
-    if let Some(limits) = CREATION_LIMITS.take() {
+    if let Some(limits) = LIMITS_OVERRIDE.take() {
         return limits;
     }
     RegisteredConsumerLimits::default()

@@ -732,8 +732,9 @@ does not qualify the full canonical source envelope. The fixture's host governor
 declares 2 GiB for coexisting staging, publication, query and old/current readers.
 The fixture also funds ordered source-key seeks, emitted rows and the terminal
 probe from its row count. At 100k rows the scoped table cursor needs 2,000,021
-work units, so the fixture explicitly admits 2,000,022 instead of the default
-1,000,000 and records that feed-work budget in its configuration output.
+work units, so the fixture admits the larger of 2,000,022 and the default derived
+from `max_documents` (6,400,000 at 100,000 documents) and records that feed-work
+budget in its configuration output.
 These are explicit workload settings; library defaults, source accounting,
 resource-refusal cases and the query thresholds remain unchanged.
 
