@@ -583,15 +583,15 @@ impl RelationalRowPageLiveOverlay {
     }
 }
 
-pub(super) struct RelationalRowPageOverlayRangeEntry {
-    pub key: RelationalKey,
-    pub value: RelationalRowPageOverlayRangeValue,
+pub(super) struct RelationalRowPageOverlayRangeEntry<'a> {
+    pub key: std::borrow::Cow<'a, RelationalKey>,
+    pub value: RelationalRowPageOverlayRangeValue<'a>,
     pub epoch: u64,
 }
 
-pub(super) enum RelationalRowPageOverlayRangeValue {
+pub(super) enum RelationalRowPageOverlayRangeValue<'a> {
     Projected(RelationalRowPageProjectedOverlayValue),
-    Recovered(RelationalRowPageRecoveredValue),
+    Live(Option<&'a crate::relational::RelationalRow>),
 }
 
 struct RelationalRowPageLiveRangeCursor<'a> {
@@ -599,12 +599,12 @@ struct RelationalRowPageLiveRangeCursor<'a> {
     iter: CowSegmentedRange<'a, Arc<RelationalKey>, RelationalRowPageLiveEntry>,
 }
 
-impl RelationalRowPageLiveRangeCursor<'_> {
-    fn next(&mut self) -> Option<RelationalRowPageOverlayRangeEntry> {
+impl<'a> RelationalRowPageLiveRangeCursor<'a> {
+    fn next(&mut self) -> Option<RelationalRowPageOverlayRangeEntry<'a>> {
         let (key, entry) = self.peeked.take().or_else(|| self.iter.next())?;
         Some(RelationalRowPageOverlayRangeEntry {
-            key: (**key).clone(),
-            value: RelationalRowPageOverlayRangeValue::Recovered(entry.recovered_value()),
+            key: std::borrow::Cow::Borrowed(key.as_ref()),
+            value: RelationalRowPageOverlayRangeValue::Live(entry.row.as_ref()),
             epoch: entry.commit_epoch,
         })
     }
@@ -621,7 +621,7 @@ pub(super) struct RelationalRowPageOverlayRangeSources<'a> {
     live_entries_visited: usize,
 }
 
-impl RelationalRowPageOverlayRangeSources<'_> {
+impl<'a> RelationalRowPageOverlayRangeSources<'a> {
     pub(super) fn len(&self) -> usize {
         self.sources.len()
     }
@@ -629,7 +629,7 @@ impl RelationalRowPageOverlayRangeSources<'_> {
     pub(super) fn next(
         &mut self,
         source: usize,
-    ) -> Result<Option<RelationalRowPageOverlayRangeEntry>, RelationalRowDeltaError> {
+    ) -> Result<Option<RelationalRowPageOverlayRangeEntry<'a>>, RelationalRowDeltaError> {
         match self.sources.get_mut(source).ok_or_else(|| {
             RelationalRowDeltaError::Corrupt(format!(
                 "overlay merge source {source} is out of range"
@@ -640,7 +640,7 @@ impl RelationalRowPageOverlayRangeSources<'_> {
                     cursor
                         .next()?
                         .map(|(key, value, epoch)| RelationalRowPageOverlayRangeEntry {
-                            key,
+                            key: std::borrow::Cow::Owned(key),
                             value: RelationalRowPageOverlayRangeValue::Projected(value),
                             epoch,
                         });
