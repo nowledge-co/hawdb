@@ -1692,6 +1692,11 @@ impl GraphStore {
                 )
             })?,
         };
+        let delta = if prefix.is_none() && work.is_none() {
+            delta.with_routing_cache(Arc::clone(&durable.segment_cache), durable.store_id())
+        } else {
+            delta
+        };
         let delta = Arc::new(delta);
         let view = RelationalRowPageReadView::from_recovery_delta(base, Arc::clone(&delta))?;
         let view = Arc::new(match recorded_resident_bytes {

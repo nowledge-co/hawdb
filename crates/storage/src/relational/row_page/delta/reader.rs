@@ -43,6 +43,7 @@ use std::sync::{Arc, Mutex};
 
 #[derive(Debug)]
 pub struct RelationalRowDeltaReader {
+    routing: Option<(Arc<crate::cache::SegmentCache>, crate::cache::StoreId)>,
     directory: PathBuf,
     manifest: Arc<RelationalRowDeltaManifest>,
     config: RelationalRowDeltaConfig,
@@ -56,6 +57,14 @@ pub struct RelationalRowDeltaReader {
 }
 
 impl RelationalRowDeltaReader {
+    pub(crate) fn with_routing_cache(
+        mut self,
+        cache: Arc<crate::cache::SegmentCache>,
+        store_id: crate::cache::StoreId,
+    ) -> Self {
+        self.routing = Some((cache, store_id));
+        self
+    }
     pub fn latest_generation(
         directory: &Path,
         config: RelationalRowDeltaConfig,
@@ -256,6 +265,7 @@ impl RelationalRowDeltaReader {
             )?;
         }
         Ok(Self {
+            routing: None,
             directory: directory.to_path_buf(),
             manifest: Arc::new(manifest),
             config,
@@ -641,7 +651,7 @@ impl RelationalRowDeltaReader {
                 config: self.config,
             },
             &self.manifest.runs,
-            Some(&self.seeks),
+            Some(self),
             table,
             primary_key,
             allocations,
@@ -652,7 +662,7 @@ impl RelationalRowDeltaReader {
 pub(super) fn lookup_runs_with_allocations(
     context: RowDeltaRunContext<'_>,
     runs: &[RowDeltaRunDescriptor],
-    seeks: Option<&[AtomicU32]>,
+    published: Option<&RelationalRowDeltaReader>,
     table: &str,
     primary_key: &RelationalKey,
     allocations: Option<&crate::background::CheckpointDecodeContext>,
@@ -729,7 +739,12 @@ pub(super) fn lookup_runs_with_allocations(
         // streaming path. Tiny runs are cheaper to visit directly.
         if allocations.is_none()
             && run.entry_count >= 32
-            && let Some(hint) = seeks.and_then(|slots| slots.get(run.ordinal as usize))
+            && let Some(hint) = published.and_then(|reader| {
+                reader
+                    .seeks
+                    .get(run.ordinal as usize)
+                    .map(|slot| PublishedHint { slot, reader })
+            })
         {
             let result = seek_published_run(context, run, hint, target, &mut report)?;
             if result.is_some() {
@@ -794,26 +809,69 @@ fn full_run_bytes(bytes: u64, run: &RowDeltaRunDescriptor) -> Result<u64, Relati
         })
 }
 
+// One bounded, direct-mapped directory per run. A collision or eviction
+// costs a normal seek. Never infer membership or absence from a cached hint.
+fn route_slot(table: u32, key: &[u8], slots: usize) -> (usize, u32) {
+    use std::hash::{DefaultHasher, Hash, Hasher};
+    let mut hasher = DefaultHasher::new();
+    (table, key).hash(&mut hasher);
+    let hash = hasher.finish();
+    ((hash as usize % slots) * 8, (hash >> 32) as u32)
+}
+
+struct PublishedHint<'a> {
+    slot: &'a AtomicU32,
+    reader: &'a RelationalRowDeltaReader,
+}
+
 /// Establish ordering and both digests before using an ordinal to skip
 /// entries. A racing reader may do the same validation independently.
 fn seek_published_run(
     context: RowDeltaRunContext<'_>,
     run: &RowDeltaRunDescriptor,
-    hint: &AtomicU32,
+    published: PublishedHint<'_>,
     target: (u32, &[u8]),
     report: &mut RelationalRowDeltaReadReport,
 ) -> Result<Option<RelationalRowPageRecoveredValue>, RelationalRowDeltaError> {
+    let hint = published.slot;
     let next = hint.load(Ordering::Acquire);
     let mut cursor = RowDeltaRunCursor::open_for_lookup(context, run, next != 0)?;
     report.runs_read += 1;
     report.peak_open_files = 1;
+    let slots = (run.entry_count as usize).min(8192).next_power_of_two();
+    let directory = published.reader.routing.as_ref().map(|(cache, store_id)| {
+        (
+            cache,
+            crate::cache::SegmentCacheKey {
+                store_id: *store_id,
+                manifest_generation: crate::cache::ManifestGeneration(context.delta_generation),
+                segment_id: u64::from(run.ordinal),
+                content_digest: crate::cache::ContentDigest(u64::from(run.digest.crc32c.get())),
+                representation: crate::cache::RepresentationKind::RelationalRowDeltaDirectory,
+            },
+            *run.digest.sha256.as_bytes(),
+        )
+    });
     if next == 0 {
+        let mut build = directory.and_then(|(cache, key, tag)| {
+            if slots * 8 > cache.capacity_bytes() as usize {
+                return None;
+            }
+            let memory = cache.reserve_read_buffer(slots * 8).ok()?;
+            Some((cache, key, tag, memory, vec![0u8; slots * 8]))
+        });
         // Reuse the cold scan's match, but finish validating the entire
         // run before returning it or publishing a successor hint.
         let mut matched = None;
         let mut successor = 1;
         while let Some(entry) = cursor.next_encoded_entry()? {
             report.entries_visited += 1;
+            if let Some((_, _, _, _, bytes)) = &mut build {
+                let (offset, fingerprint) =
+                    route_slot(entry.table_ordinal, &entry.encoded_primary_key, slots);
+                bytes[offset..offset + 4].copy_from_slice(&fingerprint.to_le_bytes());
+                bytes[offset + 4..offset + 8].copy_from_slice(&cursor.entry_ordinal.to_le_bytes());
+            }
             if (entry.table_ordinal, entry.encoded_primary_key.as_slice()) == target {
                 successor = cursor.entry_ordinal.saturating_add(1);
                 matched = Some(entry);
@@ -830,13 +888,38 @@ fn seek_published_run(
                 )
             })
             .transpose()?;
+        if let Some((cache, key, tag, mut memory, bytes)) = build {
+            // Optional hints may be refused when the cache is pinned.
+            if let Err(rejection) = cache.insert_verified_admitted(key, tag, bytes, &mut memory) {
+                match rejection.into_parts().0 {
+                    crate::cache::SegmentCacheError::EntryTooLarge { .. }
+                    | crate::cache::SegmentCacheError::PinnedCapacity { .. } => {}
+                    error => {
+                        return Err(RelationalRowDeltaError::Corrupt(format!(
+                            "row delta routing cache identity: {error}"
+                        )))
+                    }
+                }
+            }
+        }
         hint.store(successor, Ordering::Release);
         return Ok(value);
     }
     report.bytes_read += codec::RUN_HEADER_BYTES as u64;
     // An adjacent key from the same page often follows the previous hit.
     // A stale hint is only a pivot, never evidence that a key is absent.
-    let mut pivot = next.checked_sub(1).filter(|&n| n < run.entry_count);
+    let cached = directory.and_then(|(cache, key, tag)| {
+        let bytes = cache.get_verified(&key, tag)?;
+        let (offset, fingerprint) = route_slot(target.0, target.1, slots);
+        let slot = bytes.get(offset..offset + 8)?;
+        if slot[..4] != fingerprint.to_le_bytes() {
+            return None;
+        }
+        u32::from_le_bytes(slot[4..].try_into().ok()?).checked_sub(1)
+    });
+    let mut pivot = cached
+        .or_else(|| next.checked_sub(1))
+        .filter(|&n| n < run.entry_count);
     let (mut lo, mut hi) = (0, run.entry_count);
     while lo < hi {
         let ordinal = pivot.take().unwrap_or_else(|| lo + (hi - lo) / 2);
