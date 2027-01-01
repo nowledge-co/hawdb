@@ -1502,6 +1502,7 @@ pub(in crate::relational::row_page::publication) fn build_chunked_root(
     })
 }
 
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
 pub(in crate::relational::row_page::publication) struct ChunkedBulkRootOutput {
     pub(in crate::relational::row_page::publication) tables: Vec<RelationalRowPageTableRoot>,
     pub(in crate::relational::row_page::publication) root_page_count: u64,
