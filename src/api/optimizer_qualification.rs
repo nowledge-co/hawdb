@@ -371,7 +371,11 @@ impl<S: executor::ExecutionStore> DatabaseReadTransaction<S> {
             options,
             &self.config,
             row_limit,
-            executor::ExecutionResources::new(&mut self.catalog, &mut self.store, &mut external),
+            executor::ExecutionResources::new(
+                std::sync::Arc::make_mut(&mut self.catalog),
+                &mut self.store,
+                &mut external,
+            ),
         )
         .and_then(|(output, trace)| {
             let execution_profile = trace.execution_profile.ok_or_else(|| {

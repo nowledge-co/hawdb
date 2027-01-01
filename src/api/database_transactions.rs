@@ -273,7 +273,7 @@ impl Database {
             DatabaseReadTransaction {
                 session_config: SessionConfig::default(),
                 system_variables: self.system_variables.clone(),
-                catalog: runtime.catalog.clone(),
+                catalog: Arc::new(runtime.catalog.clone()),
                 store: runtime.store.snapshot_for_read(),
                 published_read_view,
                 optimizer: runtime.optimizer.clone(),

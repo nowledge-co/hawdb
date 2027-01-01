@@ -762,7 +762,9 @@ impl std::ops::Deref for ReadPlanCache {
 pub struct DatabaseReadTransaction<S: crate::executor::ExecutionStore = GraphStore> {
     session_config: SessionConfig,
     system_variables: QuerySystemVariables,
-    catalog: Catalog,
+    // SQL readers share the complete pinned catalog, including its parsed
+    // schemas. Detach before lending mutable access to the graph executor.
+    catalog: Arc<Catalog>,
     store: S,
     published_read_view: PublishedReadView,
     optimizer: CascadesOptimizer,
@@ -827,7 +829,7 @@ impl DatabaseReadTransaction {
         Ok(DatabaseReadTransaction {
             session_config: source.session_config,
             system_variables: source.system_variables.clone(),
-            catalog: source.catalog.clone(),
+            catalog: Arc::clone(&source.catalog),
             store: source.store.snapshot_for_read(),
             published_read_view: source.published_read_view,
             optimizer: source.optimizer.clone(),

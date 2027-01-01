@@ -409,6 +409,29 @@ mod tests {
     }
 
     #[test]
+    fn sql_readers_share_the_pinned_catalog_until_mutable_graph_access() {
+        let db = Database::new().into_concurrent();
+        db.query_sql("CREATE TABLE records (id BIGINT PRIMARY KEY)")
+            .unwrap();
+        let first = db.begin_read_transaction().unwrap();
+        let mut second = db.begin_read_transaction().unwrap();
+        let fork = first.fork_at_same_snapshot(None).unwrap();
+        assert!(Arc::ptr_eq(&first.catalog, &second.catalog));
+        assert!(Arc::ptr_eq(&first.catalog, &fork.catalog));
+        first.query_sql("SELECT id FROM records").unwrap();
+        assert!(Arc::ptr_eq(&first.catalog, &second.catalog));
+        second.query("RETURN 1 AS n").unwrap();
+        assert!(!Arc::ptr_eq(&first.catalog, &second.catalog));
+        db.query_sql("CREATE TABLE added (id BIGINT PRIMARY KEY)")
+            .unwrap();
+        assert!(first.query_sql("SELECT id FROM added").is_err());
+        assert!(fork.query_sql("SELECT id FROM added").is_err());
+        let latest = db.begin_read_transaction().unwrap();
+        assert!(!Arc::ptr_eq(&first.catalog, &latest.catalog));
+        latest.query_sql("SELECT id FROM added").unwrap();
+    }
+
+    #[test]
     fn reader_pressure_excludes_only_the_idle_internal_publication() {
         let db = Database::new().into_concurrent();
         let epoch = db.commit_epoch().unwrap();
