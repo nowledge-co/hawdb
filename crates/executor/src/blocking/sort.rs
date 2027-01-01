@@ -13,6 +13,7 @@
 // limitations under the License.
 
 use super::*;
+use crate::binding::ResidentKeys;
 
 mod encoded;
 
@@ -97,7 +98,7 @@ fn has_expression_key(items: &[SortItem]) -> bool {
 }
 
 struct SortRunRow {
-    sort_values: Vec<(Value, SortDirection)>,
+    sort_values: ResidentKeys,
     ordinal: u64,
     binding: Binding,
 }
@@ -143,13 +144,144 @@ impl SortRunRow {
     }
 
     fn cmp_key(&self, other: &Self) -> Ordering {
-        compare_sort_values(&self.sort_values, &other.sort_values)
-            .then_with(|| self.ordinal.cmp(&other.ordinal))
+        match (&self.sort_values, &other.sort_values) {
+            #[cfg(target_pointer_width = "64")]
+            (ResidentKeys::Integer(a, direction), ResidentKeys::Integer(b, _)) => {
+                directed(*direction, a.cmp(b))
+            }
+            #[cfg(target_pointer_width = "64")]
+            (ResidentKeys::Float(a, direction), ResidentKeys::Float(b, _)) => {
+                directed(*direction, a.total_cmp(b))
+            }
+            (ResidentKeys::Owned(a, _), ResidentKeys::Owned(b, _)) => compare_sort_values(a, b),
+            #[cfg(target_pointer_width = "64")]
+            (a, b) => a.with_slice(|left| b.with_slice(|right| compare_sort_values(left, right))),
+        }
+        .then_with(|| self.ordinal.cmp(&other.ordinal))
     }
 
     fn memory_bytes(&self) -> usize {
-        binding_memory_bytes(&self.binding)
-            .saturating_add(crate::binding::sort_values_memory_bytes(&self.sort_values))
+        binding_memory_bytes(&self.binding).saturating_add(self.sort_values.memory_bytes())
+    }
+}
+
+// A common prefix contributes no ordering information. Cache the next four
+// bytes in the resident key header. Different ranks decide the first column
+// without following heap pointers. Equal ranks are definitive only for short,
+// equal-width suffixes (zero padding could otherwise hide embedded NULs).
+fn sort_resident_rows(rows: &mut [SortRunRow]) {
+    if rows.len() >= 64 && sort_text_run(rows) {
+        return;
+    }
+    rows.sort_unstable_by(SortRunRow::cmp_key);
+}
+
+fn first_text(row: &SortRunRow) -> Option<(&[u8], SortDirection, bool)> {
+    match &row.sort_values {
+        ResidentKeys::Owned(keys, _) => match keys.first()? {
+            (Value::String(text), direction) => Some((
+                text.as_bytes(),
+                *direction,
+                matches!(keys.get(1), Some((Value::Int(_), _))),
+            )),
+            _ => None,
+        },
+        #[cfg(target_pointer_width = "64")]
+        _ => None,
+    }
+}
+
+fn sort_text_run(rows: &mut [SortRunRow]) -> bool {
+    let Some((first, direction, mut integer_tail)) = first_text(&rows[0]) else {
+        return false;
+    };
+    // Bound the work on identical large strings. Prefix collisions always
+    // fall back to the full keys when the prefix is not conclusive.
+    let mut common = first.len().min(64);
+    let mut fixed_width = true;
+    for row in &rows[1..] {
+        let Some((text, _, has_integer)) = first_text(row) else {
+            return false;
+        };
+        integer_tail &= has_integer;
+        fixed_width &= text.len() == first.len();
+        common = common.min(text.len());
+        if first[..common] != text[..common] {
+            common = first[..common]
+                .iter()
+                .zip(text)
+                .take_while(|(a, b)| a == b)
+                .count();
+        }
+    }
+    let width = first.len() - common;
+    let exact = fixed_width && width <= 4;
+    let tail_mask = if integer_tail && exact && width < 4 {
+        i64::from(u32::MAX >> (width * 8))
+    } else {
+        0
+    };
+    for row in rows.iter_mut() {
+        match &mut row.sort_values {
+            ResidentKeys::Owned(keys, prefix) => {
+                let Value::String(text) = &keys[0].0 else {
+                    unreachable!("validated text key")
+                };
+                let suffix = &text.as_bytes()[common..];
+                let mut bytes = [0; 4];
+                let count = suffix.len().min(4);
+                bytes[..count].copy_from_slice(&suffix[..count]);
+                *prefix = u32::from_be_bytes(bytes);
+                // Fill spare low bytes with a monotone secondary rank. The
+                // common direction is applied by the comparator. Clamped
+                // extremes still compare the original integer on ties.
+                if tail_mask != 0
+                    && let (Value::Int(n), order) = &keys[1]
+                {
+                    let rank = if direction == *order { *n } else { !*n };
+                    *prefix |= rank.saturating_add((tail_mask + 1) / 2).clamp(0, tail_mask) as u32;
+                }
+            }
+            #[cfg(target_pointer_width = "64")]
+            _ => unreachable!("validated text key"),
+        }
+    }
+    rows.sort_unstable_by(|a, b| match (&a.sort_values, &b.sort_values) {
+        (ResidentKeys::Owned(left, x), ResidentKeys::Owned(right, y)) => {
+            directed(direction, x.cmp(y))
+                .then_with(|| {
+                    let skip = usize::from(exact);
+                    compare_sort_values(&left[skip..], &right[skip..])
+                })
+                .then_with(|| a.ordinal.cmp(&b.ordinal))
+        }
+        #[cfg(target_pointer_width = "64")]
+        _ => unreachable!("validated text run"),
+    });
+    true
+}
+
+impl PartialEq for SortRunRow {
+    fn eq(&self, other: &Self) -> bool {
+        self.cmp_key(other) == Ordering::Equal
+    }
+}
+impl Eq for SortRunRow {}
+impl Ord for SortRunRow {
+    fn cmp(&self, other: &Self) -> Ordering {
+        self.cmp_key(other)
+    }
+}
+impl PartialOrd for SortRunRow {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+fn directed(direction: SortDirection, ordering: Ordering) -> Ordering {
+    match direction {
+        SortDirection::Asc => ordering,
+        SortDirection::Desc => ordering.reverse(),
     }
 }
 
@@ -160,7 +292,11 @@ fn compare_sort_values(
     for ((left, direction), (right, other_direction)) in left.iter().zip(right) {
         debug_assert_eq!(direction, other_direction);
         // openCypher NULL placement; see `SortDirection::compare`.
-        let ordering = direction.compare(left, right);
+        let ordering = match (left, right) {
+            (Value::String(a), Value::String(b)) => directed(*direction, a.cmp(b)),
+            (Value::Int(a), Value::Int(b)) => directed(*direction, a.cmp(b)),
+            _ => direction.compare(left, right),
+        };
         if ordering != Ordering::Equal {
             return ordering;
         }
@@ -257,7 +393,7 @@ impl<'plan, 'runtime> SortOperator<'plan, 'runtime> {
             task_context: context.task_context,
             observer: context.observer,
             resident_slot_bytes: if blocking_account.is_elastic() {
-                std::mem::size_of::<SortRunRow>()
+                std::mem::size_of::<TopNBinding>()
             } else {
                 0
             },
@@ -360,7 +496,7 @@ impl<'plan, 'runtime> SortOperator<'plan, 'runtime> {
         if self.runs.is_empty() {
             runtime_checkpoint(self.task_context)?;
             self.record_memory_report(0);
-            self.rows.sort_unstable_by(SortRunRow::cmp_key);
+            sort_resident_rows(&mut self.rows);
             let inline_bytes = inline_row_bytes(self.resident_slot_bytes);
             return emit_sorted_output(
                 self.rows
@@ -505,7 +641,7 @@ struct TopNOperator<'plan, 'runtime> {
     key_memory: KeyMemory,
     spill_budget: SpillBudgetTracker,
     runs: Vec<spill::SpillRun>,
-    heap: BinaryHeap<TopNBinding>,
+    heap: BinaryHeap<SortRunRow>,
     tracker: OperatorMemoryTracker,
     input_rows: u64,
     spilled_rows: usize,
@@ -591,7 +727,7 @@ impl<'plan, 'runtime> TopNOperator<'plan, 'runtime> {
         } = self
             .key_memory
             .sort(self.items, self.catalog, &binding, self.task_context)?;
-        let candidate = TopNBinding {
+        let candidate = SortRunRow {
             sort_values,
             ordinal: self.input_rows,
             binding,
@@ -660,8 +796,9 @@ impl<'plan, 'runtime> TopNOperator<'plan, 'runtime> {
 
     fn spill_heap(&mut self) -> Result<()> {
         self.spilled_rows = self.spilled_rows.saturating_add(self.heap.len());
-        self.runs.push(spill_top_n_run(
-            &mut self.heap,
+        self.runs.push(spill_resident_run(
+            "topn",
+            &mut std::mem::take(&mut self.heap).into_vec(),
             &mut self.spill_budget,
             self.task_context,
         )?);
@@ -720,7 +857,7 @@ impl<'plan, 'runtime> TopNOperator<'plan, 'runtime> {
         }
         self.record_memory_report();
         let mut selected = self.heap.into_vec();
-        selected.sort_unstable();
+        sort_resident_rows(&mut selected);
         let inline_bytes = inline_row_bytes(self.resident_slot_bytes);
         emit_sorted_output(
             selected
@@ -830,11 +967,11 @@ fn reserve_resident_slots(
 
 fn resident_output(
     binding: Binding,
-    sort_values: Vec<(Value, SortDirection)>,
+    sort_values: ResidentKeys,
     inline_bytes: usize,
 ) -> (usize, usize, Binding) {
     let binding_bytes = binding_memory_bytes(&binding);
-    let key_bytes = crate::binding::sort_values_memory_bytes(&sort_values);
+    let key_bytes = sort_values.memory_bytes();
     let source_bytes = binding_bytes.saturating_add(key_bytes) - inline_bytes;
     (source_bytes, binding_bytes, binding)
 }
@@ -885,14 +1022,23 @@ fn spill_sort_run(
     spill_budget: &mut SpillBudgetTracker,
     task_context: Option<&RuntimeTaskContext>,
 ) -> Result<spill::SpillRun> {
+    spill_resident_run("sort", rows, spill_budget, task_context)
+}
+
+fn spill_resident_run(
+    name: &'static str,
+    rows: &mut Vec<SortRunRow>,
+    spill_budget: &mut SpillBudgetTracker,
+    task_context: Option<&RuntimeTaskContext>,
+) -> Result<spill::SpillRun> {
     runtime_checkpoint(task_context)?;
     // The ordinal already orders ties, so stable sort's scratch is unnecessary.
-    rows.sort_unstable_by(SortRunRow::cmp_key);
-    let (run, mut writer) = spill_budget.create_run("sort")?;
+    sort_resident_rows(rows);
+    let (run, mut writer) = spill_budget.create_run(name)?;
     for row in rows.drain(..) {
         runtime_checkpoint(task_context)?;
         writer.note_merge_record_bytes(row.memory_bytes());
-        writer.note_sort_key_bytes(crate::binding::sort_values_memory_bytes(&row.sort_values));
+        writer.note_sort_key_bytes(row.sort_values.memory_bytes());
         writer.write(row.ordinal, &row.binding, spill_budget)?;
     }
     runtime_checkpoint(task_context)?;
