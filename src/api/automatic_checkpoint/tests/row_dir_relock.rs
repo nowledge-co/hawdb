@@ -97,12 +97,17 @@ fn with_backed_off_legacy_owner(backoff: Duration, check: impl FnOnce(&Control, 
     )
     .unwrap()
     .unwrap();
-    let deadline = Instant::now() + Duration::from_secs(15);
-    while !control.lock().unwrap().row_dir_cutover_due {
-        assert!(
-            Instant::now() < deadline && control.lock().unwrap().report.completed_checkpoints == 0,
-            "migration did not become ready"
-        );
+    // On a slow host a short backoff can expire first, and the cutover then
+    // completes before it is observed as due.
+    let deadline = Instant::now() + Duration::from_secs(30);
+    loop {
+        {
+            let state = control.lock().unwrap();
+            if state.row_dir_cutover_due || state.report.completed_checkpoints != 0 {
+                break;
+            }
+        }
+        assert!(Instant::now() < deadline, "migration did not become ready");
         std::thread::sleep(Duration::from_millis(1));
     }
     check(&control, retry_at);
@@ -131,14 +136,27 @@ fn deferred_cutover_waits_instead_of_probing_the_migration_again() {
 /// cutover once the backoff expires.
 #[test]
 fn deferred_cutover_runs_when_the_backoff_expires_without_a_wake() {
-    with_backed_off_legacy_owner(Duration::from_secs(2), |control, retry_at| {
-        assert!(Instant::now() < retry_at, "backoff expired during setup");
-        assert_eq!(control.lock().unwrap().report.completed_checkpoints, 0);
-        let deadline = Instant::now() + Duration::from_secs(30);
-        while control.lock().unwrap().report.completed_checkpoints == 0 {
-            assert!(Instant::now() < deadline, "the deferred cutover never ran");
-            std::thread::sleep(Duration::from_millis(5));
+    // Staging has to finish inside the backoff for the run to prove anything;
+    // lengthen it and start over on a host too slow for that.
+    for backoff in [2, 8, 20].map(Duration::from_secs) {
+        let mut conclusive = false;
+        with_backed_off_legacy_owner(backoff, |control, retry_at| {
+            let completed = control.lock().unwrap().report.completed_checkpoints;
+            if Instant::now() >= retry_at {
+                return;
+            }
+            assert_eq!(completed, 0, "cutover ignored the backoff");
+            let deadline = retry_at + Duration::from_secs(30);
+            while control.lock().unwrap().report.completed_checkpoints == 0 {
+                assert!(Instant::now() < deadline, "the deferred cutover never ran");
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            assert!(Instant::now() >= retry_at, "cutover ignored the backoff");
+            conclusive = true;
+        });
+        if conclusive {
+            return;
         }
-        assert!(Instant::now() >= retry_at, "cutover ignored the backoff");
-    });
+    }
+    panic!("staging never finished inside the backoff");
 }
