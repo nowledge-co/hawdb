@@ -23,7 +23,11 @@ use hawdb_storage::relational::{
     RowPageDirMigrator, DEFAULT_MIGRATE_LEAVES_PER_STEP,
 };
 use std::path::{Path, PathBuf};
+use std::time::Instant;
 
+/// Time a batch may run once the staging area is open before it honours a
+/// yield request.
+const ROW_DIR_MIGRATE_BATCH_BUDGET: Duration = Duration::from_millis(5);
 /// Small fixed working-memory budget charged per cooperative migration step so
 /// the background migrator defers immediately under governor pressure.
 const ROW_DIR_MIGRATE_MEMORY_BYTES: u64 = 256 * 1024;
@@ -163,12 +167,16 @@ fn execute_migration_step(
         else {
             return Ok(RowPageDirMigrateStep::NotNeeded);
         };
+        // The dispatch quantum also covers the barriers of reopening the
+        // staging area, which can outlast it on a real disk. Time the batch
+        // from here so those do not shrink it.
+        let batch_started = Instant::now();
         migrator
             .step(
                 row_root,
                 DEFAULT_MIGRATE_LEAVES_PER_STEP,
                 Some(&work),
-                should_yield,
+                &|| should_yield() && batch_started.elapsed() >= ROW_DIR_MIGRATE_BATCH_BUDGET,
             )
             .map_err(HawDBError::from_storage_error)
     })() {

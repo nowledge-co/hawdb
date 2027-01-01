@@ -191,3 +191,64 @@ fn cutover_due_with_discarded_source_does_not_panic() {
     drop(db);
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// Reopening the staging area costs directory barriers. When those outlast the
+/// scheduler quantum, as on a real disk, migration must still cut over.
+#[cfg(feature = "test-support")]
+#[test]
+fn legacy_database_cuts_over_when_directory_syncs_outlast_the_quantum() {
+    use hawdb_storage::durability::slow_directory_sync;
+    use hawdb_storage::relational::RelationalValue;
+
+    let dir = unique_test_dir("row_dir_slow_sync");
+    let _ = std::fs::remove_dir_all(&dir);
+    let mut builder = crate::physical_bulk_import::PhysicalBulkImportBuilder::new(
+        &dir,
+        crate::physical_bulk_import::PhysicalBulkImportOptions::default(),
+    );
+    builder
+        .execute_sql_ddl("CREATE TABLE items (id BIGINT PRIMARY KEY NOT NULL, body TEXT NOT NULL)")
+        .unwrap();
+    let (mut relational, graph, sealer) = builder.into_writers().unwrap();
+    let mut table = relational.begin_table("items").unwrap();
+    for id in 0..8_000 {
+        table
+            .push_row(vec![
+                RelationalValue::BigInt(id),
+                RelationalValue::Text("x".repeat(256)),
+            ])
+            .unwrap();
+    }
+    table.finish().unwrap();
+    sealer
+        .seal(relational.finish().unwrap(), graph.finish().unwrap())
+        .unwrap();
+
+    let _slow = slow_directory_sync::arm(&dir, Duration::from_millis(8));
+    let mut db = Database::open_with_config(
+        &dir,
+        DatabaseConfig {
+            automatic_checkpoint_max_age: Duration::from_secs(3600),
+            runtime_capabilities: hawdb_core::RuntimeCapabilities::shared_host(),
+            ..DatabaseConfig::default()
+        },
+    )
+    .unwrap();
+    db.query_sql("INSERT INTO items (id, body) VALUES (1000000, 'y')")
+        .unwrap();
+    let deadline = std::time::Instant::now() + Duration::from_secs(60);
+    while current_row_format_version(&db) < 6 {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "legacy row-page directory never cut over"
+        );
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    let rows = db
+        .query_sql("SELECT COUNT(*) AS cnt FROM items")
+        .unwrap()
+        .rows;
+    assert_eq!(rows[0]["cnt"], Value::Int(8_001));
+    drop(db);
+    std::fs::remove_dir_all(&dir).unwrap();
+}

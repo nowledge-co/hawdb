@@ -33,7 +33,7 @@ use super::dir_tree::{
     CHUNKED_DIR_FORMAT_VERSION,
 };
 use crate::background::CheckpointWorkContext;
-use crate::durability::{durable_replace_file, sync_directory};
+use crate::durability::{durable_replace_file, sync_directory, sync_directory_now};
 use crate::file_io::{self as fs, File, OpenOptions};
 use crate::native_file_identity::{self, NativeIdentity};
 use hawdb_integrity::{integrity_digest, Sha256Digest, SHA256_BYTES};
@@ -172,6 +172,9 @@ impl RowPageDirMigrator {
         if has_blocks {
             fs::remove_file(&blocks_path)
                 .map_err(durability("remove row-dir migration blocks file"))?;
+            // Persist this before the ownership record goes: blocks without
+            // state cannot be verified, so they would have to be preserved.
+            sync_directory_now(&dir).map_err(durability("sync row-dir migration directory"))?;
         }
         fs::remove_file(&state_path).map_err(durability("remove row-dir migration state"))?;
         fs::remove_dir(&dir).map_err(durability("remove row-dir migration directory"))?;
@@ -329,7 +332,8 @@ impl RowPageDirMigrator {
     }
 
     /// Builds up to `max_leaves` leaf blocks (16 descriptors each by default),
-    /// yielding early when `should_yield()` returns `true`. Syncs `blocks.dir`
+    /// yielding early when `should_yield()` returns `true` after at least one
+    /// unit of progress. Syncs `blocks.dir`
     /// and atomically updates `state.bin` once per step before returning.
     pub fn step(
         &mut self,
@@ -364,7 +368,9 @@ impl RowPageDirMigrator {
             if let Some(work) = work {
                 work.checkpoint().map_err(super::checkpoint::work_error)?;
             }
-            if should_yield() {
+            // Yield only after some progress: the quantum can already be spent
+            // on entry, and every later dispatch would then repeat that.
+            if dirty && should_yield() {
                 yielded = true;
                 break;
             }

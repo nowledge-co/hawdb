@@ -424,6 +424,8 @@ pub(super) struct State {
     owner_wait_probe: Option<std::sync::mpsc::Sender<Phase>>,
     #[cfg(all(test, feature = "background-maintenance", not(target_arch = "wasm32")))]
     retry_wait_probe: Option<RetryWaitProbe>,
+    #[cfg(all(test, feature = "background-maintenance", not(target_arch = "wasm32")))]
+    row_dir_relock_probe: Option<Arc<OwnerPauseProbe>>,
     /// Attributes each round's working-memory charges by source.
     #[cfg(test)]
     charge_ledger: Option<Arc<hawdb_storage::background::CheckpointChargeLedger>>,
@@ -2378,10 +2380,6 @@ fn run(
                         task,
                     );
                 }
-                #[cfg(all(test, feature = "background-maintenance", not(target_arch = "wasm32")))]
-                if let Some(probe) = &state.owner_wait_probe {
-                    let _ = probe.send(state.phase);
-                }
                 if state.phase == Phase::Idle
                     && state.suspensions == 0
                     && !state.sync_group_active
@@ -2453,22 +2451,45 @@ fn run(
                             .unwrap_or_else(|error| error.into_inner());
                         continue;
                     }
+                    #[cfg(all(
+                        test,
+                        feature = "background-maintenance",
+                        not(target_arch = "wasm32")
+                    ))]
+                    let relock_probe = state.row_dir_relock_probe.take();
                     drop(state);
                     drop(discarded);
+                    #[cfg(all(
+                        test,
+                        feature = "background-maintenance",
+                        not(target_arch = "wasm32")
+                    ))]
+                    if let Some(probe) = relock_probe {
+                        probe.observe();
+                    }
                     state = control
                         .state
                         .lock()
                         .unwrap_or_else(|error| error.into_inner());
-                    if let Some(delay) = retry_delay {
+                    // `stop` may have notified while the lock was released, so
+                    // never wait before checking it. Every other condition is
+                    // re-evaluated from the top of the loop.
+                    if let Some(delay) = retry_delay
+                        && !state.stopping
+                    {
                         state = control
                             .changed
                             .wait_timeout(state, delay)
                             .unwrap_or_else(|error| error.into_inner())
                             .0;
-                        continue;
                     }
+                    continue;
                 } else if state.suspensions > 0 {
                     row_dir_custody.release_pin();
+                }
+                #[cfg(all(test, feature = "background-maintenance", not(target_arch = "wasm32")))]
+                if let Some(probe) = &state.owner_wait_probe {
+                    let _ = probe.send(state.phase);
                 }
                 state = match next_work_delay(&state, max_age, control.frontend_now()) {
                     Some(delay) => {
@@ -2621,9 +2642,15 @@ fn run(
                 }
                 // A wake before a memory backoff expires returns to the idle
                 // loop, which does not start another round until then.
+                // `stop` may already have notified while discarding unlocked.
+                let delay = if state.stopping {
+                    Duration::ZERO
+                } else {
+                    retry_delay
+                };
                 let (state, wake) = control
                     .changed
-                    .wait_timeout(state, retry_delay)
+                    .wait_timeout(state, delay)
                     .unwrap_or_else(|error| error.into_inner());
                 #[cfg(all(test, feature = "background-maintenance", not(target_arch = "wasm32")))]
                 if let Some(probe) = probe {
@@ -2997,11 +3024,15 @@ fn run(
                 let now = control.frontend_now();
                 let delay = record_delta_limit_refusal(&mut state, refusal, now);
                 control.notify_all();
-                let (state, _) = control
-                    .changed
-                    .wait_timeout(state, delay)
-                    .unwrap_or_else(|error| error.into_inner());
-                drop(state);
+                // `stop` may have notified while releasing unlocked.
+                if !state.stopping {
+                    drop(
+                        control
+                            .changed
+                            .wait_timeout(state, delay)
+                            .unwrap_or_else(|error| error.into_inner()),
+                    );
+                }
                 continue;
             }
             if let Some((denial, bytes)) = catch_up_memory_denial(&result) {
@@ -3040,11 +3071,15 @@ fn run(
                 let now = control.frontend_now();
                 let delay = record_memory_denial(&mut state, bytes, now);
                 control.notify_all();
-                let (state, _) = control
-                    .changed
-                    .wait_timeout(state, delay)
-                    .unwrap_or_else(|error| error.into_inner());
-                drop(state);
+                // `stop` may have notified while releasing unlocked.
+                if !state.stopping {
+                    drop(
+                        control
+                            .changed
+                            .wait_timeout(state, delay)
+                            .unwrap_or_else(|error| error.into_inner()),
+                    );
+                }
                 continue;
             }
             if !exhausted && candidate.can_continue_from(&source.store) {
@@ -3119,11 +3154,14 @@ fn run(
             state.report.preparing = false;
             state.report.failed_attempts += 1;
             control.notify_all();
-            let (state, _) = control
-                .changed
-                .wait_timeout(state, RETRY_DELAY)
-                .unwrap_or_else(|error| error.into_inner());
-            drop(state);
+            if !state.stopping {
+                drop(
+                    control
+                        .changed
+                        .wait_timeout(state, RETRY_DELAY)
+                        .unwrap_or_else(|error| error.into_inner()),
+                );
+            }
         }
     }
 }

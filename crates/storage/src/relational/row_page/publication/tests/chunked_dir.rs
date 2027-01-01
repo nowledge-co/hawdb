@@ -1510,3 +1510,79 @@ fn chunked_dir_migrator_completes_after_interrupted_staging_steps() {
     assert!(!migrate_dir.exists());
     fs::remove_dir_all(directory).unwrap();
 }
+
+#[test]
+fn chunked_dir_migrator_progresses_when_the_quantum_is_already_spent() {
+    use super::super::{RowPageDirMigrateStep, RowPageDirMigrator};
+
+    let directory = unique_test_dir("migrator-spent-quantum");
+    let config = RelationalRowPagePublicationConfig::default();
+    let ids: Vec<u64> = (1..=20).collect();
+    RelationalRowPagePublisher::new(config)
+        .publish(
+            &directory,
+            1,
+            10,
+            None,
+            vec![multi_page_delta("alpha", 1, 10, &ids)],
+        )
+        .unwrap();
+    let base = RelationalRowPageRootReader::open_generation(&directory, 1, config).unwrap();
+
+    // Reopen per step, as the background scheduler does, and always ask to
+    // yield. Each dispatch must still advance.
+    let mut dispatches = 0;
+    loop {
+        let mut migrator = RowPageDirMigrator::open_or_create(&directory, &base, config, 2, 2)
+            .unwrap()
+            .unwrap();
+        let step = migrator.step(&base, 4, None, &|| true).unwrap();
+        dispatches += 1;
+        if step == RowPageDirMigrateStep::Ready {
+            break;
+        }
+        assert!(dispatches < 64, "migration made no progress");
+    }
+    assert!(RowPageDirMigrator::is_ready_for_base(
+        &directory,
+        base.manifest()
+    ));
+    RowPageDirMigrator::discard(&directory).unwrap();
+    fs::remove_dir_all(directory).unwrap();
+}
+
+#[test]
+fn chunked_dir_discard_syncs_before_removing_the_ownership_record() {
+    use super::super::{RowPageDirMigrator, ROW_DIR_MIGRATE_DIR};
+
+    let directory = unique_test_dir("migrator-discard-order");
+    let config = RelationalRowPagePublicationConfig::default();
+    let ids: Vec<u64> = (1..=20).collect();
+    RelationalRowPagePublisher::new(config)
+        .publish(
+            &directory,
+            1,
+            10,
+            None,
+            vec![multi_page_delta("alpha", 1, 10, &ids)],
+        )
+        .unwrap();
+    let base = RelationalRowPageRootReader::open_generation(&directory, 1, config).unwrap();
+    let migrate_dir = directory.join(ROW_DIR_MIGRATE_DIR);
+    drop(RowPageDirMigrator::open_or_create(&directory, &base, config, 2, 2).unwrap());
+
+    {
+        let _failure = crate::durability::fail_sync_directory_for(&migrate_dir);
+        assert!(RowPageDirMigrator::discard(&directory).is_err());
+    }
+    // The barrier failed, so the ownership record must still be there.
+    assert!(!migrate_dir.join("blocks.dir").exists());
+    assert!(migrate_dir.join("state.bin").exists());
+    assert!(
+        RowPageDirMigrator::open_or_create(&directory, &base, config, 2, 2)
+            .unwrap()
+            .is_some()
+    );
+    RowPageDirMigrator::discard(&directory).unwrap();
+    fs::remove_dir_all(directory).unwrap();
+}

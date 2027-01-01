@@ -1,8 +1,8 @@
 # Default `SKRPGM06` and Automatic Background Migration (#3081)
 
-Owner: `relational::row_page::publication::tests::chunked_dir` (hawdb-storage); `api::tests::row_dir_auto_migrate` (hawdb); `api::automatic_checkpoint::row_dir_migration::tests` (hawdb)
+Owner: `relational::row_page::publication::tests::chunked_dir` (hawdb-storage); `api::tests::row_dir_auto_migrate` (hawdb); `api::automatic_checkpoint::row_dir_migration::tests` (hawdb); `api::automatic_checkpoint::tests::row_dir_relock` (hawdb)
 Lane: `hawdb-storage` lib tests; `hawdb` lib tests; `hawdb` power-loss `checkpoint_leftovers`
-Replay: `cargo test --locked -p hawdb-storage --lib -- relational::row_page::publication::tests::chunked_dir`; `cargo test --locked -p hawdb --lib -- api::tests::row_dir_auto_migrate`; `cargo test --locked -p hawdb --lib -- api::automatic_checkpoint::row_dir_migration::tests`; `cargo test --locked -p hawdb --features test-support --lib -- api::tests::power_loss::checkpoint_leftovers`
+Replay: `cargo test --locked -p hawdb-storage --lib -- relational::row_page::publication::tests::chunked_dir`; `cargo test --locked -p hawdb --lib -- api::tests::row_dir_auto_migrate`; `cargo test --locked -p hawdb --lib -- api::automatic_checkpoint::row_dir_migration::tests`; `cargo test --locked -p hawdb --lib -- api::automatic_checkpoint::tests::row_dir_relock`; `cargo test --locked -p hawdb --features test-support --lib -- api::tests::power_loss::checkpoint_leftovers`
 
 ## Coverage
 
@@ -51,6 +51,21 @@ Protects B1 Phase 3B (`hawdb#3081`):
   `state` temporary sync and rename, and part-way through `discard`, then
   reopens and completes migration. Scratch entries live beside
   `.row-dir-migrate/` under fresh names and leftovers keep exact bytes.
+- **Progress under a spent quantum**:
+  `chunked_dir_migrator_progresses_when_the_quantum_is_already_spent` reopens
+  per step with `should_yield` always true, as when opening the staging area on
+  disk outlasts the scheduler quantum, and requires the migration to finish.
+- **Cutover with slow barriers** (`--features test-support`):
+  `api::tests::row_dir_auto_migrate::legacy_database_cuts_over_when_directory_syncs_outlast_the_quantum`
+  delays every directory sync past the scheduler quantum and requires an opened
+  legacy store to reach `SKRPGM06`, independent of the filesystem under test.
+- **Discard ordering**:
+  `chunked_dir_discard_syncs_before_removing_the_ownership_record` fails the
+  staging-directory sync and requires `state.bin` to survive.
+- **Close during a migration probe**:
+  `api::automatic_checkpoint::tests::row_dir_relock::stop_while_the_owner_is_unlocked_after_a_migration_probe_returns`
+  pauses the owner while its lock is released after a probe, calls `stop`, and
+  requires it to return.
 - **Transition benchmark** (`#[ignore]`):
   `chunked_dir::bench_row_page_dir_migration_transition` measures cold open,
   first read, first checkpoint (no sync rebuild), per-step latency (`p50`/`p99`/`max`),

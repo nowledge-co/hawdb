@@ -28,6 +28,7 @@ mod reclamation_scheduler;
 mod relational_live_overlay;
 mod relational_schema_pending;
 mod retirement_io;
+mod row_dir_relock;
 mod schema_checkpoint_settle;
 mod tail_release;
 mod tail_residency;
