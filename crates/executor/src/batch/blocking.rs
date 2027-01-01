@@ -478,10 +478,6 @@ fn try_stream_one_hop_expand_count_batches(
         let mut values = BTreeMap::new();
         values.insert(item.name.clone(), Value::Int(count_i64));
         let binding = Binding::values(values);
-        let payload_bytes = crate::binding::binding_payload_bytes(&binding);
-        context
-            .observer
-            .record_pipeline_batch_shape(1, payload_bytes);
         emit(vec![binding])
     })())
 }

@@ -1428,4 +1428,128 @@ fn undirected_one_hop_expand_count_and_exists_skip_relationship_record_decoding(
     )
     .unwrap());
     assert_eq!(single_label_store.relationship_copies.get(), 0);
+
+    // 5. Unregistered relationship type emits one zero row and records pipeline
+    // metrics exactly once via the measured emitter (never double-counted, and
+    // never recorded when output admission rejects an oversized batch).
+    let unregistered_count_plan = PhysicalPlan::AggregateExec {
+        group_keys: Vec::new(),
+        items: vec![hawdb_plan_cypher::Aggregation {
+            name: "cnt".into(),
+            function: hawdb_plan_cypher::AggregateFunction::Count,
+            target: hawdb_plan_cypher::AggregateTarget::Variable("b".into()),
+            distinct: false,
+        }],
+        graph_keys: Default::default(),
+        input: Box::new(PhysicalPlan::AdjacencyExpandExec {
+            source_variable: "a".into(),
+            source_label: "Person".into(),
+            rel_variable: None,
+            rel_type: "UNREGISTERED_REL".into(),
+            rel_properties: BTreeMap::new(),
+            direction: RelationshipDirection::Undirected,
+            target_variable: "b".into(),
+            target_label: "Person".into(),
+            min_hops: 1,
+            max_hops: 1,
+            optional: false,
+            graph_budget: None,
+            input: Box::new(seed_plan.clone()),
+        }),
+    };
+    let observer = QueryExecutionObserver::new(&unregistered_count_plan);
+    let ledger = QueryMemoryLedger::new(memory.query_memory_bytes);
+    let parameters = BTreeMap::new();
+    let mut external = NoExternalReadOperator;
+    let external = BatchExternalReadAdapter::new(&mut external);
+    let mut zero_rows = Vec::new();
+    execute_binding_batches(
+        &unregistered_count_plan,
+        BatchReadContext {
+            catalog: &catalog,
+            store: &single_label_store,
+            memory: &memory,
+            memory_ledger: &ledger,
+            parameters: &parameters,
+            external: &external,
+            observer: &observer,
+            host_scorer: None,
+            task_context: None,
+        },
+        ExecutionLimit::unlimited(),
+        &mut |batch| {
+            zero_rows.extend(batch);
+            Ok(BatchControl::Continue)
+        },
+    )
+    .unwrap();
+    assert_eq!(zero_rows.len(), 1);
+    assert_eq!(zero_rows[0].values["cnt"], Value::Int(0));
+    let reports = observer.into_reports();
+    assert_eq!(reports.pipeline_memory.intermediate_rows, 1);
+
+    let oversized_plan = PhysicalPlan::AggregateExec {
+        group_keys: Vec::new(),
+        items: vec![hawdb_plan_cypher::Aggregation {
+            name: "c".repeat(8 * 1024),
+            function: hawdb_plan_cypher::AggregateFunction::Count,
+            target: hawdb_plan_cypher::AggregateTarget::Variable("b".into()),
+            distinct: false,
+        }],
+        graph_keys: Default::default(),
+        input: Box::new(PhysicalPlan::AdjacencyExpandExec {
+            source_variable: "a".into(),
+            source_label: "Person".into(),
+            rel_variable: None,
+            rel_type: "UNREGISTERED_REL".into(),
+            rel_properties: BTreeMap::new(),
+            direction: RelationshipDirection::Undirected,
+            target_variable: "b".into(),
+            target_label: "Person".into(),
+            min_hops: 1,
+            max_hops: 1,
+            optional: false,
+            graph_budget: None,
+            input: Box::new(seed_plan),
+        }),
+    };
+    let tight_memory = ExecutionMemoryConfig {
+        batch_payload_bytes: nz(4 * 1024),
+        ..ExecutionMemoryConfig::default()
+    };
+    let tight_observer = QueryExecutionObserver::new(&oversized_plan);
+    let tight_ledger = QueryMemoryLedger::new(tight_memory.query_memory_bytes);
+    let mut rejected_rows = Vec::new();
+    let err = execute_binding_batches(
+        &oversized_plan,
+        BatchReadContext {
+            catalog: &catalog,
+            store: &single_label_store,
+            memory: &tight_memory,
+            memory_ledger: &tight_ledger,
+            parameters: &parameters,
+            external: &external,
+            observer: &tight_observer,
+            host_scorer: None,
+            task_context: None,
+        },
+        ExecutionLimit::unlimited(),
+        &mut |batch| {
+            rejected_rows.extend(batch);
+            Ok(BatchControl::Continue)
+        },
+    )
+    .unwrap_err();
+    assert!(
+        err.to_string().contains("batch_payload_bytes"),
+        "expected batch_payload_bytes refusal, got {err:?}"
+    );
+    assert!(rejected_rows.is_empty());
+    assert_eq!(
+        tight_observer
+            .into_reports()
+            .pipeline_memory
+            .intermediate_rows,
+        0
+    );
 }
