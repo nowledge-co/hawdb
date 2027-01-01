@@ -34,7 +34,7 @@ use crate::relational::{
     RelationalKey, RelationalOverflowRootReader, RelationalRecoveryFence, RelationalRow,
     RelationalRowPageRootReader, RelationalValue,
 };
-use hawdb_integrity::{IntegrityDigest, IntegrityHasher};
+use hawdb_integrity::{Crc32cHasher, IntegrityDigest, IntegrityHasher};
 use std::collections::VecDeque;
 use std::ops::Bound;
 use std::path::{Path, PathBuf};
@@ -1724,10 +1724,10 @@ impl<'a> RowDeltaRunCursor<'a> {
                 .expect("active run has an artifact hasher")
                 .update(&encoded_row);
         }
-        let mut entry_hasher = IntegrityHasher::new();
+        let mut entry_hasher = Crc32cHasher::new();
         entry_hasher.update(&encoded_key);
         entry_hasher.update(&encoded_row);
-        let entry_crc32c = entry_hasher.finish().crc32c.get();
+        let entry_crc32c = entry_hasher.finish_u32();
         let expected_binding = codec::entry_binding(
             self.context.base,
             self.context.delta_generation,

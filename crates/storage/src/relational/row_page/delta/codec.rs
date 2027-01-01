@@ -20,7 +20,7 @@ use super::{
 use crate::file_io::{self as fs, File, OpenOptions};
 use crate::relational::row_page::{RelationalRowPageRootReader, RelationalRowPageTableRoot};
 use crate::relational::{RelationalRecoverySourceIdentity, RELATIONAL_RECOVERY_SOURCE_BYTES};
-use hawdb_integrity::{IntegrityDigest, IntegrityHasher, Sha256Digest, SHA256_BYTES};
+use hawdb_integrity::{Crc32cHasher, IntegrityDigest, IntegrityHasher, Sha256Digest, SHA256_BYTES};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::Path;
 
@@ -1186,10 +1186,10 @@ fn encode_entry_descriptor(
     let row_offset = key_offset.checked_add(key_len as u64).ok_or_else(|| {
         RelationalRowDeltaError::Admission("row delta row offset overflow".to_string())
     })?;
-    let mut entry_hasher = IntegrityHasher::new();
+    let mut entry_hasher = Crc32cHasher::new();
     entry_hasher.update(&key.encoded_primary_key);
     entry_hasher.update(&value.encoded_row);
-    let entry_crc32c = entry_hasher.finish().crc32c.get();
+    let entry_crc32c = entry_hasher.finish_u32();
     let kind = u8::from(value.is_present);
     let mut encoded = [0u8; ENTRY_DESCRIPTOR_BYTES];
     encoded[..4].copy_from_slice(&key.table_ordinal.to_le_bytes());
