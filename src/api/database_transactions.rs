@@ -256,8 +256,8 @@ impl Database {
     ) -> Result<DatabaseReadTransaction> {
         let mut snapshot =
             self.read_transaction_state(projection_relational, task_context, plan_cache)?;
-        snapshot.slow_query_snapshot = self.slow_query_log.borrow().snapshot();
-        snapshot.statement_summary_snapshot = self.statement_summary.borrow().snapshot();
+        snapshot.slow_query_snapshot = self.slow_query_log.borrow().shared_snapshot();
+        snapshot.statement_summary_snapshot = self.statement_summary.borrow().shared_snapshot();
         Ok(snapshot)
     }
 
@@ -289,8 +289,8 @@ impl Database {
                 ),
                 relational_plan_template_cache: Arc::clone(&runtime.relational_plan_template_cache),
                 optimizer_planning_cache: Arc::clone(&runtime.optimizer_planning_cache),
-                slow_query_snapshot: Vec::new(),
-                statement_summary_snapshot: Vec::new(),
+                slow_query_snapshot: Arc::default(),
+                statement_summary_snapshot: Arc::default(),
                 config: {
                     let mut config = self.config.clone();
                     config.relational_index_mode = runtime.store.relational_index_mode();

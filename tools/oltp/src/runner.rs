@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use crate::{
-    backend::{Cell, Error, Factory, Result, Session},
+    backend::{Cell, Error, Factory, Result, Session, Settings},
     tpcc::Tpcc,
     workload::{requests, CommitInventory, Outcome, Request, Scale, Workload},
 };
@@ -139,7 +139,16 @@ pub struct Stats {
     pub p99_ns: Option<u64>,
 }
 #[derive(Debug, Serialize, Deserialize)]
+pub struct GroupStats {
+    pub entries: u64,
+    pub syncs: u64,
+    pub fsync_micros: u64,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
 pub struct Run {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub group_commit: Option<GroupStats>,
     pub backend: String,
     pub round: usize,
     pub load_ns: u64,
@@ -270,7 +279,15 @@ fn execute(
     }
     Ok(samples)
 }
+fn group_snapshot(factory: &Factory) -> Result<Option<hawdb::WalGroupCommitSnapshot>> {
+    match factory {
+        Factory::Hawdb(db, _, _) => Ok(Some(db.wal_group_commit_snapshot()?)),
+        Factory::Sqlite(..) => Ok(None),
+    }
+}
+
 struct Phase {
+    group_commit: Option<GroupStats>,
     elapsed_ns: u64,
     samples: Vec<Sample>,
     sessions: Vec<Box<dyn Session>>,
@@ -310,6 +327,8 @@ fn phase(factory: &Factory, m: &Manifest) -> Result<Phase> {
         }));
     }
     ready.wait();
+    // Release and join every worker even if the first snapshot fails.
+    let before = group_snapshot(factory);
     let start = Instant::now();
     go.wait();
     let mut samples = vec![];
@@ -330,7 +349,18 @@ fn phase(factory: &Factory, m: &Manifest) -> Result<Phase> {
     }
     let elapsed_ns = ns(start);
     samples.sort_by_key(|s| (s.client, s.index));
+    let group_commit = match (before?, group_snapshot(factory)?) {
+        (Some(a), Some(b)) if b.activation != hawdb::WalGroupCommitActivation::Disabled => {
+            Some(GroupStats {
+                entries: b.grouped_wal_entries - a.grouped_wal_entries,
+                syncs: b.shared_sync_count - a.shared_sync_count,
+                fsync_micros: b.total_fsync_micros - a.total_fsync_micros,
+            })
+        }
+        _ => None,
+    };
     Ok(Phase {
+        group_commit,
         elapsed_ns,
         samples,
         sessions,
@@ -381,15 +411,16 @@ pub(crate) fn summarize<'a>(samples: impl Iterator<Item = &'a Sample>) -> Stats 
         p99_ns: percentile(99),
     }
 }
-fn run(m: &Manifest, root: &Path, backend: &str, round: usize) -> Result<Run> {
+fn run(m: &Manifest, root: &Path, backend: &str, round: usize, settings: Settings) -> Result<Run> {
     let path = root.join(format!("{backend}-{round}"));
     let start = Instant::now();
-    let factory = Factory::open(backend, &path)?;
+    let factory = Factory::open(backend, &path, settings)?;
     let workload = workload(&m.workload)?;
     workload.load(&mut *factory.connect()?, &m.scale)?;
     let load_ns = ns(start);
     workload.validate(&mut *factory.connect()?, &m.scale, None)?;
     let Phase {
+        group_commit,
         elapsed_ns,
         samples,
         sessions,
@@ -408,7 +439,7 @@ fn run(m: &Manifest, root: &Path, backend: &str, round: usize) -> Result<Run> {
     drop(sessions);
     drop(factory);
     let start = Instant::now();
-    let reopened = Factory::open(backend, &path)?;
+    let reopened = Factory::open(backend, &path, settings)?;
     let mut session = reopened.connect()?;
     let reopen_connect_ns = Some(ns(start));
     let start = Instant::now();
@@ -422,6 +453,7 @@ fn run(m: &Manifest, root: &Path, backend: &str, round: usize) -> Result<Run> {
     let new_order_per_minute =
         stats["new_order"].committed as f64 * 60e9 / (elapsed_ns.max(1) as f64);
     Ok(Run {
+        group_commit,
         backend: backend.into(),
         round,
         load_ns,
@@ -489,7 +521,13 @@ fn store_files(path: &Path, backend: &str) -> Result<Vec<(String, u64)>> {
     Ok(files)
 }
 
-pub fn compare(m: &Manifest, root: &Path, backend: &str, rounds: usize) -> Result<Report> {
+pub fn compare(
+    m: &Manifest,
+    root: &Path,
+    backend: &str,
+    rounds: usize,
+    settings: Settings,
+) -> Result<Report> {
     m.validate()?;
     let mut runs = vec![];
     let mut failed_runs = vec![];
@@ -505,7 +543,7 @@ pub fn compare(m: &Manifest, root: &Path, backend: &str, rounds: usize) -> Resul
         };
         let mut pair = vec![];
         for backend in backends {
-            match run(m, root, backend, round) {
+            match run(m, root, backend, round, settings) {
                 Ok(result) => {
                     crate::write_new(&root.join(format!("{backend}-{round}.json")), &result)?;
                     pair.push(result);
@@ -550,7 +588,7 @@ pub fn compare(m: &Manifest, root: &Path, backend: &str, rounds: usize) -> Resul
         source_revision: option_env!("OLTP_SOURCE_REVISION").unwrap_or("unattested; retain build revision with binary").into(),
         platform: format!("{}-{}",std::env::consts::OS,std::env::consts::ARCH),
         profile: if cfg!(debug_assertions){"checked"}else{"release"}.into(),
-        durability: format!("hawdb SyncOnEveryWrite; sqlite WAL/FULL; serializable optimistic conflicts with FIFO admission for retries (wait {ADMISSION_WAIT:?}) vs write BEGIN IMMEDIATE/read BEGIN; admission and commit included in latency"),
+        durability: format!("{} conflicts with FIFO admission for retries (wait {ADMISSION_WAIT:?}) vs write BEGIN IMMEDIATE/read BEGIN; admission and commit included in latency",settings.description()),
         sqlite_version: rusqlite::version().into(),
         hawdb_features: "no-default-features,test-zstd".into(),
         sql_profile: "portable bounded-row aggregates inside serializable transactions".into(),
@@ -841,7 +879,7 @@ mod boundary_tests {
                     ));
                     std::fs::create_dir(&root).unwrap();
                     let path = root.join("db");
-                    let factory = Factory::open(backend, &path).unwrap();
+                    let factory = Factory::open(backend, &path, Settings::default()).unwrap();
                     let mut manifest = Manifest {
                         scale: Scale {
                             warehouses: 1,
@@ -926,7 +964,7 @@ mod boundary_tests {
                     }));
                     drop(session);
                     drop(factory);
-                    let reopened = Factory::open(backend, &path).unwrap();
+                    let reopened = Factory::open(backend, &path, Settings::default()).unwrap();
                     let mut session = reopened.connect().unwrap();
                     assert_eq!(
                         digest,

@@ -74,67 +74,184 @@ pub trait Session: Send {
     fn retry_gate(&self) -> Option<Arc<TransactionRetryGate>> {
         None
     }
-    fn begin(&mut self, _read_only: bool) -> Result<()>;
+    fn begin(&mut self, read_only: bool) -> Result<()>;
     fn query(&mut self, sql: &str, params: &[Cell]) -> Result<Rows>;
     fn commit(&mut self) -> Result<()>;
     fn rollback(&mut self) -> Result<()>;
 }
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+pub enum Durability {
+    #[default]
+    Strict,
+    Buffered,
+}
+
+impl Durability {
+    fn policies(self) -> (hawdb::DurabilityPolicy, &'static str, i64) {
+        match self {
+            Self::Strict => (hawdb::DurabilityPolicy::SyncOnEveryWrite, "FULL", 2),
+            Self::Buffered => (hawdb::DurabilityPolicy::SyncOnCheckpoint, "NORMAL", 1),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+pub enum ReadMode {
+    #[default]
+    Transaction,
+    Snapshot,
+}
+
+#[derive(Clone, Copy, Default)]
+pub struct Settings {
+    pub reads: ReadMode,
+    pub validated: bool,
+    pub adaptive: bool,
+    pub durability: Durability,
+}
+impl Settings {
+    pub fn validate(self) -> Result<()> {
+        if self.adaptive && self.durability == Durability::Buffered {
+            return Err(Error::fatal(
+                "adaptive group commit requires strict durability",
+            ));
+        }
+        Ok(())
+    }
+
+    pub fn description(self) -> String {
+        let group = if self.adaptive {
+            " (adaptive group candidate, 16 entries, 1 MiB, 500 us)"
+        } else {
+            ""
+        };
+        let (hawdb, sqlite, _) = self.durability.policies();
+        let sync = if cfg!(target_os = "macos") {
+            " fullfsync=ON"
+        } else {
+            ""
+        };
+        let mode = if self.validated {
+            "pessimistic validated current read"
+        } else {
+            "optimistic"
+        };
+        let reads = match self.reads {
+            ReadMode::Transaction => "transaction",
+            ReadMode::Snapshot => "published snapshot",
+        };
+        format!("hawdb {hawdb:?}{group}; sqlite WAL/{sqlite}{sync} busy_timeout=5s; read-only via {reads}; serializable {mode}")
+    }
+}
+
+fn sqlite_connection(path: &Path, durability: Durability) -> Result<Connection> {
+    let c = Connection::open(path)?;
+    let (_, sync, expected) = durability.policies();
+    c.pragma_update(None, "synchronous", sync)?;
+    if c.pragma_query_value(None, "synchronous", |row| row.get::<_, i64>(0))? != expected {
+        return Err(Error::fatal("SQLite refused requested synchronous mode"));
+    }
+    if cfg!(target_os = "macos") {
+        c.pragma_update(None, "fullfsync", true)?;
+        if !c.pragma_query_value(None, "fullfsync", |row| row.get::<_, bool>(0))? {
+            return Err(Error::fatal("SQLite refused fullfsync"));
+        }
+    }
+    Ok(c)
+}
+
 #[derive(Clone)]
 pub enum Factory {
-    Hawdb(Arc<ConcurrentDatabase>, Arc<TransactionRetryGate>),
-    Sqlite(PathBuf),
+    Hawdb(Arc<ConcurrentDatabase>, Arc<TransactionRetryGate>, Settings),
+    Sqlite(PathBuf, Durability),
 }
 impl Factory {
-    pub fn open(backend: &str, path: &Path) -> Result<Self> {
+    pub fn open(backend: &str, path: &Path, settings: Settings) -> Result<Self> {
+        settings.validate()?;
         match backend {
             "hawdb" => Ok(Self::Hawdb(
-                Arc::new(ConcurrentDatabase::open(path)?),
+                Arc::new(if settings.adaptive {
+                    let config = hawdb::WalGroupCommitConfig::benchmark_adaptive_candidate(
+                        std::num::NonZeroUsize::new(16).unwrap(),
+                        std::num::NonZeroU64::new(1024 * 1024).unwrap(),
+                        std::time::Duration::from_micros(500),
+                    )?;
+                    ConcurrentDatabase::new_with_wal_group_commit(
+                        hawdb::Database::open(path)?,
+                        config,
+                    )
+                } else {
+                    ConcurrentDatabase::open_with_durability(
+                        path,
+                        settings.durability.policies().0,
+                    )?
+                }),
                 Arc::default(),
+                settings,
             )),
             "sqlite" => {
-                let c = Connection::open(path)?;
+                let c = sqlite_connection(path, settings.durability)?;
                 c.pragma_update(None, "journal_mode", "WAL")?;
-                c.pragma_update(None, "synchronous", "FULL")?;
-                Ok(Self::Sqlite(path.into()))
+                if c.pragma_query_value(None, "journal_mode", |row| row.get::<_, String>(0))?
+                    != "wal"
+                {
+                    return Err(Error::fatal("SQLite refused WAL mode"));
+                }
+                Ok(Self::Sqlite(path.into(), settings.durability))
             }
             _ => Err(Error::fatal(format!("unsupported backend: {backend}"))),
         }
     }
     pub fn connect(&self) -> Result<Box<dyn Session>> {
         Ok(match self {
-            Self::Hawdb(db, gate) => Box::new(Hawdb {
+            Self::Hawdb(db, gate, settings) => Box::new(Hawdb {
+                settings: *settings,
                 gate: Arc::clone(gate),
                 db: Arc::clone(db),
                 tx: None,
+                read: None,
             }),
-            Self::Sqlite(path) => {
-                let c = Connection::open(path)?;
-                c.pragma_update(None, "synchronous", "FULL")?;
-                c.busy_timeout(std::time::Duration::from_millis(100))?;
+            Self::Sqlite(path, durability) => {
+                let c = sqlite_connection(path, *durability)?;
+                c.busy_timeout(std::time::Duration::from_secs(5))?;
                 Box::new(Sqlite(c))
             }
         })
     }
 }
 struct Hawdb {
+    settings: Settings,
     gate: Arc<TransactionRetryGate>,
     db: Arc<ConcurrentDatabase>,
+    // Keep both slots in the reusable session to avoid a box per request.
+    // Only begin populates a slot, after checking both are empty.
     tx: Option<ConcurrentDatabaseTransaction>,
+    read: Option<hawdb::DatabaseReadTransaction>,
 }
 impl Session for Hawdb {
     fn retry_gate(&self) -> Option<Arc<TransactionRetryGate>> {
         Some(Arc::clone(&self.gate))
     }
-    fn begin(&mut self, _read_only: bool) -> Result<()> {
-        if self.tx.is_some() {
+    fn begin(&mut self, read_only: bool) -> Result<()> {
+        if self.tx.is_some() || self.read.is_some() {
             return Err(Error::fatal("nested transaction"));
         }
-        self.tx = Some(
+        if read_only && self.settings.reads == ReadMode::Snapshot {
+            // One publication covers every statement, even across writer commits.
+            self.read = Some(self.db.begin_read_transaction()?);
+            return Ok(());
+        }
+        self.tx = Some(if self.settings.validated {
+            self.db.begin_transaction_with_validated_current_read(
+                ConcurrentTransactionOptions::default()
+                    .with_isolation(TransactionIsolation::Serializable),
+            )?
+        } else {
             self.db.begin_transaction(
                 ConcurrentTransactionOptions::optimistic()
                     .with_isolation(TransactionIsolation::Serializable),
-            )?,
-        );
+            )?
+        });
         Ok(())
     }
     fn query(&mut self, sql: &str, params: &[Cell]) -> Result<Rows> {
@@ -148,7 +265,10 @@ impl Session for Hawdb {
             .collect::<Vec<_>>();
         let output = match &mut self.tx {
             Some(tx) => tx.query_sql_with_params(sql, &params)?,
-            None => self.db.query_sql_with_params(sql, &params)?,
+            None => match &self.read {
+                Some(read) => read.query_sql_with_params(sql, &params)?,
+                None => self.db.query_sql_with_params(sql, &params)?,
+            },
         };
         output
             .value_rows()
@@ -166,6 +286,9 @@ impl Session for Hawdb {
     }
 
     fn commit(&mut self) -> Result<()> {
+        if self.read.take().is_some() {
+            return Ok(());
+        }
         self.tx
             .take()
             .ok_or_else(|| Error::fatal("no transaction"))?
@@ -173,6 +296,7 @@ impl Session for Hawdb {
         Ok(())
     }
     fn rollback(&mut self) -> Result<()> {
+        self.read = None;
         if let Some(tx) = self.tx.take() {
             tx.rollback();
         }
