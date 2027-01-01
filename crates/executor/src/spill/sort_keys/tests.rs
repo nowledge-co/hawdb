@@ -113,7 +113,7 @@ fn encoded_keys_match_binding_keys_without_materializing_wide_payloads() {
     assert!(record.decoded_binding_bytes() > budget.get());
     let mut tracker = OperatorMemoryTracker::with_account(budget, account);
     let actual = record.sort_keys(&items, &mut tracker, None).unwrap();
-    assert_eq!(actual, expected.values);
+    expected.values.with_slice(|keys| assert_eq!(actual, keys));
     assert_eq!(
         tracker.used_bytes,
         crate::binding::sort_values_memory_bytes(&actual)

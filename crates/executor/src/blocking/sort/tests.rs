@@ -1094,7 +1094,7 @@ fn legacy_merge_entrypoint_keeps_pipeline_accounting_and_signature() {
         let mut rows: Vec<_> = (0..6)
             .filter(|value| value % 2 == parity)
             .map(|value| SortRunRow {
-                sort_values: vec![(Value::Int(value), SortDirection::Asc)],
+                sort_values: vec![(Value::Int(value), SortDirection::Asc)].into(),
                 ordinal: value as u64,
                 binding: Binding::scalar("value", Value::Int(value)),
             })
@@ -1152,7 +1152,7 @@ fn legacy_merge_refusal_preserves_explicit_budget_origin_and_releases_state() {
     let mut spill = SpillBudgetTracker::with_ledger("legacy merge", &memory, &ledger);
     let rows: Vec<_> = (0..2)
         .map(|value| SortRunRow {
-            sort_values: Vec::new(),
+            sort_values: Vec::new().into(),
             ordinal: value as u64,
             binding: Binding::scalar("value", Value::Int(value)),
         })
@@ -1264,7 +1264,7 @@ fn spilled_json_sort_keys_use_query_working_memory_during_merge_and_compaction()
                 ]));
                 // Prebuilt keys isolate reconstruction from initial expression evaluation.
                 let mut rows = vec![SortRunRow {
-                    sort_values: vec![(Value::Int(rank), SortDirection::Asc)],
+                    sort_values: vec![(Value::Int(rank), SortDirection::Asc)].into(),
                     ordinal: rank as u64,
                     binding,
                 }];
@@ -1622,7 +1622,7 @@ fn adaptive_merge_fan_in_respects_memory_and_descriptor_capacity() {
             runs.push(
                 spill_sort_run(
                     &mut vec![SortRunRow {
-                        sort_values: vec![(Value::Int(key), SortDirection::Asc)],
+                        sort_values: vec![(Value::Int(key), SortDirection::Asc)].into(),
                         ordinal: key as u64,
                         binding,
                     }],
@@ -2008,7 +2008,7 @@ fn elastic_final_replay_holds_descriptors_or_compacts_before_output() {
                 spill_sort_run(
                     &mut vec![SortRunRow {
                         ordinal: key as u64,
-                        sort_values: vec![(Value::Int(sort_key(key)), SortDirection::Asc)],
+                        sort_values: vec![(Value::Int(sort_key(key)), SortDirection::Asc)].into(),
                         binding: row(key),
                     }],
                     &mut spill,
@@ -2119,7 +2119,7 @@ fn non_elastic_encoded_sort_replays_multiple_runs_without_extra_compaction() {
                 spill_sort_run(
                     &mut vec![SortRunRow {
                         ordinal: ordinal as u64,
-                        sort_values: vec![(Value::Int(0), SortDirection::Asc)],
+                        sort_values: vec![(Value::Int(0), SortDirection::Asc)].into(),
                         binding: row(ordinal),
                     }],
                     &mut spill,
@@ -2210,7 +2210,7 @@ fn non_elastic_encoded_sort_replays_multiple_runs_without_extra_compaction() {
             spill_sort_run(
                 &mut vec![SortRunRow {
                     ordinal,
-                    sort_values: vec![(Value::Int(ordinal as i64), SortDirection::Asc)],
+                    sort_values: vec![(Value::Int(ordinal as i64), SortDirection::Asc)].into(),
                     binding: Binding::scalar("key", Value::Int(ordinal as i64)),
                 }],
                 &mut spill,
@@ -2258,7 +2258,7 @@ fn non_elastic_encoded_sort_replays_multiple_runs_without_extra_compaction() {
             spill_sort_run(
                 &mut vec![SortRunRow {
                     ordinal,
-                    sort_values: vec![(Value::Int(ordinal as i64), SortDirection::Asc)],
+                    sort_values: vec![(Value::Int(ordinal as i64), SortDirection::Asc)].into(),
                     binding: Binding::scalar("key", Value::Int(ordinal as i64)),
                 }],
                 &mut spill,
@@ -2452,4 +2452,139 @@ fn top_n_precompare_preserves_oversized_item_error_for_wide_losing_key() {
         "unexpected error: {err}"
     );
     assert_eq!(ledger.snapshot().used_bytes, 0);
+}
+
+#[test]
+fn resident_key_order_and_charge_match_owned_keys() {
+    let catalog = Catalog::default();
+    let budget = NonZeroUsize::new(1 << 20).unwrap();
+    let ledger = QueryMemoryLedger::new(budget);
+    let account = ledger.account(QueryMemoryClass::BlockingState, "sort", budget);
+    let memory = KeyMemory::new(
+        &account,
+        budget,
+        hawdb_core::ResourceBudgetOption::ExecutionMemoryConfigBlockingOperatorBytes,
+        "evaluation",
+        "keys",
+    );
+    let values = [
+        Value::Int(i64::MAX),
+        Value::Null,
+        Value::Int(i64::MIN),
+        Value::Int(0),
+        Value::Float(f64::NAN),
+        Value::String("?".into()),
+        Value::String("e".into()),
+        Value::Int(0),
+        Value::String("e".into()),
+    ];
+    for direction in [SortDirection::Asc, SortDirection::Desc] {
+        for width in 0..=2 {
+            let items: Vec<_> = ["x", "y"]
+                .into_iter()
+                .take(width)
+                .map(|k| SortItem {
+                    key: SortKey::Column(k.into()),
+                    direction: if k == "x" {
+                        direction
+                    } else {
+                        SortDirection::Desc
+                    },
+                })
+                .collect();
+            let mut rows = Vec::new();
+            let mut expected = Vec::new();
+            for (ordinal, value) in values.iter().enumerate() {
+                let secondary = Value::Int(ordinal as i64 % 3);
+                let binding = Binding::values(BTreeMap::from([
+                    ("x".into(), value.clone()),
+                    ("y".into(), secondary.clone()),
+                ]));
+                let owned: Vec<_> = [value.clone(), secondary]
+                    .into_iter()
+                    .zip(&items)
+                    .map(|(v, item)| (v, item.direction))
+                    .collect();
+                let prepared =
+                    SortRunRow::new(&catalog, &items, ordinal as u64, binding, &memory, None)
+                        .unwrap();
+                let row = prepared.values;
+                #[cfg(target_pointer_width = "64")]
+                assert_eq!(
+                    matches!(&row.sort_values, ResidentKeys::Integer(..)),
+                    width == 1 && matches!(value, Value::Int(_))
+                );
+                assert_eq!(
+                    row.sort_values.memory_bytes(),
+                    crate::binding::sort_values_memory_bytes(&owned)
+                );
+                rows.push(row);
+                expected.push((ordinal as u64, owned));
+            }
+            expected.sort_by(|(_, a), (_, b)| {
+                a.iter()
+                    .zip(b)
+                    .map(|((x, d), (y, _))| d.compare(x, y))
+                    .find(|ord| *ord != Ordering::Equal)
+                    .unwrap_or(Ordering::Equal)
+            });
+            let ordered = BinaryHeap::from(rows).into_sorted_vec();
+            assert!(ordered
+                .iter()
+                .map(|r| r.ordinal)
+                .eq(expected.iter().map(|(ordinal, _)| *ordinal)));
+        }
+    }
+    assert_eq!(ledger.snapshot().used_bytes, 0);
+}
+
+#[test]
+fn string_run_prefix_matches_typed_order_with_collisions_and_mixed_widths() {
+    for direction in [SortDirection::Asc, SortDirection::Desc] {
+        for suffixes in [
+            &["aa", "bb", "ba", "ab"][..],
+            &["", "a", "a\0", "a\0\0", "a\0b", "ab", "??", "??"],
+            &["abcdef", "abcdeg", "xyzxyz", "abcdeh"],
+            &["?", "?", "?", "?"],
+            &["abc", "def", "ghi", "jkl"],
+            &["same"],
+        ] {
+            let mut rows: Vec<_> = (0..137)
+                .map(|ordinal| {
+                    let suffix = suffixes[(ordinal * 17 + 3) % suffixes.len()];
+                    let text = format!("common-prefix-{}-{suffix}", "?".repeat(16));
+                    SortRunRow {
+                        binding: Binding::scalar("id", Value::Int(ordinal as i64)),
+                        ordinal: ordinal as u64,
+                        sort_values: vec![
+                            (Value::String(text), direction),
+                            (
+                                Value::Int(match ordinal % 7 {
+                                    0 => i64::MIN,
+                                    1 => i64::MAX,
+                                    2 => -42000,
+                                    3 => 42000,
+                                    n => n as i64,
+                                }),
+                                SortDirection::Desc,
+                            ),
+                        ]
+                        .into(),
+                    }
+                })
+                .collect();
+            let mut expected: Vec<_> = (0..rows.len()).collect();
+            expected.sort_by(|&a, &b| rows[a].cmp_key(&rows[b]));
+            sort_resident_rows(&mut rows);
+            assert!(rows.iter().map(|r| r.ordinal as usize).eq(expected));
+            rows.last_mut().unwrap().sort_values = vec![
+                (Value::Null, direction),
+                (Value::Int(2), SortDirection::Desc),
+            ]
+            .into();
+            assert!(!sort_text_run(&mut rows));
+            sort_resident_rows(&mut rows);
+            assert!(rows.is_sorted());
+        }
+    }
 }

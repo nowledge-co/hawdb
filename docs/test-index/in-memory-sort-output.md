@@ -4,6 +4,11 @@ Owner: `blocking::sort::tests` and `pipeline::tests` in `hawdb-executor`
 Lane: existing `//crates/executor:hawdb_executor_unit_tests`; no new lane or profile
 Replay: `cargo test --locked -p hawdb-executor --lib blocking::sort::tests -- --test-threads=1`
 
+Compare full sort and Top-N with the stable typed ordering contract for
+integer extremes, mixed types, NaNs, NULLs, Unicode, multiple columns and
+ties. Resident integer keys keep the historical admission charge. Verify
+spills, cancellation and borrowed cutoff comparisons in the same suite.
+
 Also replay `cargo test --locked -p hawdb-executor --lib pipeline::tests -- --test-threads=1`.
 
 The single-batch elastic sort/TopN case holds a competing peer demand during
