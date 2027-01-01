@@ -14,6 +14,9 @@ pub struct RelationalPointReadRequest<'a> {
     pub primary_key: &'a RelationalKey,
     pub fields: &'a [usize],
     pub limits: RelationalRowPageSnapshotReadLimits,
+    /// [`ReadCacheUse::Serving`](super::ReadCacheUse::Serving) only for
+    /// foreground queries.
+    pub cache_use: super::ReadCacheUse,
 }
 
 #[derive(Debug)]
@@ -70,7 +73,7 @@ impl RelationalState {
                         task,
                         hydration_fields: Some(request.fields),
                         allocations: Some(&context),
-                        cache_use: super::row_page::ReadCacheUse::Serving,
+                        cache_use: request.cache_use,
                     })
                     .map_err(HawDBError::from_storage_error)?;
                 let resolve = report.source == RelationalRowPageSnapshotRowSource::Live

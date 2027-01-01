@@ -60,7 +60,7 @@ pub use delta::{
     DEFAULT_RELATIONAL_ROW_DELTA_RUNS, DEFAULT_RELATIONAL_ROW_DELTA_RUN_BYTES,
     RELATIONAL_ROW_DELTA_MANIFEST_FILE,
 };
-pub(crate) use demand::ReadCacheUse;
+pub use demand::ReadCacheUse;
 pub use demand::{
     RelationalRowPageCumulativeReadRemaining, RelationalRowPageCumulativeReadReport,
     RelationalRowPageDemandReadError, RelationalRowPageDemandReadLimits,
@@ -601,6 +601,11 @@ impl VerifiedRowPage {
             bytes: VerifiedRowPageBytes::Checkpoint(bytes),
             metadata,
         }
+    }
+
+    /// The page's verified encoding, without any trailing read-buffer space.
+    pub(crate) fn encoded_bytes(&self) -> &[u8] {
+        &self.bytes[..self.metadata.encoded_len]
     }
 
     pub(crate) fn view(&self) -> RelationalRowPageView<'_> {
