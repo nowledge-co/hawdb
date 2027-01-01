@@ -13,6 +13,7 @@ Verifies the executor and streaming predicate hot-path optimizations for `#2208`
 - `AggregateExec` partial aggregation updates fixed-size (`COUNT`/`SUM`/`AVG`) states in place with a single hash lookup and reuses scratch state vectors for variable-size (`MIN`/`MAX`) aggregates.
 - `DistinctExec` probes duplicates by borrowed binding reference without cloning keys on duplicates while preserving producer order.
 - `PreparedPredicate` (`PropertyIn`/`IdIn`/`ExpressionIn` hash sets for `> 8` elements, ASCII fast path + Unicode fallback in `PropertyListContainsLower`, pre-resolved catalog IDs in `RelationshipExists`) and relational `ConstInSet` charge compiled sets to the query memory ledger before allocation (declining to the linear path when admission is unavailable or refused) while preserving exact three-valued `NULL` semantics.
+- `undirected_one_hop_expand_count_and_exists_skip_relationship_record_decoding` (`#2341`): verifies that anonymous undirected 1-hop `AdjacencyExpandExec`, ungrouped 1-hop `AggregateExec(count)` (single-label zero-node-read and multi-label projected-label paths), and `adjacency_exists_with_memory` decode zero `RelRecord`s (`relationship_copies == 0`), preserve undirected self-loop deduplication, and record pipeline metrics exactly once via the measured emitter (1 intermediate row on zero-input/unregistered-rel-type count and 0 rows when oversized output is rejected by batch budget admission).
 
 ## Scope
 

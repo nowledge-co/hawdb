@@ -1391,6 +1391,19 @@ impl MatchRuntime<'_> {
                     if !self.node_matches(pattern, &node) {
                         return Ok(ScanControl::Continue);
                     }
+                    if index == 0
+                        && let Some((property, [a, b])) = self.endpoint_keys
+                    {
+                        match node.properties.get(property) {
+                            Some(Value::Int(value)) if *value != a && *value != b => {
+                                return Ok(ScanControl::Continue);
+                            }
+                            None | Some(Value::Null) => {
+                                return Ok(ScanControl::Continue);
+                            }
+                            _ => {}
+                        }
+                    }
                     self.visit_bound(
                         BoundNodeStep {
                             index,

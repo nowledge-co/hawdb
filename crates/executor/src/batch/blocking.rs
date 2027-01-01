@@ -293,6 +293,11 @@ pub(super) fn stream_aggregate_batches(
     execution_limit: ExecutionLimit,
     emit: &mut dyn FnMut(BindingBatch) -> Result<BatchControl>,
 ) -> Result<BatchControl> {
+    if let Some(result) =
+        try_stream_one_hop_expand_count_batches(&spec, context, execution_limit, emit)
+    {
+        return result;
+    }
     let mut source = RecursiveBindingBatchSource { context };
     if crate::plan_analysis::active_is_ordered_aggregate(spec.plan) {
         return executor_blocking::stream_ordered_grouped_aggregate_batches(
@@ -315,6 +320,166 @@ pub(super) fn stream_aggregate_batches(
         execution_limit,
         emit,
     )
+}
+
+/// Streams ungrouped `count(*)` / `count(target)` / `count(rel)` directly over
+/// an anonymous-payload one-hop `AdjacencyExpandExec` without decoding
+/// relationship records or allocating intermediate bindings (#2341).
+fn try_stream_one_hop_expand_count_batches(
+    spec: &AggregateBatchSpec<'_>,
+    context: BatchReadContext<'_>,
+    execution_limit: ExecutionLimit,
+    emit: &mut dyn FnMut(BindingBatch) -> Result<BatchControl>,
+) -> Option<Result<BatchControl>> {
+    if !spec.group_keys.is_empty() || context.observer.seed_graph_scoring_input().is_some() {
+        return None;
+    }
+    let [item] = spec.items else {
+        return None;
+    };
+    if item.function != hawdb_plan_cypher::AggregateFunction::Count || item.distinct {
+        return None;
+    }
+    let PhysicalPlan::AdjacencyExpandExec {
+        source_variable,
+        source_label,
+        rel_variable,
+        rel_type,
+        rel_properties,
+        direction,
+        target_variable,
+        target_label,
+        min_hops: 1,
+        max_hops: 1,
+        optional: false,
+        graph_budget: None,
+        input: source_plan,
+    } = spec.input
+    else {
+        return None;
+    };
+    if rel_type.is_empty() || !rel_properties.is_empty() {
+        return None;
+    }
+    let counts_match = match &item.target {
+        hawdb_plan_cypher::AggregateTarget::All => true,
+        hawdb_plan_cypher::AggregateTarget::Variable(variable) => {
+            variable == target_variable || rel_variable.as_deref() == Some(variable.as_str())
+        }
+        _ => false,
+    };
+    if !counts_match {
+        return None;
+    }
+
+    Some((|| -> Result<BatchControl> {
+        runtime_checkpoint(context.task_context)?;
+        if execution_limit.output_rows == Some(0) {
+            return Ok(BatchControl::Stop);
+        }
+        let rel_type_id = context.catalog.rel_type_id(rel_type);
+        let target_label_ids =
+            crate::predicate::label_ids_for_pattern(context.catalog, target_label);
+        let source_label_ids =
+            crate::predicate::label_ids_for_pattern(context.catalog, source_label);
+        let mut count = 0u64;
+
+        if let Some(rel_type_id) = rel_type_id
+            && !target_label_ids.as_ref().is_some_and(Vec::is_empty)
+            && !source_label_ids.as_ref().is_some_and(Vec::is_empty)
+        {
+            let total_nodes = context.store.node_count_for_label(None);
+            let all_nodes_have_target_label = match target_label_ids.as_deref() {
+                None => true,
+                Some(ids) => ids.iter().any(|&label_id| {
+                    context.store.node_count_for_label(Some(label_id)) == total_nodes
+                }),
+            };
+            let source_account = context
+                .kernel_context()
+                .source_account("AggregateExec one-hop adjacency count");
+            let memory = crate::store::AdjacencyReadMemory {
+                budget_bytes: source_account.budget_bytes().get(),
+                account: Some(&source_account),
+            };
+            let empty_props = std::collections::BTreeSet::new();
+            execute_binding_batches(
+                source_plan,
+                context,
+                ExecutionLimit::unlimited(),
+                &mut |batch| {
+                    runtime_checkpoint(context.task_context)?;
+                    for binding in batch {
+                        runtime_checkpoint(context.task_context)?;
+                        if binding.values.get(source_variable) == Some(&Value::Null)
+                            || binding.values.get(target_variable) == Some(&Value::Null)
+                            || rel_variable
+                                .as_deref()
+                                .is_some_and(|name| binding.values.get(name) == Some(&Value::Null))
+                        {
+                            continue;
+                        }
+                        let source = binding.nodes.get(source_variable).ok_or_else(|| {
+                            HawDBError::Execution(format!(
+                                "missing variable '{source_variable}' during expand"
+                            ))
+                        })?;
+                        if !crate::predicate::node_matches_label_pattern(
+                            source,
+                            source_label_ids.as_deref(),
+                        ) {
+                            continue;
+                        }
+                        let bound_target_id =
+                            binding.nodes.get(target_variable).map(|node| node.id);
+                        let bound_rel_id = rel_variable
+                            .as_deref()
+                            .and_then(|name| binding.relationships.get(name))
+                            .map(|relationship| relationship.id);
+                        crate::traversal::visit_one_hop_adjacency_entries(
+                            context.store,
+                            source.id,
+                            Some(rel_type_id),
+                            *direction,
+                            memory,
+                            context.task_context,
+                            &mut |rel_id, neighbor_id| {
+                                if bound_rel_id.is_some_and(|id| id != rel_id)
+                                    || bound_target_id.is_some_and(|id| id != neighbor_id)
+                                {
+                                    return Ok(ScanControl::Continue);
+                                }
+                                if all_nodes_have_target_label
+                                    || crate::traversal::projected_node_with_lease(
+                                        context.store,
+                                        neighbor_id,
+                                        target_label_ids.as_deref(),
+                                        &empty_props,
+                                        &mut |bytes| {
+                                            memory.admit_node_lease(bytes, 0, context.task_context)
+                                        },
+                                        context.task_context,
+                                    )?
+                                    .is_some()
+                                {
+                                    count = count.saturating_add(1);
+                                }
+                                Ok(ScanControl::Continue)
+                            },
+                        )?;
+                    }
+                    Ok(BatchControl::Continue)
+                },
+            )?;
+        }
+
+        let count_i64 = i64::try_from(count)
+            .map_err(|_| HawDBError::Execution("aggregate count exceeds i64 range".to_string()))?;
+        let mut values = BTreeMap::new();
+        values.insert(item.name.clone(), Value::Int(count_i64));
+        let binding = Binding::values(values);
+        emit(vec![binding])
+    })())
 }
 
 pub(super) fn stream_cartesian_product_batches(

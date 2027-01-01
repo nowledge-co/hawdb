@@ -51,7 +51,6 @@ use hawdb_plan_cypher::{
     ProjectionExpression,
 };
 use hawdb_storage_contracts::{
-    adjacency::AdjacencyDirection,
     mutation::PropertyFilter,
     scan::{
         RangeBound, ScanPredicate, ScanPruningReport, ScanPruningStrategy, ScanPruningTargetKind,
@@ -368,11 +367,6 @@ pub(crate) fn stream_expand_binding_admitted_cached(
         || spec.rel_variable.is_some()
         || !spec.rel_properties.is_empty()
         || filters.relationship_scan_filter.is_some()
-        // Directed anonymous one-hop matches need only neighbor and edge IDs.
-        // Share the batch's projected target cache for incoming edges too.
-        || (spec.direction == RelationshipDirection::Undirected
-            && spec.min_hops == 1
-            && spec.max_hops == 1)
     {
         crate::traversal::visit_one_hop_relationships_projected(
             store,
@@ -801,50 +795,22 @@ pub(crate) fn adjacency_exists_with_memory(
 ) -> Result<bool> {
     runtime_checkpoint(task_context)?;
     let mut found = false;
-    let mut visit_direction = |adjacency_direction: AdjacencyDirection| {
-        let mut visit = |input: hawdb_storage_contracts::read_view::AdmittedRelationshipRecord| {
-            let (relationship, _allocation) = input.into_parts();
-            runtime_checkpoint(task_context)?;
-            let matches = match adjacency_direction {
-                AdjacencyDirection::Outgoing => {
-                    relationship.source == source && relationship.target == target
-                }
-                AdjacencyDirection::Incoming => {
-                    relationship.target == source && relationship.source == target
-                }
-            };
-            if matches {
+    crate::traversal::visit_one_hop_adjacency_entries(
+        store,
+        source,
+        Some(rel_type_id),
+        direction,
+        memory,
+        task_context,
+        &mut |_relationship_id, neighbor_id| {
+            if neighbor_id == target {
                 found = true;
                 Ok(ScanControl::Stop)
             } else {
                 Ok(ScanControl::Continue)
             }
-        };
-        store.visit_ordered_adjacent_relationships_with_allocation(
-            source,
-            Some(rel_type_id),
-            adjacency_direction,
-            memory,
-            &mut hawdb_storage_contracts::read_view::ControlledGraphReadAllocator::new(
-                &mut |bytes| memory.admit_node(bytes, 0, task_context).map(Some),
-                task_context,
-            ),
-            &mut visit,
-        )
-    };
-    match direction {
-        RelationshipDirection::Outgoing => {
-            visit_direction(AdjacencyDirection::Outgoing)?;
-        }
-        RelationshipDirection::Incoming => {
-            visit_direction(AdjacencyDirection::Incoming)?;
-        }
-        RelationshipDirection::Undirected => {
-            if visit_direction(AdjacencyDirection::Outgoing)? == ScanControl::Continue {
-                visit_direction(AdjacencyDirection::Incoming)?;
-            }
-        }
-    }
+        },
+    )?;
     Ok(found)
 }
 

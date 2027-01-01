@@ -349,12 +349,11 @@ pub(super) fn evaluate<'a>(
     // (#1607). Seed values that are NULL or not nodes cannot equal the node.
     let mut _seeds = account.reserve(0)?;
     let mut endpoint_keys = None;
+    let mut hoisted_endpoint_filter: Option<(&str, &str, &str, [i64; 2])> = None;
     if pattern.seeds.is_none()
         && let Some(GraphMatchStep::Node(first)) = pattern.program.steps.first()
         && let Some(predicate) = pattern.predicate.as_ref()
-        && let Some((property, keys)) = endpoint_pair(predicate, &first.variable)
-        && let Some(label) = scope.catalog.label_id(&first.label)
-        && scope.catalog.has_scalar_property_index(label, property)
+        && let Some((second_var, property, keys)) = endpoint_pair(predicate, &first.variable)
     {
         // Invalid relationship values only raise errors if WHERE actually
         // runs. Never catch execution errors here: work limits, cancellation
@@ -401,6 +400,7 @@ pub(super) fn evaluate<'a>(
             && let Some(b) = read(keys[1])?
         {
             endpoint_keys = Some((property, [a, b]));
+            hoisted_endpoint_filter = Some((first.variable.as_str(), second_var, property, [a, b]));
         }
     }
     let runs = match &pattern.seeds {
@@ -521,17 +521,37 @@ pub(super) fn evaluate<'a>(
                             )
                         };
                         if let Some(predicate) = &pattern.predicate {
-                            match evaluate(predicate)?.as_ref() {
-                                Value::Bool(true) => {}
-                                Value::Bool(false) | Value::Null => {
-                                    return Ok(ScanControl::Continue)
-                                }
-                                value => {
-                                    return Err(HawDBError::Execution(format!(
-                                        "pattern WHERE requires a boolean value, got {:?}",
-                                        description(value, Some(account))
-                                    )))
-                                }
+                            let fast_decision = hoisted_endpoint_filter.and_then(
+                                |(first_var, second_var, property, [a, b])| {
+                                    let first_node = matched.nodes.get(first_var)?;
+                                    let second_node = matched.nodes.get(second_var)?;
+                                    let first_val = first_node.properties.get(property);
+                                    let second_val = second_node.properties.get(property);
+                                    match (first_val, second_val) {
+                                        (Some(Value::Int(xv)), Some(Value::Int(yv))) => {
+                                            Some((*xv == a && *yv == b) || (*xv == b && *yv == a))
+                                        }
+                                        (None | Some(Value::Null), _)
+                                        | (_, None | Some(Value::Null)) => Some(false),
+                                        _ => None,
+                                    }
+                                },
+                            );
+                            match fast_decision {
+                                Some(true) => {}
+                                Some(false) => return Ok(ScanControl::Continue),
+                                None => match evaluate(predicate)?.as_ref() {
+                                    Value::Bool(true) => {}
+                                    Value::Bool(false) | Value::Null => {
+                                        return Ok(ScanControl::Continue)
+                                    }
+                                    value => {
+                                        return Err(HawDBError::Execution(format!(
+                                            "pattern WHERE requires a boolean value, got {:?}",
+                                            description(value, Some(account))
+                                        )))
+                                    }
+                                },
                             }
                         }
                         match (&pattern.projection, output.as_mut()) {
@@ -940,7 +960,7 @@ pub(super) enum EndpointMode {
 fn endpoint_pair<'a>(
     predicate: &'a ProjectionExpression,
     first: &str,
-) -> Option<(&'a str, [&'a ProjectionExpression; 2])> {
+) -> Option<(&'a str, &'a str, [&'a ProjectionExpression; 2])> {
     use ProjectionExpression as E;
     fn arm(e: &E) -> Option<(&str, &str, &E, &str, &E)> {
         let E::Binary {
@@ -989,7 +1009,7 @@ fn endpoint_pair<'a>(
         return None;
     };
     let (a, key, x, b, y) = arm(left)?;
-    (first == a && arm(right)? == (a, key, y, b, x)).then_some((key, [x, y]))
+    (first == a && arm(right)? == (a, key, y, b, x)).then_some((b, key, [x, y]))
 }
 
 #[cfg(test)]
