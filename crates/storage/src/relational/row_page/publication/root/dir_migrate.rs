@@ -159,6 +159,9 @@ impl RowPageDirMigrator {
         if !ensure_real_directory(&dir)? {
             return Ok(());
         }
+        // A committed compaction is still under its temporary name: removing
+        // the state first would leave a file nothing can account for.
+        recover_compaction(data_dir, &dir)?;
         if remove_if_empty(data_dir, &dir)? {
             return Ok(());
         }
@@ -233,7 +236,6 @@ impl RowPageDirMigrator {
             }));
         }
 
-        recover_compaction(data_dir, &migrate_dir)?;
         if !dir_has_only_owned_names(&migrate_dir)? {
             return Err(RelationalRowPagePublicationError::Admission(
                 "row-dir migration directory contains unexpected entries; refusing to modify"
@@ -640,6 +642,8 @@ fn reclaim_interrupted_discard(
     if !ensure_real_directory(dir)? || remove_if_empty(data_dir, dir)? {
         return Ok(());
     }
+    // First, or a compaction stopped before its rename reads as a discard.
+    recover_compaction(data_dir, dir)?;
     let blocks_missing = matches!(
         fs::symlink_metadata(dir.join(BLOCKS_FILE_NAME)),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound
@@ -1019,35 +1023,52 @@ fn compact_if_wasteful(
     Ok(next)
 }
 
-/// Settles a compaction that stopped before its rename. The new file replaces
-/// the old one if `state.bin` already names it. Otherwise it was never
-/// committed and is moved, unread and unchanged, beside the staging area.
+/// Settles a compaction that stopped before its rename. If `state.bin` already
+/// names the new file it takes the old name, and whatever holds that name is
+/// first moved beside the staging area: the state no longer says whether it is
+/// ours. Otherwise the new file was never committed and is the one moved.
 fn recover_compaction(
     data_dir: &Path,
     migrate_dir: &Path,
 ) -> Result<(), RelationalRowPagePublicationError> {
     let next_path = migrate_dir.join(NEXT_BLOCKS_FILE_NAME);
-    match fs::symlink_metadata(&next_path) {
-        Ok(_) => {}
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
-        Err(error) => return Err(durability("inspect compacted row-dir blocks file")(error)),
-    }
-    if !dir_has_only_owned_names(migrate_dir)? {
+    if !path_exists(&next_path)? || !dir_has_only_owned_names(migrate_dir)? {
         return Ok(());
     }
     let Some(state) = load_state(migrate_dir) else {
         return Ok(());
     };
-    if open_and_verify_blocks_file(&next_path, &state, false).is_ok() {
-        return durable_replace_file(&next_path, &migrate_dir.join(BLOCKS_FILE_NAME)).map_err(
-            durability("install compacted row-dir migration blocks file"),
-        );
+    match open_and_verify_blocks_file(&next_path, &state, false) {
+        Ok(file) => drop(file),
+        Err(RelationalRowPagePublicationError::Admission(_)) => {
+            return set_aside(data_dir, &next_path);
+        }
+        // Not knowing whether it is committed, leave it for the next open.
+        Err(error) => return Err(error),
     }
+    let blocks_path = migrate_dir.join(BLOCKS_FILE_NAME);
+    if path_exists(&blocks_path)? {
+        set_aside(data_dir, &blocks_path)?;
+    }
+    durable_replace_file(&next_path, &blocks_path).map_err(durability(
+        "install compacted row-dir migration blocks file",
+    ))
+}
+
+fn path_exists(path: &Path) -> Result<bool, RelationalRowPagePublicationError> {
+    match fs::symlink_metadata(path) {
+        Ok(_) => Ok(true),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(error) => Err(durability("inspect row-dir migration file")(error)),
+    }
+}
+
+/// Moves `path`, unread and unchanged, to a new name beside the staging area.
+fn set_aside(data_dir: &Path, path: &Path) -> Result<(), RelationalRowPagePublicationError> {
     let (aside, placeholder) = create_scratch(data_dir, "orphan", create_new_regular_nofollow)
         .map_err(durability("reserve row-dir migration orphan name"))?;
     drop(placeholder);
-    durable_replace_file(&next_path, &aside)
-        .map_err(durability("set aside uncommitted row-dir blocks file"))
+    durable_replace_file(path, &aside).map_err(durability("set aside row-dir migration file"))
 }
 
 /// Bytes of the blocks reachable from the staged roots and levels. Only

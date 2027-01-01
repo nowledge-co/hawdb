@@ -343,33 +343,94 @@ fn chunked_dir_rebase_stages_only_the_table_with_a_corrupt_block_again() {
     store.cut_over_and_compare(&["alpha", "beta"]);
 }
 
-#[test]
-fn chunked_dir_compaction_resumes_on_either_side_of_its_commit() {
-    let mut store = Store::new("compaction-crash", &["alpha"]);
-    store.finish();
+/// Where a stop can leave the staging area of a finished migration, and the
+/// file it must keep beside that area.
+const STOPS: [(&str, Option<&[u8]>); 5] = [
+    ("before-commit", Some(b"half-written")),
+    ("after-commit", Some(b"")),
+    ("after-commit-replaced", Some(b"someone else's file")),
+    ("set-aside", None),
+    ("renamed", None),
+];
+
+/// Arranges `stop` and returns the content that must survive it.
+fn stop_compaction(store: &Store, stop: &str, kept: Option<&[u8]>) -> Option<Vec<u8>> {
     let staging = store.directory.join(ROW_DIR_MIGRATE_DIR);
     let (blocks, next_blocks) = (staging.join("blocks.dir"), staging.join("blocks.next"));
+    let mut kept = kept.map(<[u8]>::to_vec);
+    match stop {
+        "before-commit" => fs::write(&next_blocks, kept.as_ref().unwrap()).unwrap(),
+        // From the commit on, the state names the file not yet renamed.
+        "after-commit" => {
+            fs::rename(&blocks, &next_blocks).unwrap();
+            fs::copy(&next_blocks, &blocks).unwrap();
+            kept = Some(fs::read(&blocks).unwrap());
+        }
+        "after-commit-replaced" => {
+            fs::rename(&blocks, &next_blocks).unwrap();
+            fs::write(&blocks, kept.as_ref().unwrap()).unwrap();
+        }
+        "set-aside" => fs::rename(&blocks, &next_blocks).unwrap(),
+        "renamed" => {}
+        _ => unreachable!(),
+    }
+    kept
+}
 
-    // Stopped before the commit: the state still names the old file.
-    fs::write(&next_blocks, b"half-written").unwrap();
-    assert_eq!(store.finish(), 1);
-    assert!(!next_blocks.exists());
-    let orphans: Vec<_> = fs::read_dir(&store.directory)
+fn orphans(store: &Store) -> Vec<Vec<u8>> {
+    fs::read_dir(&store.directory)
         .unwrap()
         .map(|entry| entry.unwrap().path())
         .filter(|path| path.to_string_lossy().contains("-orphan-"))
-        .collect();
-    assert_eq!(orphans.len(), 1);
-    assert_eq!(fs::read(&orphans[0]).unwrap(), b"half-written");
+        .map(|path| fs::read(path).unwrap())
+        .collect()
+}
 
-    // Stopped after the commit: the state names the file not yet renamed.
-    fs::rename(&blocks, &next_blocks).unwrap();
-    fs::write(&blocks, b"the file being replaced").unwrap();
-    assert_eq!(store.finish(), 1);
-    assert!(!next_blocks.exists());
+fn reopen_twice_and_compare(mut store: Store) {
+    drop(store.open());
+    drop(store.open());
+    store.finish();
     store.change("alpha", &[(7, 70, 75)], &[]);
     store.finish();
     store.cut_over_and_compare(&["alpha"]);
+}
+
+#[test]
+fn chunked_dir_compaction_resumes_after_a_stop_at_every_step() {
+    for (stop, kept) in STOPS {
+        let store = Store::new(&format!("compaction-{stop}"), &["alpha"]);
+        store.finish();
+        let kept = stop_compaction(&store, stop, kept);
+        drop(store.open());
+        assert_eq!(store.finish(), 1, "{stop} lost staged work");
+        assert_eq!(orphans(&store), Vec::from_iter(kept), "{stop}");
+        reopen_twice_and_compare(store);
+    }
+}
+
+#[test]
+fn chunked_dir_discard_settles_a_stopped_compaction_and_resumes() {
+    for (stop, kept) in STOPS {
+        let store = Store::new(&format!("discard-{stop}"), &["alpha"]);
+        store.finish();
+        let kept = stop_compaction(&store, stop, kept);
+        RowPageDirMigrator::discard(&store.directory).expect(stop);
+        assert!(
+            !store.directory.join(ROW_DIR_MIGRATE_DIR).exists(),
+            "{stop}"
+        );
+        assert_eq!(orphans(&store), Vec::from_iter(kept), "{stop}");
+        reopen_twice_and_compare(store);
+    }
+    // A discard stopped after each of its own removals.
+    for removed in [&["blocks.dir"][..], &["blocks.dir", "state.bin"][..]] {
+        let store = Store::new(&format!("discard-removed-{}", removed.len()), &["alpha"]);
+        store.finish();
+        for name in removed {
+            fs::remove_file(store.directory.join(ROW_DIR_MIGRATE_DIR).join(name)).unwrap();
+        }
+        reopen_twice_and_compare(store);
+    }
 }
 
 #[test]

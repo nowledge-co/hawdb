@@ -79,7 +79,8 @@ Protects B1 Phase 3B (`hawdb#3081`):
   the staged boundary; migration finishes with a checkpoint after every step;
   unreachable staged blocks stay bounded; rebasing is cancellable, needs no
   previous generation, and stages only a table with a corrupt block again.
-  A compaction interrupted on either side of its commit resumes, and a table
+  A compaction or discard stopped after any of its steps resumes, keeping any
+  file it cannot account for, and a table
   dropped and recreated with the same name, key range and row count reuses no
   staged block. Each case compares the chunked directory with the legacy root it replaces.
 - **Rows under a moving base**:
