@@ -117,10 +117,16 @@ fn build_delta(
         "incremental vector source",
         options.memory_bytes,
     );
-    let _metadata = account.reserve(add(
+    let metadata_bytes = add(
         options.source.metadata_bytes.get(),
         hawdb_core::vector_index::MAX_VECTOR_INDEX_DESCRIPTOR_BYTES * 4,
-    )?)?;
+    )?;
+    let _metadata = build_memory(
+        account.reserve(metadata_bytes),
+        metadata_bytes,
+        &account,
+        options,
+    )?;
     let field = VectorIndexField::from_target(previous.target());
     let binding = source.resolve_vector_index(
         previous.name(),
@@ -131,6 +137,7 @@ fn build_delta(
     if &binding != previous {
         return Err(invalid("canonical vector schema changed; rebuild required").into());
     }
+    let hydration_bytes = bound_hydration_memory(source, &binding, options)?;
     let (statement, _statement_memory) = source_statement(source, &binding, &account)?;
     index.bind_vector_index(binding.clone())?;
     let mut cursor = source
@@ -138,7 +145,10 @@ fn build_delta(
         .capture_projection_feed(base_epoch, options.feed)?;
     let mut candidates = BTreeMap::<String, bool>::new();
     let mut candidate_memory = account.reserve(0)?;
-    let mut documents = account.reserve(0)?;
+    let mut documents = DocumentMemory {
+        lease: account.reserve(0)?,
+        account: &account,
+    };
     let mut upserts = 0;
     let row_bytes = add(
         options
@@ -180,7 +190,7 @@ fn build_delta(
             if !applicable {
                 return Ok(());
             }
-            let _row = account.reserve(row_bytes)?;
+            let _row = build_memory(account.reserve(row_bytes), row_bytes, &account, options)?;
             let id = match (binding.target(), item) {
                 (
                     VectorIndexTarget::NodeProperty { .. },
@@ -211,7 +221,16 @@ fn build_delta(
                 }
                 .into());
             }
-            candidate_memory.grow(add(2048, id.len().checked_mul(3).ok_or_else(overflow)?)?)?;
+            let candidate_bytes = add(2048, id.len().checked_mul(3).ok_or_else(overflow)?)?;
+            build_memory(
+                candidate_memory.grow(candidate_bytes),
+                candidate_bytes,
+                &account,
+                options,
+            )?;
+            if let Some(required) = hydration_bytes {
+                require_hydration_memory(required, &account, options)?;
+            }
             let task = options
                 .task
                 .clone()

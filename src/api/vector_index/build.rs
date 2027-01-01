@@ -207,10 +207,16 @@ fn build_source(
         "vector index source",
         options.memory_bytes,
     );
-    let _metadata = account.reserve(add(
+    let metadata_bytes = add(
         options.source.metadata_bytes.get(),
         hawdb_core::vector_index::MAX_VECTOR_INDEX_DESCRIPTOR_BYTES * 2,
-    )?)?;
+    )?;
+    let _metadata = build_memory(
+        account.reserve(metadata_bytes),
+        metadata_bytes,
+        &account,
+        options,
+    )?;
     let binding = source.resolve_vector_index(name, field, options.distance, options.backend)?;
     if let Some(previous) = previous
         && (binding.target() != previous.target()
@@ -222,9 +228,13 @@ fn build_source(
             invalid("rebuild cannot change the target identity, dimension or algorithm").into(),
         );
     }
+    let hydration_bytes = bound_hydration_memory(source, &binding, options)?;
     let (statement, _statement_memory) = source_statement(source, &binding, &account)?;
     index.bind_vector_index(binding.clone())?;
-    let mut documents = account.reserve(0)?;
+    let mut documents = DocumentMemory {
+        lease: account.reserve(0)?,
+        account: &account,
+    };
     let mut count = 0usize;
     // Field completeness excludes unrelated schema and data domains.
     let (labels, tables) = match binding.target() {
@@ -276,7 +286,11 @@ fn build_source(
             if !applicable {
                 return Ok(());
             }
-            let _row_memory = account.reserve(row_bytes)?;
+            let _row_memory =
+                build_memory(account.reserve(row_bytes), row_bytes, &account, options)?;
+            if let Some(required) = hydration_bytes {
+                require_hydration_memory(required, &account, options)?;
+            }
             let task = options
                 .task
                 .clone()
@@ -359,13 +373,19 @@ fn build_source(
     Ok(())
 }
 
+/// Retained document charges and the account that bounds them.
+struct DocumentMemory<'a> {
+    lease: QueryMemoryLease,
+    account: &'a QueryMemoryAccount,
+}
+
 fn append(
     index: &mut SearchIndex,
     value: Option<&Value>,
     id: &str,
     binding: &VectorIndexDescriptor,
     options: &VectorIndexBuildOptions,
-    memory: &mut QueryMemoryLease,
+    memory: &mut DocumentMemory<'_>,
     count: &mut usize,
 ) -> Result<()> {
     let vector = match value {
@@ -398,7 +418,8 @@ fn append(
         .into());
     }
     // Conservative B-tree node/split allowance plus actual retained payloads.
-    memory.grow(add(2048, add(id.len(), vector.encoded().len())?)?)?;
+    let bytes = add(2048, add(id.len(), vector.encoded().len())?)?;
+    build_memory(memory.lease.grow(bytes), bytes, memory.account, options)?;
     let embedding = vector.as_ref().coordinates().collect();
     index.upsert(SearchDocument {
         id: id.into(),
@@ -476,6 +497,78 @@ fn source_statement(
         return Err(overflow());
     }
     Ok((statement, memory))
+}
+
+/// Relational hydration reads one row by primary key. Bound its batch ceiling by
+/// the row payload limit, otherwise admission asks the build budget for the
+/// general query ceiling on every row. Returns the bytes admission will require.
+/// Graph node queries have no such up-front admission, so they are left alone.
+fn bound_hydration_memory(
+    source: &mut DatabaseReadTransaction,
+    binding: &VectorIndexDescriptor,
+    options: &VectorIndexBuildOptions,
+) -> Result<Option<usize>> {
+    if !matches!(binding.target(), VectorIndexTarget::Relational { .. }) {
+        return Ok(None);
+    }
+    let bytes = add(
+        options
+            .max_row_payload_bytes
+            .get()
+            .checked_mul(2)
+            .ok_or_else(overflow)?,
+        64 << 10,
+    )?;
+    let batch = &mut source.config.execution_memory.batch_payload_bytes;
+    *batch = (*batch).min(NonZeroUsize::new(bytes).ok_or_else(overflow)?);
+    Ok(Some(batch.get()))
+}
+
+/// Report exhaustion of the build budget by the option that raises it.
+fn build_memory<T>(
+    result: Result<T>,
+    requested: usize,
+    account: &QueryMemoryAccount,
+    options: &VectorIndexBuildOptions,
+) -> Result<T> {
+    result.map_err(|error| match error {
+        HawDBError::ResourceBudgetExceeded(_) => {
+            build_memory_exhausted(requested, account, options)
+        }
+        other => other,
+    })
+}
+
+fn require_hydration_memory(
+    required: usize,
+    account: &QueryMemoryAccount,
+    options: &VectorIndexBuildOptions,
+) -> Result<()> {
+    if account.available_bytes() < required {
+        return Err(build_memory_exhausted(required, account, options));
+    }
+    Ok(())
+}
+
+fn build_memory_exhausted(
+    requested: usize,
+    account: &QueryMemoryAccount,
+    options: &VectorIndexBuildOptions,
+) -> HawDBError {
+    let budget = options.memory_bytes.get();
+    hawdb_core::ResourceBudgetError {
+        resource: hawdb_core::ResourceBudgetKind::MemoryBytes,
+        scope: hawdb_core::ResourceBudgetScope::Operator,
+        owner: "vector index build".into(),
+        memory_class: None,
+        requested: requested as u64,
+        used: budget.saturating_sub(account.available_bytes()) as u64,
+        budget: budget as u64,
+        budget_option: hawdb_core::ResourceBudgetOption::VectorIndexBuildOptionsMemoryBytes,
+        message: "build memory is exhausted; raise VectorIndexBuildOptions.memory_bytes".into(),
+        retryable: false,
+    }
+    .into()
 }
 
 fn sql_name(name: &str) -> String {

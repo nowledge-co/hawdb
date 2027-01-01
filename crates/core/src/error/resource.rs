@@ -174,6 +174,7 @@ pub enum ResourceBudgetOption {
     SearchOutOfCoreGenerationBuildOptionsMaxVectorSegmentBytes,
     SearchOutOfCoreGenerationBuildOptionsRabitqBuildMemoryBytes,
     VectorIndexBuildOptionsMaxDocuments,
+    VectorIndexBuildOptionsMemoryBytes,
     VectorIndexBuildOptionsSourceKeyBytes,
     VectorIndexLanguageBudgetIndexResultBytes,
     VectorIndexLanguageBudgetIndexWorkingBytes,
@@ -263,6 +264,7 @@ impl ResourceBudgetOption {
         Self::SearchOutOfCoreGenerationBuildOptionsMaxVectorSegmentBytes,
         Self::SearchOutOfCoreGenerationBuildOptionsRabitqBuildMemoryBytes,
         Self::VectorIndexBuildOptionsMaxDocuments,
+        Self::VectorIndexBuildOptionsMemoryBytes,
         Self::VectorIndexBuildOptionsSourceKeyBytes,
         Self::VectorIndexLanguageBudgetIndexResultBytes,
         Self::VectorIndexLanguageBudgetIndexWorkingBytes,
@@ -442,6 +444,7 @@ impl ResourceBudgetOption {
                 "SearchOutOfCoreGenerationBuildOptions.rabitq_build_memory_bytes"
             }
             Self::VectorIndexBuildOptionsMaxDocuments => "VectorIndexBuildOptions.max_documents",
+            Self::VectorIndexBuildOptionsMemoryBytes => "VectorIndexBuildOptions.memory_bytes",
             Self::VectorIndexBuildOptionsSourceKeyBytes => {
                 "VectorIndexBuildOptions.source.key_bytes"
             }
