@@ -1280,7 +1280,57 @@ struct EncodedRowDeltaRunEntry {
     _memory: crate::background::CheckpointAllocationOwner,
 }
 
+// Descriptor and payload streams advance independently. Keep scratch local
+// to one scan, never sharing unverified bytes across snapshots or lookups.
+#[derive(Default)]
+struct RunWindow {
+    start: u64,
+    bytes: Vec<u8>,
+}
+
+impl RunWindow {
+    fn read(
+        &mut self,
+        file: &impl crate::io::PositionedReadFile,
+        mut offset: u64,
+        mut dst: &mut [u8],
+        end: u64,
+    ) -> std::io::Result<()> {
+        const BLOCK: usize = 8192;
+        // A preceding key can prefetch the start of even a large row.
+        // Consume those bytes before issuing a direct read for the suffix.
+        let direct = dst.len() >= BLOCK;
+        while !dst.is_empty() {
+            let index = offset.wrapping_sub(self.start);
+            if index >= self.bytes.len() as u64 {
+                if offset >= end {
+                    return Err(std::io::ErrorKind::UnexpectedEof.into());
+                }
+                if direct {
+                    return read_exact_at(file, dst, offset);
+                }
+                let len = (end - offset).min(BLOCK as u64) as usize;
+                self.bytes.resize(len, 0);
+                if let Err(error) = read_exact_at(file, &mut self.bytes, offset) {
+                    self.bytes.clear();
+                    return Err(error);
+                }
+                self.start = offset;
+                continue;
+            }
+            let src = &self.bytes[index as usize..];
+            let take = src.len().min(dst.len());
+            dst[..take].copy_from_slice(&src[..take]);
+            dst = &mut dst[take..];
+            offset += take as u64;
+        }
+        Ok(())
+    }
+}
+
 struct RowDeltaRunCursor<'a> {
+    descriptors: RunWindow,
+    payload: RunWindow,
     context: RowDeltaRunContext<'a>,
     run: &'a RowDeltaRunDescriptor,
     file: RowDeltaRunFileSource,
@@ -1383,6 +1433,8 @@ impl<'a> RowDeltaRunCursor<'a> {
             context,
             run,
             file,
+            descriptors: RunWindow::default(),
+            payload: RunWindow::default(),
             payload_start: 0,
             entry_ordinal: 0,
             expected_payload_offset: 0,
@@ -1534,8 +1586,21 @@ impl<'a> RowDeltaRunCursor<'a> {
         file: &File,
     ) -> Result<EncodedRowDeltaRunEntry, RelationalRowDeltaError> {
         let mut descriptor = [0u8; codec::ENTRY_DESCRIPTOR_BYTES];
-        read_exact_at(file, &mut descriptor, descriptor_offset(entry_ordinal)?)
-            .map_err(durability("read row delta entry descriptor"))?;
+        // Governed checkpoint work retains its admitted allocation path.
+        // Range merges retain one cursor per run even after file eviction.
+        // Never allocate scan windows in those pooled cursors.
+        let buffer = sequential
+            && work.is_none()
+            && self.run.entry_count >= 32
+            && matches!(self.file, RowDeltaRunFileSource::Dedicated(_));
+        let offset = descriptor_offset(entry_ordinal)?;
+        if buffer {
+            self.descriptors
+                .read(file, offset, &mut descriptor, self.payload_start)
+        } else {
+            read_exact_at(file, &mut descriptor, offset)
+        }
+        .map_err(durability("read row delta entry descriptor"))?;
         let decoded = codec::decode_entry_descriptor(&descriptor)?;
         if decoded.table_ordinal as usize >= self.context.tables.len()
             || decoded.last_modified_epoch <= self.context.base.source_commit_epoch
@@ -1597,10 +1662,16 @@ impl<'a> RowDeltaRunCursor<'a> {
             .ok_or_else(|| {
                 RelationalRowDeltaError::Corrupt("row delta row offset overflow".to_string())
             })?;
-        read_exact_at(file, &mut encoded_key, key_offset)
+        let mut read_payload = |bytes: &mut [u8], offset| {
+            if buffer {
+                self.payload.read(file, offset, bytes, self.run.encoded_len)
+            } else {
+                read_exact_at(file, bytes, offset)
+            }
+        };
+        read_payload(&mut encoded_key, key_offset)
             .map_err(durability("read row delta primary key"))?;
-        read_exact_at(file, &mut encoded_row, row_offset)
-            .map_err(durability("read row delta row"))?;
+        read_payload(&mut encoded_row, row_offset).map_err(durability("read row delta row"))?;
         if sequential {
             self.expected_payload_offset = decoded
                 .row_offset
@@ -1866,6 +1937,11 @@ pub(in crate::relational::row_page) struct RelationalRowDeltaRunRangeCursor<'a> 
 }
 
 impl RelationalRowDeltaRunRangeCursor<'_> {
+    #[cfg(test)]
+    pub(super) fn retained_window_bytes(&self) -> usize {
+        self.run.descriptors.bytes.capacity() + self.run.payload.bytes.capacity()
+    }
+
     pub(in crate::relational::row_page) fn file_pool_snapshot(
         &self,
     ) -> Result<RowDeltaRunFilePoolSnapshot, RelationalRowDeltaError> {
@@ -2125,4 +2201,48 @@ fn should_poison(error: &RelationalRowDeltaError) -> bool {
         error,
         RelationalRowDeltaError::Corrupt(_) | RelationalRowDeltaError::Durability(_)
     )
+}
+
+#[test]
+fn sequential_run_window_charges_each_payload_byte_once() {
+    use std::cell::Cell;
+
+    struct CountingFile {
+        data: Vec<u8>,
+        requested: Cell<usize>,
+    }
+
+    impl crate::io::PositionedReadFile for CountingFile {
+        fn read_exact_at(&self, dst: &mut [u8], offset: u64) -> std::io::Result<()> {
+            self.requested.set(self.requested.get() + dst.len());
+            let start = offset as usize;
+            dst.copy_from_slice(&self.data[start..start + dst.len()]);
+            Ok(())
+        }
+    }
+
+    for row_len in [9000, 8192, 8191, 16384] {
+        let pair_len = 16 + row_len;
+        let file = CountingFile {
+            data: (0..32 * pair_len).map(|i| (i % 251) as u8).collect(),
+            requested: Cell::new(0),
+        };
+        let mut window = RunWindow::default();
+        let mut offset = 0;
+        for _ in 0..32 {
+            for len in [16, row_len] {
+                let mut dst = vec![0; len];
+                window
+                    .read(&file, offset as u64, &mut dst, file.data.len() as u64)
+                    .unwrap();
+                assert_eq!(dst, file.data[offset..offset + len]);
+                offset += len;
+            }
+        }
+        assert_eq!(
+            file.requested.get(),
+            file.data.len(),
+            "row length {row_len}"
+        );
+    }
 }
