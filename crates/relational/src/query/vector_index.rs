@@ -1101,8 +1101,12 @@ impl BindingBatchSource<()> for CandidateRows<'_> {
             let mut projected =
                 project_bound_row(&binding, &self.select.projection, self.parameters)?;
             add_relational_order_keys(self.select, &binding, &mut projected)?;
-            if batch.push(ExecutorBinding::values(projected), emit)? == BatchControl::Stop {
-                return Ok(BatchControl::Stop);
+            let mut control = batch.push(ExecutorBinding::values(projected), emit)?;
+            if control == BatchControl::Continue && batch.is_full() {
+                control = batch.emit(emit)?;
+            }
+            if control == BatchControl::Stop {
+                return Ok(control);
             }
         }
         batch.emit(emit)
@@ -1332,5 +1336,121 @@ mod tests {
         assert!(state
             .table_schema("__hawdb_vector_index_search_0")
             .is_none());
+    }
+
+    #[test]
+    fn ranked_candidate_rows_never_exceed_batch_rows_and_preserve_order() {
+        const BATCH: usize = 8;
+        // Empty, exactly one and two batches, one row over, and many partial batches.
+        for count in [0, BATCH, 2 * BATCH, 2 * BATCH + 1, 101] {
+            let mut state = RelationalState::default();
+            let mut statements = vec!["CREATE TABLE docs (id BIGINT PRIMARY KEY)".to_owned()];
+            statements.extend((0..count).map(|id| format!("INSERT INTO docs (id) VALUES ({id})")));
+            for sql in &statements {
+                let transaction =
+                    crate::compile_relational_statement_sql(sql, &[], &state).unwrap();
+                state = state
+                    .stage_transaction(transaction, Default::default(), Default::default())
+                    .unwrap();
+            }
+            let candidates: Vec<_> = (0..count)
+                .map(|id| {
+                    let key = hawdb_storage::relational::RelationalKey(vec![
+                        hawdb_storage::relational::RelationalValue::BigInt(id as i64),
+                    ]);
+                    let encoded =
+                        hawdb_storage::relational::encode_relational_primary_key(&key).unwrap();
+                    (encoded, id as f64 / 1000.0)
+                })
+                .collect();
+            let select = match hawdb_sql::prepare_postgres_sql("SELECT id FROM docs")
+                .unwrap()
+                .statement
+            {
+                hawdb_sql::SqlStatement::Select(select) => select,
+                other => panic!("expected SELECT, got {other:?}"),
+            };
+            let run = |batch_rows: usize, stop_after: Option<usize>| {
+                let memory = hawdb_executor::ExecutionMemoryConfig {
+                    batch_rows: NonZeroUsize::new(batch_rows).unwrap(),
+                    ..Default::default()
+                };
+                let limits = RelationalQueryLimits {
+                    max_output_rows: 1024,
+                    max_output_payload_bytes: 1024 * 1024,
+                    max_intermediate_rows: 1024,
+                    max_candidate_work: 1024,
+                    hydration: Default::default(),
+                    index_read: Default::default(),
+                    row_read: Default::default(),
+                };
+                let resources = RelationalQueryResourceContext::new(
+                    crate::query::RelationalJoinEnumerationConfig::default(),
+                    limits,
+                    &memory,
+                    None,
+                );
+                let ledger = QueryMemoryLedger::new(memory.query_memory_bytes);
+                let mut schema = state.table_schema("docs").unwrap().clone();
+                schema
+                    .columns
+                    .push(hawdb_storage::relational::RelationalColumnSchema {
+                        name: VECTOR_DISTANCE.column.into(),
+                        scalar_type:
+                            hawdb_storage::relational::RelationalScalarType::DoublePrecision,
+                        nullable: false,
+                        default: None,
+                    });
+                let row_task = resources.task_context.cloned().unwrap_or_default();
+                let row_runtime = RelationalRowRuntime::new(
+                    &state,
+                    None,
+                    None,
+                    crate::field_plan::RelationalFieldPlan::all_columns("docs", 1),
+                    Default::default(),
+                    Default::default(),
+                    &row_task,
+                );
+                let mut source = VecCandidates(candidates.clone());
+                let mut source = CandidateRows {
+                    select: &select,
+                    parameters: &[],
+                    table: "docs",
+                    candidates: &mut source,
+                    schema: &schema,
+                    qualifier: "docs",
+                    row_runtime: &row_runtime,
+                    resources,
+                    ledger: &ledger,
+                    score: VECTOR_DISTANCE,
+                };
+                let mut sizes = Vec::new();
+                let mut seen = Vec::new();
+                source
+                    .execute(&(), ExecutionLimit::unlimited(), &mut |batch| {
+                        sizes.push(batch.len());
+                        seen.extend(batch.into_iter().map(|binding| binding.values));
+                        Ok(if stop_after == Some(sizes.len()) {
+                            BatchControl::Stop
+                        } else {
+                            BatchControl::Continue
+                        })
+                    })
+                    .unwrap();
+                assert_eq!(ledger.snapshot().used_bytes, 0);
+                (sizes, seen)
+            };
+            let (_, all) = run(4096, None);
+            assert_eq!(all.len(), count);
+            for stop_after in [None, Some(1)] {
+                let (sizes, seen) = run(BATCH, stop_after);
+                let mut expected: Vec<usize> = all.chunks(BATCH).map(<[_]>::len).collect();
+                if let Some(batches) = stop_after {
+                    expected.truncate(batches);
+                }
+                assert_eq!(sizes, expected, "count={count} stop_after={stop_after:?}");
+                assert_eq!(seen, all[..expected.iter().sum::<usize>()]);
+            }
+        }
     }
 }
