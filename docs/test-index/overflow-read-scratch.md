@@ -1,0 +1,8 @@
+# Operation-local overflow hydration
+
+Owner: hawdb-storage relational overflow publication and row demand unit tests
+Lane: existing native storage unit tests with the test Zstd provider
+Replay: `cargo test --locked -p hawdb-storage --lib -- relational::overflow:: relational::row_page::demand::`
+
+Covers repeated and distinct compressed values, logical admission on hits,
+operation boundaries, independent root identity and corrupt extent detection.

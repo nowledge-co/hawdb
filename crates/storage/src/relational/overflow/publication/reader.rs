@@ -126,7 +126,55 @@ pub struct RelationalOverflowRootReader {
     cache: Arc<OverflowReaderCache>,
 }
 
+// One immutable value per demand operation. A strong manifest reference
+// prevents identity reuse, including across base and overlay root switches.
+#[derive(Default)]
+pub(in crate::relational) struct OverflowReadScratch {
+    verified: Option<(
+        Arc<RelationalOverflowRootManifest>,
+        RelationalOverflowExtentDescriptor,
+        RelationalValue,
+    )>,
+    decoder: Option<crate::compression::DecompressionContext>,
+}
+
 impl RelationalOverflowRootReader {
+    pub(in crate::relational) fn hydrate_for_read(
+        &self,
+        reference: &RelationalOverflowRef,
+        budget: &mut RelationalHydrationBudget,
+        task: &hawdb_core::RuntimeTaskContext,
+        scratch: &mut OverflowReadScratch,
+    ) -> Result<RelationalValue, RelationalOverflowPublicationError> {
+        use super::super::envelope::{admitted_hydration_budget, decode_for_read};
+        super::super::runtime_checkpoint(Some(task)).map_err(publication_error)?;
+        let descriptor = self.find_descriptor(reference)?.ok_or(
+            RelationalOverflowPublicationError::MissingExtent(reference.digest),
+        )?;
+        admit_extent_hydration(reference, descriptor.envelope_bytes, budget)?;
+        if let Some((root, cached, value)) = &scratch.verified
+            && Arc::ptr_eq(root, &self.manifest)
+            && cached == &descriptor
+        {
+            *budget = admitted_hydration_budget(reference, budget).map_err(publication_error)?;
+            return Ok(value.clone());
+        }
+        let encoded = self.read_encoded_extent(&descriptor)?;
+        let value = decode_for_read(
+            reference,
+            &encoded,
+            budget,
+            Some(task),
+            None,
+            &mut scratch.decoder,
+        )
+        .map_err(publication_error)?;
+        if reference.uncompressed_bytes <= 64 * 1024 {
+            scratch.verified = Some((Arc::clone(&self.manifest), descriptor, value.clone()));
+        }
+        Ok(value)
+    }
+
     pub(super) fn open_latest_with_work_context(
         directory: &Path,
         config: RelationalOverflowPublicationConfig,

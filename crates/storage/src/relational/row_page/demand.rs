@@ -1265,6 +1265,7 @@ fn checkpoint_key_work_error(
 }
 
 struct DemandReadContext<'a> {
+    overflow_scratch: crate::relational::overflow::OverflowReadScratch,
     reader: &'a RelationalRowPageDemandReader,
     limits: RelationalRowPageDemandReadLimits,
     hydration: &'a mut RelationalHydrationBudget,
@@ -1298,6 +1299,7 @@ impl<'a> DemandReadContext<'a> {
         Ok(Self {
             reader,
             limits,
+            overflow_scratch: Default::default(),
             hydration_start_compressed: hydration.compressed_bytes,
             hydration_start_decompressed: hydration.decompressed_bytes,
             hydration,
@@ -1592,7 +1594,12 @@ impl<'a> DemandReadContext<'a> {
                 Some(context) => {
                     overflow.hydrate_with_allocations(reference, &mut staged_budget, context)
                 }
-                None => overflow.hydrate(reference, &mut staged_budget, Some(self.task)),
+                None => overflow.hydrate_for_read(
+                    reference,
+                    &mut staged_budget,
+                    self.task,
+                    &mut self.overflow_scratch,
+                ),
             } {
                 Ok(value) => value,
                 Err(error) => {
