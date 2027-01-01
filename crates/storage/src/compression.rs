@@ -22,6 +22,9 @@ mod frame;
 mod native;
 mod output;
 mod session;
+mod stored;
+pub use backend::install_uncompressed_storage;
+pub(crate) use backend::uncompressed;
 
 use crate::background::{CheckpointWorkContext, CheckpointWorkError};
 pub use backend::{

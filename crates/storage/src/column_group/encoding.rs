@@ -542,7 +542,7 @@ fn finish_chunk(
     validate_writable_chunk_body_len(body.len())?;
     // Require a meaningful compression win (>= 64 B and >= 10% reduction) so
     // incompressible or already-bitpacked chunks skip zstd decompression on read.
-    if compress && body.len() >= MIN_COMPRESS_BYTES {
+    if compress && !crate::compression::uncompressed() && body.len() >= MIN_COMPRESS_BYTES {
         let packed = compress_chunk_body(body.as_slice(), encoder);
         if let Ok(packed) = packed
             && body.len().saturating_sub(packed.len()) >= 64

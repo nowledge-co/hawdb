@@ -83,16 +83,20 @@ pub(crate) fn encode_overflow_envelope(
         )));
     }
 
-    let sample = &raw[..raw.len().min(COMPRESSION_SAMPLE_BYTES)];
-    let compressed_sample = compress(sample, config.compression_level)?;
-    let should_compress = compression_is_worthwhile(sample.len(), compressed_sample.len());
-    let compressed = if should_compress && sample.len() != raw.len() {
-        let full = compress(raw, config.compression_level)?;
-        (full.len() < raw.len()).then_some(full)
-    } else if should_compress && compressed_sample.len() < raw.len() {
-        Some(compressed_sample)
-    } else {
+    let compressed = if crate::compression::uncompressed() {
         None
+    } else {
+        let sample = &raw[..raw.len().min(COMPRESSION_SAMPLE_BYTES)];
+        let compressed_sample = compress(sample, config.compression_level)?;
+        let should_compress = compression_is_worthwhile(sample.len(), compressed_sample.len());
+        if should_compress && sample.len() != raw.len() {
+            let full = compress(raw, config.compression_level)?;
+            (full.len() < raw.len()).then_some(full)
+        } else if should_compress && compressed_sample.len() < raw.len() {
+            Some(compressed_sample)
+        } else {
+            None
+        }
     };
     let (codec, payload) = compressed
         .as_ref()
