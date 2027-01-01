@@ -15,9 +15,9 @@
 //! Snapshot-correct relational reads over checkpoint, recovery, and live rows.
 
 use super::demand::{
-    RelationalRowPageOverlayCursor, RelationalRowPageOverlayPoint,
-    RelationalRowPageOverlayPointRef, RelationalRowPageOverlayRange, RelationalRowPageOverlayRead,
-    RelationalRowPageProjectedOverlayValue,
+    lending_rows, OwnedRows, RangeVisitor, RelationalRowPageOverlayCursor,
+    RelationalRowPageOverlayPoint, RelationalRowPageOverlayPointRef, RelationalRowPageOverlayRange,
+    RelationalRowPageOverlayRead, RelationalRowPageProjectedOverlayValue,
 };
 use super::live::{RelationalRowPageOverlayRangeSources, RelationalRowPageOverlayRangeValue};
 use super::{
@@ -131,7 +131,6 @@ struct ProjectedRangeVisitContext<'a> {
     hydration: &'a mut RelationalHydrationBudget,
     task: &'a RuntimeTaskContext,
     hydration_fields: Option<&'a [usize]>,
-    owned_callback: bool,
 }
 
 pub(crate) struct ProjectedPointReadRequest<'a> {
@@ -952,10 +951,9 @@ impl RelationalRowPageSnapshotReader {
                 hydration,
                 task,
                 hydration_fields: Some(hydration_fields),
-                owned_callback: true,
             },
             &mut resolve,
-            visit,
+            OwnedRows(visit),
         )
     }
 
@@ -979,17 +977,16 @@ impl RelationalRowPageSnapshotReader {
             range,
             hydration_fields,
         } = projected;
-        self.visit_projected_range_with_hydration_mode_ref(
+        self.visit_projected_range_with_hydration_mode(
             ProjectedRangeVisitContext {
                 range,
                 limits,
                 hydration,
                 task,
                 hydration_fields: Some(hydration_fields),
-                owned_callback: false,
             },
             &mut resolve,
-            visit,
+            lending_rows(visit),
         )
     }
 
@@ -1015,10 +1012,9 @@ impl RelationalRowPageSnapshotReader {
                 hydration: &mut hydration,
                 task,
                 hydration_fields: None,
-                owned_callback: true,
             },
             &mut resolve,
-            |row, _| visit(row),
+            OwnedRows(|row, _: &mut RelationalHydrationBudget| visit(row)),
         )
     }
 
@@ -1030,29 +1026,7 @@ impl RelationalRowPageSnapshotReader {
             &mut RelationalHydrationBudget,
             &RuntimeTaskContext,
         ) -> Result<(), RelationalRowPageDemandReadError>,
-        mut visit: impl FnMut(RelationalProjectedRow, &mut RelationalHydrationBudget) -> bool,
-    ) -> Result<RelationalRowPageSnapshotRangeReport, RelationalRowPageSnapshotReadError> {
-        let mut report =
-            self.visit_projected_range_with_hydration_mode_ref(context, resolve, |row, budget| {
-                visit(row.to_owned_row(), budget)
-            })?;
-        report.demand.borrowed_rows_emitted = 0;
-        report.demand.owned_rows_emitted = report.demand.rows_emitted;
-        Ok(report)
-    }
-
-    fn visit_projected_range_with_hydration_mode_ref(
-        &self,
-        context: ProjectedRangeVisitContext<'_>,
-        resolve: &mut impl FnMut(
-            &mut RelationalProjectedRow,
-            &mut RelationalHydrationBudget,
-            &RuntimeTaskContext,
-        ) -> Result<(), RelationalRowPageDemandReadError>,
-        visit: impl for<'row> FnMut(
-            RelationalProjectedRowView<'row>,
-            &mut RelationalHydrationBudget,
-        ) -> bool,
+        visit: impl RangeVisitor,
     ) -> Result<RelationalRowPageSnapshotRangeReport, RelationalRowPageSnapshotReadError> {
         let ProjectedRangeVisitContext {
             range,
@@ -1060,14 +1034,13 @@ impl RelationalRowPageSnapshotReader {
             hydration,
             task,
             hydration_fields,
-            owned_callback,
         } = context;
         self.checkpoint(task)?;
         let mut overlay = StreamingOverlayCursor::new(self, range, limits, task)?;
         self.checkpoint(task)?;
         let demand = self
             .demand
-            .visit_projected_range_with_overlay_ref(
+            .visit_projected_range_with_overlay(
                 RelationalRowPageOverlayRead {
                     range,
                     limits: limits.demand,
@@ -1075,7 +1048,6 @@ impl RelationalRowPageSnapshotReader {
                         cursor: &mut overlay,
                         overflow_root: self.overlay_overflow.as_deref(),
                     },
-                    owned_callback,
                 },
                 hydration,
                 task,

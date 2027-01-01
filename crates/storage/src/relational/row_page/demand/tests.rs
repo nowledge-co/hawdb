@@ -353,6 +353,63 @@ fn range_cursor_is_ordered_bounded_and_applies_lower_bound_once() {
 }
 
 #[test]
+fn overlay_only_range_moves_payload_and_reports_early_stop() {
+    let fixture = DemandFixture::with_base_pages("overlay-only-range", false);
+    let mut overlay = BTreeMap::new();
+    for id in [1, 2] {
+        overlay.insert(
+            key(id),
+            RelationalRowPageProjectedOverlayValue::Present {
+                fields: vec![RelationalProjectedField {
+                    ordinal: 3,
+                    value: RelationalValue::Text("x".repeat(128 * 1024)),
+                }]
+                .into_boxed_slice(),
+                binds_overlay_overflow: false,
+            },
+        );
+    }
+    let mut rows = Vec::new();
+    let observation = crate::test_allocator::AllocationObservation::start();
+    let report = fixture
+        .reader
+        .visit_projected_range_with_overlay(
+            RelationalRowPageOverlayRead {
+                range: projected_range(Bound::Unbounded, Bound::Unbounded, &[3]),
+                limits: RelationalRowPageDemandReadLimits::default(),
+                overlay: RelationalRowPageOverlayRange {
+                    cursor: overlay.into_iter().peekable(),
+                    overflow_root: None,
+                },
+            },
+            &mut RelationalHydrationBudget::default(),
+            &RuntimeTaskContext::default(),
+            Some(&[3]),
+            &mut |_, _, _| Ok(()),
+            OwnedRows(|row, _: &mut RelationalHydrationBudget| {
+                rows.push(row);
+                false
+            }),
+        )
+        .unwrap();
+    assert_eq!(
+        observation.finish(),
+        0,
+        "range delivery copied a large value"
+    );
+    assert!(report.stopped_early);
+    assert_eq!(report.owned_rows_emitted, 1);
+    assert_eq!(report.borrowed_rows_emitted, 0);
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].primary_key, key(1));
+    assert_eq!(
+        rows[0].fields[0].value,
+        RelationalValue::Text("x".repeat(128 * 1024))
+    );
+    fixture.remove();
+}
+
+#[test]
 fn lending_range_keeps_base_rows_borrowed_and_overlay_rows_owned() {
     let fixture = DemandFixture::new("lending-range");
     let requested = [0, 3];
@@ -381,9 +438,8 @@ fn lending_range_keeps_base_rows_borrowed_and_overlay_rows_owned() {
     let mut visited = Vec::new();
     let report = fixture
         .reader
-        .visit_projected_range_with_overlay_ref(
+        .visit_projected_range_with_overlay(
             RelationalRowPageOverlayRead {
-                owned_callback: false,
                 range: projected_range(Bound::Unbounded, Bound::Unbounded, &requested),
                 limits: RelationalRowPageDemandReadLimits::default(),
                 overlay: RelationalRowPageOverlayRange {
@@ -395,14 +451,14 @@ fn lending_range_keeps_base_rows_borrowed_and_overlay_rows_owned() {
             &RuntimeTaskContext::default(),
             Some(&requested),
             &mut resolve,
-            |row, _| {
+            lending_rows(|row, _| {
                 let value = row
                     .value(3)
                     .expect("projected inline value")
                     .to_owned_value();
                 visited.push((row.is_borrowed(), row.primary_key().clone(), value));
                 true
-            },
+            }),
         )
         .expect("lending range read");
 
@@ -431,9 +487,8 @@ fn lending_range_keeps_base_rows_borrowed_and_overlay_rows_owned() {
                        _: &RuntimeTaskContext| { Ok(()) };
     let report = fixture
         .reader
-        .visit_projected_range_with_overlay_ref(
+        .visit_projected_range_with_overlay(
             RelationalRowPageOverlayRead {
-                owned_callback: false,
                 range: projected_range(Bound::Unbounded, Bound::Unbounded, &requested),
                 limits: RelationalRowPageDemandReadLimits::default(),
                 overlay: RelationalRowPageOverlayRange {
@@ -445,10 +500,10 @@ fn lending_range_keeps_base_rows_borrowed_and_overlay_rows_owned() {
             &RuntimeTaskContext::default(),
             Some(&requested),
             &mut resolve,
-            |row, _| {
+            lending_rows(|row, _| {
                 assert!(row.is_borrowed());
                 false
-            },
+            }),
         )
         .expect("early lending range stop");
     assert!(report.stopped_early);
@@ -688,6 +743,10 @@ struct DemandFixture {
 
 impl DemandFixture {
     fn new(label: &str) -> Self {
+        Self::with_base_pages(label, true)
+    }
+
+    fn with_base_pages(label: &str, with_pages: bool) -> Self {
         let directory = unique_test_dir(label);
         let overflow_config = RelationalOverflowPublicationConfig::default();
         let alpha = RelationalOverflowExtentInput::encode(
@@ -720,10 +779,14 @@ impl DemandFixture {
                 1,
                 10,
                 None,
-                vec![table_delta(vec![
-                    page(1, 1, 2, alpha_reference, beta_reference),
-                    page(2, 3, 4, alpha_reference, beta_reference),
-                ])],
+                vec![table_delta(if with_pages {
+                    vec![
+                        page(1, 1, 2, alpha_reference, beta_reference),
+                        page(2, 3, 4, alpha_reference, beta_reference),
+                    ]
+                } else {
+                    Vec::new()
+                })],
                 &overflow_root,
             )
             .expect("publish row-page fixture");
