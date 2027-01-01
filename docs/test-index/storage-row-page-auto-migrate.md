@@ -2,7 +2,7 @@
 
 Owner: `relational::row_page::publication::tests::chunked_dir` (hawdb-storage); `api::tests::row_dir_auto_migrate` (hawdb); `api::automatic_checkpoint::row_dir_migration::tests` (hawdb); `api::automatic_checkpoint::tests::row_dir_relock` (hawdb)
 Lane: `hawdb-storage` lib tests; `hawdb` lib tests; `hawdb` power-loss `checkpoint_leftovers`
-Replay: `cargo test --locked -p hawdb-storage --lib -- relational::row_page::publication::tests::chunked_dir`; `cargo test --locked -p hawdb --lib -- api::tests::row_dir_auto_migrate`; `cargo test --locked -p hawdb --lib -- api::automatic_checkpoint::row_dir_migration::tests`; `cargo test --locked -p hawdb --lib -- api::automatic_checkpoint::tests::row_dir_relock`; `cargo test --locked -p hawdb --features test-support --lib -- api::tests::power_loss::checkpoint_leftovers`
+Replay: `cargo test --locked -p hawdb --features test-support --lib row_dir`; `cargo test --locked -p hawdb-storage --lib -- relational::row_page::publication::tests::chunked_dir`; `cargo test --locked -p hawdb --lib -- api::tests::row_dir_auto_migrate`; `cargo test --locked -p hawdb --lib -- api::automatic_checkpoint::row_dir_migration::tests`; `cargo test --locked -p hawdb --lib -- api::automatic_checkpoint::tests::row_dir_relock`; `cargo test --locked -p hawdb --features test-support --lib -- api::tests::power_loss::checkpoint_leftovers`
 
 ## Coverage
 
@@ -13,6 +13,15 @@ Protects B1 Phase 3B (`hawdb#3081`):
   verifies that a newly created `Database` writes `SKRPGM06` + `SKRPDB01`
   (`relational-row-dir-<gen>.blocks.hawdb`) on its first checkpoint and reopens
   read-only with `RecoveryMode::Strict` and zero mutation.
+- **Bulk import (#3223)** checks generation 1 before any database open,
+  including a multi-level directory and the absence of flat files. The first
+  shared-host writable open must have no migration source or staging directory.
+  Slow-barrier and deferred-cutover cases restore
+  `tests/fixtures/legacy_bulk_row_directory.bundle.zst` and assert that the
+  original manifest needs migration. This is a Zstd-compressed `HAWDBFIX1`
+  snapshot taken directly after seal at `5b9667fe5` (format 2). It contains
+  `items (id BIGINT PRIMARY KEY NOT NULL, body TEXT NOT NULL)` with presorted
+  IDs 0 through 7999 and 256 ASCII x characters per body.
 - **Persistent migration failure backoff and pin release**:
   `api::automatic_checkpoint::row_dir_migration::tests::persistent_migration_failure_backs_off_abandons_and_releases_pin`
   places a regular file at `.row-dir-migrate` on a legacy `SKRPGM02..=05` root,

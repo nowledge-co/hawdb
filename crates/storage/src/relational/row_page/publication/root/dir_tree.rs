@@ -163,7 +163,7 @@ impl PendingDirBlocks {
     }
 }
 
-struct DirBlockWriter {
+pub(in crate::relational::row_page::publication) struct DirBlockWriter {
     writer: BufWriter<File>,
     hasher: IntegrityHasher,
     byte_count: u64,
@@ -174,7 +174,11 @@ struct DirBlockWriter {
 }
 
 impl DirBlockWriter {
-    fn new(file: File, generation: u64, work: Option<CheckpointWorkContext>) -> Self {
+    pub(in crate::relational::row_page::publication) fn new(
+        file: File,
+        generation: u64,
+        work: Option<CheckpointWorkContext>,
+    ) -> Self {
         Self {
             writer: BufWriter::new(file),
             hasher: IntegrityHasher::new(),
@@ -183,6 +187,28 @@ impl DirBlockWriter {
             work,
             external_refs: Vec::new(),
         }
+    }
+
+    pub(in crate::relational::row_page::publication) fn write_bulk_table(
+        &mut self,
+        descriptors: &[RelationalRowPageRootDescriptor],
+    ) -> Result<Option<BuiltDirRoot>, RelationalRowPagePublicationError> {
+        // Bulk index construction relies on the incoming physical order.
+        if descriptors
+            .windows(2)
+            .any(|pair| pair[0].upper_bound >= pair[1].lower_bound)
+        {
+            return Err(RelationalRowPagePublicationError::Admission(
+                "bulk row-page bounds overlap or are unordered".to_string(),
+            ));
+        }
+        write_tree_from_chunks(
+            self,
+            descriptors
+                .chunks(super::super::DEFAULT_ROW_PAGE_DIR_LEAF_FANOUT)
+                .map(|chunk| chunk.iter().map(descriptor_to_leaf).collect()),
+            DEFAULT_ROW_PAGE_DIR_INTERIOR_FANOUT,
+        )
     }
 
     fn record_external_root(&mut self, dir_root: RowPageDirTableRoot) {
@@ -278,7 +304,7 @@ impl DirBlockWriter {
         Ok(())
     }
 
-    fn finish(
+    pub(in crate::relational::row_page::publication) fn finish(
         mut self,
     ) -> Result<RelationalRowPageArtifactMetadata, RelationalRowPagePublicationError> {
         if let Some(work) = &self.work {
@@ -467,7 +493,8 @@ pub(super) fn interior_bounds(entries: &[RowPageDirInteriorEntry]) -> (Vec<u8>, 
     (lo, hi, pages, rows)
 }
 
-type BuiltDirRoot = (RowPageDirTableRoot, Vec<u8>, Vec<u8>, u64, u64);
+pub(in crate::relational::row_page::publication) type BuiltDirRoot =
+    (RowPageDirTableRoot, Vec<u8>, Vec<u8>, u64, u64);
 
 fn sort_disjoint_leaves(
     leaves: &mut [RowPageDirLeafEntry],
@@ -491,21 +518,30 @@ fn build_tree_from_leaves(
     leaf_fanout: usize,
     interior_fanout: usize,
 ) -> Result<Option<BuiltDirRoot>, RelationalRowPagePublicationError> {
-    if leaves.is_empty() {
-        return Ok(None);
-    }
     sort_disjoint_leaves(
         &mut leaves,
         "row-page directory leaf ranges overlap or are unordered",
     )?;
-    let leaf_fanout = leaf_fanout.max(2);
+    write_tree_from_chunks(
+        writer,
+        leaves.chunks(leaf_fanout.max(2)).map(<[_]>::to_vec),
+        interior_fanout,
+    )
+}
+
+// Sorted bulk descriptors can feed the same tree builder one block at a time
+// without materializing a second copy of all the table's key bounds.
+fn write_tree_from_chunks(
+    writer: &mut DirBlockWriter,
+    chunks: impl Iterator<Item = Vec<RowPageDirLeafEntry>>,
+    interior_fanout: usize,
+) -> Result<Option<BuiltDirRoot>, RelationalRowPagePublicationError> {
     let interior_fanout = interior_fanout.max(2);
     let mut level: Vec<RowPageDirInteriorEntry> = Vec::new();
-    for chunk in leaves.chunks(leaf_fanout) {
-        let block = RowPageDirBlock::Leaf(chunk.to_vec());
-        let child = writer.write_block(&block, 1)?;
+    for chunk in chunks {
         let (first_lower_bound, last_upper_bound, subtree_page_count, subtree_row_count) =
-            leaf_bounds(chunk);
+            leaf_bounds(&chunk);
+        let child = writer.write_block(&RowPageDirBlock::Leaf(chunk), 1)?;
         level.push(RowPageDirInteriorEntry {
             child,
             subtree_page_count,
@@ -538,7 +574,9 @@ fn build_tree_from_leaves(
         level = next_level;
         height += 1;
     }
-    let root_entry = level.pop().expect("non-empty root level");
+    let Some(root_entry) = level.pop() else {
+        return Ok(None);
+    };
     Ok(Some((
         RowPageDirTableRoot {
             root: root_entry.child,

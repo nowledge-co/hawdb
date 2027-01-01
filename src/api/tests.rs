@@ -3100,3 +3100,19 @@ fn community_parameters(ids: Vec<Value>) -> Result<BTreeMap<String, Value>> {
 
 mod optimizer_proofs;
 mod width_costing;
+
+/// Generation 1 from the pre-#3223 bulk importer at 5b9667fe5.
+pub(super) fn restore_legacy_row_directory(dir: &std::path::Path) {
+    let bundle = zstd::decode_all(
+        include_bytes!("../../tests/fixtures/legacy_bulk_row_directory.bundle.zst").as_slice(),
+    )
+    .unwrap();
+    property_defaults::unpack_fixture(&bundle, dir);
+    let reader = hawdb_storage::relational::RelationalRowPageRootReader::open_generation(
+        dir,
+        1,
+        Default::default(),
+    )
+    .unwrap();
+    assert!(hawdb_storage::relational::RowPageDirMigrator::needs_migration(reader.manifest()));
+}

@@ -192,16 +192,14 @@ fn cutover_due_with_discarded_source_does_not_panic() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// Reopening the staging area costs directory barriers. When those outlast the
-/// scheduler quantum, as on a real disk, migration must still cut over.
-#[cfg(feature = "test-support")]
 #[test]
-fn legacy_database_cuts_over_when_directory_syncs_outlast_the_quantum() {
-    use hawdb_storage::durability::slow_directory_sync;
-    use hawdb_storage::relational::RelationalValue;
+fn bulk_import_writes_chunked_directory_before_first_writable_open() {
+    use hawdb_storage::relational::{
+        relational_row_page_root_descriptor_file, relational_row_page_root_key_file,
+        RelationalValue,
+    };
 
-    let dir = unique_test_dir("row_dir_slow_sync");
-    let _ = std::fs::remove_dir_all(&dir);
+    let dir = unique_test_dir("bulk_row_directory");
     let mut builder = crate::physical_bulk_import::PhysicalBulkImportBuilder::new(
         &dir,
         crate::physical_bulk_import::PhysicalBulkImportOptions::default(),
@@ -211,7 +209,7 @@ fn legacy_database_cuts_over_when_directory_syncs_outlast_the_quantum() {
         .unwrap();
     let (mut relational, graph, sealer) = builder.into_writers().unwrap();
     let mut table = relational.begin_table("items").unwrap();
-    for id in 0..8_000 {
+    for id in 0..2_000 {
         table
             .push_row(vec![
                 RelationalValue::BigInt(id),
@@ -223,6 +221,61 @@ fn legacy_database_cuts_over_when_directory_syncs_outlast_the_quantum() {
     sealer
         .seal(relational.finish().unwrap(), graph.finish().unwrap())
         .unwrap();
+
+    {
+        let reader =
+            RelationalRowPageRootReader::open_generation(&dir, 1, Default::default()).unwrap();
+        let manifest = reader.manifest();
+        assert_eq!(manifest.format_version, 6);
+        assert!(manifest.tables[0].dir_root.as_ref().unwrap().height > 1);
+        assert_eq!(manifest.dir_generations.len(), 1);
+        assert_eq!(manifest.dir_generations[0].generation, 1);
+        assert!(dir.join(relational_row_page_dir_blocks_file(1)).is_file());
+        assert!(!dir
+            .join(relational_row_page_root_descriptor_file(1))
+            .exists());
+        assert!(!dir.join(relational_row_page_root_key_file(1)).exists());
+    }
+    let mut db = Database::open_with_config(
+        &dir,
+        DatabaseConfig {
+            runtime_capabilities: hawdb_core::RuntimeCapabilities::shared_host(),
+            ..DatabaseConfig::default()
+        },
+    )
+    .unwrap();
+    assert!(db
+        .runtime
+        .get()
+        .unwrap()
+        .store
+        .open_row_page_dir_migration_source()
+        .unwrap()
+        .is_none());
+    assert_eq!(
+        db.query_sql("SELECT COUNT(*) AS cnt FROM items")
+            .unwrap()
+            .rows[0]["cnt"],
+        Value::Int(2_000)
+    );
+    assert_eq!(current_row_format_version(&db), 6);
+    assert!(!current_row_generation(&db)
+        .0
+        .join(".row-dir-migrate")
+        .exists());
+    drop(db);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// Reopening the staging area costs directory barriers. When those outlast the
+/// scheduler quantum, as on a real disk, migration must still cut over.
+#[cfg(feature = "test-support")]
+#[test]
+fn legacy_database_cuts_over_when_directory_syncs_outlast_the_quantum() {
+    use hawdb_storage::durability::slow_directory_sync;
+    let dir = unique_test_dir("row_dir_slow_sync");
+    let _ = std::fs::remove_dir_all(&dir);
+    super::restore_legacy_row_directory(&dir);
 
     let _slow = slow_directory_sync::arm(&dir, Duration::from_millis(8));
     let mut db = Database::open_with_config(

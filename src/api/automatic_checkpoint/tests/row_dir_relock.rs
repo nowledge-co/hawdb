@@ -54,22 +54,7 @@ fn stop_while_the_owner_is_unlocked_after_a_migration_probe_returns() {
 /// back by a memory backoff of `backoff`.
 fn with_backed_off_legacy_owner(backoff: Duration, check: impl FnOnce(&Control, Instant)) {
     let fixture = Fixture::new();
-    let mut builder = crate::physical_bulk_import::PhysicalBulkImportBuilder::new(
-        &fixture.0,
-        crate::physical_bulk_import::PhysicalBulkImportOptions::default(),
-    );
-    builder
-        .execute_sql_ddl("CREATE TABLE items (id BIGINT PRIMARY KEY NOT NULL)")
-        .unwrap();
-    let (mut relational, graph, sealer) = builder.into_writers().unwrap();
-    let mut table = relational.begin_table("items").unwrap();
-    table
-        .push_row(vec![hawdb_storage::relational::RelationalValue::BigInt(1)])
-        .unwrap();
-    table.finish().unwrap();
-    sealer
-        .seal(relational.finish().unwrap(), graph.finish().unwrap())
-        .unwrap();
+    crate::api::tests::restore_legacy_row_directory(&fixture.0);
     // Holds the legacy store without a background owner of its own.
     let db = Database::open_with_config(
         &fixture.0,

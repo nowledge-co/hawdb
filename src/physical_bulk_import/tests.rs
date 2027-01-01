@@ -1027,6 +1027,12 @@ fn hardening_empty_existing_dir_symlinks_session_mismatch_and_reopen_modes() {
                 .exists(),
             "earlier verified session-owned overflow file must still be cleaned on abort"
         );
+        assert!(!target_dir
+            .join("relational-row-dir-1.blocks.hawdb.tmp")
+            .exists());
+        assert!(!target_dir
+            .join("relational-row-dir-1.blocks.hawdb")
+            .exists());
         assert!(
             !target_dir.join("manifest.hawdb").exists(),
             "manifest.hawdb must not be written after row-page candidate swap"

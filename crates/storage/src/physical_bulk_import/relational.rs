@@ -1756,11 +1756,25 @@ mod tests {
     fn presorted_overflow_empty_single_and_error_semantics() {
         // Empty table
         let empty_dir = unique_dir("empty");
-        let (mut rel, _graph, _sealer) = make_session(&empty_dir, 64).into_writers().unwrap();
+        let (mut rel, graph, sealer) = make_session(&empty_dir, 64).into_writers().unwrap();
         let summary = rel.begin_table_presorted("docs").unwrap().finish().unwrap();
         assert_eq!(summary.row_count, 0);
         assert_eq!(summary.page_count, 0);
-        drop(rel);
+        sealer
+            .seal(rel.finish().unwrap(), graph.finish().unwrap())
+            .unwrap();
+        {
+            let root = RelationalRowPageRootReader::open_generation(
+                &empty_dir,
+                BULK_IMPORT_GENERATION,
+                Default::default(),
+            )
+            .unwrap();
+            assert_eq!(root.manifest().format_version, 6);
+            assert!(root.manifest().dir_generations.is_empty());
+            assert!(root.manifest().tables[0].dir_root.is_none());
+            assert!(!empty_dir.join("relational-row-dir-1.blocks.hawdb").exists());
+        }
         let _ = std::fs::remove_dir_all(&empty_dir);
 
         // Single row with both Text and Bytea overflow columns
