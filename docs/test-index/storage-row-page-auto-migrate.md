@@ -70,6 +70,10 @@ Protects B1 Phase 3B (`hawdb#3081`):
   `api::automatic_checkpoint::tests::row_dir_relock::deferred_cutover_waits_instead_of_probing_the_migration_again`
   defers the cutover of a staged legacy store with a memory backoff and requires
   the probe count to stay unchanged across a wake.
+- **Deferred cutover is retried**:
+  `api::automatic_checkpoint::tests::row_dir_relock::deferred_cutover_runs_when_the_backoff_expires_without_a_wake`
+  delivers no write and no wake and requires the cutover checkpoint after the
+  backoff, not before it.
 - **Transition benchmark** (`#[ignore]`):
   `chunked_dir::bench_row_page_dir_migration_transition` measures cold open,
   first read, first checkpoint (no sync rebuild), per-step latency (`p50`/`p99`/`max`),
