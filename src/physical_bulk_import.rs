@@ -55,6 +55,8 @@ pub struct PhysicalBulkImportBuilder {
     schema_db: Database,
     options: PhysicalBulkImportOptions,
     database_identity: Uuid,
+    #[cfg(any(test, feature = "test-support"))]
+    legacy_flat_row_directory: bool,
 }
 
 impl PhysicalBulkImportBuilder {
@@ -72,7 +74,17 @@ impl PhysicalBulkImportBuilder {
             schema_db: Database::new(),
             options,
             database_identity,
+            #[cfg(any(test, feature = "test-support"))]
+            legacy_flat_row_directory: false,
         }
+    }
+
+    /// Test-only switch to publish a legacy flat row-page directory instead of
+    /// `SKRPGM06` so row-directory auto-migration tests can build legacy stores.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn with_legacy_flat_row_directory_for_test(mut self) -> Self {
+        self.legacy_flat_row_directory = true;
+        self
     }
 
     /// Database identity UUID that will be recorded in `checkpoint.1.hawdb` at
@@ -229,12 +241,17 @@ impl PhysicalBulkImportBuilder {
         } else {
             None
         };
-        let session = hawdb_storage::physical_bulk_import::PhysicalBulkImportSession::new(
+        #[cfg_attr(not(any(test, feature = "test-support")), allow(unused_mut))]
+        let mut session = hawdb_storage::physical_bulk_import::PhysicalBulkImportSession::new(
             &self.target_dir,
             relational_schemas,
             catalog,
             self.options,
         )?;
+        #[cfg(any(test, feature = "test-support"))]
+        if self.legacy_flat_row_directory {
+            session = session.with_legacy_flat_row_directory_for_test();
+        }
         let (mut relational, graph, sealer) = session.into_writers()?;
         if let Some(rows) = migration_rows {
             let mut table = relational.begin_table(ENGINE_SYSTEM_SCHEMA_REGISTRY_TABLE)?;

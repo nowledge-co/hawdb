@@ -276,6 +276,10 @@ impl RelationalBulkWriter {
         self.tables.get(table).map(|state| &state.schema)
     }
 
+    pub(crate) fn set_legacy_flat_row_directory(&mut self, enabled: bool) {
+        self.page_writer.set_legacy_flat_row_directory(enabled);
+    }
+
     fn ensure_not_poisoned(&self) -> Result<()> {
         if self.poisoned {
             return Err(HawDBError::Storage(

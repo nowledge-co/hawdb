@@ -20,7 +20,7 @@
 //! and manifest once at seal.
 
 use super::{
-    durability, manifest, relational_row_page_artifact_file,
+    durability, manifest, relational_row_page_artifact_file, relational_row_page_dir_blocks_file,
     relational_row_page_manifest_generation_file, relational_row_page_root_descriptor_file,
     relational_row_page_root_key_file, root, RelationalRowPageArtifactMetadata,
     RelationalRowPageGenerationArtifacts, RelationalRowPagePhysicalGeneration,
@@ -64,6 +64,10 @@ pub(crate) struct StreamingRowPageBulkWriter {
     page_name: String,
     page_tmp_name: String,
     page_tmp_id: Option<NativeIdentity>,
+    dir_blocks_name: String,
+    dir_blocks_tmp_name: String,
+    dir_blocks_tmp_id: Option<NativeIdentity>,
+    legacy_flat_row_directory: bool,
     descriptor_name: String,
     descriptor_tmp_name: String,
     descriptor_tmp_id: Option<NativeIdentity>,
@@ -93,10 +97,12 @@ impl StreamingRowPageBulkWriter {
             ));
         }
         let page_name = relational_row_page_artifact_file(generation);
+        let dir_blocks_name = relational_row_page_dir_blocks_file(generation);
         let descriptor_name = relational_row_page_root_descriptor_file(generation);
         let key_name = relational_row_page_root_key_file(generation);
         let manifest_name = relational_row_page_manifest_generation_file(generation);
         let page_tmp_name = with_tmp_extension(&page_name);
+        let dir_blocks_tmp_name = with_tmp_extension(&dir_blocks_name);
         let descriptor_tmp_name = with_tmp_extension(&descriptor_name);
         let key_tmp_name = with_tmp_extension(&key_name);
         let manifest_tmp_name = with_tmp_extension(&manifest_name);
@@ -121,6 +127,10 @@ impl StreamingRowPageBulkWriter {
             page_name,
             page_tmp_name,
             page_tmp_id: Some(page_tmp_id),
+            dir_blocks_name,
+            dir_blocks_tmp_name,
+            dir_blocks_tmp_id: None,
+            legacy_flat_row_directory: false,
             descriptor_name,
             descriptor_tmp_name,
             descriptor_tmp_id: None,
@@ -135,6 +145,10 @@ impl StreamingRowPageBulkWriter {
             written_root_key_bytes: 0,
             published: false,
         })
+    }
+
+    pub(crate) fn set_legacy_flat_row_directory(&mut self, enabled: bool) {
+        self.legacy_flat_row_directory = enabled;
     }
 
     pub(crate) fn write_page(
@@ -193,6 +207,170 @@ impl StreamingRowPageBulkWriter {
         })?;
         let (page_artifact, written_pages) = page_writer.finish()?;
 
+        if self.legacy_flat_row_directory {
+            return self.finish_legacy_flat(tables, overflow_root, page_artifact, written_pages);
+        }
+
+        let context = self.captured_dir.operation_context();
+        let dir_file = self
+            .captured_dir
+            .create_child_new(&context, &self.dir_blocks_tmp_name)
+            .map_err(durability("create row-page directory blocks candidate"))?;
+        self.dir_blocks_tmp_id = Some(
+            dir_file
+                .with_native(crate::native_file_identity::of_file)
+                .map_err(durability(
+                    "capture row-page directory blocks candidate identity",
+                ))?,
+        );
+        let chunked = root::dir_tree::write_chunked_bulk_root(
+            dir_file,
+            self.generation,
+            self.config,
+            tables,
+        )?;
+        let has_dir_file = chunked.dir_artifact.encoded_len > 0;
+        let root_set_digest = manifest::chunked_root_set_digest(&chunked.tables)?;
+        let physical_generations = if written_pages > 0 {
+            vec![RelationalRowPagePhysicalGeneration {
+                generation: self.generation,
+                allocated_pages: written_pages,
+                allocated_bytes: page_artifact.encoded_len,
+                live_pages: chunked.live_pages,
+                live_bytes: chunked.live_bytes,
+            }]
+        } else {
+            Vec::new()
+        };
+        let manifest = RelationalRowPageRootManifest {
+            format_version: root::dir_tree::CHUNKED_DIR_FORMAT_VERSION,
+            generation: self.generation,
+            source_commit_epoch: self.source_commit_epoch,
+            previous_generation: None,
+            target_page_bytes: self
+                .config
+                .target_page_bytes
+                .get()
+                .min(self.config.page_limits.max_page_bytes.get())
+                as u64,
+            max_page_bytes: self.config.page_limits.max_page_bytes.get() as u64,
+            dirty_page_count: written_pages,
+            root_page_count: chunked.root_page_count,
+            tables: chunked.tables,
+            page_artifact,
+            root_descriptor_artifact: chunked.dir_artifact,
+            root_key_artifact: root::dir_tree::empty_artifact_metadata(),
+            root_set_digest,
+            overflow_root: Some(overflow_root.manifest().binding()),
+            relocated_page_count: 0,
+            physical_generations,
+            dir_generations: chunked.dir_generations,
+        };
+        let encoded_manifest = manifest::encode_manifest(&manifest, self.config)?;
+        {
+            let context = self.captured_dir.operation_context();
+            let mut file = self
+                .captured_dir
+                .create_child_new(&context, &self.manifest_tmp_name)
+                .map_err(durability("create row-page manifest candidate"))?;
+            self.manifest_tmp_id = Some(
+                file.with_native(crate::native_file_identity::of_file)
+                    .map_err(durability("capture row-page manifest candidate identity"))?,
+            );
+            file.write_all(&encoded_manifest)
+                .map_err(durability("write row-page manifest candidate"))?;
+            file.sync_all()
+                .map_err(durability("sync row-page manifest candidate"))?;
+        }
+
+        // Staging directory barrier runs once in `PhysicalBulkImportStage::publish_manifest`
+        // before `manifest.hawdb` is installed. Each candidate's original creation
+        // identity is verified before moving and transferred directly to stage custody.
+        let page_id = self.page_tmp_id.ok_or_else(|| {
+            RelationalRowPagePublicationError::Durability(
+                "row-page artifact candidate identity missing".to_string(),
+            )
+        })?;
+        self.stage
+            .publish_verified_candidate(&self.page_tmp_name, page_id, &self.page_name, false)
+            .map_err(|error| RelationalRowPagePublicationError::Durability(error.to_string()))?;
+        self.page_tmp_id = None;
+
+        let dir_blocks_id = self.dir_blocks_tmp_id.ok_or_else(|| {
+            RelationalRowPagePublicationError::Durability(
+                "row-page directory blocks candidate identity missing".to_string(),
+            )
+        })?;
+        if has_dir_file {
+            self.stage
+                .publish_verified_candidate(
+                    &self.dir_blocks_tmp_name,
+                    dir_blocks_id,
+                    &self.dir_blocks_name,
+                    false,
+                )
+                .map_err(|error| {
+                    RelationalRowPagePublicationError::Durability(error.to_string())
+                })?;
+        } else {
+            let _ = remove_verified_child_at(
+                &self.captured_dir,
+                &self.directory,
+                &self.dir_blocks_tmp_name,
+                dir_blocks_id,
+            );
+        }
+        self.dir_blocks_tmp_id = None;
+
+        let manifest_id = self.manifest_tmp_id.ok_or_else(|| {
+            RelationalRowPagePublicationError::Durability(
+                "row-page manifest candidate identity missing".to_string(),
+            )
+        })?;
+        self.stage
+            .publish_verified_candidate(
+                &self.manifest_tmp_name,
+                manifest_id,
+                &self.manifest_name,
+                false,
+            )
+            .map_err(|error| RelationalRowPagePublicationError::Durability(error.to_string()))?;
+        self.manifest_tmp_id = None;
+        self.published = true;
+
+        let manifest_digest = integrity_digest(&encoded_manifest);
+        Ok(RelationalRowPagePublicationReport {
+            generation: manifest.generation,
+            source_commit_epoch: manifest.source_commit_epoch,
+            root_pages: manifest.root_page_count,
+            dirty_pages_written: written_pages,
+            relocated_pages_written: 0,
+            reused_pages: 0,
+            page_artifact_bytes: manifest.page_artifact.encoded_len,
+            root_descriptor_bytes: manifest.root_descriptor_artifact.encoded_len,
+            root_key_bytes: manifest.root_key_artifact.encoded_len,
+            manifest_bytes: encoded_manifest.len() as u64,
+            generation_artifacts: RelationalRowPageGenerationArtifacts {
+                generation: manifest.generation,
+                source_commit_epoch: manifest.source_commit_epoch,
+                root_set_digest: manifest.root_set_digest,
+                manifest_artifact: RelationalRowPageArtifactMetadata {
+                    encoded_len: encoded_manifest.len() as u64,
+                    encoded_crc32c: manifest_digest.crc32c.get(),
+                    encoded_sha256: manifest_digest.sha256,
+                },
+            },
+            events: super::CANDIDATE_PUBLICATION_TRACE,
+        })
+    }
+
+    fn finish_legacy_flat(
+        mut self,
+        tables: BTreeMap<String, BulkTableRootInput>,
+        overflow_root: &RelationalOverflowRootReader,
+        page_artifact: RelationalRowPageArtifactMetadata,
+        written_pages: u64,
+    ) -> Result<RelationalRowPagePublicationReport, RelationalRowPagePublicationError> {
         let context = self.captured_dir.operation_context();
         let descriptor_file = self
             .captured_dir
@@ -522,6 +700,14 @@ impl Drop for StreamingRowPageBulkWriter {
                     &self.captured_dir,
                     &self.directory,
                     &self.page_tmp_name,
+                    id,
+                );
+            }
+            if let Some(id) = self.dir_blocks_tmp_id.take() {
+                let _ = remove_verified_child_at(
+                    &self.captured_dir,
+                    &self.directory,
+                    &self.dir_blocks_tmp_name,
                     id,
                 );
             }
