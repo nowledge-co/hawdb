@@ -1037,6 +1037,8 @@ fn accounted_published_lookup_seeks_under_its_budget_and_rejects_damage() {
 
     let reader = open();
     denied(lookup(&reader, 100, 4096));
+    // Enough for the row alone, not for it beside its entry buffers.
+    denied(lookup(&reader, 100, 96 * 1024));
     assert!(!reader.is_poisoned());
     // The refused cold lookup published nothing, so the next one still
     // validates the whole run before it may skip entries.
@@ -1045,6 +1047,7 @@ fn accounted_published_lookup_seeks_under_its_budget_and_rejects_damage() {
         assert!(lookup(&reader, id, BUDGET).unwrap() <= 9, "{id}");
     }
     denied(lookup(&reader, 64, 4096));
+    denied(lookup(&reader, 64, 96 * 1024));
     assert!(!reader.is_poisoned());
     // A hint only picks the first probe.
     for hint in [1, 3, 77, 129, 5000, u32::MAX] {
