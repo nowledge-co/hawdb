@@ -2605,3 +2605,15 @@ reader, differential oracle, corruption tests, formal model, and resource
 evidence are present. Relational and graph activation are separate so either
 path can remain on the current oracle without changing durable canonical
 bytes.
+
+### Demand-local overflow reuse
+
+One foreground demand operation may retain the last verified small payload
+(up to 64 KiB logical bytes) and one successfully completed decompression
+context (up to 512 KiB reported retained bytes). A hit requires the same
+pinned immutable manifest and full extent descriptor. Every occurrence
+still incurs admission, logical byte counts and task cancellation checks.
+Each miss reads and validates the encoded extent and decoded content.
+The decoder is reset between frames. No scratch is shared between queries
+or transferred from checkpoint-owned allocation contexts. An external change
+to a cached immutable extent can be detected on the next physical read.

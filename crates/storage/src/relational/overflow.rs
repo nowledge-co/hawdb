@@ -24,6 +24,7 @@ pub(super) mod checkpoint;
 mod envelope;
 mod exact;
 mod publication;
+pub(super) use publication::OverflowReadScratch;
 
 pub(in crate::relational) use envelope::admit_overflow_hydration;
 use envelope::DEFAULT_ZSTD_LEVEL;

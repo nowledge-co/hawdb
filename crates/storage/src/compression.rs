@@ -219,6 +219,20 @@ impl<R: BufRead> Decoder<R> {
         })
     }
 
+    pub(crate) fn resume(reader: R, mut context: DecompressionContext) -> io::Result<Self> {
+        context.reset()?;
+        Ok(Self {
+            reader,
+            context,
+            boundary: false,
+            failed: false,
+        })
+    }
+
+    pub(crate) fn completed_context(self) -> Option<DecompressionContext> {
+        (self.boundary && !self.failed).then_some(self.context)
+    }
+
     fn read_inner(&mut self, output: &mut [u8]) -> io::Result<usize> {
         loop {
             let input = loop {
