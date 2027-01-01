@@ -1,6 +1,6 @@
 # Verified row delta seeks (#1440)
 
-Owner: `crates/storage/src/relational/row_page/delta/tests.rs`
+Owner: `crates/storage/src/relational/row_page/delta/tests.rs` and `delta/reader.rs`
 Lane: Existing native hawdb-storage unit suite, ordinary checked profile.
 Replay: `cargo test --locked -p hawdb-storage --lib relational::row_page::delta`
 
@@ -10,7 +10,11 @@ No external fixture, new CI lane, or timeout change. The separate manual
 OLTP workload is documented in [the laboratory README](../../tools/oltp/README.md).
 
 Cold validation also covers payloads spanning the scan window and a larger
-direct read. The native HawDB unit suite checks pinned SQL rows after WAL
+direct read. A counting positioned reader verifies that small keys followed by
+rows below, at and above the window size return identical bytes and request
+each payload byte only once, as charged by the cold lookup report.
+
+The native HawDB unit suite checks pinned SQL rows after WAL
 recovery in both materialized and out-of-core modes across update and checkpoint.
 
 Owner: `src/api/tests/read_transactions.rs`

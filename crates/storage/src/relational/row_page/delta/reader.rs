@@ -1146,20 +1146,23 @@ struct RunWindow {
 impl RunWindow {
     fn read(
         &mut self,
-        file: &File,
+        file: &impl crate::io::PositionedReadFile,
         mut offset: u64,
         mut dst: &mut [u8],
         end: u64,
     ) -> std::io::Result<()> {
         const BLOCK: usize = 8192;
-        if dst.len() >= BLOCK {
-            return read_exact_at(file, dst, offset);
-        }
+        // A preceding key can prefetch the start of even a large row.
+        // Consume those bytes before issuing a direct read for the suffix.
+        let direct = dst.len() >= BLOCK;
         while !dst.is_empty() {
             let index = offset.wrapping_sub(self.start);
             if index >= self.bytes.len() as u64 {
                 if offset >= end {
                     return Err(std::io::ErrorKind::UnexpectedEof.into());
+                }
+                if direct {
+                    return read_exact_at(file, dst, offset);
                 }
                 let len = (end - offset).min(BLOCK as u64) as usize;
                 self.bytes.resize(len, 0);
@@ -2034,4 +2037,48 @@ fn should_poison(error: &RelationalRowDeltaError) -> bool {
         error,
         RelationalRowDeltaError::Corrupt(_) | RelationalRowDeltaError::Durability(_)
     )
+}
+
+#[test]
+fn sequential_run_window_charges_each_payload_byte_once() {
+    use std::cell::Cell;
+
+    struct CountingFile {
+        data: Vec<u8>,
+        requested: Cell<usize>,
+    }
+
+    impl crate::io::PositionedReadFile for CountingFile {
+        fn read_exact_at(&self, dst: &mut [u8], offset: u64) -> std::io::Result<()> {
+            self.requested.set(self.requested.get() + dst.len());
+            let start = offset as usize;
+            dst.copy_from_slice(&self.data[start..start + dst.len()]);
+            Ok(())
+        }
+    }
+
+    for row_len in [9000, 8192, 8191, 16384] {
+        let pair_len = 16 + row_len;
+        let file = CountingFile {
+            data: (0..32 * pair_len).map(|i| (i % 251) as u8).collect(),
+            requested: Cell::new(0),
+        };
+        let mut window = RunWindow::default();
+        let mut offset = 0;
+        for _ in 0..32 {
+            for len in [16, row_len] {
+                let mut dst = vec![0; len];
+                window
+                    .read(&file, offset as u64, &mut dst, file.data.len() as u64)
+                    .unwrap();
+                assert_eq!(dst, file.data[offset..offset + len]);
+                offset += len;
+            }
+        }
+        assert_eq!(
+            file.requested.get(),
+            file.data.len(),
+            "row length {row_len}"
+        );
+    }
 }
