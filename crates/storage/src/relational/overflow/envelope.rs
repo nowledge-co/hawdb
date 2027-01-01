@@ -254,6 +254,7 @@ pub(in crate::relational) fn decode_overflow_envelope_with_allocations(
         budget,
         task_context,
         allocations,
+        None,
         &mut None,
     )
 }
@@ -264,10 +265,11 @@ pub(super) fn decode_for_read(
     budget: &mut RelationalHydrationBudget,
     task_context: Option<&hawdb_core::RuntimeTaskContext>,
     allocations: Option<&crate::background::CheckpointDecodeContext>,
+    extent_crc: Option<u32>,
     reusable: &mut Option<crate::compression::DecompressionContext>,
 ) -> Result<RelationalValue, RelationalError> {
     runtime_checkpoint(task_context)?;
-    let header = decode_header(reference, encoded, allocations)?;
+    let header = decode_header(reference, encoded, allocations, extent_crc)?;
     let next_budget = admitted_hydration_budget(reference, budget)?;
     let payload = &encoded[OVERFLOW_HEADER_BYTES..];
     let decoded = match header.codec {
@@ -346,15 +348,29 @@ fn decode_header(
     reference: &RelationalOverflowRef,
     encoded: &[u8],
     allocations: Option<&crate::background::CheckpointDecodeContext>,
+    extent_crc: Option<u32>,
 ) -> Result<DecodedHeader, RelationalError> {
-    validate_header_prefix(encoded)?;
+    if extent_crc.is_none() {
+        validate_header_prefix(encoded)?;
+    }
     let digest = match allocations {
         Some(context) => context
             .integrity(encoded)
             .map_err(RelationalError::from_work)?,
         None => integrity_digest(encoded),
     };
-    if digest.sha256 != reference.digest {
+    if let Some(expected) = extent_crc {
+        // A demand window may contain unverified neighbors. Verify exactly
+        // the requested slice against both descriptor checksums before
+        // interpreting its version or lengths, just as for direct reads.
+        if digest.crc32c.get() != expected || digest.sha256 != reference.digest {
+            return Err(RelationalError::Corruption(format!(
+                "overflow extent {} checksum mismatch",
+                reference.digest
+            )));
+        }
+        validate_header_prefix(encoded)?;
+    } else if digest.sha256 != reference.digest {
         return Err(RelationalError::Corruption(
             "overflow envelope digest mismatch".to_string(),
         ));

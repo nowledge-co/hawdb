@@ -6,3 +6,5 @@ Replay: `cargo test --locked -p hawdb-storage --lib -- relational::overflow:: re
 
 Covers repeated and distinct compressed values, logical admission on hits,
 operation boundaries, independent root identity and corrupt extent detection.
+The immutable alias fixture exercises physical read-ahead, per-slice corruption
+and budget rollback, FIFO eviction, and exact transient memory limits.
