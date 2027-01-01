@@ -6289,3 +6289,212 @@ fn korean_jeju_bidirectional_projection_ranking_and_reopen() {
         }
     }
 }
+
+#[test]
+fn indic_language_v15_migration_and_guards() {
+    use crate::{SearchAnalyzerLexicon, SearchLanguage, SearchLexicalAnalyzerMode};
+
+    let dir = TempDir::new("v3-to-v15-indic");
+    let docs = vec![
+        SearchDocument {
+            id: "doc:ml".into(),
+            title: "കേരളം അവന\u{0D4D}\u{200D}".into(),
+            content: "കൊച്ചി വിഷയങ്ങൾ".into(),
+            embedding: None,
+            metadata: BTreeMap::from([("kind".into(), "memory".into())]),
+        },
+        SearchDocument {
+            id: "doc:ta".into(),
+            title: "தமிழ்நாடு ஶ்ரீ".into(),
+            content: "புத்தகங்கள்".into(),
+            embedding: None,
+            metadata: BTreeMap::from([("kind".into(), "memory".into())]),
+        },
+    ];
+    build_projection(
+        &dir.0,
+        &docs,
+        SearchOutOfCoreStorageFormat::Compatible,
+        None,
+    );
+    {
+        let base = SearchOutOfCoreReader::open(&dir.0).unwrap();
+        let mut mutator = SearchOutOfCoreGenerationWriter::prepare_streamed_delta(
+            &base,
+            SearchOutOfCoreGenerationBuildOptions::default(),
+        )
+        .unwrap();
+        upsert_document(
+            &mut mutator,
+            SearchDocument {
+                id: "doc:ml2".into(),
+                title: "മലയാളം".into(),
+                content: "Added in v3 mutation".into(),
+                embedding: None,
+                metadata: BTreeMap::from([("kind".into(), "memory".into())]),
+            },
+        )
+        .unwrap();
+        mutator.finish().unwrap();
+    }
+
+    let v3_selector = std::fs::read(dir.0.join(OUT_OF_CORE_MANIFEST_FILE)).unwrap();
+
+    // 1. Unauthorized v3 -> v15 Malayalam migration fails closed.
+    let unauth_ml =
+        SearchStorageMigrationOptions::new(SearchOutOfCoreStorageFormat::Compatible, false)
+            .with_analyzer_language(SearchLanguage::Malayalam);
+    assert!(open_migrated(&dir.0, &unauth_ml)
+        .unwrap_err()
+        .to_string()
+        .contains("authorize_one_way_upgrade"));
+    assert_eq!(
+        std::fs::read(dir.0.join(OUT_OF_CORE_MANIFEST_FILE)).unwrap(),
+        v3_selector
+    );
+
+    // 2. Pre-publish failure leaves v3 intact; retry succeeds and stamps v15.
+    let auth_ml =
+        SearchStorageMigrationOptions::new(SearchOutOfCoreStorageFormat::Compatible, true)
+            .with_analyzer_language(SearchLanguage::Malayalam);
+    inject_fail_before_publish(true);
+    assert!(open_migrated(&dir.0, &auth_ml)
+        .unwrap_err()
+        .to_string()
+        .contains("injected migration"));
+    assert_eq!(
+        std::fs::read(dir.0.join(OUT_OF_CORE_MANIFEST_FILE)).unwrap(),
+        v3_selector
+    );
+
+    let (ml_reader, ml_report) = open_migrated(&dir.0, &auth_ml).unwrap();
+    assert!(ml_report.migrated);
+    assert_eq!(
+        ml_report.new_min_reader_version,
+        manifest_version::INDIC_LANGUAGE_ANALYZER_VERSION
+    );
+    assert_eq!(
+        ml_reader.lexical_analyzer_mode(),
+        SearchLexicalAnalyzerMode::UnicodeFold
+    );
+    assert_eq!(
+        ml_reader.analyzer_language(),
+        Some(SearchLanguage::Malayalam)
+    );
+    let v15_selector = std::fs::read(dir.0.join(OUT_OF_CORE_MANIFEST_FILE)).unwrap();
+    assert_eq!(
+        SearchOutOfCoreManifestBody::decode_for_reader_version(
+            &v15_selector,
+            None,
+            manifest_version::CJK_LANGUAGE_ANALYZER_VERSION,
+        )
+        .unwrap_err(),
+        HawDBError::UnsupportedStorageFormat(StorageFormatError::UnsupportedVersion {
+            format: hawdb_core::SEARCH_PROJECTION_MANIFEST_FORMAT,
+            found: manifest_version::INDIC_LANGUAGE_ANALYZER_VERSION,
+            supported: manifest_version::CJK_LANGUAGE_ANALYZER_VERSION,
+        })
+    );
+    #[cfg(feature = "full-text-search")]
+    {
+        let hits = ml_reader
+            .search_hits(
+                "കേരളത്തിൽ",
+                None,
+                SearchMode::Text,
+                query_options(10, BTreeMap::new()),
+                SearchOutOfCoreExecutionContext::default(),
+                SearchHitHydration::Metadata,
+            )
+            .unwrap();
+        assert_eq!(hits.result.hits[0].id, "doc:ml");
+    }
+    drop(ml_reader);
+
+    // 3. Lateral v15 Malayalam -> v15 Tamil switch succeeds without one-way flag.
+    let switch_ta =
+        SearchStorageMigrationOptions::new(SearchOutOfCoreStorageFormat::Compatible, false)
+            .with_analyzer_language(SearchLanguage::Tamil);
+    let (ta_reader, ta_report) = open_migrated(&dir.0, &switch_ta).unwrap();
+    assert!(ta_report.migrated);
+    assert_eq!(
+        ta_report.new_min_reader_version,
+        manifest_version::INDIC_LANGUAGE_ANALYZER_VERSION
+    );
+    assert_eq!(ta_reader.analyzer_language(), Some(SearchLanguage::Tamil));
+    #[cfg(feature = "full-text-search")]
+    {
+        let hits = ta_reader
+            .search_hits(
+                "தமிழ்நாட்டில்",
+                None,
+                SearchMode::Text,
+                query_options(10, BTreeMap::new()),
+                SearchOutOfCoreExecutionContext::default(),
+                SearchHitHydration::Metadata,
+            )
+            .unwrap();
+        assert_eq!(hits.result.hits[0].id, "doc:ta");
+    }
+    drop(ta_reader);
+
+    // 4. Upgrading v14 Chinese -> v15 Tamil requires authorize_one_way_upgrade.
+    let zh_dir = TempDir::new("v14-zh-to-v15-ta");
+    let mut zh_writer = SearchOutOfCoreGenerationWriter::create(
+        &zh_dir.0,
+        SearchOutOfCoreGenerationBuildOptions {
+            analyzer_lexicon: SearchAnalyzerLexicon::default()
+                .with_analyzer_language(SearchLanguage::Chinese),
+            source_graph_commit_epoch: Some(1),
+            ..Default::default()
+        },
+    )
+    .unwrap()
+    .with_storage_format(SearchOutOfCoreStorageFormat::Compatible);
+    for doc in &docs {
+        zh_writer.push(doc.clone()).unwrap();
+    }
+    zh_writer.finish().unwrap();
+    let unauth_ta =
+        SearchStorageMigrationOptions::new(SearchOutOfCoreStorageFormat::Compatible, false)
+            .with_analyzer_language(SearchLanguage::Tamil);
+    assert!(open_migrated(&zh_dir.0, &unauth_ta)
+        .unwrap_err()
+        .to_string()
+        .contains("authorize_one_way_upgrade"));
+    let auth_ta =
+        SearchStorageMigrationOptions::new(SearchOutOfCoreStorageFormat::Compatible, true)
+            .with_analyzer_language(SearchLanguage::Tamil);
+    let (ta2_reader, ta2_report) = open_migrated(&zh_dir.0, &auth_ta).unwrap();
+    assert!(ta2_report.migrated);
+    assert_eq!(
+        ta2_report.new_min_reader_version,
+        manifest_version::INDIC_LANGUAGE_ANALYZER_VERSION
+    );
+    assert_eq!(ta2_reader.analyzer_language(), Some(SearchLanguage::Tamil));
+    drop(ta2_reader);
+
+    // 5. Migrating German+compound (v13) laterally to Malayalam (v15) fails closed.
+    let dc_dir = TempDir::new("v13-compound-to-ml");
+    let mut dc_writer = SearchOutOfCoreGenerationWriter::create(
+        &dc_dir.0,
+        SearchOutOfCoreGenerationBuildOptions {
+            analyzer_lexicon: SearchAnalyzerLexicon::default()
+                .with_analyzer_language(SearchLanguage::German)
+                .with_compound_splitting(true),
+            source_graph_commit_epoch: Some(1),
+            ..Default::default()
+        },
+    )
+    .unwrap()
+    .with_storage_format(SearchOutOfCoreStorageFormat::Compatible);
+    dc_writer.push(docs[0].clone()).unwrap();
+    dc_writer.finish().unwrap();
+    let dc_to_ml =
+        SearchStorageMigrationOptions::new(SearchOutOfCoreStorageFormat::Compatible, true)
+            .with_analyzer_language(SearchLanguage::Malayalam);
+    assert!(matches!(
+        open_migrated(&dc_dir.0, &dc_to_ml),
+        Err(HawDBError::Semantic(_))
+    ));
+}

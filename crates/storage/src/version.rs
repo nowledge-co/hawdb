@@ -142,6 +142,13 @@ pub enum VersionKey {
         index: String,
         prefix: RelationalKey,
     },
+    /// A proper leading tuple of the declared primary key. Read-only
+    /// invalidation, never a write intent or a physical index identity.
+    ReadRelationalPrimaryPrefix {
+        table: String,
+        prefix: RelationalKey,
+        scope: PrimaryPrefixScope,
+    },
     GraphNode(NodeId),
     GraphRelationship(RelId),
     GraphAdjacency {
@@ -164,6 +171,17 @@ pub enum VersionKey {
     AppendTable(String),
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum PrimaryPrefixScope {
+    /// Invalidate for every row change, including payload replacements.
+    Rows,
+    /// Only the set of primary keys is observable.
+    Membership,
+    /// Reader-only bound for ascending BIGINT LIMIT 1. Writers continue to
+    /// stamp Membership. Validation refines a changed prefix using row history.
+    ThroughFirst(i64),
+}
+
 impl CowPageWeight for VersionKey {
     fn cow_page_bytes(&self) -> usize {
         let base = std::mem::size_of::<Self>();
@@ -182,6 +200,9 @@ impl CowPageWeight for VersionKey {
                 .saturating_add(property.len())
                 .saturating_add(std::mem::size_of::<crate::Value>())
                 .saturating_add(value.cow_page_bytes()),
+            Self::ReadRelationalPrimaryPrefix { table, prefix, .. } => base
+                .saturating_add(table.len())
+                .saturating_add(relational_key_bytes(prefix)),
             Self::ReadRelationalIndexPrefix {
                 table,
                 index,
@@ -390,6 +411,7 @@ fn cmp_relational_row_refs(
         | VersionKey::ReadRelationshipDomain(_)
         | VersionKey::ReadRelationalTableDomain(_)
         | VersionKey::ReadNodeProperty { .. }
+        | VersionKey::ReadRelationalPrimaryPrefix { .. }
         | VersionKey::ReadRelationalIndexPrefix { .. }
         | VersionKey::GraphNode(_)
         | VersionKey::GraphRelationship(_)
@@ -1300,6 +1322,7 @@ pub(crate) fn is_read_summary_key(key: &VersionKey) -> bool {
             | VersionKey::ReadRelationshipDomain(_)
             | VersionKey::ReadRelationalTableDomain(_)
             | VersionKey::ReadNodeProperty { .. }
+            | VersionKey::ReadRelationalPrimaryPrefix { .. }
             | VersionKey::ReadRelationalIndexPrefix { .. }
     )
 }
@@ -1461,6 +1484,11 @@ mod tests {
                 label: "Memory".into(),
                 property: "name".into(),
                 value: Box::new(crate::Value::String("a".into())),
+            },
+            VersionKey::ReadRelationalPrimaryPrefix {
+                table: "rows".into(),
+                prefix: RelationalKey(vec![crate::relational::RelationalValue::BigInt(1)]),
+                scope: super::PrimaryPrefixScope::Membership,
             },
             VersionKey::ReadRelationalIndexPrefix {
                 table: "rows".into(),

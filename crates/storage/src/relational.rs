@@ -9024,6 +9024,37 @@ fn visit_bound_mutation_candidate_rows<'a>(
         {
             return visit_secondary_index_rows(segment, lookup, visit);
         }
+        // A prepared UPDATE can name the parent of a contiguous group of
+        // child rows without binding the final component of the key. Keep
+        // residual predicate evaluation in the caller, as for owned writes.
+        if schema.primary_key.len() > 1 {
+            let mut prefix = Vec::new();
+            for column in &schema.primary_key {
+                let Some(value) = bound_equality(predicate, params, column) else {
+                    break;
+                };
+                let Some(position) = schema.column_position(column) else {
+                    break;
+                };
+                if !schema.columns[position]
+                    .scalar_type
+                    .same_value_domain(value.scalar_type())
+                {
+                    break;
+                }
+                prefix.push(value.clone());
+            }
+            if !prefix.is_empty() {
+                let range =
+                    RelationalKeyRange::from_prefix_bounds(RelationalKey(prefix), None, None)?;
+                for (key, row) in segment.rows.range(Some(range)) {
+                    if !visit(key, row)? {
+                        break;
+                    }
+                }
+                return Ok(());
+            }
+        }
     }
     for (key, row) in segment.rows.range(None) {
         if !visit(key, row)? {
@@ -13537,10 +13568,22 @@ fn apply_update_small_source(
             .iter()
             .all(|entry| entry.old_key.as_ref() == Some(&entry.new_key));
     if all_in_place {
-        // Non-PK updates replace rows in place without a remove+insert cycle:
-        // this skips one redundant CoW page clone per update and lets
-        // `RelationalRowPages::insert` preserve shared pages on no-op updates (#2163).
+        // The resident row already owns the key. Move the matched key into
+        // the commit change set instead of cloning it and inserting it again.
+        // Controlled replay retains its separately metered copy and split path.
         for entry in updates.into_entries() {
+            if checkpoint_allocations.is_none() {
+                segment
+                    .rows
+                    .replace_existing(&entry.new_key, entry.row)
+                    .ok_or_else(|| {
+                        RelationalError::Corruption(format!(
+                            "missing matched UPDATE row in {table}"
+                        ))
+                    })?;
+                changed_keys.insert_owned(entry.new_key);
+                continue;
+            }
             insert_changed_key_small_with_allocations(
                 &mut changed_keys,
                 &entry.new_key,
@@ -15064,15 +15107,22 @@ pub(crate) fn validate_row(
     schema: &RelationalTableSchema,
     row: &RelationalRow,
 ) -> Result<(), RelationalError> {
-    if row.values.len() != schema.columns.len() {
+    validate_row_values(schema, &row.values)
+}
+
+pub(crate) fn validate_row_values(
+    schema: &RelationalTableSchema,
+    values: &[RelationalValue],
+) -> Result<(), RelationalError> {
+    if values.len() != schema.columns.len() {
         return Err(RelationalError::Schema(format!(
             "table {} expects {} columns but row has {}",
             schema.name,
             schema.columns.len(),
-            row.values.len()
+            values.len()
         )));
     }
-    for (column, value) in schema.columns.iter().zip(row.values.iter()) {
+    for (column, value) in schema.columns.iter().zip(values.iter()) {
         validate_value_type(column, value)?;
     }
     Ok(())
@@ -17464,6 +17514,83 @@ fn row_key(row: &RelationalRow, positions: &[usize]) -> RelationalKey {
             .map(|position| row.values[*position].clone())
             .collect(),
     )
+}
+
+#[test]
+fn bound_mutation_visits_only_the_composite_parent_and_keeps_residuals() {
+    use bound_write::{BoundParams, BoundPredicate};
+    let names = ["parent", "line", "amount"];
+    let schema = RelationalTableSchema {
+        name: "lines".into(),
+        columns: names
+            .iter()
+            .map(|name| RelationalColumnSchema {
+                name: (*name).into(),
+                scalar_type: RelationalScalarType::BigInt,
+                nullable: false,
+                default: None,
+            })
+            .collect(),
+        primary_key: vec!["parent".into(), "line".into()],
+        unique_constraints: vec![],
+        foreign_keys: vec![],
+        indexes: vec![],
+        materialized_view: None,
+    };
+    let mut segment = RelationalTableSegment::default();
+    for parent in 0..100 {
+        for line in 0..10 {
+            let values = vec![
+                RelationalValue::BigInt(parent),
+                RelationalValue::BigInt(line),
+                RelationalValue::BigInt(line % 2),
+            ];
+            segment.rows.insert(
+                RelationalKey(values[..2].to_vec()),
+                RelationalRow::new(values),
+            );
+        }
+    }
+    let eq = |name: &str, slot| {
+        Box::new(BoundPredicate::CompareParam {
+            column: Arc::from(name),
+            op: RelationalComparisonOp::Eq,
+            slot,
+        })
+    };
+    let params = BoundParams::from_vec(vec![
+        RelationalValue::BigInt(55),
+        RelationalValue::BigInt(1),
+    ]);
+    let predicate = BoundPredicate::And(eq("parent", 0), eq("amount", 1));
+    let mut visited = 0;
+    let mut matches = 0;
+    visit_bound_mutation_candidate_rows(
+        &segment,
+        &schema,
+        &predicate,
+        &params,
+        true,
+        |key, row| {
+            assert_eq!(key.0[0], RelationalValue::BigInt(55));
+            visited += 1;
+            if bound_write::bound_predicate_truth(&schema, row, &predicate, &params)? == Some(true)
+            {
+                matches += 1;
+            }
+            Ok(true)
+        },
+    )
+    .unwrap();
+    assert_eq!((visited, matches), (10, 5));
+    let predicate = BoundPredicate::Or(eq("parent", 0), eq("amount", 1));
+    let mut seen = 0;
+    visit_bound_mutation_candidate_rows(&segment, &schema, &predicate, &params, true, |_, _| {
+        seen += 1;
+        Ok(seen < 23)
+    })
+    .unwrap();
+    assert_eq!(seen, 23);
 }
 
 #[cfg(test)]

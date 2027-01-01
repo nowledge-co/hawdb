@@ -462,13 +462,17 @@ impl SearchOutOfCoreReader {
     ) -> Result<SearchCandidateOutput> {
         let compression = effective_search_candidate_mode(request);
         let execution = request.vector_execution_options(execution)?;
-        let output = match permit {
-            Some(permit) => self.search_with_options_overlay_admitted(
+        let typed_options = crate::TypedSearchQueryOptions::new(
+            query_options(request),
+            hawdb_optimizer_predicate::TypedSearchPredicateSet::empty(),
+        );
+        let typed = match permit {
+            Some(permit) => self.search_with_typed_options_admitted(
                 overlay,
                 &request.query_text,
                 request.query_embedding.as_deref(),
                 request.mode,
-                query_options(request),
+                typed_options,
                 SearchOutOfCoreExecutionContext {
                     access_control: None,
                     compressed_vector_search_mode: compression,
@@ -476,22 +480,25 @@ impl SearchOutOfCoreReader {
                 },
                 permit,
             )?,
-            None => self.search_with_options_compressed_overlay_execution_options(
+            None => self.search_with_typed_options_execution_options(
                 overlay,
                 &request.query_text,
                 request.query_embedding.as_deref(),
                 request.mode,
-                query_options(request),
+                typed_options,
                 compression,
                 execution,
             )?,
         };
-        SearchCandidateOutput::from_search_result(
+        let decision = typed.hybrid_vector_plan_decision().cloned();
+        let output = typed.into_output();
+        Ok(SearchCandidateOutput::from_search_result(
             request,
             compression,
             output.result,
             Some(output.metrics),
-        )
+        )?
+        .with_hybrid_vector_plan_decision(decision))
     }
 
     /// Bind out-of-core typed-predicate candidate evidence under caller execution options.
@@ -578,14 +585,16 @@ impl SearchOutOfCoreReader {
             )?,
         };
         let report = typed.typed_predicate_report().clone();
+        let decision = typed.hybrid_vector_plan_decision().cloned();
         let output = typed.into_output();
-        SearchCandidateOutput::from_search_result_with_typed_report(
+        Ok(SearchCandidateOutput::from_search_result_with_typed_report(
             inner,
             compression,
             output.result,
             Some(output.metrics),
             Some(report),
-        )
+        )?
+        .with_hybrid_vector_plan_decision(decision))
     }
 
     #[doc(hidden)]
@@ -613,14 +622,16 @@ impl SearchOutOfCoreReader {
             },
         )?;
         let report = typed.typed_predicate_report().clone();
+        let decision = typed.hybrid_vector_plan_decision().cloned();
         let output = typed.into_output();
-        SearchCandidateOutput::from_search_result_with_typed_report(
+        Ok(SearchCandidateOutput::from_search_result_with_typed_report(
             request,
             compression,
             output.result,
             Some(output.metrics),
             Some(report),
-        )
+        )?
+        .with_hybrid_vector_plan_decision(decision))
     }
 
     #[doc(hidden)]
@@ -650,14 +661,16 @@ impl SearchOutOfCoreReader {
             permit,
         )?;
         let report = typed.typed_predicate_report().clone();
+        let decision = typed.hybrid_vector_plan_decision().cloned();
         let output = typed.into_output();
-        SearchCandidateOutput::from_search_result_with_typed_report(
+        Ok(SearchCandidateOutput::from_search_result_with_typed_report(
             request,
             compression,
             output.result,
             Some(output.metrics),
             Some(report),
-        )
+        )?
+        .with_hybrid_vector_plan_decision(decision))
     }
 }
 

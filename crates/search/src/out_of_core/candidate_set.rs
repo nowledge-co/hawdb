@@ -595,6 +595,106 @@ impl CandidateSet<'_> {
         }
     }
 
+    pub(super) fn is_unfiltered(&self) -> bool {
+        matches!(self, Self::All(_))
+    }
+
+    /// Streams `(document_id, vector_ordinal)` for every eligible entry in
+    /// `layer` directly from spilled or shared candidate blocks without
+    /// allocating per-entry strings. Returns `Ok(false)` when unfiltered
+    /// (`CandidateSet::All`).
+    #[cfg(feature = "vector-search")]
+    pub(super) fn visit_layer_entries(
+        &self,
+        layer: usize,
+        task_context: Option<&crate::RuntimeTaskContext>,
+        metrics: &mut SearchOutOfCoreMetrics,
+        mut visit: impl FnMut(&str, Option<u64>) -> Result<()>,
+    ) -> Result<bool> {
+        let set = match self {
+            Self::All(_) => return Ok(false),
+            Self::Shared { blocks, .. } => {
+                for block in *blocks {
+                    if block.layer != layer || block.entries.is_empty() {
+                        continue;
+                    }
+                    if let Some(task) = task_context {
+                        crate::build_control::checkpoint(task)?;
+                    }
+                    for (count, (id, ordinal)) in block.entries.iter().enumerate() {
+                        if count & 63 == 0
+                            && let Some(task) = task_context
+                        {
+                            crate::build_control::checkpoint(task)?;
+                        }
+                        visit(id.as_str(), *ordinal)?;
+                    }
+                }
+                return Ok(true);
+            }
+            Self::Spilled(set) => set,
+        };
+        let mut scratch = BlockBuffer::default();
+        for block in &set.blocks {
+            if block.layer != layer || block.cardinality == 0 {
+                continue;
+            }
+            if let Some(task) = task_context {
+                crate::build_control::checkpoint(task)?;
+            }
+            let length = set.checked_block_length(block)?;
+            let bytes = set.read_block_bytes_into(block, length, &mut scratch, metrics)?;
+            let mut offset = 0usize;
+            let mut count = 0usize;
+            while offset < bytes.len() {
+                if count & 63 == 0
+                    && let Some(task) = task_context
+                {
+                    crate::build_control::checkpoint(task)?;
+                }
+                if count == block.cardinality {
+                    return Err(HawDBError::Storage(
+                        "search candidate block count exceeded".into(),
+                    ));
+                }
+                let end = offset.saturating_add(4);
+                let len_bytes = bytes.get(offset..end).ok_or_else(|| {
+                    HawDBError::Storage("search candidate block has a truncated length".into())
+                })?;
+                let id_len = u32::from_le_bytes(len_bytes.try_into().unwrap()) as usize;
+                offset = end;
+                let end = offset.checked_add(id_len).ok_or_else(|| {
+                    HawDBError::Storage("search candidate id length overflows".into())
+                })?;
+                let id = std::str::from_utf8(bytes.get(offset..end).ok_or_else(|| {
+                    HawDBError::Storage("search candidate block has a truncated id".into())
+                })?)
+                .map_err(|error| {
+                    HawDBError::or_stop(&error, || {
+                        HawDBError::Storage(format!("search candidate id is not UTF-8: {error}"))
+                    })
+                })?;
+                offset = end;
+                let end = offset.saturating_add(std::mem::size_of::<u64>());
+                let ord_bytes = bytes.get(offset..end).ok_or_else(|| {
+                    HawDBError::Storage(
+                        "search candidate block has a truncated vector ordinal".into(),
+                    )
+                })?;
+                let raw_ord = u64::from_le_bytes(ord_bytes.try_into().unwrap());
+                offset = end;
+                count = count.saturating_add(1);
+                visit(id, (raw_ord != u64::MAX).then_some(raw_ord))?;
+            }
+            if count != block.cardinality {
+                return Err(HawDBError::Storage(
+                    "search candidate block count mismatch".into(),
+                ));
+            }
+        }
+        Ok(true)
+    }
+
     pub(super) fn segment_cardinality(&self, layer: usize, segment_id: u64) -> usize {
         match self {
             Self::All(_) => usize::MAX,
@@ -783,6 +883,21 @@ impl CandidateSet<'_> {
             }
         }
         Ok((out, total, resident_bytes))
+    }
+
+    #[cfg(feature = "vector-search")]
+    pub(super) fn vector_allowlist_required_bytes(&self, layer: usize) -> Result<usize> {
+        match self {
+            Self::All(_) => Ok(0),
+            Self::Spilled(set) => {
+                let (_, _, required_working_bytes) = set.vector_allowlist_layout(layer)?;
+                Ok(usize::try_from(required_working_bytes).unwrap_or(usize::MAX))
+            }
+            Self::Shared { .. } => {
+                Ok(usize::try_from(self.vector_allowlist_working_bytes(layer)?)
+                    .unwrap_or(usize::MAX))
+            }
+        }
     }
 
     #[cfg(feature = "vector-search")]
@@ -1138,6 +1253,12 @@ impl BlockBuffer {
 pub(super) struct Ordinals {
     values: Vec<u64>,
     _memory: Option<QueryMemoryLease>,
+}
+#[cfg(feature = "vector-search")]
+impl Ordinals {
+    pub(super) fn into_vec(self) -> Vec<u64> {
+        self.values
+    }
 }
 #[cfg(feature = "vector-search")]
 impl std::ops::Deref for Ordinals {

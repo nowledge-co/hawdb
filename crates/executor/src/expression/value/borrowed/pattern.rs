@@ -348,6 +348,61 @@ pub(super) fn evaluate<'a>(
     // values, with its seeded program; the WHERE still decides every match
     // (#1607). Seed values that are NULL or not nodes cannot equal the node.
     let mut _seeds = account.reserve(0)?;
+    let mut endpoint_keys = None;
+    if pattern.seeds.is_none()
+        && let Some(GraphMatchStep::Node(first)) = pattern.program.steps.first()
+        && let Some(predicate) = pattern.predicate.as_ref()
+        && let Some((property, keys)) = endpoint_pair(predicate, &first.variable)
+        && let Some(label) = scope.catalog.label_id(&first.label)
+        && scope.catalog.has_scalar_property_index(label, property)
+    {
+        // Invalid relationship values only raise errors if WHERE actually
+        // runs. Never catch execution errors here: work limits, cancellation
+        // and storage failures must propagate even during a probe.
+        let read = |expr: &ProjectionExpression| -> Result<Option<i64>> {
+            use ProjectionExpression as E;
+            let E::PropertyAccess { expression, key } = expr else {
+                return Ok(None);
+            };
+            let E::RelationshipValueEndpoint {
+                endpoint,
+                relationship,
+                visibility: None,
+            } = expression.as_ref()
+            else {
+                return Ok(None);
+            };
+            let E::LocalVariable {
+                name,
+                property: None,
+            } = relationship.as_ref()
+            else {
+                return Ok(None);
+            };
+            let Some(rel) = scope.locals.and_then(|locals| locals.get(name)) else {
+                return Ok(None);
+            };
+            let node = relationship_value_endpoint(
+                *endpoint,
+                rel,
+                None,
+                scope.catalog,
+                Some(account),
+                Some(graph),
+                EndpointMode::Probe,
+            )?;
+            let value = temporal::property(node, key, Some(account))?;
+            Ok(match value.as_ref() {
+                Value::Int(v) => Some(*v),
+                _ => None,
+            })
+        };
+        if let Some(a) = read(keys[0])?
+            && let Some(b) = read(keys[1])?
+        {
+            endpoint_keys = Some((property, [a, b]));
+        }
+    }
     let runs = match &pattern.seeds {
         None => SmallRuns::Single((&pattern.program, Cow::Borrowed(&row), identities)),
         Some(seeds) => {
@@ -446,6 +501,7 @@ pub(super) fn evaluate<'a>(
                     graph.context,
                     account,
                     CorrelatedInput {
+                        endpoint_keys,
                         row,
                         identities: identities.as_slice(),
                     },
@@ -717,11 +773,13 @@ pub(super) fn relationship_value_endpoint<'a>(
     catalog: &Catalog,
     account: Option<&QueryMemoryAccount>,
     graph: Option<&ExpressionGraph<'_>>,
+    mode: EndpointMode,
 ) -> Result<ProjectedValue<'a>> {
     let name = endpoint.function_name();
     let fields = match relationship {
         Value::Null => return Ok(ProjectedValue::scalar(Value::Null)),
         Value::Map(fields) => fields,
+        _ if mode == EndpointMode::Probe => return Ok(ProjectedValue::scalar(Value::Null)),
         value => {
             return Err(HawDBError::Execution(format!(
                 "{name}() requires a relationship, got {:?}",
@@ -741,6 +799,9 @@ pub(super) fn relationship_value_endpoint<'a>(
     let (Some(id), Some(source), Some(target)) =
         (field("_id"), field("source_id"), field("target_id"))
     else {
+        if mode == EndpointMode::Probe {
+            return Ok(ProjectedValue::scalar(Value::Null));
+        }
         return Err(not_a_relationship());
     };
     let what = format!("{name}() of a relationship value");
@@ -753,7 +814,7 @@ pub(super) fn relationship_value_endpoint<'a>(
         // Under a visibility policy an absent relationship reads like one
         // whose endpoint is hidden, so guessed ids cannot probe whether a
         // relationship exists.
-        if visibility.is_some() {
+        if visibility.is_some() || mode == EndpointMode::Probe {
             return Ok(ProjectedValue::scalar(Value::Null));
         }
         return Err(not_a_relationship());
@@ -866,6 +927,69 @@ fn read_node<'a>(
     allocated(node_value_bytes(&node, catalog), Some(account), || {
         node_value(&node, catalog)
     })
+}
+
+#[derive(PartialEq, Eq)]
+pub(super) enum EndpointMode {
+    Evaluate,
+    Probe,
+}
+
+// Restrict pruning to a symmetric pair of endpoint comparisons. No
+// arithmetic, function calls or unrelated disjuncts may be skipped.
+fn endpoint_pair<'a>(
+    predicate: &'a ProjectionExpression,
+    first: &str,
+) -> Option<(&'a str, [&'a ProjectionExpression; 2])> {
+    use ProjectionExpression as E;
+    fn arm(e: &E) -> Option<(&str, &str, &E, &str, &E)> {
+        let E::Binary {
+            left,
+            op: ScalarBinaryOp::And,
+            right,
+        } = e
+        else {
+            return None;
+        };
+        let (a, key, x) = comparison(left)?;
+        let (b, other, y) = comparison(right)?;
+        (key == other).then_some((a, key, x, b, y))
+    }
+    fn comparison(e: &E) -> Option<(&str, &str, &E)> {
+        let E::Binary {
+            left,
+            op: ScalarBinaryOp::Eq,
+            right,
+        } = e
+        else {
+            return None;
+        };
+        let E::Property { variable, property } = left.as_ref() else {
+            return None;
+        };
+        let E::PropertyAccess { expression, key } = right.as_ref() else {
+            return None;
+        };
+        let E::RelationshipValueEndpoint { relationship, .. } = expression.as_ref() else {
+            return None;
+        };
+        (property == key
+            && matches!(
+                relationship.as_ref(),
+                E::LocalVariable { property: None, .. }
+            ))
+        .then_some((variable, property, right))
+    }
+    let E::Binary {
+        left,
+        op: ScalarBinaryOp::Or,
+        right,
+    } = predicate
+    else {
+        return None;
+    };
+    let (a, key, x, b, y) = arm(left)?;
+    (first == a && arm(right)? == (a, key, y, b, x)).then_some((key, [x, y]))
 }
 
 #[cfg(test)]

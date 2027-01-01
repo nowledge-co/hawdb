@@ -837,6 +837,35 @@ fn explain_expression(expression: &SqlExpression) -> String {
             if *as_text { "->>" } else { "->" },
             explain_expression(right)
         ),
+        ExprKind::Window {
+            function,
+            arguments,
+            window,
+        } => {
+            let args = arguments
+                .iter()
+                .map(explain_expression)
+                .collect::<Vec<_>>()
+                .join(", ");
+            let mut clauses = Vec::new();
+            if !window.partition_by.is_empty() {
+                let parts = window
+                    .partition_by
+                    .iter()
+                    .map(explain_expression)
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                clauses.push(format!("PARTITION BY {parts}"));
+            }
+            if !window.order_by.is_empty() {
+                clauses.push(format!("ORDER BY {}", explain_order_by(&window.order_by)));
+            }
+            format!(
+                "{}({args}) OVER ({})",
+                function.as_str().to_ascii_uppercase(),
+                clauses.join(" ")
+            )
+        }
         ExprKind::Function {
             name,
             arguments,

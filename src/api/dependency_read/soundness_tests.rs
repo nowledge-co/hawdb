@@ -356,3 +356,43 @@ fn reverted_index_values_still_conflict() {
     assert_eq!(accepted, 4);
     assert_eq!(rejected, 4);
 }
+
+#[test]
+fn ordered_first_key_uses_the_pinned_source_even_after_an_intervening_insert() {
+    let query = "SELECT id FROM queue WHERE tenant=$1 ORDER BY id ASC LIMIT 1";
+    let params = [Value::Int(1)];
+    for (first, inserted) in [(10, 9), (10, 11), (i64::MAX, 0), (i64::MIN, 0)] {
+        let mut db = Database::new();
+        db.query_sql("CREATE TABLE queue (tenant BIGINT, id BIGINT, PRIMARY KEY(tenant,id))")
+            .unwrap();
+        db.query_sql_with_params("INSERT INTO queue VALUES (1,$1)", &[Value::Int(first)])
+            .unwrap();
+        let mut read = db.begin_prepared_read(limits()).unwrap();
+        db.query_sql_with_params("INSERT INTO queue VALUES (1,$1)", &[Value::Int(inserted)])
+            .unwrap();
+        let pinned = read
+            .query_sql_with_params(query, &params)
+            .unwrap()
+            .rows
+            .into_rows();
+        assert_eq!(pinned[0]["id"], Value::Int(first));
+        let deps = read.finish().unwrap();
+        let live = db
+            .query_sql_with_params(query, &params)
+            .unwrap()
+            .rows
+            .into_rows();
+        assert_eq!(live[0]["id"], Value::Int(first.min(inserted)));
+        let result = db
+            .runtime
+            .get()
+            .unwrap()
+            .store
+            .validate_read_dependencies(&deps.graph);
+        if pinned == live {
+            result.unwrap();
+        } else {
+            assert!(matches!(result, Err(GraphReadDependencyError::Conflict(_))));
+        }
+    }
+}

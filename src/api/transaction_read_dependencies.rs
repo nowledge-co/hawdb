@@ -31,6 +31,7 @@ pub struct TransactionReadDependencyUsage {
     pub estimated_bytes: usize,
     pub refused: bool,
     pub exact_relational_rows: usize,
+    /// Distinct primary-key prefix scopes and declared secondary index prefixes.
     pub relational_index_prefixes: usize,
     pub relational_table_domains: usize,
     pub whole_database_barrier: bool,

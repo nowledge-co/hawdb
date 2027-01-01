@@ -446,6 +446,20 @@ impl AppendState {
         self.live_payload_bytes
     }
 
+    /// Estimates the live bytes held by uncommitted append rows for checkpoint
+    /// memory admission planning. Returns `0` when there are no live append
+    /// rows so graph- and relational-only stores keep their exact legacy plan.
+    #[doc(hidden)]
+    pub fn estimated_checkpoint_admission_bytes(&self) -> u64 {
+        if self.live_rows == 0 {
+            return 0;
+        }
+        let rows = u64::try_from(self.live_rows).unwrap_or(u64::MAX);
+        let row_bytes = rows.saturating_mul(std::mem::size_of::<AppendTableRow>() as u64);
+        let payload_bytes = u64::try_from(self.live_payload_bytes).unwrap_or(u64::MAX);
+        row_bytes.saturating_add(payload_bytes)
+    }
+
     pub fn checkpoint_rows(
         &self,
         max_rows: usize,

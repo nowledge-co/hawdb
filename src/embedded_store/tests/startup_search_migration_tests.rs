@@ -2656,3 +2656,120 @@ fn startup_v3_to_v14_cjk_language_migration_and_reopen() {
     .unwrap();
     drop(reopened);
 }
+
+#[test]
+fn startup_v3_to_v15_indic_language_migration_and_reopen() {
+    use hawdb_search::{SearchAnalyzerLexicon, SearchLanguage};
+
+    let fixture = StartupFixture::new("startup-v3-to-v15-indic");
+    let docs = vec![
+        SearchDocument {
+            id: "memory:ml".into(),
+            title: "കേരളം അവന\u{0D4D}\u{200D}".into(),
+            content: "കൊച്ചി വിഷയങ്ങൾ".into(),
+            embedding: None,
+            metadata: BTreeMap::from([
+                ("kind".into(), "memory".into()),
+                ("external_id".into(), "ml".into()),
+            ]),
+        },
+        SearchDocument {
+            id: "memory:ta".into(),
+            title: "தமிழ்நாடு ஶ்ரீ".into(),
+            content: "புத்தகங்கள்".into(),
+            embedding: None,
+            metadata: BTreeMap::from([
+                ("kind".into(), "memory".into()),
+                ("external_id".into(), "ta".into()),
+            ]),
+        },
+    ];
+    seed_bound_fixture(&fixture, &docs);
+
+    let auth_ml =
+        SearchStorageMigrationOptions::new(SearchOutOfCoreStorageFormat::CompactDeduplicated, true)
+            .with_analyzer_language(SearchLanguage::Malayalam);
+    let (handle, _) = EmbeddedStoreHandle::open_with_options(
+        incremental_options(
+            &fixture,
+            IncrementalSearchMaintenanceOptions::default(),
+            None,
+        )
+        .with_search_storage_format_migration(auth_ml.clone()),
+    )
+    .unwrap();
+    let mig = handle
+        .startup_search_storage_migration_report()
+        .unwrap()
+        .expect("startup migration report must be recorded");
+    assert!(mig.migrated);
+    assert_eq!(mig.previous_min_reader_version, 3);
+    assert_eq!(mig.new_min_reader_version, 15);
+    #[cfg(feature = "full-text-search")]
+    {
+        let hits = handle
+            .search_candidates(&crate::SearchCandidateRequest::text("കേരളത്തിൽ", 10))
+            .unwrap()
+            .into_bounded();
+        assert!(
+            hits.result.hits.iter().any(|hit| hit.id == "memory:ml"),
+            "hits={:?}",
+            hits.result.hits
+        );
+    }
+    drop(handle);
+
+    let mut ml_maintenance = IncrementalSearchMaintenanceOptions::default();
+    ml_maintenance.build_options.analyzer_lexicon =
+        SearchAnalyzerLexicon::default().with_analyzer_language(SearchLanguage::Malayalam);
+    let (reopened, _) = EmbeddedStoreHandle::open_with_options(
+        incremental_options(&fixture, ml_maintenance, None)
+            .with_search_storage_format_migration(auth_ml),
+    )
+    .unwrap();
+    drop(reopened);
+
+    // Lateral switch Malayalam v15 -> Tamil v15 and reopen.
+    let auth_ta =
+        SearchStorageMigrationOptions::new(SearchOutOfCoreStorageFormat::CompactDeduplicated, true)
+            .with_analyzer_language(SearchLanguage::Tamil);
+    let (ta_handle, _) = EmbeddedStoreHandle::open_with_options(
+        incremental_options(
+            &fixture,
+            IncrementalSearchMaintenanceOptions::default(),
+            None,
+        )
+        .with_search_storage_format_migration(auth_ta.clone()),
+    )
+    .unwrap();
+    let ta_mig = ta_handle
+        .startup_search_storage_migration_report()
+        .unwrap()
+        .expect("lateral migration report must be recorded");
+    assert!(ta_mig.migrated);
+    assert_eq!(ta_mig.previous_min_reader_version, 15);
+    assert_eq!(ta_mig.new_min_reader_version, 15);
+    #[cfg(feature = "full-text-search")]
+    {
+        let hits = ta_handle
+            .search_candidates(&crate::SearchCandidateRequest::text("புத்தகங்களில்", 10))
+            .unwrap()
+            .into_bounded();
+        assert!(
+            hits.result.hits.iter().any(|hit| hit.id == "memory:ta"),
+            "hits={:?}",
+            hits.result.hits
+        );
+    }
+    drop(ta_handle);
+
+    let mut ta_maintenance = IncrementalSearchMaintenanceOptions::default();
+    ta_maintenance.build_options.analyzer_lexicon =
+        SearchAnalyzerLexicon::default().with_analyzer_language(SearchLanguage::Tamil);
+    let (ta_reopened, _) = EmbeddedStoreHandle::open_with_options(
+        incremental_options(&fixture, ta_maintenance, None)
+            .with_search_storage_format_migration(auth_ta),
+    )
+    .unwrap();
+    drop(ta_reopened);
+}

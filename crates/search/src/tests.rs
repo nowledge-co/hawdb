@@ -2250,6 +2250,84 @@ fn search_index_cjk_analyzers_and_digest_stability() {
 
 #[test]
 #[cfg(feature = "full-text-search")]
+fn search_index_indic_analyzers_and_digest_stability() {
+    use crate::lexical_projection::{analyzer_digest, analyzer_digest_with_context};
+
+    let legacy = SearchAnalyzerLexicon::default();
+    let fold = SearchAnalyzerLexicon::default().with_unicode_folding(true);
+    let zh =
+        SearchAnalyzerLexicon::default().with_analyzer_language(crate::SearchLanguage::Chinese);
+    let ml =
+        SearchAnalyzerLexicon::default().with_analyzer_language(crate::SearchLanguage::Malayalam);
+    let ta = SearchAnalyzerLexicon::default().with_analyzer_language(crate::SearchLanguage::Tamil);
+    let digests = [
+        analyzer_digest(&legacy),
+        analyzer_digest(&fold),
+        analyzer_digest(&zh),
+        analyzer_digest(&ml),
+        analyzer_digest(&ta),
+    ];
+    for i in 0..digests.len() {
+        for j in (i + 1)..digests.len() {
+            assert_ne!(digests[i], digests[j], "digest collision at ({i}, {j})");
+        }
+    }
+    let task = hawdb_core::RuntimeTaskContext::default();
+    for lex in [&ml, &ta] {
+        assert_eq!(
+            analyzer_digest_with_context(lex, &task).unwrap(),
+            analyzer_digest(lex)
+        );
+        assert_eq!(
+            analyzer_digest(&lex.clone().without_analyzer_language()),
+            analyzer_digest(&fold)
+        );
+        assert_eq!(
+            analyzer_digest(
+                &lex.clone()
+                    .with_lexical_analyzer_mode(SearchLexicalAnalyzerMode::Legacy)
+            ),
+            analyzer_digest(&legacy)
+        );
+    }
+
+    for (lex, doc_title, doc_content, queries) in [
+        (
+            ml,
+            "കേരളം അവന\u{0D4D}\u{200D}",
+            "കൊച്ചി വിഷയങ്ങൾ",
+            vec!["കേരളത്തിൽ", "അവൻ", "ക\u{0D46}\u{0D3E}ച്ചി", "വിഷയം"],
+        ),
+        (
+            ta,
+            "தமிழ்நாடு ஶ்ரீ",
+            "புத்தகங்கள்",
+            vec!["தமிழ்நாட்டில்", "ஸ்ரீ", "புத்தகம்"],
+        ),
+    ] {
+        let mut index = SearchIndex::in_memory().with_analyzer_lexicon(lex);
+        index
+            .upsert(SearchDocument {
+                id: "indic1".into(),
+                title: doc_title.into(),
+                content: doc_content.into(),
+                embedding: None,
+                metadata: BTreeMap::new(),
+            })
+            .unwrap();
+        for query in queries {
+            let hits = index.search(query, None, SearchMode::Text, 10).unwrap();
+            assert_eq!(
+                hits.iter().map(|h| h.id.as_str()).collect::<Vec<_>>(),
+                vec!["indic1"],
+                "query={query:?}"
+            );
+        }
+    }
+}
+
+#[test]
+#[cfg(feature = "full-text-search")]
 fn tokenizer_expands_knowledge_retrieval_aliases() {
     let mut index = SearchIndex::in_memory();
     index

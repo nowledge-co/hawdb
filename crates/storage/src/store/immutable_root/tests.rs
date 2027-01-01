@@ -529,69 +529,78 @@ fn captured_active_wal_writer_reuses_replayed_handle_across_sync_policies() {
 
 #[test]
 fn captured_active_wal_writer_preserves_foreign_name_before_and_after_append_admission() {
-    for after_admission in [false, true] {
-        let mut fixture = BranchFixture::new();
-        let project = fixture.capture_project(32);
-        let revision = project.metadata().unwrap().main().metadata_revision;
-        let request = || CapturedBranchAdmissionRequest {
-            project: &project,
-            branch_id: fixture.main,
-            expected_metadata_revision: revision,
-            durability: DurabilityPolicy::default(),
-            replay_config: WalReplayConfig {
-                max_open_files: 32,
-                strict_capacity_limit: true,
-                ..Default::default()
-            },
-            read_only: false,
-        };
-        let (mut store, mut schema) = GraphStore::admit_captured_branch(request())
-            .unwrap()
-            .into_parts();
-        let wal = store.durable.as_ref().unwrap().wal_path.clone();
-        let saved = wal.with_extension("original");
-        let before = std::fs::read(&wal).unwrap();
-        let named = wal.clone();
-        let original = saved.clone();
-        let foreign = before.clone();
-        let replace = move || {
-            std::fs::rename(&named, original).unwrap();
-            std::fs::write(named, foreign).unwrap();
-        };
-        if after_admission {
-            super::super::durable::AFTER_CAPTURED_WAL_APPEND_OPEN
-                .with(|hook| *hook.borrow_mut() = Some(Box::new(replace)));
-        } else {
-            replace();
-        }
-        let result = store.create_node(&mut schema, "Seed", BTreeMap::new());
-        assert!(
-            matches!(result, Err(HawDBError::StorageIntegrity(message)) if message.contains("captured active WAL writer was replaced"))
-        );
-        assert!(store.ensure_usable().is_err());
-        assert_eq!(std::fs::read(&wal).unwrap(), before);
-        if after_admission {
-            assert!(std::fs::metadata(&saved).unwrap().len() > before.len() as u64);
-            let file = store
-                .durable
-                .as_ref()
+    for (durability, grouped) in [
+        (DurabilityPolicy::SyncOnEveryWrite, false),
+        (DurabilityPolicy::SyncOnEveryWrite, true),
+        (DurabilityPolicy::SyncOnCheckpoint, false),
+    ] {
+        for after_admission in [false, true] {
+            let mut fixture = BranchFixture::new();
+            let project = fixture.capture_project(32);
+            let revision = project.metadata().unwrap().main().metadata_revision;
+            let request = || CapturedBranchAdmissionRequest {
+                project: &project,
+                branch_id: fixture.main,
+                expected_metadata_revision: revision,
+                durability,
+                replay_config: WalReplayConfig {
+                    max_open_files: 32,
+                    strict_capacity_limit: true,
+                    ..Default::default()
+                },
+                read_only: false,
+            };
+            let (mut store, mut schema) = GraphStore::admit_captured_branch(request())
                 .unwrap()
-                .wal_append_file
-                .as_ref()
-                .unwrap();
-            assert!(file.file().matches_native_path(&saved).unwrap());
-        } else {
-            assert_eq!(std::fs::read(&saved).unwrap(), before);
+                .into_parts();
+            if grouped {
+                assert!(store.begin_wal_sync_group().unwrap());
+            }
+            let wal = store.durable.as_ref().unwrap().wal_path.clone();
+            let saved = wal.with_extension("original");
+            let before = std::fs::read(&wal).unwrap();
+            let named = wal.clone();
+            let original = saved.clone();
+            let foreign = before.clone();
+            let replace = move || {
+                std::fs::rename(&named, original).unwrap();
+                std::fs::write(named, foreign).unwrap();
+            };
+            if after_admission {
+                super::super::durable::AFTER_CAPTURED_WAL_APPEND_OPEN
+                    .with(|hook| *hook.borrow_mut() = Some(Box::new(replace)));
+            } else {
+                replace();
+            }
+            let result = store.create_node(&mut schema, "Seed", BTreeMap::new());
+            assert!(
+                matches!(result, Err(HawDBError::StorageIntegrity(message)) if message.contains("captured active WAL writer was replaced"))
+            );
+            assert!(store.ensure_usable().is_err());
+            assert_eq!(std::fs::read(&wal).unwrap(), before);
+            if after_admission {
+                assert!(std::fs::metadata(&saved).unwrap().len() > before.len() as u64);
+                let file = store
+                    .durable
+                    .as_ref()
+                    .unwrap()
+                    .wal_append_file
+                    .as_ref()
+                    .unwrap();
+                assert!(file.file().matches_native_path(&saved).unwrap());
+            } else {
+                assert_eq!(std::fs::read(&saved).unwrap(), before);
+            }
+            drop(store);
+            std::fs::remove_file(&wal).unwrap();
+            std::fs::rename(saved, &wal).unwrap();
+            let reopened = GraphStore::admit_captured_branch(request()).unwrap();
+            // A complete write may recover despite its uncertain acknowledgment.
+            assert_eq!(
+                reopened.store().node_count_for_label(None),
+                if after_admission { 3 } else { 2 }
+            );
         }
-        drop(store);
-        std::fs::remove_file(&wal).unwrap();
-        std::fs::rename(saved, &wal).unwrap();
-        let reopened = GraphStore::admit_captured_branch(request()).unwrap();
-        // A complete write may recover despite its uncertain acknowledgment.
-        assert_eq!(
-            reopened.store().node_count_for_label(None),
-            if after_admission { 3 } else { 2 }
-        );
     }
 }
 

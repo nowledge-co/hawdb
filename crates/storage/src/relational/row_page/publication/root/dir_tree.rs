@@ -469,6 +469,22 @@ pub(super) fn interior_bounds(entries: &[RowPageDirInteriorEntry]) -> (Vec<u8>, 
 
 type BuiltDirRoot = (RowPageDirTableRoot, Vec<u8>, Vec<u8>, u64, u64);
 
+fn sort_disjoint_leaves(
+    leaves: &mut [RowPageDirLeafEntry],
+    overlap: &'static str,
+) -> Result<(), RelationalRowPagePublicationError> {
+    leaves.sort_by(|a, b| a.lower_bound.cmp(&b.lower_bound));
+    if leaves
+        .windows(2)
+        .any(|pair| pair[0].upper_bound >= pair[1].lower_bound)
+    {
+        return Err(RelationalRowPagePublicationError::Admission(
+            overlap.to_string(),
+        ));
+    }
+    Ok(())
+}
+
 fn build_tree_from_leaves(
     writer: &mut DirBlockWriter,
     mut leaves: Vec<RowPageDirLeafEntry>,
@@ -478,18 +494,10 @@ fn build_tree_from_leaves(
     if leaves.is_empty() {
         return Ok(None);
     }
-    leaves.sort_by(|a, b| a.lower_bound.cmp(&b.lower_bound));
-    let mut prev_upper: Option<&[u8]> = None;
-    for entry in &leaves {
-        if let Some(prev) = prev_upper
-            && prev >= entry.lower_bound.as_slice()
-        {
-            return Err(RelationalRowPagePublicationError::Admission(
-                "row-page directory leaf ranges overlap or are unordered".to_string(),
-            ));
-        }
-        prev_upper = Some(&entry.upper_bound);
-    }
+    sort_disjoint_leaves(
+        &mut leaves,
+        "row-page directory leaf ranges overlap or are unordered",
+    )?;
     let leaf_fanout = leaf_fanout.max(2);
     let interior_fanout = interior_fanout.max(2);
     let mut level: Vec<RowPageDirInteriorEntry> = Vec::new();
@@ -820,18 +828,7 @@ fn validate_dirty_disjoint(
         .iter()
         .map(|page| descriptor_to_leaf(&page.descriptor))
         .collect();
-    leaves.sort_by(|a, b| a.lower_bound.cmp(&b.lower_bound));
-    let mut prev_upper: Option<&[u8]> = None;
-    for entry in &leaves {
-        if let Some(prev) = prev_upper
-            && prev >= entry.lower_bound.as_slice()
-        {
-            return Err(RelationalRowPagePublicationError::Admission(
-                "dirty row-page ranges overlap".to_string(),
-            ));
-        }
-        prev_upper = Some(&entry.upper_bound);
-    }
+    sort_disjoint_leaves(&mut leaves, "dirty row-page ranges overlap")?;
     Ok(leaves)
 }
 

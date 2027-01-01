@@ -218,10 +218,21 @@ fn ic10_pattern_predicate_correlates_with_a_list_comprehension_element() {
 #[test]
 fn ic14_pattern_comprehension_inside_reduce_over_path_relationships() {
     let mut db = graph();
+    check_ic14(&mut db);
+}
+
+#[test]
+fn indexed_ic14_pattern_comprehension_inside_reduce_over_path_relationships() {
+    let mut db = graph();
+    db.query("CREATE INDEX ON :Person(id)").unwrap();
+    check_ic14(&mut db);
+}
+
+fn check_ic14(db: &mut Database) {
     // IC14: weight each KNOWS hop of the shortest path by replies between
     // its endpoints, in either direction.
     let weights = rows(
-        &mut db,
+        db,
         "MATCH path = shortestPath((p1:Person {id: 1})-[:KNOWS*..4]-(p2:Person {id: 5})) \
          WITH path, relationships(path) AS rels \
          RETURN [n IN nodes(path) | n.id] AS ids, \
@@ -244,7 +255,7 @@ fn ic14_pattern_comprehension_inside_reduce_over_path_relationships() {
     // Each hop's weight equals a MATCH count over its stored endpoints.
     for (a, b, expected) in [(1, 2, 1), (2, 3, 1), (3, 5, 0)] {
         let count = rows(
-            &mut db,
+            db,
             &format!(
                 "MATCH (a:Person)<-[:HAS_CREATOR]-(:Post)<-[:REPLY_OF]-(:Comment)-[:HAS_CREATOR]->(b:Person) \
                  WHERE (a.id = {a} AND b.id = {b}) OR (a.id = {b} AND b.id = {a}) RETURN count(*) AS n"
@@ -1120,5 +1131,65 @@ fn correlated_call_ranks_each_import_independently() {
             .is_err(),
             "{invalid}"
         );
+    }
+}
+
+#[test]
+fn indexed_endpoint_keys_keep_duplicate_people() {
+    let mut db = graph();
+    db.query("CREATE (:Person {id:1, firstName:'duplicate'})")
+        .unwrap();
+    db.query(
+        "MATCH (d:Person {firstName:'duplicate'}), (b:Person {id:2}) CREATE (d)-[:KNOWS]->(b)",
+    )
+    .unwrap();
+    let q="MATCH (a:Person {firstName:'p1'})-[k:KNOWS]->(b:Person {id:2}) WITH [k] AS rels RETURN [r IN rels | [(x:Person)-[:KNOWS]->(y:Person) WHERE (x.id = startNode(r).id AND y.id = endNode(r).id) OR (x.id = endNode(r).id AND y.id = startNode(r).id) | 1]] AS hits";
+    let expected = rows(&mut db, q);
+    assert_eq!(
+        expected,
+        vec![vec![Value::List(vec![Value::List(vec![
+            Value::Int(1),
+            Value::Int(1)
+        ])])]]
+    );
+    db.query("CREATE INDEX ON :Person(id)").unwrap();
+    assert_eq!(rows(&mut db, q), expected);
+}
+
+#[test]
+fn endpoint_probes_preserve_lazy_predicate_errors() {
+    let mut db = graph();
+    for indexed in [false, true] {
+        if indexed {
+            db.query("CREATE INDEX ON :Person(id)").unwrap();
+        }
+        for rel in [
+            Value::Int(1),
+            Value::Map(BTreeMap::new()),
+            Value::Map(BTreeMap::from([
+                ("_id".into(), Value::Int(99999)),
+                ("source_id".into(), Value::Int(1)),
+                ("target_id".into(), Value::Int(2)),
+            ])),
+        ] {
+            let params = BTreeMap::from([("rels".into(), Value::List(vec![rel]))]);
+            for target in [99, 2] {
+                let query = format!("UNWIND [1] AS one RETURN [r IN $rels | [(x:Person)-[:KNOWS]->(y:Person {{id:{target}}})
+                    WHERE (x.id = startNode(r).id AND y.id = endNode(r).id)
+                       OR (x.id = endNode(r).id AND y.id = startNode(r).id) | 1]] AS hits");
+                let result = db.query_with_params(&query, &params);
+                if target == 99 {
+                    let output = result.unwrap();
+                    assert_eq!(output.rows.len(), 1);
+                    assert_eq!(
+                        output.rows[0].values().cloned().collect::<Vec<_>>(),
+                        vec![Value::List(vec![Value::List(vec![])])]
+                    );
+                } else {
+                    let err = result.unwrap_err().to_string();
+                    assert!(err.contains("startNode() requires a relationship"), "{err}");
+                }
+            }
+        }
     }
 }

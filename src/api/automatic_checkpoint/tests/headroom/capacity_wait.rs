@@ -184,6 +184,8 @@ fn cleanup_control(phase: Phase, delta_bytes: u64) -> Arc<Control> {
             read_only: false,
             wal_sync_group_active: false,
             relational_live: Default::default(),
+            append_live_bytes: 0,
+            max_append_live_bytes: None,
         });
     }
     control

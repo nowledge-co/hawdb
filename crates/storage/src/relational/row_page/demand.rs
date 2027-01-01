@@ -34,6 +34,7 @@ use crate::relational::{
     RelationalValueRef,
 };
 use hawdb_core::{RuntimeCancellationReason, RuntimeTaskContext};
+use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::fmt;
 use std::num::{NonZeroU32, NonZeroUsize};
@@ -84,6 +85,20 @@ pub(super) struct RelationalRowPageOverlayPoint<'a> {
     pub primary_key: RelationalKey,
     pub value: RelationalRowPageProjectedOverlayValue,
     pub overflow_root: Option<&'a RelationalOverflowRootReader>,
+}
+
+pub(super) struct RelationalRowPageOverlayPointRef<'a> {
+    pub table: &'a str,
+    pub primary_key: &'a RelationalKey,
+    pub value: RelationalRowPageProjectedOverlayValue,
+    pub overflow_root: Option<&'a RelationalOverflowRootReader>,
+}
+
+struct OverlayPointInput<'a> {
+    table: &'a str,
+    primary_key: Cow<'a, RelationalKey>,
+    value: RelationalRowPageProjectedOverlayValue,
+    overflow_root: Option<&'a RelationalOverflowRootReader>,
 }
 
 pub(super) trait RelationalRowPageOverlayCursor {
@@ -434,6 +449,56 @@ impl RelationalRowPageDemandReader {
         ),
         RelationalRowPageDemandReadError,
     > {
+        self.points_projected_fields_impl(
+            table,
+            primary_keys.iter(),
+            fields,
+            limits,
+            hydration,
+            task,
+        )
+    }
+
+    pub(super) fn points_projected_fields_borrowed(
+        &self,
+        table: &str,
+        primary_keys: &[&RelationalKey],
+        fields: RelationalRowPageProjectedFields<'_>,
+        limits: RelationalRowPageDemandReadLimits,
+        hydration: &mut RelationalHydrationBudget,
+        task: &RuntimeTaskContext,
+    ) -> Result<
+        (
+            BTreeMap<RelationalKey, RelationalProjectedRow>,
+            RelationalRowPageDemandReadReport,
+        ),
+        RelationalRowPageDemandReadError,
+    > {
+        self.points_projected_fields_impl(
+            table,
+            primary_keys.iter().copied(),
+            fields,
+            limits,
+            hydration,
+            task,
+        )
+    }
+
+    fn points_projected_fields_impl<'a>(
+        &self,
+        table: &str,
+        primary_keys: impl ExactSizeIterator<Item = &'a RelationalKey>,
+        fields: RelationalRowPageProjectedFields<'_>,
+        limits: RelationalRowPageDemandReadLimits,
+        hydration: &mut RelationalHydrationBudget,
+        task: &RuntimeTaskContext,
+    ) -> Result<
+        (
+            BTreeMap<RelationalKey, RelationalProjectedRow>,
+            RelationalRowPageDemandReadReport,
+        ),
+        RelationalRowPageDemandReadError,
+    > {
         let RelationalRowPageProjectedFields {
             requested_fields,
             hydration_fields,
@@ -444,7 +509,7 @@ impl RelationalRowPageDemandReader {
             .validate_requested_fields(requested_fields, table_root.column_count.get() as usize)?;
         context.admit_descriptor_search(table_root.page_count)?;
 
-        let mut encoded_keys = Vec::with_capacity(
+        let mut encoded_keys: Vec<(Vec<u8>, &'a RelationalKey)> = Vec::with_capacity(
             primary_keys
                 .len()
                 .min(limits.max_rows.get().saturating_add(1)),
@@ -452,7 +517,7 @@ impl RelationalRowPageDemandReader {
         for primary_key in primary_keys {
             let encoded = encode_ordered_relational_key(primary_key)
                 .map_err(|error| RelationalRowPageDemandReadError::Admission(error.to_string()))?;
-            encoded_keys.push((encoded, primary_key.clone()));
+            encoded_keys.push((encoded, primary_key));
         }
         encoded_keys.sort_by(|left, right| left.0.cmp(&right.0));
         encoded_keys.dedup_by(|left, right| left.0 == right.0);
@@ -464,11 +529,11 @@ impl RelationalRowPageDemandReader {
             )));
         }
 
-        type PageGroup = (
+        type PageGroup<'k> = (
             Arc<RelationalRowPageRootDescriptor>,
-            Vec<(Vec<u8>, RelationalKey)>,
+            Vec<(Vec<u8>, &'k RelationalKey)>,
         );
-        let mut page_groups: Vec<PageGroup> = Vec::new();
+        let mut page_groups: Vec<PageGroup<'a>> = Vec::new();
         let mut last_group_ordinal: Option<u64> = None;
         let mut session = self.root.descriptor_session();
         let mut last_page: Option<(u64, Arc<RelationalRowPageRootDescriptor>)> = None;
@@ -539,7 +604,7 @@ impl RelationalRowPageDemandReader {
                     context.decode_row(|| view.decode_projected_row(ordinal, requested_fields))?;
                 context.resolve_projected_row(&mut row, hydration_fields)?;
                 context.record_emitted_row(true)?;
-                rows.insert(primary_key, row);
+                rows.insert(primary_key.clone(), row);
             }
         }
         Ok((rows, context.finish()))
@@ -669,6 +734,7 @@ impl RelationalRowPageDemandReader {
         Ok((Some(row), context.finish()))
     }
 
+    #[cfg(test)]
     pub(super) fn point_projected_overlay(
         &self,
         point: RelationalRowPageOverlayPoint<'_>,
@@ -685,6 +751,41 @@ impl RelationalRowPageDemandReader {
     > {
         self.point_projected_overlay_with_allocations(
             point,
+            limits,
+            hydration,
+            task,
+            hydration_fields,
+            None,
+        )
+    }
+
+    pub(super) fn point_projected_overlay_borrowed(
+        &self,
+        point: RelationalRowPageOverlayPointRef<'_>,
+        limits: RelationalRowPageDemandReadLimits,
+        hydration: &mut RelationalHydrationBudget,
+        task: &RuntimeTaskContext,
+        hydration_fields: Option<&[usize]>,
+    ) -> Result<
+        (
+            Option<RelationalProjectedRow>,
+            RelationalRowPageDemandReadReport,
+        ),
+        RelationalRowPageDemandReadError,
+    > {
+        let RelationalRowPageOverlayPointRef {
+            table,
+            primary_key,
+            value,
+            overflow_root,
+        } = point;
+        self.point_projected_overlay_inner(
+            OverlayPointInput {
+                table,
+                primary_key: Cow::Borrowed(primary_key),
+                value,
+                overflow_root,
+            },
             limits,
             hydration,
             task,
@@ -714,6 +815,42 @@ impl RelationalRowPageDemandReader {
             value,
             overflow_root,
         } = point;
+        self.point_projected_overlay_inner(
+            OverlayPointInput {
+                table,
+                primary_key: Cow::Owned(primary_key),
+                value,
+                overflow_root,
+            },
+            limits,
+            hydration,
+            task,
+            hydration_fields,
+            allocations,
+        )
+    }
+
+    fn point_projected_overlay_inner(
+        &self,
+        point: OverlayPointInput<'_>,
+        limits: RelationalRowPageDemandReadLimits,
+        hydration: &mut RelationalHydrationBudget,
+        task: &RuntimeTaskContext,
+        hydration_fields: Option<&[usize]>,
+        allocations: Option<&crate::background::CheckpointDecodeContext>,
+    ) -> Result<
+        (
+            Option<RelationalProjectedRow>,
+            RelationalRowPageDemandReadReport,
+        ),
+        RelationalRowPageDemandReadError,
+    > {
+        let OverlayPointInput {
+            table,
+            primary_key,
+            value,
+            overflow_root,
+        } = point;
         let initial_budget = *hydration;
         let scratch = allocations.map(|context| crate::background::CheckpointDecodeContext {
             work: context.work.clone(),
@@ -722,34 +859,38 @@ impl RelationalRowPageDemandReader {
         let mut context = DemandReadContext::new(self, limits, hydration, task)?;
         context.allocations = scratch.as_ref();
         context.table_root(table)?;
-        let mut output = None;
         let mut resolve = |_: &mut RelationalProjectedRow,
                            _: &mut RelationalHydrationBudget,
                            _: &RuntimeTaskContext| { Ok(()) };
-        emit_overlay_row(
+        let output = match build_and_resolve_overlay_row(
             &mut context,
             primary_key,
             value,
             overflow_root,
             hydration_fields,
             &mut resolve,
-            &mut |row, _| {
-                let owned = match allocations {
-                    Some(context) => row.to_owned_row_with_allocations(context),
-                    None => Ok(row.to_owned_row()),
-                };
-                let succeeded = owned.is_ok();
-                output = Some(owned);
-                succeeded
-            },
-        )?;
-        let output = match output.transpose() {
-            Ok(output) => output,
-            Err(error) => {
-                *context.hydration = initial_budget;
-                return Err(RelationalRowPageDemandReadError::Admission(
-                    error.to_string(),
-                ));
+        )? {
+            None => None,
+            Some(row) => {
+                context.record_emitted_row(true)?;
+                match allocations {
+                    Some(alloc) => {
+                        match RelationalProjectedRowView::Owned(&row)
+                            .to_owned_row_with_allocations(alloc)
+                        {
+                            Ok(owned) => Some(owned),
+                            Err(error) => {
+                                *context.hydration = initial_budget;
+                                return Err(RelationalRowPageDemandReadError::Admission(
+                                    error.to_string(),
+                                ));
+                            }
+                        }
+                    }
+                    // Ordinary callers already own the freshly assembled row
+                    // and its resolved fields; move it instead of deep-cloning.
+                    None => Some(row),
+                }
             }
         };
         Ok((output, context.finish()))
@@ -1596,29 +1737,25 @@ fn emit_remaining_overlay<Cursor: RelationalRowPageOverlayCursor>(
     Ok(true)
 }
 
-fn emit_overlay_row(
+fn build_and_resolve_overlay_row(
     context: &mut DemandReadContext<'_>,
-    primary_key: RelationalKey,
+    primary_key: Cow<'_, RelationalKey>,
     value: RelationalRowPageProjectedOverlayValue,
     overflow_root: Option<&RelationalOverflowRootReader>,
     hydration_fields: Option<&[usize]>,
     resolve: &mut ProjectedRowResolver<'_>,
-    visit: &mut impl for<'row> FnMut(
-        RelationalProjectedRowView<'row>,
-        &mut RelationalHydrationBudget,
-    ) -> bool,
-) -> Result<bool, RelationalRowPageDemandReadError> {
+) -> Result<Option<RelationalProjectedRow>, RelationalRowPageDemandReadError> {
     let RelationalRowPageProjectedOverlayValue::Present {
         fields,
         binds_overlay_overflow,
     } = value
     else {
-        return Ok(true);
+        return Ok(None);
     };
     context.checkpoint()?;
     context.admit_row()?;
     let mut row = RelationalProjectedRow {
-        primary_key,
+        primary_key: primary_key.into_owned(),
         fields: fields.into_vec(),
     };
     context.record_decoded_row()?;
@@ -1638,6 +1775,32 @@ fn emit_overlay_row(
             resolve(&mut row, context.hydration, context.task)?;
         }
     }
+    Ok(Some(row))
+}
+
+fn emit_overlay_row(
+    context: &mut DemandReadContext<'_>,
+    primary_key: RelationalKey,
+    value: RelationalRowPageProjectedOverlayValue,
+    overflow_root: Option<&RelationalOverflowRootReader>,
+    hydration_fields: Option<&[usize]>,
+    resolve: &mut ProjectedRowResolver<'_>,
+    visit: &mut impl for<'row> FnMut(
+        RelationalProjectedRowView<'row>,
+        &mut RelationalHydrationBudget,
+    ) -> bool,
+) -> Result<bool, RelationalRowPageDemandReadError> {
+    let Some(row) = build_and_resolve_overlay_row(
+        context,
+        Cow::Owned(primary_key),
+        value,
+        overflow_root,
+        hydration_fields,
+        resolve,
+    )?
+    else {
+        return Ok(true);
+    };
     context.record_emitted_row(true)?;
     Ok(visit(
         RelationalProjectedRowView::Owned(&row),

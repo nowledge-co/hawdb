@@ -347,7 +347,11 @@ pub fn cleanup_abandoned_checkpoint_preparations(
             .strip_suffix(".tmp")
             .filter(|name| name.ends_with(".hawdb"))
             .and_then(storage_generation_for_file)
-            .is_some();
+            .is_some()
+            || name
+                .strip_suffix(".payload.tmp")
+                .and_then(parse_append_segment_generation_file)
+                .is_some();
         // A process crash bypasses writer-owned RAII cleanup. Reclaim only
         // recognized regular scratch files here, never by truncating an
         // existing path in a live writer. Unknown files, links and directories

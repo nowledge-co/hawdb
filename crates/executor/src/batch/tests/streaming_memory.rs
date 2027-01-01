@@ -520,6 +520,104 @@ fn variable_length_expand_reads_id_only_adjacency_entries() {
 }
 
 #[test]
+fn incoming_anonymous_parallel_edges_share_projected_targets() {
+    let mut catalog = Catalog::default();
+    let label = catalog.get_or_create_label("Node");
+    let rel = catalog.get_or_create_rel_type("LINK");
+    let wide_edge_payload = "e".repeat(4096);
+    // Two incoming edges have the same source and separate identities.
+    let store = store::ReadFixture {
+        nodes: (0..4)
+            .map(|id| NodeRecord {
+                id: NodeId(id),
+                labels: [label].into_iter().collect(),
+                properties: BTreeMap::from([("id".into(), Value::Int(id as i64))]),
+            })
+            .collect(),
+        relationships: vec![
+            RelRecord {
+                id: RelId(12),
+                source: NodeId(2),
+                target: NodeId(0),
+                rel_type: rel,
+                properties: BTreeMap::from([(
+                    "blob".into(),
+                    Value::String(wide_edge_payload.clone()),
+                )]),
+            },
+            RelRecord {
+                id: RelId(13),
+                source: NodeId(2),
+                target: NodeId(0),
+                rel_type: rel,
+                properties: BTreeMap::from([("blob".into(), Value::String(wide_edge_payload))]),
+            },
+        ],
+        ..Default::default()
+    };
+    let plan = PhysicalPlan::AdjacencyExpandExec {
+        source_variable: "a".into(),
+        source_label: "Node".into(),
+        rel_variable: None,
+        rel_type: "LINK".into(),
+        rel_properties: BTreeMap::new(),
+        target_variable: "b".into(),
+        target_label: "Node".into(),
+        direction: RelationshipDirection::Incoming,
+        min_hops: 1,
+        max_hops: 1,
+        optional: false,
+        graph_budget: None,
+        input: Box::new(PhysicalPlan::FilterExec {
+            predicate: Predicate::PropertyEq {
+                variable: "a".into(),
+                property: "id".into(),
+                value: Value::Int(0),
+            },
+            input: Box::new(PhysicalPlan::SeqNodeScan {
+                variable: "a".into(),
+                label: "Node".into(),
+            }),
+        }),
+    };
+    let plan = PhysicalPlan::FilterExec {
+        predicate: Predicate::PropertyEq {
+            variable: "b".into(),
+            property: "id".into(),
+            value: Value::Int(2),
+        },
+        input: Box::new(plan),
+    };
+    let memory = ExecutionMemoryConfig::default();
+    let ledger = QueryMemoryLedger::new(memory.query_memory_bytes);
+    let observer = QueryExecutionObserver::new(&plan);
+    let mut targets = Vec::new();
+    run_plan_with_observer(
+        &plan,
+        TestRun {
+            catalog: &catalog,
+            store: &store,
+            memory: &memory,
+            ledger: &ledger,
+            observer: &observer,
+            host_scorer: None,
+            execution_limit: ExecutionLimit::unlimited(),
+        },
+        &mut |batch| {
+            for row in batch {
+                targets.push(row.nodes["b"].id.0);
+            }
+            Ok(BatchControl::Continue)
+        },
+    )
+    .unwrap();
+    assert_eq!(targets, vec![2, 2]);
+    assert!(store.adjacency_entry_reads.get() > 0);
+    assert_eq!(store.relationship_copies.get(), 0);
+    assert_eq!(ledger.snapshot().used_bytes, 0);
+}
+
+#[test]
 fn streaming_operators_reuse_ledger_accounts_across_many_batches() {
     let mut catalog = Catalog::default();
     let label = catalog.get_or_create_label("Doc");
@@ -2464,6 +2562,54 @@ fn deferred_hydration_applies_to_seed_vector_and_relationship_scans() {
         .unwrap()
         .peak_tracked_bytes;
     assert!(seed_topn_peak < 8 * 1024, "TopN peak {seed_topn_peak}");
+
+    // IC9-shaped payload fallback belongs after the bounded sort.
+    let prop = |name: &str| ProjectionExpression::Property {
+        variable: "n".into(),
+        property: name.into(),
+    };
+    let fallback = PhysicalPlan::TopNExec {
+        items: vec![SortItem {
+            key: SortKey::Column("rank".into()),
+            direction: SortDirection::Desc,
+        }],
+        offset: 1,
+        limit: 2,
+        input: Box::new(PhysicalPlan::ProjectExec {
+            items: vec![
+                Projection {
+                    name: "rank".into(),
+                    expression: prop("rank"),
+                },
+                Projection {
+                    name: "payload".into(),
+                    expression: ProjectionExpression::Coalesce(vec![
+                        prop("missing"),
+                        prop("embedding_blob"),
+                    ]),
+                },
+            ],
+            input: scan.clone(),
+        }),
+    };
+    let ann =
+        crate::plan_analysis::PlanMemoryAnnotations::analyze(&fallback, &catalog, &store, true);
+    let deferred = ann
+        .deferred_hydration(&fallback)
+        .expect("coalesced payload deferred");
+    assert_eq!(
+        deferred.nodes["n"],
+        Some(BTreeSet::from(["missing".into(), "embedding_blob".into()]))
+    );
+    store.projected_node_reads.set(0);
+    let ledger = QueryMemoryLedger::new(memory.query_memory_bytes);
+    let (rows, _) = run(&fallback, &ledger);
+    assert_eq!(rows.len(), 2);
+    assert_eq!(rows[0].values["rank"], Value::Int(4));
+    assert!(rows
+        .iter()
+        .all(|row| row.values["payload"] == Value::String(wide_blob.clone())));
+    assert_eq!(store.projected_node_reads.get(), 2);
 
     // Aliasing guard: score_column == variable declines deferred hydration.
     let aliased_seed_plan = PhysicalPlan::ProjectExec {

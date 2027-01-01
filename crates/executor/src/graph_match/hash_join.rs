@@ -470,6 +470,7 @@ pub(super) fn stream_graph_match_hash_join(
         )
     });
     let runtime = MatchRuntime {
+        endpoint_keys: None,
         program: &build,
         placed,
         prepared_predicate: build_prepared_predicate,

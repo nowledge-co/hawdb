@@ -55,7 +55,7 @@ pub(crate) fn compact_runs_with_memory(
         memory,
         task_context,
         BoundedExecutor::new,
-        merge_pair,
+        &merge_pair,
     )
 }
 
@@ -83,23 +83,28 @@ pub(super) fn compact_runs_with_memory_on_pool(
             Some(pool) => BoundedExecutor::with_pool(limit, pool.clone()),
             None => BoundedExecutor::new(limit),
         },
-        merge_pair,
+        &merge_pair,
     )
 }
 
+type MergePair<'a> = dyn Fn(
+        &SpillRun,
+        &SpillRun,
+        &crate::QueryMemoryAccount,
+        &crate::kernel::SpillBudgetTracker,
+    ) -> Result<SpillRun>
+    + Sync
+    + 'a;
+
+// Erase the codec callback once per run pair so all operators share the
+// admission and scheduling loop. Record processing stays inside the codec.
 fn compact_runs_with_memory_with_executor(
     runs: Vec<SpillRun>,
     final_run_count: NonZeroUsize,
     memory: CompactionMemory<'_>,
     task_context: Option<&RuntimeTaskContext>,
     make_executor: impl Fn(NonZeroUsize) -> BoundedExecutor,
-    merge_pair: impl Fn(
-            &SpillRun,
-            &SpillRun,
-            &crate::QueryMemoryAccount,
-            &crate::kernel::SpillBudgetTracker,
-        ) -> Result<SpillRun>
-        + Sync,
+    merge_pair: &MergePair<'_>,
 ) -> Result<Vec<SpillRun>> {
     let io_account = memory.spill.elastic_io_account();
     compact_levels(runs, memory.spill, final_run_count, task_context, |pairs| {

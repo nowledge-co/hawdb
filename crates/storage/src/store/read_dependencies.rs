@@ -139,7 +139,13 @@ impl GraphReadDependencies {
     pub fn relational_index_prefix_count(&self) -> usize {
         self.keys
             .iter()
-            .filter(|(key, _)| matches!(key, VersionKey::ReadRelationalIndexPrefix { .. }))
+            .filter(|(key, _)| {
+                matches!(
+                    key,
+                    VersionKey::ReadRelationalIndexPrefix { .. }
+                        | VersionKey::ReadRelationalPrimaryPrefix { .. }
+                )
+            })
             .count()
     }
 
@@ -182,7 +188,8 @@ impl GraphReadDependencies {
                 VersionKey::RelationalRow { table, .. } => Some(
                     VersionKey::ReadRelationalTableDomain(table.as_ref().to_owned()),
                 ),
-                VersionKey::ReadRelationalIndexPrefix { table, .. } => {
+                VersionKey::ReadRelationalPrimaryPrefix { table, .. }
+                | VersionKey::ReadRelationalIndexPrefix { table, .. } => {
                     Some(VersionKey::ReadRelationalTableDomain(table.clone()))
                 }
                 VersionKey::ReadNodeProperty { label, .. } => {
@@ -285,6 +292,7 @@ impl ValidationFailureCounters {
                 | VersionKey::ReadRelationshipDomain(_)
                 | VersionKey::ReadRelationalTableDomain(_)
                 | VersionKey::ReadNodeProperty { .. }
+                | VersionKey::ReadRelationalPrimaryPrefix { .. }
                 | VersionKey::ReadRelationalIndexPrefix { .. } => &self.domain,
                 VersionKey::Schema => &self.schema,
                 VersionKey::GraphNode(_)
@@ -439,7 +447,25 @@ impl GraphStore {
             .map(|(key, _)| key)
             .chain(barrier_keys.iter())
             .chain(has_read_summary.then_some(&VersionKey::ReadBarrier));
+        let mut remaining = 4096usize;
         for key in keys {
+            if let VersionKey::ReadRelationalPrimaryPrefix {
+                table,
+                prefix,
+                scope: crate::version::PrimaryPrefixScope::ThroughFirst(first),
+            } = key
+            {
+                if self.commit_epoch != captured.source_epoch {
+                    self.validate_first_key(
+                        captured.source_epoch,
+                        table,
+                        prefix,
+                        *first,
+                        &mut remaining,
+                    )?;
+                }
+                continue;
+            }
             if let Some(stamp) = self.version_index.stamp(key)
                 && stamp.commit_epoch > captured.source_epoch
             {

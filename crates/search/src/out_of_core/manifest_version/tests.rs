@@ -851,3 +851,111 @@ fn cjk_language_selector_pins_v14_and_refuses_older_readers() {
     assert_eq!(dc_manifest.min_reader_version, COMPOUND_SPLITTING_VERSION);
     assert_eq!(dc_manifest.format_version, READER_VERSION);
 }
+
+#[test]
+fn indic_language_selector_pins_v15_and_refuses_older_readers() {
+    use crate::SearchAnalyzerLexicon;
+    use crate::SearchLanguage;
+
+    for (name, language, doc) in [
+        ("ml", SearchLanguage::Malayalam, "കേരളം മലയാളം"),
+        ("ta", SearchLanguage::Tamil, "தமிழ்நாடு புத்தகங்கள்"),
+    ] {
+        let root = Dir::new(&format!("indic-v15-{name}"));
+        let path = root.search();
+        let lexicon = SearchAnalyzerLexicon::default().with_analyzer_language(language);
+        let options = SearchOutOfCoreGenerationBuildOptions {
+            source_graph_commit_epoch: Some(11),
+            analyzer_lexicon: lexicon,
+            ..Default::default()
+        };
+        let mut writer = SearchOutOfCoreGenerationWriter::create(&path, options).unwrap();
+        writer.push(row("c1", doc).into_document()).unwrap();
+        writer.finish().unwrap();
+
+        let bytes = selector(&path);
+        let manifest = read_as(&bytes, READER_VERSION).unwrap();
+        assert_eq!(
+            manifest.min_reader_version, INDIC_LANGUAGE_ANALYZER_VERSION,
+            "language={language:?}"
+        );
+        assert_eq!(manifest.format_version, READER_VERSION);
+        assert_eq!(manifest.analyzer_language, Some(language));
+        for supported in BASE_VERSION..INDIC_LANGUAGE_ANALYZER_VERSION {
+            assert_refused(
+                read_as(&bytes, supported).unwrap_err(),
+                INDIC_LANGUAGE_ANALYZER_VERSION,
+                supported,
+            );
+        }
+
+        // Forged selectors lowering Indic below v15 or pairing Indic with
+        // compound_splitting must fail strict decode as Storage.
+        for low_version in [
+            LANGUAGE_ANALYZER_VERSION,
+            COMPOUND_SPLITTING_VERSION,
+            CJK_LANGUAGE_ANALYZER_VERSION,
+        ] {
+            let forged_low = future_selector(&bytes, |body| {
+                body.insert("min_reader_version".into(), low_version.into());
+            });
+            assert!(
+                matches!(
+                    read_as(&forged_low, READER_VERSION),
+                    Err(HawDBError::Storage(_))
+                ),
+                "language={language:?} low_version={low_version}"
+            );
+        }
+        let forged_compound = future_selector(&bytes, |body| {
+            body.insert("compound_splitting".into(), true.into());
+        });
+        assert!(
+            matches!(
+                read_as(&forged_compound, READER_VERSION),
+                Err(HawDBError::Storage(_))
+            ),
+            "language={language:?}"
+        );
+    }
+
+    // Existing European (v12), German compound (v13), and Chinese (v14) stay at their floors.
+    for (name, lexicon, expected_min) in [
+        (
+            "de",
+            SearchAnalyzerLexicon::default().with_analyzer_language(SearchLanguage::German),
+            LANGUAGE_ANALYZER_VERSION,
+        ),
+        (
+            "de-compound",
+            SearchAnalyzerLexicon::default()
+                .with_analyzer_language(SearchLanguage::German)
+                .with_compound_splitting(true),
+            COMPOUND_SPLITTING_VERSION,
+        ),
+        (
+            "zh",
+            SearchAnalyzerLexicon::default().with_analyzer_language(SearchLanguage::Chinese),
+            CJK_LANGUAGE_ANALYZER_VERSION,
+        ),
+    ] {
+        let root = Dir::new(&format!("indic-v15-stays-{name}"));
+        let path = root.search();
+        let mut writer = SearchOutOfCoreGenerationWriter::create(
+            &path,
+            SearchOutOfCoreGenerationBuildOptions {
+                source_graph_commit_epoch: Some(11),
+                analyzer_lexicon: lexicon,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        writer
+            .push(row("d1", "Rechnungen 資料庫").into_document())
+            .unwrap();
+        writer.finish().unwrap();
+        let manifest = read_as(&selector(&path), READER_VERSION).unwrap();
+        assert_eq!(manifest.min_reader_version, expected_min, "case={name}");
+        assert_eq!(manifest.format_version, READER_VERSION);
+    }
+}

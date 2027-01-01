@@ -130,7 +130,43 @@ fn allocated<'a>(
     })
 }
 
+/// Returns `true` when `value.to_lowercase()` is guaranteed to be identical to
+/// `value` without allocating. ASCII checks run in a single byte scan; any
+/// non-ASCII suffix verifies each character's `char::to_lowercase()` yields
+/// only itself (which also rejects `'Σ'` so `Final_Sigma` falls back to
+/// `str::to_lowercase()`).
+fn is_already_lowercase(value: &str) -> bool {
+    let bytes = value.as_bytes();
+    let mut index = 0;
+    while index < bytes.len() {
+        let byte = bytes[index];
+        if byte >= 0x80 {
+            return value[index..].chars().all(|ch| {
+                if ch.is_ascii() {
+                    !ch.is_ascii_uppercase()
+                } else {
+                    let mut lower = ch.to_lowercase();
+                    lower.next() == Some(ch) && lower.next().is_none()
+                }
+            });
+        }
+        if byte.is_ascii_uppercase() {
+            return false;
+        }
+        index += 1;
+    }
+    true
+}
+
 fn lowered<'a>(value: &str, account: Option<&QueryMemoryAccount>) -> Result<ProjectedValue<'a>> {
+    if value.is_ascii() {
+        let bytes = std::mem::size_of::<Value>().saturating_add(value.len());
+        return allocated(bytes, account, || {
+            let mut out = value.to_owned();
+            out.make_ascii_lowercase();
+            Value::String(out)
+        });
+    }
     // Unicode case conversion may expand UTF-8. Count the output before its
     // allocation; contextual final sigma has the same byte width as sigma.
     let bytes = value
@@ -598,6 +634,7 @@ fn evaluate_scoped<'a>(
             catalog,
             account,
             graph,
+            pattern::EndpointMode::Evaluate,
         ),
         ProjectionExpression::Pattern(pattern) => pattern::evaluate(
             pattern,
@@ -797,18 +834,13 @@ fn evaluate_scoped<'a>(
             let value = evaluate(expression)?;
             match value.as_ref() {
                 Value::Null => Ok(ProjectedValue::scalar(Value::Null)),
-                Value::String(value) => {
-                    let bytes = value
-                        .chars()
-                        .take(*length)
-                        .fold(std::mem::size_of::<Value>(), |total, character| {
-                            total.saturating_add(character.len_utf8())
-                        });
+                Value::String(text) => {
+                    let Some((byte_end, _)) = text.char_indices().nth(*length) else {
+                        return Ok(value);
+                    };
+                    let bytes = std::mem::size_of::<Value>().saturating_add(byte_end);
                     allocated(bytes, account, || {
-                        let mut output =
-                            String::with_capacity(bytes - std::mem::size_of::<Value>());
-                        output.extend(value.chars().take(*length));
-                        Value::String(output)
+                        Value::String(text[..byte_end].to_owned())
                     })
                 }
                 value => Err(HawDBError::Execution(format!(
@@ -833,7 +865,13 @@ fn evaluate_scoped<'a>(
             let value = evaluate(expression)?;
             match value.as_ref() {
                 Value::Null => Ok(ProjectedValue::scalar(Value::Null)),
-                Value::String(value) => lowered(value, account),
+                Value::String(text) => {
+                    if is_already_lowercase(text) {
+                        Ok(value)
+                    } else {
+                        lowered(text, account)
+                    }
+                }
                 value => Err(HawDBError::Execution(format!(
                     "LOWER expression requires a string value, got {:?}",
                     description(value, account)
@@ -928,7 +966,13 @@ fn evaluate_scoped<'a>(
         } => {
             require_variable(binding, variable)?;
             match binding_property(binding, variable, property) {
-                Some(Value::String(value)) => lowered(value, account),
+                Some(full @ Value::String(value)) => {
+                    if is_already_lowercase(value) {
+                        Ok(ProjectedValue::borrowed(full))
+                    } else {
+                        lowered(value, account)
+                    }
+                }
                 Some(Value::Null) | None => Ok(ProjectedValue::borrowed(default)),
                 Some(value) => Err(HawDBError::Execution(format!(
                     "CASE lower-default requires a string value, got {:?}",
@@ -968,10 +1012,25 @@ fn evaluate_scoped<'a>(
                             };
                             matches_value(&expression.raw_query)
                                 || matches_value(&expression.normalized_query)
-                        } else {
+                        } else if name.contains('Σ') {
+                            // `str::to_lowercase()` applies contextual Final_Sigma
+                            // mapping, which `char::to_lowercase()` cannot see.
                             let lowered = lowered(name, account)?;
                             lowered.as_ref() == &expression.raw_query
                                 || lowered.as_ref() == &expression.normalized_query
+                        } else {
+                            let matches_value = |target: &Value| {
+                                matches!(
+                                    target,
+                                    Value::String(expected)
+                                        if name
+                                            .chars()
+                                            .flat_map(char::to_lowercase)
+                                            .eq(expected.chars())
+                                )
+                            };
+                            matches_value(&expression.raw_query)
+                                || matches_value(&expression.normalized_query)
                         }
                     }
                     None | Some(Value::Null) => false,
@@ -2578,5 +2637,367 @@ mod tests {
             "term 3 should not be evaluated after term 2 fails: {message}"
         );
         assert_eq!(ledger.snapshot().used_bytes, 0);
+    }
+
+    #[test]
+    fn lower_search_rank_and_left_reuse_borrowed_strings_and_match_unicode_semantics() {
+        let catalog = Catalog::default();
+        let budget = NonZeroUsize::new(64 * 1024).unwrap();
+        let ledger = crate::QueryMemoryLedger::new(budget);
+        let account = ledger.account(crate::QueryMemoryClass::BlockingState, "str-fast", budget);
+
+        let make_binding = |text: &str| {
+            let mut binding = Binding::values(BTreeMap::new());
+            binding.nodes.insert(
+                "n".to_string(),
+                NodeRecord {
+                    id: hawdb_storage_contracts::NodeId(1),
+                    labels: std::collections::BTreeSet::new(),
+                    properties: BTreeMap::from([("s".to_string(), Value::String(text.to_owned()))]),
+                },
+            );
+            binding
+        };
+        let eval = |expr: &ProjectionExpression, binding: &Binding| {
+            let work = ListWork::default();
+            let projected =
+                evaluate_scoped(expr, &catalog, binding, None, Some(&account), &work, None)?;
+            let lent = projected.lent().is_some();
+            let ptr = projected.lent().map(|v| v as *const Value);
+            let value = projected.into_owned();
+            assert_eq!(ledger.snapshot().used_bytes, 0);
+            Ok::<(Value, bool, Option<*const Value>), HawDBError>((value, lent, ptr))
+        };
+
+        let cases: &[(&str, bool)] = &[
+            ("", true),
+            ("alice-123_ok", true),
+            ("Alice", false),
+            ("HELLO", false),
+            ("Σ", false),
+            ("ΟΔΥΣΣΕΥΣ", false),
+            ("σ", true),
+            ("ς", true),
+            ("οδυσσευς", true),
+            ("İ", false),
+            ("İstanbul", false),
+            ("ß", true),
+            ("ẞ", false),
+            ("straße", true),
+            ("你好世界", true),
+            ("你好A", false),
+            ("🚀😀", true),
+            ("a🚀B", false),
+        ];
+
+        let lower_expr = ProjectionExpression::Lower(Box::new(ProjectionExpression::Property {
+            variable: "n".to_string(),
+            property: "s".to_string(),
+        }));
+        let case_lower_expr = ProjectionExpression::CaseLowerPropertyDefault {
+            variable: "n".to_string(),
+            property: "s".to_string(),
+            default: Value::String(String::new()),
+        };
+
+        for &(input, expect_borrowed) in cases {
+            let binding = make_binding(input);
+            let expected = Value::String(input.to_lowercase());
+            let source_ptr = binding_property(&binding, "n", "s").unwrap() as *const Value;
+
+            assert_eq!(
+                is_already_lowercase(input),
+                expect_borrowed,
+                "input={input:?}"
+            );
+
+            let (val, lent, ptr) = eval(&lower_expr, &binding).unwrap();
+            assert_eq!(val, expected, "LOWER input={input:?}");
+            assert_eq!(lent, expect_borrowed, "LOWER lent input={input:?}");
+            if expect_borrowed {
+                assert_eq!(ptr, Some(source_ptr), "LOWER ptr input={input:?}");
+            }
+
+            let (val, lent, ptr) = eval(&case_lower_expr, &binding).unwrap();
+            assert_eq!(val, expected, "CaseLower input={input:?}");
+            assert_eq!(lent, expect_borrowed, "CaseLower lent input={input:?}");
+            if expect_borrowed {
+                assert_eq!(ptr, Some(source_ptr), "CaseLower ptr input={input:?}");
+            }
+        }
+
+        // Owned string passthrough through LOWER when already lowercase.
+        let owned_lower = ProjectionExpression::Lower(Box::new(ProjectionExpression::Lower(
+            Box::new(ProjectionExpression::Property {
+                variable: "n".to_string(),
+                property: "s".to_string(),
+            }),
+        )));
+        let (val, lent, _) = eval(&owned_lower, &make_binding("Alice")).unwrap();
+        assert_eq!(val, Value::String("alice".to_string()));
+        assert!(!lent);
+
+        // CaseLowerPropertyDefault null/missing behavior and type error remain intact.
+        let mut null_binding = Binding::values(BTreeMap::new());
+        null_binding.nodes.insert(
+            "n".to_string(),
+            NodeRecord {
+                id: hawdb_storage_contracts::NodeId(2),
+                labels: std::collections::BTreeSet::new(),
+                properties: BTreeMap::from([("s".to_string(), Value::Null)]),
+            },
+        );
+        let (val, lent, _) = eval(&case_lower_expr, &null_binding).unwrap();
+        assert_eq!(val, Value::String(String::new()));
+        assert!(lent);
+
+        // CaseEntitySearchRank: Final_Sigma ('Σ'), multi-char ('İ'), 'ß', CJK, emoji, ASCII.
+        for (name, query, expected_rank) in [
+            ("ΟΔΥΣΣΕΥΣ", "οδυσσευς", 3),
+            ("ΟΔΥΣΣΕΥΣ", "οδυσσευσ", 1),
+            ("Σ", "σ", 3),
+            ("İ", "i\u{0307}", 3),
+            ("İstanbul", "i\u{0307}stanbul", 3),
+            ("straße", "straße", 3),
+            ("ẞ", "ß", 3),
+            ("你好世界", "你好世界", 3),
+            ("你好Alice", "你好alice", 3),
+            ("🚀Hello", "🚀hello", 3),
+            ("Alice", "alice", 3),
+            ("你好Alice", "你好bob", 1),
+        ] {
+            let rank_expr = ProjectionExpression::CaseEntitySearchRank(Box::new(
+                hawdb_plan_cypher::CaseEntitySearchRankProjection {
+                    variable: "n".to_string(),
+                    name_property: "s".to_string(),
+                    aliases_property: "aliases".to_string(),
+                    raw_input: Value::String(query.to_string()),
+                    raw_query: Value::String(query.to_string()),
+                    normalized_query: Value::String(query.to_string()),
+                    exact_rank: Value::Int(3),
+                    alias_rank: Value::Int(2),
+                    fallback_rank: Value::Int(1),
+                },
+            ));
+            let binding = make_binding(name);
+            let (val, lent, _) = eval(&rank_expr, &binding).unwrap();
+            assert_eq!(
+                val,
+                Value::Int(expected_rank),
+                "rank name={name:?} query={query:?}"
+            );
+            assert!(lent);
+        }
+
+        // CaseEntitySearchRank non-Sigma path skips allocation even under a 1-byte budget.
+        let tiny_budget = NonZeroUsize::new(1).unwrap();
+        let tiny_ledger = crate::QueryMemoryLedger::new(tiny_budget);
+        let tiny_account =
+            tiny_ledger.account(crate::QueryMemoryClass::BlockingState, "tiny", tiny_budget);
+        let non_sigma_rank = ProjectionExpression::CaseEntitySearchRank(Box::new(
+            hawdb_plan_cypher::CaseEntitySearchRankProjection {
+                variable: "n".to_string(),
+                name_property: "s".to_string(),
+                aliases_property: "aliases".to_string(),
+                raw_input: Value::String("你好alice".to_string()),
+                raw_query: Value::String("你好alice".to_string()),
+                normalized_query: Value::String("你好alice".to_string()),
+                exact_rank: Value::Int(3),
+                alias_rank: Value::Int(2),
+                fallback_rank: Value::Int(1),
+            },
+        ));
+        let work = ListWork::default();
+        let tiny_rank_binding = make_binding("你好Alice");
+        let tiny_res = evaluate_scoped(
+            &non_sigma_rank,
+            &catalog,
+            &tiny_rank_binding,
+            None,
+            Some(&tiny_account),
+            &work,
+            None,
+        )
+        .unwrap();
+        assert_eq!(tiny_res.into_owned(), Value::Int(3));
+        assert_eq!(tiny_ledger.snapshot().used_bytes, 0);
+
+        // LOWER/LEFT on an allocating path still fail admit-before-alloc when budget is tiny.
+        let tiny_lower_binding = make_binding("Alice");
+        let err = evaluate_scoped(
+            &lower_expr,
+            &catalog,
+            &tiny_lower_binding,
+            None,
+            Some(&tiny_account),
+            &work,
+            None,
+        );
+        assert!(err.is_err());
+        assert_eq!(tiny_ledger.snapshot().used_bytes, 0);
+
+        // LEFT: length == 0, untruncated (exact/over/usize::MAX), truncated, multibyte UTF-8, empty.
+        for (input, length, expected, expect_borrowed) in [
+            ("", 0, "", true),
+            ("", 5, "", true),
+            ("abc", 0, "", false),
+            ("abc", 2, "ab", false),
+            ("abc", 3, "abc", true),
+            ("abc", usize::MAX, "abc", true),
+            ("你好🚀x", 0, "", false),
+            ("你好🚀x", 2, "你好", false),
+            ("你好🚀x", 3, "你好🚀", false),
+            ("你好🚀x", 4, "你好🚀x", true),
+            ("你好🚀x", 99, "你好🚀x", true),
+        ] {
+            let left_expr = ProjectionExpression::Left {
+                expression: Box::new(ProjectionExpression::Property {
+                    variable: "n".to_string(),
+                    property: "s".to_string(),
+                }),
+                length,
+            };
+            let binding = make_binding(input);
+            let source_ptr = binding_property(&binding, "n", "s").unwrap() as *const Value;
+            let (val, lent, ptr) = eval(&left_expr, &binding).unwrap();
+            assert_eq!(
+                val,
+                Value::String(expected.to_string()),
+                "LEFT input={input:?} len={length}"
+            );
+            assert_eq!(
+                lent, expect_borrowed,
+                "LEFT lent input={input:?} len={length}"
+            );
+            if expect_borrowed {
+                assert_eq!(
+                    ptr,
+                    Some(source_ptr),
+                    "LEFT ptr input={input:?} len={length}"
+                );
+            }
+        }
+        let left_trunc_tiny = ProjectionExpression::Left {
+            expression: Box::new(ProjectionExpression::Property {
+                variable: "n".to_string(),
+                property: "s".to_string(),
+            }),
+            length: 2,
+        };
+        let tiny_left_binding = make_binding("你好🚀");
+        assert!(evaluate_scoped(
+            &left_trunc_tiny,
+            &catalog,
+            &tiny_left_binding,
+            None,
+            Some(&tiny_account),
+            &work,
+            None,
+        )
+        .is_err());
+        assert_eq!(tiny_ledger.snapshot().used_bytes, 0);
+    }
+
+    #[test]
+    fn lowered_ascii_fast_path_matches_unicode_and_exact_memory_budgets() {
+        let all_ascii: String = (0u8..=127u8).map(char::from).collect();
+        let medium_ascii = "GraphDB_Query_Engine_".repeat(6);
+        let long_ascii = "ABCDEFGHIJKLMNOP_0123456789_abcd".repeat(32);
+        let mixed_unicode_ascii = format!("{}你好İΟΣ", "AbCdEfGh".repeat(16));
+        let catalog = Catalog::default();
+        let work = ListWork::default();
+        let make_binding = |value: &str| {
+            let mut binding = Binding::values(BTreeMap::new());
+            binding.nodes.insert(
+                "n".to_string(),
+                NodeRecord {
+                    id: hawdb_storage_contracts::NodeId(1),
+                    labels: std::collections::BTreeSet::new(),
+                    properties: BTreeMap::from([("s".to_string(), Value::String(value.into()))]),
+                },
+            );
+            binding
+        };
+        let lower_expr = ProjectionExpression::Lower(Box::new(ProjectionExpression::Property {
+            variable: "n".to_string(),
+            property: "s".to_string(),
+        }));
+
+        // Direct parity + exact budget checks on `lowered`.
+        for input in [
+            "",
+            "Alice",
+            "hello world",
+            "[@`{",
+            all_ascii.as_str(),
+            medium_ascii.as_str(),
+            long_ascii.as_str(),
+            "İ",
+            "İstanbul",
+            "ΟΣ",
+            "Σ",
+            "ΟΔΥΣΣΕΥΣ",
+            "ẞ",
+            "你好Alice",
+            mixed_unicode_ascii.as_str(),
+        ] {
+            let expected = input.to_lowercase();
+            let exact_bytes = std::mem::size_of::<Value>().saturating_add(expected.len());
+
+            // Exact-fit budget succeeds and charges the exact byte count.
+            let exact_budget = NonZeroUsize::new(exact_bytes).unwrap();
+            let exact_ledger = crate::QueryMemoryLedger::new(exact_budget);
+            let exact_account = exact_ledger.account(
+                crate::QueryMemoryClass::BlockingState,
+                "exact",
+                exact_budget,
+            );
+            let result = lowered(input, Some(&exact_account)).unwrap();
+            assert_eq!(result.as_ref(), &Value::String(expected.clone()));
+            assert_eq!(
+                exact_ledger.snapshot().used_bytes,
+                exact_bytes,
+                "exact used_bytes for input={input:?}"
+            );
+            drop(result);
+            assert_eq!(exact_ledger.snapshot().used_bytes, 0);
+
+            // One byte under budget rejects cleanly with zero leaked bytes.
+            let under_budget = NonZeroUsize::new(exact_bytes - 1).unwrap();
+            let under_ledger = crate::QueryMemoryLedger::new(under_budget);
+            let under_account = under_ledger.account(
+                crate::QueryMemoryClass::BlockingState,
+                "under",
+                under_budget,
+            );
+            assert!(
+                lowered(input, Some(&under_account)).is_err(),
+                "expected over-budget reject for input={input:?}"
+            );
+            assert_eq!(under_ledger.snapshot().used_bytes, 0);
+        }
+
+        // End-to-end LOWER keeps already-lowercase ASCII borrowed with zero charge.
+        let tiny_budget = NonZeroUsize::new(1).unwrap();
+        let tiny_ledger = crate::QueryMemoryLedger::new(tiny_budget);
+        let tiny_account =
+            tiny_ledger.account(crate::QueryMemoryClass::BlockingState, "tiny", tiny_budget);
+        let lowercase_binding = make_binding("already_lowercase_0123");
+        let borrowed = evaluate_scoped(
+            &lower_expr,
+            &catalog,
+            &lowercase_binding,
+            None,
+            Some(&tiny_account),
+            &work,
+            None,
+        )
+        .unwrap();
+        assert!(matches!(borrowed.value, Cow::Borrowed(_)));
+        assert_eq!(
+            borrowed.as_ref(),
+            &Value::String("already_lowercase_0123".to_string())
+        );
+        assert_eq!(tiny_ledger.snapshot().used_bytes, 0);
     }
 }

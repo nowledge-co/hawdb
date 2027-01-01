@@ -916,7 +916,8 @@ impl SearchOutOfCoreReader {
         // `Float16DiskAnnRaBitQ`, `v8` for `RaBitQ4BitOnly`, `v9` for
         // `UnicodeFold`, `v10` for V5 typed metadata synopses, `v12` for
         // `analyzer_language` (European), `v13` for `compound_splitting`,
-        // `v14` for CJK `analyzer_language`). For `Compatible`
+        // `v14` for CJK `analyzer_language`, `v15` for Indic
+        // `analyzer_language`). For `Compatible`
         // (`<= v4`, `Float32`), `min_reader_version` follows `#1763`/`#1746`.
         let floor_version = target
             .min_reader_version()

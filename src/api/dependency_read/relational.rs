@@ -126,7 +126,7 @@ pub(in crate::api) fn collect_transaction(
             let schema = transaction_schema(state, table)?;
             let key = primary_key(select, schema, parameters)?;
             let key = if matches!(key, VersionKey::Database) {
-                indexed::prefix_key(select, schema, parameters)?
+                indexed::prefix_key(select, schema, parameters, state)?
                     .unwrap_or_else(|| VersionKey::ReadRelationalTableDomain(schema.name.clone()))
             } else {
                 key
@@ -138,14 +138,8 @@ pub(in crate::api) fn collect_transaction(
         // database dependency until every query-body scope can emit exact
         // table/range keys; this is broad but never misses a conflict.
         SqlStatement::Query(_) => record(dependencies, VersionKey::Database),
-        SqlStatement::Insert(statement)
-        | SqlStatement::InsertOverriding {
-            insert: statement, ..
-        } => {
-            let key = VersionKey::ReadRelationalTableDomain(
-                transaction_schema(state, &statement.table)?.name.clone(),
-            );
-            let schema = transaction_schema(state, &statement.table)?;
+        SqlStatement::Insert(insert) | SqlStatement::InsertOverriding { insert, .. } => {
+            let schema = transaction_schema(state, &insert.table)?;
             if schema.columns.iter().enumerate().any(|(index, column)| {
                 matches!(
                     column.default,
@@ -156,24 +150,39 @@ pub(in crate::api) fn collect_transaction(
                             )
                             | hawdb_storage::relational::RelationalColumnDefault::Identity(_),
                     )
-                ) && if statement.columns.is_empty() {
-                    statement.rows.iter().any(|row| row.len() <= index)
+                ) && if insert.columns.is_empty() {
+                    insert.rows.iter().any(|row| row.len() <= index)
                 } else {
-                    !statement.columns.contains(&column.name)
+                    !insert.columns.contains(&column.name)
                 }
             }) {
                 return Err(refusal("unversioned generated UUID or clock default"));
             }
-            record(dependencies, key)
+            let key = match statement {
+                SqlStatement::Insert(_) => insert_point(schema, insert, parameters),
+                _ => None,
+            };
+            record(
+                dependencies,
+                key.unwrap_or_else(|| VersionKey::ReadRelationalTableDomain(schema.name.clone())),
+            )
         }
         SqlStatement::Update(statement) => {
             if let Some(predicate) = &statement.selection {
                 qualify_expression(predicate, &mut 0, 0)?;
             }
+            let schema = transaction_schema(state, &statement.table)?;
+            let changes_key = statement
+                .assignments
+                .iter()
+                .any(|assignment| schema.primary_key.contains(&assignment.column));
             record(
                 dependencies,
-                VersionKey::ReadRelationalTableDomain(
-                    transaction_schema(state, &statement.table)?.name.clone(),
+                mutation_dependency(
+                    schema,
+                    statement.selection.as_ref().filter(|_| !changes_key),
+                    true,
+                    parameters,
                 ),
             )
         }
@@ -183,8 +192,11 @@ pub(in crate::api) fn collect_transaction(
             }
             record(
                 dependencies,
-                VersionKey::ReadRelationalTableDomain(
-                    transaction_schema(state, &statement.table)?.name.clone(),
+                mutation_dependency(
+                    transaction_schema(state, &statement.table)?,
+                    statement.selection.as_ref(),
+                    false,
+                    parameters,
                 ),
             )
         }
@@ -298,8 +310,13 @@ impl PreparedRead {
             .ok_or_else(|| refusal("noncanonical or unknown relational table"))?;
         let key = primary_key(select, schema, parameters)?;
         let key = if matches!(key, VersionKey::Database) {
-            indexed::prefix_key(select, schema, parameters)?
-                .unwrap_or_else(|| VersionKey::ReadRelationalTableDomain(schema.name.clone()))
+            indexed::prefix_key(
+                select,
+                schema,
+                parameters,
+                self.read.store.relational_state(),
+            )?
+            .unwrap_or_else(|| VersionKey::ReadRelationalTableDomain(schema.name.clone()))
         } else {
             key
         };
@@ -417,6 +434,20 @@ fn qualify_expression(expression: &Expr, nodes: &mut usize, depth: usize) -> Res
             }
             Ok(())
         }
+        ExprKind::Window {
+            arguments, window, ..
+        } => {
+            for arg in arguments {
+                qualify_expression(arg, nodes, depth + 1)?;
+            }
+            for expr in &window.partition_by {
+                qualify_expression(expr, nodes, depth + 1)?;
+            }
+            for item in &window.order_by {
+                qualify_expression(&item.expression, nodes, depth + 1)?;
+            }
+            Ok(())
+        }
         ExprKind::RowCompare { left, right, .. } => {
             for expression in left.iter().chain(right) {
                 qualify_expression(expression, nodes, depth + 1)?;
@@ -432,6 +463,103 @@ fn primary_key(
     schema: &RelationalTableSchema,
     parameters: &[Value],
 ) -> Result<VersionKey> {
+    primary_dependency(schema, parameters, false, |name| {
+        select
+            .selection
+            .as_ref()
+            .and_then(|p| necessary_equality(p, select, name))
+    })
+}
+
+// A plain VALUES insert checks absence at one composite key. Keep the
+// table dependency for other constraints, generated values and conflict
+// handlers, whose observations are not described by this point alone.
+fn insert_point(
+    schema: &RelationalTableSchema,
+    insert: &crate::sql::InsertStatement,
+    parameters: &[Value],
+) -> Option<VersionKey> {
+    let [row] = insert.rows.as_slice() else {
+        return None;
+    };
+    if !(2..=MAX_KEY_COLUMNS).contains(&schema.primary_key.len())
+        || insert.on_conflict.is_some()
+        || !schema.unique_constraints.is_empty()
+        || !schema.foreign_keys.is_empty()
+        || schema.indexes.len() > 1024
+        || schema.indexes.iter().any(|index| index.unique)
+        || schema.materialized_view.is_some()
+        || schema.columns.iter().any(|c| c.default.is_some())
+        || row.len() != schema.columns.len()
+        || row.iter().any(|v| matches!(v, SqlValue::Expression(_)))
+    {
+        return None;
+    }
+    let key = primary_dependency(schema, parameters, false, |name| {
+        let position = if insert.columns.is_empty() {
+            schema.column_position(name)?
+        } else {
+            insert.columns.iter().position(|column| column == name)?
+        };
+        row.get(position)
+    })
+    .ok()?;
+    match key {
+        VersionKey::RelationalRow {
+            ref primary_key, ..
+        } if primary_key
+            .0
+            .iter()
+            .all(|v| matches!(v, RelationalValue::BigInt(_))) =>
+        {
+            Some(key)
+        }
+        _ => None,
+    }
+}
+
+// Equalities under AND bound the candidates even with residual filters.
+// Protect the entire prefix, including missing rows and payload changes.
+// Leave expression evaluation and errors to the mutation executor.
+fn mutation_dependency(
+    schema: &RelationalTableSchema,
+    predicate: Option<&Expr>,
+    allow_prefix: bool,
+    parameters: &[Value],
+) -> VersionKey {
+    fn equality<'a>(expr: &'a Expr, name: &str) -> Option<&'a SqlValue> {
+        match &expr.kind {
+            ExprKind::And(left, right) => equality(left, name).or_else(|| equality(right, name)),
+            ExprKind::Compare {
+                left,
+                op: SqlComparisonOp::Eq,
+                right,
+            } => {
+                let column = left.as_column()?;
+                (column.name == name && column.qualifier.is_none())
+                    .then(|| right.as_value())
+                    .flatten()
+            }
+            _ => None,
+        }
+    }
+    match primary_dependency(schema, parameters, allow_prefix, |name| {
+        equality(predicate?, name)
+    }) {
+        Ok(
+            key @ (VersionKey::RelationalRow { .. }
+            | VersionKey::ReadRelationalPrimaryPrefix { .. }),
+        ) => key,
+        _ => VersionKey::ReadRelationalTableDomain(schema.name.clone()),
+    }
+}
+
+fn primary_dependency<'a>(
+    schema: &RelationalTableSchema,
+    parameters: &[Value],
+    allow_prefix: bool,
+    equality: impl Fn(&str) -> Option<&'a SqlValue>,
+) -> Result<VersionKey> {
     if schema.primary_key.is_empty() || schema.primary_key.len() > MAX_KEY_COLUMNS {
         return Ok(VersionKey::Database);
     }
@@ -445,11 +573,21 @@ fn primary_key(
         );
     let mut values = Vec::new();
     for name in &schema.primary_key {
-        let Some(value) = select
-            .selection
-            .as_ref()
-            .and_then(|predicate| necessary_equality(predicate, select, name))
-        else {
+        let Some(value) = equality(name) else {
+            if allow_prefix
+                && hawdb_storage::version::relational_index_prefix_read_key_bytes(
+                    &schema.name,
+                    "",
+                    values.iter(),
+                )
+                .is_some()
+            {
+                return Ok(VersionKey::ReadRelationalPrimaryPrefix {
+                    table: schema.name.clone(),
+                    prefix: RelationalKey(values),
+                    scope: hawdb_storage::version::PrimaryPrefixScope::Rows,
+                });
+            }
             return Ok(VersionKey::Database);
         };
         let value = match value {

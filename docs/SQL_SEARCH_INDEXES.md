@@ -256,6 +256,8 @@ accumulation cap), and pre-allocation admission/checkpoints:
 | `chinese` | `14` | Dictionary-free Mandarin/Cantonese (CJK compat canonicalization + 1-to-1 Trad→Simp BMP table + CJK unigrams/bigrams + Unicode folding for Latin/pinyin) |
 | `japanese` | `15` | Dictionary-free Japanese (half-width Katakana→full-width + NFD Kana dakuten/handakuten composition + script-run splitting + trailing `ー` stem on Katakana length >= 4) |
 | `korean` | `16` | Dictionary-free Korean (Hangul Jamo NFC composition + batchim-aware nominal particle stripping + Hangul unigrams/bigrams + separate Hanja runs) |
+| `malayalam` | `17` | Dictionary-free Malayalam (vowel-sign/virama/joiner-preserving tokenization + split-vowel/legacy chillu canonicalization + suffix stripping with `-ം` sandhi restoration) |
+| `tamil` | `18` | Dictionary-free Tamil (vowel-sign/pulli/joiner-preserving tokenization + split-vowel/`ஶ்ரீ` canonicalization + Snowball-inspired suffix stripping with sandhi restoration) |
 
 - Recognized combining marks stay attached to their active non-ideographic word
   so Latin/Greek NFD runs (e.g. `verla\u{0308}ngern`) NFC-recompose before
@@ -638,8 +640,9 @@ The relational schema encoding tags the derived-relation definition: `0` none,
 `1` materialized view (unchanged layout), `2` search index (source table,
 column, analyzer tag, physical layout tag; `cjk_ngram` is analyzer `1`,
 `unicode_fold` is analyzer `2`, `english`..`swedish` are analyzers `3`..`10`,
-`german_compound`..`swedish_compound` are analyzers `11`..`13`, and
-`chinese`..`korean` are analyzers `14`..`16`,
+`german_compound`..`swedish_compound` are analyzers `11`..`13`,
+`chinese`..`korean` are analyzers `14`..`16`, and
+`malayalam`..`tamil` are analyzers `17`..`18`,
 and the layout above is layout `3`). The engine-wide `PERSISTENT_FORMAT_VERSION`
 advances from `1` to `2` because layout `3` refuses search indexes created with
 layouts `1` or `2`. Databases without those older search indexes remain

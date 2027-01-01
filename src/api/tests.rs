@@ -102,6 +102,8 @@ mod graph_match_reads;
 mod graph_meta;
 mod graph_query_streaming_memory;
 mod hidden_row_id;
+#[cfg(feature = "vector-search")]
+mod hybrid_cost_model;
 mod hybrid_diagnostics;
 mod identity_columns;
 mod identity_group_keys;
@@ -224,6 +226,8 @@ mod relationship_type_disjunction;
 mod relationship_value_point_reads;
 mod relationship_writes_from_rows;
 mod result_column_order;
+#[cfg(feature = "vector-search")]
+mod resumable_vector_cursor;
 mod row_bound_pattern_properties;
 mod row_dir_auto_migrate;
 mod row_goal_planning;
@@ -279,6 +283,7 @@ mod unbounded_var_length;
 mod unlabeled_endpoint_mutations;
 mod unwind_node_match;
 mod wal_record_limit;
+mod window_functions;
 
 #[test]
 fn database_instance_identity_rejects_poisoned_store() {
