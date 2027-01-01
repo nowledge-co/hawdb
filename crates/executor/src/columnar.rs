@@ -21,6 +21,7 @@ use std::sync::Arc;
 
 mod simd;
 use simd::SimdCmpOp;
+pub use simd::{sum_i64_bitmap, sum_i64_slice, Int64SumOverflow};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct SlotId(pub u32);
@@ -927,6 +928,37 @@ impl ColumnarBatch {
         let column = self.column(slot).ok_or_else(|| {
             HawDBError::Execution(format!("unknown columnar aggregate slot {}", slot.0))
         })?;
+        let validity = match column.as_ref() {
+            ColumnVector::Bool { validity, .. }
+            | ColumnVector::Int64 { validity, .. }
+            | ColumnVector::Float64 { validity, .. }
+            | ColumnVector::Utf8 { validity, .. } => Some(validity),
+            ColumnVector::NodeId(_) | ColumnVector::RelationalRowLocator(_) => {
+                return Ok(self.selection.selected_count());
+            }
+            ColumnVector::Dynamic(_) => None,
+        };
+        if let Some(validity) = validity {
+            return Ok(match (&self.selection, validity) {
+                (_, Validity::All { .. }) => self.selection.selected_count(),
+                (Selection::All { .. }, Validity::Bitmap { .. }) => validity.valid_count(),
+                (
+                    Selection::Bitmap {
+                        len: sel_len,
+                        words: sel_words,
+                        ..
+                    },
+                    Validity::Bitmap {
+                        len: val_len,
+                        words: val_words,
+                    },
+                ) => simd::count_bitmap_and(sel_words, val_words, (*sel_len).min(*val_len)),
+                (Selection::Indices { rows, .. }, Validity::Bitmap { .. }) => rows
+                    .iter()
+                    .filter(|&&row| validity.is_valid(row as usize))
+                    .count(),
+            });
+        }
         Ok(self
             .selection
             .iter()
@@ -944,16 +976,62 @@ impl ColumnarBatch {
                 column.column_type()
             )));
         };
-        let mut sum = None::<i64>;
-        for row in self.selection.iter() {
-            if validity.is_valid(row) {
-                sum =
-                    Some(sum.unwrap_or(0).checked_add(values[row]).ok_or_else(|| {
-                        HawDBError::Execution("columnar Int64 SUM overflow".into())
-                    })?);
+        let overflow = || HawDBError::Execution("columnar Int64 SUM overflow".into());
+        match (&self.selection, validity) {
+            (Selection::All { len }, Validity::All { .. }) => {
+                let slice = &values[..(*len).min(values.len())];
+                simd::sum_i64_slice(slice).map_err(|_| overflow())
+            }
+            (Selection::All { len }, Validity::Bitmap { words, len: vlen }) => {
+                simd::sum_i64_bitmap(values, words, (*len).min(*vlen)).map_err(|_| overflow())
+            }
+            (
+                Selection::Bitmap {
+                    len: sel_len,
+                    words: sel_words,
+                    ..
+                },
+                Validity::All { len: vlen },
+            ) => simd::sum_i64_bitmap(values, sel_words, (*sel_len).min(*vlen))
+                .map_err(|_| overflow()),
+            (
+                Selection::Bitmap {
+                    len: sel_len,
+                    words: sel_words,
+                    ..
+                },
+                Validity::Bitmap {
+                    len: vlen,
+                    words: val_words,
+                },
+            ) => simd::sum_i64_bitmap_and(values, sel_words, val_words, (*sel_len).min(*vlen))
+                .map_err(|_| overflow()),
+            (Selection::Indices { rows, .. }, Validity::All { .. }) => {
+                let mut sum = None::<i64>;
+                for &row in rows.iter() {
+                    sum = Some(
+                        sum.unwrap_or(0)
+                            .checked_add(values[row as usize])
+                            .ok_or_else(overflow)?,
+                    );
+                }
+                Ok(sum)
+            }
+            (Selection::Indices { rows, .. }, Validity::Bitmap { .. }) => {
+                let mut sum = None::<i64>;
+                for &row in rows.iter() {
+                    let row = row as usize;
+                    if validity.is_valid(row) {
+                        sum = Some(
+                            sum.unwrap_or(0)
+                                .checked_add(values[row])
+                                .ok_or_else(overflow)?,
+                        );
+                    }
+                }
+                Ok(sum)
             }
         }
-        Ok(sum)
     }
 
     pub fn estimated_memory_bytes(&self) -> usize {
@@ -2274,6 +2352,121 @@ mod tests {
 
         println!(
             "COLUMNAR_65K int_filter_us={int_filter_us} int_select_us={int_select_us} float_filter_us={float_filter_us} bool_filter_us={bool_filter_us}"
+        );
+    }
+
+    #[test]
+    fn simd_sum_i64_and_popcnt_count_valid_match_scalar_across_edge_cases() {
+        // 1. Empty, odd, 64-aligned, and multi-block slices match exact left-to-right checked_add.
+        for len in [0usize, 1, 7, 63, 64, 65, 128, 257, 1024] {
+            let values: Vec<i64> = (0..len)
+                .map(|i| ((i as i64) * 37 - 500) * if i % 3 == 0 { -1 } else { 1 })
+                .collect();
+            let expected: std::result::Result<Option<i64>, Int64SumOverflow> = if values.is_empty()
+            {
+                Ok(None)
+            } else {
+                values
+                    .iter()
+                    .try_fold(0i64, |acc, &v| acc.checked_add(v).ok_or(Int64SumOverflow))
+                    .map(Some)
+            };
+            assert_eq!(sum_i64_slice(&values), expected, "len={len}");
+        }
+
+        // 2. Overflow / underflow and i64::MIN / i64::MAX strict left-to-right parity.
+        let mut overflow_mid = vec![0i64; 128];
+        overflow_mid[0] = i64::MAX;
+        overflow_mid[1] = 1;
+        overflow_mid[4] = -1;
+        assert_eq!(sum_i64_slice(&overflow_mid), Err(Int64SumOverflow));
+
+        let mut safe_extreme = vec![0i64; 128];
+        safe_extreme[0] = i64::MAX;
+        safe_extreme[1] = -1;
+        safe_extreme[2] = 1;
+        assert_eq!(sum_i64_slice(&safe_extreme), Ok(Some(i64::MAX)));
+
+        let mut min_underflow = vec![0i64; 128];
+        min_underflow[0] = i64::MIN;
+        min_underflow[63] = -1;
+        assert_eq!(sum_i64_slice(&min_underflow), Err(Int64SumOverflow));
+
+        let mut min_exact = vec![0i64; 128];
+        min_exact[0] = i64::MIN;
+        min_exact[64] = 42;
+        assert_eq!(sum_i64_slice(&min_exact), Ok(Some(i64::MIN + 42)));
+
+        // 3. Bitmap count_valid and sum_int64 with all Selection x Validity combinations.
+        let len = 195usize;
+        let values: Vec<i64> = (0..len).map(|i| (i as i64) * 3 - 100).collect();
+        let mut val_builder = ValidityBuilder::with_capacity(len);
+        for i in 0..len {
+            val_builder.push(i % 5 != 0);
+        }
+        let validity = val_builder.finish();
+
+        let schema = Arc::new(
+            BindingSchema::try_new(vec![SlotDescriptor {
+                id: SlotId(0),
+                name: "x".into(),
+                slot_type: SlotType::logical(LogicalType::Int64),
+            }])
+            .unwrap(),
+        );
+        let col = Arc::new(ColumnVector::Int64 {
+            values: values.clone().into(),
+            validity: validity.clone(),
+        });
+        let all_batch =
+            ColumnarBatch::try_new(Arc::clone(&schema), vec![Arc::clone(&col)]).unwrap();
+
+        let expected_all_count = (0..len).filter(|&i| i % 5 != 0).count();
+        let expected_all_sum: i64 = (0..len).filter(|&i| i % 5 != 0).map(|i| values[i]).sum();
+        assert_eq!(
+            all_batch.count_valid(SlotId(0)).unwrap(),
+            expected_all_count
+        );
+        assert_eq!(
+            all_batch.sum_int64(SlotId(0)).unwrap(),
+            Some(expected_all_sum)
+        );
+
+        // Bitmap selection + Bitmap validity (triggers count_bitmap_and and sum_i64_bitmap_and).
+        let mut sel_builder = SelectionBuilder::new(len);
+        for i in 0..len {
+            if i % 2 == 0 {
+                sel_builder.select(i);
+            }
+        }
+        let bitmap_sel = sel_builder.finish();
+        assert!(matches!(bitmap_sel, Selection::Bitmap { .. }));
+        let bitmap_batch = all_batch.clone().with_selection(bitmap_sel).unwrap();
+        let expected_bm_count = (0..len).filter(|&i| i % 2 == 0 && i % 5 != 0).count();
+        let expected_bm_sum: i64 = (0..len)
+            .filter(|&i| i % 2 == 0 && i % 5 != 0)
+            .map(|i| values[i])
+            .sum();
+        assert_eq!(
+            bitmap_batch.count_valid(SlotId(0)).unwrap(),
+            expected_bm_count
+        );
+        assert_eq!(
+            bitmap_batch.sum_int64(SlotId(0)).unwrap(),
+            Some(expected_bm_sum)
+        );
+
+        // Sparse Indices selection + Bitmap validity.
+        let indices_batch = all_batch
+            .with_selection(Selection::Indices {
+                len,
+                rows: Arc::from([0u32, 1, 5, 6, 194]),
+            })
+            .unwrap();
+        assert_eq!(indices_batch.count_valid(SlotId(0)).unwrap(), 3);
+        assert_eq!(
+            indices_batch.sum_int64(SlotId(0)).unwrap(),
+            Some(values[1] + values[6] + values[194])
         );
     }
 }

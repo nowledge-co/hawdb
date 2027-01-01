@@ -37,6 +37,14 @@ pub(crate) fn normalize_and_transform(input: &[f32], seed: u64, output: &mut [f3
         return unsafe { avx2::normalize_and_transform(input, seed, output) };
     }
 
+    #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+    if input.len() >= 4
+        && (cfg!(target_feature = "neon") || std::arch::is_aarch64_feature_detected!("neon"))
+    {
+        // SAFETY: NEON support was verified above, and `input.len() == output.len() >= 4`.
+        return unsafe { neon::normalize_and_transform(input, seed, output) };
+    }
+
     normalize_and_transform_scalar(input, seed, output)
 }
 
@@ -340,6 +348,248 @@ mod avx2 {
             let scale = (block_len as f32).sqrt().recip();
             if block_len >= 8 {
                 // SAFETY: AVX2 enabled on caller and `block_len >= 8` is a power of two.
+                unsafe {
+                    hadamard_scaled(&mut output[offset..offset + block_len], scale);
+                }
+            } else {
+                hadamard(&mut output[offset..offset + block_len]);
+                for value in &mut output[offset..offset + block_len] {
+                    *value *= scale;
+                }
+            }
+            offset += block_len;
+        }
+        Ok(norm)
+    }
+}
+
+#[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+mod neon {
+    use super::{hadamard, largest_power_of_two, splitmix64};
+    use crate::error::{ProjectionError, Result};
+    use std::arch::aarch64::*;
+
+    #[target_feature(enable = "neon")]
+    #[inline]
+    unsafe fn hadamard_4_in_reg(
+        v: float32x4_t,
+        sign1: uint32x4_t,
+        sign2: uint32x4_t,
+    ) -> float32x4_t {
+        // width = 1: (x0+x1, x0-x1, x2+x3, x2-x3)
+        let even = vtrn1q_f32(v, v);
+        let odd = vtrn2q_f32(v, v);
+        let v1 = vaddq_f32(
+            even,
+            vreinterpretq_f32_u32(veorq_u32(vreinterpretq_u32_f32(odd), sign1)),
+        );
+        // width = 2: (v0+v2, v1+v3, v0-v2, v1-v3)
+        let lo = vcombine_f32(vget_low_f32(v1), vget_low_f32(v1));
+        let hi = vcombine_f32(vget_high_f32(v1), vget_high_f32(v1));
+        vaddq_f32(
+            lo,
+            vreinterpretq_f32_u32(veorq_u32(vreinterpretq_u32_f32(hi), sign2)),
+        )
+    }
+
+    #[target_feature(enable = "neon")]
+    unsafe fn hadamard_scaled(values: &mut [f32], scale: f32) {
+        let len = values.len();
+        debug_assert!(len.is_power_of_two() && len >= 4);
+        let ptr = values.as_mut_ptr();
+        let sign1_arr: [u32; 4] = [0, 0x8000_0000, 0, 0x8000_0000];
+        let sign2_arr: [u32; 4] = [0, 0, 0x8000_0000, 0x8000_0000];
+        // SAFETY: fixed-size local arrays of 4 u32 elements.
+        let (sign1, sign2) =
+            unsafe { (vld1q_u32(sign1_arr.as_ptr()), vld1q_u32(sign2_arr.as_ptr())) };
+        let vscale = vdupq_n_f32(scale);
+
+        if len == 4 {
+            // SAFETY: `len == 4`.
+            unsafe {
+                let v = hadamard_4_in_reg(vld1q_f32(ptr), sign1, sign2);
+                vst1q_f32(ptr, vmulq_f32(v, vscale));
+            }
+            return;
+        }
+
+        if len == 8 {
+            // SAFETY: `len == 8`.
+            unsafe {
+                let v0 = hadamard_4_in_reg(vld1q_f32(ptr), sign1, sign2);
+                let v1 = hadamard_4_in_reg(vld1q_f32(ptr.add(4)), sign1, sign2);
+                vst1q_f32(ptr, vmulq_f32(vaddq_f32(v0, v1), vscale));
+                vst1q_f32(ptr.add(4), vmulq_f32(vsubq_f32(v0, v1), vscale));
+            }
+            return;
+        }
+
+        // Fuse stages width = 1, 2, 4, 8 across 16-float blocks in 4 Q registers.
+        let mut base = 0;
+        while base < len {
+            // SAFETY: `len >= 16` is a power of two and `base + 16 <= len`.
+            unsafe {
+                let v0 = hadamard_4_in_reg(vld1q_f32(ptr.add(base)), sign1, sign2);
+                let v1 = hadamard_4_in_reg(vld1q_f32(ptr.add(base + 4)), sign1, sign2);
+                let v2 = hadamard_4_in_reg(vld1q_f32(ptr.add(base + 8)), sign1, sign2);
+                let v3 = hadamard_4_in_reg(vld1q_f32(ptr.add(base + 12)), sign1, sign2);
+                // width = 4
+                let a0 = vaddq_f32(v0, v1);
+                let a1 = vsubq_f32(v0, v1);
+                let a2 = vaddq_f32(v2, v3);
+                let a3 = vsubq_f32(v2, v3);
+                // width = 8
+                let mut b0 = vaddq_f32(a0, a2);
+                let mut b1 = vaddq_f32(a1, a3);
+                let mut b2 = vsubq_f32(a0, a2);
+                let mut b3 = vsubq_f32(a1, a3);
+                if len == 16 {
+                    b0 = vmulq_f32(b0, vscale);
+                    b1 = vmulq_f32(b1, vscale);
+                    b2 = vmulq_f32(b2, vscale);
+                    b3 = vmulq_f32(b3, vscale);
+                }
+                vst1q_f32(ptr.add(base), b0);
+                vst1q_f32(ptr.add(base + 4), b1);
+                vst1q_f32(ptr.add(base + 8), b2);
+                vst1q_f32(ptr.add(base + 12), b3);
+            }
+            base += 16;
+        }
+
+        if len == 16 {
+            return;
+        }
+
+        let half = len / 2;
+        let mut width = 16;
+        while width < half {
+            let step = width * 2;
+            let mut base = 0;
+            while base < len {
+                let mut lane = 0;
+                while lane < width {
+                    // SAFETY: `base + width + lane + 4 <= len`.
+                    unsafe {
+                        let left = vld1q_f32(ptr.add(base + lane));
+                        let right = vld1q_f32(ptr.add(base + width + lane));
+                        vst1q_f32(ptr.add(base + lane), vaddq_f32(left, right));
+                        vst1q_f32(ptr.add(base + width + lane), vsubq_f32(left, right));
+                    }
+                    lane += 4;
+                }
+                base += step;
+            }
+            width = step;
+        }
+
+        let mut lane = 0;
+        while lane < half {
+            // SAFETY: `half + lane + 4 <= len`.
+            unsafe {
+                let left = vld1q_f32(ptr.add(lane));
+                let right = vld1q_f32(ptr.add(half + lane));
+                vst1q_f32(ptr.add(lane), vmulq_f32(vaddq_f32(left, right), vscale));
+                vst1q_f32(
+                    ptr.add(half + lane),
+                    vmulq_f32(vsubq_f32(left, right), vscale),
+                );
+            }
+            lane += 4;
+        }
+    }
+
+    #[target_feature(enable = "neon")]
+    pub(super) unsafe fn normalize_and_transform(
+        input: &[f32],
+        seed: u64,
+        output: &mut [f32],
+    ) -> Result<f64> {
+        let len = input.len();
+        let in_ptr = input.as_ptr();
+        let out_ptr = output.as_mut_ptr();
+        let exp_mask = vdupq_n_u32(0x7f80_0000);
+        let mut non_finite = vdupq_n_u32(0);
+        let mut squared_norm = 0.0_f64;
+
+        // Pass 1: inline finite check + exact sequential f64 squared-norm sum.
+        let mut index = 0;
+        while index + 4 <= len {
+            // SAFETY: `index + 4 <= len`.
+            unsafe {
+                let v = vld1q_f32(in_ptr.add(index));
+                let nf = vceqq_u32(vandq_u32(vreinterpretq_u32_f32(v), exp_mask), exp_mask);
+                non_finite = vorrq_u32(non_finite, nf);
+                let lo = vcvt_f64_f32(vget_low_f32(v));
+                let hi = vcvt_high_f64_f32(v);
+                let sq_lo = vmulq_f64(lo, lo);
+                let sq_hi = vmulq_f64(hi, hi);
+                squared_norm += vgetq_lane_f64::<0>(sq_lo);
+                squared_norm += vgetq_lane_f64::<1>(sq_lo);
+                squared_norm += vgetq_lane_f64::<0>(sq_hi);
+                squared_norm += vgetq_lane_f64::<1>(sq_hi);
+            }
+            index += 4;
+        }
+        if vmaxvq_u32(non_finite) != 0 {
+            return Err(ProjectionError::InvalidVector(
+                "coordinates must be finite".to_string(),
+            ));
+        }
+        while index < len {
+            let value = input[index];
+            if !value.is_finite() {
+                return Err(ProjectionError::InvalidVector(
+                    "coordinates must be finite".to_string(),
+                ));
+            }
+            squared_norm += f64::from(value) * f64::from(value);
+            index += 1;
+        }
+
+        if squared_norm == 0.0 {
+            output.fill(0.0);
+            return Ok(0.0);
+        }
+
+        let norm = squared_norm.sqrt();
+        let vnorm = vdupq_n_f64(norm);
+        index = 0;
+        while index + 4 <= len {
+            let s0 = ((splitmix64(seed ^ index as u64) & 1) as u32) << 31;
+            let s1 = ((splitmix64(seed ^ (index + 1) as u64) & 1) as u32) << 31;
+            let s2 = ((splitmix64(seed ^ (index + 2) as u64) & 1) as u32) << 31;
+            let s3 = ((splitmix64(seed ^ (index + 3) as u64) & 1) as u32) << 31;
+            let signs = [s0, s1, s2, s3];
+            // SAFETY: `index + 4 <= len` and `signs` has 4 u32 elements.
+            unsafe {
+                let v = vld1q_f32(in_ptr.add(index));
+                let lo = vdivq_f64(vcvt_f64_f32(vget_low_f32(v)), vnorm);
+                let hi = vdivq_f64(vcvt_high_f64_f32(v), vnorm);
+                let normalized = vcombine_f32(vcvt_f32_f64(lo), vcvt_f32_f64(hi));
+                let sign_mask = vld1q_u32(signs.as_ptr());
+                let signed =
+                    vreinterpretq_f32_u32(veorq_u32(vreinterpretq_u32_f32(normalized), sign_mask));
+                vst1q_f32(out_ptr.add(index), signed);
+            }
+            index += 4;
+        }
+        while index < len {
+            let sign = if splitmix64(seed ^ index as u64) & 1 == 0 {
+                1.0
+            } else {
+                -1.0
+            };
+            output[index] = (f64::from(input[index]) / norm) as f32 * sign;
+            index += 1;
+        }
+
+        let mut offset = 0;
+        while offset < len {
+            let block_len = largest_power_of_two(len - offset);
+            let scale = (block_len as f32).sqrt().recip();
+            if block_len >= 4 {
+                // SAFETY: NEON enabled on caller and `block_len >= 4` is a power of two.
                 unsafe {
                     hadamard_scaled(&mut output[offset..offset + block_len], scale);
                 }

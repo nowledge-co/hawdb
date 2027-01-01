@@ -301,35 +301,17 @@ impl ColumnarAggregateExecutor {
                     ColumnBuffer::Int64 { values, validity },
                 ) => {
                     let view = validity.view();
-                    let mut partial = None::<i64>;
-                    match view {
-                        ValidityView::All { .. } => {
-                            for &value in values.iter() {
-                                partial =
-                                    Some(partial.unwrap_or(0).checked_add(value).ok_or_else(
-                                        || HawDBError::Execution("BIGINT SUM overflow".to_string()),
-                                    )?);
-                            }
+                    let overflow = || HawDBError::Execution("BIGINT SUM overflow".to_string());
+                    let partial = match view {
+                        ValidityView::All { .. } => hawdb_executor::columnar::sum_i64_slice(values)
+                            .map_err(|_| overflow())?,
+                        ValidityView::Bitmap { len, words } => {
+                            hawdb_executor::columnar::sum_i64_bitmap(values, words, len)
+                                .map_err(|_| overflow())?
                         }
-                        ValidityView::Bitmap { .. } => {
-                            for (row, &value) in values.iter().enumerate() {
-                                if view.is_valid(row) {
-                                    partial =
-                                        Some(partial.unwrap_or(0).checked_add(value).ok_or_else(
-                                            || {
-                                                HawDBError::Execution(
-                                                    "BIGINT SUM overflow".to_string(),
-                                                )
-                                            },
-                                        )?);
-                                }
-                            }
-                        }
-                    }
+                    };
                     if let Some(partial) = partial {
-                        *sum = Some(sum.unwrap_or(0).checked_add(partial).ok_or_else(|| {
-                            HawDBError::Execution("BIGINT SUM overflow".to_string())
-                        })?);
+                        *sum = Some(sum.unwrap_or(0).checked_add(partial).ok_or_else(overflow)?);
                     }
                     values.clear();
                     validity.clear();
