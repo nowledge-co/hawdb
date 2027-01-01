@@ -48,6 +48,7 @@ impl GraphStore {
             store: self.snapshot(),
             ops: Vec::new(),
             rows: Vec::new(),
+            catalog_changed: false,
             persistent_commit: self.durable.is_some(),
             creation_clock: hawdb_core::PropertyDefault::creation_clock(),
         }

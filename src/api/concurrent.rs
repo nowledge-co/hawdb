@@ -1458,6 +1458,7 @@ impl ConcurrentDatabaseTransaction {
             && self.state.pending_relational.is_empty()
             && self.state.relational_returning.is_empty()
             && self.state.append_transaction.writes.is_empty()
+            && self.state.pending_generated_append_tables.is_empty()
             && self
                 .state
                 .graph_transaction

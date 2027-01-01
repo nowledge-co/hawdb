@@ -2563,6 +2563,25 @@ fn serializable_read_only_commit_fast_path_validates_same_and_advanced_epochs() 
         .commit()
         .unwrap_err()
         .is_retryable_transaction_conflict());
+
+    // Idempotent graph DDL that retains commit rows without WAL ops must not
+    // take the read-only commit shortcut and drop its output rows.
+    let ddl_db = ConcurrentDatabase::new(Database::new());
+    ddl_db.query("CREATE (:Entity {id: 'a'})").unwrap();
+    let created = ddl_db
+        .query("CREATE PROPERTY ON NODE TABLE Entity(p) TYPE ANY")
+        .unwrap();
+    assert_eq!(created.rows.len(), 1);
+    assert_eq!(created.rows[0]["created"], Value::Bool(true));
+    let idempotent = ddl_db
+        .query("CREATE PROPERTY ON NODE TABLE Entity(p) TYPE ANY")
+        .unwrap();
+    assert_eq!(idempotent.rows.len(), 1);
+    assert_eq!(
+        idempotent.rows[0]["property_id"],
+        created.rows[0]["property_id"]
+    );
+    assert_eq!(idempotent.rows[0]["created"], Value::Bool(false));
 }
 
 #[test]
