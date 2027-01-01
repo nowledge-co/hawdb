@@ -366,6 +366,51 @@ fn range_reads_merge_ordered_rows_and_keep_overlay_after_the_base_tail() {
 }
 
 #[test]
+fn single_overlay_keeps_one_lookahead_and_honors_limits() {
+    let fixture = SnapshotFixture::new("single-overlay");
+    let task = RuntimeTaskContext::default();
+    let start = key(4);
+    let range = projected_range(Bound::Included(&start), Bound::Unbounded);
+    let limits = RelationalRowPageSnapshotReadLimits::default();
+    let mut cursor = StreamingOverlayCursor::new(&fixture.reader, range, limits, &task).unwrap();
+    assert_eq!(cursor.sources.len(), 1);
+    assert!(matches!(cursor.frontier, OverlayFrontier::Direct(None)));
+    assert_eq!(cursor.next_projected().unwrap().unwrap().0, key(4));
+    let report = cursor.report().unwrap();
+    assert_eq!(report.live_entries_visited, 2);
+    assert_eq!(report.overlay_peak_buffered_entries, 2);
+    assert_eq!(cursor.next_projected().unwrap().unwrap().0, key(5));
+    assert_eq!(cursor.next_projected().unwrap().unwrap().0, key(6));
+    assert!(cursor.next_projected().unwrap().is_none());
+    let tight = RelationalRowPageSnapshotReadLimits {
+        max_overlay_bytes: NonZeroUsize::new(report.overlay_resident_bytes - 1).unwrap(),
+        ..limits
+    };
+    let mut denied = StreamingOverlayCursor::new(&fixture.reader, range, tight, &task).unwrap();
+    assert!(matches!(
+        denied.next_projected(),
+        Err(RelationalRowPageSnapshotReadError::Admission(_))
+    ));
+    assert!(!fixture.reader.is_poisoned());
+    let mut rows = Vec::new();
+    fixture
+        .reader
+        .visit_projected_range(
+            range,
+            limits,
+            &mut RelationalHydrationBudget::default(),
+            &task,
+            |row| {
+                rows.push(row.primary_key);
+                true
+            },
+        )
+        .unwrap();
+    assert_eq!(rows, [key(4), key(6)]);
+    fixture.remove();
+}
+
+#[test]
 fn range_callback_starts_before_the_complete_overlay_is_consumed() {
     let fixture = SnapshotFixture::new("range-streaming-start");
     let mut hydration = RelationalHydrationBudget::default();

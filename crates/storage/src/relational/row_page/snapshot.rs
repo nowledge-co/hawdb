@@ -1277,10 +1277,59 @@ struct OverlayCollectionReport {
     overlay_peak_buffered_entries: usize,
 }
 
+// A single ordered source already has the required merge order. Keep its
+// one lookahead inline so early stop, validation and budget boundaries stay
+// identical to a multi-source read, without allocating a merge heap.
+enum OverlayFrontier {
+    Direct(Option<StreamingOverlayHead>),
+    Merge(BinaryHeap<StreamingOverlayHead>),
+}
+
+impl OverlayFrontier {
+    fn new(sources: usize) -> Self {
+        if sources <= 1 {
+            Self::Direct(None)
+        } else {
+            Self::Merge(BinaryHeap::with_capacity(sources))
+        }
+    }
+
+    fn push(&mut self, head: StreamingOverlayHead) {
+        match self {
+            Self::Direct(slot) => {
+                debug_assert!(slot.is_none());
+                *slot = Some(head);
+            }
+            Self::Merge(heap) => heap.push(head),
+        }
+    }
+
+    fn len(&self) -> usize {
+        match self {
+            Self::Direct(slot) => usize::from(slot.is_some()),
+            Self::Merge(heap) => heap.len(),
+        }
+    }
+
+    fn pop(&mut self) -> Option<StreamingOverlayHead> {
+        match self {
+            Self::Direct(slot) => slot.take(),
+            Self::Merge(heap) => heap.pop(),
+        }
+    }
+
+    fn peek(&self) -> Option<&StreamingOverlayHead> {
+        match self {
+            Self::Direct(slot) => slot.as_ref(),
+            Self::Merge(heap) => heap.peek(),
+        }
+    }
+}
+
 struct StreamingOverlayCursor<'a> {
     owner: &'a RelationalRowPageSnapshotReader,
     sources: RelationalRowPageOverlayRangeSources<'a>,
-    heap: BinaryHeap<StreamingOverlayHead>,
+    frontier: OverlayFrontier,
     identity: RelationalRowPageReadViewIdentity,
     column_count: usize,
     requested_fields: &'a [usize],
@@ -1332,7 +1381,7 @@ impl<'a> StreamingOverlayCursor<'a> {
             requested_fields: range.requested_fields,
             limits,
             task,
-            heap: BinaryHeap::with_capacity(sources.len()),
+            frontier: OverlayFrontier::new(sources.len()),
             sources,
             initialized: false,
             buffered_bytes: 0,
@@ -1418,7 +1467,7 @@ impl<'a> StreamingOverlayCursor<'a> {
                 project_overlay_value(&value, self.requested_fields, false, None)?
             }
         };
-        self.heap.push(StreamingOverlayHead {
+        self.frontier.push(StreamingOverlayHead {
             key,
             epoch,
             value,
@@ -1444,7 +1493,7 @@ impl<'a> StreamingOverlayCursor<'a> {
     ) -> Result<(), RelationalRowPageSnapshotReadError> {
         self.admit_peak(resident_bytes)?;
         let entries = self
-            .heap
+            .frontier
             .len()
             .checked_add(usize::from(self.emitted_bytes != 0))
             .and_then(|entries| entries.checked_add(usize::from(working_bytes != 0)))
@@ -1472,9 +1521,9 @@ impl<'a> StreamingOverlayCursor<'a> {
     }
 
     fn pop_head(&mut self) -> Result<StreamingOverlayHead, RelationalRowPageSnapshotReadError> {
-        let head = self.heap.pop().ok_or_else(|| {
+        let head = self.frontier.pop().ok_or_else(|| {
             RelationalRowPageSnapshotReadError::Corrupt(
-                "overlay merge heap lost a peeked row".to_string(),
+                "overlay frontier lost a buffered row".to_string(),
             )
         })?;
         self.buffered_bytes = self
@@ -1496,13 +1545,13 @@ impl<'a> StreamingOverlayCursor<'a> {
     > {
         self.emitted_bytes = 0;
         self.initialize()?;
-        let Some(_) = self.heap.peek() else {
+        if self.frontier.peek().is_none() {
             return Ok(None);
-        };
+        }
         let mut selected = self.pop_head()?;
         let deferred_source = selected.source;
         while self
-            .heap
+            .frontier
             .peek()
             .is_some_and(|candidate| candidate.key == selected.key)
         {
@@ -1607,7 +1656,7 @@ impl RelationalRowPageOverlayCursor for StreamingOverlayCursor<'_> {
     fn peek_key(&mut self) -> Result<Option<&RelationalKey>, RelationalRowPageDemandReadError> {
         self.emitted_bytes = 0;
         self.initialize().map_err(|error| self.map_error(error))?;
-        Ok(self.heap.peek().map(|head| &head.key))
+        Ok(self.frontier.peek().map(|head| &head.key))
     }
 
     fn next_row(
