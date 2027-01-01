@@ -324,6 +324,7 @@ pub use api::{
 pub use api::{
     AutomaticCheckpointBacklog, AutomaticCheckpointCapacityFence, AutomaticCheckpointLimit,
 };
+pub use api::{GraphNodeChanges, GraphNodeChangesRead};
 pub use api::{
     GraphReadFoldAdmittedOutput, GraphReadFoldLimits, GraphReadFoldMemoryLease,
     GraphReadFoldOutput, GraphReadFoldRequest, GraphReadFoldState,

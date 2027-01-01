@@ -3010,6 +3010,28 @@ impl EmbeddedStoreHandle {
         self.read_store()?.runtime_status()
     }
 
+    /// See [`crate::Database::graph_change_commit_epoch`].
+    pub fn graph_change_commit_epoch(&self) -> Result<u64> {
+        self.read_store()?
+            .graph
+            .database()
+            .graph_change_commit_epoch()
+    }
+
+    /// See [`crate::Database::graph_node_changes`].
+    pub fn graph_node_changes(
+        &self,
+        from_commit_epoch: u64,
+        to_commit_epoch: u64,
+        max_changes: std::num::NonZeroUsize,
+    ) -> Result<crate::GraphNodeChangesRead> {
+        self.read_store()?.graph.database().graph_node_changes(
+            from_commit_epoch,
+            to_commit_epoch,
+            max_changes,
+        )
+    }
+
     /// Current admitted database instance; does not retain a target fence.
     pub fn database_instance_identity(&self) -> Result<crate::DatabaseInstanceIdentity> {
         self.read_store()?.graph.database().instance_identity()
