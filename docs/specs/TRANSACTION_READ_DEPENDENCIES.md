@@ -107,8 +107,20 @@ can replace the provisional base before the first locking SQL statement
 executes. The new workspace, read capture, schema stamp and history pin
 come from the same committed epoch under the sequencer. No earlier statement
 can have succeeded, and failed captures cannot be reset this way.
-No storage layout, WAL
-encoding, version key semantics or production group-sync protocol changes.
+
+The separate [validated current read](../EMBEDDED_MVCC_CONCURRENCY.md#validated-current-read-after-ordinary-selects)
+also allows a prefix of successful nonlocking SQL SELECTs. After acquiring
+the first statement locks and before executing that statement, the canonical
+owner checks the source, capture completeness and all prior dependencies
+against the replacement epoch. A successful check establishes that the
+same observations are valid there. The new pin replaces the old pin while
+the tracker remains registered. The original keys and budget move with the
+capture. New statements add to it and the commit sequencer validates the
+entire set again. An invalidated prefix aborts before executing the locked
+statement. No private writes can precede this transition.
+
+No storage layout, WAL encoding, version key semantics or production
+group-sync protocol changes.
 
 For a writing transaction in the qualified subset, every canonical input is
 covered by a complete version scope. Successful validation means no intervening

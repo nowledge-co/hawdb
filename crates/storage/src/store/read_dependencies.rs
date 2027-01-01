@@ -420,6 +420,21 @@ impl GraphStore {
         result
     }
 
+    /// Kernel-only. While holding the canonical owner, validate the entire
+    /// read prefix and move its history pin to the replacement snapshot.
+    /// Keep all keys, budget accounting and the original tracking lease for
+    /// final commit validation. Failure leaves the capture untouched.
+    #[doc(hidden)]
+    pub fn advance_read_dependencies(
+        &self,
+        captured: &mut GraphReadDependencies,
+    ) -> std::result::Result<(), GraphReadDependencyError> {
+        self.validate_read_dependencies(captured)?;
+        captured._pin = self.version_snapshot_pins.pin(self.commit_epoch);
+        captured.source_epoch = self.commit_epoch;
+        Ok(())
+    }
+
     fn validate_read_dependencies_inner(
         &self,
         captured: &GraphReadDependencies,
@@ -606,6 +621,42 @@ mod tests {
         let mut captured = store.capture_read_dependencies(16, 4096).unwrap();
         captured.record(key).unwrap();
         captured
+    }
+
+    #[test]
+    fn advancing_a_capture_keeps_prior_keys_and_refuses_invalid_sources() {
+        let mut store = GraphStore::default();
+        let mut catalog = Catalog::default();
+        let mut reads = capture(&store, VersionKey::ReadNodeDomain(Some("Memory".into())));
+        let base = reads.source_epoch();
+        store
+            .commit_mutations(&mut catalog, vec![create("Other")])
+            .unwrap();
+        assert!(matches!(
+            store
+                .snapshot_for_read()
+                .advance_read_dependencies(&mut reads),
+            Err(GraphReadDependencyError::SourceChanged)
+        ));
+        assert_eq!(reads.source_epoch(), base);
+        store.advance_read_dependencies(&mut reads).unwrap();
+        let advanced = reads.source_epoch();
+        assert!(advanced > base);
+        assert_eq!(store.version_snapshot_pins.oldest_epoch(), Some(advanced));
+        store
+            .commit_mutations(&mut catalog, vec![create("Memory")])
+            .unwrap();
+        assert!(matches!(
+            store.advance_read_dependencies(&mut reads),
+            Err(GraphReadDependencyError::Conflict(_))
+        ));
+        assert_eq!(reads.source_epoch(), advanced);
+        assert!(matches!(
+            store.validate_read_dependencies(&reads),
+            Err(GraphReadDependencyError::Conflict(_))
+        ));
+        drop(reads);
+        assert!(!store.tracks_read_dependencies());
     }
 
     #[test]

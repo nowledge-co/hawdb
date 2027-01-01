@@ -190,6 +190,13 @@ struct AutocommitReadGate {
     release: Arc<(Mutex<bool>, Condvar)>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CurrentRead {
+    Pinned,
+    Initial,
+    ValidateReads,
+}
+
 #[derive(Debug)]
 pub struct ConcurrentDatabaseTransaction {
     inner: Arc<ConcurrentDatabaseInner>,
@@ -201,7 +208,7 @@ pub struct ConcurrentDatabaseTransaction {
     // Registered from the canonical owner before any future write can omit
     // read summaries. Retains the original epoch through incremental locking.
     lock_dependencies: Option<crate::store::GraphReadDependencies>,
-    initial_current_read: bool,
+    current_read: CurrentRead,
     successful_statements: usize,
     abort_reason: Option<TransactionAbortReason>,
     finished: bool,
@@ -689,7 +696,27 @@ impl ConcurrentDatabase {
             ));
         }
         let mut transaction = self.begin_transaction(options)?;
-        transaction.initial_current_read = true;
+        transaction.current_read = CurrentRead::Initial;
+        Ok(transaction)
+    }
+
+    /// Like [Self::begin_transaction_with_current_read], but permits ordinary
+    /// SQL SELECTs before the first locking statement. Requires pessimistic
+    /// Serializable options. On an epoch change, the complete read set must
+    /// still be valid under the commit owner. A conflict aborts the transaction
+    /// at lock acquisition. The original reads remain protected through commit.
+    /// A write, locking read or Cypher statement pins the view.
+    pub fn begin_transaction_with_validated_current_read(
+        &self,
+        options: ConcurrentTransactionOptions,
+    ) -> Result<ConcurrentDatabaseTransaction> {
+        if options.isolation != super::TransactionIsolation::Serializable {
+            return Err(HawDBError::Semantic(
+                "validated current read requires serializable isolation".into(),
+            ));
+        }
+        let mut transaction = self.begin_transaction_with_current_read(options)?;
+        transaction.current_read = CurrentRead::ValidateReads;
         Ok(transaction)
     }
 
@@ -713,7 +740,7 @@ impl ConcurrentDatabase {
                 options.read_dependency_limits,
             )?,
             lock_dependencies,
-            initial_current_read: false,
+            current_read: CurrentRead::Pinned,
             successful_statements: 0,
             abort_reason: None,
             finished: false,
@@ -1115,6 +1142,7 @@ impl ConcurrentDatabaseTransaction {
     }
 
     pub fn query_request(&mut self, request: super::QueryRequest<'_>) -> Result<QueryOutput> {
+        self.current_read = CurrentRead::Pinned;
         let result = self.query_request_inner(request);
         if result.is_err() {
             self.state.fail_read_dependencies();
@@ -1328,6 +1356,12 @@ impl ConcurrentDatabaseTransaction {
             prepared.statement(),
             SqlStatement::Select(_) | SqlStatement::Query(_) | SqlStatement::Explain(_)
         );
+        // Lock discovery can repeat for a single statement. Close the window
+        // before execution unless this is another ordinary SELECT.
+        if !matches!(prepared.statement(), SqlStatement::Select(select) if select.lock_strength.is_none())
+        {
+            self.current_read = CurrentRead::Pinned;
+        }
         let result = execute_database_transaction_prepared_sql(
             &self.runtime,
             &mut self.state,
@@ -1599,10 +1633,18 @@ impl ConcurrentDatabaseTransaction {
         let inner = Arc::clone(&self.inner);
         let first = self.successful_statements == 0;
         let serializable = self.options.isolation == super::TransactionIsolation::Serializable;
-        let pinned = serializable && (!first || !self.initial_current_read);
-        // The coverage check only prevents a repeated refresh during first
-        // statement lock discovery. Later SI statements still validate ranges.
-        let covered = first && !pinned && inner.locks.covers_all(self.transaction_id, requests)?;
+        let refresh = if serializable {
+            match self.current_read {
+                CurrentRead::Pinned => false,
+                CurrentRead::Initial => first,
+                CurrentRead::ValidateReads => true,
+            }
+        } else {
+            first
+        };
+        // Repeated discovery of a covered scope must not force another
+        // refresh. Later SI statements still validate newly protected ranges.
+        let covered = refresh && inner.locks.covers_all(self.transaction_id, requests)?;
         if let Err(error) = inner.locks.acquire_with_task(
             self.transaction_id,
             requests,
@@ -1618,7 +1660,7 @@ impl ConcurrentDatabaseTransaction {
         // Pinned serializable statements use the private view and validate
         // their full read set at commit. Do not queue behind unrelated WAL
         // flushes with these locks held just to read an unused epoch.
-        if pinned || covered {
+        if (serializable && !refresh) || covered {
             let health = inner.commits.ensure_read_owner_healthy().and_then(|()| {
                 self.state
                     .graph_transaction
@@ -1642,16 +1684,32 @@ impl ConcurrentDatabaseTransaction {
         };
         let current_epoch = database.commit_epoch()?;
         if current_epoch != self.base_commit_epoch {
-            if first {
+            if refresh {
                 // Construct the complete replacement before releasing the old
                 // history lease or changing any part of the transaction view.
                 let dependencies = capture_lock_dependencies(&database, self.options)?;
                 let runtime = DatabaseTransactionRuntime::from_database(&database)?;
-                let mut state = DatabaseTransactionState::from_database_with_isolation(
-                    &database,
-                    self.options.isolation,
-                    self.options.read_dependency_limits,
-                )?;
+                let mut state = if first {
+                    DatabaseTransactionState::from_database_with_isolation(
+                        &database,
+                        self.options.isolation,
+                        self.options.read_dependency_limits,
+                    )?
+                } else {
+                    let mut next = DatabaseTransactionState::from_database(&database)?;
+                    let reads = self
+                        .state
+                        .read_dependencies
+                        .as_mut()
+                        .expect("validated current reads own a serializable capture");
+                    if let Err(error) = reads.advance(&database) {
+                        drop(database);
+                        self.abort_transaction(&error);
+                        return Err(error);
+                    }
+                    next.read_dependencies = self.state.read_dependencies.take();
+                    next
+                };
                 // A graph change epoch the caller already read stays the
                 // commit condition; the refreshed snapshot must not reset it.
                 state.keep_graph_change_guard(&self.state);
