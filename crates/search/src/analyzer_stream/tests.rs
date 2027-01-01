@@ -982,7 +982,10 @@ fn indic_language_analyzers_match_sql_tokens_and_release_memory() {
     );
     let ml_legacy_42 = "ന\u{0D4D}\u{200D}".repeat(42);
     let ml_legacy_45_and_word = format!("{} കേരളം", "ന\u{0D4D}\u{200D}".repeat(45));
+    let hi_nukta_42 = "क\u{093C}\u{200D}".repeat(42);
+    let hi_nukta_45_and_word = format!("{} किताबें", "क\u{093C}\u{200D}".repeat(45));
     assert_eq!(ml_legacy_42.len(), 378);
+    assert_eq!(hi_nukta_42.len(), 378);
     for (lang, sql, texts) in [
         (
             crate::SearchLanguage::Malayalam,
@@ -998,6 +1001,16 @@ fn indic_language_analyzers_match_sql_tokens_and_release_memory() {
             crate::SearchLanguage::Tamil,
             hawdb_storage::relational::SearchIndexAnalyzer::Tamil,
             vec!["தமிழ்நாட்டில் ஶ்ரீ", "புத்தகங்கள் மலை"],
+        ),
+        (
+            crate::SearchLanguage::Hindi,
+            hawdb_storage::relational::SearchIndexAnalyzer::Hindi,
+            vec![
+                "किताबें फ़ाइल\u{200D}foo",
+                "चाँद डॉक्टरों विद्यार्थी",
+                hi_nukta_42.as_str(),
+                hi_nukta_45_and_word.as_str(),
+            ],
         ),
     ] {
         let analyzer = SearchAnalyzerLexicon::empty().with_analyzer_language(lang);

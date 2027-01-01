@@ -3025,6 +3025,23 @@ fn search_index_indic_analyzers_oracle_persistence_and_dump() {
                 ("தலை", vec![3]),
             ],
         ),
+        (
+            "hindi",
+            SearchIndexAnalyzer::Hindi,
+            vec![
+                (1i64, "किताबें और फ़ाइलें"),
+                (2, "चाँद और डॉक्टरों"),
+                (3, "विद्यार्थी घर में"),
+            ],
+            vec![
+                ("किताब", vec![1]),
+                ("फाइल", vec![1]),
+                ("चांद", vec![2]),
+                ("डोक्टर", vec![2]),
+                ("विद्यार्थियों", vec![3]),
+                ("घर", vec![3]),
+            ],
+        ),
     ];
     type QueryScores = Vec<(String, Vec<(i64, f64)>)>;
     let expected_by_case: Vec<QueryScores> = {

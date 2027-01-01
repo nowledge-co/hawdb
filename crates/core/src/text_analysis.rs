@@ -21,7 +21,10 @@ pub use compound::{
     MAX_COMPOUND_DEPTH, MAX_COMPOUND_PARTS, MIN_COMPOUND_PART_CHARS, MIN_COMPOUND_WORD_BYTES,
 };
 mod indic;
-pub use indic::{is_indic_joiner, is_indic_script_char, is_indic_word_mark};
+pub use indic::{
+    is_devanagari_script_char, is_devanagari_word_mark, is_indic_joiner, is_indic_script_char,
+    is_indic_word_mark,
+};
 mod scanner;
 pub use scanner::{TokenScanner, MAX_TOKEN_BYTES};
 mod stemmer;

@@ -959,3 +959,89 @@ fn indic_language_selector_pins_v15_and_refuses_older_readers() {
         assert_eq!(manifest.format_version, READER_VERSION);
     }
 }
+
+#[test]
+fn hindi_language_selector_pins_v16_and_refuses_older_readers() {
+    use crate::SearchAnalyzerLexicon;
+    use crate::SearchLanguage;
+
+    let root = Dir::new("hindi-v16-hi");
+    let path = root.search();
+    let lexicon = SearchAnalyzerLexicon::default().with_analyzer_language(SearchLanguage::Hindi);
+    let options = SearchOutOfCoreGenerationBuildOptions {
+        source_graph_commit_epoch: Some(11),
+        analyzer_lexicon: lexicon,
+        ..Default::default()
+    };
+    let mut writer = SearchOutOfCoreGenerationWriter::create(&path, options).unwrap();
+    writer
+        .push(row("c1", "किताबें फ़ाइल चाँद").into_document())
+        .unwrap();
+    writer.finish().unwrap();
+
+    let bytes = selector(&path);
+    let manifest = read_as(&bytes, READER_VERSION).unwrap();
+    assert_eq!(manifest.min_reader_version, HINDI_LANGUAGE_ANALYZER_VERSION);
+    assert_eq!(manifest.format_version, READER_VERSION);
+    assert_eq!(manifest.analyzer_language, Some(SearchLanguage::Hindi));
+    for supported in BASE_VERSION..HINDI_LANGUAGE_ANALYZER_VERSION {
+        assert_refused(
+            read_as(&bytes, supported).unwrap_err(),
+            HINDI_LANGUAGE_ANALYZER_VERSION,
+            supported,
+        );
+    }
+
+    // Forged selectors lowering Hindi below v16 or pairing Hindi with
+    // compound_splitting must fail strict decode as Storage.
+    for low_version in [
+        LANGUAGE_ANALYZER_VERSION,
+        COMPOUND_SPLITTING_VERSION,
+        CJK_LANGUAGE_ANALYZER_VERSION,
+        INDIC_LANGUAGE_ANALYZER_VERSION,
+    ] {
+        let forged_low = future_selector(&bytes, |body| {
+            body.insert("min_reader_version".into(), low_version.into());
+        });
+        assert!(
+            matches!(
+                read_as(&forged_low, READER_VERSION),
+                Err(HawDBError::Storage(_))
+            ),
+            "low_version={low_version}"
+        );
+    }
+    let forged_compound = future_selector(&bytes, |body| {
+        body.insert("compound_splitting".into(), true.into());
+    });
+    assert!(matches!(
+        read_as(&forged_compound, READER_VERSION),
+        Err(HawDBError::Storage(_))
+    ));
+
+    // Existing Malayalam and Tamil stay pinned at v15 while stamping format_version = 16.
+    for (name, language, doc) in [
+        ("ml", SearchLanguage::Malayalam, "കേരളം മലയാളം"),
+        ("ta", SearchLanguage::Tamil, "தமிழ்நாடு புத்தகங்கள்"),
+    ] {
+        let root = Dir::new(&format!("hindi-v16-keeps-v15-{name}"));
+        let path = root.search();
+        let mut writer = SearchOutOfCoreGenerationWriter::create(
+            &path,
+            SearchOutOfCoreGenerationBuildOptions {
+                source_graph_commit_epoch: Some(11),
+                analyzer_lexicon: SearchAnalyzerLexicon::default().with_analyzer_language(language),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        writer.push(row("d1", doc).into_document()).unwrap();
+        writer.finish().unwrap();
+        let manifest = read_as(&selector(&path), READER_VERSION).unwrap();
+        assert_eq!(
+            manifest.min_reader_version, INDIC_LANGUAGE_ANALYZER_VERSION,
+            "case={name}"
+        );
+        assert_eq!(manifest.format_version, READER_VERSION);
+    }
+}
