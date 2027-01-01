@@ -548,7 +548,7 @@ impl<S: crate::executor::ExecutionStore> DatabaseReadTransaction<S> {
             .with_optional_task_context(context.task_context)
             .with_optional_host_scorer(context.scoring.and_then(BoundScoringRequest::host_scorer)),
             executor::ExecutionResources::new(
-                &mut self.catalog,
+                Arc::make_mut(&mut self.catalog),
                 &mut self.store,
                 context
                     .external
@@ -726,7 +726,11 @@ impl<S: crate::executor::ExecutionStore> DatabaseReadTransaction<S> {
             options,
             &self.config,
             row_limit,
-            executor::ExecutionResources::new(&mut self.catalog, &mut self.store, external),
+            executor::ExecutionResources::new(
+                Arc::make_mut(&mut self.catalog),
+                &mut self.store,
+                external,
+            ),
         );
         self.store.poison_on_storage_error(&result);
         result
@@ -785,7 +789,11 @@ impl<S: crate::executor::ExecutionStore> DatabaseReadTransaction<S> {
                 .with_optional_host_scorer(
                     options.scoring.and_then(BoundScoringRequest::host_scorer),
                 ),
-                executor::ExecutionResources::new(&mut self.catalog, &mut self.store, external),
+                executor::ExecutionResources::new(
+                    Arc::make_mut(&mut self.catalog),
+                    &mut self.store,
+                    external,
+                ),
             );
             self.store.poison_on_storage_error(&profiled);
             let profiled = profiled?;
