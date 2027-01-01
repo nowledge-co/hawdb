@@ -1214,9 +1214,9 @@ impl CheckpointChangeKeys {
         table: &str,
         primary_key: &RelationalKey,
     ) -> Result<(), RelationalRowPageCheckpointError> {
-        if self
-            .tables
-            .get(table)
+        let mut existing = self.tables.get_mut(table);
+        if existing
+            .as_ref()
             .is_some_and(|keys| keys.contains(primary_key))
         {
             return Ok(());
@@ -1237,7 +1237,7 @@ impl CheckpointChangeKeys {
                 ),
             ));
         }
-        let table_bytes = if self.tables.contains_key(table) {
+        let table_bytes = if existing.is_some() {
             0
         } else {
             std::mem::size_of::<String>()
@@ -1275,10 +1275,16 @@ impl CheckpointChangeKeys {
         self.memory
             .charge_to(next_resident_bytes)
             .map_err(RelationalRowPageCheckpointError::Memory)?;
-        self.tables
-            .entry(table.to_string())
-            .or_default()
-            .insert(primary_key.clone());
+        // The table name is owned only by its first key.
+        match existing.take() {
+            Some(keys) => {
+                keys.insert(primary_key.clone());
+            }
+            None => {
+                self.tables
+                    .insert(table.to_string(), BTreeSet::from([primary_key.clone()]));
+            }
+        }
         self.entry_count = next_entries;
         self.resident_bytes = next_resident_bytes;
         Ok(())
@@ -1713,6 +1719,29 @@ mod tests {
         assert_eq!(changes[0].row, Some(row(1, "current")));
         assert_eq!(changes[1].primary_key, key(2));
         assert_eq!(changes[1].row, None);
+    }
+
+    #[test]
+    fn checkpoint_key_capture_allocates_the_table_name_once() {
+        let limits = RelationalRowChangeCaptureLimits::default();
+        let primary_keys = (0..256).map(key).collect::<Vec<_>>();
+        let (first, rest) = primary_keys.split_first().unwrap();
+
+        let mut reference = BTreeSet::from([first.clone()]);
+        let observation = crate::test_allocator::AllocationObservation::start_all();
+        for primary_key in rest {
+            reference.insert(primary_key.clone());
+        }
+        let expected = observation.finish_stats().allocations;
+
+        let mut keys = CheckpointChangeKeys::new(limits, &Default::default());
+        keys.insert("documents", first).unwrap();
+        let observation = crate::test_allocator::AllocationObservation::start_all();
+        for primary_key in rest {
+            keys.insert("documents", primary_key).unwrap();
+        }
+        assert_eq!(observation.finish_stats().allocations, expected);
+        assert_eq!(keys.tables["documents"], reference);
     }
 
     /// The key set and the capture are charged to the checkpoint's memory
