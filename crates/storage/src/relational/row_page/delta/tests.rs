@@ -934,6 +934,153 @@ fn published_run_seeks_reuse_validation_and_check_adjacent_entries() {
 }
 
 #[test]
+fn accounted_published_lookup_seeks_under_its_budget_and_rejects_damage() {
+    use crate::background::{
+        CheckpointDecodeContext, CheckpointOperationError, CheckpointWorkContext,
+        CheckpointWorkError,
+    };
+    use hawdb_qos::{
+        IoConcurrencyBudget, RuntimeGovernor, RuntimeGovernorConfig, RuntimeTaskContext,
+        RuntimeWorkRequest,
+    };
+    const BUDGET: u64 = 16 * 1024 * 1024;
+    const PAYLOAD: usize = 64 * 1024;
+    let directory = unique_test_dir("accounted-seek");
+    let base = publish_and_open_base(&directory);
+    let mut config = RelationalRowDeltaConfig {
+        max_dirty_entries: NonZeroUsize::new(128).unwrap(),
+        max_dirty_bytes: NonZeroUsize::new(32 * 1024 * 1024).unwrap(),
+        ..Default::default()
+    };
+    config.row_limits.max_inline_value_bytes = NonZeroUsize::new(256 * 1024).unwrap();
+    let payload = "x".repeat(PAYLOAD);
+    let mut builder = builder(&directory, &base, 1, None, config);
+    builder
+        .record(
+            2,
+            RelationalRowChangeCapture::Captured {
+                changes: (1..=128)
+                    .map(|id| RelationalRowChange {
+                        table: "documents".into(),
+                        primary_key: key(id),
+                        row: Some(row(id, &payload)),
+                    })
+                    .collect(),
+                encoded_bytes: 0,
+            },
+        )
+        .unwrap();
+    builder.finish(2, None).unwrap();
+    let open = || {
+        RelationalRowDeltaReader::open_latest(&directory, &base, 2, config)
+            .unwrap()
+            .unwrap()
+            .with_routing_cache(
+                std::sync::Arc::new(crate::cache::SegmentCache::new(65536)),
+                crate::cache::StoreId(1),
+            )
+    };
+    // One accounted lookup. Returns the entries it visited, after checking
+    // that only the selected row stays charged and nothing outlives the call.
+    let lookup = |reader: &RelationalRowDeltaReader, id: i64, bytes: u64| {
+        let governor = RuntimeGovernor::detect(
+            RuntimeGovernorConfig {
+                memory_budget_bytes: Some(bytes),
+                ..RuntimeGovernorConfig::shared_host()
+            },
+            IoConcurrencyBudget::new(2, 1),
+        );
+        governor.pin_resources();
+        let permit = governor
+            .try_admit(RuntimeWorkRequest::background_maintenance(bytes))
+            .unwrap();
+        let work =
+            CheckpointWorkContext::new(permit.bind_task_context(RuntimeTaskContext::default()));
+        let result = work.classify(|scoped| {
+            let context = CheckpointDecodeContext {
+                work: scoped.clone(),
+                memory: Default::default(),
+            };
+            let value =
+                reader.lookup_with_allocations("documents", &key(id), Some(&context), None)?;
+            Ok::<_, RelationalRowDeltaError>((value, context.memory.into_inner()))
+        });
+        let result = result.map(|((value, report), memory)| {
+            assert!(
+                matches!(value.as_ref(), Some(RelationalRowPageRecoveredValue::Present(row))
+                    if row.values()[0] == RelationalValue::BigInt(id))
+            );
+            assert!(matches!(work.task_context().reserve_working_memory(bytes),
+                Err(hawdb_core::RuntimeMemoryError::ReservationExceeded { available_bytes, .. })
+                    if available_bytes <= bytes - PAYLOAD as u64
+                        && available_bytes > bytes - 2 * PAYLOAD as u64));
+            drop(value);
+            drop(memory);
+            report.entries_visited
+        });
+        assert!(matches!(work.task_context().reserve_working_memory(bytes),
+            Err(hawdb_core::RuntimeMemoryError::ReservationExceeded { available_bytes, .. })
+                if available_bytes == bytes));
+        result
+    };
+    let denied = |result: Result<u64, CheckpointOperationError<RelationalRowDeltaError>>| {
+        assert!(
+            matches!(
+                result,
+                Err(CheckpointOperationError::Work(CheckpointWorkError::Memory(
+                    _
+                )))
+            ),
+            "{result:?}"
+        );
+    };
+
+    let reader = open();
+    denied(lookup(&reader, 100, 4096));
+    assert!(!reader.is_poisoned());
+    // The refused cold lookup published nothing, so the next one still
+    // validates the whole run before it may skip entries.
+    assert_eq!(lookup(&reader, 100, BUDGET).unwrap(), 128);
+    for id in [101, 1, 64, 128, 7] {
+        assert!(lookup(&reader, id, BUDGET).unwrap() <= 9, "{id}");
+    }
+    denied(lookup(&reader, 64, 4096));
+    assert!(!reader.is_poisoned());
+    // A hint only picks the first probe.
+    for hint in [1, 3, 77, 129, 5000, u32::MAX] {
+        reader.overwrite_seek_hint_for_test(0, hint);
+        assert!(lookup(&reader, 90, BUDGET).unwrap() <= 9, "{hint}");
+    }
+
+    let run = directory.join(relational_row_delta_run_file(1, 1, 0));
+    let original = fs::read(&run).unwrap();
+    // Damage the last row's payload, then its descriptor.
+    for offset in [
+        original.len() - 1,
+        codec::RUN_HEADER_BYTES + 127 * codec::ENTRY_DESCRIPTOR_BYTES,
+    ] {
+        fs::write(&run, &original).unwrap();
+        let reader = open();
+        lookup(&reader, 1, BUDGET).unwrap();
+        flip_byte(&run, offset as u64);
+        let result = lookup(&reader, 128, BUDGET);
+        assert!(
+            matches!(
+                result,
+                Err(CheckpointOperationError::Operation(
+                    RelationalRowDeltaError::Corrupt(_)
+                ))
+            ),
+            "{result:?}"
+        );
+        assert!(reader.is_poisoned());
+    }
+    drop(reader);
+    drop(base);
+    fs::remove_dir_all(directory).unwrap();
+}
+
+#[test]
 fn range_lookup_prunes_runs_and_honors_exclusive_bounds() {
     let directory = unique_test_dir("range-lookup");
     let base = publish_and_open_base(&directory);
