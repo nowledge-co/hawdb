@@ -837,15 +837,16 @@ fn evaluate_window_call(
     Ok((results, results_lease))
 }
 
-struct WindowRowsSource {
+struct WindowRowsSource<'a> {
     rows: Vec<Row>,
     memory_lease: QueryMemoryLease,
     batch_rows: usize,
     batch_payload_bytes: NonZeroUsize,
     ledger: QueryMemoryLedger,
+    task_context: Option<&'a hawdb_core::RuntimeTaskContext>,
 }
 
-impl BindingBatchSource<()> for WindowRowsSource {
+impl BindingBatchSource<()> for WindowRowsSource<'_> {
     fn execute(
         &mut self,
         _: &(),
@@ -859,10 +860,16 @@ impl BindingBatchSource<()> for WindowRowsSource {
             &self.ledger,
         );
         for row in std::mem::take(&mut self.rows) {
+            hawdb_executor::pipeline::runtime_checkpoint(self.task_context)?;
             let row_bytes = row_memory_bytes(&row);
             let res = batch.push(ExecutorBinding::values(row), emit);
             self.memory_lease.shrink(row_bytes);
-            if res? == BatchControl::Stop {
+            let mut control = res?;
+            // `push` only flushes on memory pressure; the producer enforces `batch_rows`.
+            if control == BatchControl::Continue && batch.is_full() {
+                control = batch.emit(emit)?;
+            }
+            if control == BatchControl::Stop {
                 self.memory_lease.reset();
                 return Ok(BatchControl::Stop);
             }
@@ -1047,6 +1054,7 @@ pub(super) fn execute_window_select<R: RelationalQueryStoreReader>(
         batch_rows: resources.execution_memory.batch_rows.get(),
         batch_payload_bytes: resources.execution_memory.batch_payload_bytes,
         ledger: ledger.clone(),
+        task_context: resources.task_context,
     };
     let catalog = Catalog::default();
     let observer = RelationalBlockingObserver::default();
@@ -1087,6 +1095,7 @@ pub(super) fn execute_window_select<R: RelationalQueryStoreReader>(
                 batch_rows: resources.execution_memory.batch_rows.get(),
                 batch_payload_bytes: resources.execution_memory.batch_payload_bytes,
                 ledger: ledger.clone(),
+                task_context: resources.task_context,
             };
             let mut emit = |batch: BindingBatch| {
                 for mut row in batch {
@@ -1600,5 +1609,126 @@ mod tests {
             "{err}"
         );
         assert_eq!(ledger.snapshot().used_bytes, 0);
+    }
+
+    #[test]
+    fn output_source_never_exceeds_batch_rows_and_preserves_order() {
+        const BATCH: usize = 8;
+        let memory = ExecutionMemoryConfig::default();
+        for count in [0, 1, BATCH - 1, BATCH, BATCH + 1, 2 * BATCH, 3 * BATCH + 2] {
+            for stop_after in [None, Some(1usize)] {
+                let ledger = QueryMemoryLedger::new(memory.query_memory_bytes);
+                let rows: Vec<Row> = (0..count)
+                    .map(|id| Row::from([("id".to_owned(), Value::Int(id as i64))]))
+                    .collect();
+                let bytes = rows.iter().map(row_memory_bytes).sum();
+                let account = ledger.account(
+                    QueryMemoryClass::BlockingState,
+                    "window test input",
+                    memory.blocking_operator_bytes,
+                );
+                let mut source = WindowRowsSource {
+                    rows: rows.clone(),
+                    memory_lease: account.reserve(bytes).unwrap(),
+                    batch_rows: BATCH,
+                    batch_payload_bytes: memory.batch_payload_bytes,
+                    ledger: ledger.clone(),
+                    task_context: None,
+                };
+                let mut sizes = Vec::new();
+                let mut seen = Vec::new();
+                source
+                    .execute(&(), ExecutionLimit::unlimited(), &mut |batch| {
+                        sizes.push(batch.len());
+                        seen.extend(batch.into_iter().map(|binding| binding.values));
+                        Ok(if stop_after == Some(sizes.len()) {
+                            BatchControl::Stop
+                        } else {
+                            BatchControl::Continue
+                        })
+                    })
+                    .unwrap();
+                let mut expected: Vec<usize> = rows.chunks(BATCH).map(<[Row]>::len).collect();
+                if let Some(batches) = stop_after {
+                    expected.truncate(batches);
+                }
+                assert_eq!(sizes, expected, "count={count} stop_after={stop_after:?}");
+                assert_eq!(seen, rows[..expected.iter().sum::<usize>()]);
+                drop(source);
+                assert_eq!(ledger.snapshot().used_bytes, 0);
+            }
+        }
+    }
+
+    #[test]
+    fn batched_output_matches_single_batch_output() {
+        const BATCH: usize = 8;
+        let limits = RelationalQueryLimits {
+            max_output_rows: 1024,
+            max_intermediate_rows: 1024,
+            max_output_payload_bytes: 1024 * 1024,
+            max_candidate_work: 100_000,
+            hydration: RelationalHydrationBudget::default(),
+            index_read: RelationalIndexReadLimits::default(),
+            row_read: RelationalRowPageSnapshotReadLimits::default(),
+        };
+        // Empty input, exactly one and two batches, one row over, and many partial batches.
+        for count in [0, BATCH, 2 * BATCH, 2 * BATCH + 1, 101] {
+            let mut state = RelationalState::default();
+            let mut statements =
+                vec!["CREATE TABLE w (id BIGINT PRIMARY KEY, grp BIGINT)".to_owned()];
+            statements.extend(
+                (0..count).map(|id| format!("INSERT INTO w (id, grp) VALUES ({id}, {})", id % 5)),
+            );
+            for sql in &statements {
+                let tx = compile_relational_statement_sql(sql, &[], &state).unwrap();
+                state = state
+                    .stage_transaction(
+                        tx,
+                        RelationalMutationLimits::default(),
+                        RelationalOverflowConfig::default(),
+                    )
+                    .unwrap();
+            }
+            let run = |sql: &str, batch_rows: usize| {
+                let memory = ExecutionMemoryConfig {
+                    batch_rows: NonZeroUsize::new(batch_rows).unwrap(),
+                    ..ExecutionMemoryConfig::default()
+                };
+                let ledger = QueryMemoryLedger::new(memory.query_memory_bytes);
+                let prepared = hawdb_sql::RelationalPlanTemplateCache::new(Some(4))
+                    .prepare(sql)
+                    .unwrap();
+                let out = execute_prepared_relational_query_with_resources(
+                    prepared,
+                    &[],
+                    &state,
+                    RelationalQueryReadModes::new(
+                        RelationalIndexReadMode::<RelationalMaterializedReader>::Materialized,
+                        RelationalRowReadMode::<RelationalMaterializedReader>::CanonicalMemory,
+                    ),
+                    RelationalQueryResourceContext::new(
+                        RelationalJoinEnumerationConfig::default(),
+                        limits,
+                        &memory,
+                        None,
+                    )
+                    .with_memory_ledger(&ledger),
+                )
+                .unwrap();
+                assert_eq!(ledger.snapshot().used_bytes, 0);
+                out.rows
+            };
+            let window = "ROW_NUMBER() OVER (PARTITION BY grp ORDER BY id) AS rn";
+            for sql in [
+                format!("SELECT id, {window} FROM w"),
+                format!("SELECT id, {window} FROM w ORDER BY rn, id"),
+                format!("SELECT id, {window} FROM w LIMIT 9 OFFSET 7"),
+                format!("SELECT DISTINCT grp, {window} FROM w"),
+                format!("SELECT DISTINCT grp, {window} FROM w ORDER BY grp, rn"),
+            ] {
+                assert_eq!(run(&sql, BATCH), run(&sql, 4096), "count={count}: {sql}");
+            }
+        }
     }
 }
