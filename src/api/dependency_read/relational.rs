@@ -40,6 +40,13 @@ pub(in crate::api) fn admit_transaction_input(text: &str, parameters: &[Value]) 
     crate::sql::admit_postgres_sql_syntax(text, MAX_INPUT_BYTES, MAX_TOKENS, MAX_RECURSIVE_TOKENS)
 }
 
+pub(in crate::api) fn admit_transaction_input_parameters_only(
+    text: &str,
+    parameters: &[Value],
+) -> Result<()> {
+    admit_input(text, parameters)
+}
+
 /// Capture from the transaction's current private relational view, without
 /// re-executing the statement or replacing its ordinary query semantics.
 pub(in crate::api) fn collect_transaction(
@@ -527,9 +534,9 @@ fn projected_column(
         })
 }
 
-// A plain VALUES insert checks absence at one composite key. Keep the
-// table dependency for other constraints, generated values and conflict
-// handlers, whose observations are not described by this point alone.
+// A plain VALUES insert checks absence at one single- or multi-column primary
+// key. Keep the table dependency for other constraints, generated values and
+// conflict handlers, whose observations are not described by this point alone.
 fn insert_point(
     schema: &RelationalTableSchema,
     insert: &crate::sql::InsertStatement,
@@ -538,7 +545,7 @@ fn insert_point(
     let [row] = insert.rows.as_slice() else {
         return None;
     };
-    if !(2..=MAX_KEY_COLUMNS).contains(&schema.primary_key.len())
+    if !(1..=MAX_KEY_COLUMNS).contains(&schema.primary_key.len())
         || insert.on_conflict.is_some()
         || !schema.unique_constraints.is_empty()
         || !schema.foreign_keys.is_empty()

@@ -170,9 +170,6 @@ pub(super) fn choose_base_access(
         collect_conjunctive_in_lists(predicate, &mut raw_in_lists);
     }
     if !projection.force_full_scan
-        && planning.cost_context == hawdb_optimizer::RelationalAccessCostContext::default()
-        && schema.unique_constraints.is_empty()
-        && schema.indexes.is_empty()
         && !schema.primary_key.is_empty()
         && raw_in_lists.is_empty()
         && (!prefer_ordered_access || order_by.is_empty())
@@ -186,9 +183,66 @@ pub(super) fn choose_base_access(
             qualifier,
         )?
     {
-        let mut candidate = single_primary_key_candidate(schema, key);
-        fields.apply_access_coverage(&mut candidate.descriptor, table, schema)?;
-        return Ok(candidate);
+        // A non-covering secondary index is strictly more expensive than a
+        // direct primary-key point lookup (extra index lookup + row fetch).
+        // Only fall through to full candidate enumeration when a secondary
+        // index or unique constraint could cover the scan fields, or when
+        // persisted snapshot costing prefers a full scan over a point lookup.
+        let any_covering_secondary = schema.unique_constraints.iter().any(|columns| {
+            fields
+                .index_covers_table(table, schema, columns)
+                .unwrap_or(true)
+        }) || schema.indexes.iter().any(|index| {
+            fields
+                .index_covers_table_with_included(
+                    table,
+                    schema,
+                    &index.columns,
+                    &index.included_columns,
+                )
+                .unwrap_or(true)
+        });
+        if !any_covering_secondary {
+            let mut candidate = single_primary_key_candidate(schema, key);
+            fields.apply_access_coverage(&mut candidate.descriptor, table, schema)?;
+            let pk_beats_full_scan = if planning.cost_context
+                == hawdb_optimizer::RelationalAccessCostContext::default()
+            {
+                true
+            } else {
+                let row_count = projection
+                    .row_count_override
+                    .unwrap_or_else(|| state.row_count(table));
+                let full_scan = RelationalAccessPathDescriptor {
+                    kind: RelationalAccessPathKind::FullScan,
+                    name: "__full_scan".to_string(),
+                    index_columns: Vec::new(),
+                    access_columns: BTreeSet::new(),
+                    equality_prefix_len: 0,
+                    order_prefix_len: 0,
+                    exclusive_range: false,
+                    range: None,
+                    reverse_order: false,
+                    unique_point: false,
+                    covering: false,
+                    requires_row_fetch: false,
+                    estimated_rows: row_count.min(cardinality_limit).max(1),
+                };
+                hawdb_optimizer::estimate_relational_access_path_cost_with_context(
+                    &candidate.descriptor,
+                    planning.cost_context,
+                )
+                .cost
+                    < hawdb_optimizer::estimate_relational_access_path_cost_with_context(
+                        &full_scan,
+                        planning.cost_context,
+                    )
+                    .cost
+            };
+            if pk_beats_full_scan {
+                return Ok(candidate);
+            }
+        }
     }
     let mut bound = BTreeMap::<&str, RelationalValue>::new();
     for &(column, value) in equalities.as_slice() {
@@ -380,10 +434,37 @@ pub(super) fn choose_base_access(
         let mut ordered_mask = 0u64;
         let mut ordered_heap = (len > u64::BITS as usize).then(|| vec![false; len]);
         for (index, descriptor) in descriptors.iter().enumerate() {
-            let eligible = descriptor.order_prefix_len == order_by.len()
-                && predicate_is_covered_by_access(
-                    predicate, descriptor, order_by, table, qualifier,
-                );
+            let order_matched = descriptor.order_prefix_len == order_by.len()
+                || (descriptor.kind == RelationalAccessPathKind::Index
+                    && !descriptor.reverse_order
+                    && secondary_index_satisfies_full_order_with_trailing_pk(
+                        order_by,
+                        &descriptor.index_columns,
+                        descriptor.equality_prefix_len,
+                        schema,
+                        table,
+                        qualifier,
+                        descriptor.range.as_ref().map(|range| range.column.as_str()),
+                    ));
+            let predicate_covered = if descriptor.order_prefix_len == order_by.len() {
+                predicate_is_covered_by_access(predicate, descriptor, order_by, table, qualifier)
+            } else {
+                predicate_is_covered_by_equalities(
+                    predicate,
+                    &descriptor.access_columns,
+                    table,
+                    qualifier,
+                ) || descriptor.range.as_ref().is_some_and(|range| {
+                    predicate_is_covered_by_range(
+                        predicate,
+                        &descriptor.access_columns,
+                        &range.column,
+                        table,
+                        qualifier,
+                    )
+                })
+            };
+            let eligible = order_matched && predicate_covered;
             if eligible {
                 any_ordered = true;
                 if let Some(flags) = ordered_heap.as_mut() {
@@ -1077,6 +1158,67 @@ pub(super) fn index_order_prefix(
         }
     }
     (order_by.len(), direction)
+}
+
+/// Checks whether a forward secondary index scan satisfies `order_by` when
+/// `order_by` continues past all remaining `index_columns` into the table's
+/// primary-key tie-breaker order.
+///
+/// Forward secondary index scans emit entries strictly ordered by
+/// `(index_key ASC, primary_key ASC)` in both live and persisted storage.
+/// Backward scans do not reverse posting primary keys in live storage, so
+/// this check only accepts `SqlOrderDirection::Asc`.
+pub(super) fn secondary_index_satisfies_full_order_with_trailing_pk(
+    order_by: &[hawdb_sql::SqlOrderItem],
+    index_columns: &[String],
+    equality_prefix_len: usize,
+    schema: &RelationalTableSchema,
+    table: &str,
+    qualifier: &str,
+    non_null_range: Option<&str>,
+) -> bool {
+    let remaining_index_cols = index_columns.len().saturating_sub(equality_prefix_len);
+    if order_by.is_empty()
+        || order_by.len() <= remaining_index_cols
+        || schema.primary_key.is_empty()
+        || order_by
+            .iter()
+            .any(|item| item.direction != SqlOrderDirection::Asc)
+    {
+        return false;
+    }
+    let mut expected_columns = index_columns[equality_prefix_len..].iter().chain(
+        schema
+            .primary_key
+            .iter()
+            .filter(|pk_col| !index_columns.contains(pk_col)),
+    );
+    for item in order_by {
+        let Some(expected) = expected_columns.next() else {
+            return false;
+        };
+        let Some(column) = item.expression.as_column() else {
+            return false;
+        };
+        if column
+            .qualifier
+            .as_deref()
+            .is_some_and(|candidate| candidate != table && candidate != qualifier)
+            || column.name != *expected
+        {
+            return false;
+        }
+        let Some(position) = schema.column_position(&column.name) else {
+            return false;
+        };
+        if schema.columns[position].nullable
+            && non_null_range != Some(column.name.as_str())
+            && !matches!(item.nulls, SqlNullOrder::First)
+        {
+            return false;
+        }
+    }
+    true
 }
 
 pub(super) fn bind_canonical_keyset_bound(

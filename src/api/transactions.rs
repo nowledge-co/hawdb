@@ -25,15 +25,10 @@ impl DatabaseTransactionRuntime {
             instance_identity: db.instance_identity()?,
             session_config,
             optimizer: runtime.optimizer.clone(),
-            plan_cache: SharedState::new(PlanCache::with_byte_limits(
-                db.config.max_plan_cache_entries,
-                Some(db.config.max_physical_plan_cache_bytes),
-                Some(db.config.max_physical_plan_cache_entry_bytes),
-            )),
+            plan_cache: std::sync::OnceLock::new(),
             relational_plan_template_cache: Arc::clone(&runtime.relational_plan_template_cache),
-            optimizer_planning_cache: SharedState::new(
-                runtime.optimizer_planning_cache.borrow().clone(),
-            ),
+            source_optimizer_planning_cache: Arc::clone(&runtime.optimizer_planning_cache),
+            optimizer_planning_cache: std::sync::OnceLock::new(),
             config: {
                 let mut config = db.config.clone();
                 config.relational_index_mode = runtime.store.relational_index_mode();
@@ -80,6 +75,21 @@ impl DatabaseTransactionRuntime {
             ));
         }
         Ok(())
+    }
+
+    pub(super) fn plan_cache(&self) -> &SharedState<PlanCache> {
+        self.plan_cache.get_or_init(|| {
+            SharedState::new(PlanCache::with_byte_limits(
+                self.config.max_plan_cache_entries,
+                Some(self.config.max_physical_plan_cache_bytes),
+                Some(self.config.max_physical_plan_cache_entry_bytes),
+            ))
+        })
+    }
+
+    pub(super) fn optimizer_planning_cache(&self) -> &SharedState<OptimizerPlanningCache> {
+        self.optimizer_planning_cache
+            .get_or_init(|| SharedState::new(self.source_optimizer_planning_cache.borrow().clone()))
     }
 
     pub(super) fn ensure_writable(&self, store: &GraphStore) -> Result<()> {
@@ -301,8 +311,8 @@ pub(super) fn prepare_graph_transaction_plan(
             store: transaction.store(),
             optimizer: &runtime.optimizer,
             config: &runtime.config,
-            cache: &runtime.plan_cache,
-            planning_cache: &runtime.optimizer_planning_cache,
+            cache: runtime.plan_cache(),
+            planning_cache: runtime.optimizer_planning_cache(),
             access_control: execution.access_control,
             optimizer_search,
             scoring: execution.scoring,
@@ -1340,7 +1350,7 @@ fn execute_database_transaction_prepared_sql_at_clock(
             .graph_transaction
             .as_ref()
             .expect("database transaction must own a graph workspace");
-        let plan_cache_stats = runtime.plan_cache.borrow().stats();
+        let plan_cache_stats = runtime.plan_cache().borrow().stats();
         return system_sql::query_sql_with_params_context(
             sql_text,
             parameters,

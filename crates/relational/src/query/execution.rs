@@ -117,9 +117,24 @@ pub(super) fn execute_borrowed_select_timed<'state>(
     execution: AdmittedRelationalExecution<'state, '_, impl RelationalQueryStoreReader>,
 ) -> Result<RelationalQueryOutput> {
     let started = Instant::now();
-    let cached_field_plan = if prepared.execution.mode
+    let trailing_pk_ordered_covering = prepared.execution.mode
+        == PreparedRelationalExecutionMode::BlockingProjection
+        && prepared.access_plan.base_access.descriptor.covering
+        && execution
+            .state
+            .table_schema(&prepared.bound.statement.from_table().name)
+            .is_some_and(|base_schema| {
+                base_access_satisfies_order_with_trailing_pk(
+                    &prepared.bound.statement,
+                    base_schema,
+                    &prepared.access_plan.base_access.descriptor,
+                    &prepared.access_plan.base_access.access,
+                )
+            });
+    let cached_field_plan = if (prepared.execution.mode
         == PreparedRelationalExecutionMode::StreamingProjection
-        && !prepared.bound.statement.order_by.is_empty()
+        && !prepared.bound.statement.order_by.is_empty())
+        || trailing_pk_ordered_covering
     {
         prepared.bound.ordered_field_plan.as_ref()
     } else {
@@ -313,12 +328,30 @@ fn execute_select_parts_with_filter<'state>(
         hawdb_core::RuntimeCancellationToken::uncancelled(),
     );
     let row_task = task_context.unwrap_or(&default_task);
+    let base_descriptor = &prepared.access_plan.base_access.descriptor;
+    let trailing_pk_ordered_index = prepared.execution.mode
+        == PreparedRelationalExecutionMode::BlockingProjection
+        && base_access_satisfies_order_with_trailing_pk(
+            select,
+            base_schema,
+            base_descriptor,
+            base_access,
+        );
+    let effective_mode = if trailing_pk_ordered_index {
+        if base_descriptor.covering {
+            PreparedRelationalExecutionMode::StreamingProjection
+        } else {
+            PreparedRelationalExecutionMode::OrderedIndexProjection
+        }
+    } else {
+        prepared.execution.mode
+    };
     let field_plan = match prepared.cached_field_plan {
         Some(cached) => cached.clone(),
         None => plan_relational_execution_field_plan(
             select,
             state,
-            prepared.execution.mode == PreparedRelationalExecutionMode::StreamingProjection
+            effective_mode == PreparedRelationalExecutionMode::StreamingProjection
                 && !select.order_by.is_empty(),
         )?,
     };
@@ -394,7 +427,7 @@ fn execute_select_parts_with_filter<'state>(
         execution_memory,
         memory_ledger: &memory_ledger,
     };
-    if prepared.execution.mode == PreparedRelationalExecutionMode::OrderedIndexProjection {
+    if effective_mode == PreparedRelationalExecutionMode::OrderedIndexProjection {
         let output = execute_ordered_index_projection(
             output_schema,
             prepared.cached_streaming_projection,
@@ -418,7 +451,7 @@ fn execute_select_parts_with_filter<'state>(
             blocking_operator_memory_reports: output.blocking_operator_memory_reports,
         });
     }
-    if prepared.execution.mode == PreparedRelationalExecutionMode::StreamingProjection {
+    if effective_mode == PreparedRelationalExecutionMode::StreamingProjection {
         let mut output = execute_streaming_projection(
             output_schema,
             prepared.cached_streaming_projection,
@@ -484,4 +517,64 @@ fn execute_select_parts_with_filter<'state>(
         search_index_scan: None,
         blocking_operator_memory_reports: output.blocking_operator_memory_reports,
     })
+}
+
+fn base_access_satisfies_order_with_trailing_pk(
+    select: &hawdb_sql::SelectStatement,
+    base_schema: &hawdb_storage::relational::RelationalTableSchema,
+    descriptor: &hawdb_optimizer::RelationalAccessPathDescriptor,
+    base_access: &crate::physical_plan::RelationalBaseAccess,
+) -> bool {
+    if select.order_by.is_empty()
+        || select.distinct
+        || !select.joins.is_empty()
+        || select.subquery_predicate.is_some()
+        || !select.group_by.is_empty()
+        || select.having.is_some()
+        || select
+            .projection
+            .iter()
+            .any(super::projection_contains_aggregate)
+        || descriptor.kind != hawdb_optimizer::RelationalAccessPathKind::Index
+        || descriptor.reverse_order
+        || !matches!(
+            base_access,
+            crate::physical_plan::RelationalBaseAccess::Index { .. }
+        )
+    {
+        return false;
+    }
+    let Ok(access_order_by) = crate::field_plan::resolved_access_order_by(select) else {
+        return false;
+    };
+    if access_order_by.len() != select.order_by.len() {
+        return false;
+    }
+    let table = &select.from_table().name;
+    let qualifier = select.from_alias.as_deref().unwrap_or(table.as_str());
+    let predicate_covered =
+        hawdb_optimizer::relational_sargability::predicate_is_covered_by_equalities(
+            select.selection.as_ref(),
+            &descriptor.access_columns,
+            table,
+            qualifier,
+        ) || descriptor.range.as_ref().is_some_and(|range| {
+            hawdb_optimizer::relational_sargability::predicate_is_covered_by_range(
+                select.selection.as_ref(),
+                &descriptor.access_columns,
+                &range.column,
+                table,
+                qualifier,
+            )
+        });
+    predicate_covered
+        && super::access::secondary_index_satisfies_full_order_with_trailing_pk(
+            &access_order_by,
+            &descriptor.index_columns,
+            descriptor.equality_prefix_len,
+            base_schema,
+            table,
+            qualifier,
+            descriptor.range.as_ref().map(|range| range.column.as_str()),
+        )
 }

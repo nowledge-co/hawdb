@@ -107,7 +107,7 @@ fn sealed_commit_preparation_allows_other_commits_and_revalidates_before_wal() {
 }
 
 fn preparations(transaction: &ConcurrentDatabaseTransaction) -> u64 {
-    transaction.runtime.plan_cache.borrow().stats().bypasses
+    transaction.runtime.plan_cache().borrow().stats().bypasses
 }
 
 #[test]

@@ -19,14 +19,33 @@ impl ConcurrentDatabaseTransaction {
     pub fn prepare_sql<'tx>(&'tx mut self, sql: &'tx str) -> Result<PreparedSql<'tx>> {
         self.ensure_active()?;
         // Empty batches never bind. Admit the text before parsing or touching
-        // the shared cache, then check the combined input at each execution.
-        if let Some(dependencies) = &mut self.state.read_dependencies
-            && let Err(error) = dependencies.admit_sql(sql, &[])
-        {
-            dependencies.fail();
-            return Err(error);
-        }
-        let mut template = self.runtime.relational_plan_template_cache.prepare(sql)?;
+        // the shared cache on miss, then check the combined input at each execution.
+        let mut template = if let Some(dependencies) = &mut self.state.read_dependencies {
+            if let Err(error) = dependencies.admit_sql_parameters_only(sql, &[]) {
+                dependencies.fail();
+                return Err(error);
+            }
+            if let Some(cached) = self.runtime.relational_plan_template_cache.get_cached(sql) {
+                if !cached.is_transaction_syntax_admitted() {
+                    if let Err(error) = dependencies.admit_sql(sql, &[]) {
+                        dependencies.fail();
+                        return Err(error);
+                    }
+                    cached.mark_transaction_syntax_admitted();
+                }
+                cached
+            } else {
+                if let Err(error) = dependencies.admit_sql(sql, &[]) {
+                    dependencies.fail();
+                    return Err(error);
+                }
+                let prepared = self.runtime.relational_plan_template_cache.prepare(sql)?;
+                prepared.mark_transaction_syntax_admitted();
+                prepared
+            }
+        } else {
+            self.runtime.relational_plan_template_cache.prepare(sql)?
+        };
         // Parsing occurred here, outside each subsequent execution's timer.
         template.parse_nanos = 0;
         Ok(PreparedSql {

@@ -82,6 +82,7 @@ struct CachedBoundPlanEntry {
 pub struct BoundRelationalPlanSlot {
     cached: Mutex<Vec<CachedBoundPlanEntry>>,
     query_identity: OnceLock<Arc<dyn Any + Send + Sync>>,
+    transaction_syntax_admitted: OnceLock<()>,
 }
 
 impl fmt::Debug for BoundRelationalPlanSlot {
@@ -151,6 +152,14 @@ impl BoundRelationalPlanSlot {
             .get_or_init(|| Arc::new(init()))
             .downcast_ref::<T>()
     }
+
+    pub fn is_transaction_syntax_admitted(&self) -> bool {
+        self.transaction_syntax_admitted.get().is_some()
+    }
+
+    pub fn mark_transaction_syntax_admitted(&self) {
+        let _ = self.transaction_syntax_admitted.set(());
+    }
 }
 
 #[derive(Debug)]
@@ -178,6 +187,23 @@ pub struct PreparedRelationalSql {
 impl PreparedRelationalSql {
     pub fn statement(&self) -> &SqlStatement {
         &self.template.statement
+    }
+
+    pub fn query_identity_slot(&self) -> Option<&BoundRelationalPlanSlot> {
+        self.bound_plan
+            .as_deref()
+            .or(self.bound_mutation.as_deref())
+    }
+
+    pub fn is_transaction_syntax_admitted(&self) -> bool {
+        self.query_identity_slot()
+            .is_some_and(BoundRelationalPlanSlot::is_transaction_syntax_admitted)
+    }
+
+    pub fn mark_transaction_syntax_admitted(&self) {
+        if let Some(slot) = self.query_identity_slot() {
+            slot.mark_transaction_syntax_admitted();
+        }
     }
 }
 
@@ -221,6 +247,33 @@ impl RelationalPlanTemplateCache {
                 ),
             }),
         }
+    }
+
+    /// Returns a cached template without parsing or recording cache misses on miss.
+    pub fn get_cached(&self, sql: &str) -> Option<PreparedRelationalSql> {
+        let mut entries = self.entries();
+        if entries.queries.peek(sql).is_some()
+            && let Some(cached) = entries.queries.get(sql)
+        {
+            return Some(PreparedRelationalSql {
+                template: Arc::clone(&cached.statement),
+                parse_nanos: 0,
+                bound_plan: Some(Arc::clone(&cached.bound_plan)),
+                bound_mutation: None,
+            });
+        }
+        if entries.mutations.peek(sql).is_some()
+            && let Some(cached) = entries.mutations.get(sql)
+        {
+            entries.queries.record_bypass();
+            return Some(PreparedRelationalSql {
+                template: Arc::clone(&cached.statement),
+                parse_nanos: 0,
+                bound_plan: None,
+                bound_mutation: Some(Arc::clone(&cached.bound_mutation)),
+            });
+        }
+        None
     }
 
     pub fn prepare(&self, sql: &str) -> Result<PreparedRelationalSql> {

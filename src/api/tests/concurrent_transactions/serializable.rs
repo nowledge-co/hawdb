@@ -2377,3 +2377,117 @@ fn serializable_point_projection_preserves_other_reads_and_row_writes() {
         );
     }
 }
+
+#[test]
+fn serializable_single_column_pk_insert_guards_only_its_absent_key() {
+    let mut db = Database::new();
+    db.query_sql("CREATE TABLE history (h_id BIGINT PRIMARY KEY, amount BIGINT)")
+        .unwrap();
+    let db = ConcurrentDatabase::new(db);
+    let opts = options(crate::ConcurrentTransactionMode::Optimistic);
+
+    // Disjoint single-column PK inserts must not conflict on the table domain.
+    let mut tx_a = db.begin_transaction(opts).unwrap();
+    let mut tx_b = db.begin_transaction(opts).unwrap();
+    tx_a.query_sql_with_params(
+        "INSERT INTO history VALUES ($1, $2)",
+        &[Value::Int(1), Value::Int(100)],
+    )
+    .unwrap();
+    tx_b.query_sql_with_params(
+        "INSERT INTO history VALUES ($1, $2)",
+        &[Value::Int(2), Value::Int(200)],
+    )
+    .unwrap();
+    tx_a.commit().unwrap();
+    tx_b.commit().unwrap();
+
+    // Concurrent inserts targeting the same single-column PK must conflict.
+    let mut tx_c = db.begin_transaction(opts).unwrap();
+    let mut tx_d = db.begin_transaction(opts).unwrap();
+    tx_c.query_sql_with_params(
+        "INSERT INTO history VALUES ($1, $2)",
+        &[Value::Int(3), Value::Int(300)],
+    )
+    .unwrap();
+    tx_d.query_sql_with_params(
+        "INSERT INTO history VALUES ($1, $2)",
+        &[Value::Int(3), Value::Int(400)],
+    )
+    .unwrap();
+    tx_c.commit().unwrap();
+    assert!(tx_d
+        .commit()
+        .unwrap_err()
+        .is_retryable_transaction_conflict());
+}
+
+#[test]
+fn serializable_read_only_commit_fast_path_validates_same_and_advanced_epochs() {
+    let db = ConcurrentDatabase::new(fixture());
+    let opts = options(crate::ConcurrentTransactionMode::Optimistic);
+
+    // Same-epoch read-only Serializable commit succeeds without WAL write.
+    let mut same_epoch = db.begin_transaction(opts).unwrap();
+    let rows = same_epoch
+        .query_sql_with_params("SELECT payload FROM inputs WHERE id = $1", &[Value::Int(1)])
+        .unwrap();
+    assert_eq!(rows.rows[0]["payload"], Value::Int(10));
+    same_epoch.commit().unwrap();
+
+    // Advanced-epoch read-only Serializable commit succeeds after a disjoint write.
+    let mut disjoint = db.begin_transaction(opts).unwrap();
+    disjoint
+        .query_sql_with_params("SELECT payload FROM inputs WHERE id = $1", &[Value::Int(1)])
+        .unwrap();
+    update_input(&db, "UPDATE inputs SET payload = 99 WHERE id = 2", &[]);
+    disjoint.commit().unwrap();
+
+    // Advanced-epoch read-only Serializable commit still conflicts on a read key write.
+    let mut conflicting = db.begin_transaction(opts).unwrap();
+    conflicting
+        .query_sql_with_params("SELECT payload FROM inputs WHERE id = $1", &[Value::Int(1)])
+        .unwrap();
+    update_input(&db, "UPDATE inputs SET payload = 77 WHERE id = 1", &[]);
+    assert!(conflicting
+        .commit()
+        .unwrap_err()
+        .is_retryable_transaction_conflict());
+}
+
+#[test]
+fn concurrent_sql_transaction_caches_query_identity_and_syntax_admission() {
+    let db = ConcurrentDatabase::new(fixture());
+    let opts = options(crate::ConcurrentTransactionMode::Optimistic);
+
+    let sql = "SELECT payload FROM inputs WHERE id = $1";
+    for id in [1i64, 2] {
+        let mut tx = db.begin_transaction(opts).unwrap();
+        tx.query_sql_with_params(sql, &[Value::Int(id)]).unwrap();
+        tx.commit().unwrap();
+    }
+
+    // Cached syntax admission must still enforce per-call parameter limits.
+    let mut tx = db.begin_transaction(opts).unwrap();
+    let oversized = Value::String("x".repeat(70_000));
+    let err = tx.query_sql_with_params(sql, &[oversized]).unwrap_err();
+    assert!(matches!(
+        err,
+        HawDBError::TransactionReadDependencyRefused { .. }
+    ));
+    tx.rollback();
+
+    let summary = db
+        .query_sql("SELECT query_language, execution_count FROM system.statement_summary")
+        .unwrap();
+    let sql_executions: i64 = summary
+        .rows
+        .iter()
+        .filter(|row| row["query_language"] == Value::String("sql".into()))
+        .filter_map(|row| match row["execution_count"] {
+            Value::Int(count) => Some(count),
+            _ => None,
+        })
+        .sum();
+    assert!(sql_executions >= 2);
+}

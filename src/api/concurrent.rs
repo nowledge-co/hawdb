@@ -868,19 +868,33 @@ impl ConcurrentDatabase {
             return self.query_prepared_sql_mutation(request, prepared, view, started);
         }
         let statement_kind = super::observability::sql_statement_kind(prepared.statement());
+        let identity_slot = prepared
+            .bound_plan
+            .clone()
+            .or_else(|| prepared.bound_mutation.clone());
         #[cfg(test)]
         self.wait_after_autocommit_read_snapshot()?;
         let result = self
             .inner
             .commits
             .finish_read(&view, view.query_sql(request, prepared));
+        let query_identity = super::observability::resolve_cached_sql_query_identity(
+            identity_slot.as_deref(),
+            None,
+            sql_text,
+        );
         view.recorder.record_statement_execution(
             "sql",
             sql_text,
             statement_kind,
             started,
             result.as_ref(),
-            StatementExecutionContext::default(),
+            StatementExecutionContext {
+                query_identity: query_identity
+                    .as_ref()
+                    .and_then(|identity| identity.as_ref(sql_text)),
+                ..StatementExecutionContext::default()
+            },
         );
         result
     }
@@ -1281,16 +1295,49 @@ impl ConcurrentDatabaseTransaction {
         }
         let sql_text = request.sql;
         let parameters = request.parameters;
-        if let Some(dependencies) = &mut self.state.read_dependencies {
-            super::query_runtime::query_runtime_checkpoint(task.as_ref())?;
-            dependencies.admit_sql(sql_text, parameters)?;
-        }
         let prepared = match prepared {
-            Some(template) => template,
-            None => self
-                .runtime
-                .relational_plan_template_cache
-                .prepare(sql_text)?,
+            Some(template) => {
+                if let Some(dependencies) = &mut self.state.read_dependencies {
+                    super::query_runtime::query_runtime_checkpoint(task.as_ref())?;
+                    if template.is_transaction_syntax_admitted() {
+                        dependencies.admit_sql_parameters_only(sql_text, parameters)?;
+                    } else {
+                        dependencies.admit_sql(sql_text, parameters)?;
+                        template.mark_transaction_syntax_admitted();
+                    }
+                }
+                template
+            }
+            None => {
+                if let Some(dependencies) = &mut self.state.read_dependencies {
+                    super::query_runtime::query_runtime_checkpoint(task.as_ref())?;
+                    dependencies.admit_sql_parameters_only(sql_text, parameters)?;
+                    if let Some(cached) = self
+                        .runtime
+                        .relational_plan_template_cache
+                        .get_cached(sql_text)
+                    {
+                        if !cached.is_transaction_syntax_admitted() {
+                            dependencies.admit_sql(sql_text, parameters)?;
+                            cached.mark_transaction_syntax_admitted();
+                        }
+                        cached
+                    } else {
+                        // Fail-closed pre-parse admission for uncached SQL.
+                        dependencies.admit_sql(sql_text, parameters)?;
+                        let template = self
+                            .runtime
+                            .relational_plan_template_cache
+                            .prepare(sql_text)?;
+                        template.mark_transaction_syntax_admitted();
+                        template
+                    }
+                } else {
+                    self.runtime
+                        .relational_plan_template_cache
+                        .prepare(sql_text)?
+                }
+            }
         };
         if self.options.mode == ConcurrentTransactionMode::Pessimistic {
             self.acquire_sql_locks(&prepared, parameters, task.as_ref())?;
@@ -1299,6 +1346,10 @@ impl ConcurrentDatabaseTransaction {
         }
         self.ensure_active()?;
         let statement_kind = super::observability::sql_statement_kind(prepared.statement());
+        let identity_slot = prepared
+            .bound_plan
+            .clone()
+            .or_else(|| prepared.bound_mutation.clone());
         let reads = matches!(
             prepared.statement(),
             SqlStatement::Select(_) | SqlStatement::Query(_) | SqlStatement::Explain(_)
@@ -1320,13 +1371,23 @@ impl ConcurrentDatabaseTransaction {
         if reads && let Some(graph_tx) = &self.state.graph_transaction {
             graph_tx.store().poison_on_storage_error(&result);
         }
+        let query_identity = super::observability::resolve_cached_sql_query_identity(
+            identity_slot.as_deref(),
+            Some(self.runtime.relational_plan_template_cache.as_ref()),
+            sql_text,
+        );
         self.recorder.record_statement_execution(
             "sql",
             sql_text,
             statement_kind,
             started,
             result.as_ref().map(|result| &result.output),
-            StatementExecutionContext::default(),
+            StatementExecutionContext {
+                query_identity: query_identity
+                    .as_ref()
+                    .and_then(|identity| identity.as_ref(sql_text)),
+                ..StatementExecutionContext::default()
+            },
         );
         if result.is_ok() {
             self.successful_statements = self.successful_statements.saturating_add(1);
@@ -1380,6 +1441,89 @@ impl ConcurrentDatabaseTransaction {
             dependencies
                 .ensure_complete()
                 .map_err(|error| (error, false))?;
+        }
+        let has_test_commit_hook = {
+            #[cfg(test)]
+            {
+                GRAPH_COMMIT_PREPARATION_HOOK.with(|hook| hook.borrow().is_some())
+                    || COMMIT_BOUNDARY_HOOK.with(|hook| hook.borrow().is_some())
+            }
+            #[cfg(not(test))]
+            {
+                false
+            }
+        };
+        let is_read_only = !has_test_commit_hook
+            && self.state.relational_transaction.writes.is_empty()
+            && self.state.pending_relational.is_empty()
+            && self.state.relational_returning.is_empty()
+            && self.state.append_transaction.writes.is_empty()
+            && self
+                .state
+                .graph_transaction
+                .as_deref()
+                .is_none_or(crate::store::GraphMutationTransaction::is_read_only);
+        if is_read_only {
+            let validation = (|| -> Result<()> {
+                super::query_runtime::query_runtime_checkpoint(self.task_context.as_ref())?;
+                self.runtime.config.ensure_write_mode()?;
+                if let Some(graph_tx) = &self.state.graph_transaction {
+                    graph_tx.store().ensure_usable()?;
+                }
+                let view = self.inner.commits.read_view()?;
+                let store = &view.snapshot.0.store;
+                store.ensure_usable()?;
+                store.ensure_writes_allowed()?;
+                let published_epoch = store.commit_epoch();
+                let deps_valid_without_lock = match &self.state.read_dependencies {
+                    None => true,
+                    Some(dependencies) => {
+                        published_epoch == dependencies.source_epoch()
+                            && dependencies.shares_source(store)
+                    }
+                };
+                let guard_valid_without_lock = match self.state.graph_change_guard {
+                    None => true,
+                    Some(expected) => {
+                        published_epoch == self.base_commit_epoch
+                            && store.graph_change_commit_epoch_unchecked() == expected
+                    }
+                };
+                if deps_valid_without_lock && guard_valid_without_lock {
+                    return Ok(());
+                }
+                drop(view);
+                let database = self.inner.commits.lock()?;
+                let result = (|| -> Result<()> {
+                    database.ensure_writable()?;
+                    if let Some(dependencies) = &self.state.read_dependencies {
+                        dependencies.validate(&database)?;
+                    }
+                    if let Some(expected) = self.state.graph_change_guard {
+                        let current = database.graph_change_commit_epoch()?;
+                        if current != expected {
+                            return Err(HawDBError::TransactionConflict {
+                                read_epoch: expected,
+                                committed_epoch: current,
+                                key: crate::GRAPH_CHANGE_COMMIT_EPOCH_CONFLICT_KEY.to_string(),
+                            });
+                        }
+                    }
+                    Ok(())
+                })();
+                database.poison_on_storage_error(&result);
+                result
+            })();
+            self.inner.locks.release(self.transaction_id);
+            self.finished = true;
+            return match validation {
+                Ok(()) => Ok(TransactionCommitResult {
+                    output: QueryOutput::from_query_rows(Vec::new().into()),
+                    mutations: Vec::new(),
+                    append_mutations: Vec::new(),
+                }),
+                Err(error) => Err((error, false)),
+            };
         }
         let started = Instant::now();
         if self.options.mode == ConcurrentTransactionMode::Optimistic
