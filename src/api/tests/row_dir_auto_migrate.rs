@@ -253,3 +253,97 @@ fn legacy_database_cuts_over_when_directory_syncs_outlast_the_quantum() {
     drop(db);
     std::fs::remove_dir_all(&dir).unwrap();
 }
+
+/// Writes, checkpoints and restarts move the base under a running migration
+/// (`hawdb#3213`). Every acknowledged row must survive the cutover.
+#[cfg(all(feature = "background-maintenance", not(target_arch = "wasm32")))]
+#[test]
+fn legacy_database_keeps_every_row_while_checkpoints_move_the_migration_base() {
+    use hawdb_storage::relational::RelationalValue;
+    use std::collections::BTreeMap;
+
+    let dir = unique_test_dir("row_dir_moving_base");
+    let _ = std::fs::remove_dir_all(&dir);
+    let mut builder = crate::physical_bulk_import::PhysicalBulkImportBuilder::new(
+        &dir,
+        crate::physical_bulk_import::PhysicalBulkImportOptions::default(),
+    );
+    builder
+        .execute_sql_ddl("CREATE TABLE items (id BIGINT PRIMARY KEY NOT NULL, body TEXT NOT NULL)")
+        .unwrap();
+    let (mut relational, graph, sealer) = builder.into_writers().unwrap();
+    let mut table = relational.begin_table("items").unwrap();
+    let mut expected = BTreeMap::new();
+    for id in 0..8_000_i64 {
+        let body = "x".repeat(256);
+        table
+            .push_row(vec![
+                RelationalValue::BigInt(id),
+                RelationalValue::Text(body.clone()),
+            ])
+            .unwrap();
+        expected.insert(id, body);
+    }
+    table.finish().unwrap();
+    sealer
+        .seal(relational.finish().unwrap(), graph.finish().unwrap())
+        .unwrap();
+
+    let open = || {
+        Database::open_with_config(
+            &dir,
+            DatabaseConfig {
+                runtime_capabilities: hawdb_core::RuntimeCapabilities::shared_host(),
+                ..DatabaseConfig::default()
+            },
+        )
+        .unwrap()
+    };
+    let mut db = open();
+    let deadline = std::time::Instant::now() + Duration::from_secs(120);
+    let mut round = 0_i64;
+    while current_row_format_version(&db) < 6 {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "migration did not finish"
+        );
+        let updated = (round * 977) % 8_000;
+        let body = format!("round-{round}");
+        db.query_sql_with_params(
+            "UPDATE items SET body = $1 WHERE id = $2",
+            &[Value::String(body.clone()), Value::Int(updated)],
+        )
+        .unwrap();
+        expected.insert(updated, body.clone());
+        db.query_sql_with_params(
+            "INSERT INTO items (id, body) VALUES ($1, $2)",
+            &[Value::Int(8_000 + round), Value::String(body.clone())],
+        )
+        .unwrap();
+        expected.insert(8_000 + round, body);
+        db.checkpoint().unwrap();
+        std::thread::sleep(Duration::from_millis(50));
+        round += 1;
+        if round % 7 == 0 {
+            drop(db);
+            db = open();
+        }
+    }
+    for reopened in [false, true] {
+        if reopened {
+            drop(db);
+            db = open();
+        }
+        let rows = db
+            .query_sql("SELECT id, body FROM items ORDER BY id")
+            .unwrap()
+            .rows;
+        assert_eq!(rows.len(), expected.len(), "reopened: {reopened}");
+        for (row, (id, body)) in rows.iter().zip(&expected) {
+            assert_eq!(row["id"], Value::Int(*id));
+            assert_eq!(row["body"], Value::String(body.clone()));
+        }
+    }
+    drop(db);
+    std::fs::remove_dir_all(&dir).unwrap();
+}

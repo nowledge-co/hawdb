@@ -74,6 +74,19 @@ Protects B1 Phase 3B (`hawdb#3081`):
   `api::automatic_checkpoint::tests::row_dir_relock::deferred_cutover_runs_when_the_backoff_expires_without_a_wake`
   delivers no write and no wake and requires the cutover checkpoint after the
   backoff, not before it.
+- **Checkpoints during migration** (`hawdb#3213`,
+  `chunked_dir_resume`): page splits, merges and deletions on both sides of
+  the staged boundary; migration finishes with a checkpoint after every step;
+  unreachable staged blocks stay bounded; rebasing is cancellable, needs no
+  previous generation, and stages only a table with a corrupt block again.
+  A compaction or discard stopped after any of its steps resumes, keeping any
+  file it cannot account for, and a table
+  dropped and recreated with the same name, key range and row count reuses no
+  staged block. Each case compares the chunked directory with the legacy root it replaces.
+- **Rows under a moving base**:
+  `api::tests::row_dir_auto_migrate::legacy_database_keeps_every_row_while_checkpoints_move_the_migration_base`
+  updates, inserts, checkpoints and reopens until cutover, then compares every
+  row, before and after another reopen.
 - **Transition benchmark** (`#[ignore]`):
   `chunked_dir::bench_row_page_dir_migration_transition` measures cold open,
   first read, first checkpoint (no sync rebuild), per-step latency (`p50`/`p99`/`max`),

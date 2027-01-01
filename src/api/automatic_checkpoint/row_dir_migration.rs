@@ -19,8 +19,8 @@ use super::*;
 use crate::api::ReaderPin;
 use hawdb_scheduler::{Task, TaskContext, TaskProgress};
 use hawdb_storage::relational::{
-    RelationalRowPagePublicationConfig, RelationalRowPageRootReader, RowPageDirMigrateStep,
-    RowPageDirMigrator, DEFAULT_MIGRATE_LEAVES_PER_STEP,
+    RelationalRowPageRootReader, RowPageDirMigrateStep, RowPageDirMigrator,
+    DEFAULT_MIGRATE_LEAVES_PER_STEP,
 };
 use std::path::{Path, PathBuf};
 use std::time::Instant;
@@ -143,7 +143,6 @@ impl MigrationCustody {
 struct RowDirMigrationTask {
     data_dir: PathBuf,
     row_root: RelationalRowPageRootReader,
-    config: RelationalRowPagePublicationConfig,
     task: RuntimeTaskContext,
     sender: std::sync::mpsc::SyncSender<WorkerOutcome>,
 }
@@ -151,7 +150,6 @@ struct RowDirMigrationTask {
 fn execute_migration_step(
     data_dir: &Path,
     row_root: &RelationalRowPageRootReader,
-    config: RelationalRowPagePublicationConfig,
     task: &RuntimeTaskContext,
     should_yield: &dyn Fn() -> bool,
     cancelled: bool,
@@ -162,7 +160,7 @@ fn execute_migration_step(
     let work = CheckpointWorkContext::new(task.clone());
     match (|| -> Result<RowPageDirMigrateStep> {
         let Some(mut migrator) =
-            RowPageDirMigrator::open_or_create(data_dir, row_root, config, 0, 0)
+            RowPageDirMigrator::open_or_create(data_dir, row_root, Some(&work), 0, 0)
                 .map_err(HawDBError::from_storage_error)?
         else {
             return Ok(RowPageDirMigrateStep::NotNeeded);
@@ -195,7 +193,6 @@ impl Task for RowDirMigrationTask {
         let outcome = execute_migration_step(
             &self.data_dir,
             &self.row_root,
-            self.config,
             &self.task,
             &|| dispatch.should_yield(),
             dispatch.checkpoint().is_err(),
@@ -208,7 +205,6 @@ impl Task for RowDirMigrationTask {
 struct MigrationSource {
     data_dir: PathBuf,
     row_root: RelationalRowPageRootReader,
-    config: RelationalRowPagePublicationConfig,
 }
 
 struct MigrationEnv<'a> {
@@ -235,7 +231,7 @@ pub(super) fn scheduled_step(
             MigrationOutcome::NotNeeded
         };
     }
-    let (data_dir, row_root, config) = match store.open_row_page_dir_migration_source() {
+    let (data_dir, row_root, _) = match store.open_row_page_dir_migration_source() {
         Ok(Some(source)) => source,
         Ok(None) => {
             custody.reset_failures();
@@ -256,11 +252,7 @@ pub(super) fn scheduled_step(
             task,
         },
         store,
-        MigrationSource {
-            data_dir,
-            row_root,
-            config,
-        },
+        MigrationSource { data_dir, row_root },
         custody,
     )
 }
@@ -278,11 +270,7 @@ fn scheduled_step_with_source(
         pins,
         task,
     } = *env;
-    let MigrationSource {
-        data_dir,
-        row_root,
-        config,
-    } = source;
+    let MigrationSource { data_dir, row_root } = source;
     if custody.is_done() {
         return if custody.abandoned {
             MigrationOutcome::Abandoned
@@ -309,7 +297,6 @@ fn scheduled_step_with_source(
         RowDirMigrationTask {
             data_dir,
             row_root,
-            config,
             task: task.clone(),
             sender,
         },
@@ -354,8 +341,9 @@ mod tests {
     use crate::Database;
     use hawdb_storage::relational::{
         ImmutableRelationalRowPage, RelationalColumnSchema, RelationalKey, RelationalRow,
-        RelationalRowPageEntry, RelationalRowPageId, RelationalRowPagePublisher,
-        RelationalRowPageTableDelta, RelationalScalarType, RelationalTableSchema, RelationalValue,
+        RelationalRowPageEntry, RelationalRowPageId, RelationalRowPagePublicationConfig,
+        RelationalRowPagePublisher, RelationalRowPageTableDelta, RelationalScalarType,
+        RelationalTableSchema, RelationalValue,
     };
     use std::num::{NonZeroU32, NonZeroU64};
 
@@ -486,7 +474,6 @@ mod tests {
                 MigrationSource {
                     data_dir: dir.clone(),
                     row_root: row_root.clone(),
-                    config,
                 },
                 &mut custody,
             );
@@ -508,7 +495,6 @@ mod tests {
             MigrationSource {
                 data_dir: dir.clone(),
                 row_root: row_root.clone(),
-                config,
             },
             &mut custody,
         );
@@ -538,7 +524,7 @@ mod tests {
         let cancelled_task = RuntimeTaskContext::default();
         cancelled_task.cancellation().cancel();
         let cancel_outcome =
-            execute_migration_step(&dir, &row_root, config, &cancelled_task, &|| false, false);
+            execute_migration_step(&dir, &row_root, &cancelled_task, &|| false, false);
         assert!(matches!(
             cancel_outcome,
             WorkerOutcome::Step(RowPageDirMigrateStep::Yield)
@@ -551,7 +537,6 @@ mod tests {
             MigrationSource {
                 data_dir: dir.clone(),
                 row_root: row_root.clone(),
-                config,
             },
             &mut custody,
         );
@@ -673,7 +658,7 @@ mod tests {
         std::fs::write(&blocks_path, b"legacy-sentinel-blocks").unwrap();
         let task = RuntimeTaskContext::default();
         assert!(matches!(
-            execute_migration_step(&dir, &row_root, config, &task, &|| false, false),
+            execute_migration_step(&dir, &row_root, &task, &|| false, false),
             WorkerOutcome::Failed(_)
         ));
         assert!(RowPageDirMigrator::discard(&dir).is_err());
@@ -685,7 +670,7 @@ mod tests {
 
         // 2. Real staging run, then replace blocks.dir and add an unrelated sibling.
         assert!(matches!(
-            execute_migration_step(&dir, &row_root, config, &task, &|| false, false),
+            execute_migration_step(&dir, &row_root, &task, &|| false, false),
             WorkerOutcome::Step(RowPageDirMigrateStep::Ready)
         ));
         let replaced_bytes = b"replaced-blocks-sentinel-payload";
@@ -695,7 +680,7 @@ mod tests {
         std::fs::write(&sibling_path, b"sibling-sentinel-payload").unwrap();
 
         assert!(matches!(
-            execute_migration_step(&dir, &row_root, config, &task, &|| false, false),
+            execute_migration_step(&dir, &row_root, &task, &|| false, false),
             WorkerOutcome::Failed(_)
         ));
         assert!(RowPageDirMigrator::discard(&dir).is_err());
@@ -708,13 +693,13 @@ mod tests {
         // 3. Regular single-link state.tmp sentinel survives resume and discard.
         std::fs::remove_dir_all(&migrate_dir).unwrap();
         assert!(matches!(
-            execute_migration_step(&dir, &row_root, config, &task, &|| false, false),
+            execute_migration_step(&dir, &row_root, &task, &|| false, false),
             WorkerOutcome::Step(RowPageDirMigrateStep::Ready)
         ));
         let state_tmp_path = migrate_dir.join("state.tmp");
         std::fs::write(&state_tmp_path, b"legacy-state-tmp-sentinel").unwrap();
         assert!(matches!(
-            execute_migration_step(&dir, &row_root, config, &task, &|| false, false),
+            execute_migration_step(&dir, &row_root, &task, &|| false, false),
             WorkerOutcome::Failed(_)
         ));
         assert!(RowPageDirMigrator::discard(&dir).is_err());

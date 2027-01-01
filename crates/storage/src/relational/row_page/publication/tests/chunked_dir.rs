@@ -19,7 +19,7 @@ use crate::relational::row_page::publication::{
 };
 use std::collections::BTreeSet;
 
-fn collect_descriptors(
+pub(super) fn collect_descriptors(
     reader: &RelationalRowPageRootReader,
     table: &str,
 ) -> Vec<RelationalRowPageRootDescriptor> {
@@ -33,7 +33,7 @@ fn collect_descriptors(
     out
 }
 
-fn multi_page_delta(
+pub(super) fn multi_page_delta(
     table: &str,
     generation: u64,
     epoch: u64,
@@ -862,7 +862,7 @@ fn chunked_dir_migrator_resumes_after_truncation_and_publishes_atomically() {
     assert!(RowPageDirMigrator::needs_migration(base.manifest()));
 
     // First bounded step (1 leaf = 16 descriptors) leaves live manifest untouched.
-    let mut m1 = RowPageDirMigrator::open_or_create(&directory, &base, config, 16, 4)
+    let mut m1 = RowPageDirMigrator::open_or_create(&directory, &base, None, 16, 4)
         .unwrap()
         .unwrap();
     assert_eq!(
@@ -885,7 +885,7 @@ fn chunked_dir_migrator_resumes_after_truncation_and_publishes_atomically() {
     assert!(fs::metadata(&blocks_path).unwrap().len() > saved_bytes);
 
     // Resume truncates trailing garbage cleanly and finishes step-by-step.
-    let mut m2 = RowPageDirMigrator::open_or_create(&directory, &base, config, 16, 4)
+    let mut m2 = RowPageDirMigrator::open_or_create(&directory, &base, None, 16, 4)
         .unwrap()
         .unwrap();
     assert_eq!(m2.dir_valid_bytes(), saved_bytes);
@@ -971,7 +971,7 @@ fn chunked_dir_migrator_retargets_on_concurrent_commit_and_reuses_unchanged_tabl
         )
         .unwrap();
     let g1 = RelationalRowPageRootReader::open_generation(&directory, 1, config).unwrap();
-    let mut m1 = RowPageDirMigrator::open_or_create(&directory, &g1, config, 16, 4)
+    let mut m1 = RowPageDirMigrator::open_or_create(&directory, &g1, None, 16, 4)
         .unwrap()
         .unwrap();
     while m1.step(&g1, 2, None, &|| false).unwrap() != RowPageDirMigrateStep::Ready {}
@@ -1002,12 +1002,12 @@ fn chunked_dir_migrator_retargets_on_concurrent_commit_and_reuses_unchanged_tabl
         .unwrap()
         .table_roots["beta"]
         .unwrap();
-    let mut m2 = RowPageDirMigrator::open_or_create(&directory, &g2, config, 16, 4)
+    let mut m2 = RowPageDirMigrator::open_or_create(&directory, &g2, None, 16, 4)
         .unwrap()
         .unwrap();
-    assert_eq!(m2.base_generation(), 2);
     assert_eq!(m2.dir_generation(), 1);
     while m2.step(&g2, 2, None, &|| false).unwrap() != RowPageDirMigrateStep::Ready {}
+    assert_eq!(m2.base_generation(), 2);
     let g2_dir_bytes = m2.dir_valid_bytes();
     // Only alpha was appended; beta was reused without rewriting its blocks.
     assert!(g2_dir_bytes > g1_dir_bytes);
@@ -1086,7 +1086,7 @@ fn chunked_dir_migrator_recovers_from_corrupt_state_and_handles_empty_tables() {
     fs::write(migrate_dir.join("state.bin"), b"corrupt-state-bytes").unwrap();
 
     // Unowned/corrupt pre-existing state must be refused and preserved.
-    let err = RowPageDirMigrator::open_or_create(&directory, &g1, config, 16, 4)
+    let err = RowPageDirMigrator::open_or_create(&directory, &g1, None, 16, 4)
         .err()
         .expect("corrupt pre-existing staging dir must be refused");
     assert!(err.to_string().contains("refusing"), "unexpected: {err}");
@@ -1106,7 +1106,7 @@ fn chunked_dir_migrator_recovers_from_corrupt_state_and_handles_empty_tables() {
     fs::remove_dir_all(&migrate_dir).unwrap();
 
     // Starting from a clean staging directory migrates empty tables cleanly.
-    let mut migrator = RowPageDirMigrator::open_or_create(&directory, &g1, config, 16, 4)
+    let mut migrator = RowPageDirMigrator::open_or_create(&directory, &g1, None, 16, 4)
         .unwrap()
         .unwrap();
     assert_eq!(
@@ -1162,7 +1162,7 @@ fn chunked_dir_stage_ready_refuses_existing_tmp_without_truncating() {
         )
         .unwrap();
     let base = RelationalRowPageRootReader::open_generation(&directory, 1, config).unwrap();
-    let mut migrator = RowPageDirMigrator::open_or_create(&directory, &base, config, 16, 4)
+    let mut migrator = RowPageDirMigrator::open_or_create(&directory, &base, None, 16, 4)
         .unwrap()
         .unwrap();
     while migrator.step(&base, 2, None, &|| false).unwrap() != RowPageDirMigrateStep::Ready {}
@@ -1212,7 +1212,7 @@ fn chunked_dir_migrator_preserves_unowned_replaced_linked_and_sibling_files() {
     // 1. Pre-existing directory with sentinel blocks.dir and no state.bin.
     fs::create_dir(&migrate_dir).unwrap();
     fs::write(&blocks_path, b"preexisting-sentinel-blocks").unwrap();
-    assert!(RowPageDirMigrator::open_or_create(&directory, &base, config, 16, 4).is_err());
+    assert!(RowPageDirMigrator::open_or_create(&directory, &base, None, 16, 4).is_err());
     assert!(RowPageDirMigrator::discard(&directory).is_err());
     assert_eq!(
         fs::read(&blocks_path).unwrap(),
@@ -1221,7 +1221,7 @@ fn chunked_dir_migrator_preserves_unowned_replaced_linked_and_sibling_files() {
     fs::remove_dir_all(&migrate_dir).unwrap();
 
     // 2. Real owned staging directory with replaced blocks.dir and unrelated sibling.
-    let mut migrator = RowPageDirMigrator::open_or_create(&directory, &base, config, 16, 4)
+    let mut migrator = RowPageDirMigrator::open_or_create(&directory, &base, None, 16, 4)
         .unwrap()
         .unwrap();
     while migrator.step(&base, 2, None, &|| false).unwrap() != RowPageDirMigrateStep::Ready {}
@@ -1234,7 +1234,7 @@ fn chunked_dir_migrator_preserves_unowned_replaced_linked_and_sibling_files() {
     fs::rename(&replacement_tmp, &blocks_path).unwrap();
 
     // Runs on both Unix (dev+ino) and Windows (FILE_ID_INFO handle identity).
-    assert!(RowPageDirMigrator::open_or_create(&directory, &base, config, 16, 4).is_err());
+    assert!(RowPageDirMigrator::open_or_create(&directory, &base, None, 16, 4).is_err());
     assert!(!RowPageDirMigrator::is_ready_for_base(
         &directory,
         base.manifest()
@@ -1248,7 +1248,7 @@ fn chunked_dir_migrator_preserves_unowned_replaced_linked_and_sibling_files() {
     assert_eq!(fs::read(&blocks_path).unwrap(), replacement);
 
     fs::write(&sibling_path, b"unrelated-sibling-sentinel").unwrap();
-    assert!(RowPageDirMigrator::open_or_create(&directory, &base, config, 16, 4).is_err());
+    assert!(RowPageDirMigrator::open_or_create(&directory, &base, None, 16, 4).is_err());
     assert!(RowPageDirMigrator::discard(&directory).is_err());
     assert_eq!(
         fs::read(&sibling_path).unwrap(),
@@ -1258,7 +1258,7 @@ fn chunked_dir_migrator_preserves_unowned_replaced_linked_and_sibling_files() {
 
     // 3. Regular single-link state.tmp sentinel must never be adopted, truncated, or deleted.
     fs::remove_dir_all(&migrate_dir).unwrap();
-    let mut m_tmp = RowPageDirMigrator::open_or_create(&directory, &base, config, 16, 4)
+    let mut m_tmp = RowPageDirMigrator::open_or_create(&directory, &base, None, 16, 4)
         .unwrap()
         .unwrap();
     let state_tmp_path = migrate_dir.join("state.tmp");
@@ -1270,7 +1270,7 @@ fn chunked_dir_migrator_preserves_unowned_replaced_linked_and_sibling_files() {
         b"preexisting-state-tmp-sentinel"
     );
     drop(m_tmp);
-    assert!(RowPageDirMigrator::open_or_create(&directory, &base, config, 16, 4).is_err());
+    assert!(RowPageDirMigrator::open_or_create(&directory, &base, None, 16, 4).is_err());
     assert!(!RowPageDirMigrator::is_ready_for_base(
         &directory,
         base.manifest()
@@ -1293,7 +1293,7 @@ fn chunked_dir_migrator_preserves_unowned_replaced_linked_and_sibling_files() {
     // 4. Symlinked blocks.dir and symlinked staging directory must never redirect writes or deletes.
     #[cfg(unix)]
     {
-        let mut m_link = RowPageDirMigrator::open_or_create(&directory, &base, config, 16, 4)
+        let mut m_link = RowPageDirMigrator::open_or_create(&directory, &base, None, 16, 4)
             .unwrap()
             .unwrap();
         while m_link.step(&base, 2, None, &|| false).unwrap() != RowPageDirMigrateStep::Ready {}
@@ -1302,7 +1302,7 @@ fn chunked_dir_migrator_preserves_unowned_replaced_linked_and_sibling_files() {
         fs::write(&external, b"external-symlink-target").unwrap();
         fs::remove_file(&blocks_path).unwrap();
         std::os::unix::fs::symlink(&external, &blocks_path).unwrap();
-        assert!(RowPageDirMigrator::open_or_create(&directory, &base, config, 16, 4).is_err());
+        assert!(RowPageDirMigrator::open_or_create(&directory, &base, None, 16, 4).is_err());
         assert!(RowPageDirMigrator::discard(&directory).is_err());
         assert_eq!(fs::read(&external).unwrap(), b"external-symlink-target");
 
@@ -1312,7 +1312,7 @@ fn chunked_dir_migrator_preserves_unowned_replaced_linked_and_sibling_files() {
         let external_file = external_dir.join("blocks.dir");
         fs::write(&external_file, b"external-dir-sentinel").unwrap();
         std::os::unix::fs::symlink(&external_dir, &migrate_dir).unwrap();
-        assert!(RowPageDirMigrator::open_or_create(&directory, &base, config, 16, 4).is_err());
+        assert!(RowPageDirMigrator::open_or_create(&directory, &base, None, 16, 4).is_err());
         assert!(RowPageDirMigrator::discard(&directory).is_err());
         assert_eq!(fs::read(&external_file).unwrap(), b"external-dir-sentinel");
     }
@@ -1369,7 +1369,7 @@ fn bench_row_page_dir_migration_transition() {
     let g2 = RelationalRowPageRootReader::open_generation(&directory, 2, config).unwrap();
     assert_eq!(g2.manifest().format_version, 2);
 
-    let mut migrator = RowPageDirMigrator::open_or_create(&directory, &g2, config, 0, 0)
+    let mut migrator = RowPageDirMigrator::open_or_create(&directory, &g2, None, 0, 0)
         .unwrap()
         .unwrap();
     let t_mig = Instant::now();
@@ -1447,7 +1447,7 @@ fn chunked_dir_migrator_completes_after_interrupted_staging_steps() {
     let base = RelationalRowPageRootReader::open_generation(&directory, 1, config).unwrap();
     let migrate_dir = directory.join(ROW_DIR_MIGRATE_DIR);
     let open = || {
-        RowPageDirMigrator::open_or_create(&directory, &base, config, 2, 2)
+        RowPageDirMigrator::open_or_create(&directory, &base, None, 2, 2)
             .unwrap()
             .unwrap()
     };
@@ -1533,7 +1533,7 @@ fn chunked_dir_migrator_progresses_when_the_quantum_is_already_spent() {
     // yield. Each dispatch must still advance.
     let mut dispatches = 0;
     loop {
-        let mut migrator = RowPageDirMigrator::open_or_create(&directory, &base, config, 2, 2)
+        let mut migrator = RowPageDirMigrator::open_or_create(&directory, &base, None, 2, 2)
             .unwrap()
             .unwrap();
         let step = migrator.step(&base, 4, None, &|| true).unwrap();
@@ -1569,7 +1569,7 @@ fn chunked_dir_discard_syncs_before_removing_the_ownership_record() {
         .unwrap();
     let base = RelationalRowPageRootReader::open_generation(&directory, 1, config).unwrap();
     let migrate_dir = directory.join(ROW_DIR_MIGRATE_DIR);
-    drop(RowPageDirMigrator::open_or_create(&directory, &base, config, 2, 2).unwrap());
+    drop(RowPageDirMigrator::open_or_create(&directory, &base, None, 2, 2).unwrap());
 
     {
         let _failure = crate::durability::fail_sync_directory_for(&migrate_dir);
@@ -1579,7 +1579,7 @@ fn chunked_dir_discard_syncs_before_removing_the_ownership_record() {
     assert!(!migrate_dir.join("blocks.dir").exists());
     assert!(migrate_dir.join("state.bin").exists());
     assert!(
-        RowPageDirMigrator::open_or_create(&directory, &base, config, 2, 2)
+        RowPageDirMigrator::open_or_create(&directory, &base, None, 2, 2)
             .unwrap()
             .is_some()
     );
