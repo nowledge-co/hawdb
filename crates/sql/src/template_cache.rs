@@ -324,6 +324,17 @@ impl RelationalPlanTemplateCache {
         Arc::clone(value).downcast::<T>().ok()
     }
 
+    /// Drop both template pools and their bound-plan slots. Existing
+    /// prepared statements keep their own Arc and remain usable.
+    pub fn clear(&self) {
+        let mut entries = self.entries();
+        let limit = entries.queries.stats().max_entries;
+        let fresh = Self::new(limit).entries.into_inner().expect("fresh cache");
+        let old = std::mem::replace(&mut *entries, fresh);
+        drop(entries);
+        drop(old);
+    }
+
     pub fn stats(&self) -> PlanCacheStats {
         // Preserve the existing data-query statistics contract. Mutation
         // retention is isolated and parse reuse is visible in stage timings.
@@ -392,6 +403,22 @@ mod tests {
         let reused = cache.prepare("SELECT id FROM items WHERE id = $1").unwrap();
         assert!(Arc::ptr_eq(&first.template, &reused.template));
         assert_eq!(cache.stats().hits, before.hits + 1);
+    }
+
+    #[test]
+    fn clearing_templates_detaches_both_pools_without_invalidating_readers() {
+        let cache = RelationalPlanTemplateCache::new(Some(3));
+        let sql = "SELECT id FROM items WHERE id = $1";
+        let old = cache.prepare(sql).unwrap();
+        cache.prepare("DELETE FROM items WHERE id = $1").unwrap();
+        cache.clear();
+        assert_eq!(cache.stats().entries, 0);
+        assert_eq!(cache.stats().max_entries, Some(3));
+        assert_eq!(cache.entries().mutations.stats().entries, 0);
+        assert!(!Arc::ptr_eq(
+            &old.template,
+            &cache.prepare(sql).unwrap().template
+        ));
     }
 
     #[test]

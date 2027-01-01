@@ -56,6 +56,32 @@ impl Drop for Project {
     }
 }
 
+#[test]
+fn synced_namespace_anchor_reuses_the_host_boundary_and_rejects_missing_paths() {
+    let project = Project::new();
+    std::fs::create_dir(&project.0).unwrap();
+    let path = project.0.join("store");
+    assert!(DatabaseConfig::default()
+        .with_synced_namespace_anchor(&path)
+        .is_err());
+    assert!(!path.exists());
+    let config = DatabaseConfig::default()
+        .with_synced_namespace_anchor(&project.0)
+        .unwrap();
+    assert_eq!(
+        config.namespace_durability_anchor,
+        Some(project.0.canonicalize().unwrap())
+    );
+    let id = main_id(&Database::open_with_config(&path, config.clone()).unwrap());
+    assert_eq!(
+        main_id(&Database::open_with_config(&path, config).unwrap()),
+        id
+    );
+    assert!(DatabaseConfig::default()
+        .namespace_durability_anchor
+        .is_none());
+}
+
 fn main_id(database: &Database) -> hawdb::Uuid {
     database
         .describe_branch(BranchSelector::Name("main".into()))

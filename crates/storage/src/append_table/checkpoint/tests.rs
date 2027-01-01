@@ -233,3 +233,31 @@ fn checkpoint_units_append_capture_preserves_admission_and_cross_run_corruption_
 
 #[path = "memory_tests.rs"]
 mod memory_tests;
+
+#[test]
+fn checkpoint_units_append_ordered_batch_capture_checks_boundaries() {
+    let work = CheckpointWorkContext::default();
+    for (last, ordered) in [(42, true), (14, false), (0, false)] {
+        let mut state = AppendState::default();
+        for keys in [[0, 14], [1, 15], [last, 56]] {
+            state.live_head = Some(Arc::new(AppendLiveBatch {
+                rows: keys.map(row).into(),
+                previous: state.live_head.take(),
+                watermarks: Arc::new(BTreeMap::new()),
+                payload_bytes: 0,
+            }));
+            state.live_rows += 2;
+        }
+        let mut rows = CheckpointAppendRows::new(6, &work).unwrap();
+        assert_eq!(
+            state.capture_ordered_batches(&mut rows, &work).unwrap(),
+            ordered
+        );
+        assert_eq!(
+            state
+                .checkpoint_rows_with_work_context(6, &work)
+                .map(|r| r.to_vec()),
+            state.checkpoint_rows(6)
+        );
+    }
+}

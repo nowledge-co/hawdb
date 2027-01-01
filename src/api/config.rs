@@ -184,7 +184,9 @@ pub struct DatabaseConfig {
     pub relationship_change_capture_limits:
         hawdb_storage::projection::RelationshipChangeCaptureLimits,
     /// Maximum entries per graph physical-plan, parameter-binding-template,
-    /// or relational SQL-template cache.
+    /// or relational SQL-template cache. Defaults to 1,024 per cache.
+    /// Set `Some(0)` to disable retention or `None` to remove the shared
+    /// count limit. Separate byte limits and the DML ceiling still apply.
     pub max_plan_cache_entries: Option<usize>,
     /// Requested-heap budget for the shared logical parameter-binding cache,
     /// including its keys and table capacity. Defaults to 16 MiB; zero disables
@@ -247,6 +249,30 @@ impl SessionConfig {
 }
 
 impl DatabaseConfig {
+    /// Synchronizes an existing directory and its ancestors once, then sets
+    /// it as the inclusive namespace durability anchor for subsequent opens.
+    /// The host must keep this directory and its ancestry stable from this
+    /// call through the last use of every clone. Prepare again after changes.
+    /// This performs real directory I/O and propagates failures, including
+    /// Windows volume-root access errors. It does not create directories.
+    pub fn with_synced_namespace_anchor(
+        mut self,
+        directory: impl AsRef<std::path::Path>,
+    ) -> Result<Self> {
+        self.namespace_durability_anchor = Some(
+            hawdb_storage::durability::prepare_namespace_anchor(directory.as_ref())?,
+        );
+        Ok(self)
+    }
+
+    /// Sets the per-cache plan entry limit before opening a database.
+    /// Zero disables retention. Existing byte budgets and the separate
+    /// 256-entry mutation-template ceiling still apply.
+    pub fn with_max_plan_cache_entries(mut self, entries: usize) -> Self {
+        self.max_plan_cache_entries = Some(entries);
+        self
+    }
+
     pub(super) fn ensure_write_mode(&self) -> Result<()> {
         if self.read_only {
             return Err(HawDBError::ReadOnly {

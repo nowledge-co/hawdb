@@ -243,7 +243,7 @@ The AST checks are exhaustive over the corresponding variants; parameterized
 `timestamp($now)` and string literals containing a function name remain
 deterministic. Volatile reads therefore rebind at execution instead of storing
 a planning-time clock value. Persistent cache entries use the existing cache
-lifetime/entry-limit contract (default 128 entries); this is not a new byte cap
+lifetime/entry-limit contract (default 1,024 entries); this is not a new byte cap
 or a whole-process memory proof.
 
 The `admitted_sync_` regressions cover a cold miss followed by an execution hit,

@@ -62,7 +62,7 @@ use std::collections::BTreeMap;
 use std::hash::{Hash, Hasher};
 use std::sync::Arc;
 
-pub(crate) const DEFAULT_PLAN_CACHE_MAX_ENTRIES: usize = 128;
+pub(crate) const DEFAULT_PLAN_CACHE_MAX_ENTRIES: usize = 1024;
 const ACCESS_CONTROL_VALUES_PARAMETER: &str = "\0hawdb_access_control_visibility_values";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

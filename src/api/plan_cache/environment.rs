@@ -488,6 +488,15 @@ impl OptimizerPlanningCache {
     pub(in crate::api) fn invalidate(&mut self) {
         self.query_identities = None;
         self.parameter_bindings = None;
+        self.cached_schema = None;
+        self.cached_proof = None;
+        self.cached_ordered_capabilities = None;
+        self.invalidate_statistics();
+    }
+
+    // Identity and logical binding depend only on query text and parameters.
+    // Schema, proof and ordered capability snapshots validate their own stamps.
+    pub(in crate::api) fn invalidate_statistics(&mut self) {
         self.statistics = None;
         self.statistics_schema = None;
         self.statistics_schema_revision = None;
@@ -496,9 +505,6 @@ impl OptimizerPlanningCache {
         // In-flight snapshots can still publish plans after invalidation. Keep
         // generations monotonic so a refreshed environment cannot reuse their key.
         self.catalog = None;
-        self.cached_schema = None;
-        self.cached_proof = None;
-        self.cached_ordered_capabilities = None;
         self.cached_environments = [None, None, None, None];
     }
 

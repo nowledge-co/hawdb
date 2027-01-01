@@ -16,11 +16,24 @@ const CHUNK: usize = 128 * 1024;
 const PARALLEL_MIN: usize = 512 * 1024;
 type Digests = (IntegrityDigest, IntegrityDigest);
 
-pub(super) fn stream(
+// Capture only a small descriptor directory during the authenticated
+// sequential read. Do not allocate an arbitrary unverified header length.
+pub(super) fn with_directory(
     file: &mut impl Read,
     header: &[u8],
     length: usize,
-) -> Result<Digests, AppendTableError> {
+    directory_len: usize,
+) -> Result<(Digests, Option<Vec<u8>>), AppendTableError> {
+    if directory_len > CHUNK {
+        return stream(file, header, length).map(|d| (d, None));
+    }
+    let mut directory = vec![0; directory_len];
+    read(file, &mut directory)?;
+    let digests = stream(&mut directory.as_slice().chain(file), header, length)?;
+    Ok((digests, Some(directory)))
+}
+
+fn stream(file: &mut impl Read, header: &[u8], length: usize) -> Result<Digests, AppendTableError> {
     if length < PARALLEL_MIN || cfg!(target_family = "wasm") {
         return serial(file, header, length);
     }
@@ -164,6 +177,25 @@ fn pipelined(
 mod tests {
     use super::*;
     use hawdb_integrity::integrity_digest;
+
+    #[test]
+    fn capture_directory_is_bounded_and_preserves_both_bindings() {
+        let header = b"header";
+        let body = vec![7; PARALLEL_MIN + 1];
+        for len in [0, 17, CHUNK, CHUNK + 1] {
+            let mut input = body.as_slice();
+            let ((artifact, payload), directory) =
+                with_directory(&mut input, header, body.len(), len).unwrap();
+            assert!(input.is_empty());
+            assert_eq!(
+                artifact,
+                integrity_digest(&[header.as_slice(), &body].concat())
+            );
+            assert_eq!(payload, integrity_digest(&body));
+            assert_eq!(directory.as_deref(), (len <= CHUNK).then_some(&body[..len]));
+        }
+        assert!(with_directory(&mut &body[..5], header, body.len(), 17).is_err());
+    }
 
     #[test]
     fn streamed_bindings_match_whole_bytes_at_chunk_and_launch_boundaries() {
