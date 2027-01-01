@@ -91,6 +91,8 @@ mod database_lifecycle;
 mod database_maintenance;
 mod database_projection;
 pub use database_projection::SearchProjectionEpochAdvanceVerification;
+mod graph_node_changes;
+pub use graph_node_changes::{GraphNodeChanges, GraphNodeChangesRead};
 mod database_query;
 mod database_transactions;
 mod transactions;

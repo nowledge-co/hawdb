@@ -3069,6 +3069,17 @@ impl GraphStore {
         self.search_projection_change_log_start_epoch
     }
 
+    /// Retained change records after `commit_epoch`, oldest first, uncloned.
+    pub fn search_projection_change_records_after(
+        &self,
+        commit_epoch: u64,
+    ) -> impl Iterator<Item = &SearchProjectionGraphChange> {
+        self.search_projection_graph_changes
+            .iter()
+            .filter(move |change| change.commit_epoch > commit_epoch)
+            .map(|change| change.as_ref())
+    }
+
     pub fn search_projection_graph_changes_after(
         &self,
         commit_epoch: u64,

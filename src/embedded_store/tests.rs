@@ -7834,6 +7834,7 @@ mod catch_up_admission_tests;
 mod disk_capacity_observer_tests;
 mod disk_capacity_reclamation_tests;
 mod externally_owned_search_kinds_tests;
+mod graph_node_changes_tests;
 mod initial_import_checkpoint_tests;
 mod lexical_oversized_term_policy_tests;
 mod lexical_query_term_policy_tests;
