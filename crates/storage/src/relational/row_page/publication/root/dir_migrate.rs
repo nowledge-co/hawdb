@@ -23,13 +23,13 @@
 //! `relational-row-dir-{dir_generation}.blocks.hawdb` and publishes `SKRPGM06`.
 
 use super::super::{
-    durability, relational_row_page_dir_blocks_file, RelationalRowPagePublicationConfig,
-    RelationalRowPagePublicationError, RelationalRowPageRootManifest, RelationalRowPageRootReader,
+    durability, relational_row_page_dir_blocks_file, RelationalRowPagePublicationError,
+    RelationalRowPageRootManifest, RelationalRowPageRootReader, RelationalRowPageTableRoot,
     RowPageDirBlockRef, RowPageDirTableRoot, DEFAULT_ROW_PAGE_DIR_INTERIOR_FANOUT,
     DEFAULT_ROW_PAGE_DIR_LEAF_FANOUT,
 };
 use super::dir_tree::{
-    descriptor_to_leaf, interior_bounds, leaf_bounds, PrebuiltChunkedBase,
+    descriptor_to_leaf, interior_bounds, leaf_bounds, read_block_from_file, PrebuiltChunkedBase,
     CHUNKED_DIR_FORMAT_VERSION,
 };
 use crate::background::CheckpointWorkContext;
@@ -38,7 +38,8 @@ use crate::file_io::{self as fs, File, OpenOptions};
 use crate::native_file_identity::{self, NativeIdentity};
 use hawdb_integrity::{integrity_digest, Sha256Digest, SHA256_BYTES};
 use hawdb_storage_codec::row_page_dir::{
-    encode_block, RowPageDirBlock, RowPageDirInteriorEntry, MAX_ROW_PAGE_DIR_TREE_HEIGHT,
+    encode_block, RowPageDirBlock, RowPageDirInteriorEntry, RowPageDirLeafEntry,
+    MAX_ROW_PAGE_DIR_TREE_HEIGHT,
 };
 use std::collections::{BTreeMap, VecDeque};
 use std::io::{Read, Seek, SeekFrom, Write};
@@ -59,7 +60,12 @@ const STATE_TRAILER_BYTES: usize = 4 + SHA256_BYTES;
 const BLOCK_REF_BYTES: usize = 8 + 8 + 4 + 4 + SHA256_BYTES;
 const MAX_STATE_BYTES: u64 = 16 * 1024 * 1024;
 const COPY_BUF_BYTES: usize = 64 * 1024;
-const OWNED_STAGING_NAMES: [&str; 2] = [STATE_FILE_NAME, BLOCKS_FILE_NAME];
+/// A compacted blocks file that `state.bin` may already name.
+const NEXT_BLOCKS_FILE_NAME: &str = "blocks.next";
+const OWNED_STAGING_NAMES: [&str; 3] = [STATE_FILE_NAME, BLOCKS_FILE_NAME, NEXT_BLOCKS_FILE_NAME];
+/// Unreachable staged bytes tolerated beyond the reachable ones before the
+/// staging area is rewritten.
+const DEAD_BLOCK_SLACK_BYTES: u64 = 64 * 1024;
 /// Bounds the search for an unused scratch name past crash leftovers.
 const MAX_SCRATCH_NAME_ATTEMPTS: u32 = 1024;
 static SCRATCH_SEQUENCE: AtomicU64 = AtomicU64::new(0);
@@ -192,7 +198,7 @@ impl RowPageDirMigrator {
     pub fn open_or_create(
         data_dir: &Path,
         base: &RelationalRowPageRootReader,
-        config: RelationalRowPagePublicationConfig,
+        work: Option<&CheckpointWorkContext>,
         leaf_fanout: usize,
         interior_fanout: usize,
     ) -> Result<Option<Self>, RelationalRowPagePublicationError> {
@@ -227,6 +233,7 @@ impl RowPageDirMigrator {
             }));
         }
 
+        recover_compaction(data_dir, &migrate_dir)?;
         if !dir_has_only_owned_names(&migrate_dir)? {
             return Err(RelationalRowPagePublicationError::Admission(
                 "row-dir migration directory contains unexpected entries; refusing to modify"
@@ -245,6 +252,13 @@ impl RowPageDirMigrator {
                     .to_string(),
             ));
         }
+        // Rebasing leaves unreachable blocks behind; bound them before the
+        // next rebase adds more. No handle into the staging area is open yet.
+        let existing = if existing.base_generation < base.manifest().generation {
+            compact_if_wasteful(&migrate_dir, existing, work)?
+        } else {
+            existing
+        };
         let mut blocks_file = open_and_verify_blocks_file(&blocks_path, &existing, true)?;
         let blocks_identity = existing.blocks_identity;
         let fanout_matches = existing.leaf_fanout as usize == leaf_fanout
@@ -262,15 +276,8 @@ impl RowPageDirMigrator {
             });
             resumed
         } else if fanout_matches && existing.base_generation < base.manifest().generation {
-            match retarget_state(data_dir, existing, base, config) {
-                Ok(retargeted) => retargeted,
-                Err(_) => MigrateState::new(
-                    base.manifest(),
-                    leaf_fanout,
-                    interior_fanout,
-                    blocks_identity,
-                ),
-            }
+            // `step` rebases it, where the work can be cancelled.
+            existing
         } else {
             MigrateState::new(
                 base.manifest(),
@@ -313,22 +320,26 @@ impl RowPageDirMigrator {
         self.state.is_ready()
     }
 
-    /// Retargets this migrator to a newer legacy snapshot `new_base`, reusing
-    /// unchanged tables' already-staged directory roots and queuing only
-    /// added or modified tables.
+    /// Moves this migrator to a newer legacy snapshot `new_base`, keeping
+    /// every staged leaf whose pages did not change. Nothing changes on
+    /// error, including cancellation.
     pub fn retarget(
         &mut self,
-        old_base: &RelationalRowPageRootReader,
         new_base: &RelationalRowPageRootReader,
+        work: Option<&CheckpointWorkContext>,
     ) -> Result<(), RelationalRowPagePublicationError> {
         if new_base.manifest().generation == self.state.base_generation
             && new_base.manifest().root_set_digest == self.state.base_root_set_digest
         {
             return Ok(());
         }
-        let next = retarget_state_with_reader(self.state.clone(), old_base, new_base)?;
+        let next = rebase_state(self.state.clone(), &mut self.blocks_file, new_base, work)?;
+        self.blocks_file
+            .sync_all()
+            .map_err(durability("sync row-dir migration blocks file"))?;
+        save_state(&self.migrate_dir, &next)?;
         self.state = next;
-        save_state(&self.migrate_dir, &self.state)
+        Ok(())
     }
 
     /// Builds up to `max_leaves` leaf blocks (16 descriptors each by default),
@@ -345,15 +356,14 @@ impl RowPageDirMigrator {
         if !Self::needs_migration(base.manifest()) {
             return Ok(RowPageDirMigrateStep::NotNeeded);
         }
-        if base.manifest().generation != self.state.base_generation
-            || base.manifest().root_set_digest != self.state.base_root_set_digest
-        {
+        if base.manifest().generation < self.state.base_generation {
             return Err(RelationalRowPagePublicationError::Admission(format!(
-                "row-dir migrator base generation {} does not match reader generation {}",
+                "row-dir migrator base generation {} is newer than reader generation {}",
                 self.state.base_generation,
                 base.manifest().generation
             )));
         }
+        self.retarget(base, work)?;
         if self.state.is_ready() {
             return Ok(RowPageDirMigrateStep::Ready);
         }
@@ -688,62 +698,463 @@ fn copy_exact_durably(
     Ok(())
 }
 
-fn retarget_state(
-    data_dir: &Path,
-    old_state: MigrateState,
-    new_base: &RelationalRowPageRootReader,
-    config: RelationalRowPagePublicationConfig,
-) -> Result<MigrateState, RelationalRowPagePublicationError> {
-    let old_base =
-        RelationalRowPageRootReader::open_generation(data_dir, old_state.base_generation, config)?;
-    if old_base.manifest().root_set_digest != old_state.base_root_set_digest
-        || !RowPageDirMigrator::needs_migration(old_base.manifest())
-    {
-        return Err(RelationalRowPagePublicationError::Corrupt(
-            "saved migration base digest mismatch".to_string(),
-        ));
-    }
-    retarget_state_with_reader(old_state, &old_base, new_base)
-}
-
-fn retarget_state_with_reader(
+/// Moves staged work onto `new_base`, a newer published generation, without
+/// reading the old one: every staged leaf block carries its full descriptors,
+/// so it is reused when `new_base` still holds exactly that run of pages and
+/// rewritten otherwise. The table in progress keeps its place by key, so
+/// checkpoints cannot send it back to the start. A table whose staged blocks
+/// fail verification is staged again; the others are unaffected.
+///
+/// Reuse is decided on every descriptor field, including the page's SHA-256
+/// and its physical generation and offset. A page encodes its schema digest, so
+/// a table dropped and created again cannot match, while a schema change that
+/// leaves pages alone leaves the directory, which holds no schema, correct.
+///
+/// Memory is bounded by the tree height and fanouts, and cancellation is
+/// observed at every block. The caller adopts the result only on success.
+fn rebase_state(
     mut state: MigrateState,
-    old_base: &RelationalRowPageRootReader,
+    blocks_file: &mut File,
     new_base: &RelationalRowPageRootReader,
+    work: Option<&CheckpointWorkContext>,
 ) -> Result<MigrateState, RelationalRowPagePublicationError> {
-    let mut reused = BTreeMap::new();
+    let in_progress = (!state.in_progress_levels.is_empty())
+        .then(|| state.pending_tables.front().cloned())
+        .flatten();
+    let mut levels = std::mem::take(&mut state.in_progress_levels);
+    let mut ordinal = 0;
+    let mut completed = BTreeMap::new();
     let mut pending = VecDeque::new();
     for table in &new_base.manifest().tables {
-        let name = &table.table;
-        let can_reuse = state.completed_tables.get(name).is_some_and(|_| {
-            old_base.table_root(name).ok().is_some_and(|old_table| {
-                old_table.schema_digest == table.schema_digest
-                    && old_table.row_count == table.row_count
-                    && old_table.next_page_id == table.next_page_id
-                    && old_table.last_row_id == table.last_row_id
-                    && old_table.page_count == table.page_count
-                    && old_table.lower_bound == table.lower_bound
-                    && old_table.upper_bound == table.upper_bound
-                    && old_base
-                        .table_descriptors_equal(name, new_base, 64)
-                        .unwrap_or(false)
-            })
-        });
-        if can_reuse {
-            if let Some(root) = state.completed_tables.remove(name) {
-                reused.insert(name.clone(), root);
-            }
+        let name = table.table.clone();
+        let resume = in_progress.as_deref() == Some(name.as_str());
+        let mut unchanged_root = None;
+        let (staged, end) = if resume {
+            // Higher levels cover earlier keys than lower ones.
+            let staged: Vec<_> = levels.iter().rev().flatten().cloned().collect();
+            let end = staged.last().map(|entry| entry.last_upper_bound.clone());
+            (Ok(staged), end)
         } else {
-            pending.push_back(name.clone());
+            match state.completed_tables.remove(&name) {
+                Some(Some(root)) if table.page_count > 0 => {
+                    unchanged_root = Some(root);
+                    (root_entry(blocks_file, root).map(|entry| vec![entry]), None)
+                }
+                Some(None) if table.page_count == 0 => {
+                    completed.insert(name, None);
+                    continue;
+                }
+                _ => {
+                    pending.push_back(name);
+                    continue;
+                }
+            }
+        };
+        let start_bytes = state.dir_valid_bytes;
+        let aligned = staged.and_then(|staged| {
+            align_leaves(&mut state, blocks_file, new_base, table, staged, end, work)
+        });
+        let mut aligned = match aligned {
+            Ok(aligned) => aligned,
+            Err(RelationalRowPagePublicationError::Corrupt(_)) => {
+                state.dir_valid_bytes = start_bytes;
+                if resume {
+                    levels.clear();
+                    pending.push_front(name);
+                } else {
+                    pending.push_back(name);
+                }
+                continue;
+            }
+            Err(error) => return Err(error),
+        };
+        if !aligned.changed {
+            // Nothing refers to the interiors rebuilt while comparing.
+            state.dir_valid_bytes = start_bytes;
+        }
+        if resume {
+            if aligned.changed {
+                levels = std::mem::take(&mut aligned.levels);
+            }
+            ordinal = aligned.next_ordinal;
+            pending.push_front(name);
+        } else if aligned.changed {
+            let root = finalize_levels(
+                blocks_file,
+                state.dir_generation,
+                &mut state.dir_valid_bytes,
+                &mut aligned.levels,
+                state.interior_fanout,
+            )?;
+            completed.insert(name, Some(root));
+        } else {
+            completed.insert(name, unchanged_root);
         }
     }
+    // The table in progress may have been dropped.
+    let keeps_place = in_progress.is_some() && pending.front() == in_progress.as_ref();
+    state.in_progress_levels = if keeps_place { levels } else { Vec::new() };
+    state.next_descriptor_ordinal = if keeps_place { ordinal } else { 0 };
     state.base_generation = new_base.manifest().generation;
     state.base_root_set_digest = new_base.manifest().root_set_digest;
-    state.completed_tables = reused;
+    state.completed_tables = completed;
     state.pending_tables = pending;
-    state.next_descriptor_ordinal = 0;
-    state.in_progress_levels.clear();
     Ok(state)
+}
+
+fn root_entry(
+    blocks_file: &File,
+    root: RowPageDirTableRoot,
+) -> Result<RowPageDirInteriorEntry, RelationalRowPagePublicationError> {
+    let (lower, upper, pages, rows) = match read_block_from_file(blocks_file, root.root)? {
+        RowPageDirBlock::Leaf(entries) => leaf_bounds(&entries),
+        RowPageDirBlock::Interior(entries) => interior_bounds(&entries),
+    };
+    Ok(RowPageDirInteriorEntry {
+        child: root.root,
+        subtree_page_count: pages,
+        subtree_row_count: rows,
+        first_lower_bound: lower,
+        last_upper_bound: upper,
+    })
+}
+
+struct AlignedLeaves {
+    /// Interior levels over the leaves covering the first `next_ordinal`
+    /// descriptors of the new base.
+    levels: Vec<Vec<RowPageDirInteriorEntry>>,
+    next_ordinal: u64,
+    changed: bool,
+}
+
+impl AlignedLeaves {
+    fn push(
+        &mut self,
+        state: &mut MigrateState,
+        blocks_file: &mut File,
+        leaf: RowPageDirInteriorEntry,
+    ) -> Result<(), RelationalRowPagePublicationError> {
+        self.next_ordinal += leaf.subtree_page_count;
+        push_entry_to_levels(
+            blocks_file,
+            state.dir_generation,
+            &mut state.dir_valid_bytes,
+            &mut self.levels,
+            0,
+            leaf,
+            state.interior_fanout as usize,
+        )
+    }
+
+    fn write_gap(
+        &mut self,
+        state: &mut MigrateState,
+        blocks_file: &mut File,
+        gap: &mut Vec<RowPageDirLeafEntry>,
+    ) -> Result<(), RelationalRowPagePublicationError> {
+        if gap.is_empty() {
+            return Ok(());
+        }
+        let entries = std::mem::take(gap);
+        let (lower, upper, pages, rows) = leaf_bounds(&entries);
+        let child = append_block(
+            blocks_file,
+            state.dir_generation,
+            &mut state.dir_valid_bytes,
+            &RowPageDirBlock::Leaf(entries),
+        )?;
+        self.changed = true;
+        self.push(
+            state,
+            blocks_file,
+            RowPageDirInteriorEntry {
+                child,
+                subtree_page_count: pages,
+                subtree_row_count: rows,
+                first_lower_bound: lower,
+                last_upper_bound: upper,
+            },
+        )
+    }
+}
+
+fn check_cancelled(
+    work: Option<&CheckpointWorkContext>,
+) -> Result<(), RelationalRowPagePublicationError> {
+    if let Some(work) = work {
+        work.checkpoint().map_err(super::checkpoint::work_error)?;
+    }
+    Ok(())
+}
+
+/// Streaming merge of the staged subtrees `staged`, in key order, against
+/// the descriptors of `table` in `new_base` up to the key `end` (all of them
+/// when `None`). Every such descriptor ends up under the returned levels.
+fn align_leaves(
+    state: &mut MigrateState,
+    blocks_file: &mut File,
+    new_base: &RelationalRowPageRootReader,
+    table: &RelationalRowPageTableRoot,
+    staged: Vec<RowPageDirInteriorEntry>,
+    end: Option<Vec<u8>>,
+    work: Option<&CheckpointWorkContext>,
+) -> Result<AlignedLeaves, RelationalRowPagePublicationError> {
+    let fanout = state.leaf_fanout as usize;
+    let mut descriptors = DescriptorCursor {
+        base: new_base,
+        table,
+        next: 0,
+        buffered: VecDeque::new(),
+        end,
+    };
+    let mut aligned = AlignedLeaves {
+        levels: Vec::new(),
+        next_ordinal: 0,
+        changed: false,
+    };
+    let mut gap = Vec::new();
+    // Depth-first over the staged tree, earliest keys on top.
+    let mut stack: Vec<_> = staged.into_iter().rev().collect();
+    while let Some(node) = stack.pop() {
+        check_cancelled(work)?;
+        let entries = match read_block_from_file(blocks_file, node.child)? {
+            RowPageDirBlock::Interior(children) => {
+                stack.extend(children.into_iter().rev());
+                continue;
+            }
+            RowPageDirBlock::Leaf(entries) => entries,
+        };
+        while descriptors
+            .peek(fanout)?
+            .is_some_and(|new| new.lower_bound < node.first_lower_bound)
+        {
+            gap.extend(descriptors.buffered.pop_front());
+            if gap.len() == fanout {
+                check_cancelled(work)?;
+                aligned.write_gap(state, blocks_file, &mut gap)?;
+            }
+        }
+        if descriptors.starts_with(&entries)? {
+            aligned.write_gap(state, blocks_file, &mut gap)?;
+            descriptors.buffered.drain(..entries.len());
+            aligned.push(state, blocks_file, node)?;
+        } else {
+            aligned.changed = true;
+        }
+    }
+    while descriptors.peek(fanout)?.is_some() {
+        gap.extend(descriptors.buffered.pop_front());
+        if gap.len() == fanout {
+            check_cancelled(work)?;
+            aligned.write_gap(state, blocks_file, &mut gap)?;
+        }
+    }
+    aligned.write_gap(state, blocks_file, &mut gap)?;
+    Ok(aligned)
+}
+
+/// Rewrites a blocks file that is mostly unreachable blocks. The new file is
+/// built beside the old one and `state.bin` is the only commit point: before it
+/// names the new file the old area is intact, and afterwards `recover_compaction`
+/// finishes the rename. A block that fails verification leaves the area as it
+/// is; rebasing stages that table again.
+fn compact_if_wasteful(
+    migrate_dir: &Path,
+    state: MigrateState,
+    work: Option<&CheckpointWorkContext>,
+) -> Result<MigrateState, RelationalRowPagePublicationError> {
+    let blocks_path = migrate_dir.join(BLOCKS_FILE_NAME);
+    let source = open_and_verify_blocks_file(&blocks_path, &state, false)?;
+    let live = match live_bytes(&source, &state, work) {
+        Ok(live) => live,
+        Err(RelationalRowPagePublicationError::Corrupt(_)) => return Ok(state),
+        Err(error) => return Err(error),
+    };
+    if state.dir_valid_bytes <= live.saturating_mul(2) + DEAD_BLOCK_SLACK_BYTES {
+        return Ok(state);
+    }
+    let next_path = migrate_dir.join(NEXT_BLOCKS_FILE_NAME);
+    let mut target = create_new_regular_nofollow(&next_path)
+        .map_err(durability("create compacted row-dir migration blocks file"))?;
+    // Removes the file on every early return: only this call has written it.
+    let mut cleanup = MigrateTempFile(Some(next_path.clone()));
+    let mut next = state.clone();
+    next.blocks_identity = target
+        .with_native(native_file_identity::of_file)
+        .map_err(durability("read row-dir migration blocks identity"))?
+        .to_bytes();
+    next.dir_valid_bytes = 0;
+    let generation = next.dir_generation;
+    let roots = next.completed_tables.values_mut().flatten();
+    let frontier = next.in_progress_levels.iter_mut().flatten();
+    for block in roots
+        .map(|root| &mut root.root)
+        .chain(frontier.map(|entry| &mut entry.child))
+    {
+        *block = match copy_subtree(
+            &source,
+            &mut target,
+            generation,
+            &mut next.dir_valid_bytes,
+            *block,
+            work,
+        ) {
+            Ok(copied) => copied,
+            Err(RelationalRowPagePublicationError::Corrupt(_)) => return Ok(state),
+            Err(error) => return Err(error),
+        };
+    }
+    target
+        .sync_all()
+        .map_err(durability("sync compacted row-dir migration blocks file"))?;
+    drop(source);
+    drop(target);
+    sync_directory_now(migrate_dir).map_err(durability("sync row-dir migration directory"))?;
+    // From here the file belongs to the state, even if saving it fails midway.
+    cleanup.0 = None;
+    save_state(migrate_dir, &next)?;
+    durable_replace_file(&next_path, &blocks_path).map_err(durability(
+        "install compacted row-dir migration blocks file",
+    ))?;
+    Ok(next)
+}
+
+/// Settles a compaction that stopped before its rename. The new file replaces
+/// the old one if `state.bin` already names it. Otherwise it was never
+/// committed and is moved, unread and unchanged, beside the staging area.
+fn recover_compaction(
+    data_dir: &Path,
+    migrate_dir: &Path,
+) -> Result<(), RelationalRowPagePublicationError> {
+    let next_path = migrate_dir.join(NEXT_BLOCKS_FILE_NAME);
+    match fs::symlink_metadata(&next_path) {
+        Ok(_) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(durability("inspect compacted row-dir blocks file")(error)),
+    }
+    if !dir_has_only_owned_names(migrate_dir)? {
+        return Ok(());
+    }
+    let Some(state) = load_state(migrate_dir) else {
+        return Ok(());
+    };
+    if open_and_verify_blocks_file(&next_path, &state, false).is_ok() {
+        return durable_replace_file(&next_path, &migrate_dir.join(BLOCKS_FILE_NAME)).map_err(
+            durability("install compacted row-dir migration blocks file"),
+        );
+    }
+    let (aside, placeholder) = create_scratch(data_dir, "orphan", create_new_regular_nofollow)
+        .map_err(durability("reserve row-dir migration orphan name"))?;
+    drop(placeholder);
+    durable_replace_file(&next_path, &aside)
+        .map_err(durability("set aside uncommitted row-dir blocks file"))
+}
+
+/// Bytes of the blocks reachable from the staged roots and levels. Only
+/// interior blocks are read: a reference records its child's length.
+fn live_bytes(
+    blocks_file: &File,
+    state: &MigrateState,
+    work: Option<&CheckpointWorkContext>,
+) -> Result<u64, RelationalRowPagePublicationError> {
+    let roots = state
+        .completed_tables
+        .values()
+        .flatten()
+        .map(|root| (root.root, root.height as usize));
+    let frontier = state
+        .in_progress_levels
+        .iter()
+        .enumerate()
+        .flat_map(|(level, entries)| entries.iter().map(move |entry| (entry.child, level + 1)));
+    let mut stack: Vec<_> = roots.chain(frontier).collect();
+    let mut total = 0_u64;
+    while let Some((block, height)) = stack.pop() {
+        check_cancelled(work)?;
+        total += u64::from(block.len);
+        if height > 1
+            && let RowPageDirBlock::Interior(children) = read_block_from_file(blocks_file, block)?
+        {
+            stack.extend(children.iter().map(|entry| (entry.child, height - 1)));
+        }
+    }
+    Ok(total)
+}
+
+/// Copies the subtree under `block` to the end of `target`, children first.
+fn copy_subtree(
+    source: &File,
+    target: &mut File,
+    generation: u64,
+    cursor: &mut u64,
+    block: RowPageDirBlockRef,
+    work: Option<&CheckpointWorkContext>,
+) -> Result<RowPageDirBlockRef, RelationalRowPagePublicationError> {
+    check_cancelled(work)?;
+    let mut content = read_block_from_file(source, block)?;
+    if let RowPageDirBlock::Interior(children) = &mut content {
+        for entry in children {
+            entry.child = copy_subtree(source, target, generation, cursor, entry.child, work)?;
+        }
+    }
+    append_block(target, generation, cursor, &content)
+}
+
+/// Reads a table's descriptors once, in key order, a few leaves ahead.
+struct DescriptorCursor<'a> {
+    base: &'a RelationalRowPageRootReader,
+    table: &'a RelationalRowPageTableRoot,
+    next: u64,
+    buffered: VecDeque<RowPageDirLeafEntry>,
+    end: Option<Vec<u8>>,
+}
+
+impl DescriptorCursor<'_> {
+    fn fill(&mut self, wanted: usize) -> Result<(), RelationalRowPagePublicationError> {
+        while self.buffered.len() < wanted && self.next < self.table.page_count {
+            let stop = self
+                .next
+                .saturating_add(wanted as u64)
+                .min(self.table.page_count);
+            let read = self
+                .base
+                .read_descriptor_range(&self.table.table, self.next, stop)?;
+            self.next = stop;
+            for entry in read.iter().map(descriptor_to_leaf) {
+                if self
+                    .end
+                    .as_ref()
+                    .is_some_and(|end| entry.lower_bound > *end)
+                {
+                    self.next = self.table.page_count;
+                    break;
+                }
+                self.buffered.push_back(entry);
+            }
+        }
+        Ok(())
+    }
+
+    fn peek(
+        &mut self,
+        read_ahead: usize,
+    ) -> Result<Option<&RowPageDirLeafEntry>, RelationalRowPagePublicationError> {
+        self.fill(read_ahead)?;
+        Ok(self.buffered.front())
+    }
+
+    fn starts_with(
+        &mut self,
+        entries: &[RowPageDirLeafEntry],
+    ) -> Result<bool, RelationalRowPagePublicationError> {
+        self.fill(entries.len())?;
+        Ok(self.buffered.len() >= entries.len()
+            && self
+                .buffered
+                .iter()
+                .zip(entries)
+                .all(|(new, old)| new == old))
+    }
 }
 
 fn append_block(
@@ -755,6 +1166,9 @@ fn append_block(
     let (encoded, crc32c, sha256) = encode_block(block)
         .map_err(|error| RelationalRowPagePublicationError::Admission(error.to_string()))?;
     let offset = *offset_cursor;
+    // Positional reads move the cursor on Windows.
+    file.seek(SeekFrom::Start(offset))
+        .map_err(durability("seek row-dir migration blocks file"))?;
     let len = u32::try_from(encoded.len()).map_err(|_| {
         RelationalRowPagePublicationError::Admission(
             "row-page directory block exceeds u32".to_string(),

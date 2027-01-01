@@ -1487,56 +1487,6 @@ impl RelationalRowPageRootReader {
         Ok(out)
     }
 
-    pub(in crate::relational::row_page::publication) fn table_descriptors_equal(
-        &self,
-        table: &str,
-        other: &Self,
-        chunk_size: u64,
-    ) -> Result<bool, RelationalRowPagePublicationError> {
-        let left = self.table_root(table)?;
-        let right = other.table_root(table)?;
-        if left.page_count != right.page_count {
-            return Ok(false);
-        }
-        if left.page_count == 0 {
-            return Ok(true);
-        }
-        let mut left_desc = File::open(self.descriptor_path())
-            .map_err(durability("open row-page descriptor artifact"))?;
-        let mut left_keys =
-            File::open(self.key_path()).map_err(durability("open row-page key artifact"))?;
-        let mut right_desc = File::open(other.descriptor_path())
-            .map_err(durability("open row-page descriptor artifact"))?;
-        let mut right_keys =
-            File::open(other.key_path()).map_err(durability("open row-page key artifact"))?;
-        let step = chunk_size.max(1);
-        let mut ordinal = 0u64;
-        while ordinal < left.page_count {
-            let end = ordinal.saturating_add(step).min(left.page_count);
-            for idx in ordinal..end {
-                let a = self.read_table_page_descriptor_from(
-                    &mut left_desc,
-                    &mut left_keys,
-                    table,
-                    left,
-                    idx,
-                )?;
-                let b = other.read_table_page_descriptor_from(
-                    &mut right_desc,
-                    &mut right_keys,
-                    table,
-                    right,
-                    idx,
-                )?;
-                if a != b {
-                    return Ok(false);
-                }
-            }
-            ordinal = end;
-        }
-        Ok(true)
-    }
-
     fn descriptor_path(&self) -> PathBuf {
         self.directory
             .join(relational_row_page_root_descriptor_file(

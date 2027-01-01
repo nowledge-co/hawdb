@@ -29,6 +29,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 #[path = "tests/chunked_dir.rs"]
 mod chunked_dir;
+#[path = "tests/chunked_dir_resume.rs"]
+mod chunked_dir_resume;
 
 static TEST_SEQUENCE: AtomicU64 = AtomicU64::new(0);
 
