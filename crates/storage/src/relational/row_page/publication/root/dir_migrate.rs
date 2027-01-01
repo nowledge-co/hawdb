@@ -43,6 +43,7 @@ use hawdb_storage_codec::row_page_dir::{
 use std::collections::{BTreeMap, VecDeque};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 /// Private scratch directory inside a branch data directory holding resumable
 /// background directory migration state.
@@ -51,7 +52,6 @@ pub const ROW_DIR_MIGRATE_DIR: &str = ".row-dir-migrate";
 pub const DEFAULT_MIGRATE_LEAVES_PER_STEP: usize = 4;
 
 const STATE_FILE_NAME: &str = "state.bin";
-const STATE_TMP_NAME: &str = "state.tmp";
 const BLOCKS_FILE_NAME: &str = "blocks.dir";
 const STATE_HEADER_PREFIX: &[u8; 8] = b"SKRPDMG1";
 const STATE_SCHEMA_REV: u16 = 2;
@@ -60,6 +60,9 @@ const BLOCK_REF_BYTES: usize = 8 + 8 + 4 + 4 + SHA256_BYTES;
 const MAX_STATE_BYTES: u64 = 16 * 1024 * 1024;
 const COPY_BUF_BYTES: usize = 64 * 1024;
 const OWNED_STAGING_NAMES: [&str; 2] = [STATE_FILE_NAME, BLOCKS_FILE_NAME];
+/// Bounds the search for an unused scratch name past crash leftovers.
+const MAX_SCRATCH_NAME_ATTEMPTS: u32 = 1024;
+static SCRATCH_SEQUENCE: AtomicU64 = AtomicU64::new(0);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RowPageDirMigrateStep {
@@ -150,6 +153,9 @@ impl RowPageDirMigrator {
         if !ensure_real_directory(&dir)? {
             return Ok(());
         }
+        if remove_if_empty(data_dir, &dir)? {
+            return Ok(());
+        }
         if !dir_has_only_owned_names(&dir)? {
             return Err(RelationalRowPagePublicationError::Admission(
                 "row-dir migration directory contains unexpected entries; preserving".to_string(),
@@ -202,35 +208,15 @@ impl RowPageDirMigrator {
         };
         let migrate_dir = data_dir.join(ROW_DIR_MIGRATE_DIR);
         let blocks_path = migrate_dir.join(BLOCKS_FILE_NAME);
+        reclaim_interrupted_discard(data_dir, &migrate_dir)?;
         if !ensure_real_directory(&migrate_dir)? {
-            fs::create_dir(&migrate_dir)
-                .map_err(durability("create row-dir migration directory"))?;
-            let blocks_file = create_new_regular_nofollow(&blocks_path)
-                .map_err(durability("create row-dir migration blocks file"))?;
-            let blocks_meta = blocks_file
-                .metadata()
-                .map_err(durability("inspect row-dir migration blocks file"))?;
-            if !is_unaliased_regular_file(&blocks_meta) {
-                return Err(RelationalRowPagePublicationError::Admission(
-                    "newly created row-dir migration blocks file is invalid".to_string(),
-                ));
-            }
-            let blocks_identity = blocks_file
-                .with_native(native_file_identity::of_file)
-                .map_err(durability("read row-dir migration blocks identity"))?
-                .to_bytes();
-            let state = MigrateState::new(
+            let (state, blocks_file) = create_staging(
+                data_dir,
+                &migrate_dir,
                 base.manifest(),
                 leaf_fanout,
                 interior_fanout,
-                blocks_identity,
-            );
-            blocks_file
-                .sync_all()
-                .map_err(durability("sync row-dir migration blocks file"))?;
-            save_state(&migrate_dir, &state)?;
-            sync_directory(&migrate_dir).map_err(durability("sync row-dir migration directory"))?;
-            sync_directory(data_dir).map_err(durability("sync data dir after migrate create"))?;
+            )?;
             return Ok(Some(Self {
                 migrate_dir,
                 state,
@@ -549,6 +535,103 @@ impl RowPageDirMigrator {
         }
         Ok(Some(state.to_prebuilt()))
     }
+}
+
+/// Creates a new scratch entry directly under `data_dir`. Leftovers from an
+/// interrupted process are never adopted, truncated, or removed; the next
+/// unused name is taken instead.
+fn create_scratch<T>(
+    data_dir: &Path,
+    kind: &str,
+    create: impl Fn(&Path) -> std::io::Result<T>,
+) -> std::io::Result<(PathBuf, T)> {
+    let mut attempts = 0;
+    loop {
+        let sequence = SCRATCH_SEQUENCE.fetch_add(1, Ordering::Relaxed);
+        let path = data_dir.join(format!(
+            "{ROW_DIR_MIGRATE_DIR}-{kind}-{}-{sequence}.tmp",
+            std::process::id()
+        ));
+        attempts += 1;
+        match create(&path) {
+            Ok(value) => return Ok((path, value)),
+            Err(error)
+                if error.kind() == std::io::ErrorKind::AlreadyExists
+                    && attempts < MAX_SCRATCH_NAME_ATTEMPTS => {}
+            Err(error) => return Err(error),
+        }
+    }
+}
+
+/// Builds the staging directory under a scratch name and renames it into place,
+/// so an interrupted creation never leaves a partial `.row-dir-migrate/`.
+fn create_staging(
+    data_dir: &Path,
+    migrate_dir: &Path,
+    base: &RelationalRowPageRootManifest,
+    leaf_fanout: usize,
+    interior_fanout: usize,
+) -> Result<(MigrateState, File), RelationalRowPagePublicationError> {
+    let (init_dir, ()) = create_scratch(data_dir, "init", |path| fs::create_dir(path))
+        .map_err(durability("create row-dir migration directory"))?;
+    let blocks_file = create_new_regular_nofollow(&init_dir.join(BLOCKS_FILE_NAME))
+        .map_err(durability("create row-dir migration blocks file"))?;
+    let blocks_meta = blocks_file
+        .metadata()
+        .map_err(durability("inspect row-dir migration blocks file"))?;
+    if !is_unaliased_regular_file(&blocks_meta) {
+        return Err(RelationalRowPagePublicationError::Admission(
+            "newly created row-dir migration blocks file is invalid".to_string(),
+        ));
+    }
+    let blocks_identity = blocks_file
+        .with_native(native_file_identity::of_file)
+        .map_err(durability("read row-dir migration blocks identity"))?
+        .to_bytes();
+    let state = MigrateState::new(base, leaf_fanout, interior_fanout, blocks_identity);
+    blocks_file
+        .sync_all()
+        .map_err(durability("sync row-dir migration blocks file"))?;
+    // Windows cannot rename a directory while a file inside it is open.
+    drop(blocks_file);
+    save_state(&init_dir, &state)?;
+    sync_directory(&init_dir).map_err(durability("sync row-dir migration directory"))?;
+    fs::rename(&init_dir, migrate_dir)
+        .map_err(durability("install row-dir migration directory"))?;
+    sync_directory(data_dir).map_err(durability("sync data dir after migrate create"))?;
+    let blocks_file =
+        open_and_verify_blocks_file(&migrate_dir.join(BLOCKS_FILE_NAME), &state, true)?;
+    Ok((state, blocks_file))
+}
+
+/// Removes an empty staging directory. Nothing can be lost by doing so.
+fn remove_if_empty(data_dir: &Path, dir: &Path) -> Result<bool, RelationalRowPagePublicationError> {
+    let mut entries = fs::read_dir(dir).map_err(durability("read row-dir migration directory"))?;
+    if entries.next().is_some() {
+        return Ok(false);
+    }
+    fs::remove_dir(dir).map_err(durability("remove row-dir migration directory"))?;
+    sync_directory(data_dir).map_err(durability("sync data dir after migrate cleanup"))?;
+    Ok(true)
+}
+
+/// Finishes a discard that stopped part-way, leaving either an empty directory
+/// or a valid owned state with its blocks file already removed.
+fn reclaim_interrupted_discard(
+    data_dir: &Path,
+    dir: &Path,
+) -> Result<(), RelationalRowPagePublicationError> {
+    if !ensure_real_directory(dir)? || remove_if_empty(data_dir, dir)? {
+        return Ok(());
+    }
+    let blocks_missing = matches!(
+        fs::symlink_metadata(dir.join(BLOCKS_FILE_NAME)),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound
+    );
+    if blocks_missing && dir_has_only_owned_names(dir)? && load_state(dir).is_some() {
+        RowPageDirMigrator::discard(data_dir)?;
+    }
+    Ok(())
 }
 
 struct MigrateTempFile(Option<PathBuf>);
@@ -951,9 +1034,15 @@ fn save_state(
     state: &MigrateState,
 ) -> Result<(), RelationalRowPagePublicationError> {
     let encoded = encode_state(state)?;
-    let tmp_path = migrate_dir.join(STATE_TMP_NAME);
     let final_path = migrate_dir.join(STATE_FILE_NAME);
-    let mut file = create_new_regular_nofollow(&tmp_path)
+    // The temporary lives beside the staging directory, on the same filesystem,
+    // so a crash before the rename cannot add an unowned entry to it.
+    let data_dir = migrate_dir.parent().ok_or_else(|| {
+        RelationalRowPagePublicationError::Admission(
+            "row-dir migration directory has no parent".to_string(),
+        )
+    })?;
+    let (tmp_path, mut file) = create_scratch(data_dir, "state", create_new_regular_nofollow)
         .map_err(durability("create row-dir migration state temp"))?;
     let mut cleanup = MigrateTempFile(Some(tmp_path.clone()));
     file.write_all(&encoded)
@@ -974,7 +1063,9 @@ fn save_state(
     durable_replace_file(&tmp_path, &final_path)
         .map_err(durability("replace row-dir migration state"))?;
     cleanup.0 = None;
-    Ok(())
+    // The replace only syncs the destination directory; also persist the
+    // removal from the source directory.
+    sync_directory(data_dir).map_err(durability("sync data dir after migrate state"))
 }
 
 fn load_state(migrate_dir: &Path) -> Option<MigrateState> {

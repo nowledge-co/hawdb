@@ -1263,8 +1263,8 @@ fn chunked_dir_migrator_preserves_unowned_replaced_linked_and_sibling_files() {
         .unwrap();
     let state_tmp_path = migrate_dir.join("state.tmp");
     fs::write(&state_tmp_path, b"preexisting-state-tmp-sentinel").unwrap();
-    // Live paused migrator's save_state must refuse create_new without truncating.
-    assert!(m_tmp.step(&base, 1, None, &|| false).is_err());
+    // A live migrator never writes that name, so it progresses and leaves it alone.
+    m_tmp.step(&base, 1, None, &|| false).unwrap();
     assert_eq!(
         fs::read(&state_tmp_path).unwrap(),
         b"preexisting-state-tmp-sentinel"
@@ -1425,5 +1425,88 @@ fn bench_row_page_dir_migration_transition() {
         fg_us[(fg_us.len() * 99) / 100],
         fg_us.last().unwrap(),
     );
+    fs::remove_dir_all(directory).unwrap();
+}
+
+#[test]
+fn chunked_dir_migrator_completes_after_interrupted_staging_steps() {
+    use super::super::{RowPageDirMigrateStep, RowPageDirMigrator, ROW_DIR_MIGRATE_DIR};
+
+    let directory = unique_test_dir("migrator-interrupted");
+    let config = RelationalRowPagePublicationConfig::default();
+    let ids: Vec<u64> = (1..=20).collect();
+    RelationalRowPagePublisher::new(config)
+        .publish(
+            &directory,
+            1,
+            10,
+            None,
+            vec![multi_page_delta("alpha", 1, 10, &ids)],
+        )
+        .unwrap();
+    let base = RelationalRowPageRootReader::open_generation(&directory, 1, config).unwrap();
+    let migrate_dir = directory.join(ROW_DIR_MIGRATE_DIR);
+    let open = || {
+        RowPageDirMigrator::open_or_create(&directory, &base, config, 2, 2)
+            .unwrap()
+            .unwrap()
+    };
+
+    // 1. Creation stopped before the directory was installed.
+    let init_leftover = directory.join(format!(
+        "{ROW_DIR_MIGRATE_DIR}-init-{}-0.tmp",
+        std::process::id()
+    ));
+    fs::create_dir(&init_leftover).unwrap();
+    fs::write(init_leftover.join("blocks.dir"), b"partial-init").unwrap();
+    let mut migrator = open();
+    migrator.step(&base, 1, None, &|| false).unwrap();
+    let checkpointed = migrator.dir_valid_bytes();
+    drop(migrator);
+
+    // 2. Progress save stopped after syncing the temporary and before the
+    // rename. Leftovers occupy upcoming names and must be neither adopted nor
+    // removed.
+    let leftovers: Vec<_> = (0..256)
+        .map(|sequence| {
+            directory.join(format!(
+                "{ROW_DIR_MIGRATE_DIR}-state-{}-{sequence}.tmp",
+                std::process::id()
+            ))
+        })
+        .collect();
+    for path in &leftovers {
+        fs::write(path, b"leftover-state").unwrap();
+    }
+    let mut migrator = open();
+    assert_eq!(migrator.dir_valid_bytes(), checkpointed);
+    while migrator.step(&base, 1, None, &|| false).unwrap() != RowPageDirMigrateStep::Ready {}
+    drop(migrator);
+    assert!(RowPageDirMigrator::is_ready_for_base(
+        &directory,
+        base.manifest()
+    ));
+    for path in &leftovers {
+        assert_eq!(fs::read(path).unwrap(), b"leftover-state");
+    }
+    assert_eq!(
+        fs::read(init_leftover.join("blocks.dir")).unwrap(),
+        b"partial-init"
+    );
+
+    // 3. Discard stopped after removing blocks.dir.
+    fs::remove_file(migrate_dir.join("blocks.dir")).unwrap();
+    drop(open());
+    assert!(migrate_dir.join("blocks.dir").exists());
+
+    // 4. Discard stopped after removing both files.
+    fs::remove_file(migrate_dir.join("blocks.dir")).unwrap();
+    fs::remove_file(migrate_dir.join("state.bin")).unwrap();
+    drop(open());
+    assert!(migrate_dir.join("state.bin").exists());
+    fs::remove_file(migrate_dir.join("blocks.dir")).unwrap();
+    fs::remove_file(migrate_dir.join("state.bin")).unwrap();
+    RowPageDirMigrator::discard(&directory).unwrap();
+    assert!(!migrate_dir.exists());
     fs::remove_dir_all(directory).unwrap();
 }

@@ -398,6 +398,9 @@ fn external_merge_sort_under_tiny_memory_budget_matches_presorted_digest() {
         (0..1500).filter(|i| i % 17 == 3).count() as i64
     );
 
+    // Opening a legacy row-page store starts background migration; close
+    // before removing the directory it writes into.
+    drop(db);
     std::fs::remove_dir_all(&dir_unsorted).unwrap();
     std::fs::remove_dir_all(&dir_sorted).unwrap();
 }
@@ -1272,6 +1275,9 @@ fn multi_pass_bounded_fan_in_external_merge_sort_handles_many_spill_runs() {
         ),
         100
     );
+    // Opening a legacy row-page store starts background migration; close
+    // before removing the directory it writes into.
+    drop(db);
     std::fs::remove_dir_all(&dir).unwrap();
 }
 
@@ -1556,6 +1562,9 @@ fn graph_unique_constraints_spill_and_detect_duplicates_across_runs_for_nodes_an
             sql_scalar_i64(db.query("MATCH ()-[r:TAGGED]->() RETURN count(r)").unwrap()),
             300
         );
+        // Opening a legacy row-page store starts background migration; close
+        // before removing the directory it writes into.
+        drop(db);
         std::fs::remove_dir_all(&dir).unwrap();
     }
 }
