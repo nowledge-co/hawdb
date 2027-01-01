@@ -1112,3 +1112,83 @@ fn merge_resolves_parallel_reference_edges_and_matches_the_right_one() {
     assert_eq!(count(&mut db), Value::Int(52));
     assert_eq!(id_of(&mut db, 37), expected);
 }
+
+#[test]
+fn recovered_sql_rows_stay_pinned_across_update_and_checkpoint() {
+    use hawdb_storage::config::RelationalIndexMode;
+    for (mode, index_mode) in [
+        (
+            StorageResidencyMode::Materialized,
+            RelationalIndexMode::Materialized,
+        ),
+        (
+            StorageResidencyMode::OutOfCore,
+            RelationalIndexMode::Materialized,
+        ),
+        (
+            StorageResidencyMode::OutOfCore,
+            RelationalIndexMode::Authoritative,
+        ),
+    ] {
+        let path = unique_test_dir("recovered_sql_rows");
+        let open = |residency| {
+            Database::open_with_config(
+                &path,
+                DatabaseConfig {
+                    storage_residency_mode: residency,
+                    relational_index_mode: index_mode,
+                    ..DatabaseConfig::default()
+                },
+            )
+            .unwrap()
+        };
+        let mut db = open(mode);
+        db.apply_schema_migration_registry(&crate::SchemaMigrationRegistry::new(
+            "test.recovered_events",
+            [crate::SchemaMigration::new(
+                1,
+                "events_v1",
+                ["CREATE TABLE events (id BIGINT PRIMARY KEY, body TEXT)"],
+            )],
+        ))
+        .unwrap();
+        db.checkpoint().unwrap();
+        db.query_sql("INSERT INTO events VALUES (1, 'before'), (2, NULL)")
+            .unwrap();
+        drop(db);
+        let mut db = open(mode);
+        let reader = db.begin_read_transaction().unwrap();
+        let uses_resident_rows = |index_mode| {
+            matches!(
+                crate::api::relational_sql_row_mode(
+                    index_mode,
+                    &reader.store,
+                    reader.store.relational_state(),
+                ),
+                hawdb_relational::row_runtime::RelationalRowReadMode::CanonicalMemory
+            )
+        };
+        assert_eq!(
+            uses_resident_rows(index_mode),
+            index_mode == RelationalIndexMode::Materialized
+        );
+        assert!(!uses_resident_rows(RelationalIndexMode::Authoritative));
+        assert!(!uses_resident_rows(RelationalIndexMode::DemandPaged));
+        let sql = "SELECT body FROM events WHERE id >= 1 ORDER BY id";
+        let rows = reader.query_sql(sql).unwrap().rows;
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0]["body"], Value::String("before".into()));
+        assert_eq!(rows[1]["body"], Value::Null);
+        db.query_sql("UPDATE events SET body = 'after' WHERE id = 1")
+            .unwrap();
+        db.checkpoint().unwrap();
+        assert_eq!(reader.query_sql(sql).unwrap().rows, rows);
+        assert_eq!(
+            db.query_sql(sql).unwrap().rows[0]["body"],
+            Value::String("after".into())
+        );
+        drop(reader);
+        drop(db);
+        std::fs::remove_dir_all(path).unwrap();
+    }
+}

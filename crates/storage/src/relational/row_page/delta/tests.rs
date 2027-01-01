@@ -831,7 +831,12 @@ fn published_run_seeks_reuse_validation_and_check_adjacent_entries() {
                     .map(|id| RelationalRowChange {
                         table: "documents".into(),
                         primary_key: key(id),
-                        row: (id != 32).then(|| row(id, "payload")),
+                        row: match id {
+                            2 => Some(row(id, &"x".repeat(8100))),
+                            3 => Some(row(id, &"y".repeat(9000))),
+                            32 => None,
+                            _ => Some(row(id, "payload")),
+                        },
                     })
                     .collect(),
                 encoded_bytes: 0,

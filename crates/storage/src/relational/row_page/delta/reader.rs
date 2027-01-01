@@ -1135,7 +1135,54 @@ struct EncodedRowDeltaRunEntry {
     _memory: crate::background::CheckpointAllocationOwner,
 }
 
+// Descriptor and payload streams advance independently. Keep scratch local
+// to one scan, never sharing unverified bytes across snapshots or lookups.
+#[derive(Default)]
+struct RunWindow {
+    start: u64,
+    bytes: Vec<u8>,
+}
+
+impl RunWindow {
+    fn read(
+        &mut self,
+        file: &File,
+        mut offset: u64,
+        mut dst: &mut [u8],
+        end: u64,
+    ) -> std::io::Result<()> {
+        const BLOCK: usize = 8192;
+        if dst.len() >= BLOCK {
+            return read_exact_at(file, dst, offset);
+        }
+        while !dst.is_empty() {
+            let index = offset.wrapping_sub(self.start);
+            if index >= self.bytes.len() as u64 {
+                if offset >= end {
+                    return Err(std::io::ErrorKind::UnexpectedEof.into());
+                }
+                let len = (end - offset).min(BLOCK as u64) as usize;
+                self.bytes.resize(len, 0);
+                if let Err(error) = read_exact_at(file, &mut self.bytes, offset) {
+                    self.bytes.clear();
+                    return Err(error);
+                }
+                self.start = offset;
+                continue;
+            }
+            let src = &self.bytes[index as usize..];
+            let take = src.len().min(dst.len());
+            dst[..take].copy_from_slice(&src[..take]);
+            dst = &mut dst[take..];
+            offset += take as u64;
+        }
+        Ok(())
+    }
+}
+
 struct RowDeltaRunCursor<'a> {
+    descriptors: RunWindow,
+    payload: RunWindow,
     context: RowDeltaRunContext<'a>,
     run: &'a RowDeltaRunDescriptor,
     file: RowDeltaRunFileSource,
@@ -1219,6 +1266,8 @@ impl<'a> RowDeltaRunCursor<'a> {
             context,
             run,
             file,
+            descriptors: RunWindow::default(),
+            payload: RunWindow::default(),
             payload_start: 0,
             entry_ordinal: 0,
             expected_payload_offset: 0,
@@ -1370,8 +1419,16 @@ impl<'a> RowDeltaRunCursor<'a> {
         file: &File,
     ) -> Result<EncodedRowDeltaRunEntry, RelationalRowDeltaError> {
         let mut descriptor = [0u8; codec::ENTRY_DESCRIPTOR_BYTES];
-        read_exact_at(file, &mut descriptor, descriptor_offset(entry_ordinal)?)
-            .map_err(durability("read row delta entry descriptor"))?;
+        // Governed checkpoint work retains its admitted allocation path.
+        let buffer = sequential && work.is_none() && self.run.entry_count >= 32;
+        let offset = descriptor_offset(entry_ordinal)?;
+        if buffer {
+            self.descriptors
+                .read(file, offset, &mut descriptor, self.payload_start)
+        } else {
+            read_exact_at(file, &mut descriptor, offset)
+        }
+        .map_err(durability("read row delta entry descriptor"))?;
         let decoded = codec::decode_entry_descriptor(&descriptor)?;
         if decoded.table_ordinal as usize >= self.context.tables.len()
             || decoded.last_modified_epoch <= self.context.base.source_commit_epoch
@@ -1433,10 +1490,16 @@ impl<'a> RowDeltaRunCursor<'a> {
             .ok_or_else(|| {
                 RelationalRowDeltaError::Corrupt("row delta row offset overflow".to_string())
             })?;
-        read_exact_at(file, &mut encoded_key, key_offset)
+        let mut read_payload = |bytes: &mut [u8], offset| {
+            if buffer {
+                self.payload.read(file, offset, bytes, self.run.encoded_len)
+            } else {
+                read_exact_at(file, bytes, offset)
+            }
+        };
+        read_payload(&mut encoded_key, key_offset)
             .map_err(durability("read row delta primary key"))?;
-        read_exact_at(file, &mut encoded_row, row_offset)
-            .map_err(durability("read row delta row"))?;
+        read_payload(&mut encoded_row, row_offset).map_err(durability("read row delta row"))?;
         if sequential {
             self.expected_payload_offset = decoded
                 .row_offset

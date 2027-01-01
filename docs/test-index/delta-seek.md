@@ -8,3 +8,11 @@ Check a published run with gaps and a deletion. Require a single full validation
 
 No external fixture, new CI lane, or timeout change. The separate manual
 OLTP workload is documented in [the laboratory README](../../tools/oltp/README.md).
+
+Cold validation also covers payloads spanning the scan window and a larger
+direct read. The native HawDB unit suite checks pinned SQL rows after WAL
+recovery in both materialized and out-of-core modes across update and checkpoint.
+
+Owner: `src/api/tests/read_transactions.rs`
+Lane: Existing native hawdb unit suite.
+Replay: `cargo test --locked -p hawdb --lib recovered_sql_rows_stay_pinned`

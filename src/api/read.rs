@@ -1322,7 +1322,11 @@ where
                     tables: projection.binding.tables(),
                 }
             }
-            None => hawdb_relational::row_runtime::RelationalRowReadMode::<S>::Store(&self.store),
+            None => relational_sql_row_mode(
+                self.config.relational_index_mode,
+                &self.store,
+                self.store.relational_state(),
+            ),
         };
         let query_result = crate::relational_sql::execute_prepared_relational_query_with_resources(
             prepared,

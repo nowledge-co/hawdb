@@ -936,8 +936,10 @@ impl Database {
                                         branch_runtime.store.relational_index_mode(),
                                         &branch_runtime.store,
                                     ),
-                                    crate::relational_sql::RelationalRowReadMode::Store(
+                                    super::relational_sql_row_mode(
+                                        branch_runtime.store.relational_index_mode(),
                                         &branch_runtime.store,
+                                        branch_runtime.store.relational_state(),
                                     ),
                                 )
                             },
