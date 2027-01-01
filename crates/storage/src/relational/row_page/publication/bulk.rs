@@ -21,16 +21,12 @@
 
 use super::{
     durability, manifest, relational_row_page_artifact_file, relational_row_page_dir_blocks_file,
-    relational_row_page_manifest_generation_file, root, RelationalRowPageArtifactMetadata,
+    relational_row_page_manifest_generation_file, relational_row_page_root_descriptor_file,
+    relational_row_page_root_key_file, root, RelationalRowPageArtifactMetadata,
     RelationalRowPageGenerationArtifacts, RelationalRowPagePhysicalGeneration,
     RelationalRowPagePublicationConfig, RelationalRowPagePublicationError,
     RelationalRowPagePublicationReport, RelationalRowPageRootDescriptor,
-    RelationalRowPageRootManifest,
-};
-#[cfg(any(test, feature = "test-support"))]
-use super::{
-    relational_row_page_root_descriptor_file, relational_row_page_root_key_file,
-    RelationalRowPageTableRoot,
+    RelationalRowPageRootManifest, RelationalRowPageTableRoot,
 };
 use crate::file_io::SourceDirectory;
 use crate::native_file_identity::NativeIdentity;
@@ -40,18 +36,13 @@ use crate::physical_bulk_import::{
 use crate::relational::{
     ImmutableRelationalRowPage, RelationalOverflowRootReader, RelationalTableSchema,
 };
-use hawdb_integrity::{integrity_digest, Sha256Digest};
-#[cfg(any(test, feature = "test-support"))]
-use hawdb_integrity::{IntegrityHasher, SHA256_BYTES};
+use hawdb_integrity::{integrity_digest, IntegrityHasher, Sha256Digest, SHA256_BYTES};
 use std::collections::BTreeMap;
-#[cfg(any(test, feature = "test-support"))]
-use std::io::BufWriter;
-use std::io::Write;
+use std::io::{BufWriter, Write};
 use std::num::{NonZeroU32, NonZeroU64};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-#[cfg(any(test, feature = "test-support"))]
 const STREAMING_IO_BUFFER_BYTES: usize = 256 * 1024;
 
 pub(crate) struct BulkTableRootInput {
@@ -76,19 +67,12 @@ pub(crate) struct StreamingRowPageBulkWriter {
     dir_blocks_name: String,
     dir_blocks_tmp_name: String,
     dir_blocks_tmp_id: Option<NativeIdentity>,
-    #[cfg(any(test, feature = "test-support"))]
     legacy_flat_row_directory: bool,
-    #[cfg(any(test, feature = "test-support"))]
     descriptor_name: String,
-    #[cfg(any(test, feature = "test-support"))]
     descriptor_tmp_name: String,
-    #[cfg(any(test, feature = "test-support"))]
     descriptor_tmp_id: Option<NativeIdentity>,
-    #[cfg(any(test, feature = "test-support"))]
     key_name: String,
-    #[cfg(any(test, feature = "test-support"))]
     key_tmp_name: String,
-    #[cfg(any(test, feature = "test-support"))]
     key_tmp_id: Option<NativeIdentity>,
     manifest_name: String,
     manifest_tmp_name: String,
@@ -114,16 +98,12 @@ impl StreamingRowPageBulkWriter {
         }
         let page_name = relational_row_page_artifact_file(generation);
         let dir_blocks_name = relational_row_page_dir_blocks_file(generation);
-        #[cfg(any(test, feature = "test-support"))]
         let descriptor_name = relational_row_page_root_descriptor_file(generation);
-        #[cfg(any(test, feature = "test-support"))]
         let key_name = relational_row_page_root_key_file(generation);
         let manifest_name = relational_row_page_manifest_generation_file(generation);
         let page_tmp_name = with_tmp_extension(&page_name);
         let dir_blocks_tmp_name = with_tmp_extension(&dir_blocks_name);
-        #[cfg(any(test, feature = "test-support"))]
         let descriptor_tmp_name = with_tmp_extension(&descriptor_name);
-        #[cfg(any(test, feature = "test-support"))]
         let key_tmp_name = with_tmp_extension(&key_name);
         let manifest_tmp_name = with_tmp_extension(&manifest_name);
 
@@ -150,19 +130,12 @@ impl StreamingRowPageBulkWriter {
             dir_blocks_name,
             dir_blocks_tmp_name,
             dir_blocks_tmp_id: None,
-            #[cfg(any(test, feature = "test-support"))]
             legacy_flat_row_directory: false,
-            #[cfg(any(test, feature = "test-support"))]
             descriptor_name,
-            #[cfg(any(test, feature = "test-support"))]
             descriptor_tmp_name,
-            #[cfg(any(test, feature = "test-support"))]
             descriptor_tmp_id: None,
-            #[cfg(any(test, feature = "test-support"))]
             key_name,
-            #[cfg(any(test, feature = "test-support"))]
             key_tmp_name,
-            #[cfg(any(test, feature = "test-support"))]
             key_tmp_id: None,
             manifest_name,
             manifest_tmp_name,
@@ -174,7 +147,6 @@ impl StreamingRowPageBulkWriter {
         })
     }
 
-    #[cfg(any(test, feature = "test-support"))]
     pub(crate) fn set_legacy_flat_row_directory(&mut self, enabled: bool) {
         self.legacy_flat_row_directory = enabled;
     }
@@ -235,7 +207,6 @@ impl StreamingRowPageBulkWriter {
         })?;
         let (page_artifact, written_pages) = page_writer.finish()?;
 
-        #[cfg(any(test, feature = "test-support"))]
         if self.legacy_flat_row_directory {
             return self.finish_legacy_flat(tables, overflow_root, page_artifact, written_pages);
         }
@@ -393,7 +364,6 @@ impl StreamingRowPageBulkWriter {
         })
     }
 
-    #[cfg(any(test, feature = "test-support"))]
     fn finish_legacy_flat(
         mut self,
         tables: BTreeMap<String, BulkTableRootInput>,
@@ -741,7 +711,6 @@ impl Drop for StreamingRowPageBulkWriter {
                     id,
                 );
             }
-            #[cfg(any(test, feature = "test-support"))]
             if let Some(id) = self.descriptor_tmp_id.take() {
                 let _ = remove_verified_child_at(
                     &self.captured_dir,
@@ -750,7 +719,6 @@ impl Drop for StreamingRowPageBulkWriter {
                     id,
                 );
             }
-            #[cfg(any(test, feature = "test-support"))]
             if let Some(id) = self.key_tmp_id.take() {
                 let _ = remove_verified_child_at(
                     &self.captured_dir,

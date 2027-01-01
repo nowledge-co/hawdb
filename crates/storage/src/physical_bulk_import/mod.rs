@@ -894,7 +894,6 @@ pub struct PhysicalBulkImportSession {
     catalog: Catalog,
     options: PhysicalBulkImportOptions,
     database_identity: Uuid,
-    #[cfg(any(test, feature = "test-support"))]
     legacy_flat_row_directory: bool,
 }
 
@@ -915,14 +914,15 @@ impl PhysicalBulkImportSession {
             catalog,
             options,
             database_identity,
-            #[cfg(any(test, feature = "test-support"))]
             legacy_flat_row_directory: false,
         })
     }
 
-    /// Test-only switch to publish a legacy flat row-page directory instead of
-    /// `SKRPGM06` so auto-migration tests can still construct legacy fixtures.
-    #[cfg(any(test, feature = "test-support"))]
+    /// Internal test-fixture switch to publish a legacy flat row-page directory
+    /// instead of `SKRPGM06` so auto-migration tests in downstream crates can
+    /// build legacy fixtures even without enabling `test-support` on
+    /// `hawdb-storage`.
+    #[doc(hidden)]
     pub fn with_legacy_flat_row_directory_for_test(mut self) -> Self {
         self.legacy_flat_row_directory = true;
         self
@@ -950,13 +950,11 @@ impl PhysicalBulkImportSession {
         GraphBulkWriter,
         PhysicalBulkImportSealer,
     )> {
-        #[cfg_attr(not(any(test, feature = "test-support")), allow(unused_mut))]
         let mut relational = RelationalBulkWriter::create(
             Arc::clone(&self.stage),
             &self.relational_schemas,
             &self.options,
         )?;
-        #[cfg(any(test, feature = "test-support"))]
         if self.legacy_flat_row_directory {
             relational.set_legacy_flat_row_directory(true);
         }
