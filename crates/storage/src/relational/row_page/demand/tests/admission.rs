@@ -333,10 +333,15 @@ fn malformed_selected_value_retains_admission_without_successful_decode_or_emiss
                     RelationalRowPageError::Corrupt("row cursor lost an admitted row".to_string())
                 })
             })?;
-            emit_base_row(&mut context, row, None, &mut |_, _| {
-                callbacks += 1;
-                true
-            })
+            emit_base_row(
+                &mut context,
+                row,
+                None,
+                &mut lending_rows(|_, _| {
+                    callbacks += 1;
+                    true
+                }),
+            )
         })()
         .unwrap_err();
         assert!(
