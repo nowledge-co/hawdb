@@ -41,6 +41,114 @@ use hawdb_storage::{
 use std::collections::BTreeMap;
 
 #[test]
+fn unchanged_wal_reuses_verified_row_delta_generation() {
+    let replay = WalReplayConfig::default();
+    let path = seed_row_root_with_wal_insert("exact-reopen", replay);
+    let open = || {
+        GraphStore::open_with_durability_and_replay_config(
+            &path,
+            &mut Catalog::default(),
+            DurabilityPolicy::default(),
+            replay,
+        )
+        .unwrap()
+    };
+    let first = open();
+    let generation = first
+        .relational_row_delta_recovery_report()
+        .unwrap()
+        .generation;
+    drop(first);
+    let second = open();
+    assert!(second.relational_row_delta_recovery_report().is_none());
+    let view = second.relational_row_pages.read_view.as_ref().unwrap();
+    assert_eq!(
+        view.recovery_delta().unwrap().manifest().generation(),
+        generation
+    );
+    assert!(
+        matches!(view.overlay_value("documents",&key(2)).unwrap(),Some(hawdb_storage::relational::RelationalRowPageRecoveredValue::Present(value)) if value==row(2,"two"))
+    );
+    drop(second);
+    let run = path.join(crate::relational::relational_row_delta_run_file(
+        generation.base_generation,
+        generation.delta_generation,
+        0,
+    ));
+    let mut damaged = std::fs::read(&run).unwrap();
+    *damaged.last_mut().unwrap() ^= 1;
+    std::fs::write(&run, &damaged).unwrap();
+    let reopened = GraphStore::open_with_durability_and_replay_config(
+        &path,
+        &mut Catalog::default(),
+        DurabilityPolicy::default(),
+        replay,
+    );
+    match reopened {
+        Err(error) => assert!(error.to_string().contains("row")),
+        Ok(store) => {
+            assert!(matches!(
+                store.relational_row_page_recovery_status(),
+                RelationalRowPageRecoveryStatus::Unavailable { .. }
+            ));
+            assert!(store.open_relational_row_snapshot_reader().is_err());
+        }
+    }
+    assert_eq!(std::fs::read(&run).unwrap(), damaged);
+    std::fs::remove_dir_all(path).unwrap();
+}
+
+#[test]
+fn changed_wal_never_reuses_previous_row_delta() {
+    let replay = WalReplayConfig::default();
+    let path = seed_row_root_with_wal_insert("advanced-reopen", replay);
+    let mut catalog = Catalog::default();
+    let mut first = GraphStore::open_with_durability_and_replay_config(
+        &path,
+        &mut catalog,
+        DurabilityPolicy::default(),
+        replay,
+    )
+    .unwrap();
+    let old = first
+        .relational_row_delta_recovery_report()
+        .unwrap()
+        .generation;
+    first
+        .commit_relational_transaction(
+            &mut catalog,
+            RelationalTransaction {
+                writes: vec![RelationalWrite::Insert {
+                    table: "documents".into(),
+                    rows: vec![row(3, "three")],
+                    mode: RelationalInsertMode::Error,
+                }],
+            },
+        )
+        .unwrap();
+    drop(first);
+    let second = GraphStore::open_with_durability_and_replay_config(
+        &path,
+        &mut Catalog::default(),
+        DurabilityPolicy::default(),
+        replay,
+    )
+    .unwrap();
+    assert_ne!(
+        second
+            .relational_row_delta_recovery_report()
+            .unwrap()
+            .generation,
+        old
+    );
+    let view = second.relational_row_pages.read_view.as_ref().unwrap();
+    assert!(matches!(view.overlay_value("documents",&key(3)).unwrap(),
+        Some(crate::relational::RelationalRowPageRecoveredValue::Present(value)) if value==row(3,"three")));
+    drop(second);
+    std::fs::remove_dir_all(path).unwrap();
+}
+
+#[test]
 fn durable_open_replays_wal_into_a_generation_pinned_row_delta() {
     let replay = WalReplayConfig::default();
     let path = seed_row_root_with_wal_insert("wal-delta", replay);

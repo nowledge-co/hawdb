@@ -1029,6 +1029,44 @@ pub(super) fn validate_candidate_overflow_closure(
     Ok(())
 }
 
+// Compare with independently replayed bytes, including tombstones and
+// epochs. Drain the cursor so both complete run digests are checked.
+pub(super) fn verify_replayed_run(
+    directory: &Path,
+    manifest: &RelationalRowDeltaManifest,
+    config: RelationalRowDeltaConfig,
+    dirty: &super::DirtyEntries,
+) -> Result<(), RelationalRowDeltaError> {
+    let mut cursor = RowDeltaRunCursor::open(
+        RowDeltaRunContext {
+            directory,
+            base: manifest.base,
+            delta_generation: manifest.delta_generation,
+            schema_set_digest: manifest.schema_set_digest,
+            tables: &manifest.tables,
+            config,
+        },
+        &manifest.runs[0],
+    )?;
+    let mismatch =
+        || RelationalRowDeltaError::Corrupt("published row delta differs from WAL replay".into());
+    for (key, value) in dirty.iter() {
+        let entry = cursor.next_encoded_entry()?.ok_or_else(mismatch)?;
+        if entry.table_ordinal != key.table_ordinal
+            || entry.encoded_primary_key.as_slice() != key.encoded_primary_key.as_slice()
+            || entry.last_modified_epoch != value.last_modified_epoch
+            || entry.kind != u8::from(value.is_present)
+            || entry.encoded_row.as_slice() != value.encoded_row.as_slice()
+        {
+            return Err(mismatch());
+        }
+    }
+    if cursor.next_encoded_entry()?.is_some() {
+        return Err(mismatch());
+    }
+    Ok(())
+}
+
 fn visit_manifest_entries(
     directory: &Path,
     manifest: &RelationalRowDeltaManifest,
