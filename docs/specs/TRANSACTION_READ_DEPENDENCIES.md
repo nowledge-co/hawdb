@@ -101,7 +101,13 @@ captured read scopes before staging or appending WAL. Concurrent commits enter
 through the existing commit sequencer and retain exclusive canonical ownership
 through validation, ordinary write validation, durability and publication.
 Pessimistic and conflict-noop rebase must pass the same read validator; neither
-refreshes a serializable transaction's captured base. No storage layout, WAL
+refreshes a serializable transaction's captured base at commit. The opt-in
+[initial current read](../EMBEDDED_MVCC_CONCURRENCY.md#initial-current-read-for-pessimistic-sql)
+can replace the provisional base before the first locking SQL statement
+executes. The new workspace, read capture, schema stamp and history pin
+come from the same committed epoch under the sequencer. No earlier statement
+can have succeeded, and failed captures cannot be reset this way.
+No storage layout, WAL
 encoding, version key semantics or production group-sync protocol changes.
 
 For a writing transaction in the qualified subset, every canonical input is

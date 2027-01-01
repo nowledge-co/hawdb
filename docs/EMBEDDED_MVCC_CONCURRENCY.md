@@ -82,6 +82,40 @@ independent progress rather than depending on benchmark timing thresholds.
 The [2026-11-22 local comparison](benchmarks/embedded_mvcc_macos_2026_11_22/README.md)
 records all samples, source/binary identity and both gains and regressions.
 
+## Initial current read for pessimistic SQL
+
+Use `ConcurrentDatabase::begin_transaction_with_current_read` when a
+transaction can choose its base at the first locking statement. For example,
+a writer waiting to increment a counter can apply its update to the row
+committed by the previous lock holder.
+
+```rust
+let options = ConcurrentTransactionOptions::default()
+    .with_isolation(TransactionIsolation::Serializable);
+let mut tx = db.begin_transaction_with_current_read(options)?;
+tx.query_sql_with_params(
+    "UPDATE counters SET value = value + $1 WHERE id = $2",
+    &[Value::Int(1), Value::Int(42)],
+)?;
+tx.commit()?;
+```
+
+Only the first statement qualifies, and only when it acquires SQL locks.
+An initial `SELECT ... FOR UPDATE` or `FOR SHARE` can also establish the
+view. An ordinary SELECT or a Cypher statement pins the original view.
+The epoch and dependency usage reported before the first statement are
+provisional. The engine repeats lock discovery against a refreshed view,
+retains any graph publication guard and applies the original capture limits.
+An invalid or incomplete serializable capture still prevents commit.
+
+The regular serializable begin API keeps its begin-time snapshot.
+Snapshot isolation already allows this first-lock refresh. The new entry
+point rejects optimistic options. Later statements retain earlier reads
+and private writes. They can still encounter retryable conflicts. Pinned
+serializable SQL statements acquire locks without entering the commit
+sequencer for an epoch check. They validate at commit as before. Locks
+remain held through the original commit and durability boundary.
+
 ## Serializable SQL point projections
 
 For a table with at most 16 columns and a single BIGINT primary key,
