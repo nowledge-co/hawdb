@@ -866,6 +866,22 @@ fn published_run_seeks_reuse_validation_and_check_adjacent_entries() {
         assert_eq!(present_text(value.as_ref().unwrap()), Some("payload"));
         assert!(report.entries_visited <= 9);
     }
+    let mut batch = super::PointBatch::default();
+    for id in [30, 31, 32, 33, 129, 1] {
+        let (actual, _) = reader
+            .lookup_with_allocations("documents", &key(id), None, Some(&mut batch))
+            .unwrap();
+        match id {
+            32 => assert!(matches!(
+                actual,
+                Some(RelationalRowPageRecoveredValue::Deleted)
+            )),
+            33 => assert!(actual.is_none()),
+            _ => assert_eq!(present_text(actual.as_ref().unwrap()), Some("payload")),
+        }
+    }
+    assert_eq!(batch.reuses, 5);
+    drop(batch);
     for (lower, expected) in [
         (Bound::Included(key(115)), 115),
         (Bound::Excluded(key(115)), 116),

@@ -55,6 +55,15 @@ pub struct RelationalRowDeltaReader {
     _memory: crate::background::CheckpointAllocationOwner,
 }
 
+// Scoped to a single multi-point call. Only immutable published runs are
+// eligible. The path includes the base, generation and run ordinal.
+#[derive(Default)]
+pub(in crate::relational::row_page) struct PointBatch {
+    opened: Option<(PathBuf, Arc<File>)>,
+    #[cfg(test)]
+    pub(super) reuses: usize,
+}
+
 impl RelationalRowDeltaReader {
     pub fn latest_generation(
         directory: &Path,
@@ -592,14 +601,15 @@ impl RelationalRowDeltaReader {
         ),
         RelationalRowDeltaError,
     > {
-        self.lookup_with_allocations(table, primary_key, None)
+        self.lookup_with_allocations(table, primary_key, None, None)
     }
 
-    pub(crate) fn lookup_with_allocations(
+    pub(in crate::relational::row_page) fn lookup_with_allocations(
         &self,
         table: &str,
         primary_key: &RelationalKey,
         allocations: Option<&crate::background::CheckpointDecodeContext>,
+        batch: Option<&mut PointBatch>,
     ) -> Result<
         (
             Option<RelationalRowPageRecoveredValue>,
@@ -612,7 +622,7 @@ impl RelationalRowDeltaReader {
                 "row delta reader is poisoned".to_string(),
             ));
         }
-        let result = self.lookup_inner(table, primary_key, allocations);
+        let result = self.lookup_inner(table, primary_key, allocations, batch);
         if result.as_ref().is_err_and(should_poison) {
             self.poisoned.store(true, Ordering::Release);
         }
@@ -624,6 +634,7 @@ impl RelationalRowDeltaReader {
         table: &str,
         primary_key: &RelationalKey,
         allocations: Option<&crate::background::CheckpointDecodeContext>,
+        batch: Option<&mut PointBatch>,
     ) -> Result<
         (
             Option<RelationalRowPageRecoveredValue>,
@@ -642,6 +653,7 @@ impl RelationalRowDeltaReader {
             },
             &self.manifest.runs,
             Some(&self.seeks),
+            batch,
             table,
             primary_key,
             allocations,
@@ -653,6 +665,7 @@ pub(super) fn lookup_runs_with_allocations(
     context: RowDeltaRunContext<'_>,
     runs: &[RowDeltaRunDescriptor],
     seeks: Option<&[AtomicU32]>,
+    mut batch: Option<&mut PointBatch>,
     table: &str,
     primary_key: &RelationalKey,
     allocations: Option<&crate::background::CheckpointDecodeContext>,
@@ -731,13 +744,23 @@ pub(super) fn lookup_runs_with_allocations(
             && run.entry_count >= 32
             && let Some(hint) = seeks.and_then(|slots| slots.get(run.ordinal as usize))
         {
-            let result = seek_published_run(context, run, hint, target, &mut report)?;
+            let result = seek_published_run(
+                context,
+                run,
+                hint,
+                target,
+                &mut report,
+                batch.as_deref_mut(),
+            )?;
             if result.is_some() {
                 return Ok((result, report));
             }
             continue;
         }
 
+        if let Some(slot) = batch.as_deref_mut() {
+            slot.opened = None;
+        }
         let mut found = None;
         let completed = visit_run_with_work_context(
             context,
@@ -802,9 +825,10 @@ fn seek_published_run(
     hint: &AtomicU32,
     target: (u32, &[u8]),
     report: &mut RelationalRowDeltaReadReport,
+    batch: Option<&mut PointBatch>,
 ) -> Result<Option<RelationalRowPageRecoveredValue>, RelationalRowDeltaError> {
     let next = hint.load(Ordering::Acquire);
-    let mut cursor = RowDeltaRunCursor::open_for_lookup(context, run, next != 0)?;
+    let mut cursor = RowDeltaRunCursor::open_for_lookup(context, run, next != 0, batch)?;
     report.runs_read += 1;
     report.peak_open_files = 1;
     if next == 0 {
@@ -1156,23 +1180,42 @@ impl<'a> RowDeltaRunCursor<'a> {
         context: RowDeltaRunContext<'a>,
         run: &'a RowDeltaRunDescriptor,
     ) -> Result<Self, RelationalRowDeltaError> {
-        Self::open_for_lookup(context, run, false)
+        Self::open_for_lookup(context, run, false, None)
     }
 
     fn open_for_lookup(
         context: RowDeltaRunContext<'a>,
         run: &'a RowDeltaRunDescriptor,
         verified: bool,
+        batch: Option<&mut PointBatch>,
     ) -> Result<Self, RelationalRowDeltaError> {
         let path = context.directory.join(relational_row_delta_run_file(
             context.base.generation,
             context.delta_generation,
             run.ordinal,
         ));
-        codec::validate_artifact_length(&path, run.encoded_len)?;
-        let file = RowDeltaRunFileSource::Dedicated(Arc::new(
-            File::open(&path).map_err(durability("open row delta run"))?,
-        ));
+        let open = || {
+            codec::validate_artifact_length(&path, run.encoded_len)?;
+            File::open(&path)
+                .map(Arc::new)
+                .map_err(durability("open row delta run"))
+        };
+        let file = RowDeltaRunFileSource::Dedicated(if let Some(batch) = batch {
+            if let Some((_, handle)) = batch.opened.as_ref().filter(|(p, _)| *p == path) {
+                #[cfg(test)]
+                {
+                    batch.reuses += 1;
+                }
+                Arc::clone(handle)
+            } else {
+                batch.opened = None;
+                let handle = open()?;
+                batch.opened = Some((path, Arc::clone(&handle)));
+                handle
+            }
+        } else {
+            open()?
+        });
         if !verified {
             return Self::open_with_source(context, run, file);
         }

@@ -399,6 +399,7 @@ impl RelationalRowDeltaBuilder {
             },
             &self.runs,
             None,
+            None,
             table,
             primary_key,
             allocations,

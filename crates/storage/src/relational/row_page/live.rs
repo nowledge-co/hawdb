@@ -951,6 +951,7 @@ impl RelationalRowPageReadView {
         })
     }
 
+    #[cfg(test)]
     pub(super) fn overlay_value_accounted(
         &self,
         table: &str,
@@ -964,11 +965,12 @@ impl RelationalRowPageReadView {
         ),
         RelationalRowDeltaError,
     > {
-        self.overlay_value_accounted_with_allocations(table, primary_key, None)
+        self.overlay_value_accounted_with_allocations(None, table, primary_key, None)
     }
 
     pub(super) fn overlay_value_accounted_with_allocations(
         &self,
+        batch: Option<&mut super::delta::PointBatch>,
         table: &str,
         primary_key: &RelationalKey,
         allocations: Option<&crate::background::CheckpointDecodeContext>,
@@ -1001,7 +1003,7 @@ impl RelationalRowPageReadView {
             },
             |delta| {
                 delta
-                    .lookup_with_allocations(table, primary_key, allocations)
+                    .lookup_with_allocations(table, primary_key, allocations, batch)
                     .map(|(value, report)| (value, report, batches_examined, false))
             },
         )
