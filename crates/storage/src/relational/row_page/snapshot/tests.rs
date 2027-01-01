@@ -458,6 +458,39 @@ fn single_overlay_keeps_one_lookahead_and_honors_limits() {
 }
 
 #[test]
+fn owned_range_moves_resolved_live_rows_through_snapshot_merge() {
+    let fixture = SnapshotFixture::new("move-snapshot-row");
+    let mut resolved = Vec::new();
+    let mut retained = Vec::new();
+    let report = fixture
+        .reader
+        .visit_projected_range_resolving(
+            projected_range(Bound::Included(&key(2)), Bound::Unbounded),
+            RelationalRowPageSnapshotReadLimits::default(),
+            &mut RelationalHydrationBudget::default(),
+            &RuntimeTaskContext::default(),
+            |row, _, _| {
+                resolved.push((row.primary_key.0.as_ptr(), row.fields.as_ptr()));
+                Ok(())
+            },
+            |row, _| {
+                retained.push(row);
+                true
+            },
+        )
+        .unwrap();
+    assert_eq!(report.demand.owned_rows_emitted, 3);
+    assert_eq!(report.demand.borrowed_rows_emitted, 0);
+    assert_eq!(resolved.len(), 3);
+    assert_eq!(retained.len(), 3);
+    for (row, pointers) in retained.iter().zip(resolved) {
+        assert_eq!((row.primary_key.0.as_ptr(), row.fields.as_ptr()), pointers);
+    }
+    assert_eq!(projected_body(retained.last()), Some("six-live"));
+    fixture.remove();
+}
+
+#[test]
 fn range_callback_starts_before_the_complete_overlay_is_consumed() {
     let fixture = SnapshotFixture::new("range-streaming-start");
     let mut hydration = RelationalHydrationBudget::default();

@@ -4,6 +4,12 @@ Owner: `tools/oltp/src/tests.rs`
 Lane: Manual independent Cargo workspace; no CI, scheduled job or default suite.
 Replay: `cargo test --locked --manifest-path tools/oltp/Cargo.toml --all-targets`
 
+The same manual lane checks snapshot stability across an intervening writer,
+read-only mutation refusal and pin release on session reuse. It compares strict singleton group counters after warmup,
+validated current reads, SQLite macOS fullfsync policy, and the explicit
+checkpoint-buffered profile. It rejects grouped buffered runs and incompatible
+report policies. See [replay settings](../../tools/oltp/README.md#run-and-replay).
+
 Owns frozen request identity/budget refusal, two-engine sequential output/content
 agreement across all five TPC-C-derived transaction types, persistent reopen,
 multi-client atomicity/ledger invariants, and both-adapter checks for expected
@@ -40,3 +46,10 @@ ordinary attempts, draining, FIFO ordering, exclusion and timeout cleanup.
 The independent OLTP tests above inject repeated conflicts to check protection
 from begin through commit and reset on the next request. Manual hot replay
 uses seed 7, four clients, 125 transactions and 12 warmups per client.
+
+## Concurrent observation snapshots
+
+Owner: `src/api/concurrent/publication.rs`, ordinary HawDB unit tests.
+Replay: `cargo test --locked -p hawdb --lib -- readers_share_observations`.
+Checks read transaction sharing, same-epoch summary updates, bounded eviction
+and old reader stability. No additional fixture or feature is required.

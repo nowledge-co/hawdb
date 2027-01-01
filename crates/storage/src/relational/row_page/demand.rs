@@ -174,18 +174,87 @@ pub(super) struct RelationalRowPageOverlayRange<'a, Cursor> {
     pub overflow_root: Option<&'a RelationalOverflowRootReader>,
 }
 
+// Keep ownership through the merge. Only inline base rows borrow a page;
+// hydrated and overlay rows can move directly into a retaining callback.
+pub(super) trait RangeVisitor {
+    fn owns_base_rows(&self) -> bool;
+    fn borrowed(
+        &mut self,
+        row: RelationalProjectedRowRef<'_>,
+        budget: &mut RelationalHydrationBudget,
+    ) -> bool;
+    fn owned(
+        &mut self,
+        row: RelationalProjectedRow,
+        budget: &mut RelationalHydrationBudget,
+    ) -> bool;
+}
+
+pub(super) struct OwnedRows<F>(pub(super) F);
+
+impl<F: FnMut(RelationalProjectedRow, &mut RelationalHydrationBudget) -> bool> RangeVisitor
+    for OwnedRows<F>
+{
+    fn owns_base_rows(&self) -> bool {
+        true
+    }
+    fn borrowed(
+        &mut self,
+        row: RelationalProjectedRowRef<'_>,
+        budget: &mut RelationalHydrationBudget,
+    ) -> bool {
+        (self.0)(row.to_owned_row(), budget)
+    }
+    fn owned(
+        &mut self,
+        row: RelationalProjectedRow,
+        budget: &mut RelationalHydrationBudget,
+    ) -> bool {
+        (self.0)(row, budget)
+    }
+}
+
+pub(super) fn lending_rows(
+    visit: impl FnMut(RelationalProjectedRowView<'_>, &mut RelationalHydrationBudget) -> bool,
+) -> impl RangeVisitor {
+    LendingRows(visit)
+}
+
+struct LendingRows<F>(F);
+
+impl<F: FnMut(RelationalProjectedRowView<'_>, &mut RelationalHydrationBudget) -> bool> RangeVisitor
+    for LendingRows<F>
+{
+    fn owns_base_rows(&self) -> bool {
+        false
+    }
+    fn borrowed(
+        &mut self,
+        row: RelationalProjectedRowRef<'_>,
+        budget: &mut RelationalHydrationBudget,
+    ) -> bool {
+        (self.0)(RelationalProjectedRowView::Borrowed(row), budget)
+    }
+    fn owned(
+        &mut self,
+        row: RelationalProjectedRow,
+        budget: &mut RelationalHydrationBudget,
+    ) -> bool {
+        (self.0)(RelationalProjectedRowView::Owned(&row), budget)
+    }
+}
+
 pub(super) struct RelationalRowPageOverlayRead<'a, Cursor> {
     pub range: RelationalRowPageProjectedRange<'a>,
     pub limits: RelationalRowPageDemandReadLimits,
     pub overlay: RelationalRowPageOverlayRange<'a, Cursor>,
-    pub owned_callback: bool,
 }
 
 /// Whether a read may use and fill the serving segment cache. Checkpoint and
 /// recovery reads stay private; the caller states this explicitly because a
 /// work context alone does not identify a background read.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum ReadCacheUse {
+pub enum ReadCacheUse {
     Serving,
     Private,
 }
@@ -683,6 +752,7 @@ impl RelationalRowPageDemandReader {
         } = request;
         let mut context = DemandReadContext::new(self, limits, hydration, task)?;
         context.allocations = allocations;
+        context.cache_use = cache_use;
         let table_root = context.table_root(table)?;
         context
             .validate_requested_fields(requested_fields, table_root.column_count.get() as usize)?;
@@ -947,56 +1017,28 @@ impl RelationalRowPageDemandReader {
                     cursor: EmptyOverlayCursor,
                     overflow_root: None,
                 },
-                owned_callback: true,
             },
             hydration,
             task,
             Some(range.requested_fields),
             &mut resolve,
-            |row, _| visit(row),
+            OwnedRows(|row, _: &mut RelationalHydrationBudget| visit(row)),
         )
     }
 
     pub(super) fn visit_projected_range_with_overlay<Cursor: RelationalRowPageOverlayCursor>(
-        &self,
-        mut read: RelationalRowPageOverlayRead<'_, Cursor>,
-        hydration: &mut RelationalHydrationBudget,
-        task: &RuntimeTaskContext,
-        hydration_fields: Option<&[usize]>,
-        resolve: &mut ProjectedRowResolver<'_>,
-        mut visit: impl FnMut(RelationalProjectedRow, &mut RelationalHydrationBudget) -> bool,
-    ) -> Result<RelationalRowPageDemandReadReport, RelationalRowPageDemandReadError> {
-        read.owned_callback = true;
-        let mut report = self.visit_projected_range_with_overlay_ref(
-            read,
-            hydration,
-            task,
-            hydration_fields,
-            resolve,
-            |row, budget| visit(row.to_owned_row(), budget),
-        )?;
-        report.borrowed_rows_emitted = 0;
-        report.owned_rows_emitted = report.rows_emitted;
-        Ok(report)
-    }
-
-    pub(super) fn visit_projected_range_with_overlay_ref<Cursor: RelationalRowPageOverlayCursor>(
         &self,
         read: RelationalRowPageOverlayRead<'_, Cursor>,
         hydration: &mut RelationalHydrationBudget,
         task: &RuntimeTaskContext,
         hydration_fields: Option<&[usize]>,
         resolve: &mut ProjectedRowResolver<'_>,
-        mut visit: impl for<'row> FnMut(
-            RelationalProjectedRowView<'row>,
-            &mut RelationalHydrationBudget,
-        ) -> bool,
+        mut visit: impl RangeVisitor,
     ) -> Result<RelationalRowPageDemandReadReport, RelationalRowPageDemandReadError> {
         let RelationalRowPageOverlayRead {
             range,
             limits,
             overlay,
-            owned_callback,
         } = read;
         let RelationalRowPageProjectedRange {
             table,
@@ -1006,7 +1048,6 @@ impl RelationalRowPageDemandReader {
         } = range;
         let range = EncodedRange::new(lower, upper)?;
         let mut context = DemandReadContext::new(self, limits, hydration, task)?;
-        context.owned_callback = owned_callback;
         if range.empty {
             return Ok(context.finish());
         }
@@ -1017,7 +1058,7 @@ impl RelationalRowPageDemandReader {
         let mut overlay = overlay.cursor;
         let has_overlay = overlay.peek_key()?.is_some();
         if table_root.page_count == 0 {
-            emit_remaining_overlay(
+            context.report.stopped_early = !emit_remaining_overlay(
                 &mut context,
                 &mut overlay,
                 overlay_overflow,
@@ -1235,8 +1276,9 @@ struct DemandReadContext<'a> {
     pending_rows_emitted: usize,
     pending_owned_rows_emitted: usize,
     pending_borrowed_rows_emitted: usize,
-    owned_callback: bool,
     allocations: Option<&'a crate::background::CheckpointDecodeContext>,
+    /// Whether page reads under `allocations` may use the serving cache.
+    cache_use: ReadCacheUse,
 }
 
 impl<'a> DemandReadContext<'a> {
@@ -1260,8 +1302,8 @@ impl<'a> DemandReadContext<'a> {
             hydration_start_decompressed: hydration.decompressed_bytes,
             hydration,
             task,
-            owned_callback: false,
             allocations: None,
+            cache_use: ReadCacheUse::Private,
             pending_rows_decoded: 0,
             pending_rows_emitted: 0,
             pending_owned_rows_emitted: 0,
@@ -1383,11 +1425,19 @@ impl<'a> DemandReadContext<'a> {
         self.flush_pending_rows()?;
         self.reader.cumulative.admit_page(page_bytes)?;
         let read = match self.allocations {
+            Some(context) if self.cache_use == ReadCacheUse::Serving => {
+                self.reader.root.read_page_slot_admitted_serving(
+                    descriptor,
+                    &self.reader.cache,
+                    self.reader.store_id,
+                    &context.work,
+                )
+            }
             Some(context) => self.reader.root.read_page_slot_accounted_with_work_context(
                 descriptor,
                 &self.reader.cache,
                 self.reader.store_id,
-                Some(context),
+                Some(&context.work),
             ),
             None => self.reader.root.read_page_slot_accounted(
                 descriptor,
@@ -1677,10 +1727,7 @@ fn emit_base_row(
     context: &mut DemandReadContext<'_>,
     row: RelationalProjectedRowRef<'_>,
     hydration_fields: Option<&[usize]>,
-    visit: &mut impl for<'row> FnMut(
-        RelationalProjectedRowView<'row>,
-        &mut RelationalHydrationBudget,
-    ) -> bool,
+    visit: &mut impl RangeVisitor,
 ) -> Result<bool, RelationalRowPageDemandReadError> {
     let needs_hydration = hydration_fields.is_some_and(|hydration_fields| {
         row.fields().iter().any(|field| {
@@ -1695,10 +1742,10 @@ fn emit_base_row(
             hydration_fields.expect("hydration fields were checked"),
         )?;
         context.record_emitted_row(true)?;
-        visit(RelationalProjectedRowView::Owned(&owned), context.hydration)
+        visit.owned(owned, context.hydration)
     } else {
-        context.record_emitted_row(context.owned_callback)?;
-        visit(RelationalProjectedRowView::Borrowed(row), context.hydration)
+        context.record_emitted_row(visit.owns_base_rows())?;
+        visit.borrowed(row, context.hydration)
     };
     Ok(keep_going)
 }
@@ -1710,10 +1757,7 @@ fn emit_overlay_before<Cursor: RelationalRowPageOverlayCursor>(
     overflow_root: Option<&RelationalOverflowRootReader>,
     hydration_fields: Option<&[usize]>,
     resolve: &mut ProjectedRowResolver<'_>,
-    visit: &mut impl for<'row> FnMut(
-        RelationalProjectedRowView<'row>,
-        &mut RelationalHydrationBudget,
-    ) -> bool,
+    visit: &mut impl RangeVisitor,
 ) -> Result<bool, RelationalRowPageDemandReadError> {
     while overlay
         .peek_key()?
@@ -1745,10 +1789,7 @@ fn emit_remaining_overlay<Cursor: RelationalRowPageOverlayCursor>(
     overflow_root: Option<&RelationalOverflowRootReader>,
     hydration_fields: Option<&[usize]>,
     resolve: &mut ProjectedRowResolver<'_>,
-    visit: &mut impl for<'row> FnMut(
-        RelationalProjectedRowView<'row>,
-        &mut RelationalHydrationBudget,
-    ) -> bool,
+    visit: &mut impl RangeVisitor,
 ) -> Result<bool, RelationalRowPageDemandReadError> {
     while let Some((key, value)) = overlay.next_row()? {
         if !emit_overlay_row(
@@ -1814,10 +1855,7 @@ fn emit_overlay_row(
     overflow_root: Option<&RelationalOverflowRootReader>,
     hydration_fields: Option<&[usize]>,
     resolve: &mut ProjectedRowResolver<'_>,
-    visit: &mut impl for<'row> FnMut(
-        RelationalProjectedRowView<'row>,
-        &mut RelationalHydrationBudget,
-    ) -> bool,
+    visit: &mut impl RangeVisitor,
 ) -> Result<bool, RelationalRowPageDemandReadError> {
     let Some(row) = build_and_resolve_overlay_row(
         context,
@@ -1831,10 +1869,7 @@ fn emit_overlay_row(
         return Ok(true);
     };
     context.record_emitted_row(true)?;
-    Ok(visit(
-        RelationalProjectedRowView::Owned(&row),
-        context.hydration,
-    ))
+    Ok(visit.owned(row, context.hydration))
 }
 
 struct EncodedRange {

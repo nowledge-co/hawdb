@@ -1103,6 +1103,8 @@ impl<'a> RelationalRowRuntime<'a> {
                 primary_key: key,
                 fields,
                 limits,
+                // The row runtime serves foreground queries.
+                cache_use: hawdb_storage::relational::ReadCacheUse::Serving,
             },
             &mut self.hydration.borrow_mut(),
             self.task,
