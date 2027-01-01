@@ -66,6 +66,10 @@ Protects B1 Phase 3B (`hawdb#3081`):
   `api::automatic_checkpoint::tests::row_dir_relock::stop_while_the_owner_is_unlocked_after_a_migration_probe_returns`
   pauses the owner while its lock is released after a probe, calls `stop`, and
   requires it to return.
+- **Deferred cutover does not probe**:
+  `api::automatic_checkpoint::tests::row_dir_relock::deferred_cutover_waits_instead_of_probing_the_migration_again`
+  defers the cutover of a staged legacy store with a memory backoff and requires
+  the probe count to stay unchanged across a wake.
 - **Transition benchmark** (`#[ignore]`):
   `chunked_dir::bench_row_page_dir_migration_transition` measures cold open,
   first read, first checkpoint (no sync rebuild), per-step latency (`p50`/`p99`/`max`),

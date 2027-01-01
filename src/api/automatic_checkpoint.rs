@@ -426,6 +426,8 @@ pub(super) struct State {
     retry_wait_probe: Option<RetryWaitProbe>,
     #[cfg(all(test, feature = "background-maintenance", not(target_arch = "wasm32")))]
     row_dir_relock_probe: Option<Arc<OwnerPauseProbe>>,
+    #[cfg(all(test, feature = "background-maintenance", not(target_arch = "wasm32")))]
+    row_dir_probes: u64,
     /// Attributes each round's working-memory charges by source.
     #[cfg(test)]
     charge_ledger: Option<Arc<hawdb_storage::background::CheckpointChargeLedger>>,
@@ -2385,11 +2387,22 @@ fn run(
                     && !state.sync_group_active
                     && !state.report.operation_retry_exhausted
                     && !row_dir_custody.is_done()
+                    // A staged directory waits for its cutover checkpoint,
+                    // which a backoff may defer; there is nothing to probe.
+                    && !state.row_dir_cutover_due
                     && let (Some(governor), Some(latest)) =
                         (state.governor.clone(), state.latest.take())
                 {
                     let task = RuntimeTaskContext::default();
                     state.phase = Phase::MigratingRowDir;
+                    #[cfg(all(
+                        test,
+                        feature = "background-maintenance",
+                        not(target_arch = "wasm32")
+                    ))]
+                    {
+                        state.row_dir_probes += 1;
+                    }
                     state.task = Some(task.clone());
                     control.notify_all();
                     drop(state);
