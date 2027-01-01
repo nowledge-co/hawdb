@@ -193,6 +193,7 @@ impl fmt::Display for CompressionBackendAlreadyInitialized {
 impl std::error::Error for CompressionBackendAlreadyInitialized {}
 
 enum BackendSelection {
+    Stored,
     #[cfg(any(test, feature = "test-zstd"))]
     Test,
     Host(Arc<dyn CompressionBackend>),
@@ -211,6 +212,20 @@ pub fn install_compression_backend(
         .map_err(|_| CompressionBackendAlreadyInitialized)
 }
 
+/// Select uncompressed storage process-wide before opening any database.
+/// Mandatory Zstd containers use only uncompressed raw blocks, without a
+/// native codec. Use a fresh database or one created in this mode. Reading
+/// compressed frames requires a normal backend in a separate process.
+pub fn install_uncompressed_storage() -> Result<(), CompressionBackendAlreadyInitialized> {
+    BACKEND
+        .set(BackendSelection::Stored)
+        .map_err(|_| CompressionBackendAlreadyInitialized)
+}
+
+pub(crate) fn uncompressed() -> bool {
+    matches!(BACKEND.get(), Some(BackendSelection::Stored))
+}
+
 pub(super) fn selected() -> io::Result<&'static dyn CompressionBackend> {
     #[cfg(any(test, feature = "test-zstd"))]
     let backend = BACKEND.get_or_init(|| BackendSelection::Test);
@@ -222,6 +237,7 @@ pub(super) fn selected() -> io::Result<&'static dyn CompressionBackend> {
         )
     })?;
     Ok(match backend {
+        BackendSelection::Stored => &super::stored::Stored,
         #[cfg(any(test, feature = "test-zstd"))]
         BackendSelection::Test => &super::native::TestZstdBackend,
         BackendSelection::Host(backend) => backend.as_ref(),

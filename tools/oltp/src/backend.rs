@@ -168,6 +168,14 @@ pub enum Factory {
 impl Factory {
     pub fn open(backend: &str, path: &Path, settings: Settings) -> Result<Self> {
         settings.validate()?;
+        #[cfg(not(feature = "zstd"))]
+        if backend == "hawdb" {
+            static INSTALLED: std::sync::OnceLock<
+                std::result::Result<(), hawdb::compression::CompressionBackendAlreadyInitialized>,
+            > = std::sync::OnceLock::new();
+            (*INSTALLED.get_or_init(hawdb::compression::install_uncompressed_storage))
+                .map_err(Error::fatal)?;
+        }
         match backend {
             "hawdb" => Ok(Self::Hawdb(
                 Arc::new(if settings.adaptive {

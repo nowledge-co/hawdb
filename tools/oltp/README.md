@@ -102,7 +102,13 @@ are parameterized; quantities, money and counters are typed integers. Money is
 integer cents, tax/discount are basis points, and the computed New-Order total
 uses a documented final integer truncation. Stored line amounts exclude tax.
 
-HawDB is built with `no-default-features,test-zstd` in this tool; the report records this minimal developer configuration rather than implying default host/binding performance.
+By default the driver selects uncompressed storage before opening HawDB.
+The report records `no-default-features,uncompressed`. Mandatory frame containers
+use raw blocks. Optional overflow payloads are stored directly. Use
+`cargo run --release --locked --manifest-path tools/oltp/Cargo.toml --features zstd -- run MANIFEST NEW_RUN_DIR`
+to measure the test Zstd provider. Use fresh paths and compare like configurations.
+The diff command rejects comparisons across these settings. The durability
+setting is independent. Host and binding defaults are unchanged.
 
 The input mix is 45/43/4/4/4 percent in expectation. New-Order generates 5–15
 lines, a 1% invalid-final-item rollback and 1% remote supply choices when multiple

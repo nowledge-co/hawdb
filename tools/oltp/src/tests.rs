@@ -239,6 +239,9 @@ fn both_adapters_business_effects_and_expected_rollback() {
         .unwrap();
         Tpcc.validate(&mut *s, &scale, None).unwrap();
     }
+    // Run after the adapter handles close. A separate parallel fixture can
+    // exhaust the 256-descriptor macOS default during initial publication.
+    wide_rows_survive_checkpoint_and_fresh_handles();
 }
 
 #[test]
@@ -465,4 +468,40 @@ fn read_only_request_pins_one_publication_and_rejects_writes() {
         vec![vec![Cell::Int(11)]]
     );
     reader.commit().unwrap();
+}
+
+fn wide_rows_survive_checkpoint_and_fresh_handles() {
+    let root = directory();
+    let text = "ab".repeat(4096);
+    for pass in 0..3 {
+        let Factory::Hawdb(db, ..) =
+            Factory::open("hawdb", &root.join("db"), backend::Settings::default()).unwrap()
+        else {
+            unreachable!()
+        };
+        if pass == 0 {
+            db.query_sql("CREATE TABLE docs (id BIGINT PRIMARY KEY, body TEXT)")
+                .unwrap();
+            for i in 1..=3 {
+                db.query_sql_with_params(
+                    "INSERT INTO docs VALUES ($1,$2)",
+                    &[hawdb::Value::Int(i), hawdb::Value::String(text.clone())],
+                )
+                .unwrap();
+            }
+        }
+        let read = db.begin_read_transaction().unwrap();
+        let rows = read
+            .query_sql("SELECT body FROM docs WHERE id >= 1 ORDER BY id LIMIT 3")
+            .unwrap();
+        assert_eq!(rows.value_rows().count(), 3);
+        for row in rows.value_rows() {
+            assert_eq!(row[0], hawdb::Value::String(text.clone()));
+        }
+        drop(read);
+        if pass == 1 {
+            db.checkpoint().unwrap();
+        }
+    }
+    std::fs::remove_dir_all(root).unwrap();
 }
