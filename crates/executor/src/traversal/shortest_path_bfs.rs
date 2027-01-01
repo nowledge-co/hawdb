@@ -37,8 +37,39 @@ use crate::kernel::OperatorMemoryTracker;
 use hawdb_core::{HawDBError, RelationshipDirection, Result};
 use hawdb_storage_contracts::{adjacency::AdjacencyDirection, NodeId, RelId};
 use std::collections::{BTreeSet, HashMap};
+use std::hash::{BuildHasherDefault, Hasher};
 use std::mem::size_of;
 use std::ops::Range;
+
+/// Fast multiplicative mixer for `NodeId(u64)` keys in BFS visited tables.
+/// `NodeId` values are internal storage identifiers rather than untrusted
+/// user-controlled strings, so avoiding SipHash speeds up frontier probes.
+#[derive(Default)]
+struct NodeIdHasher(u64);
+
+impl Hasher for NodeIdHasher {
+    #[inline]
+    fn write(&mut self, bytes: &[u8]) {
+        for &byte in bytes {
+            self.0 = self
+                .0
+                .wrapping_mul(0x517cc1b727220a95)
+                .wrapping_add(u64::from(byte));
+        }
+    }
+
+    #[inline]
+    fn write_u64(&mut self, value: u64) {
+        self.0 = value.wrapping_mul(0x517cc1b727220a95);
+    }
+
+    #[inline]
+    fn finish(&self) -> u64 {
+        self.0 ^ (self.0 >> 32)
+    }
+}
+
+type FastNodeMap = HashMap<NodeId, u32, BuildHasherDefault<NodeIdHasher>>;
 
 use crate::store::ScanControl;
 
@@ -105,7 +136,7 @@ struct Link {
 
 #[derive(Default)]
 struct Side {
-    index: HashMap<NodeId, u32>,
+    index: FastNodeMap,
     index_bytes: usize,
     external_index: Option<Box<external_index::Index>>,
     entries: StateArray<Entry>,
@@ -155,7 +186,8 @@ impl Side {
             // alignment; the old table stays charged while rehashing.
             let bytes = index_allowance(capacity);
             charge(tracker, bytes)?;
-            let mut index = HashMap::with_capacity(capacity);
+            let mut index =
+                FastNodeMap::with_capacity_and_hasher(capacity, BuildHasherDefault::default());
             index.extend(self.index.drain());
             self.index = index;
             tracker.release(self.index_bytes);
@@ -520,6 +552,8 @@ impl ShortestPathBfs {
         } = io;
         let next_depth = u32::try_from(side.depth + 1)
             .map_err(|_| HawDBError::Execution("shortestPath depth overflow".into()))?;
+        let final_hop = spec.bounded && side.depth + other.depth + 1 == spec.max_hops;
+        let has_excluded = !spec.excluded.is_empty();
         let level = side.level.clone();
         'level: for current in level.clone() {
             checkpoint()?;
@@ -528,9 +562,22 @@ impl ShortestPathBfs {
             for &direction in directions {
                 let control = adjacency(node, direction, &mut |relationship, neighbor| {
                     checkpoint()?;
-                    if spec.excluded.contains(&relationship) {
+                    if has_excluded && spec.excluded.contains(&relationship) {
                         return Ok(ScanControl::Continue);
                     }
+                    // On the final hop (or once any meeting has been found on
+                    // this level), non-meeting neighbors will never be expanded
+                    // further. Check the opposite frontier first to avoid
+                    // inserting and charging dead-end frontier vertices.
+                    let must_meet_now = final_hop || !meetings.is_empty();
+                    let prefetched_met = if must_meet_now {
+                        match other.lookup(neighbor, *checkpoint)? {
+                            Some(met) => Some(met),
+                            None => return Ok(ScanControl::Continue),
+                        }
+                    } else {
+                        None
+                    };
                     match side.lookup(neighbor, *checkpoint)? {
                         Some(entry)
                             if spec.all
@@ -543,7 +590,11 @@ impl ShortestPathBfs {
                         None => {
                             let entry = side.insert(neighbor, next_depth, tracker, *checkpoint)?;
                             side.link(entry, current, relationship, tracker, *checkpoint)?;
-                            if let Some(met) = other.lookup(neighbor, *checkpoint)? {
+                            let met = match prefetched_met {
+                                Some(met) => Some(met),
+                                None => other.lookup(neighbor, *checkpoint)?,
+                            };
+                            if let Some(met) = met {
                                 grow_vec(meetings, tracker)?;
                                 meetings.push(if forward { (entry, met) } else { (met, entry) });
                                 if !spec.all {

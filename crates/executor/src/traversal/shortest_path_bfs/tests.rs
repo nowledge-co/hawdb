@@ -497,3 +497,56 @@ fn resident_hint_requires_headroom_and_rejects_unknown_or_overflowing_counts() {
         usize::MAX
     ));
 }
+
+#[test]
+fn final_hop_filter_skips_dead_end_frontier_inserts_while_preserving_all_meetings() {
+    // 1 -> {2, 3} -> {4 (target), 100..2100 (2000 dead-end leaves on hop 2)}.
+    // With max_hops = 2 and bounded = true, hop 2 is the final hop: the 2000
+    // dead ends must not be inserted into the frontier, while both shortest
+    // paths 1->2->4 and 1->3->4 are preserved under a tight memory budget.
+    let mut edges = vec![(1, 1, 2), (2, 1, 3), (3, 2, 4), (4, 3, 4)];
+    for i in 0..2000u64 {
+        edges.push((100 + i, 2, 1000 + i));
+    }
+    let graph = Graph(edges);
+    let excluded = BTreeSet::new();
+    let spec = ShortestPathBfsSpec {
+        source: NodeId(1),
+        target: NodeId(4),
+        direction: RelationshipDirection::Outgoing,
+        min_hops: 1,
+        max_hops: 2,
+        bounded: true,
+        all: true,
+        excluded: &excluded,
+    };
+    // Budget comfortably fits ~16 vertices but would overflow if 2000 dead ends were inserted.
+    let mut tracker = OperatorMemoryTracker::new(NonZeroUsize::new(16 * 1024).unwrap());
+    let mut adjacency =
+        |node, direction, visit: &mut dyn FnMut(RelId, NodeId) -> Result<ScanControl>| {
+            graph.adjacency(node, direction, visit)
+        };
+    let mut checkpoint = || Ok(());
+    let outcome =
+        ShortestPathBfs::search(&spec, &mut adjacency, &mut tracker, &mut checkpoint, None)
+            .expect("final-hop filter must keep dead ends out of frontier memory");
+    let ShortestPathBfsOutcome::Found(search) = outcome else {
+        panic!("expected shortest paths");
+    };
+    let mut found = Vec::new();
+    search
+        .visit_paths(&mut tracker, &mut checkpoint, &mut |nodes, rels| {
+            found.push((
+                nodes.iter().map(|n| n.0).collect::<Vec<_>>(),
+                rels.iter().map(|r| r.0).collect::<Vec<_>>(),
+            ));
+            Ok(ScanControl::Continue)
+        })
+        .unwrap();
+    (*search).release(&mut tracker);
+    assert_eq!(tracker.used_bytes, 0);
+    assert_eq!(
+        found,
+        vec![(vec![1, 2, 4], vec![1, 3]), (vec![1, 3, 4], vec![2, 4])]
+    );
+}

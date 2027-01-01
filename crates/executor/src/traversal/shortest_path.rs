@@ -16,8 +16,45 @@
 
 use super::*;
 use std::collections::HashMap;
+use std::hash::{BuildHasherDefault, Hasher};
 use std::mem::size_of;
 use std::ops::Range;
+
+#[derive(Default)]
+struct SearchKeyHasher(u64);
+
+impl Hasher for SearchKeyHasher {
+    #[inline]
+    fn write(&mut self, bytes: &[u8]) {
+        for &byte in bytes {
+            self.0 = self
+                .0
+                .wrapping_mul(0x517cc1b727220a95)
+                .wrapping_add(u64::from(byte));
+        }
+    }
+
+    #[inline]
+    fn write_u64(&mut self, value: u64) {
+        self.0 = self
+            .0
+            .rotate_left(5)
+            .wrapping_add(value)
+            .wrapping_mul(0x517cc1b727220a95);
+    }
+
+    #[inline]
+    fn write_usize(&mut self, value: usize) {
+        self.write_u64(value as u64);
+    }
+
+    #[inline]
+    fn finish(&self) -> u64 {
+        self.0 ^ (self.0 >> 32)
+    }
+}
+
+type FastSearchDagMap = HashMap<(NodeId, usize), usize, BuildHasherDefault<SearchKeyHasher>>;
 
 pub(super) struct ShortestPathSearchResult {
     pub(super) paths: Vec<Vec<NodeId>>,
@@ -36,7 +73,7 @@ struct SearchNode {
 struct SearchDag {
     nodes: Vec<SearchNode>,
     edges: Vec<usize>,
-    index: HashMap<(NodeId, usize), usize>,
+    index: FastSearchDagMap,
     index_bytes: usize,
 }
 
@@ -61,7 +98,8 @@ impl SearchDag {
                 .saturating_mul(size_of::<((NodeId, usize), usize)>() + size_of::<usize>())
                 .saturating_add(128);
             charge(tracker, bytes)?;
-            let mut index = HashMap::with_capacity(capacity);
+            let mut index =
+                FastSearchDagMap::with_capacity_and_hasher(capacity, BuildHasherDefault::default());
             index.extend(self.index.drain());
             self.index = index;
             tracker.release(self.index_bytes);

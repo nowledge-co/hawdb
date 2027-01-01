@@ -53,43 +53,68 @@ impl AnalyticsEdgeSource for EdgeSource<'_> {
                 )
                 .map(Some)
             };
-            let control = self
-                .context
-                .store
-                .visit_ordered_adjacent_relationships_with_allocation(
-                    node,
-                    Some(rel_type),
-                    direction,
-                    crate::store::AdjacencyReadMemory {
-                        budget_bytes: self.record_budget,
-                        account: Some(&self.record_account),
-                    },
-                    &mut hawdb_storage_contracts::read_view::ControlledGraphReadAllocator::new(
-                        &mut admit,
-                        self.context.task_context,
-                    ),
-                    &mut |input| {
-                        let (relationship, _allocation) = input.into_parts();
-                        if ordinal.is_multiple_of(1024) {
-                            runtime_checkpoint(self.context.task_context)?;
-                        }
-                        ordinal = ordinal.saturating_add(1);
-                        if self
-                            .context
-                            .catalog
-                            .rel_type_name(relationship.rel_type)
-                            .and_then(|name| self.relationship_predicates.get(name))
-                            .is_some_and(|predicate| !predicate.matches(&relationship.properties))
-                        {
-                            return Ok(ScanControl::Continue);
-                        }
-                        visitor(match direction {
-                            AdjacencyDirection::Outgoing => relationship.target,
-                            AdjacencyDirection::Incoming => relationship.source,
-                        })?;
-                        Ok(ScanControl::Continue)
-                    },
-                )?;
+            let control = if self.relationship_predicates.is_empty() {
+                self.context
+                    .store
+                    .visit_ordered_adjacency_entries_with_allocation(
+                        (node, Some(rel_type), direction),
+                        crate::store::AdjacencyReadMemory {
+                            budget_bytes: self.record_budget,
+                            account: Some(&self.record_account),
+                        },
+                        &mut hawdb_storage_contracts::read_view::ControlledGraphReadAllocator::new(
+                            &mut admit,
+                            self.context.task_context,
+                        ),
+                        &mut |entry| {
+                            if ordinal.is_multiple_of(1024) {
+                                runtime_checkpoint(self.context.task_context)?;
+                            }
+                            ordinal = ordinal.saturating_add(1);
+                            visitor(entry.neighbor_id)?;
+                            Ok(ScanControl::Continue)
+                        },
+                    )?
+            } else {
+                self.context
+                    .store
+                    .visit_ordered_adjacent_relationships_with_allocation(
+                        node,
+                        Some(rel_type),
+                        direction,
+                        crate::store::AdjacencyReadMemory {
+                            budget_bytes: self.record_budget,
+                            account: Some(&self.record_account),
+                        },
+                        &mut hawdb_storage_contracts::read_view::ControlledGraphReadAllocator::new(
+                            &mut admit,
+                            self.context.task_context,
+                        ),
+                        &mut |input| {
+                            let (relationship, _allocation) = input.into_parts();
+                            if ordinal.is_multiple_of(1024) {
+                                runtime_checkpoint(self.context.task_context)?;
+                            }
+                            ordinal = ordinal.saturating_add(1);
+                            if self
+                                .context
+                                .catalog
+                                .rel_type_name(relationship.rel_type)
+                                .and_then(|name| self.relationship_predicates.get(name))
+                                .is_some_and(|predicate| {
+                                    !predicate.matches(&relationship.properties)
+                                })
+                            {
+                                return Ok(ScanControl::Continue);
+                            }
+                            visitor(match direction {
+                                AdjacencyDirection::Outgoing => relationship.target,
+                                AdjacencyDirection::Incoming => relationship.source,
+                            })?;
+                            Ok(ScanControl::Continue)
+                        },
+                    )?
+            };
             if control == ScanControl::Stop {
                 return Err(HawDBError::Execution(
                     "streaming analytics adjacency scan is incomplete".into(),
