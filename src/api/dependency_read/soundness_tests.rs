@@ -396,3 +396,39 @@ fn ordered_first_key_uses_the_pinned_source_even_after_an_intervening_insert() {
         }
     }
 }
+
+#[test]
+fn point_column_validates_changes_before_the_pinned_query() {
+    for (first, conflict) in [
+        ("UPDATE amounts SET total = 4 WHERE id = 1", false),
+        ("UPDATE amounts SET tax = 4 WHERE id = 1", true),
+        ("DELETE FROM amounts WHERE id = 1", true),
+    ] {
+        let mut db = Database::new();
+        db.query_sql("CREATE TABLE amounts (id BIGINT PRIMARY KEY, tax BIGINT, total BIGINT)")
+            .unwrap();
+        db.query_sql("INSERT INTO amounts VALUES (1, 2, 3)")
+            .unwrap();
+        let mut read = db.begin_prepared_read(limits()).unwrap();
+        db.query_sql(first).unwrap();
+        // A later unrelated change must never mask a prior invalidation.
+        db.query_sql("UPDATE amounts SET total = 5 WHERE id = 1")
+            .unwrap();
+        let pinned = read
+            .query_sql_with_params("SELECT tax FROM amounts WHERE id = $1", &[Value::Int(1)])
+            .unwrap();
+        assert_eq!(pinned.rows[0]["tax"], Value::Int(2));
+        let deps = read.finish().unwrap();
+        let result = db
+            .runtime
+            .get()
+            .unwrap()
+            .store
+            .validate_read_dependencies(&deps.graph);
+        if conflict {
+            assert!(matches!(result, Err(GraphReadDependencyError::Conflict(_))));
+        } else {
+            result.unwrap();
+        }
+    }
+}

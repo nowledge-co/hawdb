@@ -142,6 +142,12 @@ pub enum VersionKey {
         index: String,
         prefix: RelationalKey,
     },
+    /// A scalar BIGINT point read. None invalidates every column at the key.
+    ReadRelationalPointColumn {
+        table: Arc<str>,
+        key: i64,
+        column: Option<usize>,
+    },
     /// A proper leading tuple of the declared primary key. Read-only
     /// invalidation, never a write intent or a physical index identity.
     ReadRelationalPrimaryPrefix {
@@ -200,6 +206,7 @@ impl CowPageWeight for VersionKey {
                 .saturating_add(property.len())
                 .saturating_add(std::mem::size_of::<crate::Value>())
                 .saturating_add(value.cow_page_bytes()),
+            Self::ReadRelationalPointColumn { table, .. } => base.saturating_add(table.len()),
             Self::ReadRelationalPrimaryPrefix { table, prefix, .. } => base
                 .saturating_add(table.len())
                 .saturating_add(relational_key_bytes(prefix)),
@@ -411,6 +418,7 @@ fn cmp_relational_row_refs(
         | VersionKey::ReadRelationshipDomain(_)
         | VersionKey::ReadRelationalTableDomain(_)
         | VersionKey::ReadNodeProperty { .. }
+        | VersionKey::ReadRelationalPointColumn { .. }
         | VersionKey::ReadRelationalPrimaryPrefix { .. }
         | VersionKey::ReadRelationalIndexPrefix { .. }
         | VersionKey::GraphNode(_)
@@ -1315,6 +1323,8 @@ fn inline_barrier_bytes() -> usize {
     version_stamp_bytes(&VersionKey::Database) + version_stamp_bytes(&VersionKey::ReadBarrier)
 }
 
+pub const MAX_POINT_COLUMNS: usize = 16;
+
 pub(crate) fn is_read_summary_key(key: &VersionKey) -> bool {
     matches!(
         key,
@@ -1322,6 +1332,7 @@ pub(crate) fn is_read_summary_key(key: &VersionKey) -> bool {
             | VersionKey::ReadRelationshipDomain(_)
             | VersionKey::ReadRelationalTableDomain(_)
             | VersionKey::ReadNodeProperty { .. }
+            | VersionKey::ReadRelationalPointColumn { .. }
             | VersionKey::ReadRelationalPrimaryPrefix { .. }
             | VersionKey::ReadRelationalIndexPrefix { .. }
     )
@@ -1484,6 +1495,11 @@ mod tests {
                 label: "Memory".into(),
                 property: "name".into(),
                 value: Box::new(crate::Value::String("a".into())),
+            },
+            VersionKey::ReadRelationalPointColumn {
+                table: "rows".into(),
+                key: 1,
+                column: Some(1),
             },
             VersionKey::ReadRelationalPrimaryPrefix {
                 table: "rows".into(),

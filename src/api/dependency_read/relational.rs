@@ -238,7 +238,7 @@ fn transaction_schema<'a>(
 
 impl PreparedRead {
     /// Executes a bounded canonical SELECT. Necessary complete
-    /// primary-key equalities under AND use existing row stamps, including
+    /// primary-key equalities use row stamps or qualified column stamps, including
     /// absent keys. Necessary leading equalities of declared indexes record
     /// complete prefix domains, including payload and empty-page changes.
     /// One aliased INNER JOIN to a complete parent primary key collects the
@@ -463,12 +463,68 @@ fn primary_key(
     schema: &RelationalTableSchema,
     parameters: &[Value],
 ) -> Result<VersionKey> {
-    primary_dependency(schema, parameters, false, |name| {
+    let point = primary_dependency(schema, parameters, false, |name| {
         select
             .selection
             .as_ref()
             .and_then(|p| necessary_equality(p, select, name))
-    })
+    })?;
+    Ok(projected_column(select, schema, &point).unwrap_or(point))
+}
+
+// Only a bare equality and a direct projection observe no other payload.
+// Mutations retain full row dependencies even when reading a single field.
+fn projected_column(
+    select: &SelectStatement,
+    schema: &RelationalTableSchema,
+    point: &VersionKey,
+) -> Option<VersionKey> {
+    let VersionKey::RelationalRow { table, primary_key } = point else {
+        return None;
+    };
+    let [RelationalValue::BigInt(key)] = primary_key.0.as_slice() else {
+        return None;
+    };
+    let [SelectProjection::Expression {
+        expression,
+        alias: None,
+    }] = select.projection.as_slice()
+    else {
+        return None;
+    };
+    if schema.columns.len() > hawdb_storage::version::MAX_POINT_COLUMNS
+        || !matches!(
+            select.selection.as_ref()?.kind,
+            ExprKind::Compare {
+                op: SqlComparisonOp::Eq,
+                ..
+            }
+        )
+        || select.distinct
+        || select.from_alias.is_some()
+        || select.table_function.is_some()
+        || !select.joins.is_empty()
+        || select.subquery_predicate.is_some()
+        || !select.group_by.is_empty()
+        || select.having.is_some()
+        || !select.order_by.is_empty()
+        || select.limit.is_some()
+        || select.offset.is_some()
+        || select.lock_strength.is_some()
+    {
+        return None;
+    }
+    let field = expression.as_column()?;
+    if field.qualifier.is_some() || schema.primary_key.contains(&field.name) {
+        return None;
+    }
+    let column = schema.column_position(&field.name)?;
+    (schema.columns[column].scalar_type == hawdb_storage::relational::RelationalScalarType::BigInt)
+        .then(|| VersionKey::ReadRelationalPointColumn {
+            table: table.clone(),
+            key: *key,
+            column: Some(column),
+        })
 }
 
 // A plain VALUES insert checks absence at one composite key. Keep the

@@ -2292,3 +2292,88 @@ fn serializable_first_key_rejects_gap_aba_and_keeps_broader_shapes() {
         );
     }
 }
+
+#[test]
+fn serializable_point_projection_keeps_only_independent_fields_disjoint() {
+    for (sql, writes, conflict) in [
+        (
+            "SELECT payload FROM inputs WHERE id = 1",
+            vec!["UPDATE inputs SET team = 9 WHERE id = 1"],
+            false,
+        ),
+        (
+            "SELECT payload FROM inputs WHERE id = 1",
+            vec![
+                "UPDATE inputs SET payload = 11 WHERE id = 1",
+                "UPDATE inputs SET payload = 10 WHERE id = 1",
+            ],
+            true,
+        ),
+        (
+            "SELECT payload FROM inputs WHERE id = 1",
+            vec!["UPDATE inputs SET payload = NULL WHERE id = 1"],
+            true,
+        ),
+        (
+            "SELECT payload FROM inputs WHERE id = 1",
+            vec!["UPDATE inputs SET team = 9, payload = 11 WHERE id = 1"],
+            true,
+        ),
+        (
+            "SELECT payload FROM inputs WHERE id = 1 AND team = 7",
+            vec!["UPDATE inputs SET team = 9 WHERE id = 1"],
+            true,
+        ),
+        (
+            "SELECT payload FROM inputs WHERE id = 1 ORDER BY team",
+            vec!["UPDATE inputs SET team = 9 WHERE id = 1"],
+            true,
+        ),
+        (
+            "SELECT team, payload FROM inputs WHERE id = 1",
+            vec!["UPDATE inputs SET team = 9 WHERE id = 1"],
+            true,
+        ),
+    ] {
+        let db = ConcurrentDatabase::new(fixture());
+        let mut tx = db
+            .begin_transaction(options(crate::ConcurrentTransactionMode::Optimistic))
+            .unwrap();
+        tx.query_sql(sql).unwrap();
+        stage_output(&mut tx);
+        for write in writes {
+            update_input(&db, write, &[]);
+        }
+        let result = tx.commit();
+        if conflict {
+            assert!(
+                result.unwrap_err().is_retryable_transaction_conflict(),
+                "{sql}"
+            );
+        } else {
+            result.unwrap();
+        }
+    }
+}
+
+#[test]
+fn serializable_point_projection_preserves_other_reads_and_row_writes() {
+    for second in [
+        "SELECT team FROM inputs WHERE id = 1",
+        "UPDATE inputs SET payload = 12 WHERE id = 1",
+    ] {
+        let db = ConcurrentDatabase::new(fixture());
+        let mut tx = db
+            .begin_transaction(options(crate::ConcurrentTransactionMode::Optimistic))
+            .unwrap();
+        tx.query_sql_with_params("SELECT payload FROM inputs WHERE id = $1", &[Value::Int(1)])
+            .unwrap();
+        tx.query_sql(second).unwrap();
+        stage_output(&mut tx);
+        update_input(&db, "UPDATE inputs SET team = 9 WHERE id = 1", &[]);
+        assert!(
+            tx.commit().unwrap_err().is_retryable_transaction_conflict(),
+            "{second}"
+        );
+    }
+}
