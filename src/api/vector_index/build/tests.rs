@@ -2297,3 +2297,103 @@ fn vector_index_sql_checks_callback_cancellation_and_preserves_consumer_errors()
         assert_eq!(retried, expected[..top_k]);
     }
 }
+
+/// A build budget that cannot also spare the general query batch ceiling
+/// (16 MiB) still hydrates single rows, in build, catch-up and rebuild.
+#[test]
+fn vector_index_hydration_does_not_require_the_query_batch_ceiling() {
+    let fixture = Fixture::new();
+    let mut db = fixture.database();
+    db.query_sql("CREATE TABLE vectors (id BIGINT PRIMARY KEY, embedding VECTOR(2))")
+        .unwrap();
+    db.query("CREATE NODE TABLE Document").unwrap();
+    db.query("CREATE PROPERTY ON NODE TABLE Document(embedding) TYPE VECTOR(2)")
+        .unwrap();
+    let insert = |db: &mut Database, id: i64| {
+        let embedding = Value::Vector(Vector::new(&[1.0, id as f32]).unwrap());
+        db.query_sql_with_params(
+            "INSERT INTO vectors (id, embedding) VALUES ($1, $2)",
+            &[Value::Int(id), embedding.clone()],
+        )
+        .unwrap();
+        db.query_with_params(
+            "CREATE (:Document {id: $id, embedding: $embedding})",
+            &BTreeMap::from([
+                ("id".into(), Value::Int(id)),
+                ("embedding".into(), embedding),
+            ]),
+        )
+        .unwrap();
+    };
+    for id in 0..3 {
+        insert(&mut db, id);
+    }
+    let options = || VectorIndexBuildOptions {
+        memory_bytes: NonZeroUsize::new(18 << 20).unwrap(),
+        ..Default::default()
+    };
+    let node_field = VectorIndexField::NodeProperty {
+        table: "Document".into(),
+        property: "embedding".into(),
+    };
+    let mut consumers = Vec::new();
+    for (name, field) in [("sql", sql_field()), ("node", node_field)] {
+        let consumer = db
+            .create_vector_index(
+                name,
+                &field,
+                fixture.0.join(name),
+                registration(),
+                options(),
+            )
+            .unwrap_or_else(|error| panic!("{name} build: {error}"));
+        assert_eq!(consumer.document_count().unwrap(), 3, "{name}");
+        consumers.push((name, consumer));
+    }
+    insert(&mut db, 3);
+    for (name, consumer) in &mut consumers {
+        db.catch_up_vector_index(consumer, options())
+            .unwrap_or_else(|error| panic!("{name} catch up: {error}"));
+        assert_eq!(consumer.document_count().unwrap(), 4, "{name}");
+        db.rebuild_vector_index(consumer, options())
+            .unwrap_or_else(|error| panic!("{name} rebuild: {error}"));
+        assert_eq!(consumer.document_count().unwrap(), 4, "{name}");
+    }
+}
+
+#[test]
+fn vector_index_exhausted_build_budget_names_memory_bytes() {
+    let fixture = Fixture::new();
+    let mut db = fixture.database();
+    db.query_sql("CREATE TABLE vectors (id BIGINT PRIMARY KEY, embedding VECTOR(2))")
+        .unwrap();
+    db.query_sql_with_params(
+        "INSERT INTO vectors (id, embedding) VALUES ($1, $2)",
+        &[
+            Value::Int(1),
+            Value::Vector(Vector::new(&[1.0, 0.0]).unwrap()),
+        ],
+    )
+    .unwrap();
+    // Room for the descriptor metadata but not for hydrating one row.
+    for memory_bytes in [1 << 20, 3 << 20, 4 << 20] {
+        let error = db
+            .create_vector_index(
+                "tight",
+                &sql_field(),
+                fixture.0.join(format!("tight-{memory_bytes}")),
+                registration(),
+                VectorIndexBuildOptions {
+                    memory_bytes: NonZeroUsize::new(memory_bytes).unwrap(),
+                    ..Default::default()
+                },
+            )
+            .expect_err("budget must be refused");
+        assert!(
+            error
+                .to_string()
+                .contains("VectorIndexBuildOptions.memory_bytes"),
+            "{memory_bytes}: {error}"
+        );
+    }
+}
