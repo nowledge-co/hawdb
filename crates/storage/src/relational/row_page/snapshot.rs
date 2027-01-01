@@ -597,8 +597,12 @@ impl RelationalRowPageSnapshotReader {
                 continue;
             };
 
-            validate_overlay_row(&value, table_root.column_count.get() as usize)?;
-            let value_resident_bytes = projected_overlay_resident_bytes(&value, requested_fields)?;
+            validate_overlay_row(
+                recovered_row(&value),
+                table_root.column_count.get() as usize,
+            )?;
+            let value_resident_bytes =
+                projected_overlay_resident_bytes(recovered_row(&value), requested_fields)?;
             let resident_bytes = overlay_point_resident_bytes(primary_key, value_resident_bytes)?;
             if resident_bytes > limits.max_overlay_bytes.get() {
                 return Err(RelationalRowPageSnapshotReadError::Admission(format!(
@@ -638,7 +642,7 @@ impl RelationalRowPageSnapshotReader {
             let unbound_overlay =
                 selected_live || (!selected_live && self.overlay_overflow.is_none());
             let value = project_overlay_value(
-                &value,
+                recovered_row(&value),
                 requested_fields,
                 !selected_live && self.overlay_overflow.is_some(),
                 None,
@@ -775,9 +779,9 @@ impl RelationalRowPageSnapshotReader {
                     self.view.base().publication_config().page_limits,
                 )
                 .map_err(|error| self.map_row_error(error))?;
-                validate_overlay_row(&value, column_count)?;
+                validate_overlay_row(recovered_row(&value), column_count)?;
                 let value_resident_bytes =
-                    projected_overlay_resident_bytes(&value, requested_fields)?;
+                    projected_overlay_resident_bytes(recovered_row(&value), requested_fields)?;
                 let overlay_resident_bytes =
                     overlay_point_resident_bytes(primary_key, value_resident_bytes)?;
                 if overlay_resident_bytes > limits.max_overlay_bytes.get() {
@@ -791,7 +795,7 @@ impl RelationalRowPageSnapshotReader {
                     .admit_overlay(1, overlay_resident_bytes)
                     .map_err(map_demand_error)?;
                 let value = project_overlay_value(
-                    &value,
+                    recovered_row(&value),
                     requested_fields,
                     !selected_live && self.overlay_overflow.is_some(),
                     scratch.as_ref(),
@@ -1234,29 +1238,29 @@ fn lexicographic_prefix_upper_bound(prefix: &[u8]) -> Option<Vec<u8>> {
     Some(upper)
 }
 
-struct StreamingOverlayHead {
-    key: RelationalKey,
+struct StreamingOverlayHead<'a> {
+    key: std::borrow::Cow<'a, RelationalKey>,
     epoch: u64,
-    value: RelationalRowPageProjectedOverlayValue,
+    value: RelationalRowPageOverlayRangeValue<'a>,
     source: usize,
     resident_bytes: usize,
 }
 
-impl PartialEq for StreamingOverlayHead {
+impl PartialEq for StreamingOverlayHead<'_> {
     fn eq(&self, other: &Self) -> bool {
         self.key == other.key && self.epoch == other.epoch && self.source == other.source
     }
 }
 
-impl Eq for StreamingOverlayHead {}
+impl Eq for StreamingOverlayHead<'_> {}
 
-impl PartialOrd for StreamingOverlayHead {
+impl PartialOrd for StreamingOverlayHead<'_> {
     fn partial_cmp(&self, other: &Self) -> Option<CmpOrdering> {
         Some(self.cmp(other))
     }
 }
 
-impl Ord for StreamingOverlayHead {
+impl Ord for StreamingOverlayHead<'_> {
     fn cmp(&self, other: &Self) -> CmpOrdering {
         other
             .key
@@ -1280,12 +1284,12 @@ struct OverlayCollectionReport {
 // A single ordered source already has the required merge order. Keep its
 // one lookahead inline so early stop, validation and budget boundaries stay
 // identical to a multi-source read, without allocating a merge heap.
-enum OverlayFrontier {
-    Direct(Option<StreamingOverlayHead>),
-    Merge(BinaryHeap<StreamingOverlayHead>),
+enum OverlayFrontier<'a> {
+    Direct(Option<StreamingOverlayHead<'a>>),
+    Merge(BinaryHeap<StreamingOverlayHead<'a>>),
 }
 
-impl OverlayFrontier {
+impl<'a> OverlayFrontier<'a> {
     fn new(sources: usize) -> Self {
         if sources <= 1 {
             Self::Direct(None)
@@ -1294,7 +1298,7 @@ impl OverlayFrontier {
         }
     }
 
-    fn push(&mut self, head: StreamingOverlayHead) {
+    fn push(&mut self, head: StreamingOverlayHead<'a>) {
         match self {
             Self::Direct(slot) => {
                 debug_assert!(slot.is_none());
@@ -1311,14 +1315,14 @@ impl OverlayFrontier {
         }
     }
 
-    fn pop(&mut self) -> Option<StreamingOverlayHead> {
+    fn pop(&mut self) -> Option<StreamingOverlayHead<'a>> {
         match self {
             Self::Direct(slot) => slot.take(),
             Self::Merge(heap) => heap.pop(),
         }
     }
 
-    fn peek(&self) -> Option<&StreamingOverlayHead> {
+    fn peek(&self) -> Option<&StreamingOverlayHead<'a>> {
         match self {
             Self::Direct(slot) => slot.as_ref(),
             Self::Merge(heap) => heap.peek(),
@@ -1329,7 +1333,7 @@ impl OverlayFrontier {
 struct StreamingOverlayCursor<'a> {
     owner: &'a RelationalRowPageSnapshotReader,
     sources: RelationalRowPageOverlayRangeSources<'a>,
-    frontier: OverlayFrontier,
+    frontier: OverlayFrontier<'a>,
     identity: RelationalRowPageReadViewIdentity,
     column_count: usize,
     requested_fields: &'a [usize],
@@ -1430,9 +1434,9 @@ impl<'a> StreamingOverlayCursor<'a> {
             RelationalRowPageOverlayRangeValue::Projected(value) => {
                 projected_value_resident_bytes(value)?
             }
-            RelationalRowPageOverlayRangeValue::Recovered(value) => {
-                validate_overlay_row(value, self.column_count)?;
-                projected_overlay_resident_bytes(value, self.requested_fields)?
+            RelationalRowPageOverlayRangeValue::Live(row) => {
+                validate_overlay_row(*row, self.column_count)?;
+                projected_overlay_resident_bytes(*row, self.requested_fields)?
             }
         };
         let entry_bytes = overlay_key_resident_bytes(&key)?
@@ -1461,12 +1465,8 @@ impl<'a> StreamingOverlayCursor<'a> {
             )));
         }
         self.admit_peak(next_bytes)?;
-        let value = match value {
-            RelationalRowPageOverlayRangeValue::Projected(value) => value,
-            RelationalRowPageOverlayRangeValue::Recovered(value) => {
-                project_overlay_value(&value, self.requested_fields, false, None)?
-            }
-        };
+        // Reserve projected bytes before buffering, even for a borrowed live
+        // row. Materialize only the winner when the consumer asks for it.
         self.frontier.push(StreamingOverlayHead {
             key,
             epoch,
@@ -1520,7 +1520,7 @@ impl<'a> StreamingOverlayCursor<'a> {
         Ok(())
     }
 
-    fn pop_head(&mut self) -> Result<StreamingOverlayHead, RelationalRowPageSnapshotReadError> {
+    fn pop_head(&mut self) -> Result<StreamingOverlayHead<'a>, RelationalRowPageSnapshotReadError> {
         let head = self.frontier.pop().ok_or_else(|| {
             RelationalRowPageSnapshotReadError::Corrupt(
                 "overlay frontier lost a buffered row".to_string(),
@@ -1606,7 +1606,13 @@ impl<'a> StreamingOverlayCursor<'a> {
             )));
         }
         self.observe_peak(resident_bytes, 0)?;
-        Ok(Some((selected.key, selected.value)))
+        let value = match selected.value {
+            RelationalRowPageOverlayRangeValue::Projected(value) => value,
+            RelationalRowPageOverlayRangeValue::Live(row) => {
+                project_overlay_value(row, self.requested_fields, false, None)?
+            }
+        };
+        Ok(Some((selected.key.into_owned(), value)))
     }
 
     fn report(&self) -> Result<OverlayCollectionReport, RelationalRowDeltaError> {
@@ -1656,7 +1662,7 @@ impl RelationalRowPageOverlayCursor for StreamingOverlayCursor<'_> {
     fn peek_key(&mut self) -> Result<Option<&RelationalKey>, RelationalRowPageDemandReadError> {
         self.emitted_bytes = 0;
         self.initialize().map_err(|error| self.map_error(error))?;
-        Ok(self.frontier.peek().map(|head| &head.key))
+        Ok(self.frontier.peek().map(|head| head.key.as_ref()))
     }
 
     fn next_row(
@@ -1669,11 +1675,20 @@ impl RelationalRowPageOverlayCursor for StreamingOverlayCursor<'_> {
     }
 }
 
-fn validate_overlay_row(
+fn recovered_row(
     value: &RelationalRowPageRecoveredValue,
+) -> Option<&crate::relational::RelationalRow> {
+    match value {
+        RelationalRowPageRecoveredValue::Present(row) => Some(row),
+        RelationalRowPageRecoveredValue::Deleted => None,
+    }
+}
+
+fn validate_overlay_row(
+    row: Option<&crate::relational::RelationalRow>,
     column_count: usize,
 ) -> Result<(), RelationalRowPageSnapshotReadError> {
-    let RelationalRowPageRecoveredValue::Present(row) = value else {
+    let Some(row) = row else {
         return Ok(());
     };
     if row.values().len() != column_count {
@@ -1686,10 +1701,10 @@ fn validate_overlay_row(
 }
 
 fn projected_overlay_resident_bytes(
-    value: &RelationalRowPageRecoveredValue,
+    row: Option<&crate::relational::RelationalRow>,
     requested_fields: &[usize],
 ) -> Result<usize, RelationalRowPageSnapshotReadError> {
-    let RelationalRowPageRecoveredValue::Present(row) = value else {
+    let Some(row) = row else {
         return Ok(0);
     };
     requested_fields.iter().try_fold(
@@ -1780,12 +1795,12 @@ fn clone_projection_key(
 }
 
 fn project_overlay_value(
-    value: &RelationalRowPageRecoveredValue,
+    row: Option<&crate::relational::RelationalRow>,
     requested_fields: &[usize],
     binds_overlay_overflow: bool,
     allocations: Option<&crate::background::CheckpointDecodeContext>,
 ) -> Result<RelationalRowPageProjectedOverlayValue, RelationalRowPageSnapshotReadError> {
-    let RelationalRowPageRecoveredValue::Present(row) = value else {
+    let Some(row) = row else {
         return Ok(RelationalRowPageProjectedOverlayValue::Deleted);
     };
     let mut fields = match allocations {

@@ -366,6 +366,53 @@ fn range_reads_merge_ordered_rows_and_keep_overlay_after_the_base_tail() {
 }
 
 #[test]
+fn live_range_borrows_wide_lookahead_until_requested() {
+    let fixture = SnapshotFixture::new("borrow-live-lookahead");
+    let body = "x".repeat(128 * 1024);
+    let view = fixture
+        .view
+        .advance(
+            16,
+            Some(capture(vec![change(7, Some(&body))])),
+            RelationalRowChangeCaptureLimits {
+                max_entries: NonZeroUsize::new(64).unwrap(),
+                max_bytes: NonZeroUsize::new(1024 * 1024).unwrap(),
+            },
+        )
+        .unwrap();
+    let reader = RelationalRowPageSnapshotReader::new(
+        Arc::new(view),
+        Arc::clone(&fixture.overflow_root),
+        None,
+        Arc::new(SegmentCache::new(64 * 1024)),
+        StoreId(904),
+    )
+    .unwrap();
+    let task = RuntimeTaskContext::default();
+    let start = key(6);
+    let mut cursor = StreamingOverlayCursor::new(
+        &reader,
+        projected_range(Bound::Included(&start), Bound::Unbounded),
+        RelationalRowPageSnapshotReadLimits::default(),
+        &task,
+    )
+    .unwrap();
+    let observation = crate::test_allocator::AllocationObservation::start_all();
+    assert_eq!(cursor.next_projected().unwrap().unwrap().0, key(6));
+    assert_eq!(cursor.peek_key().unwrap(), Some(&key(7)));
+    assert!(observation.finish_stats().allocated_bytes < 64 * 1024);
+    assert!(cursor.report().unwrap().overlay_resident_bytes >= body.len());
+    let (last, value) = cursor.next_projected().unwrap().unwrap();
+    assert_eq!(last, key(7));
+    let RelationalRowPageProjectedOverlayValue::Present { fields, .. } = value else {
+        panic!("live value expected")
+    };
+    assert_eq!(fields[0].value, RelationalValue::Text(body));
+    drop(reader);
+    fixture.remove();
+}
+
+#[test]
 fn single_overlay_keeps_one_lookahead_and_honors_limits() {
     let fixture = SnapshotFixture::new("single-overlay");
     let task = RuntimeTaskContext::default();
@@ -518,10 +565,10 @@ fn overlay_projection_drops_unrequested_large_values_before_residency() {
         RelationalValue::Text("selected".to_string()),
         RelationalValue::Bytea(large),
     ]));
-    validate_overlay_row(&value, 3).unwrap();
-    let resident_bytes = projected_overlay_resident_bytes(&value, &[1]).unwrap();
+    validate_overlay_row(recovered_row(&value), 3).unwrap();
+    let resident_bytes = projected_overlay_resident_bytes(recovered_row(&value), &[1]).unwrap();
     assert!(resident_bytes < 1024);
-    let projected = project_overlay_value(&value, &[1], true, None).unwrap();
+    let projected = project_overlay_value(recovered_row(&value), &[1], true, None).unwrap();
     let RelationalRowPageProjectedOverlayValue::Present {
         fields,
         binds_overlay_overflow,

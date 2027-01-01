@@ -2184,11 +2184,11 @@ non-empty live batch as one strictly ordered source. Source count is admitted
 before run files are opened. Recovery sources share a configurable LRU handle
 pool, so retained run descriptors are bounded independently of the number of
 intersecting runs; eviction never changes positioned-read state or integrity
-hashing. Each source contributes at most one projected head
-to a min-heap, and advancing a source replaces that head instead of retaining
-the rest of the run or batch. Equal keys are coalesced at the heap frontier; a
-higher commit epoch replaces a lower one and an equal-epoch duplicate is
-corruption. The selected head then merges directly with the checkpoint page
+hashing. Each source contributes at most one head. A single source
+uses an inline slot and multiple sources use a min-heap. Advancing a source
+replaces its head instead of retaining the rest of the run or batch. For
+equal keys at the heap frontier, a higher commit epoch replaces a lower one.
+An equal-epoch duplicate is corruption. The selected head then merges directly with the checkpoint page
 cursor. A tombstone consumes the matching checkpoint key, and an insertion
 after the final checkpoint page remains visible.
 
@@ -2197,10 +2197,13 @@ fields in a head. A recovery cursor reads and hashes the exact encoded key and
 complete encoded row, verifies the entry binding, walks the complete value
 directory, checks every value's bounds and encoding, and constructs owned
 `RelationalValue` objects only for requested ordinals. It MUST NOT first build a
-full `RelationalRow` and then project it. Live values are already owned by their
-immutable batch and are projected before heap insertion. An unselected inline
-TEXT, BYTEA, JSON, or vector payload therefore has one bounded encoded-row read
-but no second owned value allocation. The resident envelope is one projected
+full `RelationalRow` and then project it. The cursor borrows live keys and
+rows from the pinned immutable overlay. It validates shape and reserves the
+projected byte cost before buffering each head, including unconsumed
+lookahead. Only a selected live head handed to the page merge needs an
+owned key and projected fields. An unselected inline TEXT, BYTEA, JSON, or
+vector payload therefore has one bounded encoded-row read but no second
+owned value allocation. The resident envelope is one projected
 head per source, one selected/working head, and one pinned checkpoint page; it
 is independent of the total number of overlay rows in the requested range. A
 callback may observe the first ordered row after source heads are primed,
