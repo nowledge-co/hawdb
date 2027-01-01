@@ -32,7 +32,7 @@ mod reader;
 
 pub use builder::RelationalRowDeltaBuilder;
 pub use reader::RelationalRowDeltaReader;
-pub(super) use reader::RelationalRowDeltaRunRangeCursor;
+pub(super) use reader::{PointBatch, RelationalRowDeltaRunRangeCursor};
 
 pub const RELATIONAL_ROW_DELTA_MANIFEST_FILE: &str = "relational-row-delta.manifest.hawdb";
 const RELATIONAL_ROW_DELTA_PUBLICATION_LOCK_FILE: &str = "relational-row-delta.lock";

@@ -578,11 +578,17 @@ impl RelationalRowPageSnapshotReader {
         let mut overlay_entries = 0usize;
         let mut overlay_resident_bytes = 0usize;
         let mut unbound_overlay_keys = BTreeSet::new();
+        let mut batch = super::delta::PointBatch::default();
         for primary_key in primary_keys {
             self.checkpoint(task)?;
             let (overlay, _recovery, batches_examined, selected_live) = self
                 .view
-                .overlay_value_accounted(table, primary_key)
+                .overlay_value_accounted_with_allocations(
+                    Some(&mut batch),
+                    table,
+                    primary_key,
+                    None,
+                )
                 .map_err(|error| self.map_delta_error(error))?;
             live_batches_examined = live_batches_examined
                 .checked_add(batches_examined)
@@ -667,6 +673,7 @@ impl RelationalRowPageSnapshotReader {
             }
         }
 
+        drop(batch);
         if !base_keys.is_empty() {
             let remaining_demand = remaining_demand_limits(limits.demand, &demand)?;
             let (base_rows, base_demand) = self
@@ -756,7 +763,7 @@ impl RelationalRowPageSnapshotReader {
         self.checkpoint(task)?;
         let (overlay, recovery, live_batches_examined, selected_live) = self
             .view
-            .overlay_value_accounted_with_allocations(table, primary_key, scratch.as_ref())
+            .overlay_value_accounted_with_allocations(None, table, primary_key, scratch.as_ref())
             .map_err(|error| self.map_delta_error(error))?;
         self.checkpoint(task)?;
         let (row, demand, source, overlay_resident_bytes) = match overlay {

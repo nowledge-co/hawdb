@@ -389,6 +389,7 @@ impl RelationalRowDeltaBuilder {
         drop(key);
         drop(key_allocations);
         super::reader::lookup_runs_with_allocations(
+            None,
             RowDeltaRunContext {
                 directory: &self.directory,
                 base: self.base,
