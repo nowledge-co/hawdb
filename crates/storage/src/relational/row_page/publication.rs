@@ -40,6 +40,7 @@ pub use hawdb_storage_codec::row_page_dir::{
 pub(crate) use publisher::acquire_publication_lock;
 pub use publisher::RelationalRowPagePublisher;
 pub use reader::RelationalRowPageRootReader;
+pub(crate) use reader::ServingCache;
 pub use root::dir_migrate::{
     RowPageDirMigrateStep, RowPageDirMigrator, DEFAULT_MIGRATE_LEAVES_PER_STEP, ROW_DIR_MIGRATE_DIR,
 };

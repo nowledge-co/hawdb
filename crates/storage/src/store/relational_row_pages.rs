@@ -963,6 +963,7 @@ impl GraphStore {
                                 task,
                                 hydration_fields: Some(fields),
                                 allocations: Some(context),
+                                cache_use: crate::relational::ReadCacheUse::Private,
                             },
                         ),
                         None => reader.point_projected(

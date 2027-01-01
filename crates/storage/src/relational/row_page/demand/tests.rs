@@ -38,6 +38,8 @@ const PAGE_BYTES: usize = 4096;
 mod admission;
 #[path = "tests/descriptor_cache.rs"]
 mod descriptor_cache;
+#[path = "tests/dir_block_cache.rs"]
+mod dir_block_cache;
 
 #[test]
 fn descriptor_exhaustion_preserves_demand_reader_for_retry() {
@@ -937,6 +939,7 @@ fn controlled_point_read_admits_page_and_selected_payload_then_retries_without_p
                 task: scoped.task_context(),
                 hydration_fields: None,
                 allocations: Some(&allocations),
+                cache_use: ReadCacheUse::Serving,
             })?;
             Ok::<_, RelationalRowPageDemandReadError>((row, allocations.memory.into_inner()))
         });
@@ -1028,6 +1031,7 @@ fn controlled_point_hydration_matches_bound_overflow_values_and_budget() {
             task: context.task_context(),
             hydration_fields: Some(&[1]),
             allocations: Some(&context),
+            cache_use: ReadCacheUse::Serving,
         })
         .unwrap();
     assert_eq!(row, expected.0);
@@ -1368,6 +1372,7 @@ fn controlled_point_with_wide_table_bounds_denies_without_cloning_root_metadata(
                 task: scoped.task_context(),
                 hydration_fields: None,
                 allocations: Some(&context),
+                cache_use: ReadCacheUse::Serving,
             })
         });
         let wide_allocations = observation.finish();

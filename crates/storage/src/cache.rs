@@ -58,6 +58,7 @@ pub enum RepresentationKind {
     RelationalIndexPageSlot,
     RelationalIndexRecoveryDelta,
     RelationalRowPageSlot,
+    RelationalRowPageDirectoryBlock,
     StableIdentityPageSlot,
     CanonicalSegmentDescriptorPage,
     CanonicalAdjacencyDescriptorPage,

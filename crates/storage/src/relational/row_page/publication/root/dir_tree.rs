@@ -21,12 +21,13 @@
 //! updated incrementally in `O(dirty)` without rescanning untouched leaves.
 
 use super::super::publisher::{PreparedDirtyPage, PreparedTableDelta};
+use super::super::reader::DirBlockSource;
 use super::super::{
     durability, RelationalRowPageArtifactMetadata, RelationalRowPageDirGeneration,
     RelationalRowPageIntegrity, RelationalRowPagePhysicalGeneration,
     RelationalRowPagePublicationConfig, RelationalRowPagePublicationError,
     RelationalRowPageRootDescriptor, RelationalRowPageRootReader, RelationalRowPageTableRoot,
-    RowPageDirBlockRef, RowPageDirTableRoot, DEFAULT_ROW_PAGE_DIR_INTERIOR_FANOUT,
+    RowPageDirBlockRef, RowPageDirTableRoot, ServingCache, DEFAULT_ROW_PAGE_DIR_INTERIOR_FANOUT,
 };
 use super::{
     checkpoint, prepare_dirty_page_with_work_context, PageArtifactWriter, RowPageRewriteControls,
@@ -37,8 +38,9 @@ use crate::io::read_exact_at;
 use crate::relational::RelationalRowPageId;
 use hawdb_integrity::{IntegrityHasher, Sha256Digest, SHA256_BYTES};
 use hawdb_storage_codec::row_page_dir::{
-    decode_verified_block, encode_block, RowPageDirBlock, RowPageDirInteriorEntry,
-    RowPageDirLeafEntry, MAX_ROW_PAGE_DIR_TREE_HEIGHT,
+    decode_verified_block, encode_block, select_in_previously_verified_block,
+    select_ordinal_in_previously_verified_block, RowPageDirBlock, RowPageDirInteriorEntry,
+    RowPageDirLeafEntry, RowPageDirSelection, MAX_ROW_PAGE_DIR_TREE_HEIGHT,
 };
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::{BufWriter, Write};
@@ -1637,17 +1639,26 @@ pub(in crate::relational::row_page::publication) fn read_block_from_file(
     file: &File,
     block_ref: RowPageDirBlockRef,
 ) -> Result<RowPageDirBlock, RelationalRowPagePublicationError> {
+    read_block_bytes_from_file(file, block_ref).map(|(_, block)| block)
+}
+
+pub(in crate::relational::row_page::publication) fn read_block_bytes_from_file(
+    file: &File,
+    block_ref: RowPageDirBlockRef,
+) -> Result<(Vec<u8>, RowPageDirBlock), RelationalRowPagePublicationError> {
     let mut buf = vec![0_u8; block_ref.len as usize];
     read_exact_at(file, &mut buf, block_ref.offset)
         .map_err(durability("read row-page directory block"))?;
-    decode_verified_block(&buf, block_ref)
-        .map_err(|error| RelationalRowPagePublicationError::Corrupt(error.to_string()))
+    let block = decode_verified_block(&buf, block_ref)
+        .map_err(|error| RelationalRowPagePublicationError::Corrupt(error.to_string()))?;
+    Ok((buf, block))
 }
 
 pub(in crate::relational::row_page::publication) fn find_descriptor(
     reader: &RelationalRowPageRootReader,
     dir_root: RowPageDirTableRoot,
     encoded_key: &[u8],
+    serving: Option<&ServingCache>,
 ) -> Result<
     (Option<(u64, RelationalRowPageRootDescriptor)>, usize),
     RelationalRowPagePublicationError,
@@ -1657,8 +1668,37 @@ pub(in crate::relational::row_page::publication) fn find_descriptor(
     let mut reads = 0_usize;
     let mut ordinal_base = 0_u64;
     loop {
-        let block = reader.read_dir_block(block_ref)?;
+        let source = reader.read_dir_block_source(block_ref, serving)?;
         reads += 1;
+        let block = match source {
+            DirBlockSource::Read(block) => block,
+            DirBlockSource::Cached(lease) => {
+                let selected =
+                    select_in_previously_verified_block(&lease.into_bytes(), encoded_key).map_err(
+                        |error| RelationalRowPagePublicationError::Corrupt(error.to_string()),
+                    )?;
+                match selected {
+                    RowPageDirSelection::Leaf { index, entry } if height == 1 => {
+                        let descriptor = leaf_to_descriptor(&entry)?;
+                        return Ok((Some((ordinal_base + index, descriptor)), reads));
+                    }
+                    RowPageDirSelection::Child {
+                        pages_before,
+                        child,
+                    } if height > 1 => {
+                        ordinal_base = ordinal_base.saturating_add(pages_before);
+                        block_ref = child;
+                        height -= 1;
+                        continue;
+                    }
+                    _ => {
+                        return Err(RelationalRowPagePublicationError::Corrupt(
+                            "row-page directory block kind does not match height".to_string(),
+                        ))
+                    }
+                }
+            }
+        };
         match (height, block) {
             (1, RowPageDirBlock::Leaf(entries)) => {
                 // Match flat binary search: select the first entry with
@@ -1698,11 +1738,40 @@ pub(in crate::relational::row_page::publication) fn read_descriptor_by_ordinal(
     reader: &RelationalRowPageRootReader,
     dir_root: RowPageDirTableRoot,
     mut ordinal: u64,
+    serving: Option<&ServingCache>,
 ) -> Result<RelationalRowPageRootDescriptor, RelationalRowPagePublicationError> {
     let mut block_ref = dir_root.root;
     let mut height = dir_root.height;
     loop {
-        let block = reader.read_dir_block(block_ref)?;
+        let block = match reader.read_dir_block_source(block_ref, serving)? {
+            DirBlockSource::Read(block) => block,
+            DirBlockSource::Cached(lease) => {
+                let selected =
+                    select_ordinal_in_previously_verified_block(&lease.into_bytes(), ordinal)
+                        .map_err(|error| {
+                            RelationalRowPagePublicationError::Corrupt(error.to_string())
+                        })?;
+                match selected {
+                    Some(RowPageDirSelection::Leaf { entry, .. }) if height == 1 => {
+                        return leaf_to_descriptor(&entry);
+                    }
+                    Some(RowPageDirSelection::Child {
+                        pages_before,
+                        child,
+                    }) if height > 1 => {
+                        ordinal -= pages_before;
+                        block_ref = child;
+                        height -= 1;
+                        continue;
+                    }
+                    _ => {
+                        return Err(RelationalRowPagePublicationError::Corrupt(
+                            "row-page directory ordinal does not match its blocks".to_string(),
+                        ))
+                    }
+                }
+            }
+        };
         match (height, block) {
             (1, RowPageDirBlock::Leaf(entries)) => {
                 let entry = entries.get(ordinal as usize).ok_or_else(|| {

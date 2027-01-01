@@ -143,6 +143,7 @@ pub(crate) struct ProjectedPointReadRequest<'a> {
     pub(crate) task: &'a RuntimeTaskContext,
     pub(crate) hydration_fields: Option<&'a [usize]>,
     pub(crate) allocations: Option<&'a crate::background::CheckpointDecodeContext>,
+    pub(crate) cache_use: super::demand::ReadCacheUse,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -387,12 +388,19 @@ impl RelationalRowPageSnapshotReader {
                 "partition absence lower key cannot be encoded: {error}"
             ))
         })?;
-        let descriptor = self
+        // A foreground append commit runs this proof, so it shares the directory
+        // blocks that reads keep in the serving cache.
+        let (found, _) = self
             .view
             .base()
-            .find_table_page_descriptor(table, lower)
+            .find_table_page_descriptor_accounted_encoded_with_work_context(
+                table,
+                &encoded_lower,
+                None,
+                Some(self.demand.serving_cache()),
+            )
             .map_err(|error| self.map_row_publication_error(error))?;
-        let Some(descriptor) = descriptor else {
+        let Some(descriptor) = found.map(|(_, read)| read.descriptor) else {
             return Ok(decided(true));
         };
         if descriptor.upper_bound.as_slice() < encoded_lower.as_slice() {
@@ -479,6 +487,7 @@ impl RelationalRowPageSnapshotReader {
             task,
             hydration_fields: Some(requested_fields),
             allocations: None,
+            cache_use: super::demand::ReadCacheUse::Serving,
         })
     }
 
@@ -513,6 +522,7 @@ impl RelationalRowPageSnapshotReader {
             task,
             hydration_fields: Some(hydration_fields),
             allocations: None,
+            cache_use: super::demand::ReadCacheUse::Serving,
         })
     }
 
@@ -715,6 +725,7 @@ impl RelationalRowPageSnapshotReader {
             task,
             hydration_fields: None,
             allocations: None,
+            cache_use: super::demand::ReadCacheUse::Serving,
         })
     }
 
@@ -737,6 +748,7 @@ impl RelationalRowPageSnapshotReader {
             task,
             hydration_fields,
             allocations,
+            cache_use,
         } = request;
         let scratch = allocations.map(|context| crate::background::CheckpointDecodeContext {
             work: context.work.clone(),
@@ -821,6 +833,7 @@ impl RelationalRowPageSnapshotReader {
                             task,
                             hydration_fields,
                             allocations,
+                            cache_use,
                         },
                     )
                 } else if let Some(hydration_fields) = hydration_fields {

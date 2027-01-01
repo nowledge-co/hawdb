@@ -60,6 +60,7 @@ pub use delta::{
     DEFAULT_RELATIONAL_ROW_DELTA_RUNS, DEFAULT_RELATIONAL_ROW_DELTA_RUN_BYTES,
     RELATIONAL_ROW_DELTA_MANIFEST_FILE,
 };
+pub(crate) use demand::ReadCacheUse;
 pub use demand::{
     RelationalRowPageCumulativeReadRemaining, RelationalRowPageCumulativeReadReport,
     RelationalRowPageDemandReadError, RelationalRowPageDemandReadLimits,
@@ -81,6 +82,7 @@ pub use mutation::{
     RelationalRowPageMutationError, RelationalRowPageMutationPlan,
     RelationalRowPageMutationPlanner,
 };
+pub(crate) use publication::ServingCache;
 pub use publication::{
     relational_row_page_artifact_file, relational_row_page_dir_blocks_file,
     relational_row_page_manifest_generation_file, relational_row_page_root_descriptor_file,
