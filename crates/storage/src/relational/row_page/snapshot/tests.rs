@@ -601,7 +601,7 @@ fn overlay_projection_drops_unrequested_large_values_before_residency() {
     validate_overlay_row(recovered_row(&value), 3).unwrap();
     let resident_bytes = projected_overlay_resident_bytes(recovered_row(&value), &[1]).unwrap();
     assert!(resident_bytes < 1024);
-    let projected = project_overlay_value(recovered_row(&value), &[1], true, None).unwrap();
+    let projected = project_overlay_value(&value, &[1], true, None).unwrap();
     let RelationalRowPageProjectedOverlayValue::Present {
         fields,
         binds_overlay_overflow,

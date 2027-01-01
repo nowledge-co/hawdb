@@ -641,7 +641,7 @@ impl RelationalRowPageSnapshotReader {
             let unbound_overlay =
                 selected_live || (!selected_live && self.overlay_overflow.is_none());
             let value = project_overlay_value(
-                recovered_row(&value),
+                &value,
                 requested_fields,
                 !selected_live && self.overlay_overflow.is_some(),
                 None,
@@ -794,7 +794,7 @@ impl RelationalRowPageSnapshotReader {
                     .admit_overlay(1, overlay_resident_bytes)
                     .map_err(map_demand_error)?;
                 let value = project_overlay_value(
-                    recovered_row(&value),
+                    &value,
                     requested_fields,
                     !selected_live && self.overlay_overflow.is_some(),
                     scratch.as_ref(),
@@ -1581,7 +1581,7 @@ impl<'a> StreamingOverlayCursor<'a> {
         let value = match selected.value {
             RelationalRowPageOverlayRangeValue::Projected(value) => value,
             RelationalRowPageOverlayRangeValue::Live(row) => {
-                project_overlay_value(row, self.requested_fields, false, None)?
+                project_overlay_row(row, self.requested_fields, false, None)?
             }
         };
         Ok(Some((selected.key.into_owned(), value)))
@@ -1767,6 +1767,20 @@ fn clone_projection_key(
 }
 
 fn project_overlay_value(
+    value: &RelationalRowPageRecoveredValue,
+    requested_fields: &[usize],
+    binds_overlay_overflow: bool,
+    allocations: Option<&crate::background::CheckpointDecodeContext>,
+) -> Result<RelationalRowPageProjectedOverlayValue, RelationalRowPageSnapshotReadError> {
+    project_overlay_row(
+        recovered_row(value),
+        requested_fields,
+        binds_overlay_overflow,
+        allocations,
+    )
+}
+
+fn project_overlay_row(
     row: Option<&crate::relational::RelationalRow>,
     requested_fields: &[usize],
     binds_overlay_overflow: bool,
