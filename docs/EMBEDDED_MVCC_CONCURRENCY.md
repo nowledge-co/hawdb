@@ -116,6 +116,36 @@ serializable SQL statements acquire locks without entering the commit
 sequencer for an epoch check. They validate at commit as before. Locks
 remain held through the original commit and durability boundary.
 
+## Validated current read after ordinary SELECTs
+
+For pessimistic Serializable transactions that read before taking a lock,
+`ConcurrentDatabase::begin_transaction_with_validated_current_read(options)`
+allows the first locking SQL statement to use a newer committed view if
+every earlier ordinary SQL SELECT remains valid. For example, a writer
+can look up a rate in one row before incrementing a different counter.
+Once it gets the lock, it can use the previous writer's committed counter
+value if the rate and all other observed inputs stayed valid.
+
+```rust
+let options = ConcurrentTransactionOptions::default()
+    .with_isolation(TransactionIsolation::Serializable);
+let mut tx = db.begin_transaction_with_validated_current_read(options)?;
+tx.query_sql("SELECT rate FROM rates WHERE id = 1")?;
+tx.query_sql("UPDATE counters SET value = value + 1 WHERE id = 2")?;
+tx.commit()?;
+```
+
+A change to an earlier dependency can now cause a retryable conflict at
+the locking statement. Roll back and replay the entire request only when
+safe. Never retry just the last statement. A successful refresh moves the
+base epoch and preserves the full dependency set and budget for commit.
+It does not rerun any queries. A locking read, mutation, compound query
+or Cypher statement closes the opportunity for later refreshes.
+
+This mode can add a validation pass and workspace construction under the
+commit owner. Use the ordinary begin API for a fixed serializable snapshot,
+or the initial current read API to pin the view on the first ordinary read.
+
 ## Serializable SQL point projections
 
 For a table with at most 16 columns and a single BIGINT primary key,

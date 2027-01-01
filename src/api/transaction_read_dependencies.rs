@@ -222,24 +222,42 @@ impl TransactionReadDependencies {
         result
     }
 
-    pub(super) fn validate(&self, db: &Database) -> Result<()> {
+    fn check_source(&self, db: &Database) -> Result<()> {
         self.ensure_complete()?;
         if self.source != db.instance_identity()? {
             return Err(refusal("transaction source instance or branch changed"));
         }
+        Ok(())
+    }
+
+    pub(super) fn validate(&self, db: &Database) -> Result<()> {
+        self.check_source(db)?;
         db.runtime
             .get()?
             .store
             .validate_read_dependencies(&self.graph)
-            .map_err(|e| match e {
-                GraphReadDependencyError::Conflict(conflict) => HawDBError::TransactionConflict {
-                    read_epoch: self.graph.source_epoch(),
-                    committed_epoch: conflict.committed_epoch,
-                    key: format!("read dependency {:?}", conflict.key),
-                },
-                GraphReadDependencyError::Unavailable(error) => error,
-                other => refusal(other.to_string()),
-            })
+            .map_err(|e| self.validation_error(e))
+    }
+
+    pub(super) fn advance(&mut self, db: &Database) -> Result<()> {
+        self.check_source(db)?;
+        db.runtime
+            .get()?
+            .store
+            .advance_read_dependencies(&mut self.graph)
+            .map_err(|e| self.validation_error(e))
+    }
+
+    fn validation_error(&self, error: GraphReadDependencyError) -> HawDBError {
+        match error {
+            GraphReadDependencyError::Conflict(conflict) => HawDBError::TransactionConflict {
+                read_epoch: self.graph.source_epoch(),
+                committed_epoch: conflict.committed_epoch,
+                key: format!("read dependency {:?}", conflict.key),
+            },
+            GraphReadDependencyError::Unavailable(error) => error,
+            other => refusal(other.to_string()),
+        }
     }
 }
 
