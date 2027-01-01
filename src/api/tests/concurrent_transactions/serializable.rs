@@ -2377,3 +2377,113 @@ fn serializable_point_projection_preserves_other_reads_and_row_writes() {
         );
     }
 }
+
+#[test]
+fn serializable_single_key_insert_tracks_absence_for_stable_scalar_types() {
+    for (ty, first, other) in [
+        ("BIGINT", Value::Int(i64::MIN), Value::Int(i64::MAX)),
+        ("BOOLEAN", Value::Bool(false), Value::Bool(true)),
+        (
+            "TEXT",
+            Value::String("north".into()),
+            Value::String("north-east".into()),
+        ),
+        ("BYTEA", Value::Binary(vec![0]), Value::Binary(vec![0, 1])),
+        (
+            "UUID",
+            Value::Uuid(hawdb_core::Uuid::from_u128(1)),
+            Value::Uuid(hawdb_core::Uuid::from_u128(2)),
+        ),
+    ] {
+        for same in [false, true] {
+            let mut initial = Database::new();
+            initial
+                .query_sql(&format!(
+                    "CREATE TABLE ledger (id {ty} PRIMARY KEY, amount BIGINT)"
+                ))
+                .unwrap();
+            let db = ConcurrentDatabase::new(initial);
+            let mut tx = db
+                .begin_transaction(options(crate::ConcurrentTransactionMode::Optimistic))
+                .unwrap();
+            tx.query_sql_with_params(
+                "INSERT INTO ledger (amount,id) VALUES (10,$1)",
+                std::slice::from_ref(&first),
+            )
+            .unwrap();
+            let usage = tx.read_dependency_usage().unwrap();
+            assert_eq!(
+                (usage.exact_relational_rows, usage.relational_table_domains),
+                (1, 0),
+                "{ty}"
+            );
+            let key = if same { &first } else { &other };
+            update_input(
+                &db,
+                "INSERT INTO ledger VALUES ($1,20)",
+                std::slice::from_ref(key),
+            );
+            let result = tx.commit();
+            if same {
+                assert!(
+                    result.unwrap_err().is_retryable_transaction_conflict(),
+                    "{ty}"
+                );
+            } else {
+                result.unwrap();
+            }
+            let rows = db
+                .query_sql("SELECT amount FROM ledger ORDER BY amount")
+                .unwrap()
+                .rows;
+            assert_eq!(rows.len(), if same { 1 } else { 2 });
+            assert_eq!(rows[0]["amount"], Value::Int(if same { 20 } else { 10 }));
+        }
+    }
+}
+
+#[test]
+fn serializable_mixed_key_inserts_keep_all_points_and_detect_aba() {
+    let mut initial = Database::new();
+    initial
+        .query_sql("CREATE TABLE entries (tenant TEXT, seq BIGINT, PRIMARY KEY(tenant,seq))")
+        .unwrap();
+    let db = ConcurrentDatabase::new(initial);
+    let mut tx = db
+        .begin_transaction(options(crate::ConcurrentTransactionMode::Optimistic))
+        .unwrap();
+    tx.query_sql("INSERT INTO entries VALUES ('a',1)").unwrap();
+    tx.query_sql("INSERT INTO entries VALUES ('b',1)").unwrap();
+    assert_eq!(tx.read_dependency_usage().unwrap().exact_relational_rows, 2);
+    update_input(&db, "INSERT INTO entries VALUES ('a',1)", &[]);
+    update_input(&db, "DELETE FROM entries WHERE tenant='a' AND seq=1", &[]);
+    assert!(tx.commit().unwrap_err().is_retryable_transaction_conflict());
+    assert!(db
+        .query_sql("SELECT seq FROM entries")
+        .unwrap()
+        .rows
+        .is_empty());
+}
+
+#[test]
+fn oversized_insert_key_keeps_table_dependency() {
+    let mut initial = Database::new();
+    initial
+        .query_sql("CREATE TABLE ledger (id TEXT PRIMARY KEY)")
+        .unwrap();
+    let db = ConcurrentDatabase::new(initial);
+    let mut tx = db
+        .begin_transaction(options(crate::ConcurrentTransactionMode::Optimistic))
+        .unwrap();
+    tx.query_sql_with_params(
+        "INSERT INTO ledger VALUES ($1)",
+        &[Value::String("x".repeat(4096))],
+    )
+    .unwrap();
+    assert_eq!(
+        tx.read_dependency_usage().unwrap().relational_table_domains,
+        1
+    );
+    update_input(&db, "INSERT INTO ledger VALUES ('other')", &[]);
+    assert!(tx.commit().unwrap_err().is_retryable_transaction_conflict());
+}
