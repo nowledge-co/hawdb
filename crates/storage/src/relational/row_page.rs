@@ -82,6 +82,7 @@ pub use mutation::{
     RelationalRowPageMutationError, RelationalRowPageMutationPlan,
     RelationalRowPageMutationPlanner,
 };
+pub(crate) use publication::ServingCache;
 pub use publication::{
     relational_row_page_artifact_file, relational_row_page_dir_blocks_file,
     relational_row_page_manifest_generation_file, relational_row_page_root_descriptor_file,
@@ -100,7 +101,7 @@ pub use publication::{
     RELATIONAL_ROW_PAGE_MANIFEST_FILE, ROW_DIR_MIGRATE_DIR,
 };
 #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
-pub(crate) use publication::{BulkTableRootInput, ServingCache, StreamingRowPageBulkWriter};
+pub(crate) use publication::{BulkTableRootInput, StreamingRowPageBulkWriter};
 pub use recovery::RelationalRowPageRecoveryStatus;
 pub(crate) use snapshot::ProjectedPointReadRequest as CheckpointSnapshotPointRequest;
 pub use snapshot::{
