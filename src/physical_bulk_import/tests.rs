@@ -2010,3 +2010,382 @@ fn scaling_and_wide_key_peak_memory_mixed_workload() {
         std::fs::remove_dir_all(&dir).unwrap();
     }
 }
+
+#[test]
+fn bulk_import_writes_skrpgm06_directly_with_zero_first_open_migration() {
+    use hawdb_storage::relational::{
+        relational_row_page_dir_blocks_file, relational_row_page_root_descriptor_file,
+        relational_row_page_root_key_file, RelationalRowPagePublicationConfig,
+        RelationalRowPageRootReader, RowPageDirMigrator,
+    };
+
+    let dir = unique_test_dir("skrpgm06-direct-publish");
+    let mut builder = PhysicalBulkImportBuilder::new(&dir, PhysicalBulkImportOptions::default());
+    builder
+        .execute_sql_ddl(
+            "CREATE TABLE items (id BIGINT PRIMARY KEY NOT NULL, tag TEXT NOT NULL, body TEXT NOT NULL)",
+        )
+        .unwrap();
+    builder
+        .execute_sql_ddl("CREATE INDEX idx_items_tag ON items (tag)")
+        .unwrap();
+    let (mut relational, graph, sealer) = builder.into_writers().unwrap();
+    let mut table = relational.begin_table_presorted("items").unwrap();
+    let row_count = 4_000_i64;
+    for id in 0..row_count {
+        table
+            .push_row(vec![
+                RelationalValue::BigInt(id),
+                RelationalValue::Text(format!("tag-{}", id % 16)),
+                RelationalValue::Text(format!("body-{id:06}-{}", "x".repeat(256))),
+            ])
+            .unwrap();
+    }
+    table.finish().unwrap();
+    sealer
+        .seal(relational.finish().unwrap(), graph.finish().unwrap())
+        .unwrap();
+
+    // 1. Fresh bulk-imported store is already format 6 (SKRPGM06 + SKRPDB01).
+    let root_reader = RelationalRowPageRootReader::open_generation(
+        &dir,
+        1,
+        RelationalRowPagePublicationConfig::default(),
+    )
+    .unwrap();
+    assert_eq!(root_reader.manifest().format_version, 6);
+    assert!(
+        !RowPageDirMigrator::needs_migration(root_reader.manifest()),
+        "fresh SKRPGM06 bulk import must not need background migration"
+    );
+    assert!(
+        dir.join(relational_row_page_dir_blocks_file(1)).exists(),
+        "SKRPDB01 directory blocks file must be published"
+    );
+    assert!(
+        !dir.join(relational_row_page_root_descriptor_file(1))
+            .exists(),
+        "legacy flat descriptor file must not be created"
+    );
+    assert!(
+        !dir.join(relational_row_page_root_key_file(1)).exists(),
+        "legacy flat key file must not be created"
+    );
+    assert_eq!(root_reader.manifest().dir_generations.len(), 1);
+    assert_eq!(root_reader.manifest().dir_generations[0].generation, 1);
+    assert!(root_reader.manifest().dir_generations[0].allocated_bytes > 0);
+    drop(root_reader);
+
+    // 2. First writable open with background maintenance enabled performs zero
+    //    row-directory migration and preserves all reads and subsequent writes.
+    {
+        let mut db = Database::open_with_config(
+            &dir,
+            DatabaseConfig {
+                automatic_checkpoint_max_age: std::time::Duration::from_secs(3600),
+                runtime_capabilities: hawdb_core::RuntimeCapabilities::shared_host(),
+                ..DatabaseConfig::default()
+            },
+        )
+        .unwrap();
+        fn find_row_dir_migrate_dirs(root: &std::path::Path) -> Vec<std::path::PathBuf> {
+            let mut found = Vec::new();
+            let mut stack = vec![root.to_path_buf()];
+            while let Some(dir) = stack.pop() {
+                if let Ok(entries) = std::fs::read_dir(&dir) {
+                    for entry in entries.flatten() {
+                        let path = entry.path();
+                        if path.file_name().and_then(|n| n.to_str()) == Some(".row-dir-migrate") {
+                            found.push(path);
+                        } else if path.is_dir() {
+                            stack.push(path);
+                        }
+                    }
+                }
+            }
+            found
+        }
+        assert!(
+            find_row_dir_migrate_dirs(&dir).is_empty(),
+            "first writable open must not create .row-dir-migrate staging"
+        );
+        assert_eq!(
+            sql_scalar_i64(db.query_sql("SELECT COUNT(*) FROM items").unwrap()),
+            row_count
+        );
+        assert_eq!(
+            sql_scalar_i64(
+                db.query_sql("SELECT COUNT(*) FROM items WHERE tag = 'tag-7'")
+                    .unwrap()
+            ),
+            row_count / 16
+        );
+        db.query_sql("INSERT INTO items (id, tag, body) VALUES (99999, 'tag-new', 'fresh')")
+            .unwrap();
+        db.query_sql("UPDATE items SET body = 'updated' WHERE id = 42")
+            .unwrap();
+        db.query_sql("DELETE FROM items WHERE id = 100").unwrap();
+        db.checkpoint().unwrap();
+        assert!(
+            find_row_dir_migrate_dirs(&dir).is_empty(),
+            "post-checkpoint store must never create .row-dir-migrate staging"
+        );
+    }
+
+    // 3. Reopen strictly after checkpoint and confirm format stays 6 and rows match.
+    {
+        let mut db = Database::open_with_config(
+            &dir,
+            DatabaseConfig {
+                recovery_mode: crate::RecoveryMode::Strict,
+                ..DatabaseConfig::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            sql_scalar_i64(db.query_sql("SELECT COUNT(*) FROM items").unwrap()),
+            row_count
+        );
+        let updated = db
+            .query_sql("SELECT body FROM items WHERE id = 42")
+            .unwrap();
+        assert_eq!(
+            updated.rows[0]["body"],
+            Value::String("updated".to_string())
+        );
+        let inserted = db
+            .query_sql("SELECT body FROM items WHERE id = 99999")
+            .unwrap();
+        assert_eq!(inserted.rows[0]["body"], Value::String("fresh".to_string()));
+        let mut latest: Option<(u64, std::path::PathBuf)> = None;
+        let mut stack = vec![dir.clone()];
+        while let Some(cur) = stack.pop() {
+            if let Ok(entries) = std::fs::read_dir(&cur) {
+                for entry in entries.flatten() {
+                    let path = entry.path();
+                    if path.is_dir() {
+                        stack.push(path);
+                    } else if let Some(gen_id) =
+                        path.file_name().and_then(|n| n.to_str()).and_then(|name| {
+                            name.strip_prefix("relational-row-pages-")?
+                                .strip_suffix(".manifest.hawdb")?
+                                .parse::<u64>()
+                                .ok()
+                        })
+                        && latest.as_ref().is_none_or(|(best, _)| gen_id > *best)
+                    {
+                        latest = Some((gen_id, cur.clone()));
+                    }
+                }
+            }
+        }
+        let (latest_gen, live_root) = latest.expect("checkpointed row-page manifest must exist");
+        assert!(
+            latest_gen >= 2,
+            "checkpoint must have advanced row-page generation"
+        );
+        let reader = RelationalRowPageRootReader::open_generation(
+            &live_root,
+            latest_gen,
+            RelationalRowPagePublicationConfig::default(),
+        )
+        .unwrap();
+        assert_eq!(reader.manifest().format_version, 6);
+        assert!(!RowPageDirMigrator::needs_migration(reader.manifest()));
+    }
+
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn bulk_import_empty_tables_write_skrpgm06_without_empty_dir_blocks_file() {
+    use hawdb_storage::relational::{
+        relational_row_page_dir_blocks_file, RelationalRowPagePublicationConfig,
+        RelationalRowPageRootReader, RowPageDirMigrator,
+    };
+
+    let dir = unique_test_dir("skrpgm06-empty-tables");
+    let mut builder = PhysicalBulkImportBuilder::new(&dir, PhysicalBulkImportOptions::default());
+    builder
+        .execute_sql_ddl("CREATE TABLE empty_items (id BIGINT PRIMARY KEY NOT NULL, body TEXT)")
+        .unwrap();
+    let (relational, graph, sealer) = builder.into_writers().unwrap();
+    sealer
+        .seal(relational.finish().unwrap(), graph.finish().unwrap())
+        .unwrap();
+
+    let reader = RelationalRowPageRootReader::open_generation(
+        &dir,
+        1,
+        RelationalRowPagePublicationConfig::default(),
+    )
+    .unwrap();
+    assert_eq!(reader.manifest().format_version, 6);
+    assert!(!RowPageDirMigrator::needs_migration(reader.manifest()));
+    assert!(reader.manifest().dir_generations.is_empty());
+    assert!(
+        !dir.join(relational_row_page_dir_blocks_file(1)).exists(),
+        "empty bulk import must not publish an empty dir.blocks file"
+    );
+    drop(reader);
+
+    let mut db = Database::open(&dir).unwrap();
+    db.query_sql("INSERT INTO empty_items (id, body) VALUES (1, 'ok')")
+        .unwrap();
+    db.checkpoint().unwrap();
+    assert_eq!(
+        sql_scalar_i64(db.query_sql("SELECT COUNT(*) FROM empty_items").unwrap()),
+        1
+    );
+    drop(db);
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+#[ignore = "manual SKRPGM06 vs legacy flat bulk-import comparison for #3223"]
+fn skrpgm06_vs_legacy_flat_large_import_and_first_open_comparison() {
+    use hawdb_storage::relational::{
+        RelationalRowPagePublicationConfig, RelationalRowPageRootReader, RowPageDirMigrator,
+    };
+    use std::time::{Duration, Instant};
+
+    fn dir_bytes(root: &std::path::Path) -> u64 {
+        let mut total = 0u64;
+        let mut stack = vec![root.to_path_buf()];
+        while let Some(cur) = stack.pop() {
+            if let Ok(entries) = std::fs::read_dir(&cur) {
+                for entry in entries.flatten() {
+                    let path = entry.path();
+                    if path.is_dir() {
+                        stack.push(path);
+                    } else if let Ok(meta) = entry.metadata() {
+                        total = total.saturating_add(meta.len());
+                    }
+                }
+            }
+        }
+        total
+    }
+
+    fn current_live_format(root: &std::path::Path) -> u16 {
+        let mut latest: Option<(u64, std::path::PathBuf)> = None;
+        let mut stack = vec![root.to_path_buf()];
+        while let Some(cur) = stack.pop() {
+            if let Ok(entries) = std::fs::read_dir(&cur) {
+                for entry in entries.flatten() {
+                    let path = entry.path();
+                    if path.is_dir() {
+                        stack.push(path);
+                    } else if let Some(gen_id) =
+                        path.file_name().and_then(|n| n.to_str()).and_then(|name| {
+                            name.strip_prefix("relational-row-pages-")?
+                                .strip_suffix(".manifest.hawdb")?
+                                .parse::<u64>()
+                                .ok()
+                        })
+                        && latest.as_ref().is_none_or(|(best, _)| gen_id > *best)
+                    {
+                        latest = Some((gen_id, cur.clone()));
+                    }
+                }
+            }
+        }
+        let (gen_id, dir) = latest.expect("row-page manifest must exist");
+        RelationalRowPageRootReader::open_generation(
+            &dir,
+            gen_id,
+            RelationalRowPagePublicationConfig::default(),
+        )
+        .unwrap()
+        .manifest()
+        .format_version
+    }
+
+    const ROWS: i64 = 100_000;
+    let payload = "x".repeat(256);
+
+    for (label, legacy_flat) in [
+        ("before_legacy_flat", true),
+        ("after_skrpgm06_direct", false),
+    ] {
+        let dir = unique_test_dir(label);
+        let import_started = Instant::now();
+        let mut builder =
+            PhysicalBulkImportBuilder::new(&dir, PhysicalBulkImportOptions::default());
+        if legacy_flat {
+            builder = builder.with_legacy_flat_row_directory_for_test();
+        }
+        builder
+            .execute_sql_ddl(
+                "CREATE TABLE items (id BIGINT PRIMARY KEY NOT NULL, tag TEXT NOT NULL, body TEXT NOT NULL)",
+            )
+            .unwrap();
+        let (mut rel, graph, sealer) = builder.into_writers().unwrap();
+        let mut table = rel.begin_table_presorted("items").unwrap();
+        for id in 0..ROWS {
+            table
+                .push_row(vec![
+                    RelationalValue::BigInt(id),
+                    RelationalValue::Text(format!("tag-{}", id % 64)),
+                    RelationalValue::Text(format!("{id:08}-{payload}")),
+                ])
+                .unwrap();
+        }
+        table.finish().unwrap();
+        sealer
+            .seal(rel.finish().unwrap(), graph.finish().unwrap())
+            .unwrap();
+        let import_ms = import_started.elapsed().as_secs_f64() * 1_000.0;
+        let sealed_bytes = dir_bytes(&dir);
+        let root_reader = RelationalRowPageRootReader::open_generation(
+            &dir,
+            1,
+            RelationalRowPagePublicationConfig::default(),
+        )
+        .unwrap();
+        let sealed_fmt = root_reader.manifest().format_version;
+        let needs_migration = RowPageDirMigrator::needs_migration(root_reader.manifest());
+        let dir_artifact_bytes = root_reader.manifest().root_descriptor_artifact.encoded_len
+            + root_reader.manifest().root_key_artifact.encoded_len;
+        drop(root_reader);
+
+        // First writable open with shared_host background maintenance enabled.
+        let open_started = Instant::now();
+        let mut db = Database::open_with_config(
+            &dir,
+            DatabaseConfig {
+                automatic_checkpoint_max_age: Duration::from_secs(3600),
+                runtime_capabilities: hawdb_core::RuntimeCapabilities::shared_host(),
+                ..DatabaseConfig::default()
+            },
+        )
+        .unwrap();
+        let open_ms = open_started.elapsed().as_secs_f64() * 1_000.0;
+        let migration_started = Instant::now();
+        if needs_migration {
+            db.query_sql("INSERT INTO items (id, tag, body) VALUES (9999999, 't', 'm')")
+                .unwrap();
+            let deadline = Instant::now() + Duration::from_secs(60);
+            while current_live_format(&dir) < 6 {
+                assert!(Instant::now() < deadline, "legacy migration timed out");
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        }
+        let migration_ms = if needs_migration {
+            migration_started.elapsed().as_secs_f64() * 1_000.0
+        } else {
+            0.0
+        };
+        let post_open_bytes = dir_bytes(&dir);
+        let migration_delta_bytes = if needs_migration {
+            post_open_bytes.saturating_sub(sealed_bytes)
+        } else {
+            0
+        };
+        eprintln!(
+            "[{label}] rows={ROWS} sealed_fmt={sealed_fmt} needs_migration={needs_migration} import_ms={import_ms:.1} dir_bytes={dir_artifact_bytes} sealed_bytes={sealed_bytes} open_ms={open_ms:.1} first_open_migration_ms={migration_ms:.1} first_open_migration_delta_bytes={migration_delta_bytes}"
+        );
+        drop(db);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+}

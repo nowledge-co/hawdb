@@ -57,7 +57,8 @@ fn with_backed_off_legacy_owner(backoff: Duration, check: impl FnOnce(&Control, 
     let mut builder = crate::physical_bulk_import::PhysicalBulkImportBuilder::new(
         &fixture.0,
         crate::physical_bulk_import::PhysicalBulkImportOptions::default(),
-    );
+    )
+    .with_legacy_flat_row_directory_for_test();
     builder
         .execute_sql_ddl("CREATE TABLE items (id BIGINT PRIMARY KEY NOT NULL)")
         .unwrap();

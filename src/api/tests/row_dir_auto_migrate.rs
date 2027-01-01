@@ -205,7 +205,8 @@ fn legacy_database_cuts_over_when_directory_syncs_outlast_the_quantum() {
     let mut builder = crate::physical_bulk_import::PhysicalBulkImportBuilder::new(
         &dir,
         crate::physical_bulk_import::PhysicalBulkImportOptions::default(),
-    );
+    )
+    .with_legacy_flat_row_directory_for_test();
     builder
         .execute_sql_ddl("CREATE TABLE items (id BIGINT PRIMARY KEY NOT NULL, body TEXT NOT NULL)")
         .unwrap();

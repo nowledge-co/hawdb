@@ -1502,6 +1502,136 @@ pub(in crate::relational::row_page::publication) fn build_chunked_root(
     })
 }
 
+pub(in crate::relational::row_page::publication) struct ChunkedBulkRootOutput {
+    pub(in crate::relational::row_page::publication) tables: Vec<RelationalRowPageTableRoot>,
+    pub(in crate::relational::row_page::publication) root_page_count: u64,
+    pub(in crate::relational::row_page::publication) live_pages: u64,
+    pub(in crate::relational::row_page::publication) live_bytes: u64,
+    pub(in crate::relational::row_page::publication) dir_artifact:
+        RelationalRowPageArtifactMetadata,
+    pub(in crate::relational::row_page::publication) dir_generations:
+        Vec<RelationalRowPageDirGeneration>,
+}
+
+/// Writes an `SKRPDB01` chunked directory tree directly from sorted bulk-import
+/// table descriptors so generation-1 bulk imports publish `SKRPGM06` without a
+/// first-open background migration (`hawdb#3223`).
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+pub(in crate::relational::row_page::publication) fn write_chunked_bulk_root(
+    dir_file: File,
+    generation: u64,
+    config: RelationalRowPagePublicationConfig,
+    tables: BTreeMap<String, super::super::BulkTableRootInput>,
+) -> Result<ChunkedBulkRootOutput, RelationalRowPagePublicationError> {
+    let mut writer = DirBlockWriter::new(dir_file, generation, None);
+    let mut descriptor_count = 0u64;
+    let mut key_bytes = 0u64;
+    let mut live_pages = 0u64;
+    let mut live_bytes = 0u64;
+    let mut table_roots = Vec::with_capacity(tables.len());
+
+    for (table_name, input) in tables {
+        let mut table_upper: Option<&[u8]> = None;
+        let mut leaves = Vec::with_capacity(input.descriptors.len());
+        for descriptor in &input.descriptors {
+            if let Some(prev_upper) = table_upper
+                && prev_upper >= descriptor.lower_bound.as_slice()
+            {
+                return Err(RelationalRowPagePublicationError::Admission(format!(
+                    "table {table_name} row-page bounds overlap or are unordered"
+                )));
+            }
+            if descriptor_count >= config.max_root_pages.get() {
+                return Err(RelationalRowPagePublicationError::Admission(format!(
+                    "row-page root exceeds page limit {}",
+                    config.max_root_pages
+                )));
+            }
+            let lower_len = u32::try_from(descriptor.lower_bound.len()).map_err(|_| {
+                RelationalRowPagePublicationError::Admission(
+                    "row-page lower bound length exceeds u32".to_string(),
+                )
+            })?;
+            let upper_len = u32::try_from(descriptor.upper_bound.len()).map_err(|_| {
+                RelationalRowPagePublicationError::Admission(
+                    "row-page upper bound length exceeds u32".to_string(),
+                )
+            })?;
+            key_bytes = key_bytes
+                .checked_add(u64::from(lower_len))
+                .and_then(|bytes| bytes.checked_add(u64::from(upper_len)))
+                .ok_or_else(|| {
+                    RelationalRowPagePublicationError::Admission(
+                        "row-page root key byte count overflow".to_string(),
+                    )
+                })?;
+            if key_bytes > config.max_root_key_bytes.get() {
+                return Err(RelationalRowPagePublicationError::Admission(format!(
+                    "row-page root keys contain {key_bytes} bytes, exceeding limit {}",
+                    config.max_root_key_bytes
+                )));
+            }
+
+            descriptor_count += 1;
+            live_pages += 1;
+            live_bytes = live_bytes
+                .checked_add(u64::from(descriptor.page_integrity.encoded_len))
+                .ok_or_else(|| {
+                    RelationalRowPagePublicationError::Admission(
+                        "row-page live bytes overflow".to_string(),
+                    )
+                })?;
+            table_upper = Some(descriptor.upper_bound.as_slice());
+            leaves.push(descriptor_to_leaf(descriptor));
+        }
+
+        let (dir_root, page_count, row_count, lower_bound, upper_bound) =
+            match build_tree_from_leaves(
+                &mut writer,
+                leaves,
+                super::super::DEFAULT_ROW_PAGE_DIR_LEAF_FANOUT,
+                super::super::DEFAULT_ROW_PAGE_DIR_INTERIOR_FANOUT,
+            )? {
+                Some((root_ref, lo, hi, pages, rows)) => (Some(root_ref), pages, rows, lo, hi),
+                None => (None, 0, 0, Vec::new(), Vec::new()),
+            };
+
+        table_roots.push(RelationalRowPageTableRoot {
+            last_row_id: input.last_row_id,
+            table: table_name,
+            schema: input.schema,
+            schema_digest: input.schema_digest,
+            column_count: input.column_count,
+            row_count,
+            next_page_id: input.next_page_id,
+            first_descriptor: 0,
+            page_count,
+            lower_bound,
+            upper_bound,
+            dir_root,
+        });
+    }
+
+    let dir_artifact = writer.finish()?;
+    let dir_generations = if dir_artifact.encoded_len > 0 {
+        vec![RelationalRowPageDirGeneration {
+            generation,
+            allocated_bytes: dir_artifact.encoded_len,
+        }]
+    } else {
+        Vec::new()
+    };
+
+    Ok(ChunkedBulkRootOutput {
+        tables: table_roots,
+        root_page_count: descriptor_count,
+        live_pages,
+        live_bytes,
+        dir_artifact,
+        dir_generations,
+    })
+}
+
 pub(in crate::relational::row_page::publication) fn read_block_from_file(
     file: &File,
     block_ref: RowPageDirBlockRef,
