@@ -475,7 +475,7 @@ fn snapshot_projection_moves_exclusive_payloads_and_preserves_shared_versions() 
         };
         let original = text.as_ptr();
         let pin = shared.then(|| source.clone());
-        let projected = project_overlay_value(
+        let projected = project_owned_overlay_value(
             RelationalRowPageRecoveredValue::Present(source),
             &[1],
             false,
@@ -509,7 +509,7 @@ fn overlay_projection_drops_unrequested_large_values_before_residency() {
     validate_overlay_row(&value, 3).unwrap();
     let resident_bytes = projected_overlay_resident_bytes(&value, &[1]).unwrap();
     assert!(resident_bytes < 1024);
-    let projected = project_overlay_value(value, &[1], true, None).unwrap();
+    let projected = project_overlay_value(&value, &[1], true, None).unwrap();
     let RelationalRowPageProjectedOverlayValue::Present {
         fields,
         binds_overlay_overflow,
