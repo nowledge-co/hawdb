@@ -442,6 +442,99 @@ impl RelationalRowPageRootReader {
         Ok(())
     }
 
+    /// Sequentially verifies every `SKRPDB01` block (magic, version, framing,
+    /// CRC32C, SHA-256, and key-range invariants) inside historical directory
+    /// block files retained by this `SKRPGM06` manifest.
+    pub fn scrub_dir_blocks(&self) -> Result<(usize, u64), RelationalRowPagePublicationError> {
+        use hawdb_storage_codec::row_page_dir::{
+            decode_block, MAX_ROW_PAGE_DIR_BLOCK_BYTES, ROW_PAGE_DIR_FORMAT_VERSION,
+            ROW_PAGE_DIR_HEADER_BYTES, ROW_PAGE_DIR_MAGIC, ROW_PAGE_DIR_TRAILER_BYTES,
+        };
+        if self.manifest.format_version != root::dir_tree::CHUNKED_DIR_FORMAT_VERSION {
+            return Ok((0, 0));
+        }
+        let mut verified_files = 0_usize;
+        let mut verified_bytes = 0_u64;
+        let mut header = [0_u8; ROW_PAGE_DIR_HEADER_BYTES];
+        let mut block_buf = Vec::new();
+        for entry in &self.manifest.dir_generations {
+            if entry.generation == self.manifest.generation {
+                continue;
+            }
+            let path = self
+                .directory
+                .join(relational_row_page_dir_blocks_file(entry.generation));
+            let file = File::open(&path)
+                .map_err(durability("open historical row-page directory blocks"))?;
+            let actual_len = file
+                .metadata()
+                .map_err(durability("stat historical row-page directory blocks"))?
+                .len();
+            if actual_len != entry.allocated_bytes {
+                return Err(RelationalRowPagePublicationError::Corrupt(format!(
+                    "historical row-page directory blocks length mismatch for {}: expected {}, got {actual_len}",
+                    path.display(),
+                    entry.allocated_bytes,
+                )));
+            }
+            let mut offset = 0_u64;
+            while offset < actual_len {
+                let remaining = actual_len - offset;
+                if remaining < (ROW_PAGE_DIR_HEADER_BYTES + ROW_PAGE_DIR_TRAILER_BYTES) as u64 {
+                    return Err(RelationalRowPagePublicationError::Corrupt(format!(
+                        "truncated row-page directory block in {} at offset {offset}",
+                        path.display(),
+                    )));
+                }
+                read_exact_at(&file, &mut header, offset)
+                    .map_err(durability("read row-page directory block header"))?;
+                if &header[0..8] != ROW_PAGE_DIR_MAGIC {
+                    return Err(RelationalRowPagePublicationError::Corrupt(format!(
+                        "invalid row-page directory block magic in {} at offset {offset}",
+                        path.display(),
+                    )));
+                }
+                let version = u16::from_le_bytes([header[8], header[9]]);
+                if version != ROW_PAGE_DIR_FORMAT_VERSION {
+                    return Err(RelationalRowPagePublicationError::Corrupt(format!(
+                        "unsupported row-page directory block version {version} in {} at offset {offset}",
+                        path.display(),
+                    )));
+                }
+                let payload_len =
+                    u32::from_le_bytes([header[16], header[17], header[18], header[19]]) as usize;
+                let total_len = ROW_PAGE_DIR_HEADER_BYTES
+                    .checked_add(payload_len)
+                    .and_then(|v| v.checked_add(ROW_PAGE_DIR_TRAILER_BYTES))
+                    .ok_or_else(|| {
+                        RelationalRowPagePublicationError::Corrupt(
+                            "row-page directory block length overflow".to_string(),
+                        )
+                    })?;
+                if total_len > MAX_ROW_PAGE_DIR_BLOCK_BYTES || total_len as u64 > remaining {
+                    return Err(RelationalRowPagePublicationError::Corrupt(format!(
+                        "row-page directory block length {total_len} out of bounds in {} at offset {offset}",
+                        path.display(),
+                    )));
+                }
+                block_buf.clear();
+                block_buf.resize(total_len, 0);
+                read_exact_at(&file, &mut block_buf, offset)
+                    .map_err(durability("read row-page directory block"))?;
+                decode_block(&block_buf).map_err(|error| {
+                    RelationalRowPagePublicationError::Corrupt(format!(
+                        "corrupt row-page directory block in {} at offset {offset}: {error}",
+                        path.display(),
+                    ))
+                })?;
+                offset = offset.saturating_add(total_len as u64);
+            }
+            verified_files = verified_files.saturating_add(1);
+            verified_bytes = verified_bytes.saturating_add(actual_len);
+        }
+        Ok((verified_files, verified_bytes))
+    }
+
     pub(crate) const fn publication_config(&self) -> RelationalRowPagePublicationConfig {
         self.config
     }
@@ -1364,6 +1457,84 @@ impl RelationalRowPageRootReader {
             .binary_search_by(|candidate| candidate.table.as_str().cmp(table))
             .map(|index| &self.manifest.tables[index])
             .map_err(|_| RelationalRowPagePublicationError::MissingTable(table.to_string()))
+    }
+
+    pub(in crate::relational::row_page::publication) fn read_descriptor_range(
+        &self,
+        table: &str,
+        start_ordinal: u64,
+        end_ordinal: u64,
+    ) -> Result<Vec<RelationalRowPageRootDescriptor>, RelationalRowPagePublicationError> {
+        let table_root = self.table_root(table)?;
+        let end = end_ordinal.min(table_root.page_count);
+        if start_ordinal >= end {
+            return Ok(Vec::new());
+        }
+        let mut descriptors = File::open(self.descriptor_path())
+            .map_err(durability("open row-page descriptor artifact"))?;
+        let mut keys =
+            File::open(self.key_path()).map_err(durability("open row-page key artifact"))?;
+        let mut out = Vec::with_capacity((end - start_ordinal) as usize);
+        for ordinal in start_ordinal..end {
+            out.push(self.read_table_page_descriptor_from(
+                &mut descriptors,
+                &mut keys,
+                table,
+                table_root,
+                ordinal,
+            )?);
+        }
+        Ok(out)
+    }
+
+    pub(in crate::relational::row_page::publication) fn table_descriptors_equal(
+        &self,
+        table: &str,
+        other: &Self,
+        chunk_size: u64,
+    ) -> Result<bool, RelationalRowPagePublicationError> {
+        let left = self.table_root(table)?;
+        let right = other.table_root(table)?;
+        if left.page_count != right.page_count {
+            return Ok(false);
+        }
+        if left.page_count == 0 {
+            return Ok(true);
+        }
+        let mut left_desc = File::open(self.descriptor_path())
+            .map_err(durability("open row-page descriptor artifact"))?;
+        let mut left_keys =
+            File::open(self.key_path()).map_err(durability("open row-page key artifact"))?;
+        let mut right_desc = File::open(other.descriptor_path())
+            .map_err(durability("open row-page descriptor artifact"))?;
+        let mut right_keys =
+            File::open(other.key_path()).map_err(durability("open row-page key artifact"))?;
+        let step = chunk_size.max(1);
+        let mut ordinal = 0u64;
+        while ordinal < left.page_count {
+            let end = ordinal.saturating_add(step).min(left.page_count);
+            for idx in ordinal..end {
+                let a = self.read_table_page_descriptor_from(
+                    &mut left_desc,
+                    &mut left_keys,
+                    table,
+                    left,
+                    idx,
+                )?;
+                let b = other.read_table_page_descriptor_from(
+                    &mut right_desc,
+                    &mut right_keys,
+                    table,
+                    right,
+                    idx,
+                )?;
+                if a != b {
+                    return Ok(false);
+                }
+            }
+            ordinal = end;
+        }
+        Ok(true)
     }
 
     fn descriptor_path(&self) -> PathBuf {

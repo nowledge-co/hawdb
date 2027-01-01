@@ -472,6 +472,7 @@ impl GraphStore {
             )));
         }
         let relational_checkpoint = relational_checkpoint_metadata(body)?;
+        let mut relational_row_dir_chunked = None;
         let canonical_relational_manifest = if config.residency_mode
             == StorageResidencyMode::OutOfCore
             && config
@@ -479,12 +480,11 @@ impl GraphStore {
                 .requires_authoritative_indexes()
         {
             let overflow = durable.open_bound_relational_overflow()?;
-            Some(
-                durable
-                    .open_bound_relational_row_pages(&overflow)?
-                    .manifest()
-                    .clone(),
-            )
+            let rows = durable.open_bound_relational_row_pages(&overflow)?;
+            relational_row_dir_chunked = Some(
+                !hawdb_storage::relational::RowPageDirMigrator::needs_migration(rows.manifest()),
+            );
+            Some(rows.manifest().clone())
         } else {
             None
         };
@@ -492,35 +492,42 @@ impl GraphStore {
         // and overflow roots omit the legacy full-row file (#1737). Modes that
         // serve SQL from resident rows rebuild them from those roots; earlier
         // checkpoints that still name a full-row file decode it below.
-        let row_root_relational_checkpoint =
-            if relational_checkpoint.is_none() && canonical_relational_manifest.is_none() {
-                let overflow = durable.open_bound_relational_overflow()?;
-                let rows = durable.open_bound_relational_row_pages(&overflow)?;
-                if rows.manifest().tables.is_empty() {
-                    None
-                } else {
-                    let index_load = if config
-                        .relational_index_mode
-                        .requires_authoritative_indexes()
-                    {
-                        RelationalCheckpointIndexLoad::OmitMaterializedPostings
-                    } else {
-                        RelationalCheckpointIndexLoad::MaterializedPostings
-                    };
-                    Some(
-                        decode_relational_checkpoint_from_row_root(
-                            &durable_root_path,
-                            &rows,
-                            &overflow,
-                            RelationalDecodeLimits::checkpoint(),
-                            index_load,
-                        )
-                        .map_err(HawDBError::from_storage_error)?,
-                    )
-                }
-            } else {
+        let row_root_relational_checkpoint = if relational_checkpoint.is_none()
+            && canonical_relational_manifest.is_none()
+        {
+            let overflow = durable.open_bound_relational_overflow()?;
+            let rows = durable.open_bound_relational_row_pages(&overflow)?;
+            relational_row_dir_chunked = Some(
+                !hawdb_storage::relational::RowPageDirMigrator::needs_migration(rows.manifest()),
+            );
+            if rows.manifest().tables.is_empty() {
                 None
-            };
+            } else {
+                let index_load = if config
+                    .relational_index_mode
+                    .requires_authoritative_indexes()
+                {
+                    RelationalCheckpointIndexLoad::OmitMaterializedPostings
+                } else {
+                    RelationalCheckpointIndexLoad::MaterializedPostings
+                };
+                Some(
+                    decode_relational_checkpoint_from_row_root(
+                        &durable_root_path,
+                        &rows,
+                        &overflow,
+                        RelationalDecodeLimits::checkpoint(),
+                        index_load,
+                    )
+                    .map_err(HawDBError::from_storage_error)?,
+                )
+            }
+        } else {
+            None
+        };
+        if let Some(durable) = self.durable.as_mut() {
+            durable.relational_row_dir_chunked = relational_row_dir_chunked;
+        }
         let mut decoded = hawdb_storage::checkpoint::DecodedCheckpoint::default();
         hawdb_storage::checkpoint::parse_checkpoint(body, catalog, &mut decoded)?;
         self.next_node_id = decoded.next_node_id;

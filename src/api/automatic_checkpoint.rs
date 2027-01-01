@@ -16,6 +16,8 @@
 
 #[path = "automatic_checkpoint/reclamation.rs"]
 mod reclamation;
+#[path = "automatic_checkpoint/row_dir_migration.rs"]
+mod row_dir_migration;
 
 mod policy;
 mod preparation;
@@ -285,6 +287,9 @@ enum Phase {
     Retiring,
     // Published disk work is complete; old COW storage still owns admission.
     Releasing,
+    // Off-gate bounded background migration of legacy SKRPGM02..=05 row-page
+    // directories; manual work and shutdown wait for Idle.
+    MigratingRowDir,
 }
 
 #[derive(Debug)]
@@ -358,6 +363,10 @@ pub(super) struct State {
     /// attempt does not trigger again until a checkpoint publishes a new
     /// base; the age and pressure triggers still apply (#2063).
     schema_checkpoint_attempted: Option<u64>,
+    /// Set by the cooperative background row-page directory migrator once
+    /// staged `SKRPDB01` blocks are complete for the current legacy snapshot,
+    /// waking the owner to publish `SKRPGM06` atomically without a rebuild.
+    row_dir_cutover_due: bool,
     debt: Option<CheckpointDebtSnapshot>,
     /// What the waiting frontend writer's next commit adds to a relational
     /// live overlay that cannot hold it beside the retained overlay (#1479).
@@ -415,6 +424,10 @@ pub(super) struct State {
     owner_wait_probe: Option<std::sync::mpsc::Sender<Phase>>,
     #[cfg(all(test, feature = "background-maintenance", not(target_arch = "wasm32")))]
     retry_wait_probe: Option<RetryWaitProbe>,
+    #[cfg(all(test, feature = "background-maintenance", not(target_arch = "wasm32")))]
+    row_dir_relock_probe: Option<Arc<OwnerPauseProbe>>,
+    #[cfg(all(test, feature = "background-maintenance", not(target_arch = "wasm32")))]
+    row_dir_probes: u64,
     /// Attributes each round's working-memory charges by source.
     #[cfg(test)]
     charge_ledger: Option<Arc<hawdb_storage::background::CheckpointChargeLedger>>,
@@ -673,6 +686,7 @@ fn headroom_drain_wait_target(state: &State, backoff_active: bool) -> &'static s
             Phase::Handoff => "handoff",
             Phase::Retiring => "retiring",
             Phase::Releasing => "releasing",
+            Phase::MigratingRowDir => "migrating_row_dir",
         }
     }
 }
@@ -1712,6 +1726,14 @@ impl Control {
         Ok(())
     }
 
+    #[cfg(all(test, feature = "background-maintenance", not(target_arch = "wasm32")))]
+    pub(super) fn set_row_dir_cutover_due_for_test(&self, due: bool) {
+        self.state
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .row_dir_cutover_due = due;
+    }
+
     pub(super) fn release_suspended_source(&self) -> Result<()> {
         let mut state = self.lock()?;
         if state.enabled && (state.suspensions == 0 || state.phase != Phase::Idle) {
@@ -1723,6 +1745,7 @@ impl Control {
         // The following mutable frontend guard must recapture even if the
         // reclamation operation does not change the WAL/source identity.
         state.last_identity = None;
+        state.row_dir_cutover_due = false;
         drop(state);
         // Releasing snapshot/branch leases and old COW pages can scale with
         // the source. Never destroy them under the publication mutex.
@@ -1832,6 +1855,7 @@ impl Suspension {
         let mut state = self.control.lock()?;
         let source = state.latest.take();
         state.last_identity = None;
+        state.row_dir_cutover_due = false;
         drop(state);
         // Releasing snapshot/branch leases and old COW pages can scale with
         // the source. Never destroy them under the publication mutex.
@@ -2076,6 +2100,8 @@ fn run(
     static NEXT_KEY: AtomicU64 = AtomicU64::new(1);
     let scheduler_key = TaskKey::new(NEXT_KEY.fetch_add(1, Ordering::Relaxed));
     let reclamation_key = TaskKey::new(NEXT_KEY.fetch_add(1, Ordering::Relaxed));
+    let row_dir_migration_key = TaskKey::new(NEXT_KEY.fetch_add(1, Ordering::Relaxed));
+    let mut row_dir_custody = row_dir_migration::MigrationCustody::default();
     loop {
         let (mut source, pending, governor, task) = {
             let mut state = control
@@ -2084,6 +2110,7 @@ fn run(
                 .unwrap_or_else(|error| error.into_inner());
             loop {
                 if state.stopping {
+                    row_dir_custody.release_pin();
                     return;
                 }
                 #[cfg(all(test, feature = "background-maintenance", not(target_arch = "wasm32")))]
@@ -2254,8 +2281,10 @@ fn run(
                 // live-overlay headroom also makes the source due (#1479).
                 let projection_due = projection_build_due(&state);
                 let schema_due = schema_checkpoint_due(&state);
+                let cutover_due = state.row_dir_cutover_due && state.latest.is_some();
                 let due = projection_due
                     || schema_due
+                    || cutover_due
                     || state.latest.as_ref().is_some_and(|source| {
                         due(source, max_age)
                             || state.debt.is_some_and(|debt| {
@@ -2333,6 +2362,9 @@ fn run(
                         state.schema_checkpoint_attempted =
                             state.debt.map(|debt| debt.checkpoint_commit_epoch);
                     }
+                    if cutover_due {
+                        state.row_dir_cutover_due = false;
+                    }
                     state.phase = Phase::Preparing;
                     state.report.preparing = true;
                     // Writers fenced until this drain starts re-evaluate now:
@@ -2349,6 +2381,124 @@ fn run(
                             .expect("enabled owner has a governor"),
                         task,
                     );
+                }
+                if state.phase == Phase::Idle
+                    && state.suspensions == 0
+                    && !state.sync_group_active
+                    && !state.report.operation_retry_exhausted
+                    && !row_dir_custody.is_done()
+                    // A staged directory waits for its cutover checkpoint,
+                    // which a backoff may defer; there is nothing to probe.
+                    && !state.row_dir_cutover_due
+                    && let (Some(governor), Some(latest)) =
+                        (state.governor.clone(), state.latest.take())
+                {
+                    let task = RuntimeTaskContext::default();
+                    state.phase = Phase::MigratingRowDir;
+                    #[cfg(all(
+                        test,
+                        feature = "background-maintenance",
+                        not(target_arch = "wasm32")
+                    ))]
+                    {
+                        state.row_dir_probes += 1;
+                    }
+                    state.task = Some(task.clone());
+                    control.notify_all();
+                    drop(state);
+                    let outcome = row_dir_migration::scheduled_step(
+                        &execution_scheduler,
+                        row_dir_migration_key,
+                        &latest.store,
+                        &governor,
+                        &pins,
+                        &task,
+                        &mut row_dir_custody,
+                    );
+                    state = control
+                        .state
+                        .lock()
+                        .unwrap_or_else(|error| error.into_inner());
+                    state.phase = Phase::Idle;
+                    state.task = None;
+                    let discarded = if state.stopping || state.suspensions > 0 {
+                        row_dir_custody.release_pin();
+                        state.row_dir_cutover_due = false;
+                        Some(latest)
+                    } else if state.latest.is_none() {
+                        state.latest = Some(latest);
+                        None
+                    } else {
+                        Some(latest)
+                    };
+                    control.notify_all();
+                    if state.stopping || state.suspensions > 0 {
+                        drop(state);
+                        drop(discarded);
+                        state = control
+                            .state
+                            .lock()
+                            .unwrap_or_else(|error| error.into_inner());
+                        continue;
+                    }
+                    let retry_delay = match outcome {
+                        row_dir_migration::MigrationOutcome::Continue => Some(RETRY_DELAY),
+                        row_dir_migration::MigrationOutcome::Deferred => {
+                            row_dir_custody.record_error_on_report(&mut state.report);
+                            Some(row_dir_custody.retry_delay())
+                        }
+                        row_dir_migration::MigrationOutcome::Abandoned => {
+                            row_dir_custody.record_error_on_report(&mut state.report);
+                            None
+                        }
+                        row_dir_migration::MigrationOutcome::NotNeeded
+                        | row_dir_migration::MigrationOutcome::Ready => None,
+                    };
+                    if matches!(outcome, row_dir_migration::MigrationOutcome::Ready) {
+                        state.row_dir_cutover_due = true;
+                        drop(state);
+                        drop(discarded);
+                        state = control
+                            .state
+                            .lock()
+                            .unwrap_or_else(|error| error.into_inner());
+                        continue;
+                    }
+                    #[cfg(all(
+                        test,
+                        feature = "background-maintenance",
+                        not(target_arch = "wasm32")
+                    ))]
+                    let relock_probe = state.row_dir_relock_probe.take();
+                    drop(state);
+                    drop(discarded);
+                    #[cfg(all(
+                        test,
+                        feature = "background-maintenance",
+                        not(target_arch = "wasm32")
+                    ))]
+                    if let Some(probe) = relock_probe {
+                        probe.observe();
+                    }
+                    state = control
+                        .state
+                        .lock()
+                        .unwrap_or_else(|error| error.into_inner());
+                    // `stop` may have notified while the lock was released, so
+                    // never wait before checking it. Every other condition is
+                    // re-evaluated from the top of the loop.
+                    if let Some(delay) = retry_delay
+                        && !state.stopping
+                    {
+                        state = control
+                            .changed
+                            .wait_timeout(state, delay)
+                            .unwrap_or_else(|error| error.into_inner())
+                            .0;
+                    }
+                    continue;
+                } else if state.suspensions > 0 {
+                    row_dir_custody.release_pin();
                 }
                 #[cfg(all(test, feature = "background-maintenance", not(target_arch = "wasm32")))]
                 if let Some(probe) = &state.owner_wait_probe {
@@ -2505,9 +2655,15 @@ fn run(
                 }
                 // A wake before a memory backoff expires returns to the idle
                 // loop, which does not start another round until then.
+                // `stop` may already have notified while discarding unlocked.
+                let delay = if state.stopping {
+                    Duration::ZERO
+                } else {
+                    retry_delay
+                };
                 let (state, wake) = control
                     .changed
-                    .wait_timeout(state, retry_delay)
+                    .wait_timeout(state, delay)
                     .unwrap_or_else(|error| error.into_inner());
                 #[cfg(all(test, feature = "background-maintenance", not(target_arch = "wasm32")))]
                 if let Some(probe) = probe {
@@ -2881,11 +3037,15 @@ fn run(
                 let now = control.frontend_now();
                 let delay = record_delta_limit_refusal(&mut state, refusal, now);
                 control.notify_all();
-                let (state, _) = control
-                    .changed
-                    .wait_timeout(state, delay)
-                    .unwrap_or_else(|error| error.into_inner());
-                drop(state);
+                // `stop` may have notified while releasing unlocked.
+                if !state.stopping {
+                    drop(
+                        control
+                            .changed
+                            .wait_timeout(state, delay)
+                            .unwrap_or_else(|error| error.into_inner()),
+                    );
+                }
                 continue;
             }
             if let Some((denial, bytes)) = catch_up_memory_denial(&result) {
@@ -2924,11 +3084,15 @@ fn run(
                 let now = control.frontend_now();
                 let delay = record_memory_denial(&mut state, bytes, now);
                 control.notify_all();
-                let (state, _) = control
-                    .changed
-                    .wait_timeout(state, delay)
-                    .unwrap_or_else(|error| error.into_inner());
-                drop(state);
+                // `stop` may have notified while releasing unlocked.
+                if !state.stopping {
+                    drop(
+                        control
+                            .changed
+                            .wait_timeout(state, delay)
+                            .unwrap_or_else(|error| error.into_inner()),
+                    );
+                }
                 continue;
             }
             if !exhausted && candidate.can_continue_from(&source.store) {
@@ -3003,11 +3167,14 @@ fn run(
             state.report.preparing = false;
             state.report.failed_attempts += 1;
             control.notify_all();
-            let (state, _) = control
-                .changed
-                .wait_timeout(state, RETRY_DELAY)
-                .unwrap_or_else(|error| error.into_inner());
-            drop(state);
+            if !state.stopping {
+                drop(
+                    control
+                        .changed
+                        .wait_timeout(state, RETRY_DELAY)
+                        .unwrap_or_else(|error| error.into_inner()),
+                );
+            }
         }
     }
 }

@@ -172,7 +172,10 @@ fn damaged_row_page_root_beside_retirement_stays_an_integrity_error() {
         for entry in std::fs::read_dir(root).unwrap() {
             let artifact = entry.unwrap().path();
             let name = artifact.file_name().unwrap().to_string_lossy().into_owned();
-            if name.starts_with("relational-row-root") && name.ends_with(".descriptors.hawdb") {
+            let is_row_dir = (name.starts_with("relational-row-root")
+                && name.ends_with(".descriptors.hawdb"))
+                || (name.starts_with("relational-row-dir-") && name.ends_with(".blocks.hawdb"));
+            if is_row_dir {
                 let length = std::fs::metadata(&artifact).unwrap().len();
                 super::flip_test_file_byte(&artifact, length / 2, None);
                 damaged += 1;

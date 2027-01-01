@@ -561,6 +561,7 @@ impl DurableStore {
         self.property_projection_manifest_encoded_sha256 =
             manifest.property_projection_manifest_encoded_sha256;
         self.relational_row_generation_artifacts = manifest.relational_row_generation_artifacts;
+        self.relational_row_dir_chunked = None;
         self.relational_overflow_generation_artifacts =
             manifest.relational_overflow_generation_artifacts;
         self.relational_index_generation_artifacts = manifest.relational_index_generation_artifacts;

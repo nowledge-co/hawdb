@@ -115,6 +115,20 @@ magic as corruption; 0.36.x therefore reports a database checkpointed by 0.37
 as corrupt rather than unsupported. Do not downgrade to 0.36.x after a 0.37
 checkpoint; carry data across with a logical dump instead.
 
+Chunked row-page directory (`SKRPGM06` + `SKRPDB01`): new databases write
+`SKRPGM06` with chunked copy-on-write directory blocks (`relational-row-dir-<gen>.blocks.hawdb`)
+by default. Existing writable `SKRPGM02..=05` databases remain immediately usable
+and are migrated automatically in the background without prompts, host opt-in,
+or manual steps: bounded cooperative steps stage `SKRPDB01` blocks under
+`.row-dir-migrate/`, yield to foreground work, defer under pressure, pin the
+source generation against reclamation, resume safely after interruption, and
+atomically publish `SKRPGM06` on a subsequent checkpoint (never migrating on
+read-only opens and never running a synchronous full rebuild on open, first
+query, first write, or first checkpoint). Older binaries that support only up
+to `SKRPGM05` cannot read a database after cutover to `SKRPGM06`; they reject
+it with typed `UnsupportedVersion { format: RELATIONAL_ROW_PAGE_FORMAT, found: 6, supported: 5 }`
+before performing any mutation.
+
 `RELATIONAL_CHECKPOINT_LAYOUT_FORMAT` refuses intact checkpoints a reader
 cannot serve in the requested configuration, with `UnsupportedFeature` whose
 tag is the checkpoint generation:

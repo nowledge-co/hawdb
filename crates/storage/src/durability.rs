@@ -1245,6 +1245,47 @@ pub fn sync_directory_now(directory: &Path) -> io::Result<()> {
     sync_directory_with_context_mode(directory, &context, true)
 }
 
+/// Test hook: delays directory syncs under a root, so behaviour that depends
+/// on slow barriers can be reproduced on a fast filesystem such as tmpfs. It
+/// applies to every thread, including background workers.
+#[cfg(any(test, feature = "test-support"))]
+pub mod slow_directory_sync {
+    use std::path::{Path, PathBuf};
+    use std::sync::Mutex;
+    use std::time::Duration;
+
+    static SLOW_ROOTS: Mutex<Vec<(PathBuf, Duration)>> = Mutex::new(Vec::new());
+
+    /// Disarms its root when dropped.
+    #[must_use]
+    pub struct SlowDirectorySync(PathBuf);
+
+    pub fn arm(root: &Path, delay: Duration) -> SlowDirectorySync {
+        roots().push((root.to_path_buf(), delay));
+        SlowDirectorySync(root.to_path_buf())
+    }
+
+    impl Drop for SlowDirectorySync {
+        fn drop(&mut self) {
+            roots().retain(|(root, _)| *root != self.0);
+        }
+    }
+
+    fn roots() -> std::sync::MutexGuard<'static, Vec<(PathBuf, Duration)>> {
+        SLOW_ROOTS.lock().unwrap_or_else(|error| error.into_inner())
+    }
+
+    pub(super) fn delay(directory: &Path) {
+        let delay = roots()
+            .iter()
+            .find(|(root, _)| directory.starts_with(root))
+            .map(|(_, delay)| *delay);
+        if let Some(delay) = delay {
+            std::thread::sleep(delay);
+        }
+    }
+}
+
 pub(crate) fn sync_directory_with_context(
     directory: &Path,
     context: &crate::file_descriptors::FileOpenContext,
@@ -1257,6 +1298,8 @@ fn sync_directory_with_context_mode(
     context: &crate::file_descriptors::FileOpenContext,
     forced: bool,
 ) -> io::Result<()> {
+    #[cfg(any(test, feature = "test-support"))]
+    slow_directory_sync::delay(directory);
     #[cfg(test)]
     {
         let should_fail = SYNC_DIRECTORY_FAILURE.with(|expected| {

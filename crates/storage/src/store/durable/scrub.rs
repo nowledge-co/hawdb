@@ -312,30 +312,15 @@ impl DurableStore {
                     "relational row-page directory blocks artifact",
                 )?;
             }
-            for entry in &row_root.manifest().dir_generations {
-                if entry.generation == row_binding.generation {
-                    continue;
-                }
-                let dir_path = self.root_path.join(
-                    hawdb_storage::relational::relational_row_page_dir_blocks_file(
-                        entry.generation,
-                    ),
-                );
-                let metadata = fs::metadata(&dir_path).map_err(|error| {
-                    HawDBError::StorageIntegrity(format!(
-                        "missing historical relational row-page directory blocks {}: {error}",
-                        dir_path.display()
-                    ))
-                })?;
-                if metadata.len() != entry.allocated_bytes {
-                    return Err(HawDBError::StorageIntegrity(format!(
-                        "historical relational row-page directory blocks length mismatch for {}: expected {}, got {}",
-                        dir_path.display(),
-                        entry.allocated_bytes,
-                        metadata.len()
-                    )));
-                }
-            }
+            let (hist_files, hist_bytes) = row_root.scrub_dir_blocks().map_err(|error| {
+                HawDBError::StorageIntegrity(format!(
+                    "corrupt historical relational row-page directory blocks: {error}"
+                ))
+            })?;
+            scrub.checked_file_count = scrub.checked_file_count.saturating_add(hist_files);
+            scrub.checked_bytes = scrub.checked_bytes.saturating_add(hist_bytes);
+            scrub.sha256_verified_file_count =
+                scrub.sha256_verified_file_count.saturating_add(hist_files);
             for table in &row_root.manifest().tables {
                 row_root
                     .visit_table_pages(&table.table, |_| Ok(()))

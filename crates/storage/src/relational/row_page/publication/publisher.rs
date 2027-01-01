@@ -41,6 +41,7 @@ pub struct RelationalRowPagePublisher {
     config: RelationalRowPagePublicationConfig,
     work: Option<crate::background::CheckpointWorkContext>,
     chunked_directory: bool,
+    prebuilt_chunked_base: Option<root::dir_tree::PrebuiltChunkedBase>,
     dir_leaf_fanout: usize,
     dir_interior_fanout: usize,
     force_compact_dirs: bool,
@@ -52,6 +53,7 @@ impl RelationalRowPagePublisher {
             config,
             work: None,
             chunked_directory: false,
+            prebuilt_chunked_base: None,
             dir_leaf_fanout: DEFAULT_ROW_PAGE_DIR_LEAF_FANOUT,
             dir_interior_fanout: DEFAULT_ROW_PAGE_DIR_INTERIOR_FANOUT,
             force_compact_dirs: false,
@@ -61,6 +63,15 @@ impl RelationalRowPagePublisher {
     #[doc(hidden)]
     pub fn with_chunked_directory(mut self, enabled: bool) -> Self {
         self.chunked_directory = enabled;
+        self
+    }
+
+    #[doc(hidden)]
+    pub fn with_prebuilt_chunked_base(
+        mut self,
+        prebuilt: Option<root::dir_tree::PrebuiltChunkedBase>,
+    ) -> Self {
+        self.prebuilt_chunked_base = prebuilt;
         self
     }
 
@@ -329,6 +340,7 @@ impl RelationalRowPagePublisher {
             }
         }
         let use_chunked = self.chunked_directory
+            || self.prebuilt_chunked_base.is_some()
             || build.base.is_some_and(|b| {
                 b.manifest.format_version == root::dir_tree::CHUNKED_DIR_FORMAT_VERSION
             });
@@ -343,6 +355,7 @@ impl RelationalRowPagePublisher {
                 root::dir_tree::ChunkedRootBuildRequest {
                     dir_file,
                     base: build.base,
+                    prebuilt_base: self.prebuilt_chunked_base.as_ref(),
                     deltas: build.deltas,
                     generation: build.generation,
                     source_commit_epoch: build.source_commit_epoch,

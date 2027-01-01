@@ -24,6 +24,28 @@ pub(crate) struct NativeIdentity {
     file: [u8; 16],
 }
 
+impl NativeIdentity {
+    pub(crate) const BYTE_LEN: usize = 24;
+
+    pub(crate) fn to_bytes(self) -> [u8; Self::BYTE_LEN] {
+        let mut bytes = [0_u8; Self::BYTE_LEN];
+        bytes[..8].copy_from_slice(&self.volume.to_le_bytes());
+        bytes[8..].copy_from_slice(&self.file);
+        bytes
+    }
+
+    pub(crate) fn from_bytes(bytes: [u8; Self::BYTE_LEN]) -> Self {
+        let mut volume = [0_u8; 8];
+        let mut file = [0_u8; 16];
+        volume.copy_from_slice(&bytes[..8]);
+        file.copy_from_slice(&bytes[8..]);
+        Self {
+            volume: u64::from_le_bytes(volume),
+            file,
+        }
+    }
+}
+
 #[cfg(unix)]
 pub(crate) fn of_metadata(metadata: &std::fs::Metadata) -> NativeIdentity {
     use std::os::unix::fs::MetadataExt;

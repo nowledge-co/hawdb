@@ -248,11 +248,17 @@ const EXPECTED_FAMILIES: &[&str] = &[
     "append-.manifest.hawdb",
     "relational-row-pages-.pages.hawdb",
     "relational-row-pages-.manifest.hawdb",
-    "relational-row-root-.descriptors.hawdb",
-    "relational-row-root-.keys.hawdb",
+    "relational-row-dir-.blocks.hawdb",
     "relational-overflow-.extents.hawdb",
     "relational-overflow-.manifest.hawdb",
     "relational-overflow-root-.descriptors.hawdb",
+];
+
+/// Legacy flat `SKRPGM02..=05` row-page directory families preserved alongside
+/// the default `SKRPGM06` `blocks` family because legacy recovery remains supported.
+const LEGACY_ROW_PAGE_FAMILIES: &[&str] = &[
+    "relational-row-root-.descriptors.hawdb",
+    "relational-row-root-.keys.hawdb",
 ];
 
 /// Stop sweeping only after this many consecutive cuts produce no unseen
@@ -584,6 +590,68 @@ fn automatic_checkpoint_unrenamed_files_do_not_block_the_next_checkpoint() {
 #[test]
 fn automatic_checkpoint_created_files_do_not_block_the_next_checkpoint() {
     cut_every(IoEvent::CreateFile, ObservationBoundary::After, false, true);
+}
+
+#[test]
+fn legacy_row_page_leftover_families_do_not_block_recovery() {
+    struct Cleanup(PathBuf);
+    impl Drop for Cleanup {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+    let root = std::env::temp_dir().join(format!(
+        "hawdb-legacy-row-page-leftover-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let _cleanup = Cleanup(root.clone());
+    std::fs::create_dir_all(&root).unwrap();
+
+    let mut database = Database::open_with_durability_and_config(
+        &root,
+        DurabilityPolicy::SyncOnEveryWrite,
+        config(),
+    )
+    .unwrap();
+    seed(&mut database);
+    let branch = database
+        .describe_branch(BranchSelector::Name("main".into()))
+        .unwrap()
+        .id;
+    drop(database);
+
+    // Plant leftover `.tmp` files for both legacy flat row-page families on a
+    // plain directory (no attached PowerLossModel) alongside the active
+    // generation and verify recovery + next checkpoint succeed and remove every
+    // planted `.tmp` file.
+    let data = root.join(format!("branches/{branch}/data"));
+    let next_gen = 2_u64;
+    let mut planted = Vec::new();
+    for family in LEGACY_ROW_PAGE_FAMILIES {
+        let name = family.replace("-.", &format!("-{next_gen}."));
+        let path = data.join(format!("{name}.tmp"));
+        std::fs::write(&path, b"partial-legacy-write").unwrap();
+        assert!(path.exists(), "expected planted leftover {name}.tmp");
+        planted.push(path);
+    }
+    recover(
+        &root,
+        branch,
+        Recovery::Database,
+        1,
+        "legacy row-page leftover families",
+    );
+    for path in &planted {
+        assert!(
+            !path.exists(),
+            "leftover {} was not cleaned",
+            path.display()
+        );
+    }
 }
 
 /// A fixture whose owner publishes as soon as `suspension` is released.
