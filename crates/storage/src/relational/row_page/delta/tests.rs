@@ -842,6 +842,8 @@ fn published_run_seeks_reuse_validation_and_check_adjacent_entries() {
     let reader = RelationalRowDeltaReader::open_latest(&directory, &base, 2, config)
         .unwrap()
         .unwrap();
+    let cache = std::sync::Arc::new(crate::cache::SegmentCache::new(65536));
+    let reader = reader.with_routing_cache(cache.clone(), crate::cache::StoreId(1));
     let run = directory.join(relational_row_delta_run_file(1, 1, 0));
     let (first, cold) = reader.lookup("documents", &key(30)).unwrap();
     assert_eq!(present_text(first.as_ref().unwrap()), Some("payload"));
@@ -856,6 +858,20 @@ fn published_run_seeks_reuse_validation_and_check_adjacent_entries() {
     assert_eq!(adjacent.entries_visited, 1);
     assert_eq!(adjacent.peak_open_files, 1);
     assert!(adjacent.bytes_read < cold.bytes_read);
+    assert_eq!(cache.snapshot().entry_count, 1);
+    assert!(cache.snapshot().hit_count > 0);
+    assert_eq!(cache.snapshot().pinned_bytes, 0);
+    let (last, distant) = reader.lookup("documents", &key(129)).unwrap();
+    assert_eq!(present_text(last.as_ref().unwrap()), Some("payload"));
+    assert_eq!(distant.entries_visited, 1);
+    let tiny = std::sync::Arc::new(crate::cache::SegmentCache::new(1));
+    let uncached = RelationalRowDeltaReader::open_latest(&directory, &base, 2, config)
+        .unwrap()
+        .unwrap()
+        .with_routing_cache(tiny.clone(), crate::cache::StoreId(1));
+    assert!(uncached.lookup("documents", &key(31)).unwrap().0.is_some());
+    assert!(uncached.lookup("documents", &key(33)).unwrap().0.is_none());
+    assert_eq!(tiny.snapshot().entry_count, 0);
     assert!(matches!(
         reader.lookup("documents", &key(32)).unwrap().0,
         Some(RelationalRowPageRecoveredValue::Deleted)

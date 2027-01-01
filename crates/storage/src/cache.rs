@@ -74,6 +74,8 @@ pub enum RepresentationKind {
     SearchContentIndex,
     /// One verified, decompressed search content block (#1917).
     SearchContentBlock,
+    /// Verified routing hints for point probes into an immutable row delta.
+    RelationalRowDeltaDirectory,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
