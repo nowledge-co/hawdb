@@ -765,6 +765,7 @@ fn controlled_descriptor_search_releases_replaced_probe_keys_under_fixed_budget(
             "documents",
             &target,
             Some(&work),
+            None,
         )
         .unwrap();
     assert_eq!(reads, ordinary.1);

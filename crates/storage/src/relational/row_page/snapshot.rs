@@ -143,6 +143,7 @@ pub(crate) struct ProjectedPointReadRequest<'a> {
     pub(crate) task: &'a RuntimeTaskContext,
     pub(crate) hydration_fields: Option<&'a [usize]>,
     pub(crate) allocations: Option<&'a crate::background::CheckpointDecodeContext>,
+    pub(crate) cache_use: super::demand::ReadCacheUse,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -479,6 +480,7 @@ impl RelationalRowPageSnapshotReader {
             task,
             hydration_fields: Some(requested_fields),
             allocations: None,
+            cache_use: super::demand::ReadCacheUse::Serving,
         })
     }
 
@@ -513,6 +515,7 @@ impl RelationalRowPageSnapshotReader {
             task,
             hydration_fields: Some(hydration_fields),
             allocations: None,
+            cache_use: super::demand::ReadCacheUse::Serving,
         })
     }
 
@@ -715,6 +718,7 @@ impl RelationalRowPageSnapshotReader {
             task,
             hydration_fields: None,
             allocations: None,
+            cache_use: super::demand::ReadCacheUse::Serving,
         })
     }
 
@@ -737,6 +741,7 @@ impl RelationalRowPageSnapshotReader {
             task,
             hydration_fields,
             allocations,
+            cache_use,
         } = request;
         let scratch = allocations.map(|context| crate::background::CheckpointDecodeContext {
             work: context.work.clone(),
@@ -821,6 +826,7 @@ impl RelationalRowPageSnapshotReader {
                             task,
                             hydration_fields,
                             allocations,
+                            cache_use,
                         },
                     )
                 } else if let Some(hydration_fields) = hydration_fields {

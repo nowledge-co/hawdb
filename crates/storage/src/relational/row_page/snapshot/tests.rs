@@ -922,6 +922,7 @@ fn controlled_snapshot_points_preserve_canonical_live_recovery_and_deleted_sourc
                         task: scoped.task_context(),
                         hydration_fields: Some(&[1]),
                         allocations: Some(&context),
+                        cache_use: super::super::demand::ReadCacheUse::Serving,
                     },
                 )?;
                 Ok::<_, RelationalRowPageSnapshotReadError>((output, context.memory.into_inner()))
@@ -1041,6 +1042,7 @@ fn controlled_snapshot_live_projection_denies_before_copy_and_releases_scratch()
                 task: scoped.task_context(),
                 hydration_fields: Some(&[1]),
                 allocations: Some(&context),
+                cache_use: super::super::demand::ReadCacheUse::Serving,
             })?;
             Ok::<_, RelationalRowPageSnapshotReadError>((output, context.memory.into_inner()))
         });

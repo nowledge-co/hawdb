@@ -265,6 +265,22 @@ pub fn decode_verified_block(
 /// Decodes a self-describing directory block and verifies its trailer digest
 /// and internal key-range invariants.
 pub fn decode_block(bytes: &[u8]) -> Result<RowPageDirBlock, RowPageDirCodecError> {
+    decode_block_with(bytes, true)
+}
+
+/// Decodes bytes that already passed [`decode_verified_block`] and have been
+/// held in immutable memory since, without hashing them again. Bytes read from
+/// disk must use [`decode_verified_block`].
+pub fn decode_previously_verified_block(
+    bytes: &[u8],
+) -> Result<RowPageDirBlock, RowPageDirCodecError> {
+    decode_block_with(bytes, false)
+}
+
+fn decode_block_with(
+    bytes: &[u8],
+    verify_digest: bool,
+) -> Result<RowPageDirBlock, RowPageDirCodecError> {
     if bytes.len() < ROW_PAGE_DIR_HEADER_BYTES + ROW_PAGE_DIR_TRAILER_BYTES {
         return Err(RowPageDirCodecError::Corrupt(
             "row-page directory block is shorter than header and trailer",
@@ -313,13 +329,15 @@ pub fn decode_block(bytes: &[u8]) -> Result<RowPageDirBlock, RowPageDirCodecErro
         ));
     }
     let trailer = &bytes[body_end..];
-    let digest = integrity_digest(&bytes[..body_end]);
-    let stored_crc = read_u32(&trailer[0..4]);
-    let stored_sha = &trailer[4..4 + SHA256_BYTES];
-    if digest.crc32c.get() != stored_crc || digest.sha256.as_bytes() != stored_sha {
-        return Err(RowPageDirCodecError::Corrupt(
-            "row-page directory block checksum mismatch",
-        ));
+    if verify_digest {
+        let digest = integrity_digest(&bytes[..body_end]);
+        let stored_crc = read_u32(&trailer[0..4]);
+        let stored_sha = &trailer[4..4 + SHA256_BYTES];
+        if digest.crc32c.get() != stored_crc || digest.sha256.as_bytes() != stored_sha {
+            return Err(RowPageDirCodecError::Corrupt(
+                "row-page directory block checksum mismatch",
+            ));
+        }
     }
 
     let mut cursor = &bytes[ROW_PAGE_DIR_HEADER_BYTES..body_end];
@@ -327,59 +345,20 @@ pub fn decode_block(bytes: &[u8]) -> Result<RowPageDirBlock, RowPageDirCodecErro
         ROW_PAGE_DIR_LEAF_KIND => {
             let mut entries = Vec::with_capacity(entry_count.min(1024));
             for _ in 0..entry_count {
-                if cursor.len() < ROW_PAGE_DIR_LEAF_FIXED_BYTES {
-                    return Err(RowPageDirCodecError::Corrupt("truncated leaf entry"));
-                }
-                let logical_page_id = read_u64(&cursor[0..8]);
-                let physical_generation = read_u64(&cursor[8..16]);
-                let physical_offset = read_u64(&cursor[16..24]);
-                let source_commit_epoch = read_u64(&cursor[24..32]);
-                let row_count = read_u32(&cursor[32..36]);
-                let encoded_len = read_u32(&cursor[36..40]);
-                let page_crc32c = read_u32(&cursor[40..44]);
-                let page_sha256 = Sha256Digest::from_bytes(
-                    cursor[44..76]
-                        .try_into()
-                        .map_err(|_| RowPageDirCodecError::Corrupt("invalid page sha256"))?,
-                );
-                cursor = &cursor[ROW_PAGE_DIR_LEAF_FIXED_BYTES..];
-                let lower_bound = decode_bytes(&mut cursor)?;
-                let upper_bound = decode_bytes(&mut cursor)?;
-                entries.push(RowPageDirLeafEntry {
-                    logical_page_id,
-                    physical_generation,
-                    physical_offset,
-                    source_commit_epoch,
-                    row_count,
-                    encoded_len,
-                    page_crc32c,
-                    page_sha256,
-                    lower_bound,
-                    upper_bound,
-                });
+                let (mut entry, lower, upper) = take_leaf_entry(&mut cursor)?;
+                entry.lower_bound = lower.to_vec();
+                entry.upper_bound = upper.to_vec();
+                entries.push(entry);
             }
             RowPageDirBlock::Leaf(entries)
         }
         ROW_PAGE_DIR_INTERIOR_KIND => {
             let mut entries = Vec::with_capacity(entry_count.min(1024));
             for _ in 0..entry_count {
-                if cursor.len() < ROW_PAGE_DIR_INTERIOR_FIXED_BYTES {
-                    return Err(RowPageDirCodecError::Corrupt("truncated interior entry"));
-                }
-                let child = RowPageDirBlockRef::decode(&cursor[..ROW_PAGE_DIR_BLOCK_REF_BYTES])?;
-                let rest = &cursor[ROW_PAGE_DIR_BLOCK_REF_BYTES..];
-                let subtree_page_count = read_u64(&rest[0..8]);
-                let subtree_row_count = read_u64(&rest[8..16]);
-                cursor = &cursor[ROW_PAGE_DIR_INTERIOR_FIXED_BYTES..];
-                let first_lower_bound = decode_bytes(&mut cursor)?;
-                let last_upper_bound = decode_bytes(&mut cursor)?;
-                entries.push(RowPageDirInteriorEntry {
-                    child,
-                    subtree_page_count,
-                    subtree_row_count,
-                    first_lower_bound,
-                    last_upper_bound,
-                });
+                let (mut entry, lower, upper) = take_interior_entry(&mut cursor)?;
+                entry.first_lower_bound = lower.to_vec();
+                entry.last_upper_bound = upper.to_vec();
+                entries.push(entry);
             }
             RowPageDirBlock::Interior(entries)
         }
@@ -396,6 +375,129 @@ pub fn decode_block(bytes: &[u8]) -> Result<RowPageDirBlock, RowPageDirCodecErro
     }
     validate_block(&block)?;
     Ok(block)
+}
+
+/// The one entry of a block that a key lookup follows.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RowPageDirSelection {
+    /// A leaf entry and its position in the block.
+    Leaf {
+        index: u64,
+        entry: RowPageDirLeafEntry,
+    },
+    /// A child block and the number of pages in the siblings before it.
+    Child {
+        pages_before: u64,
+        child: RowPageDirBlockRef,
+    },
+}
+
+/// Selects the first entry whose upper bound is not below `key`, or the last
+/// entry when `key` is beyond the block. Only the selected entry is copied out.
+///
+/// Like [`decode_previously_verified_block`], this is only for bytes that
+/// already passed [`decode_verified_block`]: it neither hashes the block nor
+/// checks the ordering of its entries.
+pub fn select_in_previously_verified_block(
+    bytes: &[u8],
+    key: &[u8],
+) -> Result<RowPageDirSelection, RowPageDirCodecError> {
+    let (entry_count, mut cursor) = previously_verified_entries(bytes)?;
+    let empty = RowPageDirCodecError::Corrupt("row-page directory block has zero entries");
+    match bytes[10] {
+        ROW_PAGE_DIR_LEAF_KIND => {
+            for index in 0..entry_count {
+                let (mut entry, lower, upper) = take_leaf_entry(&mut cursor)?;
+                if upper >= key || index + 1 == entry_count {
+                    entry.lower_bound = lower.to_vec();
+                    entry.upper_bound = upper.to_vec();
+                    return Ok(RowPageDirSelection::Leaf {
+                        index: u64::from(index),
+                        entry,
+                    });
+                }
+            }
+            Err(empty)
+        }
+        ROW_PAGE_DIR_INTERIOR_KIND => {
+            let mut pages_before = 0_u64;
+            for index in 0..entry_count {
+                let (entry, _, upper) = take_interior_entry(&mut cursor)?;
+                if upper >= key || index + 1 == entry_count {
+                    return Ok(RowPageDirSelection::Child {
+                        pages_before,
+                        child: entry.child,
+                    });
+                }
+                pages_before = pages_before.saturating_add(entry.subtree_page_count);
+            }
+            Err(empty)
+        }
+        _ => Err(RowPageDirCodecError::Corrupt(
+            "unknown row-page directory block kind",
+        )),
+    }
+}
+
+/// Selects the entry that holds the page at `ordinal`, counted from the start of
+/// the block, or `None` when the block has fewer pages. A [`RowPageDirSelection::Child`]
+/// result leaves `ordinal - pages_before` to look up in the child.
+///
+/// Only for bytes that already passed [`decode_verified_block`].
+pub fn select_ordinal_in_previously_verified_block(
+    bytes: &[u8],
+    ordinal: u64,
+) -> Result<Option<RowPageDirSelection>, RowPageDirCodecError> {
+    let (entry_count, mut cursor) = previously_verified_entries(bytes)?;
+    match bytes[10] {
+        ROW_PAGE_DIR_LEAF_KIND => {
+            for index in 0..entry_count {
+                let (mut entry, lower, upper) = take_leaf_entry(&mut cursor)?;
+                if u64::from(index) == ordinal {
+                    entry.lower_bound = lower.to_vec();
+                    entry.upper_bound = upper.to_vec();
+                    return Ok(Some(RowPageDirSelection::Leaf {
+                        index: ordinal,
+                        entry,
+                    }));
+                }
+            }
+            Ok(None)
+        }
+        ROW_PAGE_DIR_INTERIOR_KIND => {
+            let mut pages_before = 0_u64;
+            for _ in 0..entry_count {
+                let (entry, _, _) = take_interior_entry(&mut cursor)?;
+                let pages_through = pages_before.saturating_add(entry.subtree_page_count);
+                if ordinal < pages_through {
+                    return Ok(Some(RowPageDirSelection::Child {
+                        pages_before,
+                        child: entry.child,
+                    }));
+                }
+                pages_before = pages_through;
+            }
+            Ok(None)
+        }
+        _ => Err(RowPageDirCodecError::Corrupt(
+            "unknown row-page directory block kind",
+        )),
+    }
+}
+
+/// The entry count and entry bytes of a block whose digest was already checked.
+fn previously_verified_entries(bytes: &[u8]) -> Result<(u32, &[u8]), RowPageDirCodecError> {
+    let body_end = bytes
+        .len()
+        .checked_sub(ROW_PAGE_DIR_TRAILER_BYTES)
+        .filter(|end| *end >= ROW_PAGE_DIR_HEADER_BYTES)
+        .ok_or(RowPageDirCodecError::Corrupt(
+            "row-page directory block is shorter than header and trailer",
+        ))?;
+    Ok((
+        read_u32(&bytes[12..16]),
+        &bytes[ROW_PAGE_DIR_HEADER_BYTES..body_end],
+    ))
 }
 
 fn validate_block(block: &RowPageDirBlock) -> Result<(), RowPageDirCodecError> {
@@ -474,18 +576,70 @@ fn encode_bytes(bytes: &[u8], out: &mut Vec<u8>) -> Result<(), RowPageDirCodecEr
     Ok(())
 }
 
-fn decode_bytes(cursor: &mut &[u8]) -> Result<Vec<u8>, RowPageDirCodecError> {
+fn take_bytes<'a>(cursor: &mut &'a [u8]) -> Result<&'a [u8], RowPageDirCodecError> {
     if cursor.len() < 4 {
         return Err(RowPageDirCodecError::Corrupt("truncated bound length"));
     }
     let len = read_u32(&cursor[..4]) as usize;
-    *cursor = &cursor[4..];
-    if cursor.len() < len {
+    let rest = &cursor[4..];
+    if rest.len() < len {
         return Err(RowPageDirCodecError::Corrupt("truncated bound bytes"));
     }
-    let out = cursor[..len].to_vec();
-    *cursor = &cursor[len..];
-    Ok(out)
+    let (bound, rest) = rest.split_at(len);
+    *cursor = rest;
+    Ok(bound)
+}
+
+/// An entry without its bounds, followed by the borrowed lower and upper bound.
+type Taken<'a, T> = (T, &'a [u8], &'a [u8]);
+
+fn take_leaf_entry<'a>(
+    cursor: &mut &'a [u8],
+) -> Result<Taken<'a, RowPageDirLeafEntry>, RowPageDirCodecError> {
+    if cursor.len() < ROW_PAGE_DIR_LEAF_FIXED_BYTES {
+        return Err(RowPageDirCodecError::Corrupt("truncated leaf entry"));
+    }
+    let entry = RowPageDirLeafEntry {
+        logical_page_id: read_u64(&cursor[0..8]),
+        physical_generation: read_u64(&cursor[8..16]),
+        physical_offset: read_u64(&cursor[16..24]),
+        source_commit_epoch: read_u64(&cursor[24..32]),
+        row_count: read_u32(&cursor[32..36]),
+        encoded_len: read_u32(&cursor[36..40]),
+        page_crc32c: read_u32(&cursor[40..44]),
+        page_sha256: Sha256Digest::from_bytes(
+            cursor[44..76]
+                .try_into()
+                .map_err(|_| RowPageDirCodecError::Corrupt("invalid page sha256"))?,
+        ),
+        lower_bound: Vec::new(),
+        upper_bound: Vec::new(),
+    };
+    *cursor = &cursor[ROW_PAGE_DIR_LEAF_FIXED_BYTES..];
+    let lower = take_bytes(cursor)?;
+    let upper = take_bytes(cursor)?;
+    Ok((entry, lower, upper))
+}
+
+fn take_interior_entry<'a>(
+    cursor: &mut &'a [u8],
+) -> Result<Taken<'a, RowPageDirInteriorEntry>, RowPageDirCodecError> {
+    if cursor.len() < ROW_PAGE_DIR_INTERIOR_FIXED_BYTES {
+        return Err(RowPageDirCodecError::Corrupt("truncated interior entry"));
+    }
+    let child = RowPageDirBlockRef::decode(&cursor[..ROW_PAGE_DIR_BLOCK_REF_BYTES])?;
+    let rest = &cursor[ROW_PAGE_DIR_BLOCK_REF_BYTES..];
+    let entry = RowPageDirInteriorEntry {
+        child,
+        subtree_page_count: read_u64(&rest[0..8]),
+        subtree_row_count: read_u64(&rest[8..16]),
+        first_lower_bound: Vec::new(),
+        last_upper_bound: Vec::new(),
+    };
+    *cursor = &cursor[ROW_PAGE_DIR_INTERIOR_FIXED_BYTES..];
+    let lower = take_bytes(cursor)?;
+    let upper = take_bytes(cursor)?;
+    Ok((entry, lower, upper))
 }
 
 fn read_u16(bytes: &[u8]) -> u16 {
@@ -599,5 +753,94 @@ mod tests {
             encode_block(&RowPageDirBlock::Leaf(vec![sample_leaf(1, b"z", b"a")])),
             Err(RowPageDirCodecError::Corrupt(_))
         ));
+    }
+
+    #[test]
+    fn selection_matches_a_search_over_the_decoded_block() {
+        let bounds: [(&[u8], &[u8]); 4] = [(b"b", b"d"), (b"f", b"f"), (b"h", b"k"), (b"m", b"p")];
+        let leaves = bounds
+            .iter()
+            .zip(1..)
+            .map(|((lower, upper), id)| sample_leaf(id, lower, upper))
+            .collect::<Vec<_>>();
+        let leaf = RowPageDirBlock::Leaf(leaves.clone());
+        let (leaf_bytes, crc32c, sha256) = encode_block(&leaf).unwrap();
+        let children = bounds
+            .iter()
+            .zip(1..)
+            .map(|((lower, upper), id)| RowPageDirInteriorEntry {
+                child: RowPageDirBlockRef {
+                    generation: 1,
+                    offset: id * 128,
+                    len: leaf_bytes.len() as u32,
+                    crc32c,
+                    sha256,
+                },
+                subtree_page_count: id,
+                subtree_row_count: id * 10,
+                first_lower_bound: lower.to_vec(),
+                last_upper_bound: upper.to_vec(),
+            })
+            .collect::<Vec<_>>();
+        let (interior_bytes, ..) =
+            encode_block(&RowPageDirBlock::Interior(children.clone())).unwrap();
+
+        let letters = b"abcdefghijklmnopqrstuvwxyz";
+        for key in std::iter::once(&letters[..0]).chain(letters.chunks(1)) {
+            let index = bounds
+                .partition_point(|(_, upper)| *upper < key)
+                .min(bounds.len() - 1);
+            assert_eq!(
+                select_in_previously_verified_block(&leaf_bytes, key).unwrap(),
+                RowPageDirSelection::Leaf {
+                    index: index as u64,
+                    entry: leaves[index].clone(),
+                },
+                "leaf key {key:?}"
+            );
+            assert_eq!(
+                select_in_previously_verified_block(&interior_bytes, key).unwrap(),
+                RowPageDirSelection::Child {
+                    pages_before: children[..index]
+                        .iter()
+                        .map(|child| child.subtree_page_count)
+                        .sum(),
+                    child: children[index].child,
+                },
+                "interior key {key:?}"
+            );
+        }
+
+        for ordinal in 0..4_u64 {
+            assert_eq!(
+                select_ordinal_in_previously_verified_block(&leaf_bytes, ordinal).unwrap(),
+                Some(RowPageDirSelection::Leaf {
+                    index: ordinal,
+                    entry: leaves[ordinal as usize].clone(),
+                })
+            );
+        }
+        // The children hold 1, 2, 3 and 4 pages.
+        for (ordinal, index) in (0..10_u64).zip([0, 1, 1, 2, 2, 2, 3, 3, 3, 3]) {
+            assert_eq!(
+                select_ordinal_in_previously_verified_block(&interior_bytes, ordinal).unwrap(),
+                Some(RowPageDirSelection::Child {
+                    pages_before: children[..index]
+                        .iter()
+                        .map(|child| child.subtree_page_count)
+                        .sum(),
+                    child: children[index].child,
+                }),
+                "ordinal {ordinal}"
+            );
+        }
+        assert_eq!(
+            select_ordinal_in_previously_verified_block(&leaf_bytes, 4).unwrap(),
+            None
+        );
+        assert_eq!(
+            select_ordinal_in_previously_verified_block(&interior_bytes, 10).unwrap(),
+            None
+        );
     }
 }

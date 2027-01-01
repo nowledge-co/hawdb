@@ -173,8 +173,23 @@ impl RowPageReaderCache {
 /// or range scan so they close cleanly when the operation returns (#2200).
 #[derive(Debug, Default)]
 pub(crate) struct RowPageDescriptorSession {
+    /// Set only by foreground reads. Without it directory blocks are read
+    /// privately and never published to the serving cache.
+    serving: Option<ServingCache>,
     descriptors: Option<Arc<File>>,
     keys: Option<Arc<File>>,
+}
+
+pub(crate) enum DirBlockSource {
+    Cached(crate::cache::SegmentCacheLease),
+    Read(hawdb_storage_codec::row_page_dir::RowPageDirBlock),
+}
+
+/// The serving segment cache a foreground read may use.
+#[derive(Debug, Clone)]
+pub(crate) struct ServingCache {
+    pub(crate) cache: Arc<SegmentCache>,
+    pub(crate) store_id: StoreId,
 }
 
 pub(crate) type LocatedRowPageDescriptor = (u64, Arc<RelationalRowPageRootDescriptor>);
@@ -365,13 +380,77 @@ impl RelationalRowPageRootReader {
     pub(crate) fn read_dir_block(
         &self,
         block_ref: RowPageDirBlockRef,
+        serving: Option<&ServingCache>,
     ) -> Result<hawdb_storage_codec::row_page_dir::RowPageDirBlock, RelationalRowPagePublicationError>
     {
+        match self.read_dir_block_source(block_ref, serving)? {
+            DirBlockSource::Cached(lease) => {
+                root::dir_tree::decode_cached_block(&lease.into_bytes())
+            }
+            DirBlockSource::Read(block) => Ok(block),
+        }
+    }
+
+    /// Returns the resident bytes of a block on a serving-cache hit, and
+    /// otherwise reads, verifies and (for a serving read) publishes it.
+    pub(crate) fn read_dir_block_source(
+        &self,
+        block_ref: RowPageDirBlockRef,
+        serving: Option<&ServingCache>,
+    ) -> Result<DirBlockSource, RelationalRowPagePublicationError> {
+        let Some(serving) = serving else {
+            let file = self.open_dir_blocks(block_ref.generation)?;
+            return root::dir_tree::read_block_from_file(&file, block_ref)
+                .map(DirBlockSource::Read);
+        };
+        let cache_key = SegmentCacheKey {
+            store_id: serving.store_id,
+            manifest_generation: ManifestGeneration(block_ref.generation),
+            segment_id: block_ref.offset,
+            content_digest: ContentDigest(block_ref.crc32c as u64),
+            representation: RepresentationKind::RelationalRowPageDirectoryBlock,
+        };
+        let verification_tag = *block_ref.sha256.as_bytes();
+        if let Some(lease) = serving.cache.get_verified(&cache_key, verification_tag) {
+            return Ok(DirBlockSource::Cached(lease));
+        }
+        // Caching is optional here: a directory block is small and was never
+        // charged to the caller, so refused cache memory must not fail the read.
+        let read_memory = serving
+            .cache
+            .reserve_read_buffer(block_ref.len as usize)
+            .ok();
+        let file = self.open_dir_blocks(block_ref.generation)?;
+        let (bytes, block) = root::dir_tree::read_block_bytes_from_file(&file, block_ref)?;
+        if let Some(mut read_memory) = read_memory
+            && let Err(rejection) = serving.cache.insert_verified_admitted(
+                cache_key,
+                verification_tag,
+                bytes,
+                &mut read_memory,
+            )
+        {
+            match rejection.into_parts().0 {
+                SegmentCacheError::EntryTooLarge { .. }
+                | SegmentCacheError::PinnedCapacity { .. } => {}
+                error => {
+                    return Err(RelationalRowPagePublicationError::Corrupt(format!(
+                        "row-page cache rejected immutable directory block identity: {error}"
+                    )))
+                }
+            }
+        }
+        Ok(DirBlockSource::Read(block))
+    }
+
+    fn open_dir_blocks(
+        &self,
+        generation: u64,
+    ) -> Result<Arc<File>, RelationalRowPagePublicationError> {
         let path = self
             .directory
-            .join(relational_row_page_dir_blocks_file(block_ref.generation));
-        let file = self.cache.open_dir_blocks(block_ref.generation, &path)?;
-        root::dir_tree::read_block_from_file(&file, block_ref)
+            .join(relational_row_page_dir_blocks_file(generation));
+        self.cache.open_dir_blocks(generation, &path)
     }
 
     pub(crate) fn dir_block_generations(&self) -> Vec<u64> {
@@ -563,6 +642,16 @@ impl RelationalRowPageRootReader {
         RowPageDescriptorSession::default()
     }
 
+    pub(crate) fn serving_descriptor_session(
+        &self,
+        serving: Option<ServingCache>,
+    ) -> RowPageDescriptorSession {
+        RowPageDescriptorSession {
+            serving,
+            ..Default::default()
+        }
+    }
+
     pub fn read_table_page_descriptor(
         &self,
         table: &str,
@@ -602,7 +691,12 @@ impl RelationalRowPageRootReader {
                     "chunked table {table} has page_count > 0 without dir_root"
                 ))
             })?;
-            let descriptor = root::dir_tree::read_descriptor_by_ordinal(self, dir_root, ordinal)?;
+            let descriptor = root::dir_tree::read_descriptor_by_ordinal(
+                self,
+                dir_root,
+                ordinal,
+                session.serving.as_ref(),
+            )?;
             if descriptor.logical_page_id.get() >= table_root.next_page_id.get() {
                 return Err(RelationalRowPagePublicationError::Corrupt(format!(
                     "table {table} descriptor page id {} is not below next page id {}",
@@ -719,7 +813,12 @@ impl RelationalRowPageRootReader {
                     "chunked table {table} has page_count > 0 without dir_root"
                 ))
             })?;
-            let (found, sub_reads) = root::dir_tree::find_descriptor(self, dir_root, encoded_key)?;
+            let (found, sub_reads) = root::dir_tree::find_descriptor(
+                self,
+                dir_root,
+                encoded_key,
+                session.serving.as_ref(),
+            )?;
             let total_reads = reads.checked_add(sub_reads).ok_or_else(|| {
                 RelationalRowPagePublicationError::Admission(
                     "row-page descriptor read counter overflow".to_string(),
@@ -832,6 +931,7 @@ impl RelationalRowPageRootReader {
             table,
             encoded_key,
             None,
+            None,
         )
         .map(|(found, reads)| {
             (
@@ -849,12 +949,13 @@ impl RelationalRowPageRootReader {
         table: &str,
         encoded_key: &[u8],
         work: Option<&crate::background::CheckpointWorkContext>,
+        serving: Option<ServingCache>,
     ) -> Result<
         (Option<(u64, CheckpointRootDescriptorRead)>, usize),
         RelationalRowPagePublicationError,
     > {
         if work.is_none() {
-            let mut session = self.descriptor_session();
+            let mut session = self.serving_descriptor_session(serving);
             let (found, reads) =
                 self.find_table_page_descriptor_from_ordinal(table, encoded_key, 0, &mut session)?;
             return Ok((
@@ -889,7 +990,8 @@ impl RelationalRowPageRootReader {
                     "chunked table {table} has page_count > 0 without dir_root"
                 ))
             })?;
-            let (found, reads) = root::dir_tree::find_descriptor(self, dir_root, encoded_key)?;
+            let (found, reads) =
+                root::dir_tree::find_descriptor(self, dir_root, encoded_key, serving.as_ref())?;
             return Ok((
                 found.map(|(ordinal, descriptor)| {
                     (
@@ -1588,7 +1690,8 @@ impl RelationalRowPageRootReader {
                     "chunked table {table} has page_count > 0 without dir_root"
                 ))
             })?;
-            let descriptor = root::dir_tree::read_descriptor_by_ordinal(self, dir_root, ordinal)?;
+            let descriptor =
+                root::dir_tree::read_descriptor_by_ordinal(self, dir_root, ordinal, None)?;
             if descriptor.logical_page_id.get() >= table_root.next_page_id.get() {
                 return Err(RelationalRowPagePublicationError::Corrupt(format!(
                     "table {table} descriptor page id {} is not below next page id {}",

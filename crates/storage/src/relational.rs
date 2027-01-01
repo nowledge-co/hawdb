@@ -118,7 +118,7 @@ fn take_row_page_publish_outcome_unknown() -> bool {
         false
     }
 }
-pub(crate) use row_page::CheckpointSnapshotPointRequest;
+pub(crate) use row_page::{CheckpointSnapshotPointRequest, ReadCacheUse};
 
 pub use codec::{
     decode_relational_checkpoint, decode_relational_checkpoint_file,

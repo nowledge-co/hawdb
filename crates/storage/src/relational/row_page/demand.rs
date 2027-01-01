@@ -25,7 +25,7 @@ use super::{
     RelationalProjectedField, RelationalProjectedRow, RelationalProjectedRowRef,
     RelationalProjectedRowView, RelationalRowPageError, RelationalRowPagePublicationError,
     RelationalRowPageRootDescriptor, RelationalRowPageRootReader, RelationalRowPageView,
-    VerifiedRowPage,
+    ServingCache, VerifiedRowPage,
 };
 use crate::cache::{SegmentCache, StoreId};
 use crate::relational::{
@@ -181,6 +181,15 @@ pub(super) struct RelationalRowPageOverlayRead<'a, Cursor> {
     pub owned_callback: bool,
 }
 
+/// Whether a read may use and fill the serving segment cache. Checkpoint and
+/// recovery reads stay private; the caller states this explicitly because a
+/// work context alone does not identify a background read.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ReadCacheUse {
+    Serving,
+    Private,
+}
+
 pub(super) struct ProjectedPointReadRequest<'a> {
     pub(super) table: &'a str,
     pub(super) primary_key: &'a RelationalKey,
@@ -190,6 +199,7 @@ pub(super) struct ProjectedPointReadRequest<'a> {
     pub(super) task: &'a RuntimeTaskContext,
     pub(super) hydration_fields: Option<&'a [usize]>,
     pub(super) allocations: Option<&'a crate::background::CheckpointDecodeContext>,
+    pub(super) cache_use: ReadCacheUse,
 }
 
 type ProjectedRowResolver<'a> = dyn FnMut(
@@ -390,6 +400,7 @@ impl RelationalRowPageDemandReader {
             task,
             hydration_fields: Some(requested_fields),
             allocations: None,
+            cache_use: ReadCacheUse::Serving,
         })
     }
 
@@ -425,6 +436,7 @@ impl RelationalRowPageDemandReader {
             task,
             hydration_fields: Some(hydration_fields),
             allocations: None,
+            cache_use: ReadCacheUse::Serving,
         })
     }
 
@@ -535,7 +547,9 @@ impl RelationalRowPageDemandReader {
         );
         let mut page_groups: Vec<PageGroup<'a>> = Vec::new();
         let mut last_group_ordinal: Option<u64> = None;
-        let mut session = self.root.descriptor_session();
+        let mut session = self
+            .root
+            .serving_descriptor_session(Some(self.serving_cache()));
         let mut last_page: Option<(u64, Arc<RelationalRowPageRootDescriptor>)> = None;
         for (encoded, primary_key) in encoded_keys {
             context.checkpoint()?;
@@ -635,7 +649,15 @@ impl RelationalRowPageDemandReader {
             task,
             hydration_fields: None,
             allocations: None,
+            cache_use: ReadCacheUse::Serving,
         })
+    }
+
+    fn serving_cache(&self) -> ServingCache {
+        ServingCache {
+            cache: Arc::clone(&self.cache),
+            store_id: self.store_id,
+        }
     }
 
     pub(super) fn point_projected_with_hydration_mode(
@@ -657,6 +679,7 @@ impl RelationalRowPageDemandReader {
             task,
             hydration_fields,
             allocations,
+            cache_use,
         } = request;
         let mut context = DemandReadContext::new(self, limits, hydration, task)?;
         context.allocations = allocations;
@@ -702,6 +725,10 @@ impl RelationalRowPageDemandReader {
                 table,
                 encoded_key,
                 allocations.map(|context| &context.work),
+                match cache_use {
+                    ReadCacheUse::Serving => Some(self.serving_cache()),
+                    ReadCacheUse::Private => None,
+                },
             )
             .map_err(|error| context.map_row_publication_error(error))?;
         context.add_descriptor_reads(descriptor_reads)?;
@@ -1001,7 +1028,9 @@ impl RelationalRowPageDemandReader {
             return Ok(context.finish());
         }
 
-        let mut descriptor_session = self.root.descriptor_session();
+        let mut descriptor_session = self
+            .root
+            .serving_descriptor_session(Some(self.serving_cache()));
         let (mut ordinal, mut first_descriptor) = match lower {
             Bound::Unbounded => (0, None),
             Bound::Included(primary_key) | Bound::Excluded(primary_key) => {

@@ -60,6 +60,7 @@ pub use delta::{
     DEFAULT_RELATIONAL_ROW_DELTA_RUNS, DEFAULT_RELATIONAL_ROW_DELTA_RUN_BYTES,
     RELATIONAL_ROW_DELTA_MANIFEST_FILE,
 };
+pub(crate) use demand::ReadCacheUse;
 pub use demand::{
     RelationalRowPageCumulativeReadRemaining, RelationalRowPageCumulativeReadReport,
     RelationalRowPageDemandReadError, RelationalRowPageDemandReadLimits,
@@ -99,7 +100,7 @@ pub use publication::{
     RELATIONAL_ROW_PAGE_MANIFEST_FILE, ROW_DIR_MIGRATE_DIR,
 };
 #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
-pub(crate) use publication::{BulkTableRootInput, StreamingRowPageBulkWriter};
+pub(crate) use publication::{BulkTableRootInput, ServingCache, StreamingRowPageBulkWriter};
 pub use recovery::RelationalRowPageRecoveryStatus;
 pub(crate) use snapshot::ProjectedPointReadRequest as CheckpointSnapshotPointRequest;
 pub use snapshot::{

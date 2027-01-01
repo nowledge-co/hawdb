@@ -70,6 +70,7 @@ impl RelationalState {
                         task,
                         hydration_fields: Some(request.fields),
                         allocations: Some(&context),
+                        cache_use: super::row_page::ReadCacheUse::Serving,
                     })
                     .map_err(HawDBError::from_storage_error)?;
                 let resolve = report.source == RelationalRowPageSnapshotRowSource::Live
