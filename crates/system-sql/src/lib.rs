@@ -50,6 +50,7 @@ use hawdb_storage::{
 };
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, VecDeque};
+use std::sync::{Arc, OnceLock};
 
 #[doc(hidden)]
 pub const DEFAULT_SLOW_QUERY_LOG_CAPACITY: usize = 256;
@@ -115,9 +116,12 @@ pub struct SlowQueryCompletion<'a> {
     pub vector_execution_reports: Vec<VectorExecutionReport>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone)]
 #[doc(hidden)]
 pub struct SlowQueryLog {
+    // A materialized view is shared until the next mutation. Readers keep
+    // their old immutable slice independently of subsequent eviction.
+    cached: OnceLock<Arc<[SlowQueryRecord]>>,
     capacity: usize,
     next_sequence: u64,
     records: VecDeque<SlowQueryRecord>,
@@ -158,9 +162,12 @@ pub struct StatementSummaryRecord {
     pub last_error: Option<String>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone)]
 #[doc(hidden)]
 pub struct StatementSummary {
+    // A materialized view is shared until the next mutation. Readers keep
+    // their old immutable slice independently of subsequent eviction.
+    cached: OnceLock<Arc<[StatementSummaryRecord]>>,
     capacity: usize,
     records: BTreeMap<String, StatementSummaryRecord>,
     insertion_order: VecDeque<String>,
@@ -321,9 +328,21 @@ impl SlowQueryRecord {
     }
 }
 
+// Materialization does not change the logical log.
+impl PartialEq for SlowQueryLog {
+    fn eq(&self, other: &Self) -> bool {
+        self.capacity == other.capacity
+            && self.next_sequence == other.next_sequence
+            && self.records == other.records
+    }
+}
+
+impl Eq for SlowQueryLog {}
+
 impl SlowQueryLog {
     pub fn new(capacity: usize) -> Self {
         Self {
+            cached: OnceLock::new(),
             capacity,
             next_sequence: 1,
             records: VecDeque::with_capacity(capacity),
@@ -334,12 +353,17 @@ impl SlowQueryLog {
         if self.capacity == 0 {
             return;
         }
+        self.cached.take();
         record.sequence = self.next_sequence;
         self.next_sequence = self.next_sequence.saturating_add(1);
         while self.records.len() >= self.capacity {
             self.records.pop_front();
         }
         self.records.push_back(record);
+    }
+
+    pub fn shared_snapshot(&self) -> Arc<[SlowQueryRecord]> {
+        Arc::clone(self.cached.get_or_init(|| self.snapshot().into()))
     }
 
     pub fn snapshot(&self) -> Vec<SlowQueryRecord> {
@@ -500,9 +524,21 @@ impl StatementExecution {
     }
 }
 
+// Materialization does not change the logical log.
+impl PartialEq for StatementSummary {
+    fn eq(&self, other: &Self) -> bool {
+        self.capacity == other.capacity
+            && self.insertion_order == other.insertion_order
+            && self.records == other.records
+    }
+}
+
+impl Eq for StatementSummary {}
+
 impl StatementSummary {
     pub fn new(capacity: usize) -> Self {
         Self {
+            cached: OnceLock::new(),
             capacity,
             records: BTreeMap::new(),
             insertion_order: VecDeque::with_capacity(capacity),
@@ -514,6 +550,7 @@ impl StatementSummary {
             return;
         }
 
+        self.cached.take();
         if let Some(record) = self.records.get_mut(execution.query_digest.as_str()) {
             record.apply(execution);
             return;
@@ -535,6 +572,7 @@ impl StatementSummary {
         if self.capacity == 0 {
             return;
         }
+        self.cached.take();
         if let Some(record) = self.records.get_mut(query_identity.query_digest()) {
             record.apply_metrics(
                 saturating_i64_from_u128(elapsed_micros),
@@ -568,6 +606,10 @@ impl StatementSummary {
             digest.clone(),
             StatementSummaryRecord::from_execution(digest, execution),
         );
+    }
+
+    pub fn shared_snapshot(&self) -> Arc<[StatementSummaryRecord]> {
+        Arc::clone(self.cached.get_or_init(|| self.snapshot().into()))
     }
 
     pub fn snapshot(&self) -> Vec<StatementSummaryRecord> {

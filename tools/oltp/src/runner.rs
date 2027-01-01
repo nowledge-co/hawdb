@@ -588,7 +588,7 @@ pub fn compare(
         source_revision: option_env!("OLTP_SOURCE_REVISION").unwrap_or("unattested; retain build revision with binary").into(),
         platform: format!("{}-{}",std::env::consts::OS,std::env::consts::ARCH),
         profile: if cfg!(debug_assertions){"checked"}else{"release"}.into(),
-        durability: format!("{} conflicts with FIFO admission for retries (wait {ADMISSION_WAIT:?}) and pinned read-only snapshots vs write BEGIN IMMEDIATE/read BEGIN; admission and commit included in latency",settings.description()),
+        durability: format!("{} conflicts with FIFO admission for retries (wait {ADMISSION_WAIT:?}) vs write BEGIN IMMEDIATE/read BEGIN; admission and commit included in latency",settings.description()),
         sqlite_version: rusqlite::version().into(),
         hawdb_features: "no-default-features,test-zstd".into(),
         sql_profile: "portable bounded-row aggregates inside serializable transactions".into(),

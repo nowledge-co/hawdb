@@ -366,12 +366,14 @@ fn grouped_validated_runs_measure_only_post_warmup_writes() {
     m.freeze().unwrap();
     let settings = backend::Settings {
         validated: true,
+        reads: backend::ReadMode::Snapshot,
         adaptive: true,
         durability: backend::Durability::Strict,
     };
     let report = runner::compare(&m, &directory(), "compare", 1, settings).unwrap();
     assert!(report.verified, "{:?}", report.failed_runs);
     assert!(report.durability.contains("adaptive"));
+    assert!(report.durability.contains("published snapshot"));
     assert!(report.durability.contains("validated"));
     assert_eq!(
         report.durability.contains("fullfsync=ON"),
@@ -422,7 +424,10 @@ fn read_only_request_pins_one_publication_and_rejects_writes() {
     let factory = Factory::open(
         "hawdb",
         &directory().join("db"),
-        backend::Settings::default(),
+        backend::Settings {
+            reads: backend::ReadMode::Snapshot,
+            ..Default::default()
+        },
     )
     .unwrap();
     let mut writer = factory.connect().unwrap();

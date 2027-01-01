@@ -189,8 +189,8 @@ pub(super) fn resolve_cached_sql_query_identity<'a>(
 
 impl StatementRecorder {
     pub(super) fn refresh_read_snapshot(&self, snapshot: &mut super::DatabaseReadTransaction) {
-        snapshot.slow_query_snapshot = self.slow_query_log.borrow().snapshot();
-        snapshot.statement_summary_snapshot = self.statement_summary.borrow().snapshot();
+        snapshot.slow_query_snapshot = self.slow_query_log.borrow().shared_snapshot();
+        snapshot.statement_summary_snapshot = self.statement_summary.borrow().shared_snapshot();
     }
 }
 

@@ -26,7 +26,8 @@ profile separate when comparing revisions. The report records the policy and
 ```console
 oltp freeze spread.json --seed 7 --warehouses 8 --districts 4 --customers 15 --items 100 --clients 8 --transactions 125 --warmup 12
 oltp run spread.json strict --backend compare --rounds 3
-oltp run spread.json grouped --backend compare --group-commit adaptive --rounds 3
+oltp run spread.json pinned --backend compare --read-mode snapshot --rounds 3
+oltp run spread.json grouped --backend compare --read-mode snapshot --group-commit adaptive --rounds 3
 ```
 
 Both the manifest and run directory must be new. Existing directories/files are
@@ -154,7 +155,9 @@ The SQL profile is explicitly `portable bounded-row aggregates inside serializab
   remain included. Statement preparation costs inside a
   transaction remain included. Adapter preparation/cache strategies are not
   asserted equivalent.
-- HawDB Order-Status and Stock-Level use one published MVCC snapshot per
+- The default `--read-mode transaction` uses the same transaction API for
+  every request. With `--read-mode snapshot`, HawDB Order-Status and
+  Stock-Level use one published MVCC snapshot per
   request through `ConcurrentDatabase::begin_read_transaction`. They can read
   the last completed publication during writer sync. The session releases its
   pin at commit or rollback. It cannot upgrade that snapshot to a writer.

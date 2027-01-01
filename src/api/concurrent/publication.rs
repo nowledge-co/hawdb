@@ -500,6 +500,46 @@ mod tests {
     }
 
     #[test]
+    fn readers_share_observations_only_until_the_next_record() {
+        let db = ConcurrentDatabase::new(Database::new_with_config(crate::DatabaseConfig {
+            slow_query_log_threshold_micros: 0,
+            slow_query_log_capacity: 1,
+            statement_summary_capacity: 1,
+            ..Default::default()
+        }));
+        let sql = "SELECT id FROM events WHERE id=1";
+        db.query_sql("CREATE TABLE events (id BIGINT PRIMARY KEY)")
+            .unwrap();
+        db.query_sql(sql).unwrap();
+        let first = db.begin_read_transaction().unwrap();
+        let second = db.begin_read_transaction().unwrap();
+        assert!(Arc::ptr_eq(
+            &first.slow_query_snapshot,
+            &second.slow_query_snapshot
+        ));
+        assert!(Arc::ptr_eq(
+            &first.statement_summary_snapshot,
+            &second.statement_summary_snapshot
+        ));
+        let seq = first.slow_query_snapshot[0].sequence;
+
+        // Updating an existing digest has no effect on the data epoch.
+        db.query_sql(sql).unwrap();
+        let next = db.begin_read_transaction().unwrap();
+        assert_eq!(first.commit_epoch(), next.commit_epoch());
+        assert_eq!(next.statement_summary_snapshot[0].execution_count, 2);
+        assert_eq!(next.slow_query_snapshot[0].sequence, seq + 1);
+        db.query_sql("SELECT id FROM events").unwrap();
+        let evicted = db.begin_read_transaction().unwrap();
+        assert_ne!(
+            next.statement_summary_snapshot[0].digest,
+            evicted.statement_summary_snapshot[0].digest
+        );
+        assert_eq!(first.statement_summary_snapshot[0].execution_count, 1);
+        assert_eq!(first.slow_query_snapshot[0].sequence, seq);
+    }
+
+    #[test]
     fn published_primary_key_reads_keep_row_and_payload_limits() {
         let mut database = Database::new();
         database

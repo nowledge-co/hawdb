@@ -95,8 +95,16 @@ impl Durability {
     }
 }
 
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+pub enum ReadMode {
+    #[default]
+    Transaction,
+    Snapshot,
+}
+
 #[derive(Clone, Copy, Default)]
 pub struct Settings {
+    pub reads: ReadMode,
     pub validated: bool,
     pub adaptive: bool,
     pub durability: Durability,
@@ -128,7 +136,11 @@ impl Settings {
         } else {
             "optimistic"
         };
-        format!("hawdb {hawdb:?}{group}; sqlite WAL/{sqlite}{sync} busy_timeout=5s; serializable {mode}")
+        let reads = match self.reads {
+            ReadMode::Transaction => "transaction",
+            ReadMode::Snapshot => "published snapshot",
+        };
+        format!("hawdb {hawdb:?}{group}; sqlite WAL/{sqlite}{sync} busy_timeout=5s; read-only via {reads}; serializable {mode}")
     }
 }
 
@@ -150,7 +162,7 @@ fn sqlite_connection(path: &Path, durability: Durability) -> Result<Connection> 
 
 #[derive(Clone)]
 pub enum Factory {
-    Hawdb(Arc<ConcurrentDatabase>, Arc<TransactionRetryGate>, bool),
+    Hawdb(Arc<ConcurrentDatabase>, Arc<TransactionRetryGate>, Settings),
     Sqlite(PathBuf, Durability),
 }
 impl Factory {
@@ -175,7 +187,7 @@ impl Factory {
                     )?
                 }),
                 Arc::default(),
-                settings.validated,
+                settings,
             )),
             "sqlite" => {
                 let c = sqlite_connection(path, settings.durability)?;
@@ -192,8 +204,8 @@ impl Factory {
     }
     pub fn connect(&self) -> Result<Box<dyn Session>> {
         Ok(match self {
-            Self::Hawdb(db, gate, validated) => Box::new(Hawdb {
-                validated: *validated,
+            Self::Hawdb(db, gate, settings) => Box::new(Hawdb {
+                settings: *settings,
                 gate: Arc::clone(gate),
                 db: Arc::clone(db),
                 tx: None,
@@ -208,7 +220,7 @@ impl Factory {
     }
 }
 struct Hawdb {
-    validated: bool,
+    settings: Settings,
     gate: Arc<TransactionRetryGate>,
     db: Arc<ConcurrentDatabase>,
     // Keep both slots in the reusable session to avoid a box per request.
@@ -224,12 +236,12 @@ impl Session for Hawdb {
         if self.tx.is_some() || self.read.is_some() {
             return Err(Error::fatal("nested transaction"));
         }
-        if read_only {
+        if read_only && self.settings.reads == ReadMode::Snapshot {
             // One publication covers every statement, even across writer commits.
             self.read = Some(self.db.begin_read_transaction()?);
             return Ok(());
         }
-        self.tx = Some(if self.validated {
+        self.tx = Some(if self.settings.validated {
             self.db.begin_transaction_with_validated_current_read(
                 ConcurrentTransactionOptions::default()
                     .with_isolation(TransactionIsolation::Serializable),

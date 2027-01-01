@@ -46,3 +46,10 @@ ordinary attempts, draining, FIFO ordering, exclusion and timeout cleanup.
 The independent OLTP tests above inject repeated conflicts to check protection
 from begin through commit and reset on the next request. Manual hot replay
 uses seed 7, four clients, 125 transactions and 12 warmups per client.
+
+## Concurrent observation snapshots
+
+Owner: `src/api/concurrent/publication.rs`, ordinary HawDB unit tests.
+Replay: `cargo test --locked -p hawdb --lib -- readers_share_observations`.
+Checks read transaction sharing, same-epoch summary updates, bounded eviction
+and old reader stability. No additional fixture or feature is required.
