@@ -172,6 +172,8 @@ fn refuses_ranges_and_limits_it_cannot_answer() {
     let _ = std::fs::remove_dir_all(root);
 }
 
+/// The retained log survives a clean close. This is not permission to carry an
+/// epoch across a reopen; see `Database::graph_node_changes`.
 #[test]
 fn survives_reopen_with_and_without_a_checkpoint() {
     for checkpoint in [false, true] {
@@ -191,6 +193,24 @@ fn survives_reopen_with_and_without_a_checkpoint() {
         drop(handle);
         let _ = std::fs::remove_dir_all(root);
     }
+}
+
+#[test]
+fn a_relational_only_recovery_handle_refuses() {
+    let (root, handle, _) = open("node_changes_recovery");
+    let from = epoch(&handle);
+    write(&handle, "CREATE (:Memory {id: 'a'})");
+    drop(handle);
+    // The WAL replay of this handle applies no graph writes.
+    let (handle, _) = EmbeddedStoreHandle::open_with_options(
+        EmbeddedStoreOpenOptions::relational_only_v9_recovery(root.join("graph")),
+    )
+    .unwrap();
+    let to = epoch(&handle);
+    let refused = handle.graph_node_changes(from, to, MANY).unwrap_err();
+    assert!(refused.to_string().contains("relational-only"), "{refused}");
+    drop(handle);
+    let _ = std::fs::remove_dir_all(root);
 }
 
 #[test]

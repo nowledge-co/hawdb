@@ -43,8 +43,19 @@ pub enum GraphNodeChangesRead {
 impl Database {
     /// Reads the nodes changed in `(from_commit_epoch, to_commit_epoch]`, both
     /// taken from [`Database::graph_change_commit_epoch`] on this open
-    /// instance. Relationship and relational row changes are not reported
-    /// unless the commit also wrote a node.
+    /// instance.
+    ///
+    /// Do not carry an epoch across a reopen: a crash under
+    /// `SyncOnCheckpoint` can drop acknowledged commits and later commits
+    /// reuse their epochs, so an old `from_commit_epoch` would skip different
+    /// changes.
+    ///
+    /// Relational row changes are not reported. Neither are relationship
+    /// changes, unless the commit also wrote a node, except that creating or
+    /// deleting a `HAS_LABEL` relationship reports the labelled node.
+    ///
+    /// Fails on a relational-only recovery handle, which does not replay graph
+    /// writes.
     pub fn graph_node_changes(
         &self,
         from_commit_epoch: u64,
@@ -52,12 +63,21 @@ impl Database {
         max_changes: NonZeroUsize,
     ) -> Result<GraphNodeChangesRead> {
         let store = &self.runtime.get()?.store;
+        store.ensure_graph_data_available()?;
         let graph_commit_epoch = store.graph_change_commit_epoch()?;
         if from_commit_epoch > to_commit_epoch || to_commit_epoch > graph_commit_epoch {
             return Ok(GraphNodeChangesRead::OutOfRange { graph_commit_epoch });
         }
+        if from_commit_epoch == to_commit_epoch {
+            return Ok(GraphNodeChangesRead::Complete(GraphNodeChanges {
+                from_commit_epoch,
+                to_commit_epoch,
+                node_ids: Vec::new(),
+                deleted_document_ids: Vec::new(),
+            }));
+        }
         let resume_floor_commit_epoch = store.search_projection_change_log_start_epoch();
-        if from_commit_epoch < resume_floor_commit_epoch && from_commit_epoch < to_commit_epoch {
+        if from_commit_epoch < resume_floor_commit_epoch {
             return Ok(GraphNodeChangesRead::NotRetained {
                 resume_floor_commit_epoch,
             });
