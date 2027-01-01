@@ -56,7 +56,7 @@ const SUFFIXES_3: &[&str] = &[
 ];
 
 const SUFFIXES_2: &[&str] = &[
-    "कर", "ाओ", "िए", "ाई", "ाए", "ने", "नी", "ना", "ते", "ती", "ता", "ां", "ों", "ें",
+    "कर", "ाओ", "िए", "ाई", "ाए", "ने", "नी", "ना", "ते", "ीं", "ती", "ता", "ां", "ों", "ें",
 ];
 
 const SUFFIXES_1: &[&str] = &["ो", "े", "ू", "ु", "ी", "ि", "ा"];
@@ -104,6 +104,7 @@ mod tests {
 
     #[test]
     fn suffix_tables_match_declared_scalar_lengths() {
+        let mut seen = Vec::new();
         for (expected, table) in [
             (5usize, SUFFIXES_5),
             (4, SUFFIXES_4),
@@ -117,7 +118,12 @@ mod tests {
                     expected,
                     "suffix {suffix:?} expected {expected} chars"
                 );
+                assert!(!seen.contains(&suffix), "duplicate Hindi suffix {suffix:?}");
+                seen.push(suffix);
             }
         }
+        // Matches all 64 unique post-canonicalization Lucene HindiStemmer suffixes
+        // (67 raw entries minus the 3 chandrabindu forms folded by canonicalize_hindi).
+        assert_eq!(seen.len(), 64);
     }
 }
