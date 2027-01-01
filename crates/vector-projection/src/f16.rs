@@ -83,6 +83,25 @@ pub fn f16_bits_to_f32(bits: u16) -> f32 {
 /// Encodes `src` as packed little-endian `f16` bytes appended into `out`.
 pub fn encode_f16_slice(src: &[f32], out: &mut Vec<u8>) {
     out.reserve(src.len() * 2);
+    #[cfg(all(
+        any(target_arch = "x86", target_arch = "x86_64"),
+        target_endian = "little"
+    ))]
+    if src.len() >= 8
+        && std::is_x86_feature_detected!("avx")
+        && std::is_x86_feature_detected!("f16c")
+    {
+        // SAFETY: AVX and F16C support were verified above, and `out` has capacity for `src.len() * 2` bytes.
+        unsafe {
+            x86_f16c::encode_f16_slice(src, out);
+        }
+        return;
+    }
+    encode_f16_slice_scalar(src, out);
+}
+
+#[inline]
+fn encode_f16_slice_scalar(src: &[f32], out: &mut Vec<u8>) {
     for &value in src {
         out.extend_from_slice(&f32_to_f16_bits(value).to_le_bytes());
     }
@@ -91,10 +110,82 @@ pub fn encode_f16_slice(src: &[f32], out: &mut Vec<u8>) {
 /// Decodes little-endian `f16` bytes into `out` (appended after clearing `out`).
 pub fn decode_f16_bytes(bytes: &[u8], out: &mut Vec<f32>) {
     out.clear();
-    out.reserve(bytes.len() / 2);
+    let count = bytes.len() / 2;
+    out.reserve(count);
+    #[cfg(all(
+        any(target_arch = "x86", target_arch = "x86_64"),
+        target_endian = "little"
+    ))]
+    if count >= 8 && std::is_x86_feature_detected!("avx") && std::is_x86_feature_detected!("f16c") {
+        // SAFETY: AVX and F16C support were verified above.
+        unsafe {
+            x86_f16c::decode_f16_bytes(bytes, out);
+        }
+        return;
+    }
+    decode_f16_bytes_scalar(bytes, out);
+}
+
+#[inline]
+fn decode_f16_bytes_scalar(bytes: &[u8], out: &mut Vec<f32>) {
     let (chunks, _) = bytes.as_chunks::<2>();
     for &chunk in chunks {
         out.push(f16_bits_to_f32(u16::from_le_bytes(chunk)));
+    }
+}
+
+#[cfg(all(
+    any(target_arch = "x86", target_arch = "x86_64"),
+    target_endian = "little"
+))]
+mod x86_f16c {
+    use super::{decode_f16_bytes_scalar, encode_f16_slice_scalar};
+    #[cfg(target_arch = "x86")]
+    use std::arch::x86::*;
+    #[cfg(target_arch = "x86_64")]
+    use std::arch::x86_64::*;
+
+    #[target_feature(enable = "avx", enable = "f16c")]
+    pub(super) unsafe fn encode_f16_slice(src: &[f32], out: &mut Vec<u8>) {
+        let chunks = src.len() / 8;
+        let simd_elems = chunks * 8;
+        let start = out.len();
+        out.resize(start + simd_elems * 2, 0);
+        let src_ptr = src.as_ptr();
+        let dst_ptr = out.as_mut_ptr();
+        let mut i = 0;
+        while i < simd_elems {
+            // SAFETY: `i + 8 <= simd_elems <= src.len()` and `start + (i + 8) * 2 <= out.len()`.
+            unsafe {
+                let v = _mm256_loadu_ps(src_ptr.add(i));
+                // Round-to-nearest-even (IEEE-754 binary16).
+                let h = _mm256_cvtps_ph::<_MM_FROUND_TO_NEAREST_INT>(v);
+                _mm_storeu_si128(dst_ptr.add(start + i * 2).cast::<__m128i>(), h);
+            }
+            i += 8;
+        }
+        encode_f16_slice_scalar(&src[simd_elems..], out);
+    }
+
+    #[target_feature(enable = "avx", enable = "f16c")]
+    pub(super) unsafe fn decode_f16_bytes(bytes: &[u8], out: &mut Vec<f32>) {
+        let count = bytes.len() / 2;
+        let chunks = count / 8;
+        let simd_elems = chunks * 8;
+        out.resize(simd_elems, 0.0);
+        let src_ptr = bytes.as_ptr();
+        let dst_ptr = out.as_mut_ptr();
+        let mut i = 0;
+        while i < simd_elems {
+            // SAFETY: `(i + 8) * 2 <= bytes.len()` and `i + 8 <= out.len()`.
+            unsafe {
+                let h = _mm_loadu_si128(src_ptr.add(i * 2).cast::<__m128i>());
+                let v = _mm256_cvtph_ps(h);
+                _mm256_storeu_ps(dst_ptr.add(i), v);
+            }
+            i += 8;
+        }
+        decode_f16_bytes_scalar(&bytes[simd_elems * 2..], out);
     }
 }
 
@@ -127,6 +218,90 @@ mod tests {
             let x = step as f32 * 0.009_137;
             let decoded = f16_bits_to_f32(f32_to_f16_bits(x));
             assert!((decoded - x).abs() <= 5e-4, "{x} -> {decoded}");
+        }
+    }
+
+    #[test]
+    fn batch_decode_matches_scalar_across_all_65536_f16_bit_patterns() {
+        let mut bytes = Vec::with_capacity(65536 * 2 + 1);
+        for bits in 0u16..=u16::MAX {
+            bytes.extend_from_slice(&bits.to_le_bytes());
+        }
+        // Append an odd trailing byte to verify odd-byte truncation matches scalar.
+        bytes.push(0xAA);
+
+        let mut actual = Vec::new();
+        decode_f16_bytes(&bytes, &mut actual);
+        let mut expected = Vec::new();
+        decode_f16_bytes_scalar(&bytes, &mut expected);
+        assert_eq!(actual.len(), expected.len());
+        for (bits, (a, e)) in actual.iter().zip(expected.iter()).enumerate() {
+            if e.is_nan() {
+                assert!(a.is_nan(), "f16 bits {bits:#06x} must decode to NaN");
+            } else {
+                assert_eq!(
+                    a.to_bits(),
+                    e.to_bits(),
+                    "f16 decode mismatch at {bits:#06x}: {a} vs {e}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn batch_encode_matches_scalar_across_lengths_extremes_and_tails() {
+        let base_values = [
+            0.0f32,
+            -0.0,
+            1.0,
+            -1.0,
+            2.0f32.powi(-24),
+            -2.0f32.powi(-24),
+            2.0f32.powi(-15),
+            2.0f32.powi(-14),
+            65504.0,
+            -65504.0,
+            65519.0,
+            65520.0,
+            65536.0,
+            -65536.0,
+            f32::INFINITY,
+            f32::NEG_INFINITY,
+            f32::NAN,
+            0.123_456_79,
+            -0.987_654_3,
+            std::f32::consts::PI,
+        ];
+        for len in (0..=33).chain([127, 128, 1536]) {
+            let input: Vec<f32> = (0..len)
+                .map(|i| base_values[i % base_values.len()])
+                .collect();
+            let mut actual = vec![0x55];
+            encode_f16_slice(&input, &mut actual);
+            let mut expected = vec![0x55];
+            encode_f16_slice_scalar(&input, &mut expected);
+            assert_eq!(actual.len(), expected.len(), "len={len}");
+            assert_eq!(actual[0], 0x55);
+            for (idx, (&a, &e)) in actual[1..]
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .zip(expected[1..].as_chunks::<2>().0.iter())
+                .enumerate()
+            {
+                let a_bits = u16::from_le_bytes(a);
+                let e_bits = u16::from_le_bytes(e);
+                if input[idx].is_nan() {
+                    assert_eq!(a_bits & 0x7c00, 0x7c00);
+                    assert_ne!(a_bits & 0x03ff, 0);
+                } else {
+                    assert_eq!(
+                        a_bits, e_bits,
+                        "encode mismatch len={len} idx={idx} val={}",
+                        input[idx]
+                    );
+                }
+            }
         }
     }
 }

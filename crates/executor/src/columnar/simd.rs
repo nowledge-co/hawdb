@@ -420,3 +420,276 @@ mod avx2 {
         lo | (hi << 32)
     }
 }
+
+/// Counts set bits in the logical AND of two 64-bit word bitmaps up to `len` rows.
+#[inline]
+pub(super) fn count_bitmap_and(left: &[u64], right: &[u64], len: usize) -> usize {
+    if len == 0 {
+        return 0;
+    }
+    let full_words = len / u64::BITS as usize;
+    let rem_bits = len % u64::BITS as usize;
+    let mut total = 0usize;
+    let common_full = full_words.min(left.len()).min(right.len());
+    for i in 0..common_full {
+        total += (left[i] & right[i]).count_ones() as usize;
+    }
+    if rem_bits != 0
+        && let (Some(&l), Some(&r)) = (left.get(full_words), right.get(full_words))
+    {
+        let tail_mask = (1u64 << rem_bits) - 1;
+        total += (l & r & tail_mask).count_ones() as usize;
+    }
+    total
+}
+
+/// Error returned when a columnar `i64` sum overflows signed 64-bit bounds.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Int64SumOverflow;
+
+/// Sums a contiguous `i64` slice with exact left-to-right overflow semantics.
+///
+/// Processes 64-element blocks with AVX2 (x86_64) or NEON (aarch64) when every
+/// element satisfies `|v| < 2^56` and `|running_sum| < 2^61` (so no partial
+/// sum in any order can possibly overflow `i64`), falling back to exact
+/// left-to-right `checked_add` for any block that approaches the `i64` bounds.
+/// Returns `Ok(None)` for an empty slice and `Err(Int64SumOverflow)` on overflow.
+pub fn sum_i64_slice(values: &[i64]) -> std::result::Result<Option<i64>, Int64SumOverflow> {
+    if values.is_empty() {
+        return Ok(None);
+    }
+    let mut sum = 0i64;
+    let mut offset = 0usize;
+    #[cfg(all(target_arch = "x86_64", target_endian = "little"))]
+    let use_avx2 = cfg!(target_feature = "avx2") || std::is_x86_feature_detected!("avx2");
+    #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+    let use_neon = cfg!(target_feature = "neon") || std::arch::is_aarch64_feature_detected!("neon");
+
+    while offset + 64 <= values.len() {
+        let chunk = &values[offset..offset + 64];
+        if sum.unsigned_abs() < (1u64 << 61) {
+            #[cfg(all(target_arch = "x86_64", target_endian = "little"))]
+            if use_avx2 {
+                // SAFETY: AVX2 verified and `chunk.len() == 64`.
+                if let Some(chunk_sum) = unsafe { sum_i64_64_safe_avx2(chunk.as_ptr()) } {
+                    sum += chunk_sum;
+                    offset += 64;
+                    continue;
+                }
+            }
+            #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+            if use_neon {
+                // SAFETY: NEON verified and `chunk.len() == 64`.
+                if let Some(chunk_sum) = unsafe { sum_i64_64_safe_neon(chunk.as_ptr()) } {
+                    sum += chunk_sum;
+                    offset += 64;
+                    continue;
+                }
+            }
+        }
+        for &value in chunk {
+            sum = sum.checked_add(value).ok_or(Int64SumOverflow)?;
+        }
+        offset += 64;
+    }
+    for &value in &values[offset..] {
+        sum = sum.checked_add(value).ok_or(Int64SumOverflow)?;
+    }
+    Ok(Some(sum))
+}
+
+/// Sums `i64` values selected by a 64-bit word bitmap (`len` rows) with exact
+/// left-to-right overflow semantics, using word-level bit iteration.
+pub fn sum_i64_bitmap(
+    values: &[i64],
+    words: &[u64],
+    len: usize,
+) -> std::result::Result<Option<i64>, Int64SumOverflow> {
+    let limit = len.min(values.len());
+    if limit == 0 {
+        return Ok(None);
+    }
+    let full_words = limit / u64::BITS as usize;
+    let rem_bits = limit % u64::BITS as usize;
+    let mut sum = None::<i64>;
+
+    for (word_idx, &word) in words.iter().take(full_words).enumerate() {
+        if word == 0 {
+            continue;
+        }
+        let base = word_idx * u64::BITS as usize;
+        if word == u64::MAX {
+            let chunk_sum = sum_i64_slice(&values[base..base + 64])?;
+            if let Some(chunk_sum) = chunk_sum {
+                sum = Some(
+                    sum.unwrap_or(0)
+                        .checked_add(chunk_sum)
+                        .ok_or(Int64SumOverflow)?,
+                );
+            }
+            continue;
+        }
+        let mut bits = word;
+        while bits != 0 {
+            let row = base + bits.trailing_zeros() as usize;
+            sum = Some(
+                sum.unwrap_or(0)
+                    .checked_add(values[row])
+                    .ok_or(Int64SumOverflow)?,
+            );
+            bits &= bits - 1;
+        }
+    }
+    if rem_bits != 0
+        && let Some(&word) = words.get(full_words)
+    {
+        let mut bits = word & ((1u64 << rem_bits) - 1);
+        let base = full_words * u64::BITS as usize;
+        while bits != 0 {
+            let row = base + bits.trailing_zeros() as usize;
+            sum = Some(
+                sum.unwrap_or(0)
+                    .checked_add(values[row])
+                    .ok_or(Int64SumOverflow)?,
+            );
+            bits &= bits - 1;
+        }
+    }
+    Ok(sum)
+}
+
+/// Sums `i64` values selected by the logical AND of two 64-bit word bitmaps.
+pub(super) fn sum_i64_bitmap_and(
+    values: &[i64],
+    left: &[u64],
+    right: &[u64],
+    len: usize,
+) -> std::result::Result<Option<i64>, Int64SumOverflow> {
+    let limit = len.min(values.len());
+    if limit == 0 {
+        return Ok(None);
+    }
+    let full_words = limit / u64::BITS as usize;
+    let rem_bits = limit % u64::BITS as usize;
+    let mut sum = None::<i64>;
+
+    let common_full = full_words.min(left.len()).min(right.len());
+    for word_idx in 0..common_full {
+        let word = left[word_idx] & right[word_idx];
+        if word == 0 {
+            continue;
+        }
+        let base = word_idx * u64::BITS as usize;
+        if word == u64::MAX {
+            if let Some(chunk_sum) = sum_i64_slice(&values[base..base + 64])? {
+                sum = Some(
+                    sum.unwrap_or(0)
+                        .checked_add(chunk_sum)
+                        .ok_or(Int64SumOverflow)?,
+                );
+            }
+            continue;
+        }
+        let mut bits = word;
+        while bits != 0 {
+            let row = base + bits.trailing_zeros() as usize;
+            sum = Some(
+                sum.unwrap_or(0)
+                    .checked_add(values[row])
+                    .ok_or(Int64SumOverflow)?,
+            );
+            bits &= bits - 1;
+        }
+    }
+    if rem_bits != 0
+        && let (Some(&l), Some(&r)) = (left.get(full_words), right.get(full_words))
+    {
+        let mut bits = l & r & ((1u64 << rem_bits) - 1);
+        let base = full_words * u64::BITS as usize;
+        while bits != 0 {
+            let row = base + bits.trailing_zeros() as usize;
+            sum = Some(
+                sum.unwrap_or(0)
+                    .checked_add(values[row])
+                    .ok_or(Int64SumOverflow)?,
+            );
+            bits &= bits - 1;
+        }
+    }
+    Ok(sum)
+}
+
+#[cfg(all(target_arch = "x86_64", target_endian = "little"))]
+#[target_feature(enable = "avx2")]
+unsafe fn sum_i64_64_safe_avx2(ptr: *const i64) -> Option<i64> {
+    use std::arch::x86_64::*;
+
+    let mut acc0 = _mm256_setzero_si256();
+    let mut acc1 = _mm256_setzero_si256();
+    let mut abs_or = _mm256_setzero_si256();
+    let zero = _mm256_setzero_si256();
+    let mut i = 0;
+    while i < 64 {
+        // SAFETY: caller guarantees 64 readable i64 elements from `ptr`.
+        unsafe {
+            let v0 = _mm256_loadu_si256(ptr.add(i).cast::<__m256i>());
+            let v1 = _mm256_loadu_si256(ptr.add(i + 4).cast::<__m256i>());
+            acc0 = _mm256_add_epi64(acc0, v0);
+            acc1 = _mm256_add_epi64(acc1, v1);
+            // `mask = -1` if `v < 0` else `0`; `v ^ mask` equals `|v|` for `v >= 0`
+            // and `|v| - 1` for `v < 0` (including `i64::MIN -> i64::MAX`).
+            let m0 = _mm256_cmpgt_epi64(zero, v0);
+            let m1 = _mm256_cmpgt_epi64(zero, v1);
+            abs_or = _mm256_or_si256(abs_or, _mm256_xor_si256(v0, m0));
+            abs_or = _mm256_or_si256(abs_or, _mm256_xor_si256(v1, m1));
+        }
+        i += 8;
+    }
+    let mut or_lanes = [0u64; 4];
+    // SAFETY: `or_lanes` has 4 u64 elements.
+    unsafe {
+        _mm256_storeu_si256(or_lanes.as_mut_ptr().cast::<__m256i>(), abs_or);
+    }
+    if ((or_lanes[0] | or_lanes[1] | or_lanes[2] | or_lanes[3]) >> 56) != 0 {
+        return None;
+    }
+    let total = _mm256_add_epi64(acc0, acc1);
+    let mut lanes = [0i64; 4];
+    // SAFETY: `lanes` has 4 i64 elements.
+    unsafe {
+        _mm256_storeu_si256(lanes.as_mut_ptr().cast::<__m256i>(), total);
+    }
+    Some(lanes[0] + lanes[1] + lanes[2] + lanes[3])
+}
+
+#[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+#[target_feature(enable = "neon")]
+unsafe fn sum_i64_64_safe_neon(ptr: *const i64) -> Option<i64> {
+    use std::arch::aarch64::*;
+
+    let mut acc0 = vdupq_n_s64(0);
+    let mut acc1 = vdupq_n_s64(0);
+    let mut abs_or = vdupq_n_u64(0);
+    let zero = vdupq_n_s64(0);
+    let mut i = 0;
+    while i < 64 {
+        // SAFETY: caller guarantees 64 readable i64 elements from `ptr`.
+        unsafe {
+            let v0 = vld1q_s64(ptr.add(i));
+            let v1 = vld1q_s64(ptr.add(i + 2));
+            acc0 = vaddq_s64(acc0, v0);
+            acc1 = vaddq_s64(acc1, v1);
+            let m0 = vcltq_s64(v0, zero);
+            let m1 = vcltq_s64(v1, zero);
+            abs_or = vorrq_u64(abs_or, veorq_u64(vreinterpretq_u64_s64(v0), m0));
+            abs_or = vorrq_u64(abs_or, veorq_u64(vreinterpretq_u64_s64(v1), m1));
+        }
+        i += 4;
+    }
+    let combined_or = vgetq_lane_u64::<0>(abs_or) | vgetq_lane_u64::<1>(abs_or);
+    if (combined_or >> 56) != 0 {
+        return None;
+    }
+    let total = vaddq_s64(acc0, acc1);
+    Some(vgetq_lane_s64::<0>(total) + vgetq_lane_s64::<1>(total))
+}
