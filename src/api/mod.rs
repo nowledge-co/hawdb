@@ -765,7 +765,10 @@ pub struct DatabaseReadTransaction<S: crate::executor::ExecutionStore = GraphSto
     // SQL readers share the complete pinned catalog, including its parsed
     // schemas. Detach before lending mutable access to the graph executor.
     catalog: Arc<Catalog>,
-    store: S,
+    // SQL forks share the immutable publication. Mutable graph executors
+    // detach using the same read-only snapshot semantics as the original pin.
+    store: Arc<S>,
+    snapshot_store: fn(&S) -> S,
     published_read_view: PublishedReadView,
     optimizer: CascadesOptimizer,
     plan_cache: ReadPlanCache,
@@ -782,6 +785,13 @@ pub struct DatabaseReadTransaction<S: crate::executor::ExecutionStore = GraphSto
     retained_runtime: Arc<retained_query::RetainedRuntime>,
     /// The read transaction's start instant, pinned for its SQL statements.
     sql_clock: hawdb_core::temporal::OffsetDateTime,
+}
+
+fn detached_read_store<S>(store: &mut Arc<S>, snapshot: fn(&S) -> S) -> &mut S {
+    if Arc::get_mut(store).is_none() {
+        *store = Arc::new(snapshot(store));
+    }
+    Arc::get_mut(store).expect("exclusive read store")
 }
 
 /// An immutable canonical view that can create independent query contexts.
@@ -830,7 +840,8 @@ impl DatabaseReadTransaction {
             session_config: source.session_config,
             system_variables: source.system_variables.clone(),
             catalog: Arc::clone(&source.catalog),
-            store: source.store.snapshot_for_read(),
+            store: Arc::clone(&source.store),
+            snapshot_store: source.snapshot_store,
             published_read_view: source.published_read_view,
             optimizer: source.optimizer.clone(),
             plan_cache: ReadPlanCache::Private(SharedState::new(PlanCache::with_byte_limits(

@@ -831,7 +831,12 @@ fn published_run_seeks_reuse_validation_and_check_adjacent_entries() {
                     .map(|id| RelationalRowChange {
                         table: "documents".into(),
                         primary_key: key(id),
-                        row: (id != 32).then(|| row(id, "payload")),
+                        row: match id {
+                            2 => Some(row(id, &"x".repeat(8100))),
+                            3 => Some(row(id, &"y".repeat(9000))),
+                            32 => None,
+                            _ => Some(row(id, "payload")),
+                        },
                     })
                     .collect(),
                 encoded_bytes: 0,
@@ -999,6 +1004,51 @@ fn range_lookup_stops_without_reading_irrelevant_suffix_runs() {
     assert_eq!(report.entries_visited, 1);
     assert!(report.stopped_early);
 
+    fs::remove_dir_all(directory).unwrap();
+}
+
+#[test]
+fn pooled_large_runs_never_retain_scan_windows() {
+    let directory = unique_test_dir("range-no-windows");
+    let base = publish_and_open_base(&directory);
+    let config = RelationalRowDeltaConfig {
+        max_dirty_entries: NonZeroUsize::new(32).unwrap(),
+        max_range_open_files: NonZeroUsize::new(2).unwrap(),
+        ..RelationalRowDeltaConfig::default()
+    };
+    let mut builder = builder(&directory, &base, 1, None, config);
+    for id in 2..=513 {
+        builder
+            .record(id as u64, capture(id, Some("value")))
+            .unwrap();
+    }
+    builder.finish(513, None).unwrap();
+    let reader = RelationalRowDeltaReader::open_latest(&directory, &base, 513, config)
+        .unwrap()
+        .unwrap();
+    let (mut sources, mut report) = reader
+        .range_sources(
+            "documents",
+            Bound::Unbounded,
+            Bound::Unbounded,
+            &[0],
+            false,
+            16,
+        )
+        .unwrap();
+    assert_eq!(sources.len(), 16);
+    for _ in 0..32 {
+        for source in &mut sources {
+            assert!(source.next().unwrap().is_some());
+            assert_eq!(source.retained_window_bytes(), 0);
+        }
+    }
+    sources[0]
+        .file_pool_snapshot()
+        .unwrap()
+        .apply_to(&mut report);
+    assert_eq!(report.peak_open_files, 2);
+    drop(sources);
     fs::remove_dir_all(directory).unwrap();
 }
 

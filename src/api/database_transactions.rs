@@ -274,7 +274,8 @@ impl Database {
                 session_config: SessionConfig::default(),
                 system_variables: self.system_variables.clone(),
                 catalog: Arc::new(runtime.catalog.clone()),
-                store: runtime.store.snapshot_for_read(),
+                store: Arc::new(runtime.store.snapshot_for_read()),
+                snapshot_store: crate::store::GraphStore::snapshot_for_read,
                 published_read_view,
                 optimizer: runtime.optimizer.clone(),
                 plan_cache: plan_cache.map_or_else(

@@ -28,6 +28,7 @@ mod manifest;
 pub use inputs::{RelationalOverflowInputs, RelationalOverflowInputsIter};
 mod publisher;
 mod reader;
+pub(in crate::relational) use reader::OverflowReadScratch;
 
 #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
 pub(crate) use bulk::StreamingOverflowBulkWriter;

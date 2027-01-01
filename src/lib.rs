@@ -136,9 +136,10 @@ pub mod compression {
     #[cfg(feature = "test-zstd")]
     pub use hawdb_storage::compression::TestZstdBackend;
     pub use hawdb_storage::compression::{
-        install_compression_backend, parse_frame_header, CodecProgress, CompressionBackend,
-        CompressionBackendAlreadyInitialized, CompressionDecoder, CompressionEncoder, DecoderState,
-        EncodeOperation, EncoderState, FrameHeader,
+        install_compression_backend, install_uncompressed_storage, parse_frame_header,
+        CodecProgress, CompressionBackend, CompressionBackendAlreadyInitialized,
+        CompressionDecoder, CompressionEncoder, DecoderState, EncodeOperation, EncoderState,
+        FrameHeader,
     };
 }
 

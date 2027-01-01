@@ -83,16 +83,20 @@ pub(crate) fn encode_overflow_envelope(
         )));
     }
 
-    let sample = &raw[..raw.len().min(COMPRESSION_SAMPLE_BYTES)];
-    let compressed_sample = compress(sample, config.compression_level)?;
-    let should_compress = compression_is_worthwhile(sample.len(), compressed_sample.len());
-    let compressed = if should_compress && sample.len() != raw.len() {
-        let full = compress(raw, config.compression_level)?;
-        (full.len() < raw.len()).then_some(full)
-    } else if should_compress && compressed_sample.len() < raw.len() {
-        Some(compressed_sample)
-    } else {
+    let compressed = if crate::compression::uncompressed() {
         None
+    } else {
+        let sample = &raw[..raw.len().min(COMPRESSION_SAMPLE_BYTES)];
+        let compressed_sample = compress(sample, config.compression_level)?;
+        let should_compress = compression_is_worthwhile(sample.len(), compressed_sample.len());
+        if should_compress && sample.len() != raw.len() {
+            let full = compress(raw, config.compression_level)?;
+            (full.len() < raw.len()).then_some(full)
+        } else if should_compress && compressed_sample.len() < raw.len() {
+            Some(compressed_sample)
+        } else {
+            None
+        }
     };
     let (codec, payload) = compressed
         .as_ref()
@@ -244,6 +248,24 @@ pub(in crate::relational) fn decode_overflow_envelope_with_allocations(
     task_context: Option<&hawdb_core::RuntimeTaskContext>,
     allocations: Option<&crate::background::CheckpointDecodeContext>,
 ) -> Result<RelationalValue, RelationalError> {
+    decode_for_read(
+        reference,
+        encoded,
+        budget,
+        task_context,
+        allocations,
+        &mut None,
+    )
+}
+
+pub(super) fn decode_for_read(
+    reference: &RelationalOverflowRef,
+    encoded: &[u8],
+    budget: &mut RelationalHydrationBudget,
+    task_context: Option<&hawdb_core::RuntimeTaskContext>,
+    allocations: Option<&crate::background::CheckpointDecodeContext>,
+    reusable: &mut Option<crate::compression::DecompressionContext>,
+) -> Result<RelationalValue, RelationalError> {
     runtime_checkpoint(task_context)?;
     let header = decode_header(reference, encoded, allocations)?;
     let next_budget = admitted_hydration_budget(reference, budget)?;
@@ -275,6 +297,7 @@ pub(in crate::relational) fn decode_overflow_envelope_with_allocations(
             header.uncompressed_bytes,
             task_context,
             allocations,
+            reusable,
         )?,
         _ => unreachable!("validated overflow codec"),
     };
@@ -413,6 +436,7 @@ fn decode_zstd(
     uncompressed_bytes: usize,
     task_context: Option<&hawdb_core::RuntimeTaskContext>,
     allocations: Option<&crate::background::CheckpointDecodeContext>,
+    reusable: &mut Option<crate::compression::DecompressionContext>,
 ) -> Result<Vec<u8>, RelationalError> {
     let mut decoded = match allocations {
         Some(context) => context
@@ -425,7 +449,10 @@ fn decode_zstd(
         Some(context) => {
             crate::compression::Decoder::with_buffer_and_work_context(Cursor::new(payload), context)
         }
-        None => crate::compression::Decoder::with_buffer(Cursor::new(payload)),
+        None => match reusable.take() {
+            Some(context) => crate::compression::Decoder::resume(Cursor::new(payload), context),
+            None => crate::compression::Decoder::with_buffer(Cursor::new(payload)),
+        },
     }
     .map_err(|error| {
         RelationalError::Corruption(format!("failed to initialize overflow decoder: {error}"))
@@ -457,10 +484,17 @@ fn decode_zstd(
         }
         decoded.extend_from_slice(&chunk[..read]);
     }
+    // Never retain checkpoint permits or unbounded windows across fields.
+    if allocations.is_none() {
+        *reusable = decoder
+            .into_inner()
+            .completed_context()
+            .filter(|ctx| ctx.sizeof() <= 512 * 1024);
+    }
     Ok(decoded)
 }
 
-fn admitted_hydration_budget(
+pub(super) fn admitted_hydration_budget(
     reference: &RelationalOverflowRef,
     budget: &RelationalHydrationBudget,
 ) -> Result<RelationalHydrationBudget, RelationalError> {

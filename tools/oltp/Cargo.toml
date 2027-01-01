@@ -13,8 +13,11 @@ path = "src/main.rs"
 
 [workspace]
 
+[features]
+zstd = ["hawdb/test-zstd"]
+
 [dependencies]
-hawdb = { path = "../..", default-features = false, features = ["test-zstd"] }
+hawdb = { path = "../..", default-features = false }
 rusqlite = { version = "0.32.1", features = ["bundled"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"

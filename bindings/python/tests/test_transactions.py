@@ -220,7 +220,7 @@ def test_transaction_begin_releases_the_gil_while_the_engine_waits(tmp_path):
         db.execute_sql("CREATE TABLE items (id BIGINT PRIMARY KEY, label TEXT)")
         db.executemany_sql(
             "INSERT INTO items (id, label) VALUES ($1, $2)",
-            [[i, "x" * 100] for i in range(20_000)],
+            [[i, "x" * 100] for i in range(60_000)],
         )
 
     previous_interval = sys.getswitchinterval()
@@ -230,7 +230,7 @@ def test_transaction_begin_releases_the_gil_while_the_engine_waits(tmp_path):
 
     def spin():
         while not stop.is_set():
-            ticks.append(time.monotonic())
+            ticks.append(time.perf_counter())
 
     db = hawdb.open(path)
     spinner = threading.Thread(target=spin)
@@ -238,9 +238,9 @@ def test_transaction_begin_releases_the_gil_while_the_engine_waits(tmp_path):
         spinner.start()
         while not ticks:
             time.sleep(0.001)
-        started = time.monotonic()
+        started = time.perf_counter()
         tx = db.transaction()
-        finished = time.monotonic()
+        finished = time.perf_counter()
     finally:
         stop.set()
         spinner.join()
@@ -248,12 +248,14 @@ def test_transaction_begin_releases_the_gil_while_the_engine_waits(tmp_path):
     try:
         waited = finished - started
         # The recovery wait must be long enough to tell a released GIL from
-        # the spinner's turn after the call returns.
+        # the spinner's turns just before and after the call.
         assert waited > 0.02, f"begin recovered in {waited:.4f}s; grow the fixture"
-        midpoint = started + waited / 2
-        during_first_half = [tick for tick in ticks if started < tick < midpoint]
-        assert during_first_half, (
-            f"no other thread ran during the first half of a {waited:.3f}s begin"
+        # `perf_counter`: `monotonic` advances only every 15.6 ms on Windows.
+        # Only the middle counts, since the spinner can also run between a
+        # timestamp and the call even when the call holds the GIL.
+        low, high = started + waited / 4, finished - waited / 4
+        assert any(low < tick < high for tick in ticks), (
+            f"no other thread ran in the middle of a {waited:.3f}s begin"
         )
     finally:
         tx.rollback()

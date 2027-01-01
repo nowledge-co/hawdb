@@ -7,3 +7,5 @@ Replay: `cargo test --locked -p hawdb --lib -- api::concurrent::publication::tes
 Covers pointer sharing through SQL execution, detachment for mutable graph
 execution, and retention of the original schema across a new publication.
 Uses an in-memory database under the existing profile and timeout.
+
+Also checks storage identity across SQL forks, graph detachment and replacement on DDL.

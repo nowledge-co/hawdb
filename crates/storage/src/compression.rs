@@ -22,6 +22,9 @@ mod frame;
 mod native;
 mod output;
 mod session;
+mod stored;
+pub use backend::install_uncompressed_storage;
+pub(crate) use backend::uncompressed;
 
 use crate::background::{CheckpointWorkContext, CheckpointWorkError};
 pub use backend::{
@@ -217,6 +220,20 @@ impl<R: BufRead> Decoder<R> {
             boundary: false,
             failed: false,
         })
+    }
+
+    pub(crate) fn resume(reader: R, mut context: DecompressionContext) -> io::Result<Self> {
+        context.reset()?;
+        Ok(Self {
+            reader,
+            context,
+            boundary: false,
+            failed: false,
+        })
+    }
+
+    pub(crate) fn completed_context(self) -> Option<DecompressionContext> {
+        (self.boundary && !self.failed).then_some(self.context)
     }
 
     fn read_inner(&mut self, output: &mut [u8]) -> io::Result<usize> {

@@ -320,7 +320,7 @@ impl<S: executor::ExecutionStore> DatabaseReadTransaction<S> {
             PlanTraceMode::Bound,
             plan_cache::PlanCacheContext {
                 catalog: &self.catalog,
-                store: &self.store,
+                store: self.store.as_ref(),
                 optimizer: &optimizer,
                 config: &self.config,
                 cache: &self.plan_cache,
@@ -373,7 +373,7 @@ impl<S: executor::ExecutionStore> DatabaseReadTransaction<S> {
             row_limit,
             executor::ExecutionResources::new(
                 std::sync::Arc::make_mut(&mut self.catalog),
-                &mut self.store,
+                super::detached_read_store(&mut self.store, self.snapshot_store),
                 &mut external,
             ),
         )

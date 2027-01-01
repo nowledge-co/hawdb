@@ -106,3 +106,22 @@ not use `zstd-sys` or either adapter's native version.
 Per-database backend selection, arbitrary compression formats, dynamic plugins,
 dictionary injection, native worker configuration and runtime backend replacement
 are outside this change. No existing persistent format is changed.
+
+## Explicit uncompressed storage for fresh databases
+
+Call `hawdb::compression::install_uncompressed_storage()` once before opening
+a database or using a compression provider. It competes for the same process
+slot as host registration. Selecting this mode requires no native codec.
+An unconfigured library still reports a missing provider on first use.
+
+The mode stores relational overflow data verbatim and skips column body
+compression. Where the format requires a Zstd frame, the writer emits
+RFC 8878 raw blocks in a 1 KiB window with no content size or dictionary.
+An ordinary Zstd provider can read these files. This mode has a restricted
+reader for its own frame profile and rejects compressed blocks. Use separate
+processes and fresh databases for comparisons. Keep using a complete provider
+for databases written by a complete provider, including after a writable
+reopen. No automatic conversion occurs. Existing integrity checks, admission
+limits and sync policies apply. Stored bytes may exceed a compressed size
+limit on highly compressible inputs. HawDB makes no on-disk compatibility
+promise during development.
