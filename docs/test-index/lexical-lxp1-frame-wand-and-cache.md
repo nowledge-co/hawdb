@@ -15,7 +15,7 @@ Verifies the out-of-core lexical BM25 hot-path optimizations for `#2210` (lazy o
 - `posting_codec::tests::validate_with_header_matches_decode_across_valid_and_corrupt_frames` verifies bit-exact validation parity between stack-only `validate_with_header` and `decode_with_header_into` across modes 0, 1, and 2.
 - The WAND pivot loop uses cached per-frame BM25 upper bounds in a single `O(m)` prefix scan with an IEEE 754 epsilon boundary guard that falls back to exact term-order summation near `floor`, plus a specialized single-stream scoring loop avoiding `order`/`group` overhead on 1-term queries.
 - `PostingBlockCache::new` and `prepare_scoring` keep bounded multi-slot FIFO caching active during scoring (up to `(working_bytes / 8).min(8 MiB)` within remaining `budget - workspace` headroom) using a fast non-cryptographic key hasher, while `reclaim_on_refusal` still clears the cache if memory tightens.
-- `posting_codec::{pack, unpack}` uses a safe `#[cfg(target_endian = "little")]` fast path avoiding the 512-byte stack buffer zero-fill and per-word byte copy under `#![forbid(unsafe_code)]`.
+- `posting_codec::{pack, unpack}` uses a safe `#[cfg(target_endian = "little")]` fast path avoiding the 512-byte stack buffer zero-fill and per-word byte copy under `#![forbid(unsafe_code)]`, and `decode_or_validate_frame` separates a branchless `mode == 0` validation and bulk `extend_from_slice` decode path.
 
 ## Scope
 
