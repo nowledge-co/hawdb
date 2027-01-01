@@ -51,7 +51,7 @@ fn failed_backend_is_retained_and_the_other_backend_still_runs() {
         ..Manifest::default()
     };
     m.freeze().unwrap();
-    let report = runner::compare(&m, &root, "compare", 1).unwrap();
+    let report = runner::compare(&m, &root, "compare", 1, backend::Settings::default()).unwrap();
     assert!(!report.verified);
     assert_eq!(report.failed_runs.len(), 1);
     assert_eq!(report.failed_runs[0].backend, "hawdb");
@@ -70,7 +70,7 @@ fn failed_backend_is_retained_and_the_other_backend_still_runs() {
 #[test]
 fn sqlite_parameter_positions_do_not_depend_on_sql_order_or_literals() {
     let root = directory();
-    let f = Factory::open("sqlite", &root.join("db")).unwrap();
+    let f = Factory::open("sqlite", &root.join("db"), backend::Settings::default()).unwrap();
     let mut s = f.connect().unwrap();
     s.query(
         "CREATE TABLE positions (id BIGINT PRIMARY KEY, value TEXT)",
@@ -100,7 +100,7 @@ fn sqlite_parameter_positions_do_not_depend_on_sql_order_or_literals() {
 fn both_adapters_business_effects_and_expected_rollback() {
     for backend in ["sqlite", "hawdb"] {
         let root = directory();
-        let f = Factory::open(backend, &root.join("db")).unwrap();
+        let f = Factory::open(backend, &root.join("db"), backend::Settings::default()).unwrap();
         let mut s = f.connect().unwrap();
         let scale = Scale {
             warehouses: 2,
@@ -256,7 +256,7 @@ fn both_engines_match_all_five_transactions_and_reopen() {
         ..Manifest::default()
     };
     m.freeze().unwrap();
-    let report = runner::compare(&m, &root, "compare", 1).unwrap();
+    let report = runner::compare(&m, &root, "compare", 1, backend::Settings::default()).unwrap();
     assert!(report.verified);
     diff::tests::check_report(&m, &report);
     for run in report.runs {
@@ -288,7 +288,7 @@ fn two_clients_share_storage_without_partial_transactions() {
         ..Manifest::default()
     };
     m.freeze().unwrap();
-    let report = runner::compare(&m, &root, "compare", 1).unwrap();
+    let report = runner::compare(&m, &root, "compare", 1, backend::Settings::default()).unwrap();
     assert_eq!(report.runs.len(), 2);
     assert!(diff::compare(&m, &report, &report).is_ok());
     assert!(report.runs.iter().all(|r| r.samples.len() == 40));
@@ -298,7 +298,7 @@ fn two_clients_share_storage_without_partial_transactions() {
 fn missing_valid_items_are_fatal_and_only_the_final_sentinel_can_abort() {
     for backend in ["sqlite", "hawdb"] {
         let root = directory();
-        let f = Factory::open(backend, &root.join("db")).unwrap();
+        let f = Factory::open(backend, &root.join("db"), backend::Settings::default()).unwrap();
         let mut s = f.connect().unwrap();
         let scale = Scale {
             warehouses: 1,
@@ -348,4 +348,116 @@ fn missing_valid_items_are_fatal_and_only_the_final_sentinel_can_abort() {
             assert_eq!(before, Tpcc.validate(&mut *s, &scale, None).unwrap());
         }
     }
+}
+
+#[test]
+fn grouped_validated_runs_measure_only_post_warmup_writes() {
+    let mut m = Manifest {
+        scale: Scale {
+            warehouses: 2,
+            districts: 1,
+            customers: 10,
+            items: 15,
+        },
+        transactions: 25,
+        warmup: 10,
+        ..Manifest::default()
+    };
+    m.freeze().unwrap();
+    let settings = backend::Settings {
+        validated: true,
+        adaptive: true,
+        durability: backend::Durability::Strict,
+    };
+    let report = runner::compare(&m, &directory(), "compare", 1, settings).unwrap();
+    assert!(report.verified, "{:?}", report.failed_runs);
+    assert!(report.durability.contains("adaptive"));
+    assert!(report.durability.contains("validated"));
+    assert_eq!(
+        report.durability.contains("fullfsync=ON"),
+        cfg!(target_os = "macos")
+    );
+    let haw = &report.runs[0];
+    let group = haw.group_commit.as_ref().unwrap();
+    assert!(group.syncs > 0);
+    assert_eq!(group.syncs, group.entries);
+    assert!(group.entries <= m.transactions as u64);
+    assert!(report.runs[1].group_commit.is_none());
+    let baseline =
+        runner::compare(&m, &directory(), "compare", 1, backend::Settings::default()).unwrap();
+    assert!(baseline.verified);
+    assert!(baseline.runs.iter().all(|r| r.group_commit.is_none()));
+    assert_eq!(haw.validation_digest, baseline.runs[0].validation_digest);
+    assert!(diff::compare(&m, &baseline, &report).is_err());
+}
+
+#[test]
+fn buffered_runs_are_explicit_and_incompatible_with_group_sync() {
+    let mut settings = backend::Settings {
+        durability: backend::Durability::Buffered,
+        ..Default::default()
+    };
+    let mut m = Manifest {
+        scale: Scale {
+            warehouses: 1,
+            districts: 1,
+            customers: 10,
+            items: 15,
+        },
+        transactions: 20,
+        warmup: 2,
+        ..Manifest::default()
+    };
+    m.freeze().unwrap();
+    let report = runner::compare(&m, &directory(), "compare", 1, settings).unwrap();
+    assert!(report.verified, "{:?}", report.failed_runs);
+    assert!(report.durability.contains("SyncOnCheckpoint"));
+    assert!(report.durability.contains("WAL/NORMAL"));
+    settings.adaptive = true;
+    assert!(settings.validate().is_err());
+}
+
+#[test]
+fn read_only_request_pins_one_publication_and_rejects_writes() {
+    let factory = Factory::open(
+        "hawdb",
+        &directory().join("db"),
+        backend::Settings::default(),
+    )
+    .unwrap();
+    let mut writer = factory.connect().unwrap();
+    writer
+        .query(
+            "CREATE TABLE counters (id BIGINT PRIMARY KEY, amount BIGINT)",
+            &[],
+        )
+        .unwrap();
+    writer
+        .query("INSERT INTO counters VALUES (1, 10)", &[])
+        .unwrap();
+    let mut reader = factory.connect().unwrap();
+    let read = "SELECT amount FROM counters WHERE id=$1";
+    let update = "UPDATE counters SET amount=amount+1 WHERE id=1";
+    reader.begin(true).unwrap();
+    assert_eq!(
+        reader.query(read, &[1.into()]).unwrap(),
+        vec![vec![Cell::Int(10)]]
+    );
+    writer.begin(false).unwrap();
+    writer.query(update, &[]).unwrap();
+    writer.commit().unwrap();
+    assert_eq!(
+        reader.query(read, &[1.into()]).unwrap(),
+        vec![vec![Cell::Int(10)]]
+    );
+    reader.commit().unwrap();
+    reader.begin(true).unwrap();
+    assert!(reader.query(update, &[]).is_err());
+    reader.rollback().unwrap();
+    reader.begin(true).unwrap();
+    assert_eq!(
+        reader.query(read, &[1.into()]).unwrap(),
+        vec![vec![Cell::Int(11)]]
+    );
+    reader.commit().unwrap();
 }

@@ -4,6 +4,12 @@ Owner: `tools/oltp/src/tests.rs`
 Lane: Manual independent Cargo workspace; no CI, scheduled job or default suite.
 Replay: `cargo test --locked --manifest-path tools/oltp/Cargo.toml --all-targets`
 
+The same manual lane checks snapshot stability across an intervening writer,
+read-only mutation refusal and pin release on session reuse. It compares strict singleton group counters after warmup,
+validated current reads, SQLite macOS fullfsync policy, and the explicit
+checkpoint-buffered profile. It rejects grouped buffered runs and incompatible
+report policies. See [replay settings](../../tools/oltp/README.md#run-and-replay).
+
 Owns frozen request identity/budget refusal, two-engine sequential output/content
 agreement across all five TPC-C-derived transaction types, persistent reopen,
 multi-client atomicity/ledger invariants, and both-adapter checks for expected

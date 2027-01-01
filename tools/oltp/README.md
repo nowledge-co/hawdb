@@ -18,6 +18,17 @@ cargo run --locked --release --manifest-path tools/oltp/Cargo.toml -- freeze /tm
 cargo run --locked --release --manifest-path tools/oltp/Cargo.toml -- run /tmp/oltp-input.json /tmp/oltp-run --backend compare --rounds 3
 ```
 
+To measure strict group commit on a distributed fixture, reuse one frozen trace.
+Run the same sequence with one warehouse to exercise hot keys. Keep each
+profile separate when comparing revisions. The report records the policy and
+`diff` refuses cross-policy comparisons.
+
+```console
+oltp freeze spread.json --seed 7 --warehouses 8 --districts 4 --customers 15 --items 100 --clients 8 --transactions 125 --warmup 12
+oltp run spread.json strict --backend compare --rounds 3
+oltp run spread.json grouped --backend compare --group-commit adaptive --rounds 3
+```
+
 Both the manifest and run directory must be new. Existing directories/files are
 refused. The tool never deletes databases or takes custody of existing paths.
 Keep the resulting directory for diagnosis; it contains the exact manifest,
@@ -113,11 +124,26 @@ The SQL profile is explicitly `portable bounded-row aggregates inside serializab
 
 ## Measurement and correctness contract
 
-- Persistent commits are synchronous: HawDB uses its default `SyncOnEveryWrite`;
-  SQLite uses WAL with `synchronous=FULL` on every connection. SQLite's bundled
-  version is reported (the initial lock uses SQLite 3.46.0 via rusqlite 0.32.1;
-  this does not represent the latest SQLite release). Platform filesystem/fsync assumptions still apply; this
-  harness does not establish power-loss safety. No relaxed profile is offered.
+- The default `--durability strict` uses HawDB `SyncOnEveryWrite` and SQLite
+  WAL with `synchronous=FULL`. On macOS every SQLite connection explicitly
+  requests [fullfsync](https://sqlite.org/pragma.html#pragma_fullfsync).
+  This requests a comparable device flush on supported filesystems. Different
+  checkpoint schedules, fallback behavior, devices and OS caches still matter.
+  A successful reopen cannot prove power-loss safety.
+- `--group-commit adaptive` opts into HawDB's strict benchmark candidate.
+  Up to 16 submissions share a barrier with a 1 MiB coalescing target and a
+  500 µs maximum initial wait. Each caller still waits for successful sync.
+  A final record can cross the byte target. The report records WAL entries,
+  syncs (including singleton groups) and total sync microseconds over the
+  measured phase only. This does not authorize production activation.
+- `--durability buffered` pairs HawDB `SyncOnCheckpoint` with SQLite WAL
+  `synchronous=NORMAL`. Both can lose recent acknowledged writes on power
+  failure. HawDB flushes complete transactions to the OS before acknowledgement.
+  The tool rejects combining this control with adaptive group commit.
+- Workers use a five-second SQLite busy timeout per busy-handler invocation
+  sequence. The previous 100 ms value can exhaust retries under macOS full
+  sync. The bundled SQLite version is in the report. The tool checks WAL
+  mode on open and reads back synchronous and macOS fullfsync on connections.
 - Workers retain the same session through warmup and measurement. All warmup
   workers rendezvous before timing begins. Per-request monotonic latency includes
   begin, statements, commit/expected rollback, backoff and any full-transaction
@@ -128,7 +154,14 @@ The SQL profile is explicitly `portable bounded-row aggregates inside serializab
   remain included. Statement preparation costs inside a
   transaction remain included. Adapter preparation/cache strategies are not
   asserted equivalent.
-- HawDB uses serializable optimistic transactions through `ConcurrentDatabase`;
+- HawDB Order-Status and Stock-Level use one published MVCC snapshot per
+  request through `ConcurrentDatabase::begin_read_transaction`. They can read
+  the last completed publication during writer sync. The session releases its
+  pin at commit or rollback. It cannot upgrade that snapshot to a writer.
+  A session retains space for both transaction types and uses one at a time.
+  Writers default to serializable optimistic transactions through `ConcurrentDatabase`.
+  `--hawdb-mode validated` uses pessimistic Serializable with validated current
+  reads and a five-second lock timeout. Both profiles retain FIFO retry admission.
   SQLite uses `BEGIN IMMEDIATE` for writes and `BEGIN` for read-only requests. These are deliberately distinct concurrency
   mechanisms. Only typed HawDB transaction conflicts and SQLite BUSY/LOCKED
   outcomes allow whole-transaction retry (maximum 20 retries). Unknown commit
@@ -206,7 +239,7 @@ execution and invariants; this first manifest version intentionally accepts only
 The investigation started from Turso's
 [`perf/tpc-c` at 9dac09cc](https://github.com/tursodatabase/turso/tree/9dac09cc8c8ae86654ae7f688867ba2b069639df/perf/tpc-c).
 This is an original Rust implementation, not a port of its C sources. In
-particular it includes commit in latency, uses synchronous durability, binds
+particular it includes commit in latency, defaults to synchronous durability, binds
 order-line quantity/amount in the correct positions, and validates transaction
 effects before qualifying results. The separate `benches/relational_oltp_mix.rs`
 continues to own the Mem-specific mixed workload.

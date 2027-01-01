@@ -33,7 +33,7 @@ fn main() {
 fn cli() -> Result<()> {
     let args = std::env::args().skip(1).collect::<Vec<_>>();
     if args.is_empty() || args[0] == "--help" {
-        println!("oltp freeze MANIFEST.json [--warehouses N --districts N --customers N --items N --clients N --transactions N --warmup N --seed N]\noltp run MANIFEST.json NEW_RUN_DIR [--backend compare|hawdb|sqlite --rounds N]\noltp diff BASE_DIR CANDIDATE_DIR [--json]\nAll runs use synchronous persistent commits. Reports and failure evidence are retained in NEW_RUN_DIR. See tools/oltp/README.md for TPC-C deviations.");
+        println!("oltp freeze MANIFEST.json [--warehouses N --districts N --customers N --items N --clients N --transactions N --warmup N --seed N]\noltp run MANIFEST.json NEW_RUN_DIR [--backend compare|hawdb|sqlite --rounds N] [--hawdb-mode optimistic|validated] [--group-commit off|adaptive] [--durability strict|buffered]\noltp diff BASE_DIR CANDIDATE_DIR [--json]\nStrict by default. Buffered runs can lose recent commits on power loss. Reports and failure evidence are retained in NEW_RUN_DIR. See tools/oltp/README.md for TPC-C deviations.");
         return Ok(());
     }
     match args[0].as_str() {
@@ -88,11 +88,33 @@ fn cli() -> Result<()> {
             m.validate()?;
             let mut backend = "compare";
             let mut rounds = 1;
+            let mut settings = backend::Settings::default();
             for pair in args[3..].chunks(2) {
                 if pair.len() != 2 {
                     return Err(Error::fatal("missing option value"));
                 }
                 match pair[0].as_str() {
+                    "--hawdb-mode" => {
+                        settings.validated = match pair[1].as_str() {
+                            "validated" => true,
+                            "optimistic" => false,
+                            _ => return Err(Error::fatal("invalid HawDB mode")),
+                        }
+                    }
+                    "--group-commit" => {
+                        settings.adaptive = match pair[1].as_str() {
+                            "adaptive" => true,
+                            "off" => false,
+                            _ => return Err(Error::fatal("invalid group commit policy")),
+                        }
+                    }
+                    "--durability" => {
+                        settings.durability = match pair[1].as_str() {
+                            "strict" => backend::Durability::Strict,
+                            "buffered" => backend::Durability::Buffered,
+                            _ => return Err(Error::fatal("invalid durability")),
+                        }
+                    }
                     "--backend" => backend = &pair[1],
                     "--rounds" => rounds = pair[1].parse().map_err(Error::fatal)?,
                     _ => return Err(Error::fatal("unknown run option")),
@@ -101,9 +123,10 @@ fn cli() -> Result<()> {
             if !(1..=20).contains(&rounds) || !matches!(backend, "compare" | "hawdb" | "sqlite") {
                 return Err(Error::fatal("invalid backend or rounds"));
             }
+            settings.validate()?;
             std::fs::create_dir(root).map_err(Error::fatal)?;
             write_new(&Path::new(root).join("manifest.json"), &m)?;
-            let report = runner::compare(&m, Path::new(root), backend, rounds);
+            let report = runner::compare(&m, Path::new(root), backend, rounds, settings);
             match report {
                 Ok(report) => {
                     write_new(&Path::new(root).join("report.json"), &report)?;
