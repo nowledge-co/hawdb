@@ -3704,7 +3704,7 @@ pub struct RelationalState {
     schemas: crate::cow::CowSegment<BTreeMap<String, Arc<RelationalSchemaData>>>,
     schema_epoch: u64,
     segments: crate::cow::CowSegment<BTreeMap<Arc<str>, Arc<RelationalTableSegment>>>,
-    overflow_segments: BTreeMap<Sha256Digest, RelationalOverflowSegment>,
+    overflow_segments: crate::cow::CowSegment<BTreeMap<Sha256Digest, RelationalOverflowSegment>>,
     materialized_index_postings_resident: bool,
     materialized_rows_resident: bool,
     canonical_row_metadata_only: bool,
@@ -3738,7 +3738,7 @@ impl Default for RelationalState {
             schemas: BTreeMap::new().into(),
             schema_epoch: next_relational_schema_epoch(),
             segments: BTreeMap::new().into(),
-            overflow_segments: BTreeMap::new(),
+            overflow_segments: BTreeMap::new().into(),
             materialized_index_postings_resident: true,
             materialized_rows_resident: true,
             canonical_row_metadata_only: false,
@@ -4001,11 +4001,12 @@ impl RelationalState {
             segments,
             segment_allocations.memory.into_inner(),
         );
-        for (digest, segment) in &self.overflow_segments {
+        for (digest, segment) in self.overflow_segments.iter() {
             let unit = work.start_unit().map_err(RelationalError::from_work)?;
             overflow_segments.insert(*digest, segment.clone());
             unit.finish();
         }
+        let overflow_segments = overflow_segments.into();
         work.checkpoint().map_err(RelationalError::from_work)?;
         Ok(Self {
             schemas,
@@ -4198,7 +4199,7 @@ impl RelationalState {
             schemas: schemas.into(),
             schema_epoch: next_relational_schema_epoch(),
             segments: segments.into(),
-            overflow_segments: BTreeMap::new(),
+            overflow_segments: BTreeMap::new().into(),
             materialized_index_postings_resident: false,
             materialized_rows_resident: false,
             canonical_row_metadata_only: true,
@@ -7192,7 +7193,7 @@ impl RelationalState {
                 schemas: schemas.into(),
                 schema_epoch: next_relational_schema_epoch(),
                 segments: segments.into(),
-                overflow_segments: BTreeMap::new(),
+                overflow_segments: BTreeMap::new().into(),
                 materialized_index_postings_resident: false,
                 materialized_rows_resident: true,
                 canonical_row_metadata_only: false,
@@ -7545,7 +7546,7 @@ impl RelationalState {
                 )
             })
         })?;
-        for (digest, segment) in &after.overflow_segments {
+        for (digest, segment) in after.overflow_segments.iter() {
             metadata
                 .overflow_segments
                 .entry(*digest)

@@ -545,7 +545,7 @@ pub fn decode_relational_checkpoint_from_row_root(
             limits.max_overflow_segments
         )));
     }
-    state.overflow_segments = overflow_segments_from_root(directory, overflow, &reachable)?;
+    state.overflow_segments = overflow_segments_from_root(directory, overflow, &reachable)?.into();
     validate_checkpoint_overflow_reachability(&state)?;
     for schema in state.table_schemas() {
         super::super::materialized_view::validate_definition(&state, schema)?;

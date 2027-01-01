@@ -863,7 +863,7 @@ pub fn encode_relational_checkpoint_to_writer<W: Write + Seek>(
         "checkpoint overflow segments",
     )?;
     payload.write_all(&overflow_count.finish())?;
-    for (digest, envelope) in &state.overflow_segments {
+    for (digest, envelope) in state.overflow_segments.iter() {
         let envelope = envelope.read()?;
         if integrity_digest(envelope.as_ref()).sha256 != *digest {
             return Err(RelationalError::Corruption(format!(

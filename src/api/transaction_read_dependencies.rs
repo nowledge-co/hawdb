@@ -139,6 +139,27 @@ impl TransactionReadDependencies {
         Ok(())
     }
 
+    pub(super) fn admit_sql_parameters_only(
+        &mut self,
+        text: &str,
+        parameters: &[Value],
+    ) -> Result<()> {
+        self.ensure_complete()?;
+        super::dependency_read::relational::admit_transaction_input_parameters_only(
+            text, parameters,
+        )
+        .map_err(|e| refusal(e.to_string()))?;
+        Ok(())
+    }
+
+    pub(super) fn source_epoch(&self) -> u64 {
+        self.graph.source_epoch()
+    }
+
+    pub(super) fn shares_source(&self, store: &GraphStore) -> bool {
+        store.shares_read_dependency_source(&self.graph)
+    }
+
     pub(super) fn ensure_complete(&self) -> Result<()> {
         if self.refused {
             return Err(refusal(

@@ -521,7 +521,7 @@ pub(crate) fn encode_relational_checkpoint_with_work_context<W: Write + Seek>(
     )?;
     unit.finish();
     payload.write_all(&count.finish())?;
-    for (digest, segment) in &state.overflow_segments {
+    for (digest, segment) in state.overflow_segments.iter() {
         let envelope = overflow_with_work_context(segment, work)?;
         if work.integrity(&envelope).map_err(work_error)?.sha256 != *digest {
             return Err(RelationalError::Corruption(format!(

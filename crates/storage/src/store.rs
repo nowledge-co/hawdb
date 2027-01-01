@@ -929,6 +929,7 @@ pub struct GraphMutationTransaction {
     store: GraphStore,
     ops: Vec<WalOp>,
     rows: Vec<BTreeMap<String, Value>>,
+    catalog_changed: bool,
     persistent_commit: bool,
     /// One `current_timestamp()` default instant for every record this
     /// transaction creates (Kùzu evaluates such defaults per transaction).
@@ -952,6 +953,7 @@ pub struct GraphMutationSavepoint {
     store: GraphStore,
     op_len: usize,
     row_len: usize,
+    catalog_changed: bool,
 }
 
 impl GraphMutationSavepoint {
@@ -1736,7 +1738,7 @@ impl GraphMutationTransaction {
 
     #[doc(hidden)]
     pub fn is_read_only(&self) -> bool {
-        self.ops.is_empty()
+        self.ops.is_empty() && self.rows.is_empty() && !self.catalog_changed
     }
 
     #[doc(hidden)]
@@ -1761,6 +1763,7 @@ impl GraphMutationTransaction {
             store: self.store.snapshot(),
             op_len: self.ops.len(),
             row_len: self.rows.len(),
+            catalog_changed: self.catalog_changed,
         }
     }
 
@@ -1770,6 +1773,7 @@ impl GraphMutationTransaction {
         self.store = savepoint.store;
         self.ops.truncate(savepoint.op_len);
         self.rows.truncate(savepoint.row_len);
+        self.catalog_changed = savepoint.catalog_changed;
     }
 
     #[doc(hidden)]
@@ -1853,6 +1857,7 @@ impl GraphMutationTransaction {
         if retain_commit_rows {
             self.rows.extend(summary.rows.iter().cloned());
         }
+        self.catalog_changed = self.catalog != self.base_catalog;
         Ok(summary)
     }
 }

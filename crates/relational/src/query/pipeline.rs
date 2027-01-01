@@ -753,20 +753,35 @@ pub(super) fn visit_relational_rows<'a>(
     pipeline.begin_operator_pipeline();
     if let Some(execution) = tree_execution {
         let profiled_base_binding = execution.tree.root.first_relation().binding;
-        let predicate_account = execution.memory_ledger.account_static(
-            QueryMemoryClass::BlockingState,
-            "StreamingPredicate IN set",
-            execution.memory_ledger.query_budget_bytes(),
-        );
-        let bound_selection = select.selection.as_ref().and_then(|selection| {
-            bind_multi_predicate_for_output_schema(
-                selection,
-                parameters,
-                execution.tree.root.output_schema(),
-                state,
-                Some(&predicate_account),
+        let selection_covered = scan.joins.is_empty()
+            && execution.tree.root.relation_count() == 1
+            && selection_strictly_covered_by_base_access(
+                select.selection.as_ref(),
+                scan.base_schema,
+                &select.from_table().name,
+                scan.base_qualifier,
+                base_access,
+                execution.tree.root.first_relation().access.descriptor(),
+            );
+        let predicate_account = (!selection_covered && select.selection.is_some()).then(|| {
+            execution.memory_ledger.account_static(
+                QueryMemoryClass::BlockingState,
+                "StreamingPredicate IN set",
+                execution.memory_ledger.query_budget_bytes(),
             )
         });
+        let bound_selection = (!selection_covered)
+            .then_some(select.selection.as_ref())
+            .flatten()
+            .and_then(|selection| {
+                bind_multi_predicate_for_output_schema(
+                    selection,
+                    parameters,
+                    execution.tree.root.output_schema(),
+                    state,
+                    predicate_account.as_ref(),
+                )
+            });
         let fully_consumed = {
             let tree_pipeline = RefCell::new(&mut *pipeline);
             visit_prepared_physical_join_plan_node(
@@ -783,23 +798,25 @@ pub(super) fn visit_relational_rows<'a>(
                     row_runtime,
                 },
                 &mut |row| {
-                    if let Some(bound_selection) = bound_selection.as_ref() {
-                        if bound_selection.truth_multi(&|binding_idx, ordinal| {
-                            row.bindings[binding_idx]
-                                .value(ordinal)
-                                .map(hawdb_storage::relational::RelationalValue::as_ref)
-                        })? != Some(true)
+                    if !selection_covered {
+                        if let Some(bound_selection) = bound_selection.as_ref() {
+                            if bound_selection.truth_multi(&|binding_idx, ordinal| {
+                                row.bindings[binding_idx]
+                                    .value(ordinal)
+                                    .map(hawdb_storage::relational::RelationalValue::as_ref)
+                            })? != Some(true)
+                            {
+                                return Ok(true);
+                            }
+                        } else if select
+                            .selection
+                            .as_ref()
+                            .map(|selection| predicate_truth(selection, &row, parameters))
+                            .transpose()?
+                            .is_some_and(|truth| truth != Some(true))
                         {
                             return Ok(true);
                         }
-                    } else if select
-                        .selection
-                        .as_ref()
-                        .map(|selection| predicate_truth(selection, &row, parameters))
-                        .transpose()?
-                        .is_some_and(|truth| truth != Some(true))
-                    {
-                        return Ok(true);
                     }
                     if let Some(filter) = subquery_filter
                         && !filter.matches(&row)?
@@ -922,6 +939,96 @@ pub(super) fn visit_joined_row<'a>(
         return visit_joined_row(scan, join_index + 1, combined, pipeline, visit);
     }
     Ok(true)
+}
+
+/// Returns `true` only when `selection` is a pure conjunction of distinct
+/// `col = val` equalities whose columns are all bound by an exact-equality
+/// `PrimaryKey` or non-range `Index` access path on exact scalar types.
+/// Duplicate column equalities (e.g. `id = 1 AND id = 2`) and floating/decimal
+/// columns keep residual predicate evaluation.
+fn selection_strictly_covered_by_base_access(
+    selection: Option<&hawdb_sql::SqlPredicate>,
+    schema: &hawdb_storage::relational::RelationalTableSchema,
+    table: &str,
+    qualifier: &str,
+    base_access: &RelationalBaseAccess,
+    descriptor: &hawdb_optimizer::RelationalAccessPathDescriptor,
+) -> bool {
+    let Some(selection) = selection else {
+        return true;
+    };
+    let access_exact = match base_access {
+        RelationalBaseAccess::PrimaryKey(_) => true,
+        RelationalBaseAccess::Index { scan, .. } => {
+            scan.bounds.is_none() && scan.exclusive_bound.is_none()
+        }
+        _ => false,
+    };
+    if !access_exact || descriptor.access_columns.is_empty() {
+        return false;
+    }
+    let mut seen = Vec::with_capacity(descriptor.access_columns.len());
+    fn collect_conjuncts<'a>(
+        predicate: &'a hawdb_sql::SqlPredicate,
+        schema: &hawdb_storage::relational::RelationalTableSchema,
+        table: &str,
+        qualifier: &str,
+        descriptor: &hawdb_optimizer::RelationalAccessPathDescriptor,
+        seen: &mut Vec<&'a str>,
+    ) -> bool {
+        match &predicate.kind {
+            hawdb_sql::ExprKind::And(left, right) => {
+                collect_conjuncts(left, schema, table, qualifier, descriptor, seen)
+                    && collect_conjuncts(right, schema, table, qualifier, descriptor, seen)
+            }
+            hawdb_sql::ExprKind::Compare {
+                left,
+                op: hawdb_sql::SqlComparisonOp::Eq,
+                right,
+            } => {
+                let Some((column, value)) = left
+                    .as_column()
+                    .zip(right.as_value())
+                    .or_else(|| right.as_column().zip(left.as_value()))
+                else {
+                    return false;
+                };
+                if matches!(value, hawdb_sql::SqlValue::Expression(_)) {
+                    return false;
+                }
+                if column
+                    .qualifier
+                    .as_deref()
+                    .is_some_and(|candidate| candidate != table && candidate != qualifier)
+                {
+                    return false;
+                }
+                if !descriptor.access_columns.contains(column.name.as_str()) {
+                    return false;
+                }
+                if seen.contains(&column.name.as_str()) {
+                    return false;
+                }
+                let Some(position) = schema.column_position(&column.name) else {
+                    return false;
+                };
+                if !matches!(
+                    schema.columns[position].scalar_type,
+                    hawdb_storage::relational::RelationalScalarType::BigInt
+                        | hawdb_storage::relational::RelationalScalarType::Text
+                        | hawdb_storage::relational::RelationalScalarType::Boolean
+                        | hawdb_storage::relational::RelationalScalarType::Uuid
+                ) {
+                    return false;
+                }
+                seen.push(column.name.as_str());
+                true
+            }
+            _ => false,
+        }
+    }
+    collect_conjuncts(selection, schema, table, qualifier, descriptor, &mut seen)
+        && !seen.is_empty()
 }
 
 fn bind_multi_predicate_for_output_schema(

@@ -482,3 +482,282 @@ fn cached_bound_select_revalidates_octet_length_parameter_types_on_empty_and_non
         );
     }
 }
+
+#[test]
+fn secondary_index_trailing_pk_order_streams_without_blocking_sort() {
+    let mut state = RelationalState::default();
+    for sql in [
+        "CREATE TABLE tpcc_customer (c_w_id BIGINT, c_d_id BIGINT, c_id BIGINT, c_first TEXT NOT NULL, c_last TEXT NOT NULL, c_balance BIGINT, PRIMARY KEY (c_w_id, c_d_id, c_id))",
+        "CREATE INDEX tpcc_customer_name ON tpcc_customer (c_w_id, c_d_id, c_last, c_first)",
+        "INSERT INTO tpcc_customer VALUES (1, 1, 30, 'alice', 'smith', 300), (1, 1, 10, 'alice', 'smith', 100), (1, 1, 20, 'bob', 'smith', 200), (1, 1, 5, 'alice', 'smith', 50)",
+        "CREATE TABLE nullable_customer (c_w_id BIGINT, c_d_id BIGINT, c_id BIGINT, c_first TEXT, c_last TEXT, PRIMARY KEY (c_w_id, c_d_id, c_id))",
+        "CREATE INDEX nullable_customer_name ON nullable_customer (c_w_id, c_d_id, c_last, c_first)",
+        "INSERT INTO nullable_customer VALUES (1, 1, 30, 'alice', 'smith'), (1, 1, 10, NULL, 'smith'), (1, 1, 5, 'alice', 'smith')",
+        "CREATE TABLE include_customer (c_w_id BIGINT, c_d_id BIGINT, c_id BIGINT, c_first TEXT NOT NULL, c_last TEXT NOT NULL, c_balance BIGINT, PRIMARY KEY (c_w_id, c_d_id, c_id))",
+        "CREATE INDEX include_customer_name ON include_customer (c_w_id, c_d_id, c_last, c_first) INCLUDE (c_balance)",
+        "INSERT INTO include_customer VALUES (1, 1, 30, 'alice', 'smith', 1), (1, 1, 10, 'alice', 'smith', 100), (1, 1, 20, 'bob', 'smith', 200), (1, 1, 5, 'alice', 'smith', 50)",
+    ] {
+        let tx = compile_relational_statement_sql(sql, &[], &state).expect("compile setup");
+        state = state
+            .stage_transaction(
+                tx,
+                RelationalMutationLimits::default(),
+                RelationalOverflowConfig::default(),
+            )
+            .expect("stage setup");
+    }
+
+    let memory = ExecutionMemoryConfig::default();
+    let modes = || {
+        RelationalQueryReadModes::new(
+            RelationalIndexReadMode::<crate::RelationalMaterializedReader>::Materialized,
+            RelationalRowReadMode::<crate::RelationalMaterializedReader>::CanonicalMemory,
+        )
+    };
+    let params = [Value::Int(1), Value::Int(1), Value::String("smith".into())];
+
+    // Covering forward secondary index scan whose ORDER BY continues into trailing PK c_id.
+    let covering_sql = "SELECT c_id FROM tpcc_customer WHERE c_w_id = $1 AND c_d_id = $2 AND c_last = $3 ORDER BY c_first, c_id";
+    let cache = RelationalPlanTemplateCache::new(Some(16));
+    let prepared = cache.prepare(covering_sql).expect("prepare covering");
+    let covering = execute_prepared_relational_query_with_resources(
+        prepared,
+        &params,
+        &state,
+        modes(),
+        RelationalQueryResourceContext::new(
+            RelationalJoinEnumerationConfig::default(),
+            wide_limits(),
+            &memory,
+            None,
+        ),
+    )
+    .expect("execute covering trailing-pk order");
+    assert_eq!(covering.access_path.name, "tpcc_customer_name");
+    assert!(covering.access_path.covering);
+    assert!(
+        covering.blocking_operator_memory_reports.is_empty(),
+        "covering trailing-PK index order must stream without blocking sort"
+    );
+    assert_eq!(
+        covering.rows.value_rows().collect::<Vec<_>>(),
+        vec![
+            vec![Value::Int(5)],
+            vec![Value::Int(10)],
+            vec![Value::Int(30)],
+            vec![Value::Int(20)],
+        ]
+    );
+
+    // Non-covering forward secondary index scan also streams in (c_first, c_id) order without sort.
+    let non_covering_sql = "SELECT c_id, c_balance FROM tpcc_customer WHERE c_w_id = $1 AND c_d_id = $2 AND c_last = $3 ORDER BY c_first, c_id";
+    let non_covering = execute_relational_query_sql_with_runtime(
+        non_covering_sql,
+        &params,
+        &state,
+        modes(),
+        wide_limits(),
+        &memory,
+        None,
+    )
+    .expect("execute non-covering trailing-pk order");
+    assert_eq!(non_covering.access_path.name, "tpcc_customer_name");
+    assert!(!non_covering.access_path.covering);
+    assert!(
+        non_covering.blocking_operator_memory_reports.is_empty(),
+        "non-covering trailing-PK index order must stream without blocking sort"
+    );
+    assert_eq!(
+        non_covering.rows.value_rows().collect::<Vec<_>>(),
+        vec![
+            vec![Value::Int(5), Value::Int(50)],
+            vec![Value::Int(10), Value::Int(100)],
+            vec![Value::Int(30), Value::Int(300)],
+            vec![Value::Int(20), Value::Int(200)],
+        ]
+    );
+
+    // Nullable c_first with explicit NULLS FIRST streams in index order; default NULLS LAST keeps sort.
+    let nulls_first = execute_relational_query_sql_with_runtime(
+        "SELECT c_id FROM nullable_customer WHERE c_w_id = $1 AND c_d_id = $2 AND c_last = $3 ORDER BY c_first NULLS FIRST, c_id",
+        &params,
+        &state,
+        modes(),
+        wide_limits(),
+        &memory,
+        None,
+    )
+    .expect("execute nullable NULLS FIRST trailing-pk order");
+    assert!(nulls_first.blocking_operator_memory_reports.is_empty());
+    assert_eq!(
+        nulls_first.rows.value_rows().collect::<Vec<_>>(),
+        vec![
+            vec![Value::Int(10)],
+            vec![Value::Int(5)],
+            vec![Value::Int(30)]
+        ]
+    );
+
+    let nulls_last = execute_relational_query_sql_with_runtime(
+        "SELECT c_id FROM nullable_customer WHERE c_w_id = $1 AND c_d_id = $2 AND c_last = $3 ORDER BY c_first, c_id",
+        &params,
+        &state,
+        modes(),
+        wide_limits(),
+        &memory,
+        None,
+    )
+    .expect("execute nullable NULLS LAST trailing-pk order");
+    assert_eq!(
+        nulls_last.rows.value_rows().collect::<Vec<_>>(),
+        vec![
+            vec![Value::Int(5)],
+            vec![Value::Int(30)],
+            vec![Value::Int(10)]
+        ]
+    );
+
+    // Descending ORDER BY must not assume reversed posting PKs; ties on c_first must still sort DESC.
+    let desc_sql = "SELECT c_id FROM tpcc_customer WHERE c_w_id = $1 AND c_d_id = $2 AND c_last = $3 ORDER BY c_first DESC, c_id DESC";
+    let desc = execute_relational_query_sql_with_runtime(
+        desc_sql,
+        &params,
+        &state,
+        modes(),
+        wide_limits(),
+        &memory,
+        None,
+    )
+    .expect("execute descending trailing-pk order");
+    assert_eq!(
+        desc.rows.value_rows().collect::<Vec<_>>(),
+        vec![
+            vec![Value::Int(20)],
+            vec![Value::Int(30)],
+            vec![Value::Int(10)],
+            vec![Value::Int(5)],
+        ]
+    );
+
+    // Indexes with INCLUDE columns physically store (index_cols..., included_cols..., pk...),
+    // so ties on c_first are ordered by c_balance before c_id. Both full ORDER BY and
+    // ORDER BY ... LIMIT must keep the blocking sort rather than trusting posting order.
+    let include_full = execute_relational_query_sql_with_runtime(
+        "SELECT c_id FROM include_customer WHERE c_w_id = $1 AND c_d_id = $2 AND c_last = $3 ORDER BY c_first, c_id",
+        &params,
+        &state,
+        modes(),
+        wide_limits(),
+        &memory,
+        None,
+    )
+    .expect("execute INCLUDE trailing-pk order");
+    assert_eq!(include_full.access_path.name, "include_customer_name");
+    assert_eq!(
+        include_full.rows.value_rows().collect::<Vec<_>>(),
+        vec![
+            vec![Value::Int(5)],
+            vec![Value::Int(10)],
+            vec![Value::Int(30)],
+            vec![Value::Int(20)],
+        ]
+    );
+
+    let include_limit = execute_relational_query_sql_with_runtime(
+        "SELECT c_id FROM include_customer WHERE c_w_id = $1 AND c_d_id = $2 AND c_last = $3 ORDER BY c_first, c_id LIMIT 2",
+        &params,
+        &state,
+        modes(),
+        wide_limits(),
+        &memory,
+        None,
+    )
+    .expect("execute INCLUDE trailing-pk order with LIMIT");
+    assert_eq!(include_limit.access_path.name, "include_customer_name");
+    assert_eq!(
+        include_limit.rows.value_rows().collect::<Vec<_>>(),
+        vec![vec![Value::Int(5)], vec![Value::Int(10)]]
+    );
+
+    let include_covering_limit = execute_relational_query_sql_with_runtime(
+        "SELECT c_id, c_balance FROM include_customer WHERE c_w_id = $1 AND c_d_id = $2 AND c_last = $3 ORDER BY c_first, c_id LIMIT 2",
+        &params,
+        &state,
+        modes(),
+        wide_limits(),
+        &memory,
+        None,
+    )
+    .expect("execute INCLUDE covering trailing-pk order with LIMIT");
+    assert_eq!(
+        include_covering_limit.access_path.name,
+        "include_customer_name"
+    );
+    assert!(include_covering_limit.access_path.covering);
+    assert_eq!(
+        include_covering_limit.rows.value_rows().collect::<Vec<_>>(),
+        vec![
+            vec![Value::Int(5), Value::Int(50)],
+            vec![Value::Int(10), Value::Int(100)],
+        ]
+    );
+}
+
+#[test]
+fn primary_key_point_fast_path_works_with_secondary_indexes_and_preserves_contradictory_where() {
+    let mut state = RelationalState::default();
+    for sql in [
+        "CREATE TABLE accounts (w_id BIGINT, id BIGINT, tag TEXT, balance BIGINT, PRIMARY KEY (w_id, id))",
+        "CREATE INDEX accounts_tag ON accounts (w_id, tag)",
+        "INSERT INTO accounts VALUES (1, 10, 'a', 500), (1, 20, 'b', 900)",
+    ] {
+        let tx = compile_relational_statement_sql(sql, &[], &state).expect("compile setup");
+        state = state
+            .stage_transaction(
+                tx,
+                RelationalMutationLimits::default(),
+                RelationalOverflowConfig::default(),
+            )
+            .expect("stage setup");
+    }
+
+    let memory = ExecutionMemoryConfig::default();
+    let modes = || {
+        RelationalQueryReadModes::new(
+            RelationalIndexReadMode::<crate::RelationalMaterializedReader>::Materialized,
+            RelationalRowReadMode::<crate::RelationalMaterializedReader>::CanonicalMemory,
+        )
+    };
+
+    let point = execute_relational_query_sql_with_runtime(
+        "SELECT balance FROM accounts WHERE w_id = $1 AND id = $2",
+        &[Value::Int(1), Value::Int(10)],
+        &state,
+        modes(),
+        wide_limits(),
+        &memory,
+        None,
+    )
+    .expect("pk point query");
+    assert_eq!(
+        point.access_path.kind,
+        hawdb_optimizer::RelationalAccessPathKind::PrimaryKey
+    );
+    assert_eq!(
+        point.rows.value_rows().collect::<Vec<_>>(),
+        vec![vec![Value::Int(500)]]
+    );
+
+    // Contradictory equality on a PK column must still be filtered by residual evaluation.
+    let contradictory = execute_relational_query_sql_with_runtime(
+        "SELECT balance FROM accounts WHERE w_id = $1 AND id = $2 AND id = $3",
+        &[Value::Int(1), Value::Int(10), Value::Int(20)],
+        &state,
+        modes(),
+        wide_limits(),
+        &memory,
+        None,
+    )
+    .expect("contradictory pk point query");
+    assert!(contradictory.rows.is_empty());
+}

@@ -406,6 +406,13 @@ impl GraphStore {
         })
     }
 
+    /// Checks whether `captured` belongs to the same live read-dependency
+    /// source as this store handle or published snapshot.
+    #[doc(hidden)]
+    pub fn shares_read_dependency_source(&self, captured: &GraphReadDependencies) -> bool {
+        Arc::ptr_eq(&self.read_dependency_readers, &captured.readers)
+    }
+
     /// Kernel-only validation under canonical ownership. The caller must retain
     /// that ownership through publication; this check is not a reusable permit.
     #[doc(hidden)]
