@@ -1,7 +1,7 @@
 # Fixed-Lane SIMD LinearSquaredL2 Vector Scoring (#1918)
 
 Owner: `crates/search/src/vector_scoring.rs` (`vector_scoring::tests::squared_l2_simd_matches_scalar_bits_across_lengths_and_edge_cases`, `vector_scoring::tests::squared_distance_keeps_float32_rounding_tail_and_overflow`)
-Lane: `//:hawdb_search_unit_tests` (existing required search unit lane; no new lane, profile, or timeout)
+Lane: `//crates/search:hawdb_search_tests` (existing required search unit lane; no new lane, profile, or timeout)
 Replay: `cargo test --locked -p hawdb-search --lib --all-features -- vector_scoring::tests`
 
 ## Purpose & Failure Modes
