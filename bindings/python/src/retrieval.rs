@@ -669,6 +669,7 @@ fn build_options_from_overrides(
     backend: Option<&str>,
     memory_bytes: Option<usize>,
     max_documents: Option<usize>,
+    max_generation_bytes: Option<u64>,
     max_degree: Option<u32>,
     build_beam: Option<u32>,
     alpha_milli: Option<u32>,
@@ -730,6 +731,10 @@ fn build_options_from_overrides(
     if let Some(max_documents) = max_documents {
         options.max_documents = nonzero_usize(max_documents, "max_documents")?;
     }
+    if let Some(bytes) = max_generation_bytes {
+        options.max_generation_bytes = std::num::NonZeroU64::new(bytes)
+            .ok_or_else(|| PyValueError::new_err("max_generation_bytes must be positive"))?;
+    }
     Ok(options)
 }
 
@@ -747,6 +752,7 @@ pub(crate) fn create_vector_index(
     max_idle_commits: u64,
     memory_bytes: Option<usize>,
     max_documents: Option<usize>,
+    max_generation_bytes: Option<u64>,
     max_degree: u32,
     build_beam: u32,
     alpha_milli: u32,
@@ -780,6 +786,7 @@ pub(crate) fn create_vector_index(
         Some(backend),
         memory_bytes,
         max_documents,
+        max_generation_bytes,
         Some(max_degree),
         Some(build_beam),
         Some(alpha_milli),
@@ -810,6 +817,7 @@ pub(crate) fn open_vector_index(
     py: Python<'_>,
     name: &str,
     directory: PathBuf,
+    memory_bytes: Option<u64>,
 ) -> PyResult<VectorIndex> {
     database.check_owner()?;
     require_capability(RuntimeCapability::VectorSearch)?;
@@ -817,12 +825,19 @@ pub(crate) fn open_vector_index(
         return Err(PyValueError::new_err("directory must not be empty"));
     }
     let id = SearchProjectionConsumerId::new(name).map_err(|error| format_hawdb_error(&error))?;
+    let mut task = hawdb::RuntimeTaskContext::default();
+    if let Some(bytes) = memory_bytes {
+        if bytes == 0 {
+            return Err(PyValueError::new_err("memory_bytes must be positive"));
+        }
+        task = task.with_memory_reservation(hawdb::RuntimeMemoryReservation::new(bytes, bytes));
+    }
     let owned_dir = directory.clone();
     let consumer = database
         .with_embedded_detached(py, move |embedded| {
             embedded
                 .database_mut()
-                .open_search_projection_consumer(&id, &owned_dir)
+                .open_search_projection_consumer_with_task(&id, &owned_dir, task)
         })?
         .map_err(|error| format_consumer_error(&error))?;
     Ok(VectorIndex::new(consumer, name.to_owned(), directory))
@@ -896,6 +911,7 @@ pub(crate) fn catch_up_vector_index<'py>(
     backend: Option<&str>,
     memory_bytes: Option<usize>,
     max_documents: Option<usize>,
+    max_generation_bytes: Option<u64>,
     max_degree: Option<u32>,
     build_beam: Option<u32>,
     alpha_milli: Option<u32>,
@@ -911,6 +927,7 @@ pub(crate) fn catch_up_vector_index<'py>(
         backend,
         memory_bytes,
         max_documents,
+        max_generation_bytes,
         max_degree,
         build_beam,
         alpha_milli,
@@ -945,6 +962,7 @@ pub(crate) fn rebuild_vector_index(
     backend: Option<&str>,
     memory_bytes: Option<usize>,
     max_documents: Option<usize>,
+    max_generation_bytes: Option<u64>,
     max_degree: Option<u32>,
     build_beam: Option<u32>,
     alpha_milli: Option<u32>,
@@ -960,6 +978,7 @@ pub(crate) fn rebuild_vector_index(
         backend,
         memory_bytes,
         max_documents,
+        max_generation_bytes,
         max_degree,
         build_beam,
         alpha_milli,
@@ -1490,6 +1509,7 @@ mod tests {
                 100,
                 None,
                 None,
+                None,
                 32,
                 128,
                 1200,
@@ -1579,6 +1599,7 @@ mod tests {
                 .unwrap();
             let report = catch_up_vector_index(
                 &db_ref, py, &index, None, None, None, None, None, None, None, None, None, None,
+                None,
             )
             .unwrap();
             assert_eq!(
@@ -1595,10 +1616,11 @@ mod tests {
             // Rebuild & reopen
             rebuild_vector_index(
                 &db_ref, py, &index, None, None, None, None, None, None, None, None, None, None,
+                None,
             )
             .unwrap();
             index.close(py).unwrap();
-            let reopened = open_vector_index(&db_ref, py, "doc_emb", idx_dir).unwrap();
+            let reopened = open_vector_index(&db_ref, py, "doc_emb", idx_dir, None).unwrap();
             assert_eq!(reopened.document_count(py).unwrap(), 4);
             reopened.close(py).unwrap();
 
@@ -1648,6 +1670,7 @@ mod tests {
                 "euclidean",
                 "rabitq",
                 100,
+                None,
                 None,
                 None,
                 32,
@@ -1916,6 +1939,7 @@ mod tests {
                 "cosine",
                 "diskann",
                 100,
+                None,
                 None,
                 None,
                 32,

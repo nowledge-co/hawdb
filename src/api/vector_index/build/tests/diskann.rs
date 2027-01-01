@@ -57,7 +57,9 @@ fn vector_index_canonical_completion_scopes_full_source_to_declared_field() {
         } else {
             (count + 1) * (3 + (usize::BITS - count.leading_zeros()) as usize) + 2
         };
-        options.feed.work = NonZeroUsize::new(target_work).unwrap();
+        let mut feed = options.feed_limits();
+        feed.work = NonZeroUsize::new(target_work).unwrap();
+        options.feed = Some(feed);
         options.max_documents = NonZeroUsize::new(count).unwrap();
         let field = if graph {
             VectorIndexField::NodeProperty {

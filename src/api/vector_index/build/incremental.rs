@@ -74,6 +74,7 @@ impl Database {
             let result = self.rebuild_consumer_with_initializer(
                 consumer,
                 build.task.clone(),
+                build.publication_limits(),
                 &mut admission_error,
                 |source, index, permit, definition| {
                     let mapped = (|| {
@@ -142,7 +143,7 @@ fn build_delta(
     index.bind_vector_index(binding.clone())?;
     let mut cursor = source
         .store
-        .capture_projection_feed(base_epoch, options.feed)?;
+        .capture_projection_feed(base_epoch, options.feed_limits())?;
     let mut candidates = BTreeMap::<String, bool>::new();
     let mut candidate_memory = account.reserve(0)?;
     let mut documents = DocumentMemory {
@@ -167,7 +168,7 @@ fn build_delta(
         )?,
     )?;
     while !cursor.is_complete() {
-        cursor.visit_next(options.feed, |item| {
+        cursor.visit_next(options.feed_limits(), |item| {
             checkpoint(&options.task)?;
             if let ProjectionFeedItem::End { source_epoch } = item {
                 if source_epoch != source.commit_epoch() {

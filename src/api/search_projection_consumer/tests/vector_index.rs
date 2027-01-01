@@ -35,7 +35,7 @@ fn vector_index_publication_funds_the_explicit_task_memory_envelope() {
             &fixture.0.join("budget"),
             options(100),
             task.clone(),
-            projector,
+            crate::api::search_projection_consumer::ConsumerProducer { projector, limits: Default::default() },
             |_, _, permit| {
                 observed.set(true);
                 assert_eq!(permit.request().memory_bytes, admitted);

@@ -779,7 +779,7 @@ impl Database {
 
     /// Creates and registers a persistent vector index over a SQL `VECTOR(n)`
     /// column (`column=...`) or a graph node property (`property=...`).
-    #[pyo3(signature = (name, directory, *, table, column = None, property = None, distance = "cosine", backend = "diskann", max_idle_commits = 100, memory_bytes = None, max_documents = None, max_degree = 32, build_beam = 128, alpha_milli = 1200, bit_width = 4, segment_rows = 1024, transform_seed = 0))]
+    #[pyo3(signature = (name, directory, *, table, column = None, property = None, distance = "cosine", backend = "diskann", max_idle_commits = 100, memory_bytes = None, max_documents = None, max_generation_bytes = None, max_degree = 32, build_beam = 128, alpha_milli = 1200, bit_width = 4, segment_rows = 1024, transform_seed = 0))]
     #[allow(clippy::too_many_arguments)]
     fn create_vector_index(
         &self,
@@ -794,6 +794,7 @@ impl Database {
         max_idle_commits: u64,
         memory_bytes: Option<usize>,
         max_documents: Option<usize>,
+        max_generation_bytes: Option<u64>,
         max_degree: u32,
         build_beam: u32,
         alpha_milli: u32,
@@ -814,6 +815,7 @@ impl Database {
             max_idle_commits,
             memory_bytes,
             max_documents,
+            max_generation_bytes,
             max_degree,
             build_beam,
             alpha_milli,
@@ -824,14 +826,15 @@ impl Database {
     }
 
     /// Reopens a previously registered persistent vector index.
-    #[pyo3(signature = (name, directory))]
+    #[pyo3(signature = (name, directory, *, memory_bytes = None))]
     fn open_vector_index(
         &self,
         py: Python<'_>,
         name: &str,
         directory: PathBuf,
+        memory_bytes: Option<u64>,
     ) -> PyResult<crate::retrieval::VectorIndex> {
-        crate::retrieval::open_vector_index(self, py, name, directory)
+        crate::retrieval::open_vector_index(self, py, name, directory, memory_bytes)
     }
 
     /// Returns registry status for a registered vector index consumer.
@@ -851,7 +854,7 @@ impl Database {
     }
 
     /// Incrementally catches up a vector index to the current commit epoch.
-    #[pyo3(signature = (index, *, distance = None, backend = None, memory_bytes = None, max_documents = None, max_degree = None, build_beam = None, alpha_milli = None, bit_width = None, segment_rows = None, transform_seed = None))]
+    #[pyo3(signature = (index, *, distance = None, backend = None, memory_bytes = None, max_documents = None, max_generation_bytes = None, max_degree = None, build_beam = None, alpha_milli = None, bit_width = None, segment_rows = None, transform_seed = None))]
     #[allow(clippy::too_many_arguments)]
     fn catch_up_vector_index<'py>(
         &self,
@@ -861,6 +864,7 @@ impl Database {
         backend: Option<&str>,
         memory_bytes: Option<usize>,
         max_documents: Option<usize>,
+        max_generation_bytes: Option<u64>,
         max_degree: Option<u32>,
         build_beam: Option<u32>,
         alpha_milli: Option<u32>,
@@ -876,6 +880,7 @@ impl Database {
             backend,
             memory_bytes,
             max_documents,
+            max_generation_bytes,
             max_degree,
             build_beam,
             alpha_milli,
@@ -886,7 +891,7 @@ impl Database {
     }
 
     /// Rebuilds a vector index from the current canonical snapshot.
-    #[pyo3(signature = (index, *, distance = None, backend = None, memory_bytes = None, max_documents = None, max_degree = None, build_beam = None, alpha_milli = None, bit_width = None, segment_rows = None, transform_seed = None))]
+    #[pyo3(signature = (index, *, distance = None, backend = None, memory_bytes = None, max_documents = None, max_generation_bytes = None, max_degree = None, build_beam = None, alpha_milli = None, bit_width = None, segment_rows = None, transform_seed = None))]
     #[allow(clippy::too_many_arguments)]
     fn rebuild_vector_index(
         &self,
@@ -896,6 +901,7 @@ impl Database {
         backend: Option<&str>,
         memory_bytes: Option<usize>,
         max_documents: Option<usize>,
+        max_generation_bytes: Option<u64>,
         max_degree: Option<u32>,
         build_beam: Option<u32>,
         alpha_milli: Option<u32>,
@@ -911,6 +917,7 @@ impl Database {
             backend,
             memory_bytes,
             max_documents,
+            max_generation_bytes,
             max_degree,
             build_beam,
             alpha_milli,

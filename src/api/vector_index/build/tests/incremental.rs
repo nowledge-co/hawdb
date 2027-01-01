@@ -694,7 +694,9 @@ fn vector_index_incremental_feed_refusal_preserves_the_completed_base_and_allows
     )
     .unwrap();
     let mut limited = VectorIndexBuildOptions::default();
-    limited.feed.work = NonZeroUsize::MIN;
+    let mut feed = limited.feed_limits();
+    feed.work = NonZeroUsize::MIN;
+    limited.feed = Some(feed);
     assert!(matches!(
         db.catch_up_vector_index(&mut consumer, limited),
         Err(VectorIndexBuildError::Source(
@@ -808,7 +810,10 @@ fn vector_index_canonical_completion_rejects_late_builder_mutation() {
         &fixture.0.join("late-failed"),
         registration(),
         Default::default(),
-        hawdb_search::consumer::RegisteredConsumerProjector::CanonicalVectorField,
+        crate::api::search_projection_consumer::ConsumerProducer {
+            projector: hawdb_search::consumer::RegisteredConsumerProjector::CanonicalVectorField,
+            limits: Default::default(),
+        },
         |source, index, _permit| {
             index.bind_vector_index(source.resolve_vector_index(
                 "late",

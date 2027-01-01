@@ -9,6 +9,7 @@ use std::path::PathBuf;
 
 mod diskann;
 mod eligibility;
+mod generation_limit;
 mod incremental;
 
 struct Fixture(PathBuf);
@@ -168,7 +169,9 @@ fn vector_index_build_refuses_incomplete_input_and_invalid_nonnull_vectors() {
         ))
     ));
     let mut limited = VectorIndexBuildOptions::default();
-    limited.feed.work = NonZeroUsize::new(1).unwrap();
+    let mut feed = limited.feed_limits();
+    feed.work = NonZeroUsize::new(1).unwrap();
+    limited.feed = Some(feed);
     assert!(matches!(
         db.create_vector_index(
             "feed",
@@ -2442,4 +2445,24 @@ fn vector_index_exhausted_build_budget_names_memory_bytes() {
             "{memory_bytes}: {error}"
         );
     }
+}
+
+#[test]
+fn vector_index_feed_limits_follow_max_documents_unless_set() {
+    let mut options = VectorIndexBuildOptions::default();
+    assert_eq!(options.feed_limits().work.get(), 6_400_000);
+    assert_eq!(options.feed_limits().items.get(), 1_000_000);
+    options.max_documents = NonZeroUsize::new(2_000_000).unwrap();
+    assert_eq!(options.feed_limits().items.get(), 4_000_000);
+    options.max_documents = NonZeroUsize::MIN;
+    assert_eq!(options.feed_limits().work.get(), 1_000_000);
+    options.max_documents = NonZeroUsize::MAX;
+    assert_eq!(options.feed_limits().work, NonZeroUsize::MAX);
+    let explicit = ProjectionFeedLimits {
+        work: NonZeroUsize::MIN,
+        items: NonZeroUsize::MIN,
+        bytes: NonZeroUsize::MIN,
+    };
+    options.feed = Some(explicit);
+    assert_eq!(options.feed_limits().work, NonZeroUsize::MIN);
 }

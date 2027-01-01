@@ -22,6 +22,86 @@ pub struct RegisteredConsumerLimits {
     pub resident_bytes: NonZeroU64,
     pub metadata: generation_metadata::MetadataLimits,
 }
+impl RegisteredConsumerLimits {
+    /// Limits for building one generation of up to `bytes` published bytes,
+    /// counting any single artifact against the same bound.
+    pub fn with_generation_bytes(mut self, bytes: NonZeroU64) -> Self {
+        self.generation_bytes = bytes;
+        self.metadata.artifact_bytes = bytes.get();
+        self
+    }
+
+    /// Bounds for reopening an already published generation. Its size passed
+    /// the build limit at publication, and the selected receipt authenticates
+    /// the metadata that records every artifact's length, so those lengths are
+    /// the bound. Metadata size, artifact count and manifest size stay limited.
+    fn for_reopen(mut self) -> Self {
+        self.generation_bytes = NonZeroU64::MAX;
+        self.metadata.artifact_bytes = u64::MAX;
+        self
+    }
+}
+
+fn over_vector_generation_bound(what: &str, requested: u64, budget: u64) -> HawDBError {
+    hawdb_core::ResourceBudgetError {
+        resource: hawdb_core::ResourceBudgetKind::SpillBytes,
+        scope: hawdb_core::ResourceBudgetScope::Operator,
+        owner: "vector index generation".into(),
+        memory_class: None,
+        retryable: false,
+        requested,
+        used: 0,
+        budget,
+        budget_option: hawdb_core::ResourceBudgetOption::VectorIndexBuildOptionsMaxGenerationBytes,
+        message: format!(
+            "{what} requires {requested} bytes, exceeding {budget}; \
+             raise VectorIndexBuildOptions.max_generation_bytes"
+        ),
+    }
+    .into()
+}
+
+/// A canonical vector build is configured through the caller's build options,
+/// so name those in place of the internal limits they drive.
+fn name_vector_build_option(
+    error: HawDBError,
+    projector: RegisteredConsumerProjector,
+) -> HawDBError {
+    use hawdb_core::ResourceBudgetOption as Option_;
+    match error {
+        HawDBError::ResourceBudgetExceeded(mut budget)
+            if projector == RegisteredConsumerProjector::CanonicalVectorField
+                && matches!(
+                    budget.budget_option,
+                    Option_::SearchOutOfCoreGenerationBuildOptionsMaxGenerationBytes
+                        | Option_::SearchOutOfCoreGenerationBuildOptionsMaxSpoolBytes
+                        | Option_::LexicalProjectionConfigMaxSpillBytes
+                ) =>
+        {
+            budget.budget_option = Option_::VectorIndexBuildOptionsMaxGenerationBytes;
+            budget.message = format!(
+                "{}; raise VectorIndexBuildOptions.max_generation_bytes",
+                budget.message
+            );
+            HawDBError::ResourceBudgetExceeded(budget)
+        }
+        HawDBError::ResourceBudgetExceeded(mut budget)
+            if projector == RegisteredConsumerProjector::CanonicalVectorField
+                && budget.budget_option == Option_::QueryMemoryLedgerAccountBudgetBytes =>
+        {
+            budget.budget_option = Option_::VectorIndexBuildOptionsMemoryBytes;
+            budget.message = format!(
+                "this step needs at least {} bytes of working memory and later steps can need \
+                 more; raise VectorIndexBuildOptions.memory_bytes: {}",
+                budget.used.saturating_add(budget.requested),
+                budget.message
+            );
+            HawDBError::ResourceBudgetExceeded(budget)
+        }
+        error => error,
+    }
+}
+
 impl Default for RegisteredConsumerLimits {
     fn default() -> Self {
         Self {
@@ -299,7 +379,14 @@ impl ConsumerProjection {
                 .checked_add(input.encoded_len(limits.metadata, &task)? as u64)
                 .ok_or_else(|| invalid("Consumer metadata length overflow"))?;
             if total > limits.generation_bytes.get() {
-                return Err(invalid("Consumer generation exceeds configured byte bound"));
+                if projector != RegisteredConsumerProjector::CanonicalVectorField {
+                    return Err(invalid("Consumer generation exceeds configured byte bound"));
+                }
+                return Err(over_vector_generation_bound(
+                    "vector index generation",
+                    total,
+                    limits.generation_bytes.get(),
+                ));
             }
             cleanup
                 .target_children
@@ -395,6 +482,7 @@ impl ConsumerProjection {
         let mut prepared = match built {
             Ok(prepared) => prepared,
             Err(error) => {
+                let error = name_vector_build_option(error, projector);
                 let recovery = match cleanup.retire() {
                     Ok(()) => None,
                     Err(_) => Some(RegisteredConsumerRecovery::Unsealed(Box::new(cleanup))),
@@ -500,6 +588,7 @@ impl ConsumerProjection {
         task: RuntimeTaskContext,
         limits: RegisteredConsumerLimits,
     ) -> Result<Self> {
+        let limits = limits.for_reopen();
         if task.has_resource_controllers() {
             return Err(invalid("Consumer open requires an unbound task"));
         }
@@ -696,8 +785,10 @@ impl ConsumerProjection {
             },
         )?;
         if total > generation_bytes {
-            return Err(invalid(
-                "vector baseline exceeds successor generation admission",
+            return Err(over_vector_generation_bound(
+                "existing vector index",
+                total,
+                generation_bytes,
             ));
         }
         let mut buffer = [0; crate::build_memory::SPOOL_BUFFER_BYTES];

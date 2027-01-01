@@ -349,7 +349,10 @@ impl Database {
             destination,
             options,
             RuntimeTaskContext::default(),
-            hawdb_search::consumer::RegisteredConsumerProjector::HostMapping,
+            ConsumerProducer {
+                projector: hawdb_search::consumer::RegisteredConsumerProjector::HostMapping,
+                limits: registered_limits(),
+            },
             |snapshot, index, _permit| initialize(snapshot, index),
         )
     }
@@ -365,7 +368,7 @@ impl Database {
         destination: &Path,
         options: SearchProjectionConsumerOptions,
         task: RuntimeTaskContext,
-        projector: hawdb_search::consumer::RegisteredConsumerProjector,
+        producer: ConsumerProducer,
         initialize: F,
     ) -> SearchProjectionConsumerResult<SearchProjectionConsumer>
     where
@@ -382,7 +385,7 @@ impl Database {
                 destination,
                 options,
                 task,
-                projector,
+                producer,
                 initialize,
             )
         })
@@ -394,7 +397,7 @@ impl Database {
         destination: &Path,
         options: SearchProjectionConsumerOptions,
         task: RuntimeTaskContext,
-        projector: hawdb_search::consumer::RegisteredConsumerProjector,
+        producer: ConsumerProducer,
         initialize: F,
     ) -> SearchProjectionConsumerResult<SearchProjectionConsumer>
     where
@@ -404,6 +407,7 @@ impl Database {
             &hawdb_qos::RuntimePermit,
         ) -> Result<()>,
     {
+        let ConsumerProducer { projector, limits } = producer;
         if task.has_resource_controllers() {
             return Err(HawDBError::Execution(
                 "Consumer initialization task already has a resource controller".into(),
@@ -548,7 +552,7 @@ impl Database {
                 epoch,
                 permit: Arc::clone(&permit),
                 task: task.clone(),
-                limits: registered_creation_limits(),
+                limits,
                 recovery_memory,
                 previous: None,
                 projector,
@@ -704,7 +708,14 @@ impl Database {
     /// Reopen with an explicit working-memory ceiling and cancellation state.
     /// The task must be unbound. Its memory reservation is admitted against the
     /// host governor; an absent reservation retains the 64 MiB default.
-    /// Generation and resident compatibility limits remain unchanged.
+    ///
+    /// Reopening has no generation size limit of its own: the authenticated
+    /// metadata records every artifact's length. The open Consumer keeps its
+    /// segment descriptors resident, so the memory it needs grows with the row
+    /// count. At 100,000 rows of 768 dimensions with a `BIGINT` primary key they
+    /// needed about 164 MB, so the default is enough for roughly 40,000 such
+    /// rows. A shortfall reports the bytes needed so far and does not require a
+    /// rebuild.
     ///
     /// A registry update that finds the branch catalog metadata lock held
     /// waits for it until the task's wait deadline, or 5 s when it sets
@@ -822,7 +833,7 @@ impl Database {
                 &destination,
                 permit,
                 task,
-                RegisteredConsumerLimits::default(),
+                registered_limits(),
             )
         })() {
             Ok(projection) => projection,
@@ -837,7 +848,7 @@ impl Database {
                     );
                 return Err(Error::RebuildRequired(Reason::CheckpointMismatch));
             }
-            Err(error) => return Err(error.into()),
+            Err(error) => return Err(name_reopen_memory(error, working_bytes).into()),
         };
         let consumer = SearchProjectionConsumer::from_projection(id.clone(), projection);
         self.reload_consumer_registry_if_unavailable()?;
@@ -1035,6 +1046,7 @@ impl Database {
         &mut self,
         consumer: &mut SearchProjectionConsumer,
         task: RuntimeTaskContext,
+        limits: RegisteredConsumerLimits,
         admission_error: &mut Option<hawdb_qos::RuntimeAdmissionError>,
         initialize: F,
     ) -> SearchProjectionConsumerResult<()>
@@ -1051,6 +1063,7 @@ impl Database {
             self.rebuild_consumer_with_initializer_in_scope(
                 consumer,
                 task,
+                limits,
                 admission_error,
                 initialize,
             )
@@ -1061,6 +1074,7 @@ impl Database {
         &mut self,
         consumer: &mut SearchProjectionConsumer,
         task: RuntimeTaskContext,
+        limits: RegisteredConsumerLimits,
         admission_error: &mut Option<hawdb_qos::RuntimeAdmissionError>,
         initialize: F,
     ) -> SearchProjectionConsumerResult<()>
@@ -1123,7 +1137,7 @@ impl Database {
                 epoch: snapshot.commit_epoch(),
                 permit: Arc::clone(&permit),
                 task: task.clone(),
-                limits: RegisteredConsumerLimits::default(),
+                limits,
                 recovery_memory,
                 previous: Some(consumer.projection()),
                 projector:
@@ -1758,14 +1772,47 @@ fn normalize_consumer_target(destination: &Path) -> Result<PathBuf> {
     Ok(parent.canonicalize()?.join(name))
 }
 
-#[cfg(test)]
-thread_local! {
-    static CREATION_LIMITS: std::cell::Cell<Option<RegisteredConsumerLimits>> = const { std::cell::Cell::new(None) };
+/// A reopen that ran out of working memory leaves the index intact, so say how
+/// much it needs at least and where to give it more.
+fn name_reopen_memory(error: HawDBError, given: u64) -> HawDBError {
+    match error {
+        HawDBError::ResourceBudgetExceeded(mut budget)
+            if budget.resource == hawdb_core::ResourceBudgetKind::MemoryBytes =>
+        {
+            let at_least = budget.used.saturating_add(budget.requested);
+            budget.message = format!(
+                "reopening this Consumer needs at least {at_least} bytes of working memory and \
+                 was given {given}; later allocations can need more. Set it with the task memory \
+                 reservation of Database::open_search_projection_consumer_with_task, or Python \
+                 open_vector_index(memory_bytes=...). The index does not need a rebuild: {}",
+                budget.message
+            );
+            budget.requested = at_least;
+            budget.used = 0;
+            budget.budget = given;
+            budget.budget_option =
+                hawdb_core::ResourceBudgetOption::RuntimeTaskContextMemoryReservationMemoryBytes;
+            HawDBError::ResourceBudgetExceeded(budget)
+        }
+        error => error,
+    }
 }
 
-fn registered_creation_limits() -> RegisteredConsumerLimits {
+/// What a new Consumer generation is built as, and within which bounds.
+#[derive(Debug, Clone, Copy)]
+pub(super) struct ConsumerProducer {
+    pub(super) projector: hawdb_search::consumer::RegisteredConsumerProjector,
+    pub(super) limits: RegisteredConsumerLimits,
+}
+
+#[cfg(test)]
+thread_local! {
+    static LIMITS_OVERRIDE: std::cell::Cell<Option<RegisteredConsumerLimits>> = const { std::cell::Cell::new(None) };
+}
+
+fn registered_limits() -> RegisteredConsumerLimits {
     #[cfg(test)]
-    if let Some(limits) = CREATION_LIMITS.take() {
+    if let Some(limits) = LIMITS_OVERRIDE.take() {
         return limits;
     }
     RegisteredConsumerLimits::default()

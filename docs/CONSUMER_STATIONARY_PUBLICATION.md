@@ -175,9 +175,11 @@ remains a separate qualification/integration item from the 64-registration limit
 
 ## Limits and remaining integration
 
-Current defaults bound complete generation verification to 256 MiB, metadata to
+Current defaults bound building a generation to 256 MiB (a vector index build
+raises this with `VectorIndexBuildOptions.max_generation_bytes`), metadata to
 1 MiB/4096 artifacts, and the conservative resident compatibility envelope to
-64 MiB. The envelope is derived from the snapshot's declared decoded length,
+64 MiB. Reopening has no generation size bound of its own: it verifies every
+artifact against the length the authenticated metadata records. The envelope is derived from the snapshot's declared decoded length,
 encoded bytes and retained overhead; it is not an RSS measurement. Publication
 uses an admitted 64-MiB working request and one IO wave slot in the database's
 existing governor. Before allocating a birth, the facade also reserves the
