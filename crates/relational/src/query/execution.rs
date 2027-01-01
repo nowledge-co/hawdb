@@ -570,11 +570,9 @@ fn base_access_satisfies_order_with_trailing_pk(
     predicate_covered
         && super::access::secondary_index_satisfies_full_order_with_trailing_pk(
             &access_order_by,
-            &descriptor.index_columns,
-            descriptor.equality_prefix_len,
+            descriptor,
             base_schema,
             table,
             qualifier,
-            descriptor.range.as_ref().map(|range| range.column.as_str()),
         )
 }

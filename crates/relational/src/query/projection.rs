@@ -323,8 +323,11 @@ impl BindingBatchSource<()> for ProjectedSortKeyBatchSource<'_> {
                             postgres_sort_key(value, item.direction, item.nulls),
                         );
                     }
-                    let control = output.push(binding, emit)?;
+                    let mut control = output.push(binding, emit)?;
                     incoming.shrink(original_bytes);
+                    if control == BatchControl::Continue && output.is_full() {
+                        control = output.emit(emit)?;
+                    }
                     if control == BatchControl::Stop {
                         return Ok(control);
                     }
@@ -2097,5 +2100,94 @@ mod tests {
             matches!(err_empty, HawDBError::RuntimeTaskStopped(_)),
             "expected RuntimeTaskStopped on empty-slice output, got: {err_empty:?}"
         );
+    }
+
+    #[test]
+    fn distinct_ordering_copies_never_exceed_batch_rows_and_preserve_order() {
+        const BATCH: usize = 8;
+
+        /// Feeds the source under test in `chunk`-sized input batches.
+        struct Input {
+            rows: Vec<ExecutorBinding>,
+            chunk: usize,
+        }
+        impl BindingBatchSource<()> for Input {
+            fn execute(
+                &mut self,
+                _: &(),
+                _: ExecutionLimit,
+                emit: &mut dyn FnMut(BindingBatch) -> Result<BatchControl>,
+            ) -> Result<BatchControl> {
+                for chunk in self.rows.chunks(self.chunk) {
+                    if emit(chunk.to_vec())? == BatchControl::Stop {
+                        return Ok(BatchControl::Stop);
+                    }
+                }
+                Ok(BatchControl::Continue)
+            }
+        }
+
+        let select = match hawdb_sql::prepare_postgres_sql("SELECT DISTINCT id FROM t ORDER BY id")
+            .unwrap()
+            .statement
+        {
+            SqlStatement::Select(select) => select,
+            other => panic!("expected SELECT, got {other:?}"),
+        };
+        let order_columns = projected_order_columns(&select).unwrap();
+        let memory = ExecutionMemoryConfig {
+            batch_rows: std::num::NonZeroUsize::new(BATCH).unwrap(),
+            ..ExecutionMemoryConfig::default()
+        };
+        // Empty, exactly one and two batches, one row over, and many partial batches.
+        for count in [0, BATCH, 2 * BATCH, 2 * BATCH + 1, 101] {
+            let rows: Vec<_> = (0..count)
+                .map(|id| {
+                    ExecutorBinding::values(std::collections::BTreeMap::from([(
+                        "id".to_owned(),
+                        Value::Int(id as i64),
+                    )]))
+                })
+                .collect();
+            // Input batch boundaries that do not line up with the output ones.
+            for (chunk, stop_after) in [(3, None), (BATCH, None), (64, None), (3, Some(1))] {
+                let ledger = QueryMemoryLedger::new(memory.query_memory_bytes);
+                let mut input = Input {
+                    rows: rows.clone(),
+                    chunk,
+                };
+                let mut source = ProjectedSortKeyBatchSource {
+                    input: &mut input,
+                    order_columns: &order_columns,
+                    memory: &memory,
+                    memory_ledger: &ledger,
+                };
+                let mut sizes = Vec::new();
+                let mut seen = Vec::new();
+                source
+                    .execute(&(), ExecutionLimit::unlimited(), &mut |batch| {
+                        sizes.push(batch.len());
+                        seen.extend(
+                            batch
+                                .into_iter()
+                                .map(|binding| binding.values.get("id").cloned().unwrap()),
+                        );
+                        Ok(if stop_after == Some(sizes.len()) {
+                            BatchControl::Stop
+                        } else {
+                            BatchControl::Continue
+                        })
+                    })
+                    .unwrap();
+                let ids: Vec<_> = (0..count).map(|id| Value::Int(id as i64)).collect();
+                let mut expected: Vec<usize> = ids.chunks(BATCH).map(<[_]>::len).collect();
+                if let Some(batches) = stop_after {
+                    expected.truncate(batches);
+                }
+                assert_eq!(sizes, expected, "count={count} chunk={chunk}");
+                assert_eq!(seen, ids[..expected.iter().sum::<usize>()]);
+                assert_eq!(ledger.snapshot().used_bytes, 0);
+            }
+        }
     }
 }

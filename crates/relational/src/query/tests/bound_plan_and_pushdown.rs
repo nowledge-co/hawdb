@@ -493,6 +493,9 @@ fn secondary_index_trailing_pk_order_streams_without_blocking_sort() {
         "CREATE TABLE nullable_customer (c_w_id BIGINT, c_d_id BIGINT, c_id BIGINT, c_first TEXT, c_last TEXT, PRIMARY KEY (c_w_id, c_d_id, c_id))",
         "CREATE INDEX nullable_customer_name ON nullable_customer (c_w_id, c_d_id, c_last, c_first)",
         "INSERT INTO nullable_customer VALUES (1, 1, 30, 'alice', 'smith'), (1, 1, 10, NULL, 'smith'), (1, 1, 5, 'alice', 'smith')",
+        "CREATE TABLE include_customer (c_w_id BIGINT, c_d_id BIGINT, c_id BIGINT, c_first TEXT NOT NULL, c_last TEXT NOT NULL, c_balance BIGINT, PRIMARY KEY (c_w_id, c_d_id, c_id))",
+        "CREATE INDEX include_customer_name ON include_customer (c_w_id, c_d_id, c_last, c_first) INCLUDE (c_balance)",
+        "INSERT INTO include_customer VALUES (1, 1, 30, 'alice', 'smith', 1), (1, 1, 10, 'alice', 'smith', 100), (1, 1, 20, 'bob', 'smith', 200), (1, 1, 5, 'alice', 'smith', 50)",
     ] {
         let tx = compile_relational_statement_sql(sql, &[], &state).expect("compile setup");
         state = state
@@ -633,6 +636,69 @@ fn secondary_index_trailing_pk_order_streams_without_blocking_sort() {
             vec![Value::Int(30)],
             vec![Value::Int(10)],
             vec![Value::Int(5)],
+        ]
+    );
+
+    // Indexes with INCLUDE columns physically store (index_cols..., included_cols..., pk...),
+    // so ties on c_first are ordered by c_balance before c_id. Both full ORDER BY and
+    // ORDER BY ... LIMIT must keep the blocking sort rather than trusting posting order.
+    let include_full = execute_relational_query_sql_with_runtime(
+        "SELECT c_id FROM include_customer WHERE c_w_id = $1 AND c_d_id = $2 AND c_last = $3 ORDER BY c_first, c_id",
+        &params,
+        &state,
+        modes(),
+        wide_limits(),
+        &memory,
+        None,
+    )
+    .expect("execute INCLUDE trailing-pk order");
+    assert_eq!(include_full.access_path.name, "include_customer_name");
+    assert_eq!(
+        include_full.rows.value_rows().collect::<Vec<_>>(),
+        vec![
+            vec![Value::Int(5)],
+            vec![Value::Int(10)],
+            vec![Value::Int(30)],
+            vec![Value::Int(20)],
+        ]
+    );
+
+    let include_limit = execute_relational_query_sql_with_runtime(
+        "SELECT c_id FROM include_customer WHERE c_w_id = $1 AND c_d_id = $2 AND c_last = $3 ORDER BY c_first, c_id LIMIT 2",
+        &params,
+        &state,
+        modes(),
+        wide_limits(),
+        &memory,
+        None,
+    )
+    .expect("execute INCLUDE trailing-pk order with LIMIT");
+    assert_eq!(include_limit.access_path.name, "include_customer_name");
+    assert_eq!(
+        include_limit.rows.value_rows().collect::<Vec<_>>(),
+        vec![vec![Value::Int(5)], vec![Value::Int(10)]]
+    );
+
+    let include_covering_limit = execute_relational_query_sql_with_runtime(
+        "SELECT c_id, c_balance FROM include_customer WHERE c_w_id = $1 AND c_d_id = $2 AND c_last = $3 ORDER BY c_first, c_id LIMIT 2",
+        &params,
+        &state,
+        modes(),
+        wide_limits(),
+        &memory,
+        None,
+    )
+    .expect("execute INCLUDE covering trailing-pk order with LIMIT");
+    assert_eq!(
+        include_covering_limit.access_path.name,
+        "include_customer_name"
+    );
+    assert!(include_covering_limit.access_path.covering);
+    assert_eq!(
+        include_covering_limit.rows.value_rows().collect::<Vec<_>>(),
+        vec![
+            vec![Value::Int(5), Value::Int(50)],
+            vec![Value::Int(10), Value::Int(100)],
         ]
     );
 }

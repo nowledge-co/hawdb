@@ -45,6 +45,53 @@ impl Binding {
     }
 }
 
+/// Resident keys occupy at most the historical vector header. Only the
+/// in-memory representation changes. Admission and spill still account for
+/// the entire tuple even when there is no heap allocation.
+#[derive(Debug)]
+pub(crate) enum ResidentKeys {
+    #[cfg(target_pointer_width = "64")]
+    Integer(i64, SortDirection),
+    #[cfg(target_pointer_width = "64")]
+    Float(f64, SortDirection),
+    // The prefix is populated only for the duration of a string-led run.
+    Owned(Box<[(Value, SortDirection)]>, u32),
+}
+
+const _: () = assert!(
+    std::mem::size_of::<ResidentKeys>() <= std::mem::size_of::<Vec<(Value, SortDirection)>>()
+);
+
+impl From<Vec<(Value, SortDirection)>> for ResidentKeys {
+    fn from(keys: Vec<(Value, SortDirection)>) -> Self {
+        Self::Owned(keys.into_boxed_slice(), 0)
+    }
+}
+
+impl ResidentKeys {
+    #[cfg(any(test, target_pointer_width = "64"))]
+    pub(crate) fn with_slice<R>(&self, f: impl FnOnce(&[(Value, SortDirection)]) -> R) -> R {
+        match self {
+            #[cfg(target_pointer_width = "64")]
+            Self::Integer(n, direction) => f(&[(Value::Int(*n), *direction)]),
+            #[cfg(target_pointer_width = "64")]
+            Self::Float(n, direction) => f(&[(Value::Float(*n), *direction)]),
+            Self::Owned(keys, _) => f(keys),
+        }
+    }
+
+    pub(crate) fn memory_bytes(&self) -> usize {
+        match self {
+            #[cfg(target_pointer_width = "64")]
+            Self::Integer(..) | Self::Float(..) => {
+                std::mem::size_of::<Vec<(Value, SortDirection)>>()
+                    + std::mem::size_of::<(Value, SortDirection)>()
+            }
+            Self::Owned(keys, _) => sort_key_bytes(keys, keys.len()),
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TopNBinding {
     pub sort_values: Vec<(Value, SortDirection)>,
@@ -60,11 +107,12 @@ impl TopNBinding {
 }
 
 pub(crate) fn sort_values_memory_bytes(values: &Vec<(Value, SortDirection)>) -> usize {
-    let layout = std::mem::size_of::<Vec<(Value, SortDirection)>>().saturating_add(
-        values
-            .capacity()
-            .saturating_mul(std::mem::size_of::<(Value, SortDirection)>()),
-    );
+    sort_key_bytes(values, values.capacity())
+}
+
+fn sort_key_bytes(values: &[(Value, SortDirection)], capacity: usize) -> usize {
+    let layout = std::mem::size_of::<Vec<(Value, SortDirection)>>()
+        .saturating_add(capacity.saturating_mul(std::mem::size_of::<(Value, SortDirection)>()));
     values.iter().fold(layout, |total, (value, _)| {
         total.saturating_add(value_memory_bytes(value).saturating_sub(std::mem::size_of::<Value>()))
     })

@@ -534,9 +534,26 @@ fn projected_column(
         })
 }
 
-// A plain VALUES insert checks absence at one single- or multi-column primary
-// key. Keep the table dependency for other constraints, generated values and
-// conflict handlers, whose observations are not described by this point alone.
+fn stable_primary_key(schema: &RelationalTableSchema) -> bool {
+    use hawdb_storage::relational::RelationalScalarType;
+    // Key equality must also imply identical projected representation.
+    schema.primary_key.iter().all(|name| {
+        schema.column_position(name).is_some_and(|i| {
+            matches!(
+                schema.columns[i].scalar_type,
+                RelationalScalarType::Boolean
+                    | RelationalScalarType::BigInt
+                    | RelationalScalarType::Text
+                    | RelationalScalarType::Bytea
+                    | RelationalScalarType::Uuid
+            )
+        })
+    })
+}
+
+// A plain VALUES insert checks absence at one complete primary key. Keep the
+// table dependency for other constraints, generated values and conflict
+// handlers, whose observations are not described by this point alone.
 fn insert_point(
     schema: &RelationalTableSchema,
     insert: &crate::sql::InsertStatement,
@@ -553,12 +570,13 @@ fn insert_point(
         || schema.indexes.iter().any(|index| index.unique)
         || schema.materialized_view.is_some()
         || schema.columns.iter().any(|c| c.default.is_some())
+        || !stable_primary_key(schema)
         || row.len() != schema.columns.len()
         || row.iter().any(|v| matches!(v, SqlValue::Expression(_)))
     {
         return None;
     }
-    let key = primary_dependency(schema, parameters, false, |name| {
+    primary_dependency(schema, parameters, false, |name| {
         let position = if insert.columns.is_empty() {
             schema.column_position(name)?
         } else {
@@ -566,19 +584,8 @@ fn insert_point(
         };
         row.get(position)
     })
-    .ok()?;
-    match key {
-        VersionKey::RelationalRow {
-            ref primary_key, ..
-        } if primary_key
-            .0
-            .iter()
-            .all(|v| matches!(v, RelationalValue::BigInt(_))) =>
-        {
-            Some(key)
-        }
-        _ => None,
-    }
+    .ok()
+    .filter(|key| matches!(key, VersionKey::RelationalRow { .. }))
 }
 
 // Equalities under AND bound the candidates even with residual filters.

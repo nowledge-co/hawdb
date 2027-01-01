@@ -15,7 +15,8 @@
 #![cfg_attr(not(test), warn(clippy::print_stdout, clippy::print_stderr))]
 
 use std::borrow::Borrow;
-use std::collections::HashMap;
+use std::cmp::Reverse;
+use std::collections::{BinaryHeap, HashMap};
 use std::hash::Hash;
 
 mod binding_cache;
@@ -114,6 +115,8 @@ struct LfuCacheEntry<V> {
     heap_charge: usize,
 }
 
+type VictimHeap<K> = BinaryHeap<Reverse<(u64, u64, K)>>;
+
 #[derive(Debug, Clone)]
 pub struct LfuCache<K, V> {
     max_entries: Option<usize>,
@@ -122,6 +125,7 @@ pub struct LfuCache<K, V> {
     entry_heap_charge: usize,
     table_capacity_high_water: usize,
     entries: HashMap<K, LfuCacheEntry<V>>,
+    victims: Option<Box<VictimHeap<K>>>,
     access_tick: u64,
     hits: u64,
     misses: u64,
@@ -131,6 +135,18 @@ pub struct LfuCache<K, V> {
     evictions: u64,
     memory_pressure_events: u64,
     rejected_admissions: u64,
+}
+
+impl<V: Clone> LfuCache<std::sync::Arc<str>, V> {
+    /// Count-only cache for shared query text. Build an eviction index only
+    /// on overflow. Heap keys share the allocation holding the SQL text.
+    pub fn with_shared_text_keys(max_entries: Option<usize>) -> Self {
+        let mut cache = Self::new(max_entries);
+        if max_entries.is_some_and(|n| n >= 64) {
+            cache.victims = Some(Box::default());
+        }
+        cache
+    }
 }
 
 impl<K, V> LfuCache<K, V>
@@ -163,6 +179,7 @@ where
             entry_heap_charge: 0,
             table_capacity_high_water: 0,
             entries: HashMap::new(),
+            victims: None,
             access_tick: 0,
             hits: 0,
             misses: 0,
@@ -271,10 +288,31 @@ where
         self.access_tick = self.access_tick.saturating_add(1);
         // Replace the key too: an equal old key may retain more spare heap
         // capacity than the incoming key whose charge the caller supplied.
-        let frequency = self
-            .entries
-            .remove(&key)
-            .map_or(1, |entry| entry.frequency.saturating_add(1));
+        if self.access_tick == u64::MAX {
+            // The scan also handles ties with the protected insertion tick.
+            self.victims = None;
+        }
+        let (key, frequency) = match self.entries.remove_entry(&key) {
+            Some((old, entry)) => {
+                // Shared text has no spare capacity. Keep the same allocation
+                // as the index when concurrent misses publish equal SQL.
+                let retained = if self.victims.is_some() { old } else { key };
+                (retained, entry.frequency.saturating_add(1))
+            }
+            None => (key, 1),
+        };
+        // On count pressure the new key is protected. Select from the old
+        // residents before adding it to the index. A replacement only raises
+        // its rank and is repaired lazily like a hit.
+        let mut indexed_victim = if frequency == 1 && self.max_entries == Some(self.entries.len()) {
+            self.victims.as_mut().map(|heap| {
+                let victim = Self::pop_victim(heap, &self.entries);
+                heap.push(Reverse((1, self.access_tick, key.clone())));
+                victim
+            })
+        } else {
+            None
+        };
         self.entries.insert(
             key,
             LfuCacheEntry {
@@ -299,7 +337,7 @@ where
         }
         let mut evicted = false;
         while self.over_entry_limit() || self.over_byte_limit() {
-            let Some(victim) = self.lfu_victim_key() else {
+            let Some(victim) = indexed_victim.take().or_else(|| self.lfu_victim_key()) else {
                 // An empty map must not retain an over-budget bucket buffer.
                 self.entries = HashMap::new();
                 self.table_capacity_high_water = 0;
@@ -362,8 +400,16 @@ where
     /// allocation. This excludes allocator rounding,
     /// the fixed cache object and heap owned by callers after cloning a value.
     pub fn charged_bytes(&self) -> Option<usize> {
+        let index = match &self.victims {
+            Some(heap) => heap
+                .capacity()
+                .checked_mul(std::mem::size_of::<(u64, u64, K)>())?
+                .checked_add(std::mem::size_of::<VictimHeap<K>>())?,
+            None => 0,
+        };
         self.entry_heap_charge
-            .checked_add(Self::table_heap_charge(self.table_capacity_high_water)?)
+            .checked_add(Self::table_heap_charge(self.table_capacity_high_water)?)?
+            .checked_add(index)
     }
 
     fn table_heap_charge(capacity: usize) -> Option<usize> {
@@ -386,6 +432,39 @@ where
     fn over_byte_limit(&self) -> bool {
         self.max_bytes
             .is_some_and(|limit| self.charged_bytes().is_none_or(|bytes| bytes > limit))
+    }
+
+    // Each rank is a lower bound: hits can only increase frequency and
+    // recency. Once the minimum is current it is the exact LFU/LRU victim.
+    // Rebuild after a broad promotion wave to bound repair work.
+    fn pop_victim(heap: &mut VictimHeap<K>, entries: &HashMap<K, LfuCacheEntry<V>>) -> K {
+        let rebuild = || {
+            BinaryHeap::from(
+                entries
+                    .iter()
+                    .map(|(key, entry)| {
+                        Reverse((entry.frequency, entry.last_access_tick, key.clone()))
+                    })
+                    .collect::<Vec<_>>(),
+            )
+        };
+        if heap.is_empty() {
+            *heap = rebuild();
+        }
+        for _ in 0..entries.len().div_ceil(entries.len().ilog2() as usize) {
+            let mut top = heap.peek_mut().expect("full shared text cache");
+            let Reverse((frequency, tick, key)) = &mut *top;
+            let current = &entries[key];
+            if (*frequency, *tick) == (current.frequency, current.last_access_tick) {
+                let Reverse((_, _, victim)) = std::collections::binary_heap::PeekMut::pop(top);
+                return victim;
+            }
+            *frequency = current.frequency;
+            *tick = current.last_access_tick;
+        }
+        *heap = rebuild();
+        let Reverse((_, _, victim)) = heap.pop().expect("rebuilt full shared text cache");
+        victim
     }
 
     fn lfu_victim_key(&self) -> Option<K> {
@@ -584,6 +663,43 @@ mod tests {
         assert_eq!(cache.stats().admissions, 3);
         assert_eq!(cache.stats().evictions, 1);
         assert_eq!(cache.stats().memory_pressure_events, 1);
+    }
+
+    #[test]
+    fn shared_text_index_matches_scan_through_hits_replacements_and_churn() {
+        let keys: Vec<Arc<str>> = (0..137).map(|i| Arc::from(format!("key-{i}"))).collect();
+        let mut indexed = LfuCache::with_shared_text_keys(Some(64));
+        let mut scan = LfuCache::new(Some(64));
+        for (i, key) in keys[..64].iter().enumerate() {
+            indexed.insert(Arc::clone(key), i);
+            scan.insert(Arc::clone(key), i);
+        }
+        assert_eq!(indexed.victims.as_ref().unwrap().capacity(), 0);
+        for i in 0..1500 {
+            if i % 71 == 1 {
+                for key in &keys {
+                    assert_eq!(indexed.get(key.as_ref()), scan.get(key.as_ref()));
+                }
+            }
+            let key = &keys[(64 + i * 37) % keys.len()];
+            indexed.insert(Arc::clone(key), i);
+            scan.insert(Arc::clone(key), i);
+            if i % 5 == 0 {
+                indexed.insert(Arc::from(key.as_ref()), i + 1);
+                scan.insert(Arc::from(key.as_ref()), i + 1);
+            }
+            let touched = &keys[(i * 31) % keys.len()];
+            assert_eq!(indexed.get(touched.as_ref()), scan.get(touched.as_ref()));
+            assert_eq!(indexed.entries, scan.entries);
+            assert_eq!(indexed.stats(), scan.stats());
+            assert_eq!(indexed.victims.as_ref().unwrap().len(), 64);
+        }
+        indexed.access_tick = u64::MAX;
+        scan.access_tick = u64::MAX;
+        indexed.insert(Arc::from("late"), 42);
+        scan.insert(Arc::from("late"), 42);
+        assert_eq!(indexed.entries, scan.entries);
+        assert!(indexed.victims.is_none());
     }
 
     #[test]

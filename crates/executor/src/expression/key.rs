@@ -8,6 +8,7 @@ use super::{
     Catalog, ExpressionGraph, ProjectedValue, Projection, Result, RuntimeTaskContext,
     SortDirection, SortItem, SortKey, Value,
 };
+use crate::binding::ResidentKeys;
 use crate::binding::{
     node_memory_bytes, relationship_memory_bytes, value_memory_bytes, SharedGraphRecord,
 };
@@ -822,13 +823,35 @@ impl KeyMemory {
         catalog: &Catalog,
         binding: &Binding,
         task_context: Option<&RuntimeTaskContext>,
-    ) -> Result<PreparedKey<Vec<(Value, SortDirection)>>> {
+    ) -> Result<PreparedKey<ResidentKeys>> {
         runtime_checkpoint(task_context)?;
         let mut allocation = self.preparation.reserve(
             items
                 .len()
                 .saturating_mul(std::mem::size_of::<(Value, SortDirection)>()),
         )?;
+        #[cfg(target_pointer_width = "64")]
+        if let [SortItem {
+            key: SortKey::Column(name),
+            direction,
+        }] = items
+        {
+            let value = binding.values.get(name).unwrap_or(&Value::Null);
+            let values = if let Value::Int(n) = value {
+                ResidentKeys::Integer(*n, *direction)
+            } else if let Value::Float(n) = value {
+                ResidentKeys::Float(*n, *direction)
+            } else {
+                let value = ProjectedValue::borrowed(value);
+                if value.requires_materialization_checkpoint() {
+                    runtime_checkpoint(task_context)?;
+                }
+                vec![(value.into_owned_accounted(&mut allocation)?, *direction)].into()
+            };
+            run_after_key_test_hook();
+            runtime_checkpoint(task_context)?;
+            return Ok(PreparedKey { values, allocation });
+        }
         let mut values = Vec::with_capacity(items.len());
         // Property/id/column keys are bounded lookups. Expression evaluation
         // may consume the list work budget without observing cancellation, so
@@ -868,7 +891,10 @@ impl KeyMemory {
             run_after_key_test_hook();
         }
         runtime_checkpoint(task_context)?;
-        Ok(PreparedKey { values, allocation })
+        Ok(PreparedKey {
+            values: values.into(),
+            allocation,
+        })
     }
 
     /// Compares a row's infallible sort keys (`Property`, `Id`, `Column`)
@@ -880,11 +906,24 @@ impl KeyMemory {
         &self,
         items: &[SortItem],
         binding: &Binding,
-        worst: &[(Value, SortDirection)],
+        worst: &ResidentKeys,
         task_context: Option<&RuntimeTaskContext>,
     ) -> Result<bool> {
-        debug_assert_eq!(items.len(), worst.len());
         runtime_checkpoint(task_context)?;
+        let worst = match worst {
+            ResidentKeys::Owned(keys, _) => keys,
+            #[cfg(target_pointer_width = "64")]
+            inline => {
+                let SortKey::Column(name) = &items[0].key else {
+                    unreachable!("only projected columns have inline keys")
+                };
+                let value = binding.values.get(name).unwrap_or(&Value::Null);
+                let ordering = inline.with_slice(|key| key[0].1.compare(value, &key[0].0));
+                runtime_checkpoint(task_context)?;
+                return Ok(ordering == Ordering::Less);
+            }
+        };
+        debug_assert_eq!(items.len(), worst.len());
         for (item, (worst_value, worst_direction)) in items.iter().zip(worst) {
             debug_assert_eq!(item.direction, *worst_direction);
             let ordering = match &item.key {
@@ -1212,7 +1251,7 @@ mod tests {
             .unwrap();
         assert_eq!(prepared.allocation.bytes(), key_bytes);
         assert_eq!(
-            prepared.values,
+            prepared.values.with_slice(|keys| keys.to_vec()),
             vec![(Value::String(payload), SortDirection::Asc)]
         );
         let error = memory

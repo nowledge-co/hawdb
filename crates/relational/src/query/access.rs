@@ -438,13 +438,7 @@ pub(super) fn choose_base_access(
                 || (descriptor.kind == RelationalAccessPathKind::Index
                     && !descriptor.reverse_order
                     && secondary_index_satisfies_full_order_with_trailing_pk(
-                        order_by,
-                        &descriptor.index_columns,
-                        descriptor.equality_prefix_len,
-                        schema,
-                        table,
-                        qualifier,
-                        descriptor.range.as_ref().map(|range| range.column.as_str()),
+                        order_by, descriptor, schema, table, qualifier,
                     ));
             let predicate_covered = if descriptor.order_prefix_len == order_by.len() {
                 predicate_is_covered_by_access(predicate, descriptor, order_by, table, qualifier)
@@ -1164,19 +1158,31 @@ pub(super) fn index_order_prefix(
 /// `order_by` continues past all remaining `index_columns` into the table's
 /// primary-key tie-breaker order.
 ///
-/// Forward secondary index scans emit entries strictly ordered by
-/// `(index_key ASC, primary_key ASC)` in both live and persisted storage.
-/// Backward scans do not reverse posting primary keys in live storage, so
-/// this check only accepts `SqlOrderDirection::Asc`.
+/// Forward secondary index scans without `INCLUDE` columns emit entries
+/// strictly ordered by `(index_key ASC, primary_key ASC)` in both live and
+/// persisted storage. Indexes with `INCLUDE (...)` columns store
+/// `(index_key, included_columns..., primary_key)`, so ties on `index_key`
+/// are ordered by included columns before `primary_key` and must not claim
+/// trailing primary-key order. Backward scans do not reverse posting primary
+/// keys in live storage, so this check only accepts `SqlOrderDirection::Asc`.
 pub(super) fn secondary_index_satisfies_full_order_with_trailing_pk(
     order_by: &[hawdb_sql::SqlOrderItem],
-    index_columns: &[String],
-    equality_prefix_len: usize,
+    descriptor: &RelationalAccessPathDescriptor,
     schema: &RelationalTableSchema,
     table: &str,
     qualifier: &str,
-    non_null_range: Option<&str>,
 ) -> bool {
+    if schema
+        .indexes
+        .iter()
+        .find(|index| index.name == descriptor.name)
+        .is_some_and(|index| !index.included_columns.is_empty())
+    {
+        return false;
+    }
+    let index_columns = &descriptor.index_columns;
+    let equality_prefix_len = descriptor.equality_prefix_len;
+    let non_null_range = descriptor.range.as_ref().map(|range| range.column.as_str());
     let remaining_index_cols = index_columns.len().saturating_sub(equality_prefix_len);
     if order_by.is_empty()
         || order_by.len() <= remaining_index_cols
