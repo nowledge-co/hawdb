@@ -33,3 +33,6 @@ The live directory groups up to 32 subpages per copy-on-write bucket.
 The same lane checks bucket and page sharing after a snapshot update,
 whole-bucket removal, reverse insertion and bidirectional ranges across
 bucket splits, including empty ranges and checkpoint conversion.
+
+The same unit lane checks zero separator comparisons for a singleton and strict
+successor lookup at the last page of a bucket and beyond the directory tail.

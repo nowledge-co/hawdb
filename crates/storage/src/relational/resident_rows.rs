@@ -79,12 +79,13 @@ impl LiveRowBuckets {
     }
 
     fn locate(&self, before: impl Fn(&LiveRowEntry) -> bool) -> PageSlot {
-        let bucket = self
-            .buckets
-            .partition_point(|b| before(b.last().expect("nonempty bucket")))
-            .min(self.buckets.len() - 1);
+        // The final bucket and page are fallbacks even for keys beyond
+        // the tail. Only compare actual separators, especially for small
+        // tables where a single bucket or page needs no comparisons.
+        let bucket = self.buckets[..self.buckets.len() - 1]
+            .partition_point(|b| before(b.last().expect("nonempty bucket")));
         let pages = &self.buckets[bucket];
-        let page = pages.partition_point(before).min(pages.len() - 1);
+        let page = pages[..pages.len() - 1].partition_point(before);
         PageSlot { bucket, page }
     }
 
@@ -1930,6 +1931,28 @@ mod tests {
             RelationalValue::BigInt(id),
             RelationalValue::Text(text.to_string()),
         ])
+    }
+
+    #[test]
+    fn lookup_skips_terminal_separators_and_keeps_strict_successors() {
+        let mut pages = RelationalRowPages::default();
+        pages.insert(key(0), row(0, "first"));
+        let live = pages.live_pages.as_ref().unwrap();
+        let only = live.locate(|_| panic!("single page needs no separators"));
+        assert_eq!((only.bucket, only.page), (0, 0));
+
+        let boundary = (LIVE_ROW_BUCKET_PAGES * LIVE_ROW_SUBPAGE_MAX_ENTRIES) as i64;
+        for id in 1..=boundary {
+            pages.insert(key(id), row(id, "next"));
+        }
+        for id in [0, boundary - 2, boundary - 1, boundary] {
+            assert!(pages.get(&key(id)).is_some());
+            assert_eq!(
+                pages.first_key_after(Some(&key(id))).cloned(),
+                (id < boundary).then(|| key(id + 1))
+            );
+        }
+        assert!(pages.get(&key(boundary + 1)).is_none());
     }
 
     #[test]
