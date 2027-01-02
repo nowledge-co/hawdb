@@ -411,10 +411,20 @@ impl RelationalRowDeltaBuilder {
         epoch: u64,
         capture: RelationalRowChangeCapture,
     ) -> Result<(), RelationalRowDeltaError> {
-        self.record_with_work_context(epoch, capture, &Default::default())
+        // Only this private default context has no external cancellation or unit accounting.
+        self.record_impl::<false>(epoch, capture, &Default::default())
     }
 
     pub(crate) fn record_with_work_context(
+        &mut self,
+        epoch: u64,
+        capture: RelationalRowChangeCapture,
+        work: &crate::background::CheckpointWorkContext,
+    ) -> Result<(), RelationalRowDeltaError> {
+        self.record_impl::<true>(epoch, capture, work)
+    }
+
+    fn record_impl<const CONTROLLED: bool>(
         &mut self,
         epoch: u64,
         capture: RelationalRowChangeCapture,
@@ -424,7 +434,7 @@ impl RelationalRowDeltaBuilder {
             .map_err(super::super::checkpoint::work_error)?;
         self.require_available()?;
         self.private_prefix = None;
-        let result = self.record_inner(epoch, capture, work);
+        let result = self.record_inner::<CONTROLLED>(epoch, capture, work);
         if let Err(error) = &result {
             self.invalidated = Some(match error {
                 RelationalRowDeltaError::Stopped(reason) => RowDeltaInvalidation::Stopped(*reason),
@@ -914,7 +924,7 @@ impl RelationalRowDeltaBuilder {
         })
     }
 
-    fn record_inner(
+    fn record_inner<const CONTROLLED: bool>(
         &mut self,
         epoch: u64,
         capture: RelationalRowChangeCapture,
@@ -955,7 +965,7 @@ impl RelationalRowDeltaBuilder {
                         )
                     })?;
             let (key, value) = self.encode_change(epoch, change, work)?;
-            self.insert_change(key, value, work)?;
+            self.insert_change::<CONTROLLED>(key, value, work)?;
         }
         if advances_epoch {
             self.replayed_batches = self.replayed_batches.checked_add(1).ok_or_else(|| {
@@ -1061,7 +1071,7 @@ impl RelationalRowDeltaBuilder {
         ))
     }
 
-    fn insert_change(
+    fn insert_change<const CONTROLLED: bool>(
         &mut self,
         key: RowDeltaKey,
         value: RowDeltaValue,
@@ -1102,7 +1112,7 @@ impl RelationalRowDeltaBuilder {
         {
             self.flush_with_work_context(work)?;
         }
-        let replaced = self.dirty.insert(key, value, work)?;
+        let replaced = self.dirty.insert::<CONTROLLED>(key, value, work)?;
         if let Some(replaced) = replaced {
             self.dirty_bytes = self
                 .dirty_bytes

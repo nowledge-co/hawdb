@@ -2026,7 +2026,7 @@ fn dirty_backing_cow_preserves_sorted_snapshot_and_denies_unfunded_copy() {
     for id in (0..64).rev() {
         let (key, value) = make_entry(id);
         entries
-            .insert(key, value, &CheckpointWorkContext::default())
+            .insert::<false>(key, value, &CheckpointWorkContext::default())
             .unwrap();
     }
     let snapshot = entries.clone();
@@ -2045,7 +2045,7 @@ fn dirty_backing_cow_preserves_sorted_snapshot_and_denies_unfunded_copy() {
     let (key, mut value) = make_entry(20);
     value.last_modified_epoch = 100;
     assert!(matches!(
-        entries.insert(key, value, &work),
+        entries.insert::<true>(key, value, &work),
         Err(RelationalRowDeltaError::Admission(_))
     ));
     assert_eq!(
@@ -2058,14 +2058,14 @@ fn dirty_backing_cow_preserves_sorted_snapshot_and_denies_unfunded_copy() {
     let (key, mut value) = make_entry(20);
     value.last_modified_epoch = 100;
     entries
-        .insert(key, value, &CheckpointWorkContext::default())
+        .insert::<false>(key, value, &CheckpointWorkContext::default())
         .unwrap();
     let (key, _) = make_entry(20);
     assert_eq!(entries.get(&key).unwrap().last_modified_epoch, 100);
     assert_eq!(snapshot.get(&key).unwrap().last_modified_epoch, 20);
     let (key, value) = make_entry(64);
     entries
-        .insert(key, value, &CheckpointWorkContext::default())
+        .insert::<false>(key, value, &CheckpointWorkContext::default())
         .unwrap();
     let probe = std::sync::Arc::new(crate::background::CheckpointWorkProbe::default());
     probe.cancel_after.store(3, Ordering::SeqCst);
@@ -2078,7 +2078,7 @@ fn dirty_backing_cow_preserves_sorted_snapshot_and_denies_unfunded_copy() {
     let (mut key, value) = make_entry(0);
     key.encoded_primary_key = std::sync::Arc::new(Vec::new());
     assert!(matches!(
-        entries.insert(key, value, &cancelled),
+        entries.insert::<true>(key, value, &cancelled),
         Err(RelationalRowDeltaError::Stopped(
             hawdb_core::RuntimeCancellationReason::Cancelled
         ))
@@ -2103,6 +2103,11 @@ fn dirty_backing_cow_preserves_sorted_snapshot_and_denies_unfunded_copy() {
 /// its encoded bytes match the format golden captured before buffering (#2163).
 #[test]
 fn run_writer_keeps_golden_bytes_for_a_many_entry_run() {
+    assert_golden_run::<true>();
+    assert_golden_run::<false>();
+}
+
+fn assert_golden_run<const CONTROLLED: bool>() {
     use crate::background::CheckpointWorkContext;
 
     let mut entries = super::DirtyEntries::default();
@@ -2123,7 +2128,7 @@ fn run_writer_keeps_golden_bytes_for_a_many_entry_run() {
             _key_memory: Default::default(),
         };
         entries
-            .insert(key, value, &CheckpointWorkContext::default())
+            .insert::<CONTROLLED>(key, value, &CheckpointWorkContext::default())
             .unwrap();
     }
     let directory = unique_test_dir("run-writer-golden");
