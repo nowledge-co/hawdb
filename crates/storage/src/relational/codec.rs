@@ -1292,14 +1292,23 @@ fn validate_checkpoint_overflow_reachability(
             _ => None,
         })
         .collect::<BTreeSet<_>>();
-    for digest in &reachable {
-        if !state.overflow_segments.contains_key(*digest) {
+    validate_overflow_digests(state, reachable.into_iter())
+}
+
+/// Each caller supplies distinct digests from the rows it validated.
+fn validate_overflow_digests<'a>(
+    state: &RelationalState,
+    reachable: impl ExactSizeIterator<Item = &'a Sha256Digest>,
+) -> Result<(), RelationalError> {
+    let count = reachable.len();
+    for digest in reachable {
+        if !state.overflow_segments.contains_key(digest) {
             return Err(RelationalError::Corruption(format!(
                 "checkpoint row references missing overflow segment {digest}"
             )));
         }
     }
-    if reachable.len() != state.overflow_segments.len() {
+    if count != state.overflow_segments.len() {
         return Err(RelationalError::Corruption(
             "checkpoint contains unreachable overflow segments".to_string(),
         ));

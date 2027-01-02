@@ -1,8 +1,8 @@
 # Resident relational checkpoint summaries (#3081)
 
-Owner: `hawdb_storage::relational::tests::resident_row_bytes` and `hawdb_storage::relational::overflow::checkpoint::tests`
+Owner: `hawdb_storage::relational::tests::resident_row_bytes` and `hawdb_storage::relational::overflow::checkpoint::tests`, plus `relational::codec::row_root::tests`
 Lane: `//crates/storage:hawdb_storage_tests` (existing storage unit suite)
-Replay: `cargo test --locked -p hawdb-storage --lib -- resident_row_bytes overflow::checkpoint::tests`
+Replay: `cargo test --locked -p hawdb-storage --lib -- resident_row_bytes overflow::checkpoint::tests codec::row_root::tests relational_checkpoint_writes`
 
 Admission must match the full row-size fold without visiting resident
 entries, including after schema changes and recovery. The positive control
@@ -24,3 +24,8 @@ delete and column rewrite against a fresh fold, including repeated references
 and a retained snapshot. This one-time rebuild runs on the first ordinary
 edit of each affected row container. Read-only checkpoints retain the bounded
 fallback until then.
+
+Row-root recovery checks shared overflow references during row admission.
+Repeated identical metadata must collapse to one digest and conflicting
+metadata must still fail as corruption. Reopen tests cover index reconstruction,
+limits, replay, and subsequent writes.
