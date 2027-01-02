@@ -2052,13 +2052,13 @@ impl SlotWriter {
                 page_id.get(),
             )));
         }
-        let slot = ImmutableIndexPage {
+        let mut slot = ImmutableIndexPage {
             generation: self.generation,
             source_commit_epoch: self.source_commit_epoch,
             page_id,
             body,
         }
-        .encode_slot(self.limits)?;
+        .encode(self.limits)?;
         let offset = page_id
             .get()
             .checked_sub(1)
@@ -2072,6 +2072,10 @@ impl SlotWriter {
         self.file
             .write_all(&slot)
             .map_err(durability("write shadow page slot"))?;
+        // The artifact is created truncated and slots are written in order.
+        // Seeking past padding leaves a zero-filled gap. Hash the original
+        // fixed-width representation so readers and backups see identical bytes.
+        slot.resize(self.limits.max_page_bytes.get(), 0);
         self.artifact_hasher.update(&slot);
         self.written_pages = expected_page_id;
         Ok(())
@@ -2085,9 +2089,6 @@ impl SlotWriter {
                 self.written_pages
             )));
         }
-        self.file
-            .sync_all()
-            .map_err(durability("sync shadow page artifact"))?;
         let encoded_len = page_count
             .checked_mul(self.limits.max_page_bytes.get() as u64)
             .ok_or_else(|| {
@@ -2095,6 +2096,13 @@ impl SlotWriter {
                     "relational index artifact length overflow".to_string(),
                 )
             })?;
+        // The last page has no following seek to supply its trailing zeros.
+        self.file
+            .set_len(encoded_len)
+            .map_err(durability("extend final shadow page slot"))?;
+        self.file
+            .sync_all()
+            .map_err(durability("sync shadow page artifact"))?;
         Ok((
             page_count,
             RelationalIndexArtifactMetadata::from_digest(
@@ -3376,6 +3384,57 @@ impl From<RelationalError> for RelationalIndexShadowError {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn sparse_slots_match_dense_bytes_and_digest_including_the_final_tail() {
+        let limits = ImmutableIndexPageLimits::default();
+        let path = std::env::temp_dir().join(format!(
+            "hawdb-slot-padding-{}-{}.tmp",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let mut writer = SlotWriter::new(File::create(&path).unwrap(), 1, 1, limits);
+        let mut dense = Vec::new();
+        let mut payload = 0;
+        for key in [1, 2, 3] {
+            let page_id = writer.allocate().unwrap();
+            let body = ImmutableIndexPageBody::Leaf(IndexLeafPage {
+                entries: vec![IndexLeafEntry {
+                    key: vec![key],
+                    posting: IndexLeafPosting::Inline(vec![IndexRowId::new(vec![key])]),
+                }],
+            });
+            let page = ImmutableIndexPage {
+                generation: 1,
+                source_commit_epoch: 1,
+                page_id,
+                body,
+            };
+            let encoded = page.encode(limits).unwrap();
+            dense.extend(page.encode_slot(limits).unwrap());
+            writer.write(page_id, page.body).unwrap();
+            // Before the next seek or final extension, only the payload was written.
+            let end = dense.len() - limits.max_page_bytes.get() + encoded.len();
+            assert_eq!(writer.file.metadata().unwrap().len(), end as u64);
+            payload += encoded.len();
+        }
+        let (count, metadata) = writer.finish().unwrap();
+        let actual = fs::read(&path).unwrap();
+        fs::remove_file(path).unwrap();
+        assert_eq!(count, 3);
+        assert_eq!(actual, dense);
+        assert_eq!(
+            metadata,
+            RelationalIndexArtifactMetadata::from_digest(
+                dense.len() as u64,
+                integrity_digest(&dense)
+            )
+        );
+        eprintln!("index slot bytes submitted={payload} dense={}", dense.len());
+    }
 
     fn one_prefix_statistics() -> RelationalIndexStatistics {
         RelationalIndexStatistics {
