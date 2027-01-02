@@ -183,9 +183,8 @@ class Database:
     ) -> "VectorIndex":
         """Reopens a vector index within ``memory_bytes`` (default 64 MiB).
 
-        The open index keeps its segment descriptors resident. At 100,000
-        rows of 768 dimensions with a BIGINT primary key they needed about
-        164 MB, so the default is enough for roughly 40,000 such rows.
+        The open index keeps its segment descriptors resident: about 20 MB at
+        100,000 rows of 768 dimensions with a BIGINT primary key.
         """
     def vector_index_status(self, name: str) -> Dict[str, Any]: ...
     def unregister_vector_index(self, name: str) -> None: ...

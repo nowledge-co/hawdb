@@ -232,6 +232,27 @@ fn an_exceeded_caller_bound_says_the_caller_set_it() {
 }
 
 #[test]
+fn an_exceeded_derived_bound_says_it_was_derived() {
+    let error = HawDBError::from(hawdb_core::ResourceBudgetError {
+        resource: hawdb_core::ResourceBudgetKind::SpillBytes,
+        scope: hawdb_core::ResourceBudgetScope::Operator,
+        owner: "vector index generation".into(),
+        memory_class: None,
+        retryable: false,
+        requested: 4097,
+        used: 0,
+        budget: 4096,
+        budget_option: hawdb_core::ResourceBudgetOption::VectorIndexBuildOptionsMaxGenerationBytes,
+        message: "too large".into(),
+    });
+    let error = name_generation_limit(VectorIndexBuildError::Query(error), true).to_string();
+    assert!(
+        error.contains("the limit of 4096 bytes was derived because the option is unset"),
+        "{error}"
+    );
+}
+
+#[test]
 fn consumer_status_reports_the_reopen_memory_this_process_saw() {
     let fixture = Fixture::new();
     let mut db = populated(&fixture, 16);

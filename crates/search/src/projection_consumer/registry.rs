@@ -82,9 +82,6 @@ pub struct ConsumerRegistry {
     pub unavailable: bool,
     pub pending: BTreeSet<String>,
     pub needs_publication: bool,
-    /// Process-local: what this process saw each Consumer's reader admitted
-    /// with, by Consumer name. Not persisted.
-    pub reopen_memory: BTreeMap<String, u64>,
 }
 
 impl ConsumerRegistry {

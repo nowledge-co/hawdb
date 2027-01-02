@@ -36,7 +36,7 @@ pub struct VectorIndexBuildOptions {
     /// A larger explicit envelope also raises canonical publication admission;
     /// publication remains a separate host charge and honors the task ceiling.
     /// A rebuild or catch-up also opens the new generation within this budget,
-    /// which at 100,000 rows of 768 dimensions takes about 164 MB.
+    /// which at 100,000 rows of 768 dimensions takes about 20 MB.
     pub memory_bytes: NonZeroUsize,
     pub max_documents: NonZeroUsize,
     pub max_row_payload_bytes: NonZeroUsize,
