@@ -208,6 +208,7 @@ fn execute(
     scale: &Scale,
 ) -> Result<Vec<Sample>> {
     let gate = session.retry_gate();
+    let shared_write_retries = session.shared_write_retries();
     let mut samples = vec![];
     for (index, request) in trace.iter().enumerate() {
         let index = start_index + index;
@@ -218,7 +219,9 @@ fn execute(
         loop {
             // Queue before begin, never with a pinned snapshot. Charge the
             // entire wait to the logical request, including failed attempts.
-            let protected = retries > 0;
+            // Shared retries are ordinary writers. They cannot bypass an
+            // already queued protected attempt. Read retries stay exclusive.
+            let protected = retries > shared_write_retries || (retries > 0 && request.read_only());
             let permit = match &gate {
                 Some(gate) if protected || !request.read_only() => Some(
                     gate.enter(protected, ADMISSION_WAIT)
@@ -582,13 +585,19 @@ pub fn compare(
         }
         runs.extend(pair);
     }
+    let admission = match settings.shared_write_retries {
+        0 => "FIFO admission for retries".to_owned(),
+        n => format!(
+            "{n} shared write retries before FIFO admission, immediate FIFO for read retries"
+        ),
+    };
     Ok(Report {
         protocol: format!("oltp-v1/{}", workload(&m.workload)?.name()),
         manifest_digest: m.digest.clone(),
         source_revision: option_env!("OLTP_SOURCE_REVISION").unwrap_or("unattested; retain build revision with binary").into(),
         platform: format!("{}-{}",std::env::consts::OS,std::env::consts::ARCH),
         profile: if cfg!(debug_assertions){"checked"}else{"release"}.into(),
-        durability: format!("{} conflicts with FIFO admission for retries (wait {ADMISSION_WAIT:?}) vs write BEGIN IMMEDIATE/read BEGIN; admission and commit included in latency",settings.description()),
+        durability: format!("{} conflicts with {admission} (wait {ADMISSION_WAIT:?}) vs write BEGIN IMMEDIATE/read BEGIN; admission and commit included in latency",settings.description()),
         sqlite_version: rusqlite::version().into(),
         hawdb_features: if cfg!(feature = "zstd") { "no-default-features,test-zstd" } else { "no-default-features,uncompressed" }.into(),
         sql_profile: "portable bounded-row aggregates inside serializable transactions".into(),
@@ -697,6 +706,7 @@ mod boundary_tests {
             gate: Arc<hawdb::TransactionRetryGate>,
             read_only: bool,
             conflicts: usize,
+            shared: usize,
             commits: usize,
         }
         impl Participant {
@@ -706,10 +716,14 @@ mod boundary_tests {
                     self.gate.enter(true, Duration::ZERO).is_some(),
                     self.read_only && !protected
                 );
-                assert_eq!(protected, self.conflicts > 0 && self.commits == 0);
+                let limit = if self.read_only { 0 } else { self.shared };
+                assert_eq!(protected, self.conflicts > limit && self.commits == 0);
             }
         }
         impl Session for Participant {
+            fn shared_write_retries(&self) -> usize {
+                self.shared
+            }
             fn retry_gate(&self) -> Option<Arc<hawdb::TransactionRetryGate>> {
                 Some(self.gate.clone())
             }
@@ -749,23 +763,26 @@ mod boundary_tests {
                 threshold: 10,
             },
         ] {
-            let mut participant = Participant {
-                read_only: input.read_only(),
-                ..Default::default()
-            };
-            let workload = FakeWorkload(AtomicUsize::new(0));
-            let samples = execute(
-                &mut participant,
-                &workload,
-                &[input.clone(), input],
-                0,
-                0,
-                &Scale::default(),
-            )
-            .unwrap();
-            assert_eq!((samples[0].retries, samples[1].retries), (3, 0));
-            assert_eq!(participant.commits, 2);
-            assert!(participant.gate.enter(true, Duration::ZERO).is_some());
+            for shared in [0, 1, 2, 3] {
+                let mut participant = Participant {
+                    shared,
+                    read_only: input.read_only(),
+                    ..Default::default()
+                };
+                let workload = FakeWorkload(AtomicUsize::new(0));
+                let samples = execute(
+                    &mut participant,
+                    &workload,
+                    &[input.clone(), input.clone()],
+                    0,
+                    0,
+                    &Scale::default(),
+                )
+                .unwrap();
+                assert_eq!((samples[0].retries, samples[1].retries), (3, 0));
+                assert_eq!(participant.commits, 2);
+                assert!(participant.gate.enter(true, Duration::ZERO).is_some());
+            }
         }
     }
 

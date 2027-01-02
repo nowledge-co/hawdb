@@ -33,7 +33,7 @@ fn main() {
 fn cli() -> Result<()> {
     let args = std::env::args().skip(1).collect::<Vec<_>>();
     if args.is_empty() || args[0] == "--help" {
-        println!("oltp freeze MANIFEST.json [--warehouses N --districts N --customers N --items N --clients N --transactions N --warmup N --seed N]\noltp run MANIFEST.json NEW_RUN_DIR [--backend compare|hawdb|sqlite --rounds N] [--read-mode transaction|snapshot] [--hawdb-mode optimistic|validated] [--group-commit off|adaptive] [--durability strict|buffered]\noltp diff BASE_DIR CANDIDATE_DIR [--json]\nStrict by default. Buffered runs can lose recent commits on power loss. Reports and failure evidence are retained in NEW_RUN_DIR. See tools/oltp/README.md for TPC-C deviations.");
+        println!("oltp freeze MANIFEST.json [--warehouses N --districts N --customers N --items N --clients N --transactions N --warmup N --seed N]\noltp run MANIFEST.json NEW_RUN_DIR [--backend compare|hawdb|sqlite --rounds N] [--read-mode transaction|snapshot] [--hawdb-mode optimistic|validated] [--group-commit off|adaptive] [--shared-write-retries N] [--durability strict|buffered]\noltp diff BASE_DIR CANDIDATE_DIR [--json]\nStrict by default. Buffered runs can lose recent commits on power loss. Reports and failure evidence are retained in NEW_RUN_DIR. See tools/oltp/README.md for TPC-C deviations.");
         return Ok(());
     }
     match args[0].as_str() {
@@ -122,6 +122,9 @@ fn cli() -> Result<()> {
                             _ => return Err(Error::fatal("invalid durability")),
                         }
                     }
+                    "--shared-write-retries" => {
+                        settings.shared_write_retries = pair[1].parse().map_err(Error::fatal)?;
+                    }
                     "--backend" => backend = &pair[1],
                     "--rounds" => rounds = pair[1].parse().map_err(Error::fatal)?,
                     _ => return Err(Error::fatal("unknown run option")),
@@ -129,6 +132,9 @@ fn cli() -> Result<()> {
             }
             if !(1..=20).contains(&rounds) || !matches!(backend, "compare" | "hawdb" | "sqlite") {
                 return Err(Error::fatal("invalid backend or rounds"));
+            }
+            if backend == "sqlite" && settings.shared_write_retries != 0 {
+                return Err(Error::fatal("shared write retries require HawDB"));
             }
             settings.validate()?;
             std::fs::create_dir(root).map_err(Error::fatal)?;

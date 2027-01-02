@@ -28,6 +28,7 @@ oltp freeze spread.json --seed 7 --warehouses 8 --districts 4 --customers 15 --i
 oltp run spread.json strict --backend compare --rounds 3
 oltp run spread.json pinned --backend compare --read-mode snapshot --rounds 3
 oltp run spread.json grouped --backend compare --read-mode snapshot --group-commit adaptive --rounds 3
+oltp run spread.json shared --backend hawdb --read-mode snapshot --group-commit adaptive --shared-write-retries 2 --rounds 3
 ```
 
 Both the manifest and run directory must be new. Existing directories/files are
@@ -175,8 +176,14 @@ The SQL profile is explicitly `portable bounded-row aggregates inside serializab
   mechanisms. Only typed HawDB transaction conflicts and SQLite BUSY/LOCKED
   outcomes allow whole-transaction retry (maximum 20 retries). Unknown commit
   outcomes and other engine errors stop the run. Rollback failure also stops it.
-  HawDB writers share a `TransactionRetryGate`. After a conflict,
-  each retry queues before taking its snapshot. Active
+  HawDB writers share a `TransactionRetryGate`. By default every retry queues
+  for an exclusive turn before taking its snapshot. With `--shared-write-retries N`
+  (0–19), the first N retries of each write enter as ordinary writers, which
+  lets independent retries share a WAL sync. They still wait behind protected
+  retries. Further conflicts can increase work and tail latency on hot keys.
+  Each new request resets the count. Read retries always take an exclusive
+  turn. The option leaves SQLite unchanged and requires a HawDB run.
+  When a protected retry queues, active
   writers drain and queued retries run in FIFO order, one attempt per turn.
   Ordinary attempts overlap when there is no protected retry. First attempts of
   read-only requests bypass the gate. Their retries queue like writes. Each admission has a 30-second wait budget.

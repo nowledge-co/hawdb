@@ -372,6 +372,7 @@ fn grouped_validated_runs_measure_only_post_warmup_writes() {
         reads: backend::ReadMode::Snapshot,
         adaptive: true,
         durability: backend::Durability::Strict,
+        shared_write_retries: 0,
     };
     let report = runner::compare(&m, &directory(), "compare", 1, settings).unwrap();
     assert!(report.verified, "{:?}", report.failed_runs);
@@ -394,6 +395,21 @@ fn grouped_validated_runs_measure_only_post_warmup_writes() {
     assert!(baseline.runs.iter().all(|r| r.group_commit.is_none()));
     assert_eq!(haw.validation_digest, baseline.runs[0].validation_digest);
     assert!(diff::compare(&m, &baseline, &report).is_err());
+    let shared = runner::compare(
+        &m,
+        &directory(),
+        "compare",
+        1,
+        backend::Settings {
+            shared_write_retries: 2,
+            ..settings
+        },
+    )
+    .unwrap();
+    assert!(shared.verified, "{:?}", shared.failed_runs);
+    assert_eq!(haw.validation_digest, shared.runs[0].validation_digest);
+    assert!(shared.durability.contains("2 shared write retries"));
+    assert!(diff::compare(&m, &report, &shared).is_err());
 }
 
 #[test]
@@ -504,4 +520,15 @@ fn wide_rows_survive_checkpoint_and_fresh_handles() {
         }
     }
     std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn shared_admission_always_leaves_a_protected_retry() {
+    let mut settings = backend::Settings {
+        shared_write_retries: runner::MAX_RETRIES - 1,
+        ..Default::default()
+    };
+    settings.validate().unwrap();
+    settings.shared_write_retries += 1;
+    assert!(settings.validate().is_err());
 }
