@@ -12,6 +12,8 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+#[cfg(feature = "vector-search")]
+use super::vector_reader::GraphWalk;
 use super::{
     BoundedScoreCollector, CandidateSet, SearchOutOfCoreDeltaOverlay, SearchOutOfCoreMetrics,
     SearchOutOfCoreReader,
@@ -1689,6 +1691,12 @@ impl SearchOutOfCoreReader {
         let mut diskann_scratch_memory = None;
         let mut diskann_pool_cap: Option<usize> = None;
 
+        // An unfiltered candidate set over a generation with retractions was
+        // chosen because every layer's graph can exclude them itself.
+        let hidden = (candidate_set.is_unfiltered() && !self.visibility.is_empty())
+            .then(|| self.hidden_vectors(metrics, policy.query))
+            .transpose()?;
+
         for (layer, artifact) in self.segments.iter().enumerate() {
             checkpoint_vector_task(task_context)?;
             if !Self::layer_has_vectors(artifact) {
@@ -1787,14 +1795,17 @@ impl SearchOutOfCoreReader {
                     query_embedding,
                     candidate_limit.min(projection.manifest().document_count.max(1)),
                     search_options,
-                    vector_execution_options.navigation_beam(
-                        candidate_limit.min(projection.manifest().document_count.max(1)),
-                    ),
-                    {
-                        let bound = result_distances.as_ref().and_then(NearestDistances::bound);
-                        #[cfg(test)]
-                        RESULT_BOUNDS.with_borrow_mut(|bounds| bounds.push((layer, bound)));
-                        bound
+                    GraphWalk {
+                        navigation_beam: vector_execution_options.navigation_beam(
+                            candidate_limit.min(projection.manifest().document_count.max(1)),
+                        ),
+                        result_bound: {
+                            let bound = result_distances.as_ref().and_then(NearestDistances::bound);
+                            #[cfg(test)]
+                            RESULT_BOUNDS.with_borrow_mut(|bounds| bounds.push((layer, bound)));
+                            bound
+                        },
+                        retracted: hidden.and_then(|hidden| hidden.retracted(layer)),
                     },
                     &mut diskann_scratch,
                 )
@@ -1835,11 +1846,16 @@ impl SearchOutOfCoreReader {
             metrics.rabitq_payload_bytes_read = metrics
                 .rabitq_payload_bytes_read
                 .saturating_add(projection_report.payload_bytes_read);
-            vector_document_count = vector_document_count.saturating_add(
-                allowlist
-                    .as_ref()
-                    .map_or(projection.manifest().document_count, |ids| ids.len()),
-            );
+            vector_document_count =
+                vector_document_count.saturating_add(allowlist.as_ref().map_or_else(
+                    || {
+                        projection
+                            .manifest()
+                            .document_count
+                            .saturating_sub(hidden.map_or(0, |hidden| hidden.hidden(layer)))
+                    },
+                    |ids| ids.len(),
+                ));
             generated_candidate_count =
                 generated_candidate_count.saturating_add(projection_report.candidate_count);
             candidate_scan_worker_count =
@@ -2614,8 +2630,11 @@ impl SearchOutOfCoreReader {
                         query_embedding,
                         layer_window,
                         search_options,
-                        vector_execution_options.navigation_beam(layer_window),
-                        None,
+                        GraphWalk {
+                            navigation_beam: vector_execution_options.navigation_beam(layer_window),
+                            result_bound: None,
+                            retracted: None,
+                        },
                         &mut diskann_scratch,
                     )
                     .map_err(RabitqScanError::projection)?;
@@ -3879,5 +3898,163 @@ mod tests {
 
         drop(reader);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Rows nearest the query are deleted in one generation, then searched with
+    /// a window far smaller than the graph.
+    #[test]
+    fn retracted_rows_are_dropped_from_the_window_only_while_it_can_answer() {
+        use super::super::candidate_set::CandidateSet;
+        use super::super::vector_reader::{
+            RETRACTED_EXCLUSION_SEARCHES, RETRACTED_PASS_COMPARISONS, RETRACTED_WINDOW_ANSWERS,
+        };
+        use super::{RerankPolicy, RerankScore};
+        use crate::{
+            SearchDocument, SearchEmbeddingManifest, SearchOutOfCoreGenerationBuildOptions,
+            SearchOutOfCoreGenerationWriter, SearchOutOfCoreMetrics, SearchOutOfCoreReader,
+            SearchProjectionDelta, VectorSearchExecutionOptions,
+        };
+        use hawdb_core::{VectorDistance, VectorIndexBackend};
+        use std::num::NonZeroUsize;
+
+        const ROWS: usize = 600;
+        const DIMENSION: usize = 16;
+        let embedding = |seed: usize| -> Vec<f32> {
+            let mut state = (seed as u64 + 1).wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1;
+            (0..DIMENSION)
+                .map(|_| {
+                    state ^= state << 13;
+                    state ^= state >> 7;
+                    state ^= state << 17;
+                    (state % 2001) as f32 / 1000.0 - 1.0
+                })
+                .collect()
+        };
+        let query = embedding(10_000);
+        let distance = |row: usize| {
+            VectorDistance::Cosine
+                .distance_slices_with_work(&query, &embedding(row), || Ok(()))
+                .unwrap()
+        };
+        let mut nearest: Vec<usize> = (0..ROWS).collect();
+        nearest.sort_by(|&left, &right| distance(left).total_cmp(&distance(right)));
+
+        // (rows deleted around the query, candidate count, window searched,
+        // answered by window). The last case asks for as many candidates as the
+        // window holds, so even one deleted row leaves it short.
+        for (deleted, candidates, searched, answered) in [
+            (20, 10, true, true),
+            (50, 10, true, false),
+            (1, 64, false, false),
+        ] {
+            let dir = std::env::temp_dir().join(format!(
+                "hawdb_ooc_retracted_{deleted}_{}",
+                hawdb_core::generate_uuidv7().unwrap()
+            ));
+            std::fs::create_dir_all(&dir).unwrap();
+            let mut writer = SearchOutOfCoreGenerationWriter::create(
+                &dir,
+                SearchOutOfCoreGenerationBuildOptions {
+                    embedding_manifest: Some(SearchEmbeddingManifest {
+                        model: "retraction-test".into(),
+                        version: Some("v1".into()),
+                        dimension: DIMENSION,
+                    }),
+                    vector_backend: Some(VectorIndexBackend::default()),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+            for row in 0..ROWS {
+                writer
+                    .push(SearchDocument {
+                        id: format!("doc-{row:04}"),
+                        title: String::new(),
+                        content: String::new(),
+                        embedding: Some(embedding(row)),
+                        metadata: Default::default(),
+                    })
+                    .unwrap();
+            }
+            writer.finish().unwrap();
+            let base = SearchOutOfCoreReader::open(&dir).unwrap();
+            SearchOutOfCoreGenerationWriter::prepare_delta(
+                &base,
+                SearchProjectionDelta {
+                    deletes: nearest[..deleted]
+                        .iter()
+                        .map(|row| format!("doc-{row:04}"))
+                        .collect(),
+                    source_graph_commit_epoch: Some(2),
+                    ..Default::default()
+                },
+                Default::default(),
+            )
+            .unwrap()
+            .finish()
+            .unwrap();
+            let reader = SearchOutOfCoreReader::open(&dir).unwrap();
+            assert!(reader.hidden_vectors_apply().unwrap());
+
+            RETRACTED_WINDOW_ANSWERS.with(|count| count.set(0));
+            RETRACTED_EXCLUSION_SEARCHES.with(|count| count.set(0));
+            RETRACTED_PASS_COMPARISONS.with(|passes| passes.set((0, 0)));
+            let scan = reader
+                .scan_rabitq_vector_scores(
+                    &query,
+                    &CandidateSet::All(ROWS - deleted),
+                    Some(10),
+                    VectorSearchExecutionOptions::default()
+                        .with_navigation_beam(NonZeroUsize::new(64).unwrap()),
+                    &mut SearchOutOfCoreMetrics::default(),
+                    RerankPolicy {
+                        candidate_limit: candidates,
+                        metric: VectorDistance::Cosine,
+                        score: RerankScore::NegatedDistance,
+                        query: None,
+                        overlay: None,
+                        allowed_overlay_ids: None,
+                        predicates: None,
+                        typed_predicates: None,
+                    },
+                )
+                .unwrap_or_else(|_| panic!("scan with {deleted} deleted"));
+            let taken = (
+                RETRACTED_WINDOW_ANSWERS.with(|count| count.get()),
+                RETRACTED_EXCLUSION_SEARCHES.with(|count| count.get()),
+            );
+            assert_eq!(
+                taken,
+                if answered { (1, 0) } else { (0, 1) },
+                "{deleted} deleted, {candidates} candidates"
+            );
+            let (window, walk) = RETRACTED_PASS_COMPARISONS.with(|passes| passes.get());
+            assert_eq!(
+                window > 0,
+                searched,
+                "window pass with {deleted} deleted, {candidates} candidates"
+            );
+            assert_eq!(walk > 0, !answered);
+            // A window that could not answer is still work the query did.
+            assert_eq!(
+                scan.candidate_scan_scored_document_count,
+                window + walk,
+                "reported work with {deleted} deleted, {candidates} candidates"
+            );
+            let live: Vec<String> = nearest[deleted..deleted + 10]
+                .iter()
+                .map(|row| format!("doc-{row:04}"))
+                .collect();
+            let found = scan
+                .scores
+                .iter()
+                .filter(|(id, _)| live.contains(id))
+                .count();
+            assert_eq!(scan.scores.len(), 10);
+            assert!(found >= 9, "recall {found}/10 with {deleted} deleted");
+            drop(reader);
+            drop(base);
+            std::fs::remove_dir_all(&dir).unwrap();
+        }
     }
 }

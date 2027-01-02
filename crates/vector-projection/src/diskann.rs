@@ -291,7 +291,37 @@ pub fn search_diskann_with_scratch(
     .map(|(output, _, _)| output)
 }
 
-/// Like [`search_diskann_with_scratch`], retracting graph ordinals marked `true`
+/// Graph ordinals retracted from results, as one flag or one bit per vertex.
+#[doc(hidden)]
+#[derive(Debug, Clone, Copy)]
+pub enum ExcludedOrdinals<'a> {
+    Flags(&'a [bool]),
+    /// Bit `n % 64` of `words[n / 64]` retracts ordinal `n` of `len`.
+    Bits {
+        words: &'a [u64],
+        len: usize,
+    },
+}
+
+impl ExcludedOrdinals<'_> {
+    fn len(self) -> usize {
+        match self {
+            Self::Flags(flags) => flags.len(),
+            Self::Bits { len, .. } => len,
+        }
+    }
+
+    /// Whether `ordinal`, which must be below the graph's length, is retracted.
+    #[inline]
+    pub fn contains(self, ordinal: usize) -> bool {
+        match self {
+            Self::Flags(flags) => flags[ordinal],
+            Self::Bits { words, .. } => words[ordinal / 64] & (1 << (ordinal % 64)) != 0,
+        }
+    }
+}
+
+/// Like [`search_diskann_with_scratch`], retracting graph ordinals marked
 /// in `excluded` without materializing a sorted allowlist. Retracted vertices
 /// still act as traversal bridges so graph connectivity is preserved.
 #[doc(hidden)]
@@ -299,7 +329,7 @@ pub fn search_diskann_with_scratch_and_excluded(
     graph: &impl DiskAnnRead,
     query: &[f32],
     top_k: usize,
-    excluded: &[bool],
+    excluded: ExcludedOrdinals<'_>,
     options: DiskAnnSearchOptions<'_>,
     scratch: &mut DiskAnnSearchScratch,
 ) -> Result<DiskAnnSearchOutput> {
@@ -331,7 +361,7 @@ fn search_diskann_inner(
     query: &[f32],
     top_k: usize,
     candidates: Option<CandidateSet<'_>>,
-    excluded: Option<&[bool]>,
+    excluded: Option<ExcludedOrdinals<'_>>,
     options: DiskAnnSearchOptions<'_>,
     reusable: Option<&mut DiskAnnSearchScratch>,
 ) -> Result<(DiskAnnSearchOutput, usize, bool)> {
@@ -380,9 +410,16 @@ fn search_diskann_inner(
                 "DiskANN exclusion mask length must match graph node count",
             ));
         }
-        for chunk in excluded.chunks(4096) {
-            checkpoint(options.task)?;
-            excluded_count += chunk.iter().filter(|&&flag| flag).count();
+        if let ExcludedOrdinals::Bits { words, len } = excluded
+            && words.len() != len.div_ceil(64)
+        {
+            return Err(configuration("DiskANN exclusion bitmap has the wrong size"));
+        }
+        for ordinal in 0..excluded.len() {
+            if ordinal % 4096 == 0 {
+                checkpoint(options.task)?;
+            }
+            excluded_count += usize::from(excluded.contains(ordinal));
         }
     }
     let eligible_count = graph.len().saturating_sub(excluded_count);
@@ -1804,7 +1841,7 @@ impl<'a> CandidateFilter<'a> {
 
 struct VisitPolicy<'a, F, S> {
     allowed: F,
-    excluded: Option<&'a [bool]>,
+    excluded: Option<ExcludedOrdinals<'a>>,
     score: S,
     expand_rejected: bool,
 }
@@ -1838,7 +1875,7 @@ fn admit(
         charge_query_work_after_checkpoint(options, report)?;
         let id = graph.id(ordinal)?;
         let allowed = match policy.excluded {
-            Some(excluded) => !excluded[ordinal as usize],
+            Some(excluded) => !excluded.contains(ordinal as usize),
             None => (policy.allowed)(id)?,
         };
         *slot = if allowed {
@@ -1873,7 +1910,7 @@ fn admit(
     charge_query_work_after_checkpoint(options, report)?;
     let id = graph.id(ordinal)?;
     let allowed = match policy.excluded {
-        Some(excluded) => !excluded[ordinal as usize],
+        Some(excluded) => !excluded.contains(ordinal as usize),
         None => (policy.allowed)(id)?,
     };
     let initial_state = if allowed {

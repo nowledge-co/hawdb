@@ -177,6 +177,12 @@ Serving evaluates this predicate before retaining or ranking a candidate:
 - text scoring applies it before inserting a score into the cross-segment map;
 - scalar vector scanning applies it before cosine similarity and score storage;
 - RaBitQ turns it into a segment-ordinal allowlist before approximate search.
+  An unfiltered vector index query over DiskANN layers with exact stored
+  vectors instead keeps one bitmap of hidden ordinals per layer, built once by
+  the reader generation (#3257). While most of a layer is live, its graph is
+  searched as built and hidden hits are dropped. If less than half of the search
+  window survives, or most of the layer is hidden, the exclusion traversal runs
+  instead and returns only live vertices. Hidden vertices are traversed in both.
 
 If a bounded RaBitQ allowlist cannot be constructed within the admitted query
 budget, `Preferred` mode falls back to exact scalar serving with an observable

@@ -12,7 +12,7 @@ use hawdb_executor::{
 use hawdb_vector_projection::diskann::{
     search_diskann_with_scratch, search_diskann_with_scratch_and_excluded, DiskAnnBuildConfig,
     DiskAnnIndex, DiskAnnRead, DiskAnnSearchOptions, DiskAnnSearchOutput, DiskAnnSearchReport,
-    DiskAnnSearchScratch, FileDiskAnn,
+    DiskAnnSearchScratch, ExcludedOrdinals, FileDiskAnn,
 };
 use hawdb_vector_projection::{CandidateSet, ProjectionError};
 #[cfg(test)]
@@ -117,7 +117,7 @@ impl Graph {
                 graph.as_ref(),
                 query,
                 limit,
-                excluded,
+                ExcludedOrdinals::Flags(excluded),
                 options,
                 scratch,
             ),
@@ -125,7 +125,7 @@ impl Graph {
                 graph.as_ref(),
                 query,
                 limit,
-                excluded,
+                ExcludedOrdinals::Flags(excluded),
                 options,
                 scratch,
             ),

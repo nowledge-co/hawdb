@@ -6,13 +6,24 @@
 use super::*;
 use hawdb_storage::file_io::File;
 use hawdb_vector_projection::diskann::{
-    search_diskann_with_scratch, DiskAnnArtifactIdentity, DiskAnnDistanceScratch,
-    DiskAnnRaBitQView, DiskAnnRead, DiskAnnScalarType, DiskAnnSearchOptions, DiskAnnSearchScratch,
-    FileDiskAnn,
+    search_diskann_with_scratch, search_diskann_with_scratch_and_excluded, DiskAnnArtifactIdentity,
+    DiskAnnDistanceScratch, DiskAnnRaBitQView, DiskAnnRead, DiskAnnScalarType,
+    DiskAnnSearchOptions, DiskAnnSearchOutput, DiskAnnSearchScratch, FileDiskAnn,
 };
 use hawdb_vector_projection::{
     ProjectionError, ProjectionHit, ProjectionIdentity, ProjectionSearchReport,
 };
+
+#[cfg(test)]
+thread_local! {
+    pub(in crate::out_of_core) static RETRACTED_WINDOW_ANSWERS: std::cell::Cell<usize> =
+        const { std::cell::Cell::new(0) };
+    pub(in crate::out_of_core) static RETRACTED_EXCLUSION_SEARCHES: std::cell::Cell<usize> =
+        const { std::cell::Cell::new(0) };
+    /// Distance comparisons of each pass: the window, then the exclusion walk.
+    pub(in crate::out_of_core) static RETRACTED_PASS_COMPARISONS: std::cell::Cell<(usize, usize)> =
+        const { std::cell::Cell::new((0, 0)) };
+}
 
 #[derive(Debug)]
 pub(in crate::out_of_core) struct GraphProjection<R> {
@@ -67,6 +78,101 @@ impl<R> GraphProjection<R> {
                 })
                 .transpose()?,
         })
+    }
+
+    /// Float16 graphs take paths that filter by allowlist only, and the
+    /// exclusion bitmap is indexed by vertex, so vertex `n` must be vector `n`.
+    pub(super) fn supports_exclusion(&self) -> hawdb_vector_projection::Result<bool> {
+        if self.is_float16() || !self.graph.ids_are_sorted() {
+            return Ok(false);
+        }
+        let Some(last) = self.graph.len().checked_sub(1) else {
+            return Ok(true);
+        };
+        // Sorted unique IDs from 0 to `len - 1` are exactly the vertex numbers.
+        Ok(self.graph.id(0)? == 0 && self.graph.id(last as u32)? == last as u64)
+    }
+
+    /// The nearest live vertices. While most vertices are live, the graph is
+    /// searched as it was built and retracted hits are dropped from the beam.
+    /// The exclusion traversal instead expands every retracted vertex it meets
+    /// whatever its distance, which reaches the whole graph once they connect,
+    /// so it is kept for the cases the beam cannot answer.
+    fn search_retracted(
+        &self,
+        query: &[f32],
+        top_k: usize,
+        retracted: Retracted<'_>,
+        options: DiskAnnSearchOptions<'_>,
+        scratch: &mut DiskAnnSearchScratch,
+    ) -> hawdb_vector_projection::Result<DiskAnnSearchOutput> {
+        let len = self.graph.len();
+        let live = len.saturating_sub(retracted.count);
+        let window = options.beam_width.min(len);
+        // Survivors that are a small remainder come from the edge of the
+        // window, which the search explores least: a cluster deleted around
+        // the query would lose recall without running short.
+        let enough = top_k.max(window / 2).min(live);
+        // Do not search the window when even evenly spread retractions would
+        // leave it short, as with a candidate count near the window.
+        let expected = (window as u128 * live as u128 / len.max(1) as u128) as usize;
+        let mut spent = None;
+        if live >= retracted.count && expected >= enough {
+            let mut output = search_diskann_with_scratch(
+                &self.graph,
+                query,
+                window,
+                None,
+                DiskAnnSearchOptions {
+                    // A distance bound from earlier layers ends a search early
+                    // only while nearly every vertex can still be a result.
+                    result_bound: options.result_bound.filter(|_| retracted.count <= len / 10),
+                    ..options
+                },
+                scratch,
+            )?;
+            #[cfg(test)]
+            RETRACTED_PASS_COMPARISONS.with(|passes| {
+                let (window, walk) = passes.get();
+                passes.set((window + output.report.distance_comparisons, walk));
+            });
+            output
+                .hits
+                .retain(|hit| !retracted.ordinals.contains(hit.id as usize));
+            if output.hits.len() >= enough {
+                output.hits.truncate(top_k);
+                #[cfg(test)]
+                RETRACTED_WINDOW_ANSWERS.with(|count| count.set(count.get() + 1));
+                return Ok(output);
+            }
+            spent = Some(output.report);
+        }
+        #[cfg(test)]
+        RETRACTED_EXCLUSION_SEARCHES.with(|count| count.set(count.get() + 1));
+        let mut output = search_diskann_with_scratch_and_excluded(
+            &self.graph,
+            query,
+            top_k,
+            retracted.ordinals,
+            options,
+            scratch,
+        )?;
+        #[cfg(test)]
+        RETRACTED_PASS_COMPARISONS.with(|passes| {
+            let (window, walk) = passes.get();
+            passes.set((window, walk + output.report.distance_comparisons));
+        });
+        if let Some(spent) = spent {
+            // The window that could not answer was still read and scored.
+            let report = &mut output.report;
+            report.neighbor_reads += spent.neighbor_reads;
+            report.visited_nodes += spent.visited_nodes;
+            report.distance_comparisons += spent.distance_comparisons;
+            report.expanded_nodes += spent.expanded_nodes;
+            report.predicate_checks += spent.predicate_checks;
+            report.id_lookup_steps += spent.id_lookup_steps;
+        }
+        Ok(output)
     }
 
     pub(super) fn is_float16(&self) -> bool {
@@ -164,10 +270,14 @@ impl<R> GraphProjection<R> {
         query: &[f32],
         top_k: usize,
         options: ProjectionSearchOptions<'_>,
-        navigation_beam: usize,
-        result_bound: Option<f64>,
+        walk: GraphWalk<'_>,
         search_scratch: &mut DiskAnnSearchScratch,
     ) -> hawdb_vector_projection::Result<ProjectionSearchOutput> {
+        let GraphWalk {
+            navigation_beam,
+            result_bound,
+            retracted,
+        } = walk;
         // Validate explicit ISA requests, but report the shared Float64 distance
         // kernel actually used by graph traversal rather than a RaBitQ scanner.
         hawdb_vector_projection::select_scan_kernel(options.kernel)?;
@@ -360,20 +470,26 @@ impl<R> GraphProjection<R> {
                 },
             });
         }
-        let output = search_diskann_with_scratch(
-            &self.graph,
-            query,
-            top_k,
-            options.candidates,
-            DiskAnnSearchOptions {
-                beam_width: top_k.max(navigation_beam),
-                max_working_bytes,
-                task: options.task_context,
-                result_bound,
-                ..Default::default()
-            },
-            search_scratch,
-        )?;
+        let search_options = DiskAnnSearchOptions {
+            beam_width: top_k.max(navigation_beam),
+            max_working_bytes,
+            task: options.task_context,
+            result_bound,
+            ..Default::default()
+        };
+        let output = match retracted {
+            Some(retracted) => {
+                self.search_retracted(query, top_k, retracted, search_options, search_scratch)?
+            }
+            None => search_diskann_with_scratch(
+                &self.graph,
+                query,
+                top_k,
+                options.candidates,
+                search_options,
+                search_scratch,
+            )?,
+        };
         let report = output.report;
         let payload_bytes_read = (report.visited_nodes as u64)
             .saturating_mul(8)

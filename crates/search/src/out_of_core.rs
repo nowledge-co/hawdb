@@ -375,6 +375,8 @@ pub(crate) fn open_stationary_candidate(
 }
 pub(crate) mod artifact_key;
 mod epoch_advance;
+#[cfg(feature = "vector-search")]
+mod hidden_vectors;
 pub(crate) mod manifest_limit;
 pub(crate) mod recovery;
 pub use epoch_advance::SearchProjectionEpochAdvanceReport;
@@ -700,6 +702,9 @@ pub struct SearchOutOfCoreReader {
     manifest: SearchOutOfCoreManifestBody,
     segments: Vec<SearchOutOfCoreSegmentReader>,
     visibility: mutation_run::MutationVisibility,
+    /// Bitmaps derived from `visibility`; reset whenever it is replaced.
+    #[cfg(feature = "vector-search")]
+    hidden_vectors: std::sync::OnceLock<hidden_vectors::HiddenVectors>,
     lexical_source_policy: SearchLexicalSourcePolicy,
     lexical_term_policy: SearchLexicalTermPolicy,
     runtime_capabilities: RuntimeCapabilities,
@@ -3308,6 +3313,10 @@ impl SearchOutOfCoreReader {
             self.manifest = closure.manifest;
             self.segments = closure.segments;
             self.visibility = closure.visibility;
+            #[cfg(feature = "vector-search")]
+            {
+                self.hidden_vectors = Default::default();
+            }
             self.posting_cache = crate::lexical_projection::SharedPostingBlockCache::new(
                 posting_cache_bytes(&self.config),
             );
@@ -3330,6 +3339,8 @@ impl SearchOutOfCoreReader {
                 manifest: closure.manifest,
                 segments: closure.segments,
                 visibility: closure.visibility,
+                #[cfg(feature = "vector-search")]
+                hidden_vectors: Default::default(),
                 lexical_source_policy: reader.lexical_source_policy,
                 lexical_term_policy: reader.lexical_term_policy,
                 runtime_capabilities: reader.runtime_capabilities,
@@ -6302,6 +6313,8 @@ struct LoadedArtifactClosure {
     visibility: mutation_run::MutationVisibility,
     refresh: SearchOutOfCoreRefreshReport,
     collections_memory: Option<crate::build_memory::read::ReaderMemory>,
+    /// Funds the hidden-vector bitmaps a query may build later.
+    hidden_memory: Option<crate::build_memory::read::ReaderMemory>,
 }
 
 struct ClosureLoadContext<'a, 'execution> {
@@ -7010,12 +7023,22 @@ fn load_artifact_closure_with_context(
         }
     }
     checkpoint()?;
+    #[cfg(feature = "vector-search")]
+    let hidden_memory = admission
+        .filter(|_| !mutation_runs.is_empty())
+        .map(|admission| {
+            admission.retained(hidden_vectors::HiddenVectors::retained_bytes(&segments)?)
+        })
+        .transpose()?;
+    #[cfg(not(feature = "vector-search"))]
+    let hidden_memory = None;
     Ok(LoadedArtifactClosure {
         manifest,
         segments,
         visibility: mutation_run::MutationVisibility::from_validated_runs(mutation_runs),
         refresh,
         collections_memory,
+        hidden_memory,
     })
 }
 

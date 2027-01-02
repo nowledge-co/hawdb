@@ -334,8 +334,11 @@ fn assert_admitted_segment_lifetime(with_vectors: bool) {
                 &[1.0; 8],
                 1,
                 hawdb_vector_projection::ProjectionSearchOptions::new().with_task_context(&task),
-                1024,
-                None,
+                crate::out_of_core::vector_reader::GraphWalk {
+                    navigation_beam: 1024,
+                    result_bound: None,
+                    retracted: None,
+                },
                 &mut scratch,
             )
             .unwrap();

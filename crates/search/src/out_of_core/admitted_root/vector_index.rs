@@ -165,7 +165,12 @@ impl OpenedRoot {
             crate::out_of_core::vector_serving::VectorScoreScan::default()
         } else {
             // Scratch precedes the one I/O wave so cleanup can obtain fresh I/O.
-            let stage = if self.reader.visibility.is_empty() && request.eligible.is_none() {
+            // Without a filter, retractions are excluded inside each graph.
+            let exclude_in_graph =
+                request.eligible.is_none() && self.reader.hidden_vectors_apply()?;
+            let stage = if exclude_in_graph
+                || (self.reader.visibility.is_empty() && request.eligible.is_none())
+            {
                 None
             } else {
                 let disk_bytes = self
@@ -199,19 +204,25 @@ impl OpenedRoot {
                 ..preflight
             };
             let mut predicates = query_memory::Predicates::new(&Default::default(), Some(query))?;
-            let candidates = self.reader.build_candidate_set(
-                crate::out_of_core::candidate_set::CandidateFilter {
-                    predicates: &predicates.predicates,
-                    typed_predicates: None,
-                    eligible: request.eligible,
-                    overlay: None,
-                },
-                &mut predicates.report,
-                &mut metrics,
-                Some(query),
-                scratch.as_deref(),
-                output,
-            )?;
+            let candidates = if exclude_in_graph {
+                crate::out_of_core::candidate_set::CandidateSet::All(
+                    self.reader.effective_document_count(None),
+                )
+            } else {
+                self.reader.build_candidate_set(
+                    crate::out_of_core::candidate_set::CandidateFilter {
+                        predicates: &predicates.predicates,
+                        typed_predicates: None,
+                        eligible: request.eligible,
+                        overlay: None,
+                    },
+                    &mut predicates.report,
+                    &mut metrics,
+                    Some(query),
+                    scratch.as_deref(),
+                    output,
+                )?
+            };
             self.reader.scan_index_distances(
                 request,
                 &candidates,

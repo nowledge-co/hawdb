@@ -11,6 +11,7 @@ mod diskann;
 mod eligibility;
 mod generation_limit;
 mod incremental;
+mod retractions;
 
 struct Fixture(PathBuf);
 impl Fixture {
