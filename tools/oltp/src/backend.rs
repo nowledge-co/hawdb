@@ -74,6 +74,9 @@ pub trait Session: Send {
     fn retry_gate(&self) -> Option<Arc<TransactionRetryGate>> {
         None
     }
+    fn shared_write_retries(&self) -> usize {
+        0
+    }
     fn begin(&mut self, read_only: bool) -> Result<()>;
     fn query(&mut self, sql: &str, params: &[Cell]) -> Result<Rows>;
     fn commit(&mut self) -> Result<()>;
@@ -108,9 +111,15 @@ pub struct Settings {
     pub validated: bool,
     pub adaptive: bool,
     pub durability: Durability,
+    pub shared_write_retries: usize,
 }
 impl Settings {
     pub fn validate(self) -> Result<()> {
+        if self.shared_write_retries >= crate::runner::MAX_RETRIES {
+            return Err(Error::fatal(
+                "shared write retries must leave at least one protected retry",
+            ));
+        }
         if self.adaptive && self.durability == Durability::Buffered {
             return Err(Error::fatal(
                 "adaptive group commit requires strict durability",
@@ -239,6 +248,9 @@ struct Hawdb {
 impl Session for Hawdb {
     fn retry_gate(&self) -> Option<Arc<TransactionRetryGate>> {
         Some(Arc::clone(&self.gate))
+    }
+    fn shared_write_retries(&self) -> usize {
+        self.settings.shared_write_retries
     }
     fn begin(&mut self, read_only: bool) -> Result<()> {
         if self.tx.is_some() || self.read.is_some() {
