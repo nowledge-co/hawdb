@@ -2339,9 +2339,15 @@ fn search_diskann_with_scratch_and_excluded_matches_domain_and_handles_bounds() 
         .filter(|&id| !excluded[id as usize])
         .collect();
     let mut scratch = DiskAnnSearchScratch::default();
-    let via_excluded =
-        search_diskann_with_scratch_and_excluded(&index, &query, 8, &excluded, opts, &mut scratch)
-            .unwrap();
+    let via_excluded = search_diskann_with_scratch_and_excluded(
+        &index,
+        &query,
+        8,
+        ExcludedOrdinals::Flags(&excluded),
+        opts,
+        &mut scratch,
+    )
+    .unwrap();
     assert_eq!(via_excluded.hits.len(), 8);
     assert!(via_excluded
         .hits
@@ -2379,7 +2385,7 @@ fn search_diskann_with_scratch_and_excluded_matches_domain_and_handles_bounds() 
         &index,
         &query,
         8,
-        &excluded,
+        ExcludedOrdinals::Flags(&excluded),
         exact_opts,
         &mut scratch,
     )
@@ -2395,7 +2401,7 @@ fn search_diskann_with_scratch_and_excluded_matches_domain_and_handles_bounds() 
         &index,
         &query,
         8,
-        &all_excluded,
+        ExcludedOrdinals::Flags(&all_excluded),
         opts,
         &mut scratch,
     )
@@ -2408,7 +2414,7 @@ fn search_diskann_with_scratch_and_excluded_matches_domain_and_handles_bounds() 
         &index,
         &query,
         8,
-        &short,
+        ExcludedOrdinals::Flags(&short),
         opts,
         &mut scratch
     )
@@ -2421,7 +2427,7 @@ fn search_diskann_with_scratch_and_excluded_matches_domain_and_handles_bounds() 
             ids: &allowed,
             exact: true
         }),
-        Some(&excluded),
+        Some(ExcludedOrdinals::Flags(&excluded)),
         opts,
         Some(&mut scratch),
     )
@@ -2439,7 +2445,7 @@ fn search_diskann_with_scratch_and_excluded_matches_domain_and_handles_bounds() 
         &index,
         &query,
         8,
-        &excluded,
+        ExcludedOrdinals::Flags(&excluded),
         cancel_opts,
         &mut scratch,
     )

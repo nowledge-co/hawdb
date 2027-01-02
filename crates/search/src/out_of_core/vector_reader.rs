@@ -112,9 +112,35 @@ pub(super) fn projection_score(metric: hawdb_core::VectorDistance, distance: f64
     }
 }
 
+/// The ordinals of one layer that later runs updated or deleted.
+#[derive(Clone, Copy)]
+pub(super) struct Retracted<'a> {
+    pub(super) ordinals: hawdb_vector_projection::diskann::ExcludedOrdinals<'a>,
+    pub(super) count: usize,
+}
+
+/// How one DiskANN layer is traversed.
+#[derive(Clone, Copy)]
+pub(super) struct GraphWalk<'a> {
+    pub(super) navigation_beam: usize,
+    /// Raw distance of the worst result kept from earlier layers.
+    pub(super) result_bound: Option<f64>,
+    /// Ordinals to leave out; needs [`Projection::supports_exclusion`].
+    pub(super) retracted: Option<Retracted<'a>>,
+}
+
 impl Projection {
     pub(super) fn is_diskann(&self) -> bool {
         matches!(self, Self::DiskAnn(_) | Self::AdmittedDiskAnn(_))
+    }
+
+    /// Whether graph vertices can be retracted by their vector ordinal.
+    pub(super) fn supports_exclusion(&self) -> hawdb_vector_projection::Result<bool> {
+        match self {
+            Self::DiskAnn(value) => value.supports_exclusion(),
+            Self::AdmittedDiskAnn(value) => value.supports_exclusion(),
+            Self::Ordinary(_) | Self::Admitted(_) => Ok(false),
+        }
     }
 
     pub(super) fn is_diskann_float16(&self) -> bool {
@@ -321,37 +347,29 @@ impl Projection {
             _ => true,
         }
     }
-    /// `navigation_beam` is the DiskANN traversal beam; RaBitQ layers
-    /// ignore it. `result_bound` is the raw distance of the worst result kept
-    /// from earlier layers; only DiskANN layers use it.
+    /// RaBitQ layers ignore `walk`, which must then exclude nothing.
     pub(super) fn search(
         &self,
         query: &[f32],
         top_k: usize,
         options: ProjectionSearchOptions<'_>,
-        navigation_beam: usize,
-        result_bound: Option<f64>,
+        walk: GraphWalk<'_>,
         diskann_scratch: &mut hawdb_vector_projection::diskann::DiskAnnSearchScratch,
     ) -> hawdb_vector_projection::Result<ProjectionSearchOutput> {
+        if walk.retracted.is_some() && !self.is_diskann() {
+            return Err(
+                hawdb_vector_projection::ProjectionError::InvalidConfiguration(
+                    "only DiskANN layers can exclude ordinals".into(),
+                ),
+            );
+        }
         match self {
             Self::Ordinary(value) => value.search(query, top_k, options),
             Self::Admitted(value) => value.search(query, top_k, options),
-            Self::DiskAnn(value) => value.search(
-                query,
-                top_k,
-                options,
-                navigation_beam,
-                result_bound,
-                diskann_scratch,
-            ),
-            Self::AdmittedDiskAnn(value) => value.search(
-                query,
-                top_k,
-                options,
-                navigation_beam,
-                result_bound,
-                diskann_scratch,
-            ),
+            Self::DiskAnn(value) => value.search(query, top_k, options, walk, diskann_scratch),
+            Self::AdmittedDiskAnn(value) => {
+                value.search(query, top_k, options, walk, diskann_scratch)
+            }
         }
     }
 }

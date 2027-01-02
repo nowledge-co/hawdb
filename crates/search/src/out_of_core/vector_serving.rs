@@ -12,6 +12,8 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+#[cfg(feature = "vector-search")]
+use super::vector_reader::GraphWalk;
 use super::{
     BoundedScoreCollector, CandidateSet, SearchOutOfCoreDeltaOverlay, SearchOutOfCoreMetrics,
     SearchOutOfCoreReader,
@@ -1689,6 +1691,12 @@ impl SearchOutOfCoreReader {
         let mut diskann_scratch_memory = None;
         let mut diskann_pool_cap: Option<usize> = None;
 
+        // An unfiltered candidate set over a generation with retractions was
+        // chosen because every layer's graph can exclude them itself.
+        let hidden = (candidate_set.is_unfiltered() && !self.visibility.is_empty())
+            .then(|| self.hidden_vectors(metrics, policy.query))
+            .transpose()?;
+
         for (layer, artifact) in self.segments.iter().enumerate() {
             checkpoint_vector_task(task_context)?;
             if !Self::layer_has_vectors(artifact) {
@@ -1787,14 +1795,17 @@ impl SearchOutOfCoreReader {
                     query_embedding,
                     candidate_limit.min(projection.manifest().document_count.max(1)),
                     search_options,
-                    vector_execution_options.navigation_beam(
-                        candidate_limit.min(projection.manifest().document_count.max(1)),
-                    ),
-                    {
-                        let bound = result_distances.as_ref().and_then(NearestDistances::bound);
-                        #[cfg(test)]
-                        RESULT_BOUNDS.with_borrow_mut(|bounds| bounds.push((layer, bound)));
-                        bound
+                    GraphWalk {
+                        navigation_beam: vector_execution_options.navigation_beam(
+                            candidate_limit.min(projection.manifest().document_count.max(1)),
+                        ),
+                        result_bound: {
+                            let bound = result_distances.as_ref().and_then(NearestDistances::bound);
+                            #[cfg(test)]
+                            RESULT_BOUNDS.with_borrow_mut(|bounds| bounds.push((layer, bound)));
+                            bound
+                        },
+                        retracted: hidden.and_then(|hidden| hidden.retracted(layer)),
                     },
                     &mut diskann_scratch,
                 )
@@ -1835,11 +1846,16 @@ impl SearchOutOfCoreReader {
             metrics.rabitq_payload_bytes_read = metrics
                 .rabitq_payload_bytes_read
                 .saturating_add(projection_report.payload_bytes_read);
-            vector_document_count = vector_document_count.saturating_add(
-                allowlist
-                    .as_ref()
-                    .map_or(projection.manifest().document_count, |ids| ids.len()),
-            );
+            vector_document_count =
+                vector_document_count.saturating_add(allowlist.as_ref().map_or_else(
+                    || {
+                        projection
+                            .manifest()
+                            .document_count
+                            .saturating_sub(hidden.map_or(0, |hidden| hidden.hidden(layer)))
+                    },
+                    |ids| ids.len(),
+                ));
             generated_candidate_count =
                 generated_candidate_count.saturating_add(projection_report.candidate_count);
             candidate_scan_worker_count =
@@ -2614,8 +2630,11 @@ impl SearchOutOfCoreReader {
                         query_embedding,
                         layer_window,
                         search_options,
-                        vector_execution_options.navigation_beam(layer_window),
-                        None,
+                        GraphWalk {
+                            navigation_beam: vector_execution_options.navigation_beam(layer_window),
+                            result_bound: None,
+                            retracted: None,
+                        },
                         &mut diskann_scratch,
                     )
                     .map_err(RabitqScanError::projection)?;

@@ -115,7 +115,7 @@ pub(super) fn complete(
     query: &hawdb_core::vector::PreparedVectorQuery<'_>,
     top_k: usize,
     filter: Option<(CandidateSet<'_>, bool)>,
-    excluded: Option<&[bool]>,
+    excluded: Option<super::ExcludedOrdinals<'_>>,
     scratch: &mut Scratch,
     distance_scratch: &mut DiskAnnDistanceScratch,
     options: DiskAnnSearchOptions<'_>,
@@ -166,7 +166,7 @@ pub(super) fn complete(
     } else {
         for ordinal in 0..graph.len() as u32 {
             if scratch.seen.state(ordinal) == 0
-                && excluded.is_none_or(|mask| !mask[ordinal as usize])
+                && excluded.is_none_or(|mask| !mask.contains(ordinal as usize))
             {
                 evaluate(ordinal, report)?;
             }

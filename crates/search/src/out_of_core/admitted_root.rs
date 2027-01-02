@@ -62,6 +62,7 @@ pub(super) struct OpenedRoot {
     _root_memory: Option<ReaderMemory>,
     _manifest_memory: Option<ReaderMemory>,
     _collections_memory: Option<ReaderMemory>,
+    _hidden_memory: Option<ReaderMemory>,
 }
 impl OpenedRoot {
     pub(super) fn admitted_descriptor_bytes(&self) -> u64 {
@@ -509,6 +510,8 @@ pub(super) fn open(context: OpenContext<'_, '_>) -> Result<OpenedRoot> {
             manifest: closure.manifest,
             segments: closure.segments,
             visibility: closure.visibility,
+            #[cfg(feature = "vector-search")]
+            hidden_vectors: Default::default(),
             lexical_source_policy,
             lexical_term_policy,
             runtime_capabilities: crate::compiled_runtime_capabilities(),
@@ -526,6 +529,7 @@ pub(super) fn open(context: OpenContext<'_, '_>) -> Result<OpenedRoot> {
         _root_memory: root_memory,
         _manifest_memory: manifest_memory,
         _collections_memory: closure.collections_memory,
+        _hidden_memory: closure.hidden_memory,
     })
 }
 
