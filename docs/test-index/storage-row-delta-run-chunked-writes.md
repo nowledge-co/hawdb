@@ -28,3 +28,9 @@ write sequence and publishes byte-identical run bytes. Making the chunk flush
 ignore its write error fails this test. Power
 loss and fault-injection cases keep their existing owners in the same lane. No
 new lane, profile or timeout.
+
+The same 5,000-entry golden covers both ordinary bulk suffix moves and
+controlled, cancellable shifts during insertion. Replay the wider family with
+`cargo test --locked -p hawdb-storage --lib relational::row_page::delta`
+to include reverse-order insertion, snapshot preservation, memory denial
+and cancellation during a partially completed shift.
