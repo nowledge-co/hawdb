@@ -368,7 +368,7 @@ fn grouped_validated_runs_measure_only_post_warmup_writes() {
     };
     m.freeze().unwrap();
     let settings = backend::Settings {
-        validated: true,
+        mode: backend::HawdbMode::Validated,
         reads: backend::ReadMode::Snapshot,
         adaptive: true,
         durability: backend::Durability::Strict,
@@ -393,6 +393,24 @@ fn grouped_validated_runs_measure_only_post_warmup_writes() {
     assert!(baseline.verified);
     assert!(baseline.runs.iter().all(|r| r.group_commit.is_none()));
     assert_eq!(haw.validation_digest, baseline.runs[0].validation_digest);
+    assert!(baseline.durability.contains("serializable optimistic"));
+    let pinned = runner::compare(
+        &m,
+        &directory(),
+        "compare",
+        1,
+        backend::Settings {
+            mode: backend::HawdbMode::Pessimistic,
+            ..settings
+        },
+    )
+    .unwrap();
+    assert!(pinned.verified, "{:?}", pinned.failed_runs);
+    assert!(pinned
+        .durability
+        .contains("serializable pessimistic pinned snapshot"));
+    assert_eq!(pinned.runs[0].validation_digest, haw.validation_digest);
+    assert!(diff::compare(&m, &report, &pinned).is_err());
     assert!(diff::compare(&m, &baseline, &report).is_err());
 }
 

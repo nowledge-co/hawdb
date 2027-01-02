@@ -103,9 +103,17 @@ pub enum ReadMode {
 }
 
 #[derive(Clone, Copy, Default)]
+pub enum HawdbMode {
+    #[default]
+    Optimistic,
+    Pessimistic,
+    Validated,
+}
+
+#[derive(Clone, Copy, Default)]
 pub struct Settings {
     pub reads: ReadMode,
-    pub validated: bool,
+    pub mode: HawdbMode,
     pub adaptive: bool,
     pub durability: Durability,
 }
@@ -131,10 +139,10 @@ impl Settings {
         } else {
             ""
         };
-        let mode = if self.validated {
-            "pessimistic validated current read"
-        } else {
-            "optimistic"
+        let mode = match self.mode {
+            HawdbMode::Optimistic => "optimistic",
+            HawdbMode::Pessimistic => "pessimistic pinned snapshot",
+            HawdbMode::Validated => "pessimistic validated current read",
         };
         let reads = match self.reads {
             ReadMode::Transaction => "transaction",
@@ -249,16 +257,18 @@ impl Session for Hawdb {
             self.read = Some(self.db.begin_read_transaction()?);
             return Ok(());
         }
-        self.tx = Some(if self.settings.validated {
-            self.db.begin_transaction_with_validated_current_read(
-                ConcurrentTransactionOptions::default()
-                    .with_isolation(TransactionIsolation::Serializable),
-            )?
-        } else {
-            self.db.begin_transaction(
-                ConcurrentTransactionOptions::optimistic()
-                    .with_isolation(TransactionIsolation::Serializable),
-            )?
+        let options = match self.settings.mode {
+            HawdbMode::Optimistic => ConcurrentTransactionOptions::optimistic(),
+            HawdbMode::Pessimistic | HawdbMode::Validated => {
+                ConcurrentTransactionOptions::pessimistic(hawdb::DEFAULT_PESSIMISTIC_LOCK_TIMEOUT)
+            }
+        }
+        .with_isolation(TransactionIsolation::Serializable);
+        self.tx = Some(match self.settings.mode {
+            HawdbMode::Validated => self
+                .db
+                .begin_transaction_with_validated_current_read(options)?,
+            HawdbMode::Pessimistic | HawdbMode::Optimistic => self.db.begin_transaction(options)?,
         });
         Ok(())
     }
