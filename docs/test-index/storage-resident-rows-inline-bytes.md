@@ -28,3 +28,8 @@ No lane, profile, public API, WAL, or checkpoint format changes.
 Ordered append coverage checks that full tails remain shared at count and
 byte boundaries. Subsequent updates, middle insertions, removals and checkpoint
 materialization must preserve key order, old snapshots and exact byte totals.
+
+The live directory groups up to 32 subpages per copy-on-write bucket.
+The same lane checks bucket and page sharing after a snapshot update,
+whole-bucket removal, reverse insertion and bidirectional ranges across
+bucket splits, including empty ranges and checkpoint conversion.
