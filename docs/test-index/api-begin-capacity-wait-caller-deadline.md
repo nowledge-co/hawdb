@@ -13,9 +13,13 @@ caller with a 3 s admission wait.
 
 Every case holds the capacity fence on a real durable database (owner
 suspended, phase `Preparing`, debt at the capacity boundary) under a frozen
-policy clock, so no engine limit expires by itself; a helper thread reports
+policy clock, so no engine limit expires by itself; in deadline tests a helper thread reports
 drain progress every 50 ms, each renewing the capacity wait.
 
+- `first_embedded_sql_read_after_reopen_avoids_writer_capacity` holds the
+  fence without progress and sets the test wait limit to zero. A direct
+  embedded SELECT sees the latest committed row before and after a refused
+  transaction begin. Only the begin increments the fence wait counter.
 - `begin_fenced_at_checkpoint_capacity_returns_busy_at_the_admission_wait`:
   `begin_transaction_with_context` and
   `begin_transaction_with_isolation_and_context` under

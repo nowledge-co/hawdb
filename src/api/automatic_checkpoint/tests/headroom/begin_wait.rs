@@ -467,3 +467,47 @@ fn autocommit_writes_fenced_at_checkpoint_capacity_return_busy_at_the_admission_
     }
     drop(suspension);
 }
+
+/// Bun's db.querySQL goes through the concurrent embedded handle. A single
+/// SELECT needs a snapshot, not capacity for a future mutation.
+#[test]
+fn first_embedded_sql_read_after_reopen_avoids_writer_capacity() {
+    let fixture = Fixture::new();
+    let sql = "SELECT seq FROM events ORDER BY seq DESC LIMIT 1";
+    {
+        let mut db = Database::open(&fixture.0).unwrap();
+        db.query_sql("CREATE TABLE events (seq BIGINT PRIMARY KEY)")
+            .unwrap();
+        db.checkpoint().unwrap();
+        db.query_sql("INSERT INTO events (seq) VALUES (1), (3), (2)")
+            .unwrap();
+    }
+
+    let mut embedded = crate::HawDBEmbedded::open(&fixture.0).unwrap();
+    let db = embedded.database_mut();
+    let control = db.runtime.checkpoint_control_for_test();
+    let suspension = db.runtime.suspend_automatic_checkpoint().unwrap().unwrap();
+    let mut debt = live_debt(db);
+    debt.max_delta_bytes = Some(16 * 1024);
+    let fence = HeldFence::hold_on(control.clone(), debt, false);
+    control.lock().unwrap().capacity_wait_total_for_test = Some(Duration::ZERO);
+    let waits = fence.report().capacity_fence_waits;
+    let engine = crate::HawDBConcurrentEmbedded::new(embedded);
+    assert_eq!(fence.report().capacity_fence_waits, waits);
+    let read = || {
+        let result = engine
+            .query_sql_request_admitted(crate::SqlQueryRequest::new(sql))
+            .unwrap();
+        assert_eq!(result.rows.len(), 1);
+        assert_eq!(result.rows[0]["seq"], crate::Value::Int(3));
+    };
+    read();
+    assert_eq!(fence.report().capacity_fence_waits, waits);
+    assert_capacity_busy(&engine.with_embedded_mut(|db| db.begin_transaction()));
+    assert_eq!(fence.report().capacity_fence_waits, waits + 1);
+    read();
+    assert_eq!(fence.report().capacity_fence_waits, waits + 1);
+    control.lock().unwrap().capacity_wait_total_for_test = None;
+    drop(fence);
+    drop(suspension);
+}
