@@ -713,7 +713,7 @@ fn epoch_zero_rejects_a_non_empty_overflow_root_before_artifact_creation() {
     assert!(!directory.exists());
 }
 
-fn encoded_input(
+pub(super) fn encoded_input(
     scalar_type: RelationalScalarType,
     raw: &[u8],
 ) -> (RelationalOverflowExtentInput, RelationalOverflowRef) {
@@ -747,7 +747,7 @@ fn flip_byte(path: &std::path::Path, offset: u64) {
     file.sync_all().unwrap();
 }
 
-fn unique_test_dir(name: &str) -> PathBuf {
+pub(super) fn unique_test_dir(name: &str) -> PathBuf {
     let sequence = TEST_SEQUENCE.fetch_add(1, Ordering::Relaxed);
     std::env::temp_dir().join(format!(
         "hawdb-relational-overflow-{name}-{}-{sequence}",
@@ -900,6 +900,14 @@ fn read_scratch_preserves_admission_and_is_scoped_to_the_reader() {
         assert_eq!(value, RelationalValue::Text(expected.repeat(8192)));
     }
     assert_eq!(budget.decompressed_bytes, 3 * 8192);
+    let mut forged = first;
+    forged.uncompressed_bytes -= 1;
+    let before = budget;
+    assert!(matches!(
+        reader.hydrate_for_read(&forged, &mut budget, &task, &mut scratch),
+        Err(RelationalOverflowPublicationError::Corrupt(_))
+    ));
+    assert_eq!(budget, before);
     let mut limited = RelationalHydrationBudget {
         max_decompressed_bytes: 8191,
         ..Default::default()
@@ -916,6 +924,9 @@ fn read_scratch_preserves_admission_and_is_scoped_to_the_reader() {
         .unwrap();
     assert!(reader
         .hydrate_for_read(&second, &mut budget, &task, &mut scratch)
+        .is_ok());
+    assert!(reader
+        .hydrate_for_read(&first, &mut budget, &task, &mut scratch)
         .is_ok());
     assert!(other
         .hydrate_for_read(&second, &mut budget, &task, &mut scratch)
