@@ -3905,7 +3905,9 @@ mod tests {
     #[test]
     fn retracted_rows_are_dropped_from_the_window_only_while_it_can_answer() {
         use super::super::candidate_set::CandidateSet;
-        use super::super::vector_reader::{RETRACTED_EXCLUSION_SEARCHES, RETRACTED_WINDOW_ANSWERS};
+        use super::super::vector_reader::{
+            RETRACTED_EXCLUSION_SEARCHES, RETRACTED_PASS_COMPARISONS, RETRACTED_WINDOW_ANSWERS,
+        };
         use super::{RerankPolicy, RerankScore};
         use crate::{
             SearchDocument, SearchEmbeddingManifest, SearchOutOfCoreGenerationBuildOptions,
@@ -3937,8 +3939,14 @@ mod tests {
         let mut nearest: Vec<usize> = (0..ROWS).collect();
         nearest.sort_by(|&left, &right| distance(left).total_cmp(&distance(right)));
 
-        // (rows deleted around the query, candidate count, answered by window)
-        for (deleted, candidates, by_window) in [(20, 10, true), (50, 10, false), (1, 64, false)] {
+        // (rows deleted around the query, candidate count, window searched,
+        // answered by window). The last case asks for as many candidates as the
+        // window holds, so even one deleted row leaves it short.
+        for (deleted, candidates, searched, answered) in [
+            (20, 10, true, true),
+            (50, 10, true, false),
+            (1, 64, false, false),
+        ] {
             let dir = std::env::temp_dir().join(format!(
                 "hawdb_ooc_retracted_{deleted}_{}",
                 hawdb_core::generate_uuidv7().unwrap()
@@ -3990,6 +3998,7 @@ mod tests {
 
             RETRACTED_WINDOW_ANSWERS.with(|count| count.set(0));
             RETRACTED_EXCLUSION_SEARCHES.with(|count| count.set(0));
+            RETRACTED_PASS_COMPARISONS.with(|passes| passes.set((0, 0)));
             let scan = reader
                 .scan_rabitq_vector_scores(
                     &query,
@@ -4016,8 +4025,21 @@ mod tests {
             );
             assert_eq!(
                 taken,
-                if by_window { (1, 0) } else { (0, 1) },
+                if answered { (1, 0) } else { (0, 1) },
                 "{deleted} deleted, {candidates} candidates"
+            );
+            let (window, walk) = RETRACTED_PASS_COMPARISONS.with(|passes| passes.get());
+            assert_eq!(
+                window > 0,
+                searched,
+                "window pass with {deleted} deleted, {candidates} candidates"
+            );
+            assert_eq!(walk > 0, !answered);
+            // A window that could not answer is still work the query did.
+            assert_eq!(
+                scan.candidate_scan_scored_document_count,
+                window + walk,
+                "reported work with {deleted} deleted, {candidates} candidates"
             );
             let live: Vec<String> = nearest[deleted..deleted + 10]
                 .iter()

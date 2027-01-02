@@ -11,5 +11,12 @@ funded when the generation opens, instead of listing every visible ID on each
 query. The
 test checks that the ten nearest results are those of the live rows with few
 rows superseded, with almost all of a layer superseded, and after reopen.
+`retracted_rows_are_dropped_from_the_window_only_while_it_can_answer`
+(hawdb-search, `cargo test --locked -p hawdb-search --lib -- retracted_rows`)
+covers a graph larger than its navigation window: a window that answers, one
+that is searched, left with less than half of itself and replaced by the
+exclusion walk, and one that is skipped because it cannot answer. It also checks
+that the reported work includes both passes.
+
 Filtered queries, Float16 graphs and non-DiskANN layers still use the ID list.
 No persistent format changes.

@@ -20,6 +20,9 @@ thread_local! {
         const { std::cell::Cell::new(0) };
     pub(in crate::out_of_core) static RETRACTED_EXCLUSION_SEARCHES: std::cell::Cell<usize> =
         const { std::cell::Cell::new(0) };
+    /// Distance comparisons of each pass: the window, then the exclusion walk.
+    pub(in crate::out_of_core) static RETRACTED_PASS_COMPARISONS: std::cell::Cell<(usize, usize)> =
+        const { std::cell::Cell::new((0, 0)) };
 }
 
 #[derive(Debug)]
@@ -128,6 +131,11 @@ impl<R> GraphProjection<R> {
                 },
                 scratch,
             )?;
+            #[cfg(test)]
+            RETRACTED_PASS_COMPARISONS.with(|passes| {
+                let (window, walk) = passes.get();
+                passes.set((window + output.report.distance_comparisons, walk));
+            });
             output
                 .hits
                 .retain(|hit| !retracted.ordinals.contains(hit.id as usize));
@@ -149,6 +157,11 @@ impl<R> GraphProjection<R> {
             options,
             scratch,
         )?;
+        #[cfg(test)]
+        RETRACTED_PASS_COMPARISONS.with(|passes| {
+            let (window, walk) = passes.get();
+            passes.set((window, walk + output.report.distance_comparisons));
+        });
         if let Some(spent) = spent {
             // The window that could not answer was still read and scored.
             let report = &mut output.report;
