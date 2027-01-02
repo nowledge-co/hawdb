@@ -125,6 +125,11 @@ trusted-publisher setup are described in
   patterns that match nothing and SQL report all zeros. `counters` is
   `undefined` when the loaded library predates write counters. See the
   [C ABI result envelope](../ffi/README.md#value-encoding) for the rules.
+- For one independent read, use `database.querySQL("SELECT seq FROM events ORDER BY seq DESC LIMIT 1", [])`
+  directly. It reads a published snapshot even when automatic checkpoint
+  capacity blocks new writers after recovery. An explicit transaction can
+  write, so its **begin** may return a busy error before the callback runs.
+  Keep the transaction when several statements need one consistent view.
 - `database.transaction((tx) => { ... })` runs the body as one atomic
   transaction: `tx.query`, `tx.querySQL` and `tx.exec` run inside it, it
   commits when the body returns (returning the body's value) and rolls back

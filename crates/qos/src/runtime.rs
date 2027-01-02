@@ -964,6 +964,12 @@ struct TaskReservedIoWavePermit {
 }
 
 impl RuntimeGovernor {
+    /// Whether both handles charge the same live budget, even when distinct
+    /// governors have identical limits and usage.
+    pub fn same_instance(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.inner, &other.inner)
+    }
+
     pub fn new(
         config: RuntimeGovernorConfig,
         resources: RuntimeResourceSnapshot,

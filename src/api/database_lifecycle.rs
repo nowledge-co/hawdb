@@ -902,7 +902,15 @@ impl Database {
         if let Some(telemetry) = &self.telemetry {
             governor.set_telemetry_sink(Some(runtime_telemetry_sink(telemetry.clone())));
         }
-        if let Some(mut runtime) = self.runtime.peek_mut() {
+        // Embedded administration rebinds the owner even if the handle
+        // did not change. Avoid a writer capacity wait for a no-op. Check
+        // the actual store because a prior binding attempt can be fenced.
+        let already_bound = self
+            .runtime
+            .peek()
+            .and_then(|runtime| runtime.store.explicit_maintenance_governor())
+            .is_some_and(|current| current.same_instance(&governor));
+        if !already_bound && let Some(mut runtime) = self.runtime.peek_mut() {
             runtime.store.set_runtime_governor(governor.clone());
         }
         if let Some(pending) = self.runtime.pending_mut() {
