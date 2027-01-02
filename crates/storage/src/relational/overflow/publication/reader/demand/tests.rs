@@ -92,3 +92,99 @@ fn immutable_window_checks_each_neighbor_and_bounds_retention() {
     drop(objects);
     fs::remove_dir_all(dir).unwrap();
 }
+
+#[test]
+fn contiguous_windows_request_each_byte_once_and_invalidate_on_failed_retry() {
+    let dir = unique_test_dir("window-overlap");
+    let config = RelationalOverflowPublicationConfig::default();
+    let (input, reference) = encoded_input(RelationalScalarType::Text, &[b'a'; 4096]);
+    RelationalOverflowPublisher::new(config)
+        .publish(&dir, 1, 10, None, vec![input])
+        .unwrap();
+    let project = ProjectFileDescriptors::acquire_existing(&dir, 32).unwrap();
+    let reader = RelationalOverflowRootReader::open_latest(&dir, config)
+        .unwrap()
+        .unwrap();
+    let mut objects = ImmutableObjectStore::open(dir.join("immutable")).unwrap();
+    let mut extent = reader.find_descriptor(&reference).unwrap().unwrap();
+    for (generation, len) in [(2, 32_768usize), (3, 32_800), (4, 4_128)] {
+        // Exercise the physical window independently of envelope compression.
+        let raw: Vec<_> = (0..256 * len).map(|i| (i % 251) as u8).collect();
+        let path = dir.join(relational_overflow_extent_file(generation));
+        let object = ObjectReference::for_bytes(ObjectKind::CheckpointArtifact, 1, &raw);
+        objects.publish(object, &raw).unwrap();
+        project
+            .immutable_handles
+            .mount(
+                &path,
+                ImmutableFileBinding {
+                    reference: object,
+                    object_path: objects.object_path(object),
+                },
+                &context_for_path(&path).unwrap(),
+            )
+            .unwrap();
+        extent.physical_generation = generation;
+        extent.envelope_bytes = len as u64;
+        let mut window = Window::default();
+        let next = std::cell::Cell::new(0);
+        for offset in (0..raw.len()).step_by(len) {
+            extent.physical_offset = offset as u64;
+            let count = |pos: u64, size: usize| {
+                assert_eq!(pos, next.get());
+                next.set(pos + size as u64);
+            };
+            let bytes = window
+                .read_with(
+                    &reader,
+                    &extent,
+                    MAX_BYTES,
+                    |file, buf, pos| {
+                        count(pos, buf.len());
+                        crate::io::read_native_at_once(file, buf, pos)
+                    },
+                    |file, buf, pos| {
+                        count(pos, buf.len());
+                        crate::io::read_exact_at(file, buf, pos)
+                    },
+                )
+                .unwrap();
+            assert_eq!(bytes, &raw[offset..offset + len]);
+        }
+        assert_eq!(next.get(), raw.len() as u64);
+        if len == 32_800 {
+            window = Window::default();
+            for offset in [0, len] {
+                extent.physical_offset = offset as u64;
+                window.read(&reader, &extent, MAX_BYTES).unwrap();
+            }
+            extent.physical_offset = (2 * len) as u64;
+            let missing = (len + MAX_BYTES) as u64;
+            assert!(window
+                .read_with(
+                    &reader,
+                    &extent,
+                    MAX_BYTES,
+                    |_, buf, pos| {
+                        assert_eq!(pos, missing);
+                        buf[0] = 0;
+                        Ok(1)
+                    },
+                    |_, buf, pos| {
+                        assert_eq!((pos, buf.len()), (missing, 64));
+                        Err(std::io::Error::other("failed suffix"))
+                    }
+                )
+                .is_err());
+            assert!(window.artifact.is_none());
+            assert_eq!(
+                window.read(&reader, &extent, MAX_BYTES).unwrap(),
+                &raw[2 * len..3 * len]
+            );
+        }
+    }
+    drop(reader);
+    drop(project);
+    drop(objects);
+    fs::remove_dir_all(dir).unwrap();
+}

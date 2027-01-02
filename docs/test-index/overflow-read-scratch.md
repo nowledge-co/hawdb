@@ -9,3 +9,4 @@ operation boundaries, independent root identity and corrupt extent detection.
 The immutable alias fixture exercises physical read-ahead, per-slice corruption
 and budget rollback, FIFO eviction, and exact transient memory limits.
 A mismatched length under a cached digest must still fail validation.
+Counting positioned reads also cover aligned and partially overlapping windows, short reads and failure invalidation.

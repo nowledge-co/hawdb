@@ -140,13 +140,30 @@ impl Window {
         extent: &Extent,
         available: usize,
     ) -> Result<&[u8], Error> {
+        self.read_with(
+            root,
+            extent,
+            available,
+            crate::io::read_native_at_once,
+            crate::io::read_exact_at,
+        )
+    }
+
+    fn read_with(
+        &mut self,
+        root: &RelationalOverflowRootReader,
+        extent: &Extent,
+        available: usize,
+        once: impl FnOnce(&std::fs::File, &mut [u8], u64) -> std::io::Result<usize>,
+        exact: impl FnOnce(&std::fs::File, &mut [u8], u64) -> std::io::Result<()>,
+    ) -> Result<&[u8], Error> {
         let offset = extent.physical_offset;
         let generation = extent.physical_generation;
         let len = extent.envelope_bytes as usize;
         let end = offset
             .checked_add(extent.envelope_bytes)
             .ok_or_else(|| Error::Corrupt("overflow extent range overflow".into()))?;
-        let mut sequential = false;
+        let mut overlap = None;
         let (file, known_length) = match &self.artifact {
             Some((id, file, length)) if *id == generation => {
                 if let Some(pos) = offset
@@ -156,7 +173,7 @@ impl Window {
                     if pos <= self.bytes.len() && len <= self.bytes.len() - pos {
                         return Ok(&self.bytes[pos..pos + len]);
                     }
-                    sequential = pos <= self.bytes.len();
+                    overlap = self.bytes.len().checked_sub(pos);
                 }
                 (Arc::clone(file), Some(*length))
             }
@@ -170,7 +187,13 @@ impl Window {
         // Invalidate before a refill so a failed or short read can never
         // expose a mix of the old bytes and the new generation.
         self.artifact = None;
-        self.bytes.clear();
+        // Some(0) means exact adjacency. A partial hit already holds the
+        // first bytes of this extent, so issue I/O only beyond the old end.
+        let prefix = overlap.unwrap_or(0);
+        let suffix_offset = offset + prefix as u64;
+        let old_len = self.bytes.len();
+        self.bytes.copy_within(old_len - prefix.., 0);
+        self.bytes.truncate(prefix);
         let length = file
             .with_native(|native| {
                 let length = match known_length {
@@ -180,7 +203,7 @@ impl Window {
                 if end > length {
                     return Ok(length);
                 }
-                let target = if sequential {
+                let target = if overlap.is_some() {
                     let remaining = usize::try_from(length - offset).unwrap_or(usize::MAX);
                     available.min(MAX_BYTES).min(remaining).max(len)
                 } else {
@@ -189,26 +212,26 @@ impl Window {
 
                 // Speculative capacity is optional even if the logical budget
                 // allows it. Fall back to the requested size on allocation refusal.
-                let target = if target > len && self.bytes.try_reserve_exact(target).is_err() {
-                    len
-                } else {
-                    target
-                };
-                self.bytes.reserve_exact(target);
+                let target =
+                    if target > len && self.bytes.try_reserve_exact(target - prefix).is_err() {
+                        len
+                    } else {
+                        target
+                    };
+                self.bytes.reserve_exact(target - prefix);
                 self.bytes.resize(target, 0);
                 if target > len {
                     // A speculative tail must never make an otherwise readable
                     // requested extent fail. Retry only the required range.
-                    if let Ok(count) =
-                        crate::io::read_native_at_once(native, &mut self.bytes, offset)
-                        && count >= len
+                    if let Ok(count) = once(native, &mut self.bytes[prefix..], suffix_offset)
+                        && count >= len - prefix
                     {
-                        self.bytes.truncate(count);
+                        self.bytes.truncate(prefix + count);
                         return Ok(length);
                     }
                     self.bytes.truncate(len);
                 }
-                crate::io::read_exact_at(native, &mut self.bytes, offset)?;
+                exact(native, &mut self.bytes[prefix..], suffix_offset)?;
                 Ok(length)
             })
             .map_err(durability("read overflow extent"))?;
