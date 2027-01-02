@@ -3899,4 +3899,140 @@ mod tests {
         drop(reader);
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    /// Rows nearest the query are deleted in one generation, then searched with
+    /// a window far smaller than the graph.
+    #[test]
+    fn retracted_rows_are_dropped_from_the_window_only_while_it_can_answer() {
+        use super::super::candidate_set::CandidateSet;
+        use super::super::vector_reader::{RETRACTED_EXCLUSION_SEARCHES, RETRACTED_WINDOW_ANSWERS};
+        use super::{RerankPolicy, RerankScore};
+        use crate::{
+            SearchDocument, SearchEmbeddingManifest, SearchOutOfCoreGenerationBuildOptions,
+            SearchOutOfCoreGenerationWriter, SearchOutOfCoreMetrics, SearchOutOfCoreReader,
+            SearchProjectionDelta, VectorSearchExecutionOptions,
+        };
+        use hawdb_core::{VectorDistance, VectorIndexBackend};
+        use std::num::NonZeroUsize;
+
+        const ROWS: usize = 600;
+        const DIMENSION: usize = 16;
+        let embedding = |seed: usize| -> Vec<f32> {
+            let mut state = (seed as u64 + 1).wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1;
+            (0..DIMENSION)
+                .map(|_| {
+                    state ^= state << 13;
+                    state ^= state >> 7;
+                    state ^= state << 17;
+                    (state % 2001) as f32 / 1000.0 - 1.0
+                })
+                .collect()
+        };
+        let query = embedding(10_000);
+        let distance = |row: usize| {
+            VectorDistance::Cosine
+                .distance_slices_with_work(&query, &embedding(row), || Ok(()))
+                .unwrap()
+        };
+        let mut nearest: Vec<usize> = (0..ROWS).collect();
+        nearest.sort_by(|&left, &right| distance(left).total_cmp(&distance(right)));
+
+        // (rows deleted around the query, candidate count, answered by window)
+        for (deleted, candidates, by_window) in [(20, 10, true), (50, 10, false), (1, 64, false)] {
+            let dir = std::env::temp_dir().join(format!(
+                "hawdb_ooc_retracted_{deleted}_{}",
+                hawdb_core::generate_uuidv7().unwrap()
+            ));
+            std::fs::create_dir_all(&dir).unwrap();
+            let mut writer = SearchOutOfCoreGenerationWriter::create(
+                &dir,
+                SearchOutOfCoreGenerationBuildOptions {
+                    embedding_manifest: Some(SearchEmbeddingManifest {
+                        model: "retraction-test".into(),
+                        version: Some("v1".into()),
+                        dimension: DIMENSION,
+                    }),
+                    vector_backend: Some(VectorIndexBackend::default()),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+            for row in 0..ROWS {
+                writer
+                    .push(SearchDocument {
+                        id: format!("doc-{row:04}"),
+                        title: String::new(),
+                        content: String::new(),
+                        embedding: Some(embedding(row)),
+                        metadata: Default::default(),
+                    })
+                    .unwrap();
+            }
+            writer.finish().unwrap();
+            let base = SearchOutOfCoreReader::open(&dir).unwrap();
+            SearchOutOfCoreGenerationWriter::prepare_delta(
+                &base,
+                SearchProjectionDelta {
+                    deletes: nearest[..deleted]
+                        .iter()
+                        .map(|row| format!("doc-{row:04}"))
+                        .collect(),
+                    source_graph_commit_epoch: Some(2),
+                    ..Default::default()
+                },
+                Default::default(),
+            )
+            .unwrap()
+            .finish()
+            .unwrap();
+            let reader = SearchOutOfCoreReader::open(&dir).unwrap();
+            assert!(reader.hidden_vectors_apply().unwrap());
+
+            RETRACTED_WINDOW_ANSWERS.with(|count| count.set(0));
+            RETRACTED_EXCLUSION_SEARCHES.with(|count| count.set(0));
+            let scan = reader
+                .scan_rabitq_vector_scores(
+                    &query,
+                    &CandidateSet::All(ROWS - deleted),
+                    Some(10),
+                    VectorSearchExecutionOptions::default()
+                        .with_navigation_beam(NonZeroUsize::new(64).unwrap()),
+                    &mut SearchOutOfCoreMetrics::default(),
+                    RerankPolicy {
+                        candidate_limit: candidates,
+                        metric: VectorDistance::Cosine,
+                        score: RerankScore::NegatedDistance,
+                        query: None,
+                        overlay: None,
+                        allowed_overlay_ids: None,
+                        predicates: None,
+                        typed_predicates: None,
+                    },
+                )
+                .unwrap_or_else(|_| panic!("scan with {deleted} deleted"));
+            let taken = (
+                RETRACTED_WINDOW_ANSWERS.with(|count| count.get()),
+                RETRACTED_EXCLUSION_SEARCHES.with(|count| count.get()),
+            );
+            assert_eq!(
+                taken,
+                if by_window { (1, 0) } else { (0, 1) },
+                "{deleted} deleted, {candidates} candidates"
+            );
+            let live: Vec<String> = nearest[deleted..deleted + 10]
+                .iter()
+                .map(|row| format!("doc-{row:04}"))
+                .collect();
+            let found = scan
+                .scores
+                .iter()
+                .filter(|(id, _)| live.contains(id))
+                .count();
+            assert_eq!(scan.scores.len(), 10);
+            assert!(found >= 9, "recall {found}/10 with {deleted} deleted");
+            drop(reader);
+            drop(base);
+            std::fs::remove_dir_all(&dir).unwrap();
+        }
+    }
 }

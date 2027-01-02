@@ -33,6 +33,8 @@ pub(in crate::out_of_core) use diskann::{
     f16_tier_calls_for_tests, override_f16_coarse_linear_max_eligible_for_tests,
     reset_f16_tier_calls_for_tests,
 };
+#[cfg(test)]
+pub(super) use diskann::{RETRACTED_EXCLUSION_SEARCHES, RETRACTED_WINDOW_ANSWERS};
 
 /// Algorithm-neutral borrowed diagnostics for the selected candidate artifact.
 pub(super) struct Manifest<'a> {

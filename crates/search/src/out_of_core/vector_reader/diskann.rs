@@ -14,6 +14,14 @@ use hawdb_vector_projection::{
     ProjectionError, ProjectionHit, ProjectionIdentity, ProjectionSearchReport,
 };
 
+#[cfg(test)]
+thread_local! {
+    pub(in crate::out_of_core) static RETRACTED_WINDOW_ANSWERS: std::cell::Cell<usize> =
+        const { std::cell::Cell::new(0) };
+    pub(in crate::out_of_core) static RETRACTED_EXCLUSION_SEARCHES: std::cell::Cell<usize> =
+        const { std::cell::Cell::new(0) };
+}
+
 #[derive(Debug)]
 pub(in crate::out_of_core) struct GraphProjection<R> {
     graph: FileDiskAnn<R>,
@@ -97,8 +105,16 @@ impl<R> GraphProjection<R> {
     ) -> hawdb_vector_projection::Result<DiskAnnSearchOutput> {
         let len = self.graph.len();
         let live = len.saturating_sub(retracted.count);
-        if live >= retracted.count {
-            let window = options.beam_width.min(len);
+        let window = options.beam_width.min(len);
+        // Survivors that are a small remainder come from the edge of the
+        // window, which the search explores least: a cluster deleted around
+        // the query would lose recall without running short.
+        let enough = top_k.max(window / 2).min(live);
+        // Do not search the window when even evenly spread retractions would
+        // leave it short, as with a candidate count near the window.
+        let expected = (window as u128 * live as u128 / len.max(1) as u128) as usize;
+        let mut spent = None;
+        if live >= retracted.count && expected >= enough {
             let mut output = search_diskann_with_scratch(
                 &self.graph,
                 query,
@@ -115,22 +131,35 @@ impl<R> GraphProjection<R> {
             output
                 .hits
                 .retain(|hit| !retracted.ordinals.contains(hit.id as usize));
-            // Survivors that are a small remainder come from the edge of the
-            // window, which the search explores least: a cluster deleted
-            // around the query would lose recall without running short.
-            if output.hits.len() >= top_k.max(window / 2).min(live) {
+            if output.hits.len() >= enough {
                 output.hits.truncate(top_k);
+                #[cfg(test)]
+                RETRACTED_WINDOW_ANSWERS.with(|count| count.set(count.get() + 1));
                 return Ok(output);
             }
+            spent = Some(output.report);
         }
-        search_diskann_with_scratch_and_excluded(
+        #[cfg(test)]
+        RETRACTED_EXCLUSION_SEARCHES.with(|count| count.set(count.get() + 1));
+        let mut output = search_diskann_with_scratch_and_excluded(
             &self.graph,
             query,
             top_k,
             retracted.ordinals,
             options,
             scratch,
-        )
+        )?;
+        if let Some(spent) = spent {
+            // The window that could not answer was still read and scored.
+            let report = &mut output.report;
+            report.neighbor_reads += spent.neighbor_reads;
+            report.visited_nodes += spent.visited_nodes;
+            report.distance_comparisons += spent.distance_comparisons;
+            report.expanded_nodes += spent.expanded_nodes;
+            report.predicate_checks += spent.predicate_checks;
+            report.id_lookup_steps += spent.id_lookup_steps;
+        }
+        Ok(output)
     }
 
     pub(super) fn is_float16(&self) -> bool {
