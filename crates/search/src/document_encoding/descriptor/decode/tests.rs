@@ -362,9 +362,9 @@ fn bounded_decode_keeps_value_sets_at_the_exact_bounds() {
 fn streaming_descriptor_validation_succeeds_under_tight_budget_and_rejects_corruption() {
     let _serial = allocation::serial();
     assert_eq!(allocation::live(), 0);
-    // 16 fields * 2048 + 16 * 128 * 1024 > 2 MiB under full metadata Plan::inspect,
+    // 128 fields * 128 value set entries exceed 1 MiB under full metadata Plan::inspect,
     // while streaming validation without metadata stays well within a 1 MiB budget.
-    let text = encoded(16, 128);
+    let text = encoded(128, 128);
     let raw_bytes = text.as_bytes();
     let checksum = crate::checksum_bytes(raw_bytes);
     let dir = crate::test_temp_dir().join(format!(
@@ -501,4 +501,118 @@ fn streaming_v5_charges_duplicate_tracking_only_for_the_current_segment() {
     drop(decoded);
     assert_eq!(memory.ledger.snapshot().used_bytes, baseline);
     std::fs::remove_file(path).unwrap();
+}
+
+/// One segment shape of [`shaped_descriptor`].
+struct Shape {
+    name: &'static str,
+    segments: usize,
+    rows: usize,
+    fields: usize,
+    /// Distinct values of each of the first `filled` fields; the rest are empty.
+    values: usize,
+    filled: usize,
+    id_bytes: usize,
+}
+
+fn shaped_descriptor(shape: &Shape) -> String {
+    let id = |row: usize| format!("{row:0width$}", width = shape.id_bytes);
+    let descriptor = SearchSegmentDescriptor {
+        target_documents: 128,
+        document_count: shape.segments * shape.rows,
+        segments: (0..shape.segments)
+            .map(|segment| SearchSegmentDescriptorEntry {
+                segment_id: segment as u64,
+                first_document_id: id(segment * shape.rows),
+                last_document_id: id(segment * shape.rows + shape.rows - 1),
+                document_count: shape.rows,
+                payload_range: None,
+                has_typed_synopsis: false,
+                typed_synopsis: BTreeMap::new(),
+                metadata: (0..shape.fields)
+                    .map(|field| {
+                        let values = if field < shape.filled {
+                            shape.values
+                        } else {
+                            0
+                        };
+                        (
+                            format!("field-{field}"),
+                            SearchSegmentFieldSummary {
+                                present_count: values.min(shape.rows),
+                                values: (0..values).map(|v| id(segment * values + v)).collect(),
+                                ..Default::default()
+                            },
+                        )
+                    })
+                    .collect(),
+            })
+            .collect(),
+    };
+    let mut bytes = Vec::new();
+    crate::document_encoding::DescriptorEncoding::new(&descriptor, u64::MAX)
+        .unwrap()
+        .write_to(&mut bytes)
+        .unwrap();
+    String::from_utf8(bytes).unwrap()
+}
+
+#[test]
+fn descriptor_charge_covers_the_live_allocation_of_each_shape() {
+    let _serial = allocation::serial();
+    assert_eq!(allocation::live(), 0);
+    let shape = |name, segments, rows, fields, values, filled, id_bytes| Shape {
+        name,
+        segments,
+        rows,
+        fields,
+        values,
+        filled,
+        id_bytes,
+    };
+    let shapes = [
+        shape("vector index", 32, 128, 24, 128, 1, 18),
+        shape("many fields", 2, 1, 512, 1, 512, 8),
+        shape("empty columns", 64, 128, 64, 0, 0, 18),
+        shape("long string keys", 8, 32, 4, 32, 1, 250),
+        shape("many distinct values", 4, 512, 4, 512, 4, 12),
+        shape("one row per segment", 512, 1, 24, 1, 1, 18),
+        shape("sparse after deletes", 128, 3, 24, 3, 1, 18),
+        shape("one value per set", 128, 1, 24, 1, 24, 1),
+        // Just past one leaf node, where occupancy per node is lowest.
+        shape("split nodes", 64, 12, 12, 12, 12, 4),
+    ];
+    let governor = governor();
+    let permit = governor
+        .try_admit(RuntimeWorkRequest::background_maintenance(64 << 20).with_io_wave_slots(1))
+        .unwrap();
+    let task = permit.bind_task_context(RuntimeTaskContext::default());
+    let memory = BuildMemory::new(&task).unwrap();
+    warm(&memory);
+    for shape in shapes {
+        let text = shaped_descriptor(&shape);
+        let charged = Plan::inspect(
+            &text,
+            &ReadAdmission {
+                memory: &memory,
+                task: &task,
+                permit: crate::build_memory::read::ReadPermit::Governed(&permit),
+            },
+        )
+        .unwrap()
+        .retained;
+        let ((value, live), _) = allocation::measure(|| {
+            let before = allocation::live();
+            let value =
+                crate::decode_search_segment_descriptor_with_context(&text, None, true).unwrap();
+            let live = allocation::live() - before;
+            (value, live)
+        });
+        drop(value);
+        assert!(
+            live <= charged,
+            "{}: live={live} charged={charged}",
+            shape.name
+        );
+    }
 }

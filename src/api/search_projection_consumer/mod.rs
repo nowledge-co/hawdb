@@ -712,10 +712,9 @@ impl Database {
     /// Reopening has no generation size limit of its own: the authenticated
     /// metadata records every artifact's length. The open Consumer keeps its
     /// segment descriptors resident, so the memory it needs grows with the row
-    /// count. At 100,000 rows of 768 dimensions with a `BIGINT` primary key they
-    /// needed about 164 MB, so the default is enough for roughly 40,000 such
-    /// rows. A shortfall reports the bytes needed so far and does not require a
-    /// rebuild.
+    /// count: about 20 MB at 100,000 rows of 768 dimensions with a `BIGINT`
+    /// primary key. A shortfall reports the bytes needed so far and does not
+    /// require a rebuild.
     ///
     /// A registry update that finds the branch catalog metadata lock held
     /// waits for it until the task's wait deadline, or 5 s when it sets
@@ -868,6 +867,7 @@ impl Database {
             .projection_consumers
             .verified
             .insert(id.as_str().into(), State::Active);
+        self.note_reopen_memory(&consumer);
         Ok(consumer)
     }
 
@@ -1351,7 +1351,17 @@ impl Database {
             .projection_consumers
             .verified
             .remove(id.as_str());
+        self.reopen_memory.remove(id.as_str());
         self.publish_consumer_registry(&root)
+    }
+
+    /// Remember what reopening this Consumer needs. It runs after the
+    /// operation has succeeded, so it takes no lock and cannot fail or wait.
+    pub(super) fn note_reopen_memory(&mut self, consumer: &SearchProjectionConsumer) {
+        if let Some(bytes) = consumer.projection().reopen_memory_at_least_bytes() {
+            self.reopen_memory
+                .insert(consumer.id().as_str().into(), bytes);
+        }
     }
 
     pub fn search_projection_consumer_status(
@@ -1414,6 +1424,7 @@ impl Database {
             durable_complete_through_commit_epoch: Some(record.durable_complete_through_epoch),
             expires_at_commit_epoch: record.expires_at_commit_epoch,
             minimum_valid_consumer_commit_epoch: minimum,
+            reopen_memory_at_least_bytes: self.reopen_memory.get(id.as_str()).copied(),
             changefeed,
         })
     }

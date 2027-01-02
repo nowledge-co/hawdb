@@ -434,6 +434,9 @@ pub struct Database {
     local_qos_scheduler: LocalQosScheduler,
     system_variables: QuerySystemVariables,
     derived_artifact_jobs: hawdb_artifact::DerivedArtifactJobQueue,
+    /// What this handle saw each Consumer's reader admitted with, by Consumer
+    /// name. Not persisted.
+    reopen_memory: BTreeMap<String, u64>,
     derived_artifact_root_pins:
         BTreeMap<u64, Option<Arc<hawdb_storage::branch_root_pins::RootPin>>>,
     telemetry: Option<Arc<dyn TelemetrySink>>,
@@ -965,6 +968,7 @@ impl Default for Database {
             system_variables: QuerySystemVariables::default(),
 
             derived_artifact_jobs: hawdb_artifact::DerivedArtifactJobQueue::default(),
+            reopen_memory: Default::default(),
             derived_artifact_root_pins: BTreeMap::new(),
             telemetry: None,
             wal_sync_telemetry_enabled: false,

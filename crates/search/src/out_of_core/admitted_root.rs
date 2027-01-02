@@ -64,6 +64,14 @@ pub(super) struct OpenedRoot {
     _collections_memory: Option<ReaderMemory>,
 }
 impl OpenedRoot {
+    pub(super) fn admitted_descriptor_bytes(&self) -> u64 {
+        self.reader
+            .segments
+            .iter()
+            .map(|segment| segment.0.descriptor.admitted_bytes())
+            .sum()
+    }
+
     pub(super) fn write_vector_successor(
         &self,
         index: &SearchIndex,

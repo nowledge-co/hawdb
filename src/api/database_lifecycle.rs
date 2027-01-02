@@ -107,6 +107,7 @@ impl Database {
             system_variables: QuerySystemVariables::default(),
 
             derived_artifact_jobs: hawdb_artifact::DerivedArtifactJobQueue::default(),
+            reopen_memory: Default::default(),
             derived_artifact_root_pins: BTreeMap::new(),
             telemetry: None,
             wal_sync_telemetry_enabled: false,
@@ -378,6 +379,7 @@ impl Database {
             system_variables: QuerySystemVariables::default(),
 
             derived_artifact_jobs: hawdb_artifact::DerivedArtifactJobQueue::default(),
+            reopen_memory: Default::default(),
             derived_artifact_root_pins: BTreeMap::new(),
             telemetry: None,
             wal_sync_telemetry_enabled: false,
@@ -503,6 +505,7 @@ impl Database {
             local_qos_scheduler,
             system_variables: QuerySystemVariables::default(),
             derived_artifact_jobs: hawdb_artifact::DerivedArtifactJobQueue::default(),
+            reopen_memory: Default::default(),
             derived_artifact_root_pins: BTreeMap::new(),
             telemetry: None,
             wal_sync_telemetry_enabled: false,

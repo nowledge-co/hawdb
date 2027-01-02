@@ -6,7 +6,9 @@ Replay: `cargo test --locked -p hawdb --lib -- vector_index_`
 
 `VectorIndexBuildOptions.max_generation_bytes` bounds create, rebuild and
 catch-up. A build over it fails naming that option, and the previously published
-index stays usable. Reopen takes no bound from the caller: it verifies every
+index stays usable, and the error says whether the caller set the limit or it was
+derived from the rows, dimension and current generation size. Consumer status
+reports the reopen memory lower bound this process has seen. Reopen takes no bound from the caller: it verifies every
 artifact against the length and digest in the receipt-authenticated metadata,
 and refuses a truncated, extended or altered file. A reopen or refresh that runs
 short of working memory says how much it needs at least and which setting to

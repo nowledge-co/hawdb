@@ -30,7 +30,7 @@ fn insert(db: &mut Database, id: i64) {
 
 fn bounded(bytes: u64) -> VectorIndexBuildOptions {
     VectorIndexBuildOptions {
-        max_generation_bytes: NonZeroU64::new(bytes).unwrap(),
+        max_generation_bytes: NonZeroU64::new(bytes),
         ..Default::default()
     }
 }
@@ -195,4 +195,96 @@ fn files_below(directory: &std::path::Path) -> Vec<PathBuf> {
             }
         })
         .collect()
+}
+
+#[test]
+fn unset_generation_bound_is_derived_from_rows_dimension_and_the_current_size() {
+    const FLOOR: u64 = 256 << 20;
+    let options = VectorIndexBuildOptions::default();
+    let derived = |rows, dimension| options.estimated_generation_bytes(rows, dimension).get();
+    assert_eq!(derived(1_000, 768), FLOOR);
+    assert_eq!(derived(100_000, 768), 100_000 * (768 * 5 + 512) * 2);
+    // No more rows than the build admits, and an unknown count assumes that many.
+    assert_eq!(derived(1_000_000, 768), derived(100_000, 768));
+    assert_eq!(derived(0, 768), derived(100_000, 768));
+    assert_eq!(grown_generation_bytes(1).get(), FLOOR);
+    assert_eq!(grown_generation_bytes(400 << 20).get(), 800 << 20);
+}
+
+#[test]
+fn an_exceeded_caller_bound_says_the_caller_set_it() {
+    let fixture = Fixture::new();
+    let mut db = populated(&fixture, 16);
+    let error = db
+        .create_vector_index(
+            "index",
+            &sql_field(),
+            fixture.0.join("index"),
+            registration(),
+            bounded(4096),
+        )
+        .expect_err("build above the bound")
+        .to_string();
+    assert!(
+        error.contains("the limit of 4096 bytes was set by the caller"),
+        "{error}"
+    );
+}
+
+#[test]
+fn an_exceeded_derived_bound_says_it_was_derived() {
+    let error = HawDBError::from(hawdb_core::ResourceBudgetError {
+        resource: hawdb_core::ResourceBudgetKind::SpillBytes,
+        scope: hawdb_core::ResourceBudgetScope::Operator,
+        owner: "vector index generation".into(),
+        memory_class: None,
+        retryable: false,
+        requested: 4097,
+        used: 0,
+        budget: 4096,
+        budget_option: hawdb_core::ResourceBudgetOption::VectorIndexBuildOptionsMaxGenerationBytes,
+        message: "too large".into(),
+    });
+    let error = name_generation_limit(VectorIndexBuildError::Query(error), true).to_string();
+    assert!(
+        error.contains("the limit of 4096 bytes was derived because the option is unset"),
+        "{error}"
+    );
+}
+
+#[test]
+fn consumer_status_reports_the_reopen_memory_this_process_saw() {
+    let fixture = Fixture::new();
+    let mut db = populated(&fixture, 16);
+    let mut consumer = db
+        .create_vector_index(
+            "index",
+            &sql_field(),
+            fixture.0.join("index"),
+            registration(),
+            Default::default(),
+        )
+        .unwrap();
+    let id = consumer.id().clone();
+    let seen = |db: &Database| {
+        db.search_projection_consumer_status(&id)
+            .unwrap()
+            .reopen_memory_at_least_bytes
+    };
+    let created = seen(&db).expect("seen at create");
+    assert!(created > 0);
+    insert(&mut db, 16);
+    db.catch_up_vector_index(&mut consumer, Default::default())
+        .unwrap();
+    // A second layer adds its own descriptor.
+    assert!(seen(&db).unwrap() > created);
+    let after_catch_up = seen(&db);
+    drop(consumer);
+    drop(db);
+    let mut db = fixture.database();
+    assert_eq!(seen(&db), None);
+    let _consumer = db
+        .open_search_projection_consumer(&id, fixture.0.join("index"))
+        .unwrap();
+    assert_eq!(seen(&db), after_catch_up);
 }

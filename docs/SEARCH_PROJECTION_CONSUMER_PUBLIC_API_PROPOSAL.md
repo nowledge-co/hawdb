@@ -60,6 +60,9 @@ Export these types through `hawdb`; internal owners remain implementation detail
 - `SearchProjectionConsumerStatus`: public fields `consumer_id`, `state`,
   `durable_complete_through_commit_epoch: Option<u64>`,
   `expires_at_commit_epoch: u64`, `minimum_valid_consumer_commit_epoch: Option<u64>`,
+  `reopen_memory_at_least_bytes: Option<u64>` (a lower bound seen by this process
+  when it created, opened, rebuilt or caught up the Consumer; `None` after a
+  restart until then; not persisted),
   and `changefeed: SearchProjectionChangefeedStatus`.
 - `SearchProjectionConsumerReadiness`: public fields
   `consumer: SearchProjectionConsumerStatus` and
