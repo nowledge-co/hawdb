@@ -24,3 +24,7 @@ The `relational::resident_rows::tests` suite verifies:
    `materialize_checkpoint_pages()` preserve exact byte totals and checkpoint parity.
 
 No lane, profile, public API, WAL, or checkpoint format changes.
+
+Ordered append coverage checks that full tails remain shared at count and
+byte boundaries. Subsequent updates, middle insertions, removals and checkpoint
+materialization must preserve key order, old snapshots and exact byte totals.
