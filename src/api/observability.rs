@@ -20,7 +20,7 @@ use crate::error::{HawDBError, Result};
 use crate::executor;
 use crate::relational_sql::{
     compile_prepared_append_explain_sql, compile_prepared_append_select_sql,
-    compile_prepared_append_statement_sql, compile_prepared_relational_statement_with_result,
+    compile_prepared_append_statement_sql, compile_prepared_relational_statement_cached,
     format_append_explain, project_append_rows,
 };
 use crate::sql::{
@@ -39,16 +39,21 @@ pub(crate) fn sql_statement_kind(statement: &SqlStatement) -> &'static str {
     match statement {
         SqlStatement::Select(_) => "select",
         SqlStatement::Query(_) => "select",
-        SqlStatement::Insert(_) => "insert",
+        SqlStatement::Insert(_) | SqlStatement::InsertOverriding { .. } => "insert",
         SqlStatement::Update(_) => "update",
         SqlStatement::Delete(_) => "delete",
         SqlStatement::CreateTable(_) => "create_table",
+        SqlStatement::DropTable(_) => "drop_table",
         SqlStatement::CreateIndex(_) => "create_index",
+        SqlStatement::DropIndex(_) => "drop_index",
         SqlStatement::CreateMaterializedView(_) => "create_materialized_view",
         SqlStatement::DropMaterializedView(_) => "drop_materialized_view",
         SqlStatement::CreateSearchIndex(_) => "create_search_index",
         SqlStatement::DropSearchIndex(_) => "drop_search_index",
         SqlStatement::AlterTableAddColumn(_) => "alter_table_add_column",
+        SqlStatement::AlterTableRenameTable(_) => "alter_table_rename_table",
+        SqlStatement::AlterTableRenameColumn(_) => "alter_table_rename_column",
+        SqlStatement::AlterTableDropColumn(_) => "alter_table_drop_column",
         SqlStatement::Explain(_) => "explain",
         SqlStatement::Branch(_) => "branch",
     }
@@ -111,17 +116,81 @@ pub(super) fn admit_append_explain(
 // A snapshot read can finish recording after releasing the commit sequencer.
 // Only the existing bounded observation containers and configured sink are shared.
 #[derive(Clone)]
-pub(super) struct StatementRecorder {
+pub(crate) struct StatementRecorder {
     slow_query_log: Arc<SharedState<system_sql::SlowQueryLog>>,
     statement_summary: Arc<SharedState<system_sql::StatementSummary>>,
     slow_query_log_threshold_micros: u128,
     telemetry: Option<Arc<dyn TelemetrySink>>,
 }
 
+impl std::fmt::Debug for StatementRecorder {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("StatementRecorder")
+            .field(
+                "slow_query_log_threshold_micros",
+                &self.slow_query_log_threshold_micros,
+            )
+            .field("has_telemetry", &self.telemetry.is_some())
+            .finish()
+    }
+}
+
+pub(super) struct CachedSqlQueryIdentity {
+    sql_text: Box<str>,
+    identity: hawdb_query::QueryIdentity,
+}
+
+impl CachedSqlQueryIdentity {
+    fn new(sql_text: &str) -> Self {
+        Self {
+            sql_text: Box::from(sql_text),
+            identity: hawdb_query::QueryIdentity::new("sql", sql_text),
+        }
+    }
+
+    fn matches(&self, sql_text: &str) -> Option<&hawdb_query::QueryIdentity> {
+        (&*self.sql_text == sql_text).then_some(&self.identity)
+    }
+}
+
+pub(super) enum ResolvedSqlQueryIdentity<'a> {
+    Borrowed(&'a hawdb_query::QueryIdentity),
+    Owned(std::sync::Arc<CachedSqlQueryIdentity>),
+}
+
+impl ResolvedSqlQueryIdentity<'_> {
+    pub(super) fn as_ref(&self, sql_text: &str) -> Option<&hawdb_query::QueryIdentity> {
+        match self {
+            Self::Borrowed(identity) => Some(identity),
+            Self::Owned(cached) => cached.matches(sql_text),
+        }
+    }
+}
+
+pub(super) fn resolve_cached_sql_query_identity<'a>(
+    bound_plan: Option<&'a crate::sql::BoundRelationalPlanSlot>,
+    cache: Option<&crate::relational_sql::RelationalPlanTemplateCache>,
+    sql_text: &str,
+) -> Option<ResolvedSqlQueryIdentity<'a>> {
+    if let Some(slot) = bound_plan {
+        return slot
+            .get_or_init_query_identity(|| CachedSqlQueryIdentity::new(sql_text))
+            .and_then(|cached| cached.matches(sql_text))
+            .map(ResolvedSqlQueryIdentity::Borrowed);
+    }
+    cache
+        .and_then(|cache| {
+            cache.get_or_init_mutation_query_identity(sql_text, || {
+                CachedSqlQueryIdentity::new(sql_text)
+            })
+        })
+        .map(ResolvedSqlQueryIdentity::Owned)
+}
+
 impl StatementRecorder {
     pub(super) fn refresh_read_snapshot(&self, snapshot: &mut super::DatabaseReadTransaction) {
-        snapshot.slow_query_snapshot = self.slow_query_log.borrow().snapshot();
-        snapshot.statement_summary_snapshot = self.statement_summary.borrow().snapshot();
+        snapshot.slow_query_snapshot = self.slow_query_log.borrow().shared_snapshot();
+        snapshot.statement_summary_snapshot = self.statement_summary.borrow().shared_snapshot();
     }
 }
 
@@ -339,7 +408,7 @@ impl Database {
 }
 
 impl Database {
-    pub(super) fn statement_recorder(&self) -> StatementRecorder {
+    pub(crate) fn statement_recorder(&self) -> StatementRecorder {
         StatementRecorder {
             slow_query_log: Arc::clone(&self.slow_query_log),
             statement_summary: Arc::clone(&self.statement_summary),
@@ -616,6 +685,7 @@ impl Database {
             max_payload_bytes,
         } = request.output_limits;
         let statement_kind = sql_statement_kind(prepared.statement());
+        let bound_plan = prepared.bound_plan.clone();
         // One statement clock for the whole auto-commit statement: every
         // CURRENT_TIMESTAMP, now(), LOCALTIMESTAMP and clock default agrees.
         let query_result = hawdb_core::temporal::with_stable_statement_clock(|| {
@@ -651,7 +721,10 @@ impl Database {
                 // Strict append tables can return generated keys without RETURNING
                 // and must still validate their provisional result before commit.
                 let empty_result_table = match prepared.statement() {
-                    SqlStatement::Insert(insert) if insert.returning.is_empty() => {
+                    SqlStatement::Insert(insert)
+                    | SqlStatement::InsertOverriding { insert, .. }
+                        if insert.returning.is_empty() =>
+                    {
                         Some(&insert.table)
                     }
                     SqlStatement::Update(update) if update.returning.is_empty() => {
@@ -687,6 +760,7 @@ impl Database {
                         || matches!(
                             prepared.statement(),
                             SqlStatement::Insert(_)
+                                | SqlStatement::InsertOverriding { .. }
                                 | SqlStatement::Update(_)
                                 | SqlStatement::Delete(_)
                         ))
@@ -765,7 +839,7 @@ impl Database {
                     let statement_summaries = self.statement_summary.borrow().snapshot();
                     return {
                         let branch_runtime = self.runtime.get_read()?;
-                        system_sql::query_sql_with_params(
+                        system_sql::query_sql_with_params_context(
                             sql_text,
                             parameters,
                             max_rows,
@@ -775,22 +849,27 @@ impl Database {
                                 store: branch_runtime.store(),
                                 relational_state: branch_runtime.store().relational_state(),
                                 append_state: branch_runtime.store().append_state(),
-                                runtime: super::system_runtime_snapshot(&self.config),
+                                runtime: super::system_runtime_snapshot(
+                                    &self.config,
+                                    branch_runtime.store().relational_index_mode(),
+                                ),
                                 plan_cache_stats: &plan_cache_stats,
                                 slow_queries: &slow_queries,
                                 statement_summaries: &statement_summaries,
                             },
+                            task_context,
                         )
                         .map(super::sql_query_result)
                     };
                 }
 
-                if let Some(plan) = compile_prepared_append_select_sql(
+                let plan = compile_prepared_append_select_sql(
                     &prepared.template,
                     parameters,
                     self.runtime.get()?.store.append_state(),
                     max_rows.unwrap_or(usize::MAX),
-                )? {
+                )?;
+                if let Some(plan) = plan {
                     let output = self.runtime.get()?.store.read_append_partition_bounded(
                         &plan.table,
                         &plan.partition,
@@ -802,12 +881,13 @@ impl Database {
                         project_append_rows(&plan, &output.rows)?,
                     )));
                 }
-                if let Some(plan) = compile_prepared_append_explain_sql(
+                let plan = compile_prepared_append_explain_sql(
                     &prepared.template,
                     parameters,
                     self.runtime.get()?.store.append_state(),
                     max_rows.unwrap_or(usize::MAX),
-                )? {
+                )?;
+                if let Some(plan) = plan {
                     let report = if plan.analyze {
                         Some(
                             self.runtime
@@ -853,7 +933,7 @@ impl Database {
                             {
                                 crate::relational_sql::RelationalQueryReadModes::new(
                                     super::relational_index_read_mode(
-                                        &self.config,
+                                        branch_runtime.store.relational_index_mode(),
                                         &branch_runtime.store,
                                     ),
                                     crate::relational_sql::RelationalRowReadMode::Store(
@@ -947,8 +1027,8 @@ impl Database {
                         create.table.name
                     )));
                 }
-                let compiled = compile_prepared_relational_statement_with_result(
-                    &prepared.template,
+                let compiled = compile_prepared_relational_statement_cached(
+                    &prepared,
                     parameters,
                     self.runtime.get()?.store.relational_state(),
                 )?;
@@ -1005,13 +1085,24 @@ impl Database {
                 })
             })()
         });
+        let cache = self
+            .runtime
+            .peek()
+            .map(|runtime| std::sync::Arc::clone(&runtime.relational_plan_template_cache));
+        let query_identity =
+            resolve_cached_sql_query_identity(bound_plan.as_deref(), cache.as_deref(), sql_text);
         self.record_statement_execution(
             "sql",
             sql_text,
             statement_kind,
             started,
             query_result.as_ref().map(|result| &result.output),
-            StatementExecutionContext::default(),
+            StatementExecutionContext {
+                query_identity: query_identity
+                    .as_ref()
+                    .and_then(|cached| cached.as_ref(sql_text)),
+                ..StatementExecutionContext::default()
+            },
         );
         query_result
     }

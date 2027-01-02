@@ -205,6 +205,10 @@ pub(super) fn schema_for_layout(
                 sink.raw(&[3])?;
                 sink.raw(&crate::relational::clock_default_bytes(*kind))?;
             }
+            Some(RelationalColumnDefault::Identity(spec)) => {
+                sink.raw(&[4])?;
+                sink.raw(&crate::relational::identity_default_bytes(*spec))?;
+            }
             Some(RelationalColumnDefault::Literal(value)) => {
                 sink.raw(&[1])?;
                 sink.value(value)?;
@@ -282,10 +286,21 @@ fn materialized_view(
         sink.raw(&[2])?;
         bytes(sink, view.source.as_bytes())?;
         bytes(sink, spec.column.as_bytes())?;
-        return sink.raw(&[
-            spec.analyzer.tag(),
-            super::super::materialized_view::SEARCH_INDEX_LAYOUT_TAG,
-        ]);
+        let layout_tag = match (spec.filter_columns.is_empty(), spec.backfill_pending) {
+            (true, false) => super::super::materialized_view::SEARCH_INDEX_LAYOUT_TAG,
+            (false, false) => super::super::materialized_view::SEARCH_INDEX_FILTERED_LAYOUT_TAG,
+            (true, true) => {
+                super::super::materialized_view::SEARCH_INDEX_PENDING_BACKFILL_LAYOUT_TAG
+            }
+            (false, true) => {
+                super::super::materialized_view::SEARCH_INDEX_FILTERED_PENDING_BACKFILL_LAYOUT_TAG
+            }
+        };
+        sink.raw(&[spec.analyzer.tag(), layout_tag])?;
+        if !spec.filter_columns.is_empty() {
+            strings(sink, &spec.filter_columns)?;
+        }
+        return Ok(());
     }
     sink.raw(&[u8::from(definition.is_some())])?;
     if let Some(view) = definition {
@@ -400,7 +415,7 @@ pub(super) fn predicate(
     Ok(())
 }
 
-fn comparison_tag(op: RelationalComparisonOp) -> u8 {
+pub(super) fn comparison_tag(op: RelationalComparisonOp) -> u8 {
     match op {
         RelationalComparisonOp::Eq => 0,
         RelationalComparisonOp::NotEq => 1,

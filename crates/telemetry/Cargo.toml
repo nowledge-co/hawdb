@@ -10,8 +10,11 @@ homepage.workspace = true
 
 [dependencies]
 opentelemetry = { version = "0.33", default-features = false, features = ["metrics"], optional = true }
-hawdb-qos = { path = "../qos", version = "0.43.1" }
+hawdb-qos = { path = "../qos", version = "0.59.0" }
 
 [features]
 default = []
 opentelemetry = ["dep:opentelemetry"]
+
+[lints]
+workspace = true

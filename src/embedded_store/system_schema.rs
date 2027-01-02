@@ -42,16 +42,20 @@ impl EmbeddedStoreHandle {
     ///    explicit maintenance (#2070), before it takes any store write
     ///    access and before the automatic checkpoint owner is suspended. On a
     ///    writable handle that single admission reserves everything the
-    ///    apply can need: the migration batch's working memory (the
-    ///    blocking-operator memory, `execution_memory.blocking_operator_bytes`)
-    ///    as the owner charge, the checkpoint working-memory floor
+    ///    apply can need: the explicit checkpoint owner charge
+    ///    ([`hawdb_storage::background::EXPLICIT_CHECKPOINT_OWNER_MEMORY_BYTES`],
+    ///    64 KiB), the checkpoint working-memory floor
     ///    ([`crate::CHECKPOINT_WORKING_MEMORY_FLOOR_BYTES`]) and one
-    ///    task-scoped I/O slot; the post-schema checkpoint later runs under
-    ///    it and admits nothing again. The context's priority and admission
-    ///    wait apply, and no store guard or write access is held while it
-    ///    queues, so other readers and writers proceed and background
-    ///    checkpoints keep running. The default context refuses at once
-    ///    rather than waiting; set
+    ///    task-scoped I/O slot. Migration statements run bound to the
+    ///    admission's memory controller (without the caller's cancellation or
+    ///    deadline past the last stop point), so operator working memory such
+    ///    as graph property index builds is charged incrementally against the
+    ///    admitted floor and governor (#2101); the post-schema checkpoint
+    ///    later runs under the same admission and admits nothing again. The
+    ///    context's priority and admission wait apply, and no store guard or
+    ///    write access is held while it queues, so other readers and writers
+    ///    proceed and background checkpoints keep running. The default context
+    ///    refuses at once rather than waiting; set
     ///    [`RuntimeTaskContext::with_admission_wait`] to queue. This differs
     ///    on purpose from [`Self::checkpoint_context`], whose default context
     ///    waits up to `DEFAULT_MAINTENANCE_ADMISSION_WAIT`
@@ -95,7 +99,7 @@ impl EmbeddedStoreHandle {
     /// never built twice.
     ///
     /// On a read-only handle no checkpoint can run, so the admission is the
-    /// typed maintenance permit of the migration working memory alone (no
+    /// typed maintenance permit with zero reserved memory (one I/O slot, no
     /// checkpoint floor). A registry with nothing pending returns its report
     /// (no migration applied, `checkpointed == false`). A registry with a
     /// pending migration returns
@@ -184,61 +188,52 @@ impl EmbeddedStoreHandle {
 
     /// The runtime governor memory capacity
     /// [`Self::apply_schema_migration_registries_context`] needs on this
-    /// writable handle (#2070): the migration batch's working memory
-    /// (`execution_memory.blocking_operator_bytes`, 64 MiB by default) plus
-    /// [`crate::CHECKPOINT_WORKING_MEMORY_FLOOR_BYTES`], both reserved up
-    /// front by the apply's single admission so that the post-schema
-    /// checkpoint can run under it. This is more than
-    /// [`Self::explicit_checkpoint_capacity_required_bytes`] by the
-    /// migration share.
+    /// writable handle (#2070, #2101):
+    /// [`crate::CHECKPOINT_WORKING_MEMORY_FLOOR_BYTES`] (equal to
+    /// [`Self::explicit_checkpoint_capacity_required_bytes`]), comprising the
+    /// 64 KiB owner charge and the rest of the checkpoint working-memory
+    /// floor. Migration statements run bound to the admission's incremental
+    /// memory controller and draw on that floor first before competing with
+    /// the governor, so no separate fixed `blocking_operator_bytes` migration
+    /// share is reserved up front.
     ///
-    /// The migration share is a fixed reservation, not unused headroom: the
-    /// migration statements run with the default task context, so their
-    /// operators (an index built over existing rows, for example) are bounded
-    /// per operator by `blocking_operator_bytes` but are not charged to the
-    /// governor incrementally. This reservation is the only governor
-    /// accounting for that memory. (The checkpoint's own memory, by contrast,
-    /// is charged incrementally, which is why an explicit checkpoint needs
-    /// only the floor.)
+    /// A working-memory charge refused during the migration batch aborts
+    /// before commit / WAL append with a typed
+    /// [`HawDBError::ResourceBudgetExceeded`] (retryable when the governor
+    /// denial is retryable), leaving the registry and schema unchanged and the
+    /// handle unpoisoned.
     ///
-    /// It has the same meaning as the explicit checkpoint requirement: the
-    /// minimum governor memory capacity at which the apply can succeed.
-    /// Below it the apply is refused at once, before anything is written and
-    /// without waiting, with a non-retryable
+    /// Below this capacity the apply is refused at once, before anything is
+    /// written and without waiting, with a non-retryable
     /// [`HawDBError::RuntimeAdmissionRefused`] (`memory_saturated`,
     /// `requested` equal to this value). It is not a guarantee against
     /// retryable refusals while other work holds memory. While an automatic
     /// checkpoint is running, the apply needs that round's floor of free
     /// governor memory on top, as documented for explicit checkpoints,
     /// otherwise it is refused retryably. A read-only handle reserves no
-    /// checkpoint floor (it can never checkpoint), so it needs only the
-    /// migration share.
+    /// checkpoint floor (it can never checkpoint).
     pub fn schema_migration_apply_capacity_required_bytes(&self) -> Result<u64> {
-        let store = self.read_store()?;
-        Ok(
-            schema_migration_working_memory_bytes(store.graph.database())
-                .saturating_add(crate::CHECKPOINT_WORKING_MEMORY_FLOOR_BYTES),
-        )
+        let _store = self.read_store()?;
+        Ok(self.explicit_checkpoint_capacity_required_bytes())
     }
 
     /// The apply's single explicit maintenance admission on a writable
-    /// handle (#2070), made like [`Self::checkpoint_context`]'s: planned on
-    /// an owned snapshot taken without the write guard, then admitted with
-    /// no store guard held and the automatic owner not suspended. The owner
-    /// charge is the migration working memory plus the checkpoint owner's
-    /// fixed 64 KiB, so with the rest of the floor the requirement is
+    /// handle (#2070, #2101), made like [`Self::checkpoint_context`]'s:
+    /// planned on an owned snapshot taken without the write guard, then
+    /// admitted with no store guard held and the automatic owner not
+    /// suspended. The owner charge is the explicit checkpoint owner's fixed
+    /// 64 KiB, so with the rest of the floor the requirement is
     /// [`Self::schema_migration_apply_capacity_required_bytes`].
     fn admit_schema_migration_apply(
         &self,
         task_context: &RuntimeTaskContext,
     ) -> Result<hawdb_storage::background::ExplicitCheckpointAdmission> {
-        let (governor, plan_source, migration_bytes) = {
+        let (governor, plan_source) = {
             let store = self.read_store()?;
             let database = store.graph.database();
             (
                 store.graph.runtime_governor().clone(),
                 database.explicit_checkpoint_plan_source()?,
-                schema_migration_working_memory_bytes(database),
             )
         };
         // Invariant (#2070): no store guard, runtime guard or suspension is held while queued.
@@ -246,8 +241,7 @@ impl EmbeddedStoreHandle {
             &plan_source,
             &governor,
             task_context,
-            migration_bytes
-                .saturating_add(hawdb_storage::background::EXPLICIT_CHECKPOINT_OWNER_MEMORY_BYTES),
+            hawdb_storage::background::EXPLICIT_CHECKPOINT_OWNER_MEMORY_BYTES,
             true,
             false,
         )
@@ -257,27 +251,13 @@ impl EmbeddedStoreHandle {
 /// What the single admission of a schema migration apply holds until the
 /// call returns.
 enum SchemaApplyAdmission {
-    /// Writable handle: migration working memory, checkpoint floor and I/O
-    /// slot, lent to the post-schema checkpoint.
+    /// Writable handle: 64 KiB owner charge, checkpoint floor and I/O slot,
+    /// charging migration statements incrementally and lent to the
+    /// post-schema checkpoint.
     Writable(Box<hawdb_storage::background::ExplicitCheckpointAdmission>),
-    /// Read-only handle: the migration working memory only; no checkpoint
-    /// can run.
+    /// Read-only handle: one I/O slot only; no checkpoint can run.
     ReadOnly {
         /// Held, never read, until the call returns.
         _permit: RuntimePermit,
     },
-}
-
-/// The working memory a schema migration batch is admitted with: the
-/// blocking-operator memory, as the typed maintenance permit charged before
-/// #2070 (`admit_typed_maintenance_context`).
-fn schema_migration_working_memory_bytes(database: &crate::Database) -> u64 {
-    u64::try_from(
-        database
-            .config()
-            .execution_memory
-            .blocking_operator_bytes
-            .get(),
-    )
-    .unwrap_or(u64::MAX)
 }

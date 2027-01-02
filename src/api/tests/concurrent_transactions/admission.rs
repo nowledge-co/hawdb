@@ -457,6 +457,7 @@ fn admitted_transaction_read_result_budget_is_propagated_to_both_languages() {
 }
 
 #[test]
+#[cfg(feature = "test-support")]
 fn admitted_group_failure_preserves_conflicts_and_recovers_only_complete_serial_prefixes() {
     use hawdb_storage::wal::{WalCursorEvent, WalOp, WalOpenOutcome, WalRecordCursor};
 

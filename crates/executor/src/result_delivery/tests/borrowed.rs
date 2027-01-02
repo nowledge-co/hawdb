@@ -74,7 +74,7 @@ fn immediate_borrowed_delivery_preserves_native_payload_identity() {
         OutputLimits::default(),
         NonZeroUsize::MIN,
         &ledger,
-        "borrowed-test",
+        hawdb_core::ResourceBudgetOption::QueryMemoryLedgerAccountBudgetBytes,
         StreamDelivery::Validated,
         &mut consumer,
     )
@@ -123,7 +123,7 @@ fn bounded_borrowed_delivery_owns_compact_values_across_source_retirement() {
         },
         memory.query_memory_bytes,
         &ledger,
-        "borrowed-test",
+        hawdb_core::ResourceBudgetOption::QueryMemoryLedgerAccountBudgetBytes,
         StreamDelivery::Validated,
         &mut consumer,
     )
@@ -170,7 +170,7 @@ fn borrowed_output_refusals_never_publish_a_validated_prefix() {
             limits,
             NonZeroUsize::new(8192).unwrap(),
             &ledger,
-            "borrowed-test",
+            hawdb_core::ResourceBudgetOption::QueryMemoryLedgerAccountBudgetBytes,
             StreamDelivery::Validated,
             &mut consumer,
         )
@@ -214,7 +214,7 @@ fn borrowed_delivery_cancellation_error_and_unwind_retire_retained_values() {
                 },
                 NonZeroUsize::new(8192).unwrap(),
                 &ledger,
-                "borrowed-test",
+                hawdb_core::ResourceBudgetOption::QueryMemoryLedgerAccountBudgetBytes,
                 StreamDelivery::Validated,
                 &mut consumer,
             )

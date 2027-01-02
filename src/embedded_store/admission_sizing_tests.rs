@@ -197,16 +197,24 @@ fn idle_store_admits_one_foreground_request_and_refuses_a_concurrent_one() {
 }
 
 #[test]
-fn idle_store_keeps_background_reads_within_the_dynamic_budget() {
+fn idle_store_admits_one_background_read_but_not_behind_a_foreground_read() {
+    // #2388: the progress floor now applies to Background work too, so an
+    // idle store admits a Background read above the dynamic budget...
     let governor = governor(GIB);
     let handle = handle(&governor, config());
     let background =
         RuntimeTaskContext::default().with_admission_priority(RuntimeWorkPriority::Background);
-    assert_retryable_memory_saturated(count_memories(&handle, &background).unwrap_err());
+    assert_eq!(count_memories(&handle, &background).unwrap(), 1);
     assert_idle(&governor);
-    // With ample availability the same Background read is admitted.
-    let ample = self::governor(8 * GIB);
-    let handle = self::handle(&ample, config());
+    // ...but never while a Foreground read is in flight: it is refused
+    // retryably and succeeds once the foreground read ends.
+    handle
+        .with_bounded_read_snapshot(small_budget(), |_| {
+            assert_retryable_memory_saturated(count_memories(&handle, &background).unwrap_err());
+            Ok(())
+        })
+        .unwrap();
+    assert_idle(&governor);
     assert_eq!(count_memories(&handle, &background).unwrap(), 1);
 }
 

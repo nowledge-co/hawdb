@@ -136,6 +136,53 @@ fn scrub(db: *mut HawdbDatabase) -> Outcome {
     finish(ok, report, error)
 }
 
+fn probe_storage(path: &Path) -> Outcome {
+    let path = path.to_str().unwrap();
+    let mut report = empty_buffer();
+    let mut error = empty_buffer();
+    let ok =
+        unsafe { hawdb_probe_storage(path.as_ptr().cast(), path.len(), &mut report, &mut error) };
+    finish(ok, report, error)
+}
+
+fn snapshot_tree(root: &Path) -> BTreeMap<PathBuf, (bool, u64, i128)> {
+    fn walk(root: &Path, dir: &Path, out: &mut BTreeMap<PathBuf, (bool, u64, i128)>) {
+        for entry in std::fs::read_dir(dir).unwrap() {
+            let entry = entry.unwrap();
+            let path = entry.path();
+            let metadata = std::fs::symlink_metadata(&path).unwrap();
+            let modified = metadata
+                .modified()
+                .unwrap()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(-1, |duration| duration.as_nanos() as i128);
+            out.insert(
+                path.strip_prefix(root).unwrap().to_path_buf(),
+                (metadata.is_dir(), metadata.len(), modified),
+            );
+            if metadata.is_dir() {
+                walk(root, &path, out);
+            }
+        }
+    }
+    let mut out = BTreeMap::new();
+    let root_meta = std::fs::metadata(root).unwrap();
+    out.insert(
+        PathBuf::new(),
+        (
+            true,
+            0,
+            root_meta
+                .modified()
+                .unwrap()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(-1, |duration| duration.as_nanos() as i128),
+        ),
+    );
+    walk(root, root, &mut out);
+    out
+}
+
 fn ids(db: *mut HawdbDatabase) -> serde_json::Value {
     sql(db, "SELECT id FROM events ORDER BY id").unwrap()["rows"].clone()
 }
@@ -396,4 +443,253 @@ fn maintenance_refusals_leave_state_unchanged() {
     );
     assert_eq!(ids(db), json!([[1], [2], [3]]));
     unsafe { hawdb_close(db) };
+}
+
+#[test]
+fn checkpoint_publishes_generation_noops_in_memory_and_refuses_readonly_or_tx() {
+    let directory = TestDirectory::new("checkpoint");
+    let db = open(&directory.join("database"), "{}");
+    sql(db, "CREATE TABLE events (id BIGINT PRIMARY KEY, body TEXT)").unwrap();
+    sql(db, "INSERT INTO events (id, body) VALUES (1, 'one')").unwrap();
+    let mut error = empty_buffer();
+    assert!(unsafe { hawdb_checkpoint(db, &mut error) });
+    assert!(unsafe { take(&mut error) }.is_none());
+
+    // Open transaction must refuse with transaction_open.
+    assert!(unsafe { hawdb_begin_transaction(db, &mut error) });
+    assert!(!unsafe { hawdb_checkpoint(db, &mut error) });
+    assert_eq!(
+        unsafe { take(&mut error) }.unwrap()["kind"],
+        "transaction_open"
+    );
+    assert!(unsafe { hawdb_rollback_transaction(db, &mut error) });
+    assert!(unsafe { hawdb_checkpoint(db, &mut error) });
+    unsafe { hawdb_close(db) };
+
+    // Read-only handle must refuse checkpoint.
+    let reader = open(&directory.join("database"), r#"{"read_only":true}"#);
+    assert!(!unsafe { hawdb_checkpoint(reader, &mut error) });
+    assert_eq!(unsafe { take(&mut error) }.unwrap()["kind"], "read_only");
+    assert_eq!(
+        sql(reader, "SELECT id FROM events ORDER BY id").unwrap()["rows"],
+        json!([[1]])
+    );
+    unsafe { hawdb_close(reader) };
+
+    // In-memory handle is a no-op returning true.
+    let memory = unsafe { hawdb_open_in_memory(ptr::null_mut()) };
+    assert!(unsafe { hawdb_checkpoint(memory, &mut error) });
+    assert!(unsafe { take(&mut error) }.is_none());
+    unsafe { hawdb_close(memory) };
+
+    // NULL handle fails cleanly with invalid_argument.
+    assert!(!unsafe { hawdb_checkpoint(ptr::null_mut(), &mut error) });
+    assert_eq!(
+        unsafe { take(&mut error) }.unwrap()["kind"],
+        "invalid_argument"
+    );
+}
+
+#[test]
+fn probe_storage_reports_missing_live_writer_and_damage_without_writing() {
+    let directory = TestDirectory::new("probe");
+
+    // 1. Missing directory is reported as missing and is never created.
+    let missing = directory.join("absent");
+    let report = probe_storage(&missing).unwrap();
+    assert_eq!(report["layout"], "missing");
+    assert_eq!(report["manifest_revision"], serde_json::Value::Null);
+    assert_eq!(report["compatibility"], json!({ "status": "current" }));
+    assert_eq!(report["branches"], json!([]));
+    assert!(!missing.exists());
+
+    // 2. Branch project while an active writer holds the branch lease.
+    let db_path = directory.join("database");
+    let db = seeded(&db_path);
+    let before = snapshot_tree(&db_path);
+    let report = probe_storage(&db_path).unwrap();
+    assert_eq!(before, snapshot_tree(&db_path));
+    assert_eq!(report["layout"], "branch_project");
+    assert_eq!(report["manifest_revision"], 4);
+    assert_eq!(report["compatibility"], json!({ "status": "current" }));
+    let branches = report["branches"].as_array().unwrap();
+    assert_eq!(branches.len(), 1);
+    assert_eq!(branches[0]["name"], "main");
+    assert_eq!(branches[0]["is_main"], true);
+    assert_eq!(branches[0]["manifest_revision"], 4);
+    assert_eq!(branches[0]["compatibility"], json!({ "status": "current" }));
+    unsafe { hawdb_close(db) };
+
+    // 3. Torn reachable durable-manifest object returns a typed error and writes nothing.
+    let manifest_dir = db_path.join("branches/objects/objects/durable-manifest");
+    for entry in std::fs::read_dir(&manifest_dir).unwrap() {
+        let path = entry.unwrap().path();
+        let bytes = std::fs::read(&path).unwrap();
+        std::fs::write(&path, &bytes[..bytes.len() / 2]).unwrap();
+    }
+    let before = snapshot_tree(&db_path);
+    let error = probe_storage(&db_path).unwrap_err();
+    assert_eq!(error["kind"], "storage_integrity", "{error}");
+    assert_eq!(before, snapshot_tree(&db_path));
+
+    // 4. NULL and empty paths fail with invalid_argument.
+    let mut error = empty_buffer();
+    assert!(!unsafe { hawdb_probe_storage(ptr::null(), 0, ptr::null_mut(), &mut error) });
+    assert_eq!(
+        unsafe { take(&mut error) }.unwrap()["kind"],
+        "invalid_argument"
+    );
+    let empty = "";
+    assert!(!unsafe { hawdb_probe_storage(empty.as_ptr().cast(), 0, ptr::null_mut(), &mut error) });
+    assert_eq!(
+        unsafe { take(&mut error) }.unwrap()["kind"],
+        "invalid_argument"
+    );
+}
+
+#[test]
+fn upgrade_status_and_restore_upgrade_backup_validate_and_report() {
+    let dir = TestDirectory::new("upgrade-status");
+    let missing = dir.0.join("missing");
+    let mut report = empty_buffer();
+    let mut error = empty_buffer();
+    let ok = unsafe {
+        hawdb_upgrade_status(
+            missing.to_str().unwrap().as_ptr().cast(),
+            missing.to_str().unwrap().len(),
+            ptr::null(),
+            0,
+            &mut report,
+            &mut error,
+        )
+    };
+    let (report, error) = unsafe { (take(&mut report), take(&mut error)) };
+    assert!(ok, "upgrade_status failed: {error:?}");
+    let report = report.unwrap();
+    assert_eq!(report["layout"], "missing");
+    assert_eq!(report["requires_upgrade"], false);
+    assert!(report["latest_backup"].is_null());
+    assert!(!missing.exists());
+
+    // Create a current database and verify upgrade_status reports current.
+    let db_path = dir.0.join("database");
+    let db = open(&db_path, "{}");
+    unsafe { hawdb_close(db) };
+    let mut report = empty_buffer();
+    let mut error = empty_buffer();
+    let ok = unsafe {
+        hawdb_upgrade_status(
+            db_path.to_str().unwrap().as_ptr().cast(),
+            db_path.to_str().unwrap().len(),
+            ptr::null(),
+            0,
+            &mut report,
+            &mut error,
+        )
+    };
+    let (report, error) = unsafe { (take(&mut report), take(&mut error)) };
+    assert!(ok, "upgrade_status on live db failed: {error:?}");
+    let report = report.unwrap();
+    assert_eq!(report["layout"], "branch_project");
+    assert_eq!(report["requires_upgrade"], false);
+    assert_eq!(report["compatibility"], json!({ "status": "current" }));
+
+    // Empty path / backup_dir fail with invalid_argument.
+    let empty = "";
+    let mut error = empty_buffer();
+    assert!(!unsafe {
+        hawdb_upgrade_status(
+            empty.as_ptr().cast(),
+            0,
+            ptr::null(),
+            0,
+            ptr::null_mut(),
+            &mut error,
+        )
+    });
+    assert_eq!(
+        unsafe { take(&mut error) }.unwrap()["kind"],
+        "invalid_argument"
+    );
+    let mut error = empty_buffer();
+    assert!(!unsafe {
+        hawdb_restore_upgrade_backup(
+            empty.as_ptr().cast(),
+            0,
+            db_path.to_str().unwrap().as_ptr().cast(),
+            db_path.to_str().unwrap().len(),
+            ptr::null_mut(),
+            &mut error,
+        )
+    });
+    assert_eq!(
+        unsafe { take(&mut error) }.unwrap()["kind"],
+        "invalid_argument"
+    );
+
+    // End-to-end backup -> restore_upgrade_backup (with post-restore scrub_storage).
+    let backup_dir = dir.0.join("backups");
+    let meta = hawdb::create_upgrade_backup(&db_path, &backup_dir, 4, 4).unwrap();
+    let restored_path = dir.0.join("restored");
+    let mut report = empty_buffer();
+    let mut error = empty_buffer();
+    let ok = unsafe {
+        hawdb_restore_upgrade_backup(
+            meta.backup_path.to_str().unwrap().as_ptr().cast(),
+            meta.backup_path.to_str().unwrap().len(),
+            restored_path.to_str().unwrap().as_ptr().cast(),
+            restored_path.to_str().unwrap().len(),
+            &mut report,
+            &mut error,
+        )
+    };
+    let (report, error) = unsafe { (take(&mut report), take(&mut error)) };
+    assert!(ok, "restore_upgrade_backup failed: {error:?}");
+    assert_eq!(report.unwrap()["manifest_sha256"], meta.manifest_sha256);
+    let db = open(&restored_path, "{}");
+    unsafe { hawdb_close(db) };
+}
+
+#[test]
+fn restore_installs_compression_backend_in_fresh_process() {
+    const TEST: &str = "maintenance_tests::restore_installs_compression_backend_in_fresh_process";
+    const BACKUP_ENV: &str = "HAWDB_FFI_TEST_FRESH_RESTORE_BACKUP";
+    const DEST_ENV: &str = "HAWDB_FFI_TEST_FRESH_RESTORE_DEST";
+
+    if let (Some(backup_path), Some(dest_path)) =
+        (std::env::var_os(BACKUP_ENV), std::env::var_os(DEST_ENV))
+    {
+        // First HawDB call in this process; must not open a database or call install() first.
+        let report = restore(Path::new(&backup_path), Path::new(&dest_path))
+            .expect("hawdb_restore should install compression backend in a fresh process");
+        assert!(report["file_count"].as_u64().unwrap() > 0, "{report}");
+        assert!(report["total_bytes"].as_u64().unwrap() > 0, "{report}");
+        return;
+    }
+
+    let directory = TestDirectory::new("fresh-restore");
+    let db = seeded(&directory.join("database"));
+    let backup_path = directory.join("backup");
+    let expected = backup(db, &backup_path).unwrap();
+    unsafe { hawdb_close(db) };
+
+    let restored_path = directory.join("restored");
+    let output = std::process::Command::new(std::env::current_exe().unwrap())
+        .args([TEST, "--exact", "--nocapture"])
+        .env(BACKUP_ENV, &backup_path)
+        .env(DEST_ENV, &restored_path)
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "fresh-process hawdb_restore failed (status {}):\nstdout:\n{}\nstderr:\n{}",
+        output.status,
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+
+    let restored = open(&restored_path, "{}");
+    assert_eq!(ids(restored), json!([[1], [2], [3]]));
+    unsafe { hawdb_close(restored) };
+    assert!(expected["file_count"].as_u64().unwrap() > 0);
 }

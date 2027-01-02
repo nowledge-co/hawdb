@@ -25,7 +25,10 @@ use crate::text::{
 use crate::{
     artifact_binding::DurableArtifactMetadata,
     durable_manifest::{validate_storage_version, STORAGE_VERSION},
-    projection::{ProjectedGraphDefinition, SearchProjectionGraphChange},
+    projection::{
+        ProjectedGraphDefinition, RelationshipChangeCapture, RelationshipChangeRebuildReason,
+        SearchProjectionGraphChange, SearchProjectionRelationshipChange,
+    },
     relational::{
         decode_relational_primary_key, encode_relational_primary_key,
         RelationalPrimaryKeyChangeCapture, RelationalPrimaryKeyChangeRebuildReason,
@@ -52,6 +55,9 @@ pub struct CheckpointImage<'a> {
     pub next_rel_id: u64,
     pub search_projection_change_log_start_epoch: u64,
     pub search_projection_graph_changes: &'a [SearchProjectionGraphChange],
+    pub capture_relationship_search_changes: bool,
+    pub search_projection_relationship_change_log_start_epoch: u64,
+    pub search_projection_relationship_changes: &'a [SearchProjectionRelationshipChange],
     pub statistics: &'a GraphStatistics,
     pub projected_graphs: &'a BTreeMap<String, ProjectedGraphDefinition>,
     pub initial_import_source_fingerprint: Option<&'a str>,
@@ -180,6 +186,123 @@ fn validate_search_projection_checkpoint_changes<'a>(
     Ok(())
 }
 
+fn encode_relationship_search_projection_change_kind(
+    capture: &RelationshipChangeCapture,
+) -> &'static str {
+    match capture {
+        RelationshipChangeCapture::Captured { .. } => "exact",
+        RelationshipChangeCapture::RequiresRebuild {
+            reason: RelationshipChangeRebuildReason::SchemaRewrite,
+        } => "rebuild_schema_rewrite",
+        RelationshipChangeCapture::RequiresRebuild {
+            reason: RelationshipChangeRebuildReason::CaptureLimitExceeded,
+        } => "rebuild_capture_limit",
+    }
+}
+
+fn decode_relationship_search_projection_changes(
+    raw_kind: &str,
+    raw_upserts: &str,
+    raw_deletes: &str,
+) -> Result<RelationshipChangeCapture> {
+    let upsert_rel_ids = decode_u64_vec(
+        raw_upserts,
+        "search projection relationship change upsert rel id",
+    )?;
+    let delete_rel_document_ids = decode_string_vec(raw_deletes)?;
+    match raw_kind {
+        "exact" => {
+            let encoded_bytes = upsert_rel_ids
+                .len()
+                .saturating_mul(std::mem::size_of::<u64>())
+                .saturating_add(
+                    delete_rel_document_ids
+                        .iter()
+                        .map(String::len)
+                        .sum::<usize>(),
+                );
+            Ok(RelationshipChangeCapture::Captured {
+                upsert_rel_ids,
+                delete_rel_document_ids,
+                encoded_bytes,
+            })
+        }
+        "rebuild_schema_rewrite" | "rebuild_capture_limit" => {
+            if !upsert_rel_ids.is_empty() || !delete_rel_document_ids.is_empty() {
+                return Err(HawDBError::Storage(format!(
+                    "relationship search projection rebuild barrier '{raw_kind}' must have empty id vectors"
+                )));
+            }
+            let reason = if raw_kind == "rebuild_schema_rewrite" {
+                RelationshipChangeRebuildReason::SchemaRewrite
+            } else {
+                RelationshipChangeRebuildReason::CaptureLimitExceeded
+            };
+            Ok(RelationshipChangeCapture::RequiresRebuild { reason })
+        }
+        _ => Err(HawDBError::Storage(format!(
+            "invalid search projection relationship change kind: {raw_kind}"
+        ))),
+    }
+}
+
+pub(crate) fn validate_search_projection_relationship_checkpoint_changes<'a>(
+    start_epoch: u64,
+    checkpoint_commit_epoch: u64,
+    changes: impl IntoIterator<Item = &'a SearchProjectionRelationshipChange>,
+) -> Result<()> {
+    if start_epoch > checkpoint_commit_epoch {
+        return Err(HawDBError::Storage(format!(
+            "search projection relationship change log start epoch {start_epoch} exceeds checkpoint commit epoch {checkpoint_commit_epoch}"
+        )));
+    }
+    let mut previous_epoch = start_epoch;
+    for change in changes {
+        if change.commit_epoch <= previous_epoch {
+            return Err(HawDBError::Storage(format!(
+                "search projection relationship change commit epoch {} is not greater than previous epoch {previous_epoch}",
+                change.commit_epoch
+            )));
+        }
+        if change.commit_epoch > checkpoint_commit_epoch {
+            return Err(HawDBError::Storage(format!(
+                "search projection relationship change commit epoch {} exceeds checkpoint commit epoch {checkpoint_commit_epoch}",
+                change.commit_epoch
+            )));
+        }
+        if let RelationshipChangeCapture::Captured {
+            upsert_rel_ids,
+            delete_rel_document_ids,
+            ..
+        } = &change.changes
+        {
+            if !upsert_rel_ids.windows(2).all(|pair| pair[0] < pair[1]) {
+                return Err(HawDBError::Storage(format!(
+                    "search projection relationship change at commit epoch {} has unordered or duplicate upsert rel ids",
+                    change.commit_epoch
+                )));
+            }
+            if !delete_rel_document_ids
+                .windows(2)
+                .all(|pair| pair[0] < pair[1])
+            {
+                return Err(HawDBError::Storage(format!(
+                    "search projection relationship change at commit epoch {} has unordered or duplicate delete document ids",
+                    change.commit_epoch
+                )));
+            }
+        }
+        previous_epoch = change.commit_epoch;
+    }
+    Ok(())
+}
+
+fn has_relationship_search_projection_section(image: &CheckpointImage<'_>) -> bool {
+    image.capture_relationship_search_changes
+        || image.search_projection_relationship_change_log_start_epoch > 0
+        || !image.search_projection_relationship_changes.is_empty()
+}
+
 pub fn encode_checkpoint_body(image: &CheckpointImage<'_>, generation: u64) -> Result<String> {
     encode_checkpoint_body_with_changes(
         image,
@@ -250,6 +373,38 @@ pub(crate) fn encode_checkpoint_body_with_changes<'a>(
             relational_changes,
         ));
     }
+    if has_relationship_search_projection_section(image) {
+        validate_search_projection_relationship_checkpoint_changes(
+            image.search_projection_relationship_change_log_start_epoch,
+            image.commit_epoch,
+            image.search_projection_relationship_changes.iter(),
+        )?;
+        body.push_str(&format!(
+            "search_projection_relationship_change_log_start_epoch\t{}\n",
+            image.search_projection_relationship_change_log_start_epoch
+        ));
+        for change in image.search_projection_relationship_changes {
+            let kind = encode_relationship_search_projection_change_kind(&change.changes);
+            let (upserts, deletes) = match &change.changes {
+                RelationshipChangeCapture::Captured {
+                    upsert_rel_ids,
+                    delete_rel_document_ids,
+                    ..
+                } => (
+                    upsert_rel_ids.as_slice(),
+                    delete_rel_document_ids.as_slice(),
+                ),
+                RelationshipChangeCapture::RequiresRebuild { .. } => (&[][..], &[][..]),
+            };
+            body.push_str(&format!(
+                "search_projection_relationship_change\t{}\t{}\t{}\t{}\n",
+                change.commit_epoch,
+                kind,
+                encode_u64_vec(upserts.iter().copied()),
+                encode_string_vec(deletes),
+            ));
+        }
+    }
     for label in image.catalog.labels() {
         if !label.name.is_empty() {
             body.push_str(&format!(
@@ -314,6 +469,20 @@ pub(crate) fn encode_checkpoint_body_with_changes<'a>(
                 property.id.0,
                 encode_string(&crate::text::encode_property_default(&default.value)),
                 encode_string(&crate::text::encode_value(&default.backfill_value))
+            ));
+        }
+    }
+    // A separate record kind: checkpoints without active backfill cursors keep
+    // their exact pre-change bytes, and older binaries reject this line.
+    for (property_id, last_record_id) in image.catalog.property_backfill_cursors() {
+        if image
+            .catalog
+            .property_descriptor(property_id)
+            .is_some_and(|property| property.state == hawdb_core::SchemaObjectState::Backfill)
+        {
+            body.push_str(&format!(
+                "property_backfill_cursor\t{}\t{}\n",
+                property_id.0, last_record_id
             ));
         }
     }
@@ -548,27 +717,51 @@ pub fn split_checkpoint_checksum(text: &str) -> Result<(&str, u64)> {
     Ok((body, checksum))
 }
 
+const MAX_STACK_FIELDS: usize = 8;
+
+/// Splits a tab-separated checkpoint line onto the stack for lines with at
+/// most `MAX_STACK_FIELDS` fields (all valid V1 checkpoint lines have <= 7).
+/// Returns `MAX_STACK_FIELDS + 1` when a line exceeds that bound so callers
+/// reject it without heap allocation.
+fn split_line_fields(line: &str) -> ([&str; MAX_STACK_FIELDS], usize) {
+    let mut fields = [""; MAX_STACK_FIELDS];
+    let mut count = 0usize;
+    for field in line.split('\t') {
+        if count == MAX_STACK_FIELDS {
+            return (fields, MAX_STACK_FIELDS + 1);
+        }
+        fields[count] = field;
+        count += 1;
+    }
+    (fields, count)
+}
+
 #[doc(hidden)]
 pub fn relational_checkpoint_metadata(body: &str) -> Result<Option<DurableArtifactMetadata>> {
     let mut encoded_len = None;
     let mut encoded_checksum = None;
     let mut encoded_sha256 = None;
     for line in body.lines() {
-        let fields = line.split('\t').collect::<Vec<_>>();
-        match fields.as_slice() {
-            ["relational_checkpoint_encoded_len", raw] if encoded_len.is_none() => {
+        let Some((key, raw)) = line.split_once('\t') else {
+            continue;
+        };
+        if raw.contains('\t') {
+            continue;
+        }
+        match key {
+            "relational_checkpoint_encoded_len" if encoded_len.is_none() => {
                 encoded_len = Some(crate::text::parse_u64(
                     raw,
                     "relational checkpoint encoded length",
                 )?);
             }
-            ["relational_checkpoint_encoded_checksum", raw] if encoded_checksum.is_none() => {
+            "relational_checkpoint_encoded_checksum" if encoded_checksum.is_none() => {
                 encoded_checksum = Some(crate::text::parse_u64(
                     raw,
                     "relational checkpoint encoded checksum",
                 )?);
             }
-            ["relational_checkpoint_encoded_sha256", raw] if encoded_sha256.is_none() => {
+            "relational_checkpoint_encoded_sha256" if encoded_sha256.is_none() => {
                 encoded_sha256 = Some(raw.parse().map_err(|error| {
                     HawDBError::or_stop(&error, || {
                         HawDBError::Storage(format!(
@@ -577,9 +770,9 @@ pub fn relational_checkpoint_metadata(body: &str) -> Result<Option<DurableArtifa
                     })
                 })?);
             }
-            ["relational_checkpoint_encoded_len", _]
-            | ["relational_checkpoint_encoded_checksum", _]
-            | ["relational_checkpoint_encoded_sha256", _] => {
+            "relational_checkpoint_encoded_len"
+            | "relational_checkpoint_encoded_checksum"
+            | "relational_checkpoint_encoded_sha256" => {
                 return Err(HawDBError::Storage(
                     "checkpoint contains duplicate relational artifact metadata".to_string(),
                 ));
@@ -717,6 +910,9 @@ pub struct DecodedCheckpoint {
     pub search_projection_change_log_start_epoch: Option<u64>,
     pub search_projection_change_log_retained_bytes: usize,
     pub search_projection_graph_changes: Vec<SearchProjectionGraphChange>,
+    pub search_projection_relationship_change_log_start_epoch: Option<u64>,
+    pub search_projection_relationship_change_log_retained_bytes: usize,
+    pub search_projection_relationship_changes: Vec<SearchProjectionRelationshipChange>,
     pub search_projection_database_identity: Option<Uuid>,
     pub initial_import_source_fingerprint: Option<String>,
     pub basic_statistics: BasicGraphStatistics,
@@ -772,8 +968,13 @@ pub fn parse_checkpoint(
         ));
     }
     for line in lines {
-        let fields = line.split('\t').collect::<Vec<_>>();
-        match fields.as_slice() {
+        let (fields, field_count) = split_line_fields(line);
+        let fields = if field_count <= MAX_STACK_FIELDS {
+            &fields[..field_count]
+        } else {
+            &[]
+        };
+        match fields {
             ["version", version] => {
                 if saw_storage_version {
                     return Err(HawDBError::Storage(
@@ -864,6 +1065,45 @@ pub fn parse_checkpoint(
                     })?;
                 state.search_projection_graph_changes.push(change);
             }
+            ["search_projection_relationship_change_log_start_epoch", raw] => {
+                if state
+                    .search_projection_relationship_change_log_start_epoch
+                    .is_some()
+                {
+                    return Err(HawDBError::Storage(
+                        "checkpoint contains duplicate search projection relationship change log start epoch"
+                            .to_string(),
+                    ));
+                }
+                state.search_projection_relationship_change_log_start_epoch = Some(parse_u64(
+                    raw,
+                    "search projection relationship change log start epoch",
+                )?);
+            }
+            ["search_projection_relationship_change", raw_commit_epoch, raw_kind, raw_upserts, raw_deletes] =>
+            {
+                let change = SearchProjectionRelationshipChange {
+                    commit_epoch: parse_u64(
+                        raw_commit_epoch,
+                        "search projection relationship change commit epoch",
+                    )?,
+                    changes: decode_relationship_search_projection_changes(
+                        raw_kind,
+                        raw_upserts,
+                        raw_deletes,
+                    )?,
+                };
+                state.search_projection_relationship_change_log_retained_bytes = state
+                    .search_projection_relationship_change_log_retained_bytes
+                    .checked_add(change.estimated_retained_bytes())
+                    .ok_or_else(|| {
+                        HawDBError::Storage(
+                            "search projection relationship change log retained byte count overflow"
+                                .to_string(),
+                        )
+                    })?;
+                state.search_projection_relationship_changes.push(change);
+            }
             ["label", raw_id, raw_name] => {
                 catalog.import_label(
                     LabelId(parse_u32(raw_id, "label id")?),
@@ -938,6 +1178,16 @@ pub fn parse_checkpoint(
                 if !catalog.set_property_default(id, Some(default)) {
                     return Err(HawDBError::Storage(format!(
                         "checkpoint property default references missing property {}",
+                        id.0
+                    )));
+                }
+            }
+            ["property_backfill_cursor", raw_id, raw_cursor] => {
+                let id = PropertyId(parse_u32(raw_id, "property backfill cursor id")?);
+                let last_record_id = parse_u64(raw_cursor, "property backfill cursor")?;
+                if !catalog.set_property_backfill_cursor(id, Some(last_record_id)) {
+                    return Err(HawDBError::Storage(format!(
+                        "checkpoint property backfill cursor references missing or non-backfill property {}",
                         id.0
                     )));
                 }
@@ -1332,6 +1582,9 @@ mod shared_change_tests {
             next_rel_id: 0,
             search_projection_change_log_start_epoch: 0,
             search_projection_graph_changes: &[],
+            capture_relationship_search_changes: false,
+            search_projection_relationship_change_log_start_epoch: 0,
+            search_projection_relationship_changes: &[],
             statistics: &statistics,
             projected_graphs: &projected_graphs,
             initial_import_source_fingerprint: None,
@@ -1409,6 +1662,9 @@ mod shared_change_tests {
             next_rel_id: 0,
             search_projection_change_log_start_epoch: 0,
             search_projection_graph_changes: &changes,
+            capture_relationship_search_changes: false,
+            search_projection_relationship_change_log_start_epoch: 0,
+            search_projection_relationship_changes: &[],
             statistics: &statistics,
             projected_graphs: &projected_graphs,
             initial_import_source_fingerprint: None,
@@ -1433,5 +1689,184 @@ mod shared_change_tests {
             encode_checkpoint_body_with_changes(&metadata, 7, shared.iter().map(Arc::as_ref))
                 .is_err()
         );
+    }
+
+    #[test]
+    fn relationship_search_projection_changes_round_trip_and_preserve_v1_bytes() {
+        let catalog = Catalog::default();
+        let statistics = GraphStatistics::default();
+        let projected_graphs = BTreeMap::new();
+
+        // Disabled/empty omits relationship lines completely (byte-identical v1).
+        let v1_image = CheckpointImage {
+            catalog: &catalog,
+            commit_epoch: 3,
+            next_node_id: 2,
+            next_rel_id: 1,
+            search_projection_change_log_start_epoch: 0,
+            search_projection_graph_changes: &[],
+            capture_relationship_search_changes: false,
+            search_projection_relationship_change_log_start_epoch: 0,
+            search_projection_relationship_changes: &[],
+            statistics: &statistics,
+            projected_graphs: &projected_graphs,
+            initial_import_source_fingerprint: None,
+            search_projection_database_identity: None,
+            relational_checkpoint: None,
+        };
+        let v1_encoded = encode_checkpoint_body(&v1_image, 1).unwrap();
+        assert!(!v1_encoded.contains("search_projection_relationship_change"));
+
+        // Enabled/populated round-trips exact + rebuild barriers identically across ordinary and controlled encoders.
+        let rel_changes = vec![
+            SearchProjectionRelationshipChange {
+                commit_epoch: 2,
+                changes: RelationshipChangeCapture::Captured {
+                    upsert_rel_ids: vec![1, 4],
+                    delete_rel_document_ids: vec!["relationship:LINKS:old-1".to_string()],
+                    encoded_bytes: 2 * std::mem::size_of::<u64>()
+                        + "relationship:LINKS:old-1".len(),
+                },
+            },
+            SearchProjectionRelationshipChange {
+                commit_epoch: 3,
+                changes: RelationshipChangeCapture::RequiresRebuild {
+                    reason: RelationshipChangeRebuildReason::CaptureLimitExceeded,
+                },
+            },
+        ];
+        let v2_image = CheckpointImage {
+            capture_relationship_search_changes: true,
+            search_projection_relationship_change_log_start_epoch: 1,
+            search_projection_relationship_changes: &rel_changes,
+            ..v1_image
+        };
+        let v2_encoded = encode_checkpoint_body(&v2_image, 1).unwrap();
+        let v2_controlled = encode_checkpoint_body_with_work_context(
+            &v2_image,
+            1,
+            std::iter::empty(),
+            &crate::background::CheckpointWorkContext::default(),
+        )
+        .unwrap();
+        assert_eq!(v2_encoded, v2_controlled);
+        let mut decoded = DecodedCheckpoint::default();
+        parse_checkpoint(&v2_encoded, &mut Catalog::default(), &mut decoded).unwrap();
+        assert_eq!(
+            decoded.search_projection_relationship_change_log_start_epoch,
+            Some(1)
+        );
+        assert_eq!(decoded.search_projection_relationship_changes, rel_changes);
+
+        // Reject duplicate start epoch, non-empty rebuild barrier, unknown kind, and non-monotonic epochs.
+        let dup_start =
+            format!("{v2_encoded}search_projection_relationship_change_log_start_epoch\t1\n");
+        assert!(parse_checkpoint(
+            &dup_start,
+            &mut Catalog::default(),
+            &mut DecodedCheckpoint::default()
+        )
+        .is_err());
+        let bad_kind = format!(
+            "{v1_encoded}search_projection_relationship_change_log_start_epoch\t0\nsearch_projection_relationship_change\t1\tunknown\t\t\n"
+        );
+        assert!(parse_checkpoint(
+            &bad_kind,
+            &mut Catalog::default(),
+            &mut DecodedCheckpoint::default()
+        )
+        .is_err());
+        let non_empty_barrier = format!(
+            "{v1_encoded}search_projection_relationship_change_log_start_epoch\t0\nsearch_projection_relationship_change\t1\trebuild_capture_limit\t1\t\n"
+        );
+        assert!(parse_checkpoint(
+            &non_empty_barrier,
+            &mut Catalog::default(),
+            &mut DecodedCheckpoint::default()
+        )
+        .is_err());
+        let mut unordered = rel_changes.clone();
+        unordered.swap(0, 1);
+        let unordered_image = CheckpointImage {
+            search_projection_relationship_changes: &unordered,
+            ..v2_image
+        };
+        assert!(encode_checkpoint_body(&unordered_image, 1).is_err());
+    }
+
+    #[test]
+    fn metadata_scan_and_parse_avoid_per_line_field_vec_allocations() {
+        use std::fmt::Write;
+        let mut body = String::new();
+        writeln!(body, "{CHECKPOINT_HEADER_V1}").unwrap();
+        writeln!(
+            body,
+            "version\t{}",
+            crate::durable_manifest::STORAGE_VERSION
+        )
+        .unwrap();
+        writeln!(body, "generation\t1").unwrap();
+        writeln!(body, "commit_epoch\t128").unwrap();
+        writeln!(body, "next_node_id\t129").unwrap();
+        writeln!(body, "next_rel_id\t1").unwrap();
+        writeln!(body, "canonical_records\ttrue").unwrap();
+        writeln!(body, "search_projection_change_log_start_epoch\t0").unwrap();
+        for i in 1..=128u64 {
+            writeln!(body, "search_projection_change\t{i}\t{i}\t\texact\t").unwrap();
+        }
+        writeln!(body, "stat_commit_epoch\t128").unwrap();
+        writeln!(body, "stat_node_count\t128").unwrap();
+        writeln!(body, "stat_relationship_count\t0").unwrap();
+
+        let obs = crate::test_allocator::AllocationObservation::start_all();
+        let meta = relational_checkpoint_metadata(&body).unwrap();
+        let meta_stats = obs.finish_stats();
+        assert!(meta.is_none());
+        assert_eq!(
+            meta_stats.allocations, 0,
+            "relational_checkpoint_metadata allocated on heap: {meta_stats:?}"
+        );
+
+        let mut catalog = Catalog::default();
+        let mut state = DecodedCheckpoint::default();
+        state.search_projection_graph_changes.reserve(128);
+        let obs = crate::test_allocator::AllocationObservation::start_all();
+        parse_checkpoint(&body, &mut catalog, &mut state).unwrap();
+        let parse_stats = obs.finish_stats();
+        assert_eq!(state.search_projection_graph_changes.len(), 128);
+        // Each change legitimately allocates its 1-element upsert_node_ids Vec;
+        // zero extra per-line Vec<&str> allocations remain.
+        assert_eq!(
+            parse_stats.allocations, 128,
+            "unexpected extra allocations in parse_checkpoint: {parse_stats:?}"
+        );
+
+        // Overlong lines (> MAX_STACK_FIELDS) still fail closed without allocating.
+        let overlong = format!("{body}a\tb\tc\td\te\tf\tg\th\ti\n");
+        let obs = crate::test_allocator::AllocationObservation::start_all();
+        let err = relational_checkpoint_metadata(&overlong);
+        let err_stats = obs.finish_stats();
+        assert!(err.unwrap().is_none());
+        assert_eq!(err_stats.allocations, 0);
+        assert!(parse_checkpoint(
+            &overlong,
+            &mut Catalog::default(),
+            &mut DecodedCheckpoint::default()
+        )
+        .unwrap_err()
+        .to_string()
+        .contains("invalid checkpoint line"));
+        // 3-field metadata lines are still ignored, and duplicate 2-field keys fail closed.
+        let extra_tab = format!("{body}relational_checkpoint_encoded_len\t1\textra\n");
+        assert!(relational_checkpoint_metadata(&extra_tab)
+            .unwrap()
+            .is_none());
+        let dup_meta = format!(
+            "{body}relational_checkpoint_encoded_len\t1\nrelational_checkpoint_encoded_len\t2\n"
+        );
+        assert!(relational_checkpoint_metadata(&dup_meta)
+            .unwrap_err()
+            .to_string()
+            .contains("duplicate relational artifact metadata"));
     }
 }

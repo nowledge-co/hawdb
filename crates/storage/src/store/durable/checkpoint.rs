@@ -34,7 +34,7 @@ use crate::store::{
 use hawdb_storage::{
     cache::ManifestGeneration,
     config::{DurableCompression, WalReplayConfig},
-    durability::durable_replace_file,
+    durability::durable_replace_file_retrying,
     projection::SearchProjectionGraphChange,
     relational::{
         encode_relational_checkpoint_with_work_context, CheckpointOutputIo, RelationalDecodeLimits,
@@ -168,7 +168,7 @@ impl DurableStore {
         {
             let unit = work.start_unit().map_err(HawDBError::from_storage_error)?;
             let _wave = work.io_wave().map_err(HawDBError::from_storage_error)?;
-            durable_replace_file(&tmp_path, &path)?;
+            durable_replace_file_retrying(&tmp_path, &path)?;
             temporary.0 = None;
             unit.finish();
         }
@@ -210,10 +210,13 @@ impl DurableStore {
         Ok(metadata)
     }
 
+    pub(in crate::store) fn checkpoint_staging_path(&self, generation: u64) -> PathBuf {
+        self.root_path
+            .join(format!(".checkpoint.{generation}.prepare"))
+    }
+
     pub(in crate::store) fn prepare_checkpoint_staging(&self, generation: u64) -> Result<PathBuf> {
-        let staging_path = self
-            .root_path
-            .join(format!(".checkpoint.{generation}.prepare"));
+        let staging_path = self.checkpoint_staging_path(generation);
         // Another retained preparation may own this generation. Atomic
         // creation must fail rather than delete its private recovery files.
         fs::create_dir(&staging_path)?;
@@ -258,7 +261,7 @@ impl DurableStore {
         source_scan_publication: Option<source_scan::SourceScanPublication>,
     ) -> Result<()> {
         if publish_projected_graph_artifacts {
-            durable_replace_file(
+            durable_replace_file_retrying(
                 &staging_path.join(PROJECTED_GRAPHS_FILE),
                 &self.projected_graphs_path,
             )?;
@@ -272,7 +275,10 @@ impl DurableStore {
                 source_scan::SOURCE_SCAN_PAYLOAD_FILE,
                 source_scan::SOURCE_SCAN_DESCRIPTOR_FILE,
             ] {
-                durable_replace_file(&staging_path.join(file), &self.root_path.join(file))?;
+                durable_replace_file_retrying(
+                    &staging_path.join(file),
+                    &self.root_path.join(file),
+                )?;
             }
         } else {
             remove_source_scan_artifacts(&self.root_path)?;
@@ -302,6 +308,7 @@ impl DurableStore {
         if manifest.is_some_and(|manifest| {
             manifest.checkpoint_generation == Some(generation)
                 || manifest.graph_artifact_generation == Some(generation)
+                || manifest.property_projection_generation == Some(generation)
                 || manifest.wal_generation == generation
         }) {
             return Err(HawDBError::StorageIntegrity(format!(
@@ -351,6 +358,7 @@ impl DurableStore {
             hawdb_storage::relational::relational_row_page_artifact_file(generation),
             hawdb_storage::relational::relational_row_page_root_descriptor_file(generation),
             hawdb_storage::relational::relational_row_page_root_key_file(generation),
+            hawdb_storage::relational::relational_row_page_dir_blocks_file(generation),
             hawdb_storage::relational::relational_row_page_manifest_generation_file(generation),
             hawdb_storage::relational::relational_overflow_extent_file(generation),
             hawdb_storage::relational::relational_overflow_descriptor_file(generation),
@@ -395,6 +403,8 @@ impl DurableStore {
         let CheckpointManifestArtifacts {
             graph_generation,
             graph_source_commit_epoch,
+            property_projection_generation,
+            property_projection_source_commit_epoch,
             checkpoint,
             relational_checkpoint: _,
             canonical_manifest,
@@ -429,6 +439,8 @@ impl DurableStore {
                 property_spill_manifest.encoded_checksum,
             ),
             property_spill_manifest_encoded_sha256: Some(property_spill_manifest.encoded_sha256),
+            property_projection_generation: Some(property_projection_generation),
+            property_projection_source_commit_epoch: Some(property_projection_source_commit_epoch),
             property_projection_manifest_encoded_len: Some(
                 property_projection_manifest.encoded_len,
             ),
@@ -510,8 +522,14 @@ impl DurableStore {
         let generation = manifest.checkpoint_epoch;
         self.previous_graph_generation = Some(self.graph_generation());
         self.previous_adjacency_generation = Some(self.adjacency_generation());
+        self.previous_property_projection_generation = Some(self.property_projection_generation());
         self.graph_artifact_generation = manifest.graph_generation().unwrap_or(generation);
         self.graph_artifact_source_commit_epoch = manifest.graph_source_commit_epoch();
+        self.property_projection_generation = manifest.property_projection_generation();
+        self.property_projection_source_commit_epoch = manifest
+            .property_projection_manifest_encoded_len
+            .is_some()
+            .then(|| manifest.property_projection_source_commit_epoch());
         self.wal_append_file = None;
         self.wal_append_owner = None;
         self.checkpoint_path = manifest.checkpoint_path(&self.root_path);
@@ -543,6 +561,7 @@ impl DurableStore {
         self.property_projection_manifest_encoded_sha256 =
             manifest.property_projection_manifest_encoded_sha256;
         self.relational_row_generation_artifacts = manifest.relational_row_generation_artifacts;
+        self.relational_row_dir_chunked = None;
         self.relational_overflow_generation_artifacts =
             manifest.relational_overflow_generation_artifacts;
         self.relational_index_generation_artifacts = manifest.relational_index_generation_artifacts;
@@ -556,7 +575,8 @@ impl DurableStore {
         self.safe_reclaim_commit_epoch = manifest.safe_reclaim_commit_epoch;
         self.wal_replay_start_lsn = manifest.wal_replay_start_lsn;
         self.next_lsn = manifest.next_lsn;
-        self.wal_bytes = fs::metadata(&self.wal_path)?.len();
+        let wal_bytes = fs::metadata(&self.wal_path)?.len();
+        self.set_synced_wal_bytes(wal_bytes);
         if manifest.next_lsn == manifest.wal_replay_start_lsn {
             self.wal_uncheckpointed_since = None;
         }
@@ -576,6 +596,7 @@ impl DurableStore {
             Arc::clone(&self.segment_cache),
             self.store_id,
             &mut graph_manifest_budget,
+            self.read_only,
         )?;
         self.canonical_adjacency = load_published_canonical_adjacency(
             &self.root_path,

@@ -12,12 +12,11 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use super::cjk_tokenizer::ANALYZER_FORMAT_VERSION;
-use super::{
-    document_token_fields, visit_token_list, SearchAnalyzerLexicon, SearchDocument, TokenOccurrence,
-};
+use super::{document_token_fields, SearchAnalyzerLexicon, SearchDocument, TokenOccurrence};
 #[cfg(test)]
 use super::{BM25_B, BM25_K1};
+#[cfg(test)]
+use crate::analyzer_stream::visit_token_list;
 use crate::bounded_file::read_bounded_file;
 use crate::build_control::checkpoint;
 use crate::build_memory::reserved::{native_path, Grant};
@@ -26,6 +25,7 @@ use crate::build_memory::{
 };
 use crate::build_term::Term;
 use crate::error::{HawDBError, Result};
+use crate::lexical_term_policy::SearchLexicalOversizedTermPolicy;
 use hawdb_core::{
     ResourceBudgetError, ResourceBudgetKind, ResourceBudgetScope, RuntimeTaskContext,
 };
@@ -40,6 +40,7 @@ use std::collections::{BTreeMap, BTreeSet, BinaryHeap};
 use std::io::{BufReader, BufWriter, Read, Seek, SeekFrom, Write};
 use std::num::{NonZeroU64, NonZeroUsize};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, AtomicU8, AtomicUsize, Ordering};
 use std::sync::Arc;
 
 #[cfg(test)]
@@ -54,6 +55,7 @@ pub(crate) mod retraction;
 pub(crate) mod source;
 pub(crate) use source::DocumentSource;
 mod documents;
+pub(crate) use documents::DocumentIdProber;
 use documents::DocumentLookup;
 mod query_context;
 pub(super) use query_context::AccountedQueryReport;
@@ -73,9 +75,12 @@ mod spill_memory;
 use spill_memory::{PendingPostings, RunPosting};
 mod manifest_encoding;
 mod posting_cache;
+mod posting_directory;
 mod posting_merge;
 mod posting_ranges;
-pub(crate) use posting_cache::PostingBlockCache;
+pub(crate) use posting_cache::{PostingBlockCache, SharedPostingBlockCache};
+pub(crate) use posting_directory::ManifestDirectorySource;
+use posting_directory::{PostingBlockDirectory, ResolvedPostingBlocks};
 mod reader_admission;
 pub(super) use reader_admission::{Identity as ReaderIdentity, OpenContext as ReaderOpenContext};
 mod posting_codec;
@@ -133,9 +138,27 @@ pub(super) fn admitted_manifest_generation(
     Ok(result.ok().map(|body| body.generation))
 }
 
+const SINGLE_STEM_FORMAT_VERSION_PREFIX: &[u8] =
+    b"hawdb-search-analyzer-v6-single-stem-sql-ngram-lang:";
+const COMPOUND_SPLITTING_DIGEST_MARKER: &[u8] = b"\x03compound_splitting:v1\0";
+
+fn language_prefix(analyzer: &SearchAnalyzerLexicon) -> &'static [u8] {
+    if analyzer.legacy_language {
+        crate::cjk_tokenizer::LANGUAGE_ANALYZER_FORMAT_VERSION_PREFIX
+    } else {
+        SINGLE_STEM_FORMAT_VERSION_PREFIX
+    }
+}
+
 pub(super) fn analyzer_digest(analyzer: &SearchAnalyzerLexicon) -> u64 {
     let mut digest = Digest::new();
-    digest.update(ANALYZER_FORMAT_VERSION);
+    if let Some(language) = analyzer.analyzer_language() {
+        digest.update(language_prefix(analyzer));
+        digest.update(language.as_str().as_bytes());
+        digest.update(&[0]);
+    } else {
+        digest.update(analyzer.format_version_bytes());
+    }
     for rule in &analyzer.alias_rules {
         for input in &rule.inputs {
             digest.update(input.as_bytes());
@@ -151,6 +174,9 @@ pub(super) fn analyzer_digest(analyzer: &SearchAnalyzerLexicon) -> u64 {
     for stopword in &analyzer.stopwords {
         digest.update(stopword.as_bytes());
         digest.update(&[0]);
+    }
+    if analyzer.compound_splitting() {
+        digest.update(COMPOUND_SPLITTING_DIGEST_MARKER);
     }
     digest.finish()
 }
@@ -168,7 +194,13 @@ pub(super) fn analyzer_digest_with_context(
         Ok(())
     };
     checkpoint(task)?;
-    update(ANALYZER_FORMAT_VERSION)?;
+    if let Some(language) = analyzer.analyzer_language() {
+        update(language_prefix(analyzer))?;
+        update(language.as_str().as_bytes())?;
+        update(&[0])?;
+    } else {
+        update(analyzer.format_version_bytes())?;
+    }
     for rule in &analyzer.alias_rules {
         checkpoint(task)?;
         for input in &rule.inputs {
@@ -185,6 +217,9 @@ pub(super) fn analyzer_digest_with_context(
     for stopword in &analyzer.stopwords {
         update(stopword.as_bytes())?;
         update(&[0])?;
+    }
+    if analyzer.compound_splitting() {
+        update(COMPOUND_SPLITTING_DIGEST_MARKER)?;
     }
     checkpoint(task)?;
     Ok(digest.finish())
@@ -255,17 +290,31 @@ pub(crate) const DEFAULT_MAX_QUERY_ANALYZED_TERMS: usize = 1024;
 
 /// How a lexical query with more scored terms than `max_query_terms` is
 /// treated. The cap bounds scoring work and stream memory per query.
+#[repr(u8)]
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum LexicalQueryTermPolicy {
     /// Refuse the query: results are complete BM25 for the supplied query,
     /// or an error naming the cap.
     #[default]
-    Exact,
+    Exact = 0,
     /// Score the `max_query_terms` most selective terms (lowest corpus
     /// document frequency, then term bytes) and report
     /// `text_query_terms_reduced`. Lossy by design: documents matching only
     /// the dropped terms are not candidates.
-    MostSelective,
+    MostSelective = 1,
+}
+
+impl LexicalQueryTermPolicy {
+    const fn to_u8(self) -> u8 {
+        self as u8
+    }
+
+    const fn from_u8(value: u8) -> Self {
+        match value {
+            1 => Self::MostSelective,
+            _ => Self::Exact,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -278,6 +327,7 @@ pub(super) struct LexicalProjectionConfig {
     pub target_block_bytes: NonZeroU64,
     pub max_block_bytes: NonZeroU64,
     pub max_term_bytes: NonZeroU64,
+    pub oversized_term_policy: SearchLexicalOversizedTermPolicy,
     pub max_document_tokens: NonZeroUsize,
     pub max_document_source_bytes: NonZeroU64,
     /// Scored terms per query.
@@ -310,6 +360,13 @@ impl LexicalProjectionConfig {
             self.analyzed_query_term_limit()
         ))
     }
+
+    pub(crate) const fn skip_term_bytes_above(&self) -> Option<NonZeroU64> {
+        match self.oversized_term_policy {
+            SearchLexicalOversizedTermPolicy::Reject => None,
+            SearchLexicalOversizedTermPolicy::Skip => Some(self.max_term_bytes),
+        }
+    }
 }
 
 impl Default for LexicalProjectionConfig {
@@ -323,6 +380,8 @@ impl Default for LexicalProjectionConfig {
             target_block_bytes: NonZeroU64::new(1024 * 1024).unwrap(),
             max_block_bytes: NonZeroU64::new(2 * 1024 * 1024).unwrap(),
             max_term_bytes: crate::SearchLexicalTermPolicy::default().max_term_bytes(),
+            oversized_term_policy: crate::SearchLexicalTermPolicy::default()
+                .oversized_term_policy(),
             max_document_tokens: NonZeroUsize::new(1_000_000).unwrap(),
             max_document_source_bytes: NonZeroU64::new(4 * 1024 * 1024).unwrap(),
             max_query_terms: NonZeroUsize::new(DEFAULT_MAX_QUERY_TERMS).unwrap(),
@@ -559,10 +618,10 @@ impl Posting {
 }
 
 #[derive(Debug)]
-struct DeltaDocument {
-    document_len: u32,
-    frequencies: BTreeMap<String, u32>,
-    resident_bytes: u64,
+pub(crate) struct DeltaDocument {
+    pub(crate) document_len: u32,
+    pub(crate) frequencies: BTreeMap<String, u32>,
+    pub(crate) resident_bytes: u64,
     base: Option<Arc<BaseDocumentTerms>>,
 }
 
@@ -666,10 +725,21 @@ impl LexicalMiniDelta {
             .saturating_sub(removed_delete)
             .saturating_add(delta.total_resident_bytes());
         if required > config.mini_delta_bytes.get() {
-            return Err(HawDBError::Storage(format!(
-                "lexical mini-delta requires {required} bytes, exceeding {}",
-                config.mini_delta_bytes
-            )));
+            return Err(crate::build_control::ConfiguredBudgetRefusal {
+                resource: hawdb_core::ResourceBudgetKind::MemoryBytes,
+                scope: hawdb_core::ResourceBudgetScope::Operator,
+                owner: "lexical mini-delta",
+                requested: required,
+                used: 0,
+                budget: config.mini_delta_bytes.get(),
+                budget_option:
+                    hawdb_core::ResourceBudgetOption::LexicalProjectionConfigMiniDeltaBytes,
+                message: format!(
+                    "lexical mini-delta requires {required} bytes, exceeding {}",
+                    config.mini_delta_bytes
+                ),
+            }
+            .into_error());
         }
         // A retained query snapshot must not force a map clone for rejected work.
         let current = Arc::make_mut(self);
@@ -780,7 +850,7 @@ impl LexicalMiniDelta {
     }
 }
 
-fn analyze_delta_document(
+pub(crate) fn analyze_delta_document(
     document: &SearchDocument,
     analyzer: &SearchAnalyzerLexicon,
     config: LexicalProjectionConfig,
@@ -803,12 +873,17 @@ fn analyze_delta_document_with_workspace(
     workspace: Option<&crate::analyzer_workspace::Workspace>,
 ) -> Result<DeltaDocument> {
     let mut accumulator = DocumentAnalysis::new(&document.id, config)?;
+    let control = crate::analyzer_stream::Control {
+        workspace,
+        skip_term_bytes_above: config.skip_term_bytes_above(),
+        ..crate::analyzer_stream::Control::default()
+    };
     for (field, (text, weight)) in document_token_fields(document).enumerate() {
         let field = u8::try_from(field).expect("document analysis has at most six fields");
-        crate::analyzer_stream::visit_token_list_with_workspace(
+        crate::analyzer_stream::visit_token_list_with_control(
             text,
             analyzer,
-            workspace,
+            control,
             |term, occurrence| accumulator.push(term, occurrence, field, weight),
         )?;
     }
@@ -829,10 +904,21 @@ fn admit_document_source(document: &SearchDocument, config: LexicalProjectionCon
                 }),
         );
     if source_bytes as u64 > config.max_document_source_bytes.get() {
-        return Err(HawDBError::Storage(format!(
-            "lexical document {} uses {source_bytes} source bytes, exceeding {}",
-            document.id, config.max_document_source_bytes
-        )));
+        return Err(crate::build_control::ConfiguredBudgetRefusal {
+            resource: hawdb_core::ResourceBudgetKind::MemoryBytes,
+            scope: hawdb_core::ResourceBudgetScope::Operator,
+            owner: "lexical document source",
+            requested: source_bytes as u64,
+            used: 0,
+            budget: config.max_document_source_bytes.get(),
+            budget_option:
+                hawdb_core::ResourceBudgetOption::LexicalProjectionConfigMaxDocumentSourceBytes,
+            message: format!(
+                "lexical document {} uses {source_bytes} source bytes, exceeding {}",
+                document.id, config.max_document_source_bytes
+            ),
+        }
+        .into_error());
     }
     Ok(())
 }
@@ -844,11 +930,46 @@ struct AnalyzedTerm {
 
 fn admit_term_bytes(bytes: u64, max_term_bytes: NonZeroU64) -> Result<()> {
     if bytes > max_term_bytes.get() {
-        return Err(HawDBError::Storage(format!(
-            "lexical term uses {bytes} bytes, exceeding {max_term_bytes}"
-        )));
+        return Err(crate::build_control::ConfiguredBudgetRefusal {
+            resource: hawdb_core::ResourceBudgetKind::MemoryBytes,
+            scope: hawdb_core::ResourceBudgetScope::Operator,
+            owner: "lexical term",
+            requested: bytes,
+            used: 0,
+            budget: max_term_bytes.get(),
+            budget_option: hawdb_core::ResourceBudgetOption::LexicalProjectionConfigMaxTermBytes,
+            message: format!("lexical term uses {bytes} bytes, exceeding {max_term_bytes}"),
+        }
+        .into_error());
     }
     Ok(())
+}
+
+pub(super) fn admit_or_skip_term_bytes(
+    bytes: u64,
+    max_term_bytes: NonZeroU64,
+    oversized_term_policy: SearchLexicalOversizedTermPolicy,
+) -> Result<bool> {
+    if bytes > max_term_bytes.get() {
+        return match oversized_term_policy {
+            SearchLexicalOversizedTermPolicy::Reject => {
+                Err(crate::build_control::ConfiguredBudgetRefusal {
+                    resource: hawdb_core::ResourceBudgetKind::MemoryBytes,
+                    scope: hawdb_core::ResourceBudgetScope::Operator,
+                    owner: "lexical term",
+                    requested: bytes,
+                    used: 0,
+                    budget: max_term_bytes.get(),
+                    budget_option:
+                        hawdb_core::ResourceBudgetOption::LexicalProjectionConfigMaxTermBytes,
+                    message: format!("lexical term uses {bytes} bytes, exceeding {max_term_bytes}"),
+                }
+                .into_error())
+            }
+            SearchLexicalOversizedTermPolicy::Skip => Ok(false),
+        };
+    }
+    Ok(true)
 }
 
 struct DocumentAnalysis<'a> {
@@ -932,7 +1053,13 @@ impl<'a> DocumentAnalysis<'a> {
         field: u8,
         weight: usize,
     ) -> Result<()> {
-        admit_term_bytes(term.len() as u64, self.config.max_term_bytes)?;
+        if !admit_or_skip_term_bytes(
+            term.len() as u64,
+            self.config.max_term_bytes,
+            self.config.oversized_term_policy,
+        )? {
+            return Ok(());
+        }
         let previous = self.frequencies.get(&term);
         if occurrence == TokenOccurrence::UniqueInField
             && previous.is_some_and(|entry| entry.last_field == field)
@@ -941,10 +1068,21 @@ impl<'a> DocumentAnalysis<'a> {
         }
         let required_tokens = u64::from(self.document_len).saturating_add(weight as u64);
         if required_tokens > self.config.max_document_tokens.get() as u64 {
-            return Err(HawDBError::Storage(format!(
-                "lexical document {} produced at least {required_tokens} tokens, exceeding {}",
-                self.document_id, self.config.max_document_tokens,
-            )));
+            return Err(crate::build_control::ConfiguredBudgetRefusal {
+                resource: hawdb_core::ResourceBudgetKind::WorkUnits,
+                scope: hawdb_core::ResourceBudgetScope::Operator,
+                owner: "lexical document tokens",
+                requested: weight as u64,
+                used: u64::from(self.document_len),
+                budget: self.config.max_document_tokens.get() as u64,
+                budget_option:
+                    hawdb_core::ResourceBudgetOption::LexicalProjectionConfigMaxDocumentTokens,
+                message: format!(
+                    "lexical document {} produced at least {required_tokens} tokens, exceeding {}",
+                    self.document_id, self.config.max_document_tokens,
+                ),
+            }
+            .into_error());
         }
         let document_len = u32::try_from(required_tokens)
             .map_err(|_| HawDBError::Storage("lexical document length exceeds u32".to_string()))?;
@@ -1154,8 +1292,76 @@ impl LexicalCorpusStatistics {
         Ok(())
     }
 
-    pub(super) const fn document_count(&self) -> usize {
+    pub(crate) fn retract_term_sets<'a>(
+        &mut self,
+        retractions: impl Iterator<Item = (u32, &'a BTreeSet<String>)>,
+    ) -> Result<()> {
+        let invalid = || HawDBError::Storage("invalid lexical corpus retraction".into());
+        let mut staged = self.clone();
+        for (length, terms) in retractions {
+            let count = staged.document_count.checked_sub(1).ok_or_else(invalid)?;
+            let total_len = staged
+                .total_document_len
+                .checked_sub(u64::from(length))
+                .ok_or_else(invalid)?;
+            for term in terms {
+                if let Some(frequency) = staged.document_frequencies.get_mut(term) {
+                    *frequency = frequency.checked_sub(1).ok_or_else(invalid)?;
+                }
+            }
+            if staged
+                .document_frequencies
+                .values()
+                .any(|frequency| *frequency > count as u64)
+                || (count == 0 && total_len != 0)
+            {
+                return Err(invalid());
+            }
+            staged.document_count = count;
+            staged.total_document_len = total_len;
+        }
+        *self = staged;
+        Ok(())
+    }
+
+    pub(crate) const fn document_count(&self) -> usize {
         self.document_count
+    }
+
+    pub(crate) fn average_document_len(&self) -> f64 {
+        if self.document_count == 0 {
+            0.0
+        } else {
+            self.total_document_len as f64 / self.document_count as f64
+        }
+    }
+
+    pub(crate) fn add_overlay_document_terms(
+        &mut self,
+        document_len: u32,
+        query_terms: &BTreeSet<String>,
+        term_frequencies: &BTreeMap<String, u32>,
+    ) -> Result<()> {
+        self.document_count = self
+            .document_count
+            .checked_add(1)
+            .ok_or_else(|| HawDBError::Storage("lexical corpus document count overflow".into()))?;
+        self.total_document_len = self
+            .total_document_len
+            .checked_add(u64::from(document_len))
+            .ok_or_else(|| HawDBError::Storage("lexical corpus length overflow".into()))?;
+        for term in query_terms {
+            if term_frequencies.contains_key(term) {
+                if let Some(entry) = self.document_frequencies.get_mut(term) {
+                    *entry = entry.checked_add(1).ok_or_else(|| {
+                        HawDBError::Storage("lexical corpus document frequency overflow".into())
+                    })?;
+                } else {
+                    self.document_frequencies.insert(term.clone(), 1);
+                }
+            }
+        }
+        Ok(())
     }
 
     pub(crate) fn document_frequency(&self, term: &str) -> u64 {
@@ -1176,13 +1382,159 @@ pub(super) struct ProducerReferences {
     pub(super) artifact: hawdb_storage::immutable_object::ObjectReference,
 }
 
+const VERIFIED_TERM_RUN_SETS: usize = 128;
+const VERIFIED_TERM_RUN_WAYS: usize = 2;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct VerifiedTermRunKey {
+    block_offset: u64,
+    block_length: u64,
+    block_checksum: u64,
+    term_meta: u64,
+}
+
+impl VerifiedTermRunKey {
+    fn new(block: &BlockDescriptor, term_offset: usize, document_frequency: u32) -> Option<Self> {
+        let term_offset = u32::try_from(term_offset).ok()?;
+        Some(Self {
+            block_offset: block.offset,
+            block_length: block.length,
+            block_checksum: block.checksum,
+            term_meta: (u64::from(term_offset) << 32) | u64::from(document_frequency),
+        })
+    }
+
+    #[inline]
+    fn hash(&self) -> u64 {
+        let mut h = self.block_checksum ^ self.block_offset.rotate_left(13);
+        h ^= self.term_meta.wrapping_mul(0x517c_c1b7_2722_0a95);
+        (h ^ (h >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9)
+    }
+
+    #[inline]
+    fn set_index(&self) -> usize {
+        (self.hash() as usize) & (VERIFIED_TERM_RUN_SETS - 1)
+    }
+}
+
+#[derive(Debug)]
+struct VerifiedTermRunSlot {
+    /// Seqlock generation: `0` = empty, odd = writer active, even > 0 = stable.
+    seq: AtomicU64,
+    block_offset: AtomicU64,
+    block_length: AtomicU64,
+    block_checksum: AtomicU64,
+    term_meta: AtomicU64,
+}
+
+impl VerifiedTermRunSlot {
+    const fn empty() -> Self {
+        Self {
+            seq: AtomicU64::new(0),
+            block_offset: AtomicU64::new(0),
+            block_length: AtomicU64::new(0),
+            block_checksum: AtomicU64::new(0),
+            term_meta: AtomicU64::new(0),
+        }
+    }
+
+    #[inline]
+    fn matches(&self, key: VerifiedTermRunKey) -> bool {
+        let s1 = self.seq.load(Ordering::Acquire);
+        if s1 == 0 || (s1 & 1) == 1 {
+            return false;
+        }
+        let eq = self.block_checksum.load(Ordering::Relaxed) == key.block_checksum
+            && self.block_offset.load(Ordering::Relaxed) == key.block_offset
+            && self.block_length.load(Ordering::Relaxed) == key.block_length
+            && self.term_meta.load(Ordering::Relaxed) == key.term_meta;
+        std::sync::atomic::fence(Ordering::Acquire);
+        let s2 = self.seq.load(Ordering::Relaxed);
+        eq && s1 == s2
+    }
+
+    fn write(&self, key: VerifiedTermRunKey) {
+        let s = self.seq.load(Ordering::Relaxed);
+        if (s & 1) == 1 {
+            return;
+        }
+        if self
+            .seq
+            .compare_exchange(s, s.wrapping_add(1), Ordering::AcqRel, Ordering::Relaxed)
+            .is_err()
+        {
+            return;
+        }
+        // Prevent payload-field stores from reordering before the odd seqlock
+        // transition observed by concurrent readers.
+        std::sync::atomic::fence(Ordering::Release);
+        self.block_checksum
+            .store(key.block_checksum, Ordering::Relaxed);
+        self.block_offset.store(key.block_offset, Ordering::Relaxed);
+        self.block_length.store(key.block_length, Ordering::Relaxed);
+        self.term_meta.store(key.term_meta, Ordering::Relaxed);
+        let next = s.wrapping_add(2);
+        self.seq
+            .store(if next == 0 { 2 } else { next }, Ordering::Release);
+    }
+}
+
+/// Fixed-size inline lock-free 2-way set-associative cache of
+/// `(block_offset, block_length, block_checksum, term_offset, df)` tuples whose
+/// concatenated `LXP1` frames have already passed full structural payload
+/// validation under this reader.
+///
+/// Bound to exact physical block bytes via `block_checksum`, so any on-disk
+/// corruption without checksum update fails in `read_block_into`, and any
+/// mutated block with a recomputed checksum misses this table and re-runs full
+/// fail-closed validation across every frame before yielding a posting.
+/// Uses pure `AtomicU64` seqlock slots (zero `unsafe`, zero heap allocation,
+/// zero `Mutex` allocation on macOS).
+#[derive(Debug)]
+struct VerifiedTermRuns {
+    sets: [[VerifiedTermRunSlot; VERIFIED_TERM_RUN_WAYS]; VERIFIED_TERM_RUN_SETS],
+}
+
+impl VerifiedTermRuns {
+    fn new() -> Self {
+        Self {
+            sets: std::array::from_fn(|_| std::array::from_fn(|_| VerifiedTermRunSlot::empty())),
+        }
+    }
+
+    fn contains(&self, key: VerifiedTermRunKey) -> bool {
+        let set = &self.sets[key.set_index()];
+        set[0].matches(key) || set[1].matches(key)
+    }
+
+    fn insert(&self, key: VerifiedTermRunKey) {
+        let set = &self.sets[key.set_index()];
+        if set[0].matches(key) || set[1].matches(key) {
+            return;
+        }
+        let way = if set[0].seq.load(Ordering::Relaxed) == 0 {
+            0
+        } else if set[1].seq.load(Ordering::Relaxed) == 0 {
+            1
+        } else {
+            ((key.hash() >> 16) as usize) & (VERIFIED_TERM_RUN_WAYS - 1)
+        };
+        set[way].write(key);
+    }
+}
+
 #[derive(Debug)]
 pub(super) struct LexicalProjectionReader {
     manifest: ManifestBody,
+    posting_directory: PostingBlockDirectory,
     file: Arc<File>,
     config: LexicalProjectionConfig,
+    runtime_max_query_terms: AtomicUsize,
+    runtime_max_query_analyzed_terms: AtomicUsize,
+    runtime_query_term_policy: AtomicU8,
     required_term_bytes: u64,
     producer_references: Option<ProducerReferences>,
+    verified_term_runs: VerifiedTermRuns,
     // Only build-created readers retain an operation-owned metadata lease.
     _build_memory: Option<QueryMemoryLease>,
     // Admitted immutable readers retain capacity without construction execution.
@@ -1192,6 +1544,49 @@ pub(super) struct LexicalProjectionReader {
 enum ManifestFile<'a> {
     Path(&'a Path),
     Held(File),
+}
+
+#[derive(Clone, Copy)]
+struct ManifestIdentity {
+    source_graph_commit_epoch: Option<u64>,
+    analyzer_digest: u64,
+    documents_digest: u64,
+}
+
+struct ManifestLoadContext<'a> {
+    identity: ManifestIdentity,
+    config: LexicalProjectionConfig,
+    build: Option<(&'a BuildMemory, &'a RuntimeTaskContext)>,
+    build_memory: Option<QueryMemoryLease>,
+    captured_object: Option<hawdb_storage::immutable_object::ObjectReference>,
+    lazy_verify: bool,
+    raw_manifest_bytes: Option<&'a [u8]>,
+    manifest_source: Option<ManifestDirectorySource<'a>>,
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct LexicalProjectionIdentity {
+    pub generation: u64,
+    pub source_graph_commit_epoch: Option<u64>,
+    pub analyzer_digest: u64,
+    pub documents_digest: u64,
+}
+
+#[cfg(test)]
+struct ScoreTestOptions<'a> {
+    delta: &'a LexicalMiniDelta,
+    max_term_bytes: NonZeroU64,
+    retained_score_limit: Option<usize>,
+    global_statistics: Option<&'a LexicalCorpusStatistics>,
+    prune_blocks: bool,
+}
+
+struct DocumentScoreContext<'a> {
+    stream_idf: &'a [f64],
+    delta: &'a LexicalMiniDelta,
+    global_statistics: Option<&'a LexicalCorpusStatistics>,
+    average_document_len: f64,
+    reuse_filter: bool,
 }
 
 impl LexicalProjectionReader {
@@ -1207,6 +1602,7 @@ impl LexicalProjectionReader {
                         .capacity()
                         .saturating_mul(std::mem::size_of::<BlockDescriptor>()),
                 )
+                .saturating_add(self.posting_directory.retained_capacity_bytes())
                 .saturating_add(crate::build_memory::ACCOUNT_METADATA_BYTES),
             |bytes, block| {
                 bytes
@@ -1214,6 +1610,37 @@ impl LexicalProjectionReader {
                     .saturating_add(block.max_key.capacity())
             },
         )
+    }
+
+    pub(super) fn set_query_term_config(&self, config: LexicalProjectionConfig) {
+        self.runtime_max_query_terms
+            .store(config.max_query_terms.get(), Ordering::Release);
+        self.runtime_max_query_analyzed_terms
+            .store(config.max_query_analyzed_terms.get(), Ordering::Release);
+        self.runtime_query_term_policy
+            .store(config.query_term_policy.to_u8(), Ordering::Release);
+    }
+
+    pub(crate) fn effective_max_query_terms(&self) -> NonZeroUsize {
+        NonZeroUsize::new(self.runtime_max_query_terms.load(Ordering::Acquire))
+            .unwrap_or(self.config.max_query_terms)
+    }
+
+    pub(crate) fn effective_analyzed_query_term_limit(&self) -> usize {
+        self.runtime_max_query_analyzed_terms
+            .load(Ordering::Acquire)
+            .max(self.effective_max_query_terms().get())
+    }
+
+    pub(crate) fn effective_analyzed_query_term_error(&self) -> HawDBError {
+        HawDBError::Storage(format!(
+            "lexical query produced more than {} analyzed terms (max_query_analyzed_terms)",
+            self.effective_analyzed_query_term_limit()
+        ))
+    }
+
+    pub(crate) fn effective_query_term_policy(&self) -> LexicalQueryTermPolicy {
+        LexicalQueryTermPolicy::from_u8(self.runtime_query_term_policy.load(Ordering::Acquire))
     }
 
     pub(super) fn producer_references(&self) -> Option<ProducerReferences> {
@@ -1244,6 +1671,10 @@ impl LexicalProjectionReader {
         let first = blocks.next()?;
         let last = blocks.next_back().unwrap_or(first);
         Some((first.min_key.as_str(), last.max_key.as_str()))
+    }
+
+    pub(super) fn artifact_file(&self) -> &File {
+        &self.file
     }
 
     pub(super) fn load(
@@ -1285,12 +1716,20 @@ impl LexicalProjectionReader {
         Self::load_decoded_manifest(
             ManifestFile::Held(artifact),
             manifest,
-            expected_source_epoch,
-            expected_analyzer_digest,
-            expected_documents_digest,
-            config,
-            None,
-            None,
+            ManifestLoadContext {
+                identity: ManifestIdentity {
+                    source_graph_commit_epoch: expected_source_epoch,
+                    analyzer_digest: expected_analyzer_digest,
+                    documents_digest: expected_documents_digest,
+                },
+                config,
+                build: None,
+                build_memory: None,
+                captured_object: None,
+                lazy_verify: false,
+                raw_manifest_bytes: Some(&bytes),
+                manifest_source: None,
+            },
         )
     }
 
@@ -1316,16 +1755,24 @@ impl LexicalProjectionReader {
             return Ok(None);
         }
         let bytes = read_bounded_file(&manifest_path, config.max_manifest_bytes.get())?;
-        Self::load_manifest_bytes(
+        let manifest_source = ManifestDirectorySource::Path {
+            len: bytes.len() as u64,
+            path: &manifest_path,
+        };
+        Self::load_manifest_bytes_with_source(
             root,
             &bytes,
             expected_source_epoch,
             expected_analyzer_digest,
             expected_documents_digest,
             config,
+            None,
+            false,
+            Some(manifest_source),
         )
     }
 
+    #[cfg(test)]
     pub(super) fn load_manifest_bytes(
         root: &Path,
         bytes: &[u8],
@@ -1334,6 +1781,34 @@ impl LexicalProjectionReader {
         expected_documents_digest: u64,
         config: LexicalProjectionConfig,
     ) -> Result<Option<Arc<Self>>> {
+        Self::load_manifest_bytes_with_source(
+            root,
+            bytes,
+            expected_source_epoch,
+            expected_analyzer_digest,
+            expected_documents_digest,
+            config,
+            None,
+            false,
+            None,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn load_manifest_bytes_with_source(
+        root: &Path,
+        bytes: &[u8],
+        expected_source_epoch: Option<u64>,
+        expected_analyzer_digest: u64,
+        expected_documents_digest: u64,
+        config: LexicalProjectionConfig,
+        fd_pool: Option<(
+            &hawdb_storage::file_io::ReadOnlyFilePool,
+            Option<hawdb_storage::file_io::PooledEvictionPinFactory>,
+        )>,
+        lazy_verify: bool,
+        manifest_source: Option<ManifestDirectorySource<'_>>,
+    ) -> Result<Option<Arc<Self>>> {
         if bytes.len() as u64 > config.max_manifest_bytes.get() {
             return Err(HawDBError::Storage(
                 "lexical projection manifest exceeds its read budget".to_string(),
@@ -1341,19 +1816,37 @@ impl LexicalProjectionReader {
         }
         let manifest = ManifestBody::decode(bytes)?;
         let artifact_path = root.join(&manifest.artifact_file);
+        let source = match fd_pool {
+            Some((pool, pin_factory)) => ManifestFile::Held(File::open_pooled_read_only_with_pin(
+                pool,
+                &artifact_path,
+                manifest.artifact_len,
+                pin_factory,
+            )?),
+            None => ManifestFile::Path(&artifact_path),
+        };
         Self::load_decoded_manifest(
-            ManifestFile::Path(&artifact_path),
+            source,
             manifest,
-            expected_source_epoch,
-            expected_analyzer_digest,
-            expected_documents_digest,
-            config,
-            None,
-            None,
+            ManifestLoadContext {
+                identity: ManifestIdentity {
+                    source_graph_commit_epoch: expected_source_epoch,
+                    analyzer_digest: expected_analyzer_digest,
+                    documents_digest: expected_documents_digest,
+                },
+                config,
+                build: None,
+                build_memory: None,
+                captured_object: None,
+                lazy_verify,
+                raw_manifest_bytes: Some(bytes),
+                manifest_source,
+            },
         )
     }
 
-    pub(super) fn load_captured_manifest_bytes(
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn load_captured_manifest_bytes_with_object(
         bytes: &[u8],
         expected_source_epoch: Option<u64>,
         expected_analyzer_digest: u64,
@@ -1361,6 +1854,7 @@ impl LexicalProjectionReader {
         config: LexicalProjectionConfig,
         file: File,
         generation: u64,
+        captured_object: Option<hawdb_storage::immutable_object::ObjectReference>,
     ) -> Result<Option<Arc<Self>>> {
         if bytes.len() as u64 > config.max_manifest_bytes.get() {
             return Err(HawDBError::Execution(
@@ -1376,33 +1870,45 @@ impl LexicalProjectionReader {
         Self::load_decoded_manifest(
             ManifestFile::Held(file),
             manifest,
-            expected_source_epoch,
-            expected_analyzer_digest,
-            expected_documents_digest,
-            config,
-            None,
-            None,
+            ManifestLoadContext {
+                identity: ManifestIdentity {
+                    source_graph_commit_epoch: expected_source_epoch,
+                    analyzer_digest: expected_analyzer_digest,
+                    documents_digest: expected_documents_digest,
+                },
+                config,
+                build: None,
+                build_memory: None,
+                captured_object,
+                lazy_verify: false,
+                raw_manifest_bytes: None,
+                manifest_source: None,
+            },
         )
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn load_decoded_manifest(
         artifact_file: ManifestFile<'_>,
         decoded: ManifestBody,
-        expected_source_epoch: Option<u64>,
-        expected_analyzer_digest: u64,
-        expected_documents_digest: u64,
-        config: LexicalProjectionConfig,
-        context: Option<(&BuildMemory, &RuntimeTaskContext)>,
-        build_memory: Option<QueryMemoryLease>,
+        load: ManifestLoadContext<'_>,
     ) -> Result<Option<Arc<Self>>> {
+        let ManifestLoadContext {
+            identity,
+            config,
+            build: context,
+            build_memory,
+            captured_object,
+            lazy_verify,
+            raw_manifest_bytes,
+            manifest_source,
+        } = load;
         // Bind after the lease so the decoded payload drops first on every early return.
-        let manifest = decoded;
+        let mut manifest = decoded;
         let task = context.map(|(_, task)| task);
         task.map_or(Ok(()), checkpoint)?;
-        if manifest.source_graph_commit_epoch != expected_source_epoch
-            || manifest.analyzer_digest != expected_analyzer_digest
-            || manifest.documents_digest != expected_documents_digest
+        if manifest.source_graph_commit_epoch != identity.source_graph_commit_epoch
+            || manifest.analyzer_digest != identity.analyzer_digest
+            || manifest.documents_digest != identity.documents_digest
         {
             return Ok(None);
         }
@@ -1426,14 +1932,30 @@ impl LexicalProjectionReader {
                 "lexical projection artifact length mismatch".to_string(),
             ));
         }
-        let (length, digest) = match context {
-            Some((memory, task)) => build_manifest::file_digest(&file, memory, task)?,
-            None => file_digest(&file)?,
-        };
-        if length != manifest.artifact_len || digest != manifest.artifact_checksum {
-            return Err(HawDBError::Storage(
-                "lexical projection artifact checksum mismatch".to_string(),
-            ));
+        let skip_full_digest = lazy_verify
+            || captured_object.is_some_and(|reference| {
+                reader_admission::known_verified_lexical_checksum(reference)
+                    == Some(manifest.artifact_checksum)
+                    && hawdb_storage::immutable_object::verified_file_unchanged(reference, &file)
+            });
+        if !skip_full_digest {
+            let (length, digest) = match context {
+                Some((memory, task)) => build_manifest::file_digest(&file, memory, task)?,
+                None => file_digest(&file)?,
+            };
+            if length != manifest.artifact_len || digest != manifest.artifact_checksum {
+                return Err(HawDBError::Storage(
+                    "lexical projection artifact checksum mismatch".to_string(),
+                ));
+            }
+            if let Some(reference) = captured_object
+                && hawdb_storage::immutable_object::verified_file_unchanged(reference, &file)
+            {
+                reader_admission::remember_verified_lexical_checksum(
+                    reference,
+                    manifest.artifact_checksum,
+                );
+            }
         }
         let mut header = [0u8; 24];
         let mut cloned = file.try_clone()?;
@@ -1447,12 +1969,25 @@ impl LexicalProjectionReader {
                 "lexical projection artifact header mismatch".to_string(),
             ));
         }
+        let posting_directory = PostingBlockDirectory::build(
+            &mut manifest.blocks,
+            raw_manifest_bytes,
+            manifest_source,
+            config.max_block_bytes.get(),
+        )?;
         Ok(Some(Arc::new(Self {
             manifest,
+            posting_directory,
             file: Arc::new(file),
             config,
+            runtime_max_query_terms: AtomicUsize::new(config.max_query_terms.get()),
+            runtime_max_query_analyzed_terms: AtomicUsize::new(
+                config.max_query_analyzed_terms.get(),
+            ),
+            runtime_query_term_policy: AtomicU8::new(config.query_term_policy.to_u8()),
             required_term_bytes,
             producer_references: None,
+            verified_term_runs: VerifiedTermRuns::new(),
             _build_memory: build_memory,
             _reader_memory: None,
         })))
@@ -1466,6 +2001,36 @@ impl LexicalProjectionReader {
         self.manifest.artifact_len
     }
 
+    #[cfg(test)]
+    pub(crate) fn diag_block_stats(
+        &self,
+    ) -> (u64, u64, usize, usize, usize, usize, usize, bool, usize) {
+        let mut doc_blocks = 0usize;
+        let mut inline_bytes = 0usize;
+        let mut str_cap_bytes = 0usize;
+        let mut str_len_bytes = 0usize;
+        for b in &self.manifest.blocks {
+            inline_bytes += std::mem::size_of_val(b);
+            str_cap_bytes += b.min_key.capacity() + b.max_key.capacity();
+            str_len_bytes += b.min_key.len() + b.max_key.len();
+            if b.kind == BlockKind::Documents {
+                doc_blocks += 1;
+            }
+        }
+        (
+            self.manifest.posting_count,
+            self.manifest.posting_bytes,
+            doc_blocks,
+            self.posting_directory
+                .posting_block_count(&self.manifest.blocks),
+            inline_bytes,
+            str_cap_bytes,
+            str_len_bytes,
+            self.posting_directory.is_paged(),
+            self.posting_directory.anchor_count(),
+        )
+    }
+
     pub(super) fn validate_term_limit(&self, max_term_bytes: NonZeroU64) -> Result<()> {
         admit_term_bytes(self.required_term_bytes, max_term_bytes)
     }
@@ -1476,11 +2041,27 @@ impl LexicalProjectionReader {
             .iter()
     }
 
+    #[cfg(test)]
     pub(super) fn tokenize_query(
         &self,
         text: &str,
         analyzer: &SearchAnalyzerLexicon,
         max_term_bytes: NonZeroU64,
+    ) -> Result<BTreeSet<String>> {
+        self.tokenize_query_with_policy(
+            text,
+            analyzer,
+            max_term_bytes,
+            self.config.oversized_term_policy,
+        )
+    }
+
+    pub(super) fn tokenize_query_with_policy(
+        &self,
+        text: &str,
+        analyzer: &SearchAnalyzerLexicon,
+        max_term_bytes: NonZeroU64,
+        oversized_term_policy: SearchLexicalOversizedTermPolicy,
     ) -> Result<BTreeSet<String>> {
         if text.len() as u64 > self.config.query_memory_bytes.get() {
             return Err(self.query_memory_error(
@@ -1492,27 +2073,46 @@ impl LexicalProjectionReader {
         }
         let mut terms = BTreeSet::new();
         let mut retained_bytes = 0u64;
-        visit_token_list(text, analyzer, |term, _| {
-            admit_term_bytes(term.len() as u64, max_term_bytes)?;
-            if !terms.contains(&term) {
-                if terms.len() >= self.config.analyzed_query_term_limit() {
-                    return Err(self.config.analyzed_query_term_error());
+        let control = crate::analyzer_stream::Control {
+            query: true,
+            skip_term_bytes_above: match oversized_term_policy {
+                SearchLexicalOversizedTermPolicy::Reject => None,
+                SearchLexicalOversizedTermPolicy::Skip => Some(max_term_bytes),
+            },
+            ..crate::analyzer_stream::Control::default()
+        };
+        crate::analyzer_stream::visit_token_list_with_control(
+            text,
+            analyzer,
+            control,
+            |term, _| {
+                if !admit_or_skip_term_bytes(
+                    term.len() as u64,
+                    max_term_bytes,
+                    oversized_term_policy,
+                )? {
+                    return Ok(());
                 }
-                let requested = (term.len() as u64).saturating_add(32);
-                let next_bytes = retained_bytes.saturating_add(requested);
-                if next_bytes > self.config.query_memory_bytes.get() {
-                    return Err(self.query_memory_error(
-                        "lexical query terms",
-                        requested,
-                        retained_bytes,
-                        "lexical query terms exceed their memory budget",
-                    ));
+                if !terms.contains(&term) {
+                    if terms.len() >= self.effective_analyzed_query_term_limit() {
+                        return Err(self.effective_analyzed_query_term_error());
+                    }
+                    let requested = (term.len() as u64).saturating_add(32);
+                    let next_bytes = retained_bytes.saturating_add(requested);
+                    if next_bytes > self.config.query_memory_bytes.get() {
+                        return Err(self.query_memory_error(
+                            "lexical query terms",
+                            requested,
+                            retained_bytes,
+                            "lexical query terms exceed their memory budget",
+                        ));
+                    }
+                    retained_bytes = next_bytes;
+                    terms.insert(term);
                 }
-                retained_bytes = next_bytes;
-                terms.insert(term);
-            }
-            Ok(())
-        })?;
+                Ok(())
+            },
+        )?;
         Ok(terms)
     }
 
@@ -1531,7 +2131,8 @@ impl LexicalProjectionReader {
             requested,
             used,
             budget: self.config.query_memory_bytes.get(),
-            budget_option: "LexicalProjectionConfig.query_memory_bytes",
+            budget_option:
+                hawdb_core::ResourceBudgetOption::LexicalProjectionConfigQueryMemoryBytes,
             message: message.into(),
             retryable: false,
         }
@@ -1561,20 +2162,8 @@ impl LexicalProjectionReader {
         max_term_bytes: NonZeroU64,
         context: Option<QueryContext<'_>>,
     ) -> Result<LexicalCorpusStatistics> {
-        let ranges = self.posting_block_ranges(query_terms);
-        self.query_statistics_in_ranges(query_terms, &ranges, max_term_bytes, context)
-    }
-
-    /// Sums per-term document frequencies over the posting blocks in `ranges`,
-    /// one range per query term in set order, reading each block once.
-    fn query_statistics_in_ranges<T: Borrow<str> + Ord>(
-        &self,
-        query_terms: &BTreeSet<T>,
-        ranges: &[std::ops::Range<usize>],
-        max_term_bytes: NonZeroU64,
-        context: Option<QueryContext<'_>>,
-    ) -> Result<LexicalCorpusStatistics> {
-        self.query_statistics_in_ranges_cached(query_terms, ranges, max_term_bytes, context, None)
+        let resolved = self.resolve_posting_blocks(query_terms, context)?;
+        self.query_statistics_in_resolved(query_terms, &resolved, max_term_bytes, context, None)
     }
 
     pub(crate) fn query_statistics_cached<T: Borrow<str> + Ord>(
@@ -1584,28 +2173,29 @@ impl LexicalProjectionReader {
         context: Option<QueryContext<'_>>,
         cache: Option<&PostingBlockCache>,
     ) -> Result<LexicalCorpusStatistics> {
-        let ranges = self.posting_block_ranges(query_terms);
-        self.query_statistics_in_ranges_cached(query_terms, &ranges, max_term_bytes, context, cache)
+        let resolved = self.resolve_posting_blocks(query_terms, context)?;
+        self.query_statistics_in_resolved(query_terms, &resolved, max_term_bytes, context, cache)
     }
 
-    fn query_statistics_in_ranges_cached<T: Borrow<str> + Ord>(
+    fn query_statistics_in_resolved<T: Borrow<str> + Ord>(
         &self,
         query_terms: &BTreeSet<T>,
-        ranges: &[std::ops::Range<usize>],
+        resolved: &ResolvedPostingBlocks<'_>,
         max_term_bytes: NonZeroU64,
         context: Option<QueryContext<'_>>,
         cache: Option<&PostingBlockCache>,
     ) -> Result<LexicalCorpusStatistics> {
+        let ranges = resolved.ranges();
         debug_assert_eq!(ranges.len(), query_terms.len());
         query_context::check(context)?;
         self.validate_term_limit(max_term_bytes)?;
-        if query_terms.len() > self.config.analyzed_query_term_limit() {
-            return Err(self.config.analyzed_query_term_error());
+        if query_terms.len() > self.effective_analyzed_query_term_limit() {
+            return Err(self.effective_analyzed_query_term_error());
         }
         for term in query_terms.iter().map(query_term) {
             admit_term_bytes(term.len() as u64, max_term_bytes)?;
         }
-        let relevant_block_bytes = self.statistics_block_bytes(ranges);
+        let relevant_block_bytes = resolved.statistics_block_bytes();
         if relevant_block_bytes > self.config.query_memory_bytes.get() {
             return Err(self.query_memory_error(
                 "lexical query statistics",
@@ -1631,7 +2221,7 @@ impl LexicalProjectionReader {
         for (first_term, range) in ranges.iter().enumerate() {
             for index in range.start.max(visited)..range.end {
                 query_context::check(context)?;
-                let block = &self.manifest.blocks[index];
+                let block = resolved.block(index);
                 let (dictionary, read) = buffer.read_cached(
                     self,
                     block,
@@ -1733,11 +2323,13 @@ impl LexicalProjectionReader {
     ) -> Result<LexicalQueryReport> {
         self.score_with_term_limit_and_statistics(
             query_terms,
-            delta,
-            max_term_bytes,
-            retained_score_limit,
-            None,
-            false,
+            ScoreTestOptions {
+                delta,
+                max_term_bytes,
+                retained_score_limit,
+                global_statistics: None,
+                prune_blocks: false,
+            },
             allowed,
         )
     }
@@ -1758,25 +2350,22 @@ impl LexicalProjectionReader {
     ) -> Result<LexicalQueryReport> {
         self.score_with_term_limit_and_statistics(
             query_terms,
-            &LexicalMiniDelta::default(),
-            max_term_bytes,
-            retained_score_limit,
-            Some(statistics),
-            prune_blocks,
+            ScoreTestOptions {
+                delta: &LexicalMiniDelta::default(),
+                max_term_bytes,
+                retained_score_limit,
+                global_statistics: Some(statistics),
+                prune_blocks,
+            },
             allowed,
         )
     }
 
-    #[allow(clippy::too_many_arguments)]
     #[cfg(test)]
     fn score_with_term_limit_and_statistics(
         &self,
         query_terms: &BTreeSet<String>,
-        delta: &LexicalMiniDelta,
-        max_term_bytes: NonZeroU64,
-        retained_score_limit: Option<usize>,
-        global_statistics: Option<&LexicalCorpusStatistics>,
-        prune_blocks: bool,
+        options: ScoreTestOptions<'_>,
         allowed: impl FnMut(&str) -> Result<bool>,
     ) -> Result<LexicalQueryReport> {
         self.score_accounted(
@@ -1784,11 +2373,11 @@ impl LexicalProjectionReader {
             ScoringInputs {
                 posting_cache: None,
                 complete_candidate_limit: None,
-                delta,
-                max_term_bytes,
-                retained_score_limit,
-                global_statistics,
-                prune_blocks,
+                delta: options.delta,
+                max_term_bytes: options.max_term_bytes,
+                retained_score_limit: options.retained_score_limit,
+                global_statistics: options.global_statistics,
+                prune_blocks: options.prune_blocks,
                 context: None,
             },
             allowed,
@@ -1812,7 +2401,7 @@ impl LexicalProjectionReader {
         inputs: ScoringInputs<'_>,
         allowed: impl FnMut(&str) -> Result<bool>,
     ) -> Result<AccountedQueryReport> {
-        self.score_terms_with_filter(query_terms, inputs, false, None, allowed)
+        self.score_terms_with_filter(query_terms, inputs, false, None, None, allowed)
     }
 
     /// Internal predicates over a pinned view may reuse one result per document.
@@ -1833,7 +2422,25 @@ impl LexicalProjectionReader {
         floor: Option<f64>,
         allowed: impl FnMut(&str) -> Result<bool>,
     ) -> Result<AccountedQueryReport> {
-        self.score_terms_with_filter(query_terms, inputs, true, floor, allowed)
+        self.score_terms_with_filter(query_terms, inputs, true, floor, None, allowed)
+    }
+
+    pub(super) fn score_terms_with_allowed_ordinals_and_floor<T: Borrow<str> + Ord>(
+        &self,
+        query_terms: &BTreeSet<T>,
+        inputs: ScoringInputs<'_>,
+        floor: Option<f64>,
+        allowed_ordinals: &[u64],
+        allowed: impl FnMut(&str) -> Result<bool>,
+    ) -> Result<AccountedQueryReport> {
+        self.score_terms_with_filter(
+            query_terms,
+            inputs,
+            true,
+            floor,
+            Some(allowed_ordinals),
+            allowed,
+        )
     }
 
     fn score_terms_with_filter<T: Borrow<str> + Ord>(
@@ -1842,6 +2449,7 @@ impl LexicalProjectionReader {
         inputs: ScoringInputs<'_>,
         reuse_filter: bool,
         inherited_floor: Option<f64>,
+        allowed_ordinals: Option<&[u64]>,
         mut allowed: impl FnMut(&str) -> Result<bool>,
     ) -> Result<AccountedQueryReport> {
         let ScoringInputs {
@@ -1859,12 +2467,13 @@ impl LexicalProjectionReader {
         for term in query_terms.iter().map(query_term) {
             admit_term_bytes(term.len() as u64, max_term_bytes)?;
         }
-        if query_terms.len() > self.config.max_query_terms.get() {
+        let max_query_terms = self.effective_max_query_terms();
+        if query_terms.len() > max_query_terms.get() {
             return Err(HawDBError::Storage(format!(
                 "lexical query scores {} terms, exceeding max_query_terms {}; \
                  select the most selective terms first",
                 query_terms.len(),
-                self.config.max_query_terms
+                max_query_terms
             )));
         }
         if query_terms.is_empty() {
@@ -1884,44 +2493,68 @@ impl LexicalProjectionReader {
             .unwrap_or(0);
         // Resolve each term's posting blocks once; statistics, admission and
         // streams all reuse these ranges instead of rescanning the manifest.
-        let ranges = self.posting_block_ranges(query_terms);
+        let resolved = self.resolve_posting_blocks(query_terms, context)?;
+        let ranges = resolved.ranges();
         // Encoded bytes are shared by every term cursor. Decoded postings stay
         // private because cursors can advance through different frames.
-        let encoded_block_bytes = self.statistics_block_bytes(&ranges);
-        let admitted_stream_bytes = encoded_block_bytes.saturating_mul(4).saturating_add(
-            document_mapping_bytes.saturating_add(
-                query_terms.iter().map(query_term).zip(&ranges).fold(
-                    0u64,
-                    |bytes, (term, range)| {
-                        let (max_entries, references) = self
-                            .posting_blocks_in(range.clone())
-                            .iter()
-                            .fold((0u64, 0u64), |(entries, count), block| {
-                                (
-                                    entries.max(u64::from(block.entry_count)),
-                                    count.saturating_add(1),
-                                )
-                            });
-                        // Reserve actual validated posting and document block extents,
-                        // old/new decoded Vec capacity during block transitions,
-                        // decoded ordinal/frequency buffers, pointer-vector growth,
-                        // and retained query term copies.
-                        bytes
-                            .saturating_add(
-                                max_entries
-                                    .saturating_mul(4 * std::mem::size_of::<QueryPosting>() as u64),
-                            )
-                            .saturating_add(
-                                references.saturating_mul(
-                                    2 * std::mem::size_of::<&BlockDescriptor>() as u64,
-                                ),
-                            )
-                            .saturating_add((term.len() as u64).saturating_mul(3))
-                            .saturating_add(32)
-                    },
-                ),
-            ),
-        );
+        let encoded_block_bytes = resolved.statistics_block_bytes();
+        // Bound simultaneous decoded postings across active streams by the tighter
+        // of (a) per-term single-block/df caps and (b) the total postings across
+        // all distinct physical blocks covered by the query, avoiding O(terms * block_entries)
+        // over-reservation when many query terms share one ~1 MiB posting block.
+        let mut per_term_cap = 0u64;
+        let mut per_term_overhead = 0u64;
+        for (term, range) in query_terms.iter().map(query_term).zip(ranges) {
+            let (max_entries, references) = resolved.blocks_in(range.clone()).iter().fold(
+                (0u64, 0u64),
+                |(entries, count), block| {
+                    (
+                        entries.max(u64::from(block.entry_count)),
+                        count.saturating_add(1),
+                    )
+                },
+            );
+            let term_cap = match global_statistics {
+                Some(statistics) => max_entries.min(statistics.document_frequency(term)),
+                None => max_entries,
+            };
+            per_term_cap = per_term_cap.saturating_add(term_cap);
+            per_term_overhead = per_term_overhead
+                .saturating_add(
+                    references.saturating_mul(2 * std::mem::size_of::<&BlockDescriptor>() as u64),
+                )
+                .saturating_add((term.len() as u64).saturating_mul(3))
+                .saturating_add(32);
+        }
+        let mut sorted_ranges: Vec<(usize, usize)> =
+            ranges.iter().map(|r| (r.start, r.end)).collect();
+        sorted_ranges.sort_unstable();
+        let mut distinct_block_entries = 0u64;
+        let mut distinct_block_bytes = 0u64;
+        let mut distinct_blocks = 0usize;
+        let mut visited_block = 0usize;
+        for (start, end) in sorted_ranges {
+            let from = start.max(visited_block);
+            if from < end {
+                distinct_blocks = distinct_blocks.saturating_add(end - from);
+                for block in resolved.blocks_in(from..end) {
+                    distinct_block_entries =
+                        distinct_block_entries.saturating_add(u64::from(block.entry_count));
+                    distinct_block_bytes = distinct_block_bytes
+                        .saturating_add(block.length)
+                        .saturating_add(MAP_ENTRY_BYTES as u64);
+                }
+                visited_block = end;
+            }
+        }
+        let decoded_entry_slots = per_term_cap.min(distinct_block_entries);
+        let admitted_stream_bytes = encoded_block_bytes
+            .saturating_mul(2)
+            .saturating_add(document_mapping_bytes)
+            .saturating_add(
+                decoded_entry_slots.saturating_mul(4 * std::mem::size_of::<QueryPosting>() as u64),
+            )
+            .saturating_add(per_term_overhead);
         if admitted_stream_bytes > self.config.query_memory_bytes.get() {
             return Err(self.query_memory_error(
                 "lexical query streams",
@@ -1941,14 +2574,12 @@ impl LexicalProjectionReader {
                 let mut bytes = usize::try_from(admitted_stream_bytes).map_err(|_| {
                     HawDBError::Execution("lexical query workspace exceeds address space".into())
                 })?;
-                // Keep room for encoded document-block transitions. IDs borrow
-                // this storage; only the score collector retains owned copies.
+                // Keep room for encoded document-block transitions (`Vec::resize`
+                // growth up to 2x across `document_mapping_bytes` + this slot).
                 let document_bytes = usize::try_from(document_mapping_bytes).map_err(|_| {
                     HawDBError::Execution("lexical document block exceeds address space".into())
                 })?;
-                for _ in 0..3 {
-                    bytes = checked_add(bytes, document_bytes)?;
-                }
+                bytes = checked_add(bytes, document_bytes)?;
                 for _ in query_terms {
                     bytes = checked_add(bytes, 4 * MAP_ENTRY_BYTES)?;
                 }
@@ -1960,9 +2591,9 @@ impl LexicalProjectionReader {
         let local_statistics = global_statistics
             .is_none()
             .then(|| {
-                self.query_statistics_in_ranges_cached(
+                self.query_statistics_in_resolved(
                     query_terms,
-                    &ranges,
+                    &resolved,
                     max_term_bytes,
                     context,
                     posting_cache,
@@ -2023,163 +2654,340 @@ impl LexicalProjectionReader {
         let mut streams = Vec::new();
         let encoded = RefCell::new(PostingReadBuffer::default());
         let mut stream_idf = Vec::new();
+        let mut stream_remaining_upper = Vec::new();
+        let mut active_stream_count = 0usize;
         let mut candidate_postings = 0u64;
-        for (term, range) in query_terms.iter().map(query_term).zip(&ranges) {
+        for term in query_terms.iter().map(query_term) {
             let df = document_frequency.get(term).copied().unwrap_or(0);
             candidate_postings = candidate_postings.saturating_add(df as u64);
             if df > 0 {
+                active_stream_count += 1;
+            }
+        }
+        let prune = prune_blocks
+            && collector.has_floor()
+            && candidate_postings >= self.config.pruning_min_postings;
+        let single_stream = active_stream_count <= 1;
+        let shares_single_block = distinct_blocks <= 1;
+        // For exhaustive multi-block queries, only allow cache-backed lazy
+        // decoding when the cache can hold all distinct blocks concurrently;
+        // pruned queries and dynamic evictions are additionally bounded by
+        // switching the remaining run to eager decoding on the first reload.
+        let allow_cached_lazy = prune
+            || allowed_ordinals.is_some()
+            || posting_cache
+                .is_some_and(|cache| cache.can_hold_distinct_blocks(self, distinct_block_bytes));
+        for (term, range) in query_terms.iter().map(query_term).zip(ranges) {
+            let df = document_frequency.get(term).copied().unwrap_or(0);
+            if df > 0 {
+                let term_idf = idf(document_count, df);
                 streams.push(
                     TermPostingStream::with_context(
                         self,
                         term,
-                        self.posting_blocks_in(range.clone()),
+                        resolved.blocks_in(range.clone()),
                         context,
                         &encoded,
                     )
-                    .with_cache(posting_cache),
+                    .with_cache(posting_cache)
+                    .with_lazy_eligibility(single_stream, shares_single_block, allow_cached_lazy)
+                    .with_scoring_upper_bound(term_idf, average_document_len),
                 );
-                stream_idf.push(idf(document_count, df));
+                stream_idf.push(term_idf);
+                stream_remaining_upper.push(bm25_term_upper_bound(
+                    term_idf,
+                    u32::MAX,
+                    average_document_len,
+                ));
             }
         }
         let mut documents = DocumentLookup::new(self, context.map(|context| context.task));
         let mut group: Vec<(usize, QueryPosting)> = Vec::new();
         let mut blocks_skipped = 0u64;
-        let prune = prune_blocks
-            && collector.has_floor()
-            && candidate_postings >= self.config.pruning_min_postings;
-        let mut frontier = (!prune && streams.len() >= 8)
+        let mut frontier = (!prune && allowed_ordinals.is_none() && streams.len() >= 8)
             .then(|| posting_merge::OrdinalFrontier::new(streams.len()));
-        let mut order: Vec<(u64, usize)> =
-            Vec::with_capacity(if prune { streams.len() } else { 0 });
-        loop {
-            query_context::check(context)?;
-            let floor = if prune {
-                match (collector.floor(), inherited_floor) {
-                    (Some(local), Some(global)) => Some(local.max(global)),
-                    (local, global) => local.or(global),
+        let mut order: Vec<(u64, usize)> = Vec::with_capacity(if prune && streams.len() > 1 {
+            streams.len()
+        } else {
+            0
+        });
+        let mut allowed_cursor = 0usize;
+        if let Some(allowed_ords) = allowed_ordinals {
+            if allowed_ords.is_empty() {
+                for stream in &streams {
+                    blocks_skipped = blocks_skipped.saturating_add(stream.unread_blocks());
                 }
+                streams.clear();
             } else {
-                None
-            };
-            let ordinal = if let Some(frontier) = &mut frontier {
-                frontier.next_group(&mut streams, &mut group)?
-            } else {
-                order.clear();
-                let mut next_ordinal: Option<u64> = None;
-                for (index, stream) in streams.iter_mut().enumerate() {
-                    if let Some(ordinal) = stream.peek_ordinal()? {
-                        if floor.is_some() {
-                            order.push((ordinal, index));
-                        } else {
-                            // Exhaustive scoring and WAND warmup only need the
-                            // next ID, without storing or sorting the cursors.
-                            next_ordinal =
-                                Some(next_ordinal.map_or(ordinal, |next| next.min(ordinal)));
-                        }
+                let first_target = allowed_ords[0];
+                if first_target > 0 {
+                    for stream in &mut streams {
+                        stream.skip_to(first_target)?;
                     }
                 }
-                if floor.is_some() {
-                    order.sort_unstable();
-                    order.first().map(|&(ordinal, _)| ordinal)
-                } else {
-                    next_ordinal
+            }
+        }
+        if streams.is_empty() {
+            // No matching ordinals remain after initial skip.
+        } else if streams.len() == 1 {
+            let stream = &mut streams[0];
+            let term_idf = stream_idf[0];
+            let term_max_upper = stream_remaining_upper[0];
+            loop {
+                query_context::check(context)?;
+                let Some(ordinal) = stream.peek_ordinal()? else {
+                    break;
+                };
+                if let Some(allowed_ords) = allowed_ordinals {
+                    if allowed_cursor < allowed_ords.len() && allowed_ords[allowed_cursor] < ordinal
+                    {
+                        allowed_cursor += allowed_ords[allowed_cursor..]
+                            .partition_point(|&allowed_ord| allowed_ord < ordinal);
+                    }
+                    if allowed_cursor >= allowed_ords.len() {
+                        blocks_skipped = blocks_skipped.saturating_add(stream.unread_blocks());
+                        break;
+                    }
+                    let target = allowed_ords[allowed_cursor];
+                    if target > ordinal {
+                        stream.skip_to(target)?;
+                        continue;
+                    }
                 }
-            };
-            let Some(ordinal) = ordinal else {
-                break;
-            };
-            if let Some(floor) = floor {
-                // Block-Max WAND pivot: cursors are examined in ordinal order
-                // until their summed per-block bounds reach the retained floor.
-                // Every document below that pivot scores below the floor, so
-                // advancing the cursors past it cannot change the top-k.
-                // Prefix bounds are monotone. Binary search keeps the bound
-                // work O(m log m) for m active terms, without another buffer.
-                let pivot_index = order.partition_point(|&(candidate, _)| {
-                    // Use the scorer's term order so floating-point addition
-                    // preserves the componentwise contribution bound.
-                    let upper =
-                        streams
-                            .iter()
-                            .zip(&stream_idf)
-                            .fold(0.0, |upper, (stream, &idf)| {
-                                if stream
-                                    .peeked
-                                    .as_ref()
-                                    .is_some_and(|posting| posting.ordinal <= candidate)
-                                {
-                                    upper + stream.block_upper_bound(idf, average_document_len)
-                                } else {
-                                    upper
+                if prune
+                    && let Some(floor) = match (collector.floor(), inherited_floor) {
+                        (Some(local), Some(global)) => Some(local.max(global)),
+                        (local, global) => local.or(global),
+                    }
+                    && stream.cached_upper_bound < floor
+                {
+                    if term_max_upper < floor {
+                        blocks_skipped = blocks_skipped.saturating_add(stream.unread_blocks());
+                        break;
+                    }
+                    let target = stream
+                        .bounds
+                        .map(|bounds| bounds.last)
+                        .unwrap_or(ordinal)
+                        .checked_add(1)
+                        .ok_or_else(|| {
+                            HawDBError::Storage(
+                                "lexical block ordinal boundary overflow".to_string(),
+                            )
+                        })?;
+                    stream.skip_to(target)?;
+                    continue;
+                }
+                let posting = stream.take().expect("peeked lexical posting exists");
+                let (document_id, document_len) = documents.get(ordinal)?;
+                score_document(
+                    document_id,
+                    document_len,
+                    &[(0, posting)],
+                    DocumentScoreContext {
+                        stream_idf: &[term_idf],
+                        delta,
+                        global_statistics,
+                        average_document_len,
+                        reuse_filter,
+                    },
+                    &mut allowed,
+                    &mut collector,
+                )?;
+            }
+        } else {
+            loop {
+                query_context::check(context)?;
+                let floor = if prune {
+                    match (collector.floor(), inherited_floor) {
+                        (Some(local), Some(global)) => Some(local.max(global)),
+                        (local, global) => local.or(global),
+                    }
+                } else {
+                    None
+                };
+                let ordinal = if let Some(frontier) = &mut frontier {
+                    frontier.next_group(&mut streams, &mut group)?
+                } else {
+                    order.clear();
+                    let mut next_ordinal: Option<u64> = None;
+                    for (index, stream) in streams.iter_mut().enumerate() {
+                        if let Some(ordinal) = stream.peek_ordinal()? {
+                            if floor.is_some() {
+                                order.push((ordinal, index));
+                            } else {
+                                // Exhaustive scoring and WAND warmup only need the
+                                // next ID, without storing or sorting the cursors.
+                                next_ordinal =
+                                    Some(next_ordinal.map_or(ordinal, |next| next.min(ordinal)));
+                            }
+                        }
+                    }
+                    if floor.is_some() {
+                        if order.len() <= 16 {
+                            for i in 1..order.len() {
+                                let item = order[i];
+                                let mut j = i;
+                                while j > 0 && order[j - 1] > item {
+                                    order[j] = order[j - 1];
+                                    j -= 1;
                                 }
-                            });
-                    upper < floor
-                });
-                let pivot = order.get(pivot_index).map(|&(candidate, _)| candidate);
-                // A current-block bound says nothing about a later block's
-                // frequency. Only a bound valid for every remaining posting
-                // can terminate the pass rather than advance to a boundary.
-                if pivot.is_none() {
-                    let remaining_upper =
-                        streams
-                            .iter()
-                            .zip(&stream_idf)
-                            .fold(0.0, |upper, (stream, &idf)| {
-                                if stream.peeked.is_some() {
-                                    upper
-                                        + bm25_term_upper_bound(idf, u32::MAX, average_document_len)
-                                } else {
-                                    upper
-                                }
-                            });
-                    if remaining_upper < floor {
+                                order[j] = item;
+                            }
+                        } else {
+                            order.sort_unstable();
+                        }
+                        order.first().map(|&(ordinal, _)| ordinal)
+                    } else {
+                        next_ordinal
+                    }
+                };
+                let Some(ordinal) = ordinal else {
+                    break;
+                };
+                if let Some(allowed_ords) = allowed_ordinals {
+                    if allowed_cursor < allowed_ords.len() && allowed_ords[allowed_cursor] < ordinal
+                    {
+                        allowed_cursor += allowed_ords[allowed_cursor..]
+                            .partition_point(|&allowed_ord| allowed_ord < ordinal);
+                    }
+                    if allowed_cursor >= allowed_ords.len() {
                         for stream in &streams {
                             blocks_skipped = blocks_skipped.saturating_add(stream.unread_blocks());
                         }
                         break;
                     }
+                    let target = allowed_ords[allowed_cursor];
+                    if target > ordinal {
+                        for stream in &mut streams {
+                            if stream
+                                .peek_ordinal()?
+                                .is_some_and(|candidate| candidate < target)
+                            {
+                                stream.skip_to(target)?;
+                            }
+                        }
+                        continue;
+                    }
                 }
-                let boundary = order
-                    .iter()
-                    .filter_map(|&(_, index)| streams[index].bounds.map(|bounds| bounds.last))
-                    .min()
-                    .unwrap_or(ordinal)
-                    .checked_add(1)
-                    .ok_or_else(|| {
-                        HawDBError::Storage("lexical block ordinal boundary overflow".to_string())
-                    })?;
-                let target = pivot.map_or(boundary, |pivot| pivot.min(boundary));
-                if target > ordinal {
-                    for &(candidate, index) in &order {
-                        if candidate < target {
-                            streams[index].skip_to(target)?;
+                if let Some(floor) = floor {
+                    // Block-Max WAND pivot over per-128-posting-frame upper bounds:
+                    // cursors are already sorted in ordinal order, so one O(m)
+                    // prefix scan over pre-cached per-frame upper bounds finds the
+                    // pivot. If floating-point reassociation lands within m*EPSILON
+                    // of `floor`, fall back to exact term-order summation so we can
+                    // never falsely prune a boundary tie (#2210).
+                    let eps_margin = (order.len() as f64) * f64::EPSILON;
+                    let exact_term_order_upper = |candidate: u64| {
+                        streams.iter().fold(0.0, |upper, stream| {
+                            if stream
+                                .peeked
+                                .as_ref()
+                                .is_some_and(|posting| posting.ordinal <= candidate)
+                            {
+                                upper + stream.cached_upper_bound
+                            } else {
+                                upper
+                            }
+                        })
+                    };
+                    let mut upper = 0.0_f64;
+                    let mut pivot = None;
+                    let mut cursor = 0usize;
+                    while cursor < order.len() {
+                        let candidate = order[cursor].0;
+                        while cursor < order.len() && order[cursor].0 == candidate {
+                            upper += streams[order[cursor].1].cached_upper_bound;
+                            cursor += 1;
+                        }
+                        if upper >= floor
+                            || (upper + upper * eps_margin >= floor
+                                && exact_term_order_upper(candidate) >= floor)
+                        {
+                            pivot = Some(candidate);
+                            break;
                         }
                     }
-                    continue;
-                }
-            }
-            if frontier.is_none() {
-                group.clear();
-                for (index, stream) in streams.iter_mut().enumerate() {
-                    if stream.peek_ordinal()? == Some(ordinal) {
-                        let posting = stream.take().expect("peeked lexical posting exists");
-                        group.push((index, posting));
+                    // A current-frame bound says nothing about a later frame's
+                    // frequency. Only a bound valid for every remaining posting
+                    // can terminate the pass rather than advance to a boundary.
+                    if pivot.is_none() {
+                        let remaining_upper = streams.iter().zip(&stream_remaining_upper).fold(
+                            0.0,
+                            |upper, (stream, &term_max)| {
+                                if stream.peeked.is_some() {
+                                    upper + term_max
+                                } else {
+                                    upper
+                                }
+                            },
+                        );
+                        if remaining_upper < floor {
+                            for stream in &streams {
+                                blocks_skipped =
+                                    blocks_skipped.saturating_add(stream.unread_blocks());
+                            }
+                            break;
+                        }
+                    }
+                    let boundary = order
+                        .iter()
+                        .filter_map(|&(_, index)| streams[index].bounds.map(|bounds| bounds.last))
+                        .min()
+                        .unwrap_or(ordinal)
+                        .checked_add(1)
+                        .ok_or_else(|| {
+                            HawDBError::Storage(
+                                "lexical block ordinal boundary overflow".to_string(),
+                            )
+                        })?;
+                    let target = pivot.map_or(boundary, |pivot| pivot.min(boundary));
+                    if target > ordinal {
+                        for &(candidate, index) in &order {
+                            if candidate < target {
+                                streams[index].skip_to(target)?;
+                            }
+                        }
+                        continue;
                     }
                 }
+                if frontier.is_none() {
+                    group.clear();
+                    if floor.is_some() {
+                        for &(candidate, index) in &order {
+                            if candidate != ordinal {
+                                break;
+                            }
+                            let posting = streams[index]
+                                .take()
+                                .expect("peeked lexical posting exists");
+                            group.push((index, posting));
+                        }
+                    } else {
+                        for (index, stream) in streams.iter_mut().enumerate() {
+                            if stream.peek_ordinal()? == Some(ordinal) {
+                                let posting = stream.take().expect("peeked lexical posting exists");
+                                group.push((index, posting));
+                            }
+                        }
+                    }
+                }
+                let (document_id, document_len) = documents.get(ordinal)?;
+                score_document(
+                    document_id,
+                    document_len,
+                    &group,
+                    DocumentScoreContext {
+                        stream_idf: &stream_idf,
+                        delta,
+                        global_statistics,
+                        average_document_len,
+                        reuse_filter,
+                    },
+                    &mut allowed,
+                    &mut collector,
+                )?;
             }
-            let (document_id, document_len) = documents.get(ordinal)?;
-            score_document(
-                document_id,
-                document_len,
-                &group,
-                &stream_idf,
-                delta,
-                global_statistics,
-                average_document_len,
-                &mut allowed,
-                reuse_filter,
-                &mut collector,
-            )?;
         }
         for stream in &streams {
             postings_visited = postings_visited.saturating_add(stream.postings_visited);
@@ -2269,15 +3077,29 @@ impl LexicalProjectionReader {
         bytes.resize(length, 0);
         // File clones can share a cursor. Each read must carry its own offset
         // so concurrent posting streams cannot redirect one another's I/O.
-        hawdb_storage::io::read_exact_at(&self.file, bytes, block.offset)?;
+        hawdb_storage::io::read_exact_at(&self.file, bytes, block.offset).map_err(|error| {
+            if error.kind() == std::io::ErrorKind::NotFound {
+                // A pooled artifact reopened by name after an eviction is gone:
+                // the projection is damaged, the canonical store is not.
+                HawDBError::SearchProjectionIntegrity {
+                    detail: format!("lexical block {} source is missing", block.block_id),
+                    artifact: None,
+                }
+            } else {
+                error.into()
+            }
+        })?;
         if let Some(task) = task {
             query_context::checkpoint(task)?;
         }
         if checksum(bytes) != block.checksum {
-            return Err(HawDBError::Storage(format!(
-                "lexical block {} checksum mismatch",
-                block.block_id
-            )));
+            return Err(HawDBError::SearchProjectionIntegrity {
+                detail: format!("lexical block {} checksum mismatch", block.block_id),
+                artifact: Some(hawdb_core::SearchProjectionArtifact {
+                    kind: "lexical_block".into(),
+                    path: String::new(),
+                }),
+            });
         }
         Ok(())
     }
@@ -2333,6 +3155,19 @@ impl PostingReadBuffer {
         cache: Option<&PostingBlockCache>,
         context: Option<QueryContext<'_>>,
     ) -> Result<(&fst::Map<PostingDictionaryBytes>, u64)> {
+        let (dictionary, bytes_read, _) =
+            self.read_cached_with_sharing(projection, block, task, cache, context)?;
+        Ok((dictionary, bytes_read))
+    }
+
+    fn read_cached_with_sharing(
+        &mut self,
+        projection: &LexicalProjectionReader,
+        block: &BlockDescriptor,
+        task: Option<&RuntimeTaskContext>,
+        cache: Option<&PostingBlockCache>,
+        context: Option<QueryContext<'_>>,
+    ) -> Result<(&fst::Map<PostingDictionaryBytes>, u64, bool)> {
         if let Some(task) = task {
             query_context::checkpoint(task)?;
         }
@@ -2350,7 +3185,11 @@ impl PostingReadBuffer {
             if let Some(dictionary) = cache.and_then(|cache| cache.get(projection, block)) {
                 self.dictionary = Some(posting_cache::DictionaryStorage::Shared(dictionary));
                 self.block = Some(identity);
-                return Ok((self.dictionary.as_deref().expect("cached dictionary"), 0));
+                return Ok((
+                    self.dictionary.as_deref().expect("cached dictionary"),
+                    0,
+                    true,
+                ));
             }
             projection.read_block_into(block, task, &mut self.bytes)?;
             bytes_read = self.bytes.len() as u64;
@@ -2372,13 +3211,115 @@ impl PostingReadBuffer {
             });
             self.block = Some(identity);
         }
-        Ok((
-            self.dictionary
-                .as_ref()
-                .expect("validated block has a dictionary"),
-            bytes_read,
-        ))
+        let storage = self
+            .dictionary
+            .as_ref()
+            .expect("validated block has a dictionary");
+        let shared = storage.is_shared();
+        Ok((storage, bytes_read, shared))
     }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct FrameSpan {
+    start: usize,
+    end: usize,
+    bounds: PostingBlockBounds,
+}
+
+#[derive(Default)]
+enum FrameSpans {
+    #[default]
+    Empty,
+    Single(FrameSpan),
+    Multiple(Vec<FrameSpan>),
+}
+
+impl FrameSpans {
+    fn clear(&mut self) {
+        match self {
+            Self::Multiple(spans) => spans.clear(),
+            _ => *self = Self::Empty,
+        }
+    }
+
+    fn len(&self) -> usize {
+        match self {
+            Self::Empty => 0,
+            Self::Single(_) => 1,
+            Self::Multiple(spans) => spans.len(),
+        }
+    }
+
+    fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    fn get(&self, index: usize) -> Option<FrameSpan> {
+        match self {
+            Self::Empty => None,
+            Self::Single(span) => (index == 0).then_some(*span),
+            Self::Multiple(spans) => spans.get(index).copied(),
+        }
+    }
+
+    fn set_single(&mut self, span: FrameSpan) {
+        *self = Self::Single(span);
+    }
+
+    fn as_mut_vec(&mut self) -> &mut Vec<FrameSpan> {
+        match self {
+            Self::Multiple(spans) => {
+                spans.clear();
+                spans
+            }
+            _ => {
+                *self = Self::Multiple(Vec::new());
+                match self {
+                    Self::Multiple(spans) => spans,
+                    _ => unreachable!(),
+                }
+            }
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct LazyFrameMeta {
+    payload_offset: usize,
+    header: posting_codec::FrameHeader,
+}
+
+impl LazyFrameMeta {
+    #[inline]
+    fn bounds(&self) -> PostingBlockBounds {
+        PostingBlockBounds {
+            last: self.header.last,
+            max_tf: self.header.max_tf,
+        }
+    }
+}
+
+fn decode_lazy_meta_into(
+    payload: &[u8],
+    meta: LazyFrameMeta,
+    output: &mut Vec<QueryPosting>,
+) -> Result<(usize, usize)> {
+    let slice = payload
+        .get(meta.payload_offset..)
+        .ok_or_else(|| HawDBError::Storage("lexical term offset exceeds payload".to_string()))?;
+    let start = output.len();
+    #[cfg(test)]
+    FRAME_PAYLOAD_DECODES.with(|count| count.set(count.get() + 1));
+    let length = posting_codec::decode_with_header_into(slice, meta.header, output)
+        .map_err(|error| HawDBError::Storage(format!("invalid lexical posting frame: {error}")))?;
+    let end = output.len();
+    if length != meta.header.length || end - start != meta.header.count {
+        return Err(HawDBError::Storage(
+            "invalid lexical posting frame length or count".to_string(),
+        ));
+    }
+    Ok((start, end))
 }
 
 struct TermPostingStream<'a> {
@@ -2390,14 +3331,29 @@ struct TermPostingStream<'a> {
     block_index: usize,
     encoded: &'a RefCell<PostingReadBuffer>,
     current: Vec<QueryPosting>,
+    /// Active physical block when decoding one 128-posting `LXP1` frame lazily at a time.
+    lazy_block: Option<&'a BlockDescriptor>,
+    /// Per-frame byte offsets and parsed 32-byte headers for `lazy_block`.
+    lazy_frames: Vec<LazyFrameMeta>,
+    /// Eager fallback frame spans used only for single-frame blocks or uncached multi-block multi-stream queries.
+    frames: FrameSpans,
     position: usize,
+    frame_index: usize,
+    current_frame_end: usize,
+    block_last: Option<u64>,
     peeked: Option<QueryPosting>,
-    /// Frame-header bounds of the block whose postings are materialized next.
+    /// Frame-header bounds of the active 128-posting `LXP1` frame.
     bounds: Option<PostingBlockBounds>,
+    /// Scoring parameters and cached upper bound for the current frame.
+    scoring_params: Option<(f64, f64)>,
+    cached_upper_bound: f64,
     postings_visited: u64,
     bytes_read: u64,
     blocks_skipped: u64,
     posting_cache: Option<&'a PostingBlockCache>,
+    single_stream: bool,
+    shares_single_block: bool,
+    allow_cached_lazy: bool,
 }
 
 impl<'a> TermPostingStream<'a> {
@@ -2408,7 +3364,11 @@ impl<'a> TermPostingStream<'a> {
         encoded: &'a RefCell<PostingReadBuffer>,
     ) -> Self {
         let blocks = projection.posting_blocks_in(projection.posting_block_range(term));
-        Self::with_context(projection, term, blocks, None, encoded)
+        Self::with_context(projection, term, blocks, None, encoded).with_lazy_eligibility(
+            true,
+            blocks.len() <= 1,
+            true,
+        )
     }
 
     fn with_context(
@@ -2426,13 +3386,24 @@ impl<'a> TermPostingStream<'a> {
             block_index: 0,
             encoded,
             current: Vec::new(),
+            lazy_block: None,
+            lazy_frames: Vec::new(),
+            frames: FrameSpans::Empty,
             position: 0,
+            frame_index: 0,
+            current_frame_end: 0,
+            block_last: None,
             peeked: None,
             bounds: None,
+            scoring_params: None,
+            cached_upper_bound: f64::INFINITY,
             postings_visited: 0,
             bytes_read: 0,
             blocks_skipped: 0,
             posting_cache: None,
+            single_stream: false,
+            shares_single_block: false,
+            allow_cached_lazy: false,
         }
     }
 
@@ -2441,11 +3412,170 @@ impl<'a> TermPostingStream<'a> {
         self
     }
 
+    fn with_lazy_eligibility(
+        mut self,
+        single_stream: bool,
+        shares_single_block: bool,
+        allow_cached_lazy: bool,
+    ) -> Self {
+        self.single_stream = single_stream;
+        self.shares_single_block = shares_single_block;
+        self.allow_cached_lazy = allow_cached_lazy;
+        self
+    }
+
+    fn with_scoring_upper_bound(mut self, idf: f64, average_document_len: f64) -> Self {
+        self.scoring_params = Some((idf, average_document_len));
+        self.refresh_cached_upper_bound();
+        self
+    }
+
+    fn set_bounds(&mut self, bounds: Option<PostingBlockBounds>) {
+        self.bounds = bounds;
+        self.refresh_cached_upper_bound();
+    }
+
+    fn refresh_cached_upper_bound(&mut self) {
+        self.cached_upper_bound = match (self.bounds, self.scoring_params) {
+            (Some(bounds), Some((idf, average_document_len))) => {
+                bm25_term_upper_bound(idf, bounds.max_tf, average_document_len)
+            }
+            _ => f64::INFINITY,
+        };
+    }
+
+    fn activate_frame(&mut self, index: usize) {
+        let span = self.frames.get(index).expect("frame span index in range");
+        self.frame_index = index;
+        self.current_frame_end = span.end;
+        self.postings_visited = self
+            .postings_visited
+            .saturating_add((span.end - span.start) as u64);
+        self.set_bounds(Some(span.bounds));
+    }
+
+    fn activate_decoded_lazy_frame(&mut self, index: usize) {
+        let meta = self.lazy_frames[index];
+        self.frame_index = index;
+        self.position = 0;
+        self.current_frame_end = self.current.len();
+        self.postings_visited = self
+            .postings_visited
+            .saturating_add(self.current.len() as u64);
+        self.set_bounds(Some(meta.bounds()));
+    }
+
+    fn decode_lazy_frame_from_payload(&mut self, payload: &[u8], frame_index: usize) -> Result<()> {
+        let meta = self.lazy_frames[frame_index];
+        self.current.clear();
+        self.current.reserve(posting_codec::BLOCK_LEN);
+        if let Err(error) = decode_lazy_meta_into(payload, meta, &mut self.current) {
+            self.clear_active_block();
+            self.set_bounds(None);
+            return Err(error);
+        }
+        self.activate_decoded_lazy_frame(frame_index);
+        Ok(())
+    }
+
+    fn materialize_remaining_lazy_frames(
+        &mut self,
+        payload: &[u8],
+        start_frame: usize,
+    ) -> Result<()> {
+        let lazy_frames = std::mem::take(&mut self.lazy_frames);
+        self.lazy_block = None;
+        self.current.clear();
+        let remaining = &lazy_frames[start_frame..];
+        let remaining_entries: usize = remaining.iter().map(|meta| meta.header.count).sum();
+        self.current.reserve(remaining_entries);
+        let decode_result = if remaining.len() == 1 {
+            let meta = remaining[0];
+            decode_lazy_meta_into(payload, meta, &mut self.current).map(|(start, end)| {
+                self.frames.set_single(FrameSpan {
+                    start,
+                    end,
+                    bounds: meta.bounds(),
+                });
+            })
+        } else {
+            let spans = self.frames.as_mut_vec();
+            spans.reserve(remaining.len());
+            remaining.iter().try_for_each(|&meta| {
+                let (start, end) = decode_lazy_meta_into(payload, meta, &mut self.current)?;
+                spans.push(FrameSpan {
+                    start,
+                    end,
+                    bounds: meta.bounds(),
+                });
+                Ok(())
+            })
+        };
+        if let Err(error) = decode_result {
+            self.clear_active_block();
+            self.set_bounds(None);
+            return Err(error);
+        }
+        self.block_last = remaining.last().map(|meta| meta.header.last);
+        self.position = 0;
+        self.activate_frame(0);
+        Ok(())
+    }
+
+    fn decode_lazy_frame(&mut self, frame_index: usize) -> Result<()> {
+        query_context::check(self.context)?;
+        let block = self
+            .lazy_block
+            .expect("lazy_block must be present when decoding lazy frames");
+        let encoded = self.encoded;
+        let mut buffer = encoded.borrow_mut();
+        let identity = (block.offset, block.length, block.checksum);
+        let (dictionary, reloaded) = if buffer.block == Some(identity) {
+            (
+                buffer
+                    .dictionary
+                    .as_deref()
+                    .expect("validated block has a dictionary"),
+                false,
+            )
+        } else {
+            let (dictionary, bytes_read) = buffer.read_cached(
+                self.projection,
+                block,
+                self.context.map(|context| context.task),
+                self.posting_cache,
+                self.context,
+            )?;
+            self.bytes_read = self.bytes_read.saturating_add(bytes_read);
+            (dictionary, bytes_read > 0)
+        };
+        let storage = dictionary.as_fst().as_inner();
+        let payload = &storage.bytes[storage.payload_start..];
+        if reloaded {
+            // A cache eviction forced a full physical block re-read and
+            // verification. Materialize the remaining frames of this block
+            // within the already-admitted workspace so partial cache residency
+            // or dynamic reclamation can cause at most one reload per block.
+            return self.materialize_remaining_lazy_frames(payload, frame_index);
+        }
+        self.decode_lazy_frame_from_payload(payload, frame_index)
+    }
+
+    fn clear_active_block(&mut self) {
+        self.current.clear();
+        self.lazy_block = None;
+        self.lazy_frames.clear();
+        self.frames.clear();
+        self.position = 0;
+        self.frame_index = 0;
+        self.current_frame_end = 0;
+        self.block_last = None;
+    }
+
     /// Cooperative cancellation runs where a stream does new work: before
-    /// each posting block it reads, skips or decodes. Returning an already
-    /// decoded posting needs no checkpoint, so between two checkpoints one
-    /// stream consumes at most one block's postings (`entry_count`, bounded by
-    /// `max_block_bytes`); the scoring loop still checks once per document.
+    /// each posting block or lazy frame it reads, skips or decodes. Returning
+    /// an already decoded posting needs no checkpoint; the scoring loop still
+    /// checks once per document.
     fn peek(&mut self) -> Result<Option<&QueryPosting>> {
         if self.peeked.is_none() {
             self.peeked = self.advance()?;
@@ -2461,22 +3591,47 @@ impl<'a> TermPostingStream<'a> {
         self.peeked.take()
     }
 
-    fn next_posting(&mut self) -> Option<QueryPosting> {
-        let posting = self.current.get(self.position).copied()?;
+    #[inline]
+    fn next_posting(&mut self) -> Result<Option<QueryPosting>> {
+        if self.position < self.current_frame_end {
+            let posting = self.current[self.position];
+            self.position += 1;
+            return Ok(Some(posting));
+        }
+        self.next_posting_slow()
+    }
+
+    #[cold]
+    fn next_posting_slow(&mut self) -> Result<Option<QueryPosting>> {
+        if self.lazy_block.is_some() {
+            let next_frame = self.frame_index.saturating_add(1);
+            if next_frame >= self.lazy_frames.len() {
+                return Ok(None);
+            }
+            return self.decode_next_lazy_frame(next_frame);
+        }
+        if self.position >= self.current.len() {
+            return Ok(None);
+        }
+        self.activate_frame(self.frame_index + 1);
+        let posting = self.current[self.position];
         self.position += 1;
-        Some(posting)
+        Ok(Some(posting))
     }
 
-    /// Upper bound of the block that will serve the next posting. Streaming
-    /// without a bound must never prune, so the absent case stays unbounded.
-    fn block_upper_bound(&self, idf: f64, average_document_len: f64) -> f64 {
-        self.bounds.map_or(f64::INFINITY, |bounds| {
-            bm25_term_upper_bound(idf, bounds.max_tf, average_document_len)
-        })
+    #[cold]
+    #[inline(never)]
+    fn decode_next_lazy_frame(&mut self, next_frame: usize) -> Result<Option<QueryPosting>> {
+        self.decode_lazy_frame(next_frame)?;
+        let posting = self.current[self.position];
+        self.position += 1;
+        Ok(Some(posting))
     }
 
-    /// Drops postings below `target`, skipping whole blocks whose frame-header
-    /// bound cannot reach it without decoding their payloads.
+    /// Drops postings below `target`, skipping 128-posting `LXP1` frames by
+    /// header without decoding skipped frame payloads in lazy mode, and
+    /// skipping whole subsequent blocks whose header bound cannot reach
+    /// `target` without decoding their payloads.
     fn skip_to(&mut self, target: u64) -> Result<()> {
         if self
             .peeked
@@ -2486,52 +3641,156 @@ impl<'a> TermPostingStream<'a> {
             return Ok(());
         }
         self.peeked = None;
-        if self.bounds.is_some_and(|bounds| bounds.last < target) {
-            self.current.clear();
-            self.position = 0;
-        }
-        loop {
-            if let Some(posting) = self.next_posting() {
-                if posting.ordinal >= target {
-                    self.peeked = Some(posting);
-                    return Ok(());
+        if self.lazy_block.is_some() {
+            if self.block_last.is_some_and(|last| last >= target) {
+                if self.position >= self.current_frame_end
+                    || self.bounds.is_some_and(|bounds| bounds.last < target)
+                {
+                    let next_start = self.frame_index.saturating_add(1);
+                    if next_start < self.lazy_frames.len() {
+                        let skip_offset = self.lazy_frames[next_start..]
+                            .partition_point(|meta| meta.header.last < target);
+                        self.blocks_skipped = self
+                            .blocks_skipped
+                            .saturating_add(u64::try_from(skip_offset).unwrap_or(u64::MAX));
+                        let target_frame = next_start + skip_offset;
+                        if target_frame < self.lazy_frames.len() {
+                            self.decode_lazy_frame(target_frame)?;
+                        } else {
+                            self.position = self.current_frame_end;
+                        }
+                    } else {
+                        self.position = self.current_frame_end;
+                    }
                 }
-            } else if !self.load_next_block_above(target)? {
-                self.bounds = None;
+                if self.position < self.current_frame_end {
+                    let offset = self.current[self.position..self.current_frame_end]
+                        .partition_point(|posting| posting.ordinal < target);
+                    self.position += offset;
+                    if let Some(posting) = self.next_posting()? {
+                        self.peeked = Some(posting);
+                        return Ok(());
+                    }
+                }
+            }
+            let active_len = if self.lazy_block.is_some() {
+                self.lazy_frames.len()
+            } else {
+                self.frames.len()
+            };
+            let remaining_frames = active_len.saturating_sub(self.frame_index.saturating_add(1));
+            self.blocks_skipped = self
+                .blocks_skipped
+                .saturating_add(u64::try_from(remaining_frames).unwrap_or(u64::MAX));
+        } else {
+            if self.block_last.is_some_and(|last| last >= target)
+                && self.position < self.current.len()
+            {
+                if self.position >= self.current_frame_end
+                    || self.bounds.is_some_and(|bounds| bounds.last < target)
+                {
+                    self.frame_index += 1;
+                    while let Some(span) = self.frames.get(self.frame_index) {
+                        if span.bounds.last >= target {
+                            break;
+                        }
+                        self.blocks_skipped = self.blocks_skipped.saturating_add(1);
+                        self.frame_index += 1;
+                    }
+                    if let Some(span) = self.frames.get(self.frame_index) {
+                        self.position = span.start;
+                        self.activate_frame(self.frame_index);
+                    } else {
+                        self.position = self.current.len();
+                    }
+                }
+                if self.position < self.current_frame_end {
+                    let offset = self.current[self.position..self.current_frame_end]
+                        .partition_point(|posting| posting.ordinal < target);
+                    self.position += offset;
+                    if let Some(posting) = self.next_posting()? {
+                        self.peeked = Some(posting);
+                        return Ok(());
+                    }
+                }
+            }
+            if !self.frames.is_empty() {
+                let remaining_frames = self
+                    .frames
+                    .len()
+                    .saturating_sub(self.frame_index.saturating_add(1));
+                self.blocks_skipped = self
+                    .blocks_skipped
+                    .saturating_add(u64::try_from(remaining_frames).unwrap_or(u64::MAX));
+            }
+        }
+        self.clear_active_block();
+        loop {
+            if !self.load_next_block_above(target)? {
+                self.set_bounds(None);
+                return Ok(());
+            }
+            let offset = self.current[self.position..self.current_frame_end]
+                .partition_point(|posting| posting.ordinal < target);
+            self.position += offset;
+            if let Some(posting) = self.next_posting()? {
+                self.peeked = Some(posting);
                 return Ok(());
             }
         }
     }
 
-    /// Blocks pruning left unread because the query stopped early.
+    /// Blocks and unvisited frames pruning left unread because the query stopped early.
     fn unread_blocks(&self) -> u64 {
-        u64::try_from(self.blocks.len().saturating_sub(self.block_index)).unwrap_or(u64::MAX)
+        let unread_whole_blocks = self.blocks.len().saturating_sub(self.block_index);
+        let active_frame_count = if self.lazy_block.is_some() {
+            self.lazy_frames.len()
+        } else {
+            self.frames.len()
+        };
+        let unread_frames = active_frame_count.saturating_sub(self.frame_index.saturating_add(1));
+        u64::try_from(unread_whole_blocks.saturating_add(unread_frames)).unwrap_or(u64::MAX)
     }
 
     fn advance(&mut self) -> Result<Option<QueryPosting>> {
         loop {
-            if let Some(posting) = self.next_posting() {
+            if let Some(posting) = self.next_posting()? {
                 return Ok(Some(posting));
             }
+            if self.block_index >= self.blocks.len() {
+                query_context::check(self.context)?;
+                self.set_bounds(None);
+                return Ok(None);
+            }
             if !self.load_next_block_above(0)? {
-                self.bounds = None;
+                self.set_bounds(None);
                 return Ok(None);
             }
         }
     }
 
-    /// Decodes the next block that can serve a posting at or above `target`.
-    /// A block whose frame-header bound falls below `target` is counted and
-    /// skipped with its payload left undecoded.
+    /// Loads the next block that can serve a posting at or above `target`.
+    ///
+    /// For multi-frame `LXP1` runs eligible for lazy decoding (single stream,
+    /// single shared block, or retained in `PostingBlockCache`), this keeps
+    /// only the active 128-posting frame decoded in `self.current` (`<= 2 KiB`)
+    /// and indexes frame headers in `self.lazy_frames`. On the first load of a
+    /// `(block_offset, block_length, block_checksum, term_offset, df)` tuple
+    /// under this reader, every frame payload is structurally validated on the
+    /// stack (zero `Vec<QueryPosting>` allocation, failing closed on any
+    /// corrupt frame) and recorded in `self.projection.verified_term_runs`;
+    /// subsequent loads of the exact same verified checksum skip payload
+    /// decoding for all pruned or skipped frames.
     fn load_next_block_above(&mut self, target: u64) -> Result<bool> {
+        let encoded = self.encoded;
         loop {
             query_context::check(self.context)?;
             let Some(block) = self.blocks.get(self.block_index) else {
                 return Ok(false);
             };
             self.block_index = self.block_index.saturating_add(1);
-            let mut buffer = self.encoded.borrow_mut();
-            let (dictionary, bytes_read) = buffer.read_cached(
+            let mut buffer = encoded.borrow_mut();
+            let (dictionary, bytes_read, is_shared_cached) = buffer.read_cached_with_sharing(
                 self.projection,
                 block,
                 self.context.map(|context| context.task),
@@ -2550,32 +3809,180 @@ impl<'a> TermPostingStream<'a> {
             else {
                 continue;
             };
-            let bounds = frames.bounds()?;
-            if bounds.last < target {
-                self.blocks_skipped = self.blocks_skipped.saturating_add(1);
-                continue;
+            let first_slice = frames.payload.get(frames.offset..).ok_or_else(|| {
+                HawDBError::Storage("lexical term offset exceeds payload".to_string())
+            })?;
+            let first_header = posting_codec::parse_header(first_slice).map_err(|error| {
+                HawDBError::Storage(format!("invalid lexical posting frame: {error}"))
+            })?;
+            let first_count = u32::try_from(first_header.count).map_err(|_| {
+                HawDBError::Storage("lexical posting frame count exceeds u32".to_string())
+            })?;
+            if first_count > frames.document_frequency {
+                return Err(HawDBError::Storage(
+                    "lexical posting frames exceed the term document frequency".to_string(),
+                ));
             }
-            self.position = 0;
-            let decoded = decode_term_frames(
+            if first_count == frames.document_frequency {
+                // Single-frame fast path: header is parsed once and span
+                // storage needs zero heap allocation.
+                if first_header.last < target {
+                    self.blocks_skipped = self.blocks_skipped.saturating_add(1);
+                    continue;
+                }
+                self.lazy_block = None;
+                self.lazy_frames.clear();
+                self.current.clear();
+                #[cfg(test)]
+                FRAME_PAYLOAD_DECODES.with(|count| count.set(count.get() + 1));
+                let length = posting_codec::decode_with_header_into(
+                    first_slice,
+                    first_header,
+                    &mut self.current,
+                )
+                .map_err(|error| {
+                    self.clear_active_block();
+                    self.set_bounds(None);
+                    HawDBError::Storage(format!("invalid lexical posting frame: {error}"))
+                })?;
+                if length != first_header.length || self.current.len() != first_header.count {
+                    self.clear_active_block();
+                    self.set_bounds(None);
+                    return Err(HawDBError::Storage(
+                        "invalid lexical posting frame length or count".to_string(),
+                    ));
+                }
+                if first_header.last >= self.projection.manifest.document_count {
+                    self.clear_active_block();
+                    self.set_bounds(None);
+                    return Err(HawDBError::Storage(
+                        "lexical posting ordinal exceeds its generation".to_string(),
+                    ));
+                }
+                let span = FrameSpan {
+                    start: 0,
+                    end: self.current.len(),
+                    bounds: PostingBlockBounds {
+                        last: first_header.last,
+                        max_tf: first_header.max_tf,
+                    },
+                };
+                self.frames.set_single(span);
+                self.block_last = Some(first_header.last);
+                self.position = 0;
+                self.activate_frame(0);
+                return Ok(true);
+            }
+            if target > 0 && first_header.last < target {
+                let block_bounds = frames.bounds()?;
+                if block_bounds.last < target {
+                    self.blocks_skipped = self.blocks_skipped.saturating_add(1);
+                    continue;
+                }
+            }
+            let can_lazy = self.single_stream
+                || self.shares_single_block
+                || (self.allow_cached_lazy && is_shared_cached);
+            if can_lazy {
+                self.frames.clear();
+                let run_key =
+                    VerifiedTermRunKey::new(block, frames.offset, frames.document_frequency);
+                let already_verified =
+                    run_key.is_some_and(|key| self.projection.verified_term_runs.contains(key));
+                if already_verified {
+                    if let Err(error) = collect_verified_term_frame_headers(
+                        frames.payload,
+                        frames.offset,
+                        frames.document_frequency,
+                        self.projection.manifest.document_count,
+                        &mut self.lazy_frames,
+                    ) {
+                        self.clear_active_block();
+                        self.set_bounds(None);
+                        return Err(error);
+                    }
+                    let frame_index = self
+                        .lazy_frames
+                        .partition_point(|meta| meta.header.last < target);
+                    self.blocks_skipped = self
+                        .blocks_skipped
+                        .saturating_add(u64::try_from(frame_index).unwrap_or(u64::MAX));
+                    if frame_index >= self.lazy_frames.len() {
+                        self.clear_active_block();
+                        continue;
+                    }
+                    self.lazy_block = Some(block);
+                    self.block_last = self.lazy_frames.last().map(|meta| meta.header.last);
+                    self.decode_lazy_frame_from_payload(frames.payload, frame_index)?;
+                    return Ok(true);
+                }
+                let selected = match collect_and_validate_term_frames(
+                    frames.payload,
+                    frames.offset,
+                    frames.document_frequency,
+                    self.projection.manifest.document_count,
+                    target,
+                    &mut self.current,
+                    &mut self.lazy_frames,
+                ) {
+                    Ok(selected) => selected,
+                    Err(error) => {
+                        self.clear_active_block();
+                        self.set_bounds(None);
+                        return Err(error);
+                    }
+                };
+                if let Some(key) = run_key {
+                    self.projection.verified_term_runs.insert(key);
+                }
+                let Some(frame_index) = selected else {
+                    self.blocks_skipped = self
+                        .blocks_skipped
+                        .saturating_add(u64::try_from(self.lazy_frames.len()).unwrap_or(u64::MAX));
+                    self.clear_active_block();
+                    continue;
+                };
+                self.blocks_skipped = self
+                    .blocks_skipped
+                    .saturating_add(u64::try_from(frame_index).unwrap_or(u64::MAX));
+                self.lazy_block = Some(block);
+                self.block_last = self.lazy_frames.last().map(|meta| meta.header.last);
+                self.activate_decoded_lazy_frame(frame_index);
+                return Ok(true);
+            }
+            self.lazy_block = None;
+            self.lazy_frames.clear();
+            let spans = self.frames.as_mut_vec();
+            if let Err(error) = decode_term_frames_with_spans(
                 frames.payload,
                 frames.offset,
                 frames.document_frequency,
+                self.projection.manifest.document_count,
                 &mut self.current,
-                |entry| {
-                    if entry.ordinal >= self.projection.manifest.document_count {
-                        return Err(HawDBError::Storage(
-                            "lexical posting ordinal exceeds its generation".to_string(),
-                        ));
-                    }
-                    self.postings_visited = self.postings_visited.saturating_add(1);
-                    Ok(())
-                },
-            );
-            if let Err(error) = decoded {
-                self.current.clear();
+                spans,
+            ) {
+                self.clear_active_block();
+                self.set_bounds(None);
                 return Err(error);
             }
-            self.bounds = Some(bounds);
+            self.block_last = self
+                .frames
+                .get(self.frames.len().saturating_sub(1))
+                .map(|span| span.bounds.last);
+            let mut frame_index = 0usize;
+            while let Some(span) = self.frames.get(frame_index) {
+                if span.bounds.last >= target {
+                    break;
+                }
+                self.blocks_skipped = self.blocks_skipped.saturating_add(1);
+                frame_index += 1;
+            }
+            let Some(span) = self.frames.get(frame_index) else {
+                self.clear_active_block();
+                continue;
+            };
+            self.position = span.start;
+            self.activate_frame(frame_index);
             return Ok(true);
         }
     }
@@ -2714,7 +4121,7 @@ impl<'a> ScoreCollector<'a> {
                         requested: 1,
                         used: scores.len() as u64,
                         budget: self.max_entries as u64,
-                        budget_option: "LexicalProjectionConfig.max_query_score_entries",
+                        budget_option: hawdb_core::ResourceBudgetOption::LexicalProjectionConfigMaxQueryScoreEntries,
                         message: "exhaustive lexical scores exceed their entry budget".into(),
                         retryable: false,
                     }
@@ -2806,11 +4213,16 @@ fn query_term<T: Borrow<str>>(term: &T) -> &str {
 
 /// The scorer shared with the SQL search index access path
 /// (`hawdb_executor::bm25`): the same operations in the same order.
-fn idf(document_count: usize, document_frequency: usize) -> f64 {
+pub(crate) fn idf(document_count: usize, document_frequency: usize) -> f64 {
     hawdb_executor::bm25::idf(document_count as u64, document_frequency as u64)
 }
 
-fn bm25_term_score(idf: f64, frequency: u32, document_len: u32, average_len: f64) -> f64 {
+pub(crate) fn bm25_term_score(
+    idf: f64,
+    frequency: u32,
+    document_len: u32,
+    average_len: f64,
+) -> f64 {
     hawdb_executor::bm25::term_score(
         idf,
         f64::from(frequency),
@@ -2831,21 +4243,17 @@ fn bm25_term_upper_bound(idf: f64, max_frequency: u32, average_len: f64) -> f64 
 }
 
 /// Scores one document from the postings every stream holds for it.
-#[allow(clippy::too_many_arguments)]
+#[inline]
 fn score_document(
     document_id: &str,
     document_len: u32,
     postings: &[(usize, QueryPosting)],
-    stream_idf: &[f64],
-    delta: &LexicalMiniDelta,
-    global_statistics: Option<&LexicalCorpusStatistics>,
-    average_document_len: f64,
+    context: DocumentScoreContext<'_>,
     allowed: &mut impl FnMut(&str) -> Result<bool>,
-    reuse_filter: bool,
     collector: &mut ScoreCollector<'_>,
 ) -> Result<()> {
     let mut score = 0.0;
-    let overridden = global_statistics.is_none() && delta.overrides(document_id);
+    let overridden = context.global_statistics.is_none() && context.delta.overrides(document_id);
     let mut eligibility = None;
     for (index, posting) in postings {
         validate_posting_length(posting, document_len)?;
@@ -2859,7 +4267,7 @@ fn score_document(
             }
             None => {
                 let value = query_context::allowed(collector.context, document_id, allowed)?;
-                if reuse_filter {
+                if context.reuse_filter {
                     eligibility = Some(value);
                 }
                 value
@@ -2867,10 +4275,10 @@ fn score_document(
         };
         if allowed {
             score += bm25_term_score(
-                stream_idf[*index],
+                context.stream_idf[*index],
                 posting.tf,
                 document_len,
-                average_document_len,
+                context.average_document_len,
             );
         }
     }
@@ -2991,6 +4399,7 @@ pub(super) struct LexicalProjectionWriter<'workspace> {
     build_context: Option<(BuildMemory, RuntimeTaskContext)>,
     analyzer_workspace: Option<&'workspace crate::analyzer_workspace::Workspace>,
     generation_manifest: bool,
+    sync_parent_dir: bool,
 }
 
 impl<'workspace> LexicalProjectionWriter<'workspace> {
@@ -3000,7 +4409,16 @@ impl<'workspace> LexicalProjectionWriter<'workspace> {
             build_context: None,
             analyzer_workspace: None,
             generation_manifest: false,
+            sync_parent_dir: true,
         }
+    }
+
+    /// Omit the per-file parent directory fsync when writing into a private
+    /// staging directory whose files will later be installed into the live root
+    /// before a batched directory sync and atomic selector commit.
+    pub(super) const fn without_parent_dir_sync(mut self) -> Self {
+        self.sync_parent_dir = false;
+        self
     }
 
     /// Write only the generation-named manifest. The unsuffixed current
@@ -3067,9 +4485,11 @@ impl<'workspace> LexicalProjectionWriter<'workspace> {
             let (memory, task) = self.context()?;
             let config = self.config;
             let generation_manifest = self.generation_manifest;
+            let sync_parent_dir = self.sync_parent_dir;
             return crate::analyzer_workspace::run(&memory, &task, |workspace| {
                 LexicalProjectionWriter {
                     generation_manifest,
+                    sync_parent_dir,
                     ..LexicalProjectionWriter::new(config)
                 }
                 .with_context(memory.clone(), task.clone())
@@ -3087,10 +4507,12 @@ impl<'workspace> LexicalProjectionWriter<'workspace> {
         }
         self.write_scanned(
             root,
-            generation,
-            source_graph_commit_epoch,
-            analyzer_digest,
-            documents_digest,
+            LexicalProjectionIdentity {
+                generation,
+                source_graph_commit_epoch,
+                analyzer_digest,
+                documents_digest,
+            },
             |consumer| {
                 for (ordinal, document) in documents.enumerate() {
                     let ordinal = u64::try_from(ordinal).map_err(|_| {
@@ -3104,17 +4526,14 @@ impl<'workspace> LexicalProjectionWriter<'workspace> {
         )
     }
 
-    #[allow(clippy::too_many_arguments)]
     pub(super) fn write_scanned<D: DocumentSource>(
         &self,
         root: &Path,
-        generation: u64,
-        source_graph_commit_epoch: Option<u64>,
-        analyzer_digest: u64,
-        documents_digest: u64,
+        identity: LexicalProjectionIdentity,
         scan: impl FnOnce(&mut dyn FnMut(u64, &D) -> Result<()>) -> Result<()>,
         analyzer: &SearchAnalyzerLexicon,
     ) -> Result<Arc<LexicalProjectionReader>> {
+        let generation = identity.generation;
         let (memory, task) = self.context()?;
         checkpoint(&task)?;
         let manifest_name = if self.generation_manifest {
@@ -3140,6 +4559,7 @@ impl<'workspace> LexicalProjectionWriter<'workspace> {
         let mut total_document_len = 0u64;
         let mut previous_document_id = None::<String>;
         let mut consume = |ordinal: u64, document: &D| -> Result<()> {
+            crate::build_control::yield_checkpoint(&task)?;
             let document_id = document.id();
             if ordinal != document_count {
                 return Err(HawDBError::Storage(format!(
@@ -3166,7 +4586,9 @@ impl<'workspace> LexicalProjectionWriter<'workspace> {
                     memory: Some(crate::analyzer_memory::Memory::Build(&memory)),
                     task: Some(&task),
                     workspace: self.analyzer_workspace,
+                    query: false,
                     checkpoint_throttle: None,
+                    skip_term_bytes_above: self.config.skip_term_bytes_above(),
                 },
             )?;
             let document_len = analyzed.document_len();
@@ -3178,7 +4600,7 @@ impl<'workspace> LexicalProjectionWriter<'workspace> {
             artifact.push_document(ordinal, document_id, document_len)?;
             if let document_frequency::AnalyzedDocument::Spilled { run, .. } = analyzed {
                 chunk.flush(&mut runs)?;
-                document_frequency::spill_postings(run, ordinal, &mut runs)?;
+                document_frequency::spill_postings(*run, ordinal, &mut runs)?;
             } else {
                 analyzed.visit(self.config, |term, term_frequency, retained| {
                     runs.prepare(term.len(), document_id.len())?;
@@ -3214,10 +4636,10 @@ impl<'workspace> LexicalProjectionWriter<'workspace> {
         let manifest = ManifestBody {
             format: "HAWDB_LEXICAL_MANIFEST_V2".to_string(),
             layout: "HAWDB_LEXICAL_ORDINAL_FST_V1".to_string(),
-            generation,
-            source_graph_commit_epoch,
-            analyzer_digest,
-            documents_digest,
+            generation: identity.generation,
+            source_graph_commit_epoch: identity.source_graph_commit_epoch,
+            analyzer_digest: identity.analyzer_digest,
+            documents_digest: identity.documents_digest,
             artifact_file: std::mem::take(&mut paths.artifact_name),
             artifact_len: artifact.len,
             artifact_checksum: artifact.checksum,
@@ -3232,11 +4654,14 @@ impl<'workspace> LexicalProjectionWriter<'workspace> {
         let reader = build_manifest::finish(
             manifest,
             artifact.memory,
-            &paths,
-            artifact.object,
-            self.config,
-            &memory,
-            &task,
+            build_manifest::FinishContext {
+                paths: &paths,
+                artifact_reference: artifact.object,
+                config: self.config,
+                sync_parent_dir: self.sync_parent_dir,
+                memory: &memory,
+                task: &task,
+            },
         )?;
         artifact_guard.disarm();
         Ok(reader)
@@ -3349,9 +4774,17 @@ fn checked_spill_bytes(current: u64, additional: u64, limit: NonZeroU64) -> Resu
         .checked_add(additional)
         .ok_or_else(|| HawDBError::Storage("lexical spill bytes overflow".to_string()))?;
     if required > limit.get() {
-        return Err(HawDBError::Storage(format!(
-            "lexical build requires {required} spill bytes, exceeding {limit}"
-        )));
+        return Err(crate::build_control::ConfiguredBudgetRefusal {
+            resource: hawdb_core::ResourceBudgetKind::SpillBytes,
+            scope: hawdb_core::ResourceBudgetScope::Operator,
+            owner: "lexical build spill",
+            requested: additional,
+            used: current,
+            budget: limit.get(),
+            budget_option: hawdb_core::ResourceBudgetOption::LexicalProjectionConfigMaxSpillBytes,
+            message: format!("lexical build requires {required} spill bytes, exceeding {limit}"),
+        }
+        .into_error());
     }
     Ok(required)
 }
@@ -3529,10 +4962,21 @@ impl SpillRuns {
             HawDBError::Storage("lexical spill run sequence overflow".to_string())
         })?;
         if required > self.config.max_spill_runs.get() {
-            return Err(HawDBError::Storage(format!(
-                "lexical build requires {required} spill runs, exceeding {}",
-                self.config.max_spill_runs
-            )));
+            return Err(crate::build_control::ConfiguredBudgetRefusal {
+                resource: hawdb_core::ResourceBudgetKind::SpillRuns,
+                scope: hawdb_core::ResourceBudgetScope::Operator,
+                owner: "lexical build spill runs",
+                requested: 1,
+                used: self.sequence as u64,
+                budget: self.config.max_spill_runs.get() as u64,
+                budget_option:
+                    hawdb_core::ResourceBudgetOption::LexicalProjectionConfigMaxSpillRuns,
+                message: format!(
+                    "lexical build requires {required} spill runs, exceeding {}",
+                    self.config.max_spill_runs
+                ),
+            }
+            .into_error());
         }
         let path = self.root.join(format!(
             ".search-lexical.{}.{}.tmp",
@@ -3887,6 +5331,8 @@ fn dictionary_map<T>(
 #[cfg(test)]
 thread_local! {
     static DICTIONARY_VERIFICATIONS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static FRAME_PAYLOAD_DECODES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static FRAME_PAYLOAD_VALIDATIONS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 fn verified_dictionary<D: AsRef<[u8]>>(bytes: D) -> Result<fst::Map<D>> {
@@ -3924,6 +5370,232 @@ fn unpack_dictionary_value(value: u64) -> Result<(usize, u32)> {
     Ok((offset, document_frequency))
 }
 
+/// Structurally validate all `LXP1` frames of one term in a loaded posting
+/// block without retaining decoded postings for skipped/later frames, decoding
+/// only the first frame whose `last >= target` into `target_frame_out` (`<= 128`
+/// entries) while recording per-frame `(payload_offset, header)` metadata.
+fn collect_and_validate_term_frames(
+    payload: &[u8],
+    offset: usize,
+    document_frequency: u32,
+    document_count: u64,
+    target: u64,
+    target_frame_out: &mut Vec<QueryPosting>,
+    frames_out: &mut Vec<LazyFrameMeta>,
+) -> Result<Option<usize>> {
+    target_frame_out.clear();
+    frames_out.clear();
+    let max_possible = payload.len().saturating_sub(offset).saturating_mul(3);
+    let reserve_entries = usize::try_from(document_frequency)
+        .unwrap_or(usize::MAX)
+        .min(max_possible);
+    frames_out.reserve(reserve_entries.div_ceil(posting_codec::BLOCK_LEN));
+    let mut position = offset;
+    let mut decoded_count = 0u32;
+    let mut previous: Option<u64> = None;
+    let mut selected: Option<usize> = None;
+    while decoded_count < document_frequency {
+        let slice = payload.get(position..).ok_or_else(|| {
+            HawDBError::Storage("lexical term offset exceeds payload".to_string())
+        })?;
+        let header = posting_codec::parse_header(slice).map_err(|error| {
+            HawDBError::Storage(format!("invalid lexical posting frame: {error}"))
+        })?;
+        let frame_count = u32::try_from(header.count).map_err(|_| {
+            HawDBError::Storage("lexical posting frame count exceeds u32".to_string())
+        })?;
+        if frame_count > document_frequency - decoded_count {
+            return Err(HawDBError::Storage(
+                "lexical posting frames exceed the term document frequency".to_string(),
+            ));
+        }
+        if previous.is_some_and(|prev| prev >= header.base) {
+            return Err(HawDBError::Storage(
+                "lexical posting frame is invalid or unordered".to_string(),
+            ));
+        }
+        if header.last >= document_count {
+            return Err(HawDBError::Storage(
+                "lexical posting ordinal exceeds its generation".to_string(),
+            ));
+        }
+        let length = if selected.is_none() && header.last >= target {
+            target_frame_out.reserve(posting_codec::BLOCK_LEN);
+            #[cfg(test)]
+            FRAME_PAYLOAD_DECODES.with(|count| count.set(count.get() + 1));
+            let length = posting_codec::decode_with_header_into(slice, header, target_frame_out)
+                .map_err(|error| {
+                    HawDBError::Storage(format!("invalid lexical posting frame: {error}"))
+                })?;
+            if target_frame_out.len() != header.count {
+                return Err(HawDBError::Storage(
+                    "invalid lexical posting frame length or count".to_string(),
+                ));
+            }
+            selected = Some(frames_out.len());
+            length
+        } else {
+            #[cfg(test)]
+            FRAME_PAYLOAD_VALIDATIONS.with(|count| count.set(count.get() + 1));
+            posting_codec::validate_with_header(slice, header).map_err(|error| {
+                HawDBError::Storage(format!("invalid lexical posting frame: {error}"))
+            })?
+        };
+        if length != header.length {
+            return Err(HawDBError::Storage(
+                "invalid lexical posting frame length or count".to_string(),
+            ));
+        }
+        frames_out.push(LazyFrameMeta {
+            payload_offset: position,
+            header,
+        });
+        previous = Some(header.last);
+        position = position.checked_add(length).ok_or_else(|| {
+            HawDBError::Storage("lexical posting frame offset overflows".to_string())
+        })?;
+        decoded_count = decoded_count.saturating_add(frame_count);
+    }
+    Ok(selected)
+}
+
+/// Header-only scan for a multi-frame term run whose exact physical
+/// `(block_offset, block_length, block_checksum, term_offset, df)` has already
+/// passed full structural payload validation under this reader.
+fn collect_verified_term_frame_headers(
+    payload: &[u8],
+    offset: usize,
+    document_frequency: u32,
+    document_count: u64,
+    frames_out: &mut Vec<LazyFrameMeta>,
+) -> Result<()> {
+    frames_out.clear();
+    let max_possible = payload.len().saturating_sub(offset).saturating_mul(3);
+    let reserve_entries = usize::try_from(document_frequency)
+        .unwrap_or(usize::MAX)
+        .min(max_possible);
+    frames_out.reserve(reserve_entries.div_ceil(posting_codec::BLOCK_LEN));
+    let mut position = offset;
+    let mut decoded_count = 0u32;
+    let mut previous: Option<u64> = None;
+    while decoded_count < document_frequency {
+        let slice = payload.get(position..).ok_or_else(|| {
+            HawDBError::Storage("lexical term offset exceeds payload".to_string())
+        })?;
+        let header = posting_codec::parse_header(slice).map_err(|error| {
+            HawDBError::Storage(format!("invalid lexical posting frame: {error}"))
+        })?;
+        let frame_count = u32::try_from(header.count).map_err(|_| {
+            HawDBError::Storage("lexical posting frame count exceeds u32".to_string())
+        })?;
+        if frame_count > document_frequency - decoded_count {
+            return Err(HawDBError::Storage(
+                "lexical posting frames exceed the term document frequency".to_string(),
+            ));
+        }
+        if previous.is_some_and(|prev| prev >= header.base) {
+            return Err(HawDBError::Storage(
+                "lexical posting frame is invalid or unordered".to_string(),
+            ));
+        }
+        if header.last >= document_count {
+            return Err(HawDBError::Storage(
+                "lexical posting ordinal exceeds its generation".to_string(),
+            ));
+        }
+        frames_out.push(LazyFrameMeta {
+            payload_offset: position,
+            header,
+        });
+        previous = Some(header.last);
+        position = position.checked_add(header.length).ok_or_else(|| {
+            HawDBError::Storage("lexical posting frame offset overflows".to_string())
+        })?;
+        decoded_count = decoded_count.saturating_add(frame_count);
+    }
+    Ok(())
+}
+
+/// Decode and structurally validate all `LXP1` frames of one term in a loaded
+/// posting block, recording per-128-posting-frame spans so intra-block WAND
+/// pruning uses tight frame upper bounds without deferring corruption checks.
+fn decode_term_frames_with_spans(
+    payload: &[u8],
+    offset: usize,
+    document_frequency: u32,
+    document_count: u64,
+    output: &mut Vec<QueryPosting>,
+    frames_out: &mut Vec<FrameSpan>,
+) -> Result<usize> {
+    output.clear();
+    frames_out.clear();
+    let max_possible = payload.len().saturating_sub(offset).saturating_mul(3);
+    let reserve_entries = usize::try_from(document_frequency)
+        .unwrap_or(usize::MAX)
+        .min(max_possible);
+    output.reserve(reserve_entries);
+    frames_out.reserve(reserve_entries.div_ceil(posting_codec::BLOCK_LEN));
+    let mut position = offset;
+    let mut decoded_count = 0u32;
+    let mut previous: Option<u64> = None;
+    while decoded_count < document_frequency {
+        let slice = payload.get(position..).ok_or_else(|| {
+            HawDBError::Storage("lexical term offset exceeds payload".to_string())
+        })?;
+        let header = posting_codec::parse_header(slice).map_err(|error| {
+            HawDBError::Storage(format!("invalid lexical posting frame: {error}"))
+        })?;
+        let frame_count = u32::try_from(header.count).map_err(|_| {
+            HawDBError::Storage("lexical posting frame count exceeds u32".to_string())
+        })?;
+        if frame_count > document_frequency - decoded_count {
+            return Err(HawDBError::Storage(
+                "lexical posting frames exceed the term document frequency".to_string(),
+            ));
+        }
+        if previous.is_some_and(|prev| prev >= header.base) {
+            return Err(HawDBError::Storage(
+                "lexical posting frame is invalid or unordered".to_string(),
+            ));
+        }
+        let start = output.len();
+        #[cfg(test)]
+        FRAME_PAYLOAD_DECODES.with(|count| count.set(count.get() + 1));
+        let length =
+            posting_codec::decode_with_header_into(slice, header, output).map_err(|error| {
+                HawDBError::Storage(format!("invalid lexical posting frame: {error}"))
+            })?;
+        if length != header.length || output.len().saturating_sub(start) != header.count {
+            return Err(HawDBError::Storage(
+                "invalid lexical posting frame length or count".to_string(),
+            ));
+        }
+        // `decode_with_header_into` verifies strict monotonicity from `header.base`
+        // to `header.last`, so checking `previous < header.base` and
+        // `header.last < document_count` covers every entry in the frame.
+        if header.last >= document_count {
+            return Err(HawDBError::Storage(
+                "lexical posting ordinal exceeds its generation".to_string(),
+            ));
+        }
+        frames_out.push(FrameSpan {
+            start,
+            end: output.len(),
+            bounds: PostingBlockBounds {
+                last: header.last,
+                max_tf: header.max_tf,
+            },
+        });
+        previous = Some(header.last);
+        position = position.checked_add(length).ok_or_else(|| {
+            HawDBError::Storage("lexical posting frame offset overflows".to_string())
+        })?;
+        decoded_count = decoded_count.saturating_add(frame_count);
+    }
+    Ok(position)
+}
+
+#[cfg(test)]
 fn decode_term_frames(
     payload: &[u8],
     offset: usize,
@@ -4153,7 +5825,7 @@ mod tests {
         scores.push("a", 1.0).unwrap();
         scores.push("a", 2.0).unwrap();
         assert!(matches!(scores.push("b", 3.0),
-            Err(HawDBError::ResourceBudgetExceeded(cause)) if cause.budget_option == "text_search.maxCandidates"));
+            Err(HawDBError::ResourceBudgetExceeded(cause)) if cause.budget_option == hawdb_core::ResourceBudgetOption::TextSearchMaxCandidates));
         let ScoreStorage::Full(values) = &scores.storage else {
             panic!()
         };
@@ -5102,5 +6774,34 @@ mod tests {
             baseline.matching_document_count
         );
         fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn overlay_document_terms_counts_new_and_repeated_terms() {
+        let mut stats = LexicalCorpusStatistics::default();
+        let query_terms: BTreeSet<String> = ["alpha", "beta", "gamma"]
+            .into_iter()
+            .map(str::to_string)
+            .collect();
+        let doc1: BTreeMap<String, u32> = [("alpha".to_string(), 2), ("beta".to_string(), 1)]
+            .into_iter()
+            .collect();
+        let doc2: BTreeMap<String, u32> = [("alpha".to_string(), 3), ("gamma".to_string(), 4)]
+            .into_iter()
+            .collect();
+
+        stats
+            .add_overlay_document_terms(3, &query_terms, &doc1)
+            .unwrap();
+        stats
+            .add_overlay_document_terms(7, &query_terms, &doc2)
+            .unwrap();
+
+        assert_eq!(stats.document_count(), 2);
+        assert_eq!(stats.total_document_len, 10);
+        assert_eq!(stats.document_frequency("alpha"), 2);
+        assert_eq!(stats.document_frequency("beta"), 1);
+        assert_eq!(stats.document_frequency("gamma"), 1);
+        assert_eq!(stats.document_frequency("missing"), 0);
     }
 }

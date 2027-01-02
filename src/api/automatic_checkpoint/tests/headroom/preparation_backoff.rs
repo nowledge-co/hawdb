@@ -193,3 +193,82 @@ fn preparation_deadline_cannot_bypass_capacity_or_publication_fences() {
         0
     );
 }
+
+#[test]
+fn begin_transaction_skips_preparation_backoff_while_commit_keeps_it() {
+    let fixture = Fixture::new();
+    let (mut db, suspension, next) = seeded(&fixture);
+    let control = db.runtime.checkpoint_control_for_test();
+    let now = Instant::now();
+    control.set_frontend_time(now);
+    let (sealed, observed) = mpsc::channel();
+    let (resume, continuation) = mpsc::channel();
+    control.lock().unwrap().prefix_seal_probe = Some(Arc::new(PrefixSealProbe {
+        sealed,
+        resume: Mutex::new(continuation),
+    }));
+    drop(suspension);
+    observed.recv_timeout(Duration::from_secs(15)).unwrap();
+    {
+        let state = control.lock().unwrap();
+        assert_eq!(state.phase, Phase::Preparing);
+        assert!(needs_headroom(&state));
+    }
+
+    // `begin_transaction` must complete immediately without entering or
+    // expiring the 10 ms preparation backoff while the owner stays paused in
+    // `Phase::Preparing`.
+    let (tx_done, tx_completed) = mpsc::channel();
+    let (waiting, entered) = mpsc::channel();
+    control.lock().unwrap().frontend_wait_probe = Some(waiting);
+    let (commit_done, commit_completed) = mpsc::channel();
+    let worker = std::thread::spawn(move || {
+        let mut tx = db.begin_transaction().unwrap();
+        let body = "b".repeat(512);
+        tx.query(&format!("CREATE (:Memory {{id: {next}, body: '{body}'}})"))
+            .unwrap();
+        tx_done.send(()).unwrap();
+        let result = tx.commit();
+        commit_done.send((db, result)).unwrap();
+    });
+
+    tx_completed.recv_timeout(Duration::from_secs(5)).unwrap();
+    assert_eq!(
+        control
+            .lock()
+            .unwrap()
+            .report
+            .preparation_backoff_expirations,
+        0
+    );
+
+    // `commit` still takes the 10 ms preparation backoff until the clock
+    // advances to `now + PREPARATION_BACKOFF_LIMIT`.
+    assert_eq!(
+        entered.recv_timeout(Duration::from_secs(15)).unwrap(),
+        Phase::Preparing
+    );
+    assert!(matches!(
+        commit_completed.recv_timeout(Duration::from_millis(40)),
+        Err(mpsc::RecvTimeoutError::Timeout)
+    ));
+    control.set_frontend_time(now + PREPARATION_BACKOFF_LIMIT);
+    let (mut db, result) = commit_completed
+        .recv_timeout(Duration::from_secs(15))
+        .unwrap();
+    control.lock().unwrap().prefix_seal_probe = None;
+    resume.send(()).unwrap();
+    worker.join().unwrap();
+    result.unwrap();
+    assert!(
+        db.automatic_checkpoint_report()
+            .unwrap()
+            .unwrap()
+            .preparation_backoff_expirations
+            > 0
+    );
+    for id in next + 1..320 {
+        create(&mut db, id).unwrap();
+    }
+    assert_values_and_reopen(db, &fixture);
+}

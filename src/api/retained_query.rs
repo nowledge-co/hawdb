@@ -180,6 +180,19 @@ impl EmbeddedRuntimeBinding {
 }
 
 impl RetainedRuntime {
+    pub(super) fn configured_governor(&self) -> Option<RuntimeGovernor> {
+        if let Some(governor) = self.bound.get() {
+            return Some(governor.clone());
+        }
+        if let Some(governor) = &self.fixed_governor {
+            return Some(governor.clone());
+        }
+        self.configured
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone()
+    }
+
     pub(super) fn configure(&self, governor: RuntimeGovernor) {
         // A removed database can still share an owner's retained binding.
         // Reconfiguring that database must not redirect the owner's first read.
@@ -540,6 +553,7 @@ impl Database {
         options: RetainedQueryOptions,
     ) -> Result<RetainedQueryCursor> {
         let runtime = self.runtime.get()?;
+        runtime.store.ensure_graph_data_available()?;
         require_materialized_source(&runtime.store, options.require_source_reuse, None)?;
         let prepared = query_runtime::parse_runtime_execution(cypher)?;
         super::query_work_request_for_statement(&self.system_variables, &prepared.statement)?;

@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use super::SearchProjectionGraphChange;
+use super::{SearchProjectionGraphChange, SearchProjectionRelationshipChange};
 use crate::cow::CowSegment;
 use std::collections::VecDeque;
 use std::sync::Arc;
@@ -109,6 +109,110 @@ impl SearchProjectionChangeLog {
 
 impl FromIterator<Arc<SearchProjectionGraphChange>> for SearchProjectionChangeLog {
     fn from_iter<T: IntoIterator<Item = Arc<SearchProjectionGraphChange>>>(iter: T) -> Self {
+        let mut log = Self::default();
+        for change in iter {
+            log.push(change);
+        }
+        log
+    }
+}
+
+type RelationshipChangePage = CowSegment<VecDeque<Arc<SearchProjectionRelationshipChange>>>;
+
+/// Paged COW deque retaining optional v2 relationship search projection deltas.
+#[derive(Debug, Clone, Default)]
+pub(super) struct SearchProjectionRelationshipChangeLog {
+    pages: CowSegment<VecDeque<RelationshipChangePage>>,
+    len: usize,
+}
+
+impl SearchProjectionRelationshipChangeLog {
+    pub(super) fn len(&self) -> usize {
+        self.len
+    }
+
+    pub(super) fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
+    pub(super) fn get(&self, index: usize) -> Option<&Arc<SearchProjectionRelationshipChange>> {
+        let first = self.pages.front()?;
+        if index < first.len() {
+            first.get(index)
+        } else {
+            let offset = index - first.len();
+            self.pages
+                .get(1 + offset / PAGE_ENTRIES)?
+                .get(offset % PAGE_ENTRIES)
+        }
+    }
+
+    pub(super) fn first(&self) -> Option<&Arc<SearchProjectionRelationshipChange>> {
+        self.pages.front().and_then(|page| page.front())
+    }
+
+    pub(super) fn last(&self) -> Option<&Arc<SearchProjectionRelationshipChange>> {
+        self.pages.back().and_then(|page| page.back())
+    }
+
+    pub(super) fn iter(
+        &self,
+    ) -> impl Iterator<Item = &Arc<SearchProjectionRelationshipChange>> + Clone {
+        self.pages.iter().flat_map(|page| page.iter())
+    }
+
+    pub(super) fn iter_mut(
+        &mut self,
+    ) -> impl Iterator<Item = &mut Arc<SearchProjectionRelationshipChange>> {
+        self.pages.iter_mut().flat_map(|page| page.iter_mut())
+    }
+
+    pub(super) fn push(&mut self, change: Arc<SearchProjectionRelationshipChange>) {
+        if self
+            .pages
+            .back()
+            .is_none_or(|page| page.len() == PAGE_ENTRIES)
+        {
+            self.pages
+                .push_back(VecDeque::with_capacity(PAGE_ENTRIES).into());
+        }
+        self.pages
+            .back_mut()
+            .expect("append has a non-full page")
+            .push_back(change);
+        self.len += 1;
+    }
+
+    pub(super) fn discard_prefix(&mut self, mut count: usize) {
+        assert!(
+            count <= self.len,
+            "discarded prefix exceeds relationship change log"
+        );
+        if count == 0 {
+            return;
+        }
+        if count == self.len {
+            *self = Self::default();
+            return;
+        }
+        self.len -= count;
+        while count > 0 {
+            let page = self.pages.front_mut().expect("retained prefix has a page");
+            if count >= page.len() {
+                count -= page.len();
+                self.pages.pop_front();
+            } else {
+                page.drain(..count);
+                break;
+            }
+        }
+    }
+}
+
+impl FromIterator<Arc<SearchProjectionRelationshipChange>>
+    for SearchProjectionRelationshipChangeLog
+{
+    fn from_iter<T: IntoIterator<Item = Arc<SearchProjectionRelationshipChange>>>(iter: T) -> Self {
         let mut log = Self::default();
         for change in iter {
             log.push(change);

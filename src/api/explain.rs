@@ -30,12 +30,13 @@ use hawdb_explain::json::{
 
 fn explain_json_input<'a>(
     optimized: &'a OptimizedQueryPlan,
+    trace: &'a crate::optimizer::OptimizerTrace,
     work_request: &'a WorkRequest,
     statement_kind: &'static str,
 ) -> ExplainJsonInput<'a> {
     ExplainJsonInput {
         physical_plan: &optimized.physical_plan,
-        trace: &optimized.trace,
+        trace,
         plan_cache_lookup: optimized.plan_cache_lookup,
         configured_max_optimizer_groups: optimized.configured_max_optimizer_groups,
         effective_max_optimizer_groups: optimized.effective_max_optimizer_groups,
@@ -49,8 +50,10 @@ pub(super) fn explain_output_row(
     work_request: WorkRequest,
     statement_kind: &'static str,
 ) -> Row {
+    let trace = optimized.trace_cow();
     owner_explain_output_row(&explain_json_input(
         optimized,
+        trace.as_ref(),
         &work_request,
         statement_kind,
     ))
@@ -63,8 +66,9 @@ pub(super) fn explain_analyze_output_row(
     row_count: usize,
     profile: &executor::ReadExecutionProfile,
 ) -> Row {
+    let trace = optimized.trace_cow();
     owner_explain_analyze_output_row(
-        explain_json_input(optimized, &work_request, statement_kind),
+        explain_json_input(optimized, trace.as_ref(), &work_request, statement_kind),
         row_count,
         profile,
     )

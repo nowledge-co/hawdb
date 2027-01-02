@@ -817,6 +817,273 @@ fn point_lookup_selects_the_newest_value_across_immutable_runs() {
 }
 
 #[test]
+fn published_run_seeks_reuse_validation_and_check_adjacent_entries() {
+    let directory = unique_test_dir("verified-seek");
+    let base = publish_and_open_base(&directory);
+    let config = RelationalRowDeltaConfig::default();
+    let mut builder = builder(&directory, &base, 1, None, config);
+    builder
+        .record(
+            2,
+            RelationalRowChangeCapture::Captured {
+                changes: (1..=129)
+                    .filter(|id| *id != 33)
+                    .map(|id| RelationalRowChange {
+                        table: "documents".into(),
+                        primary_key: key(id),
+                        row: match id {
+                            2 => Some(row(id, &"x".repeat(8100))),
+                            3 => Some(row(id, &"y".repeat(9000))),
+                            32 => None,
+                            _ => Some(row(id, "payload")),
+                        },
+                    })
+                    .collect(),
+                encoded_bytes: 0,
+            },
+        )
+        .unwrap();
+    builder.finish(2, None).unwrap();
+    let reader = RelationalRowDeltaReader::open_latest(&directory, &base, 2, config)
+        .unwrap()
+        .unwrap();
+    let cache = std::sync::Arc::new(crate::cache::SegmentCache::new(65536));
+    let reader = reader.with_routing_cache(cache.clone(), crate::cache::StoreId(1));
+    let run = directory.join(relational_row_delta_run_file(1, 1, 0));
+    let (first, cold) = reader.lookup("documents", &key(30)).unwrap();
+    assert_eq!(present_text(first.as_ref().unwrap()), Some("payload"));
+    assert_eq!(cold.entries_visited, 128);
+    assert_eq!(cold.peak_open_files, 1);
+    assert_eq!(
+        cold.bytes_read,
+        fs::metadata(&run).unwrap().len() + 128 * codec::ENTRY_DESCRIPTOR_BYTES as u64
+    );
+    let (next, adjacent) = reader.lookup("documents", &key(31)).unwrap();
+    assert_eq!(present_text(next.as_ref().unwrap()), Some("payload"));
+    assert_eq!(adjacent.entries_visited, 1);
+    assert_eq!(adjacent.peak_open_files, 1);
+    assert!(adjacent.bytes_read < cold.bytes_read);
+    assert_eq!(cache.snapshot().entry_count, 1);
+    assert!(cache.snapshot().hit_count > 0);
+    assert_eq!(cache.snapshot().pinned_bytes, 0);
+    let (last, distant) = reader.lookup("documents", &key(129)).unwrap();
+    assert_eq!(present_text(last.as_ref().unwrap()), Some("payload"));
+    assert_eq!(distant.entries_visited, 1);
+    let tiny = std::sync::Arc::new(crate::cache::SegmentCache::new(1));
+    let uncached = RelationalRowDeltaReader::open_latest(&directory, &base, 2, config)
+        .unwrap()
+        .unwrap()
+        .with_routing_cache(tiny.clone(), crate::cache::StoreId(1));
+    assert!(uncached.lookup("documents", &key(31)).unwrap().0.is_some());
+    assert!(uncached.lookup("documents", &key(33)).unwrap().0.is_none());
+    assert_eq!(tiny.snapshot().entry_count, 0);
+    assert!(matches!(
+        reader.lookup("documents", &key(32)).unwrap().0,
+        Some(RelationalRowPageRecoveredValue::Deleted)
+    ));
+    assert!(reader.lookup("documents", &key(33)).unwrap().0.is_none());
+    for id in [129, 1, 64, 128] {
+        let (value, report) = reader.lookup("documents", &key(id)).unwrap();
+        assert_eq!(present_text(value.as_ref().unwrap()), Some("payload"));
+        assert!(report.entries_visited <= 9);
+    }
+    let mut batch = super::PointBatch::default();
+    for id in [30, 31, 32, 33, 129, 1] {
+        let (actual, _) = reader
+            .lookup_with_allocations("documents", &key(id), None, Some(&mut batch))
+            .unwrap();
+        match id {
+            32 => assert!(matches!(
+                actual,
+                Some(RelationalRowPageRecoveredValue::Deleted)
+            )),
+            33 => assert!(actual.is_none()),
+            _ => assert_eq!(present_text(actual.as_ref().unwrap()), Some("payload")),
+        }
+    }
+    assert_eq!(batch.reuses, 5);
+    drop(batch);
+    for (lower, expected) in [
+        (Bound::Included(key(115)), 115),
+        (Bound::Excluded(key(115)), 116),
+    ] {
+        let (mut sources, _) = reader
+            .range_sources(
+                "documents",
+                lower.as_ref(),
+                Bound::Included(&key(118)),
+                &[0],
+                false,
+                1,
+            )
+            .unwrap();
+        let source = &mut sources[0];
+        for id in expected..=118 {
+            assert_eq!(source.next().unwrap().unwrap().0, key(id));
+        }
+        assert!(source.next().unwrap().is_none());
+        assert!(source.next().unwrap().is_none());
+    }
+    flip_byte(&run, fs::metadata(&run).unwrap().len() - 1);
+    assert!(matches!(
+        reader.lookup("documents", &key(129)),
+        Err(RelationalRowDeltaError::Corrupt(_))
+    ));
+    assert!(reader.is_poisoned());
+    fs::remove_dir_all(directory).unwrap();
+}
+
+#[test]
+fn accounted_published_lookup_seeks_under_its_budget_and_rejects_damage() {
+    use crate::background::{
+        CheckpointDecodeContext, CheckpointOperationError, CheckpointWorkContext,
+        CheckpointWorkError,
+    };
+    use hawdb_qos::{
+        IoConcurrencyBudget, RuntimeGovernor, RuntimeGovernorConfig, RuntimeTaskContext,
+        RuntimeWorkRequest,
+    };
+    const BUDGET: u64 = 16 * 1024 * 1024;
+    const PAYLOAD: usize = 64 * 1024;
+    let directory = unique_test_dir("accounted-seek");
+    let base = publish_and_open_base(&directory);
+    let mut config = RelationalRowDeltaConfig {
+        max_dirty_entries: NonZeroUsize::new(128).unwrap(),
+        max_dirty_bytes: NonZeroUsize::new(32 * 1024 * 1024).unwrap(),
+        ..Default::default()
+    };
+    config.row_limits.max_inline_value_bytes = NonZeroUsize::new(256 * 1024).unwrap();
+    let payload = "x".repeat(PAYLOAD);
+    let mut builder = builder(&directory, &base, 1, None, config);
+    builder
+        .record(
+            2,
+            RelationalRowChangeCapture::Captured {
+                changes: (1..=128)
+                    .map(|id| RelationalRowChange {
+                        table: "documents".into(),
+                        primary_key: key(id),
+                        row: Some(row(id, &payload)),
+                    })
+                    .collect(),
+                encoded_bytes: 0,
+            },
+        )
+        .unwrap();
+    builder.finish(2, None).unwrap();
+    let open = || {
+        RelationalRowDeltaReader::open_latest(&directory, &base, 2, config)
+            .unwrap()
+            .unwrap()
+            .with_routing_cache(
+                std::sync::Arc::new(crate::cache::SegmentCache::new(65536)),
+                crate::cache::StoreId(1),
+            )
+    };
+    // One accounted lookup. Returns the entries it visited, after checking
+    // that only the selected row stays charged and nothing outlives the call.
+    let lookup = |reader: &RelationalRowDeltaReader, id: i64, bytes: u64| {
+        let governor = RuntimeGovernor::detect(
+            RuntimeGovernorConfig {
+                memory_budget_bytes: Some(bytes),
+                ..RuntimeGovernorConfig::shared_host()
+            },
+            IoConcurrencyBudget::new(2, 1),
+        );
+        governor.pin_resources();
+        let permit = governor
+            .try_admit(RuntimeWorkRequest::background_maintenance(bytes))
+            .unwrap();
+        let work =
+            CheckpointWorkContext::new(permit.bind_task_context(RuntimeTaskContext::default()));
+        let result = work.classify(|scoped| {
+            let context = CheckpointDecodeContext {
+                work: scoped.clone(),
+                memory: Default::default(),
+            };
+            let value =
+                reader.lookup_with_allocations("documents", &key(id), Some(&context), None)?;
+            Ok::<_, RelationalRowDeltaError>((value, context.memory.into_inner()))
+        });
+        let result = result.map(|((value, report), memory)| {
+            assert!(
+                matches!(value.as_ref(), Some(RelationalRowPageRecoveredValue::Present(row))
+                    if row.values()[0] == RelationalValue::BigInt(id))
+            );
+            assert!(matches!(work.task_context().reserve_working_memory(bytes),
+                Err(hawdb_core::RuntimeMemoryError::ReservationExceeded { available_bytes, .. })
+                    if available_bytes <= bytes - PAYLOAD as u64
+                        && available_bytes > bytes - 2 * PAYLOAD as u64));
+            drop(value);
+            drop(memory);
+            report.entries_visited
+        });
+        assert!(matches!(work.task_context().reserve_working_memory(bytes),
+            Err(hawdb_core::RuntimeMemoryError::ReservationExceeded { available_bytes, .. })
+                if available_bytes == bytes));
+        result
+    };
+    let denied = |result: Result<u64, CheckpointOperationError<RelationalRowDeltaError>>| {
+        assert!(
+            matches!(
+                result,
+                Err(CheckpointOperationError::Work(CheckpointWorkError::Memory(
+                    _
+                )))
+            ),
+            "{result:?}"
+        );
+    };
+
+    let reader = open();
+    denied(lookup(&reader, 100, 4096));
+    // Enough for the row alone, not for it beside its entry buffers.
+    denied(lookup(&reader, 100, 96 * 1024));
+    assert!(!reader.is_poisoned());
+    // The refused cold lookup published nothing, so the next one still
+    // validates the whole run before it may skip entries.
+    assert_eq!(lookup(&reader, 100, BUDGET).unwrap(), 128);
+    for id in [101, 1, 64, 128, 7] {
+        assert!(lookup(&reader, id, BUDGET).unwrap() <= 9, "{id}");
+    }
+    denied(lookup(&reader, 64, 4096));
+    denied(lookup(&reader, 64, 96 * 1024));
+    assert!(!reader.is_poisoned());
+    // A hint only picks the first probe.
+    for hint in [1, 3, 77, 129, 5000, u32::MAX] {
+        reader.overwrite_seek_hint_for_test(0, hint);
+        assert!(lookup(&reader, 90, BUDGET).unwrap() <= 9, "{hint}");
+    }
+
+    let run = directory.join(relational_row_delta_run_file(1, 1, 0));
+    let original = fs::read(&run).unwrap();
+    // Damage the last row's payload, then its descriptor.
+    for offset in [
+        original.len() - 1,
+        codec::RUN_HEADER_BYTES + 127 * codec::ENTRY_DESCRIPTOR_BYTES,
+    ] {
+        fs::write(&run, &original).unwrap();
+        let reader = open();
+        lookup(&reader, 1, BUDGET).unwrap();
+        flip_byte(&run, offset as u64);
+        let result = lookup(&reader, 128, BUDGET);
+        assert!(
+            matches!(
+                result,
+                Err(CheckpointOperationError::Operation(
+                    RelationalRowDeltaError::Corrupt(_)
+                ))
+            ),
+            "{result:?}"
+        );
+        assert!(reader.is_poisoned());
+    }
+    drop(reader);
+    drop(base);
+    fs::remove_dir_all(directory).unwrap();
+}
+
+#[test]
 fn range_lookup_prunes_runs_and_honors_exclusive_bounds() {
     let directory = unique_test_dir("range-lookup");
     let base = publish_and_open_base(&directory);
@@ -887,6 +1154,51 @@ fn range_lookup_stops_without_reading_irrelevant_suffix_runs() {
     assert_eq!(report.entries_visited, 1);
     assert!(report.stopped_early);
 
+    fs::remove_dir_all(directory).unwrap();
+}
+
+#[test]
+fn pooled_large_runs_never_retain_scan_windows() {
+    let directory = unique_test_dir("range-no-windows");
+    let base = publish_and_open_base(&directory);
+    let config = RelationalRowDeltaConfig {
+        max_dirty_entries: NonZeroUsize::new(32).unwrap(),
+        max_range_open_files: NonZeroUsize::new(2).unwrap(),
+        ..RelationalRowDeltaConfig::default()
+    };
+    let mut builder = builder(&directory, &base, 1, None, config);
+    for id in 2..=513 {
+        builder
+            .record(id as u64, capture(id, Some("value")))
+            .unwrap();
+    }
+    builder.finish(513, None).unwrap();
+    let reader = RelationalRowDeltaReader::open_latest(&directory, &base, 513, config)
+        .unwrap()
+        .unwrap();
+    let (mut sources, mut report) = reader
+        .range_sources(
+            "documents",
+            Bound::Unbounded,
+            Bound::Unbounded,
+            &[0],
+            false,
+            16,
+        )
+        .unwrap();
+    assert_eq!(sources.len(), 16);
+    for _ in 0..32 {
+        for source in &mut sources {
+            assert!(source.next().unwrap().is_some());
+            assert_eq!(source.retained_window_bytes(), 0);
+        }
+    }
+    sources[0]
+        .file_pool_snapshot()
+        .unwrap()
+        .apply_to(&mut report);
+    assert_eq!(report.peak_open_files, 2);
+    drop(sources);
     fs::remove_dir_all(directory).unwrap();
 }
 
@@ -1714,7 +2026,7 @@ fn dirty_backing_cow_preserves_sorted_snapshot_and_denies_unfunded_copy() {
     for id in (0..64).rev() {
         let (key, value) = make_entry(id);
         entries
-            .insert(key, value, &CheckpointWorkContext::default())
+            .insert::<false>(key, value, &CheckpointWorkContext::default())
             .unwrap();
     }
     let snapshot = entries.clone();
@@ -1733,7 +2045,7 @@ fn dirty_backing_cow_preserves_sorted_snapshot_and_denies_unfunded_copy() {
     let (key, mut value) = make_entry(20);
     value.last_modified_epoch = 100;
     assert!(matches!(
-        entries.insert(key, value, &work),
+        entries.insert::<true>(key, value, &work),
         Err(RelationalRowDeltaError::Admission(_))
     ));
     assert_eq!(
@@ -1746,14 +2058,14 @@ fn dirty_backing_cow_preserves_sorted_snapshot_and_denies_unfunded_copy() {
     let (key, mut value) = make_entry(20);
     value.last_modified_epoch = 100;
     entries
-        .insert(key, value, &CheckpointWorkContext::default())
+        .insert::<false>(key, value, &CheckpointWorkContext::default())
         .unwrap();
     let (key, _) = make_entry(20);
     assert_eq!(entries.get(&key).unwrap().last_modified_epoch, 100);
     assert_eq!(snapshot.get(&key).unwrap().last_modified_epoch, 20);
     let (key, value) = make_entry(64);
     entries
-        .insert(key, value, &CheckpointWorkContext::default())
+        .insert::<false>(key, value, &CheckpointWorkContext::default())
         .unwrap();
     let probe = std::sync::Arc::new(crate::background::CheckpointWorkProbe::default());
     probe.cancel_after.store(3, Ordering::SeqCst);
@@ -1766,7 +2078,7 @@ fn dirty_backing_cow_preserves_sorted_snapshot_and_denies_unfunded_copy() {
     let (mut key, value) = make_entry(0);
     key.encoded_primary_key = std::sync::Arc::new(Vec::new());
     assert!(matches!(
-        entries.insert(key, value, &cancelled),
+        entries.insert::<true>(key, value, &cancelled),
         Err(RelationalRowDeltaError::Stopped(
             hawdb_core::RuntimeCancellationReason::Cancelled
         ))
@@ -1791,6 +2103,11 @@ fn dirty_backing_cow_preserves_sorted_snapshot_and_denies_unfunded_copy() {
 /// its encoded bytes match the format golden captured before buffering (#2163).
 #[test]
 fn run_writer_keeps_golden_bytes_for_a_many_entry_run() {
+    assert_golden_run::<true>();
+    assert_golden_run::<false>();
+}
+
+fn assert_golden_run<const CONTROLLED: bool>() {
     use crate::background::CheckpointWorkContext;
 
     let mut entries = super::DirtyEntries::default();
@@ -1811,7 +2128,7 @@ fn run_writer_keeps_golden_bytes_for_a_many_entry_run() {
             _key_memory: Default::default(),
         };
         entries
-            .insert(key, value, &CheckpointWorkContext::default())
+            .insert::<CONTROLLED>(key, value, &CheckpointWorkContext::default())
             .unwrap();
     }
     let directory = unique_test_dir("run-writer-golden");

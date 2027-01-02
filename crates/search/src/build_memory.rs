@@ -18,7 +18,7 @@ use crate::build_control::checkpoint;
 use crate::error::{HawDBError, Result};
 use crate::SearchDocument;
 use crate::SearchProjectionRow;
-use hawdb_core::RuntimeTaskContext;
+use hawdb_core::{RuntimeMemoryPermit, RuntimeTaskContext};
 use hawdb_executor::{QueryMemoryAccount, QueryMemoryClass, QueryMemoryLease, QueryMemoryLedger};
 use std::borrow::Borrow;
 use std::mem::size_of;
@@ -96,13 +96,107 @@ pub(crate) mod read;
 pub(crate) mod reserved;
 pub(crate) mod shared;
 
+#[derive(Debug)]
+pub(crate) enum HostMemoryReservation {
+    Retained(hawdb_qos::RuntimeRetainedMemory),
+    Incremental(Box<dyn RuntimeMemoryPermit>),
+}
+
+impl HostMemoryReservation {
+    /// Reserves `bytes` against an incremental maintenance work owner's
+    /// up-front floor when present, otherwise directly against the governor.
+    pub(crate) fn reserve(
+        permit: &hawdb_qos::RuntimePermit,
+        bytes: u64,
+    ) -> std::result::Result<Self, hawdb_qos::RuntimeAdmissionError> {
+        if let Some(incremental) = permit.reserve_incremental_maintenance_memory(bytes)? {
+            return Ok(Self::Incremental(incremental));
+        }
+        permit.reserve_retained_memory(bytes).map(Self::Retained)
+    }
+}
+
+/// Host runtime permit reference carried by [`BuildMemory`].
+///
+/// Backed by a single `Arc` so `Option<HostAdmission>` retains the exact pointer
+/// size of `Option<Arc<RuntimePermit>>` while supporting both fixed permits and
+/// cooperatively yieldable slots (#2494).
+#[derive(Debug, Clone)]
+pub(crate) struct HostAdmission(std::sync::Arc<HostAdmissionInner>);
+
+#[derive(Debug)]
+enum HostAdmissionInner {
+    Fixed(std::sync::Arc<hawdb_qos::RuntimePermit>),
+    Managed(HostAdmissionSlot),
+}
+
+impl HostAdmission {
+    pub(crate) fn fixed(permit: std::sync::Arc<hawdb_qos::RuntimePermit>) -> Self {
+        Self(std::sync::Arc::new(HostAdmissionInner::Fixed(permit)))
+    }
+
+    pub(crate) fn managed(slot: HostAdmissionSlot) -> Self {
+        Self(std::sync::Arc::new(HostAdmissionInner::Managed(slot)))
+    }
+
+    pub(crate) fn current(&self) -> Option<std::sync::Arc<hawdb_qos::RuntimePermit>> {
+        match &*self.0 {
+            HostAdmissionInner::Fixed(permit) => Some(std::sync::Arc::clone(permit)),
+            HostAdmissionInner::Managed(slot) => slot.current(),
+        }
+    }
+}
+
+impl From<std::sync::Arc<hawdb_qos::RuntimePermit>> for HostAdmission {
+    fn from(permit: std::sync::Arc<hawdb_qos::RuntimePermit>) -> Self {
+        Self::fixed(permit)
+    }
+}
+
+/// Shared slot holding the active `RuntimePermit` while a cooperatively
+/// yielding operation is running; cleared across `pause()` / `resume_queued()`
+/// so no clone prevents the permit from dropping immediately.
+#[derive(Debug, Clone, Default)]
+pub struct HostAdmissionSlot {
+    permit: std::sync::Arc<std::sync::RwLock<Option<std::sync::Arc<hawdb_qos::RuntimePermit>>>>,
+}
+
+impl HostAdmissionSlot {
+    pub fn new(permit: std::sync::Arc<hawdb_qos::RuntimePermit>) -> Self {
+        Self {
+            permit: std::sync::Arc::new(std::sync::RwLock::new(Some(permit))),
+        }
+    }
+
+    pub fn current(&self) -> Option<std::sync::Arc<hawdb_qos::RuntimePermit>> {
+        self.permit
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone()
+    }
+
+    pub fn clear(&self) {
+        *self
+            .permit
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = None;
+    }
+
+    pub fn set(&self, permit: std::sync::Arc<hawdb_qos::RuntimePermit>) {
+        *self
+            .permit
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(permit);
+    }
+}
+
 #[derive(Debug, Clone)]
 pub(crate) struct BuildMemory {
     pub(crate) ledger: QueryMemoryLedger,
     pub(crate) input: QueryMemoryAccount,
     pub(crate) spool: QueryMemoryAccount,
     pub(crate) retained: QueryMemoryAccount,
-    pub(crate) host_admission: Option<std::sync::Arc<hawdb_qos::RuntimePermit>>,
+    pub(crate) host_admission: Option<HostAdmission>,
 }
 
 impl BuildMemory {
@@ -137,6 +231,75 @@ impl BuildMemory {
             retained,
             host_admission: None,
         })
+    }
+
+    pub(crate) fn is_host_governed(&self) -> bool {
+        self.host_admission.is_some()
+    }
+
+    /// Creates a worker-local [`BuildMemory`] backed by either an unbounded
+    /// private ledger (when the parent is unbounded) or a single pre-reserved
+    /// slice lease from `self.retained` (when the parent has a finite budget).
+    ///
+    /// Eliminates cross-thread mutex contention on `QueryMemoryLedger` during
+    /// parallel partition builds while guaranteeing total active worker memory
+    /// stays strictly within the parent ledger's budget (#3079).
+    pub(crate) fn fork_worker(
+        &self,
+        worker_budget: usize,
+    ) -> Result<(Self, Option<QueryMemoryLease>)> {
+        let snapshot = self.ledger.snapshot();
+        if snapshot.budget_bytes == usize::MAX {
+            let limit = NonZeroUsize::MAX;
+            let ledger = QueryMemoryLedger::new(limit);
+            let input = ledger.account(
+                QueryMemoryClass::PipelineBatch,
+                "search build documents",
+                limit,
+            );
+            let spool = ledger.account(QueryMemoryClass::SpillStaging, "search build spool", limit);
+            let retained =
+                ledger.account(QueryMemoryClass::BlockingState, "search build state", limit);
+            return Ok((
+                Self {
+                    ledger,
+                    input,
+                    spool,
+                    retained,
+                    host_admission: self.host_admission.clone(),
+                },
+                None,
+            ));
+        }
+        let slice_bytes = worker_budget.max(1);
+        let lease = self.retained.reserve(slice_bytes)?;
+        let limit = NonZeroUsize::new(slice_bytes).expect("worker memory slice is non-zero");
+        let ledger = QueryMemoryLedger::new(limit);
+        let input = ledger.account(
+            QueryMemoryClass::PipelineBatch,
+            "search build documents",
+            limit,
+        );
+        let spool = ledger.account(QueryMemoryClass::SpillStaging, "search build spool", limit);
+        let retained = ledger.account(QueryMemoryClass::BlockingState, "search build state", limit);
+        Ok((
+            Self {
+                ledger,
+                input,
+                spool,
+                retained,
+                host_admission: self.host_admission.clone(),
+            },
+            Some(lease),
+        ))
+    }
+
+    pub(crate) fn current_host_admission(
+        &self,
+    ) -> Option<std::sync::Arc<hawdb_qos::RuntimePermit>> {
+        self.host_admission
+            .as_ref()
+            .and_then(HostAdmission::current)
     }
 
     pub(crate) fn admit_header(

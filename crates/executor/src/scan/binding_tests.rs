@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use super::*;
-use hawdb_storage::RelId;
+use hawdb_storage_contracts::RelId;
 
 #[test]
 fn expansion_inherits_graph_payload_without_copying_and_detaches_mutations() {
@@ -45,7 +45,8 @@ fn expansion_inherits_graph_payload_without_copying_and_detaches_mutations() {
                     labels: BTreeSet::new(),
                     properties: BTreeMap::new(),
                 };
-                let output = owned_expanded_binding(&seed, Some(("target", target)), None);
+                let output =
+                    owned_expanded_binding(&seed, Some(("target", target)), None, None, None);
                 if !std::ptr::eq(&seed.nodes["seed"], &output.nodes["seed"]) {
                     copied_payload_bytes += body_bytes;
                 }

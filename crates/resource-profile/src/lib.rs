@@ -14,6 +14,8 @@
 
 //! Typed storage resource-profile evidence for embedded HawDB hosts.
 
+#![cfg_attr(not(test), warn(clippy::print_stdout, clippy::print_stderr))]
+
 use hawdb_core::{HawDBError, Result};
 use hawdb_evidence::{
     production_evidence_blocker_codes, ProductionEvidenceBinding, ProductionQualificationIdentity,
@@ -21,6 +23,7 @@ use hawdb_evidence::{
 use hawdb_executor::QueryStreamReport;
 use hawdb_storage::{
     graph_index_metrics::{GraphIndexReadMetricsSnapshot, PersistentGraphIndexClass},
+    relational::RelationalWorkPolicy,
     relational_index_view::RelationalIndexStorageResidencyReport,
     residency::{RelationalRowStorageResidencyReport, StorageResidencyReport},
 };
@@ -40,6 +43,7 @@ pub struct StorageResourceProfileLimits {
     pub max_output_rows: usize,
     pub max_output_payload_bytes: usize,
     pub require_fully_streamed: bool,
+    pub relational_work_policy: RelationalWorkPolicy,
 }
 
 impl StorageResourceProfileLimits {
@@ -68,6 +72,7 @@ impl StorageResourceProfileLimits {
                 "storage resource profile {name} must be greater than zero"
             )));
         }
+        self.relational_work_policy.validate()?;
         Ok(())
     }
 }
@@ -277,6 +282,14 @@ impl StorageResourceProfileReport {
                 "max_output_rows": self.limits.max_output_rows,
                 "max_output_payload_bytes": self.limits.max_output_payload_bytes,
                 "require_fully_streamed": self.limits.require_fully_streamed,
+                "relational_work_policy": {
+                    "max_mutation_rows": self.limits.relational_work_policy.max_mutation_rows.get(),
+                    "max_mutation_payload_bytes": self
+                        .limits
+                        .relational_work_policy
+                        .max_mutation_payload_bytes
+                        .get(),
+                },
             },
             "storage": {
                 "durable": self.durable,
@@ -535,6 +548,10 @@ fn graph_index_reads_json(reads: GraphIndexReadMetricsSnapshot) -> serde_json::V
             "records_decoded": reads.adjacency_records_decoded,
             "sparse_blocks_read": reads.adjacency_sparse_blocks_read,
             "dense_blocks_read": reads.adjacency_dense_blocks_read,
+            "canonical_resolves": reads.adjacency_canonical_resolves,
+            "canonical_resolve_bytes_read": reads.adjacency_canonical_resolve_bytes_read,
+            "canonical_resolve_cache_hits": reads.adjacency_canonical_resolve_cache_hits,
+            "canonical_resolve_cache_misses": reads.adjacency_canonical_resolve_cache_misses,
         },
     })
 }
@@ -571,8 +588,31 @@ mod tests {
             max_output_rows: 1,
             max_output_payload_bytes: 1,
             require_fully_streamed: true,
+            relational_work_policy: super::RelationalWorkPolicy::default(),
         };
 
+        assert!(limits.validate().is_err());
+    }
+
+    #[test]
+    fn rejects_unrepresentable_relational_work_policy_payload_limit() {
+        let limits = StorageResourceProfileLimits {
+            min_canonical_artifact_bytes: 1,
+            max_steady_resident_bytes: 1,
+            max_peak_resident_bytes: 1,
+            max_total_page_faults: None,
+            max_minor_page_faults: None,
+            max_major_page_faults: None,
+            max_intermediate_rows: 1,
+            max_intermediate_payload_bytes: 1,
+            max_output_rows: 1,
+            max_output_payload_bytes: 1,
+            require_fully_streamed: true,
+            relational_work_policy: super::RelationalWorkPolicy::new(
+                std::num::NonZeroUsize::new(1).unwrap(),
+                std::num::NonZeroUsize::new((isize::MAX as usize) + 1).unwrap(),
+            ),
+        };
         assert!(limits.validate().is_err());
     }
 

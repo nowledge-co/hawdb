@@ -35,6 +35,7 @@ use std::collections::BTreeSet;
 mod having;
 mod state;
 
+pub(crate) use having::validate_grouped_order_columns;
 pub use having::{filter_group, projection_template, validate_having};
 pub use state::{
     aggregate_group_base_memory_bytes, charge_aggregate_memory, AggregateMemoryDelta,
@@ -94,6 +95,48 @@ fn evaluate_row_expression<'a>(
             };
             crate::query_value::octet_length(resolve_column(row, column)?.as_ref())
                 .map(|value| value.to_owned_value())
+        }
+        Expr {
+            kind:
+                ExprKind::JsonExtract {
+                    left,
+                    right,
+                    as_text,
+                },
+            ..
+        } => {
+            let doc_value = evaluate_row_expression(left, row)?;
+            let key_value = evaluate_row_expression(right, row)?;
+            crate::json_extract::evaluate_json_operator(
+                doc_value.as_ref(),
+                key_value.as_ref(),
+                *as_text,
+            )
+        }
+        Expr {
+            kind:
+                ExprKind::Function {
+                    name,
+                    arguments,
+                    distinct: false,
+                    filter: None,
+                },
+            ..
+        } if crate::json_extract::JsonFunctionKind::from_name(name).is_some() => {
+            let kind = crate::json_extract::JsonFunctionKind::from_name(name)
+                .expect("recognized JSON function");
+            let (document, path_elems) =
+                crate::json_extract::extract_function_arguments(kind, arguments)?;
+            let doc_value = evaluate_row_expression(document, row)?;
+            let elem_values = path_elems
+                .into_iter()
+                .map(|elem| evaluate_row_expression(elem, row))
+                .collect::<Result<Vec<_>>>()?;
+            let elem_refs = elem_values
+                .iter()
+                .map(RelationalValue::as_ref)
+                .collect::<Vec<_>>();
+            crate::json_extract::evaluate_json_function(kind, doc_value.as_ref(), &elem_refs)
         }
         Expr {
             kind: ExprKind::Function { name, .. },

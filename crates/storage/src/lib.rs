@@ -14,6 +14,8 @@
 
 // Let the embedded graph kernel keep addressing this crate as `hawdb_storage`
 // after moving in: its sources predate the move and are kept verbatim.
+
+#![cfg_attr(not(test), warn(clippy::print_stdout, clippy::print_stderr))]
 extern crate self as hawdb_storage;
 
 #[cfg(all(test, not(target_arch = "wasm32")))]
@@ -34,6 +36,7 @@ pub mod backup;
 pub mod branch_abandonment;
 #[doc(hidden)]
 pub mod branch_catalog;
+pub mod branch_changes;
 #[doc(hidden)]
 pub mod branch_create_recovery;
 #[doc(hidden)]
@@ -52,7 +55,7 @@ pub mod canonical_block;
 #[doc(hidden)]
 pub mod checkpoint;
 #[doc(hidden)]
-pub mod checkpoint_block;
+pub use hawdb_storage_codec::checkpoint_block;
 #[doc(hidden)]
 pub mod checkpoint_block_descriptor;
 #[doc(hidden)]
@@ -71,7 +74,6 @@ pub mod column_group;
 #[doc(hidden)]
 pub mod compression;
 pub mod config;
-#[doc(hidden)]
 pub mod consistency;
 #[doc(hidden)]
 pub mod consumer_allocation;
@@ -98,6 +100,10 @@ pub mod graph_index;
 pub mod graph_index_metrics;
 #[doc(hidden)]
 pub mod graph_overlay;
+#[doc(hidden)]
+#[cfg(test)]
+mod storage_perf_2204_tests;
+pub mod upgrade;
 pub use hawdb_core::ids;
 pub use hawdb_core::ids::{NodeId, NodeRecord, ProjectedNodeRecord, RelId, RelRecord};
 mod immutable_files;
@@ -116,12 +122,16 @@ mod native_file_identity;
 #[doc(hidden)]
 pub mod ownership;
 pub mod persistent_format;
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+pub mod physical_bulk_import;
+pub mod ports;
 #[cfg(any(test, feature = "test-support"))]
 #[doc(hidden)]
 pub mod power_loss;
 #[doc(hidden)]
 pub mod predicate;
 pub mod pressure;
+pub mod probe;
 pub mod projection;
 mod reader_failure;
 #[doc(hidden)]
@@ -178,7 +188,7 @@ pub mod transaction_locks;
 pub mod version;
 #[doc(hidden)]
 pub mod wal;
-pub mod wire;
+pub use hawdb_storage_codec::wire;
 
 #[cfg(test)]
 mod file_lock_tests;

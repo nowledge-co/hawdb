@@ -16,7 +16,7 @@
 set -euo pipefail
 
 if [[ $# -lt 2 ]]; then
-  echo "usage: $0 <unit-test-binary> <general|concurrent|checkpoint_headroom|checkpoint_headroom_growing_table|checkpoint_headroom_controls|checkpoint_lifecycle|checkpoint_large_commit|checkpoint_large_commit_interrupted|analytics|analytics_core|analytics_core_general|analytics_identity|analytics_rss|recovery> [libtest arguments]" >&2
+  echo "usage: $0 <unit-test-binary> <general|concurrent|checkpoint_headroom|checkpoint_headroom_growing_table|checkpoint_headroom_controls|checkpoint_lifecycle|checkpoint_lifecycle_sustained|checkpoint_lifecycle_floor|checkpoint_large_commit|checkpoint_large_commit_interrupted|analytics|analytics_core|analytics_core_general|analytics_identity|analytics_rss|recovery> [libtest arguments]" >&2
   exit 64
 fi
 partition_binary="$1"
@@ -27,7 +27,7 @@ if [[ "${partition}" == analytics_identity ]]; then
 fi
 shift 2
 case "${partition}" in
-  general|concurrent|checkpoint_headroom|checkpoint_headroom_growing_table|checkpoint_headroom_controls|checkpoint_lifecycle|checkpoint_large_commit|checkpoint_large_commit_interrupted|analytics|analytics_core|analytics_core_general|analytics_identity|analytics_rss|recovery) ;;
+  general|concurrent|checkpoint_headroom|checkpoint_headroom_growing_table|checkpoint_headroom_controls|checkpoint_lifecycle|checkpoint_lifecycle_sustained|checkpoint_lifecycle_floor|checkpoint_large_commit|checkpoint_large_commit_interrupted|analytics|analytics_core|analytics_core_general|analytics_identity|analytics_rss|recovery) ;;
   *) echo "unknown root unit partition: ${partition}" >&2; exit 64 ;;
 esac
 
@@ -64,6 +64,13 @@ while IFS= read -r entry; do
       case_owner=checkpoint_large_commit ;;
     api::automatic_checkpoint::tests::headroom::*|api::automatic_checkpoint::tests::relational_live_overlay::*|api::automatic_checkpoint::tests::delta_pressure_sustains_generations_and_preserves_all_values_after_reopen|api::automatic_checkpoint::tests::soft_wal_pressure_sustains_multiple_generations_without_host_checkpoints)
       case_owner=checkpoint_headroom ;;
+    # The three slowest lifecycle cases (about 80% of the family's runtime,
+    # hawdb#2372) have their own targets so each stays well under the
+    # per-target 900 s limit.
+    api::automatic_checkpoint::tests::progress::default_facade_sustained_writes_checkpoint_beyond_default_operation_limit)
+      case_owner=checkpoint_lifecycle_sustained ;;
+    api::automatic_checkpoint::tests::working_memory_floor::checkpoint_charges_stay_within_the_floor_and_row_envelope_from_1x_to_8x|api::automatic_checkpoint::tests::working_memory_floor::budget_below_floor_refuses_retryably_then_recovers)
+      case_owner=checkpoint_lifecycle_floor ;;
     # Give the remaining lifecycle families their own runtime budget while
     # keeping them isolated; new families inherit this owner.
     api::automatic_checkpoint::tests::*)

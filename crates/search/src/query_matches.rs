@@ -67,10 +67,12 @@ pub(crate) fn visit<'d, 'q>(
             }
             // Words are subslices of the field, emitted in order.
             let start = raw.as_ptr() as usize - base;
-            if word.is_some_and(|(pending, _)| pending != start) {
+            // A CJK unigram and bigram can share a start but have different ends.
+            let range = (start, start + raw.len());
+            if word.is_some_and(|pending| pending != range) {
                 flush(field, text, &mut word, &mut word_terms, &mut span)?;
             }
-            word = Some((start, start + raw.len()));
+            word = Some(range);
             if let Err(at) = word_terms.binary_search(&term.as_str()) {
                 if word_terms.len() == retained {
                     retain()?;

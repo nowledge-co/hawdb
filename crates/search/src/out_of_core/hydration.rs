@@ -79,6 +79,15 @@ impl<R: Read> Read for CheckedReader<R> {
 }
 
 fn invalid(reason: impl std::fmt::Display) -> HawDBError {
+    HawDBError::SearchProjectionIntegrity {
+        detail: format!("search hydration {reason}"),
+        artifact: None,
+    }
+}
+
+/// A refusal that is not evidence of damage (an admission limit, a routing
+/// miss, an arithmetic bound): the original error type.
+fn refused(reason: impl std::fmt::Display) -> HawDBError {
     HawDBError::Storage(format!("search hydration {reason}"))
 }
 
@@ -123,7 +132,7 @@ impl super::content_blocks::SegmentSource for PlainSource<'_> {
         let offset = self
             .base
             .checked_add(offset)
-            .ok_or_else(|| invalid("range offset overflow"))?;
+            .ok_or_else(|| refused("range offset overflow"))?;
         read_search_range(self.file, offset, output)
     }
 }
@@ -154,7 +163,7 @@ pub(super) fn route_candidates<'r, 'c>(
     let routes = reader.segments_for_documents_with_context(&ids, query, metrics)?;
     for (id, route) in ids.into_iter().zip(&routes.routes) {
         let (artifact_index, segment) =
-            route.ok_or_else(|| invalid("candidate has no visible document route"))?;
+            route.ok_or_else(|| refused("candidate has no visible document route"))?;
         visit(id, artifact_index, segment)?;
     }
     Ok(())
@@ -183,6 +192,26 @@ pub(super) struct HydrationBudget {
 
 impl SearchOutOfCoreSegmentReader {
     pub(super) fn read_selected_hydration_segment(
+        &self,
+        config: &SearchOutOfCoreConfig,
+        segment: &SearchSegmentDescriptorEntry,
+        wanted: Wanted<'_>,
+        hydrated_bytes: u64,
+        metrics: &mut SearchOutOfCoreMetrics,
+        cache: &super::content_blocks::ContentCache,
+    ) -> Result<(Vec<SearchDocument>, u64)> {
+        self.read_selected_hydration_segment_unlocated(
+            config,
+            segment,
+            wanted,
+            hydrated_bytes,
+            metrics,
+            cache,
+        )
+        .map_err(|error| self.locate(super::SegmentFile::Content, error))
+    }
+
+    fn read_selected_hydration_segment_unlocated(
         &self,
         config: &SearchOutOfCoreConfig,
         segment: &SearchSegmentDescriptorEntry,
@@ -331,6 +360,50 @@ impl SearchOutOfCoreSegmentReader {
                 peak = peak.max(bytes.saturating_add(selected.peak_document_bytes));
                 bytes = bytes.saturating_add(selected.bytes);
                 documents.extend(selected.documents);
+            }
+            if wanted.embeddings
+                && self.vector_storage.is_deduplicated()
+                && !self.vector_quantization.drops_raw_vectors()
+                && !documents.is_empty()
+            {
+                let wanted_ids: BTreeSet<&str> =
+                    documents.iter().map(|doc| doc.id.as_str()).collect();
+                let mut external = self.read_external_embeddings_by_ids(
+                    segment,
+                    self.embedding_dimension,
+                    Some(&wanted_ids),
+                    None,
+                )?;
+                let limit = config.max_hydrated_bytes.get();
+                for document in &mut documents {
+                    if document.embedding.is_none()
+                        && let Some(embedding) = external.remove(&document.id)
+                    {
+                        let vector_bytes = (embedding.len() * std::mem::size_of::<f32>()) as u64;
+                        let previous_used = hydrated_bytes.saturating_add(bytes);
+                        let total = previous_used.saturating_add(vector_bytes);
+                        if total > limit {
+                            return Err(ResourceBudgetError {
+                                resource: ResourceBudgetKind::MemoryBytes,
+                                scope: ResourceBudgetScope::Operator,
+                                owner: "search hydration".to_string(),
+                                memory_class: None,
+                                requested: vector_bytes,
+                                used: previous_used,
+                                budget: limit,
+                                budget_option: hawdb_core::ResourceBudgetOption::SearchOutOfCoreConfigMaxHydratedBytes,
+                                message: format!(
+                                    "search hydration requires {total} bytes, exceeding {limit}"
+                                ),
+                                retryable: false,
+                            }
+                            .into());
+                        }
+                        bytes = bytes.saturating_add(vector_bytes);
+                        peak = peak.max(bytes);
+                        document.embedding = Some(embedding);
+                    }
+                }
             }
             Ok((documents, bytes))
         })();
@@ -494,7 +567,7 @@ fn read_envelope<T>(
             .checked_add(count)
             .ok_or_else(|| invalid("envelope size overflow"))?;
         if admission.is_some_and(|admission| required > admission.max_header_bytes) {
-            return Err(invalid("envelope header exceeds admission"));
+            return Err(refused("envelope header exceeds admission"));
         }
         if let Some(memory) = &mut header_memory {
             crate::build_memory::reserve_capacity(&mut header, required, memory)?;
@@ -538,7 +611,7 @@ fn read_envelope<T>(
         return Err(invalid("compressed length mismatch"));
     }
     if expected_len > max_uncompressed_bytes {
-        return Err(invalid(format_args!("uncompressed payload requires {expected_len} bytes, exceeding {max_uncompressed_bytes}")));
+        return Err(refused(format_args!("uncompressed payload requires {expected_len} bytes, exceeding {max_uncompressed_bytes}")));
     }
 
     let mut compressed = CheckedReader::new(buffered);
@@ -700,7 +773,7 @@ fn admit_selected(
     selected.bytes = selected
         .bytes
         .checked_add(bytes)
-        .ok_or_else(|| invalid("byte count overflow"))?;
+        .ok_or_else(|| refused("byte count overflow"))?;
     if selected.bytes > remaining_bytes {
         return Err(ResourceBudgetError {
             resource: ResourceBudgetKind::MemoryBytes,
@@ -711,7 +784,7 @@ fn admit_selected(
             // Preserve the full operation boundary across physical segments.
             used: budget.used + previous_bytes,
             budget: budget.limit,
-            budget_option: "SearchOutOfCoreConfig.max_hydrated_bytes",
+            budget_option: hawdb_core::ResourceBudgetOption::SearchOutOfCoreConfigMaxHydratedBytes,
             message: format!(
                 "search hydration requires {} bytes, exceeding {remaining_bytes}",
                 selected.bytes

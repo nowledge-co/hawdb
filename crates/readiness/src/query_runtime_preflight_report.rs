@@ -359,6 +359,7 @@ fn query_runtime_probe_identity_blocker_codes(
 pub const fn hawdb_error_class(error: &HawDBError) -> &'static str {
     match error {
         HawDBError::UnsupportedStorageFormat(_) => "unsupported_storage_format",
+        HawDBError::StorageUpgrade(_) => "storage_upgrade",
         HawDBError::Parse(_) => "parse",
         HawDBError::Semantic(_) => "semantic",
         HawDBError::Storage(_)
@@ -377,6 +378,7 @@ pub const fn hawdb_error_class(error: &HawDBError) -> &'static str {
             ..
         }
         | HawDBError::FileDescriptors(_)
+        | HawDBError::DiskCapacity(_)
         | HawDBError::StorageIntegrity(_)
         | HawDBError::WalRecoveryIo { .. }
         | HawDBError::PublishOutcomeUnknown { .. }
@@ -411,6 +413,7 @@ pub const fn hawdb_error_class(error: &HawDBError) -> &'static str {
         | HawDBError::SearchProjectionRebuildRefused { .. }
         | HawDBError::SearchProjectionRebuildRequired { .. }
         | HawDBError::SearchProjectionOwnershipMarkerCorrupt { .. }
+        | HawDBError::SearchProjectionIntegrity { .. }
         | HawDBError::SearchProjectionOwnershipMismatch { .. }
         | HawDBError::SearchProjectionEpochAdvanceRefused { .. }
         | HawDBError::SearchProjectionPrefixBehindSource { .. }

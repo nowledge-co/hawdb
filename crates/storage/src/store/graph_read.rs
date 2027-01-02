@@ -33,17 +33,44 @@ pub use resident_pruning::{
     EndpointCandidates, RelationshipEndpoints, RelationshipSeedConstraints,
 };
 
+/// Parameters for [`GraphStore::visit_ordered_projected_relationships_filtered_with_permit`].
+#[derive(Clone, Copy)]
+pub struct OrderedProjectedRelationshipRead<'a> {
+    pub selection: (NodeId, Option<RelTypeId>, AdjacencyDirection),
+    pub required_properties: &'a BTreeSet<String>,
+    pub memory_budget_bytes: usize,
+}
+
+/// Parameters for [`GraphStore::visit_filtered_ordered_relationships_with_permit`].
+#[derive(Clone, Copy)]
+pub struct FilteredOrderedRelationshipRead<'a> {
+    pub selection: (NodeId, Option<RelTypeId>, AdjacencyDirection),
+    pub filter: &'a PropertyFilter,
+    pub required_properties: Option<&'a BTreeSet<String>>,
+    pub memory_budget_bytes: usize,
+}
+
+#[cfg(any(test, feature = "test-support"))]
 thread_local! {
     static ADJACENCY_VISITS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
 }
 
 /// Counts ordered adjacency visits (one per expanded source node and
-/// direction) started on this thread. Diagnostic for tests; always compiled so
-/// test builds without the `test-support` feature still link.
+/// direction) started on this thread (#1993).
+#[cfg(any(test, feature = "test-support"))]
 #[doc(hidden)]
 pub fn adjacency_visits_for_test() -> u64 {
     ADJACENCY_VISITS.with(std::cell::Cell::get)
 }
+
+#[cfg(any(test, feature = "test-support"))]
+fn record_adjacency_visit() {
+    ADJACENCY_VISITS.with(|visits| visits.set(visits.get().saturating_add(1)));
+}
+
+#[cfg(not(any(test, feature = "test-support")))]
+#[inline(always)]
+fn record_adjacency_visit() {}
 
 struct PropertyRangeBounds<'a> {
     lower: Option<&'a (Value, bool)>,
@@ -58,6 +85,9 @@ enum RangeRecord<'a> {
 #[cfg(test)]
 #[path = "graph_read/ordered_range_tests.rs"]
 mod ordered_range_tests;
+#[cfg(test)]
+#[path = "graph_read/resident_index_probe_tests.rs"]
+mod resident_index_probe_tests;
 
 #[cfg(test)]
 #[path = "graph_read/retained_scan_tests.rs"]
@@ -141,14 +171,14 @@ impl<A> MaterializedNodePointSource<A> {
     }
 }
 
+#[cfg(any(test, feature = "test-support"))]
 thread_local! {
     static RECORD_READS: std::cell::Cell<RecordReadsForTest> =
         const { std::cell::Cell::new(RecordReadsForTest::ZERO) };
 }
 
-/// Point reads started on this thread, by kind. Diagnostic for tests that
-/// prove a plan reads less than whole records; always compiled so test builds
-/// without the `test-support` feature still link.
+/// Point reads started on this thread, by kind (#1993).
+#[cfg(any(test, feature = "test-support"))]
 #[doc(hidden)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct RecordReadsForTest {
@@ -163,6 +193,7 @@ pub struct RecordReadsForTest {
     pub projected_relationships: u64,
 }
 
+#[cfg(any(test, feature = "test-support"))]
 impl RecordReadsForTest {
     const ZERO: Self = Self {
         full_nodes: 0,
@@ -182,11 +213,13 @@ impl RecordReadsForTest {
     }
 }
 
+#[cfg(any(test, feature = "test-support"))]
 #[doc(hidden)]
 pub fn record_reads_for_test() -> RecordReadsForTest {
     RECORD_READS.with(std::cell::Cell::get)
 }
 
+#[cfg(any(test, feature = "test-support"))]
 fn record_read(update: impl FnOnce(&mut RecordReadsForTest)) {
     RECORD_READS.with(|reads| {
         let mut current = reads.get();
@@ -226,7 +259,153 @@ mod adjacency_descriptor_read_tests;
 #[path = "graph_read/relationship_stream_tests.rs"]
 mod relationship_stream_tests;
 
+/// Borrowed value bound matching `Value::cmp` for zero-alloc relationship
+/// property index point and range lookups.
+#[derive(Clone, Copy)]
+enum RelPropertyBound<'a> {
+    Min,
+    Exact(&'a Value),
+    Max,
+}
+
+impl PartialEq for RelPropertyBound<'_> {
+    #[inline]
+    fn eq(&self, other: &Self) -> bool {
+        self.cmp(other) == std::cmp::Ordering::Equal
+    }
+}
+
+impl Eq for RelPropertyBound<'_> {}
+
+impl PartialOrd for RelPropertyBound<'_> {
+    #[inline]
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl Ord for RelPropertyBound<'_> {
+    #[inline]
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        use std::cmp::Ordering;
+        match (self, other) {
+            (Self::Min, Self::Min) | (Self::Max, Self::Max) => Ordering::Equal,
+            (Self::Min, _) | (_, Self::Max) => Ordering::Less,
+            (Self::Max, _) | (_, Self::Min) => Ordering::Greater,
+            (Self::Exact(left), Self::Exact(right)) => left.cmp(right),
+        }
+    }
+}
+
+/// Zero-allocation borrowed lookup key matching `(RelTypeId, Arc<str>, Value)`
+/// ordering bit-for-bit for `CowSegmentedMap::get` and `range_bounds`.
+trait RelationshipPropertyIndexLookup {
+    fn key_rel_type(&self) -> RelTypeId;
+    fn key_property(&self) -> &str;
+    fn key_value(&self) -> RelPropertyBound<'_>;
+}
+
+impl PartialEq for dyn RelationshipPropertyIndexLookup + '_ {
+    #[inline]
+    fn eq(&self, other: &Self) -> bool {
+        self.cmp(other) == std::cmp::Ordering::Equal
+    }
+}
+
+impl Eq for dyn RelationshipPropertyIndexLookup + '_ {}
+
+impl PartialOrd for dyn RelationshipPropertyIndexLookup + '_ {
+    #[inline]
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl Ord for dyn RelationshipPropertyIndexLookup + '_ {
+    #[inline]
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        self.key_rel_type()
+            .cmp(&other.key_rel_type())
+            .then_with(|| self.key_property().cmp(other.key_property()))
+            .then_with(|| self.key_value().cmp(&other.key_value()))
+    }
+}
+
+impl RelationshipPropertyIndexLookup for (RelTypeId, Arc<str>, Value) {
+    #[inline]
+    fn key_rel_type(&self) -> RelTypeId {
+        self.0
+    }
+    #[inline]
+    fn key_property(&self) -> &str {
+        self.1.as_ref()
+    }
+    #[inline]
+    fn key_value(&self) -> RelPropertyBound<'_> {
+        RelPropertyBound::Exact(&self.2)
+    }
+}
+
+impl RelationshipPropertyIndexLookup for (RelTypeId, &str, RelPropertyBound<'_>) {
+    #[inline]
+    fn key_rel_type(&self) -> RelTypeId {
+        self.0
+    }
+    #[inline]
+    fn key_property(&self) -> &str {
+        self.1
+    }
+    #[inline]
+    fn key_value(&self) -> RelPropertyBound<'_> {
+        self.2
+    }
+}
+
+impl<'a> std::borrow::Borrow<dyn RelationshipPropertyIndexLookup + 'a>
+    for (RelTypeId, Arc<str>, Value)
+{
+    #[inline]
+    fn borrow(&self) -> &(dyn RelationshipPropertyIndexLookup + 'a) {
+        self
+    }
+}
+
 impl GraphStore {
+    /// Zero-allocation exact lookup in `relationship_property_index`
+    /// (`O(log segments + log seg_len)`).
+    #[inline]
+    pub(super) fn get_relationship_property_posting<'a>(
+        &'a self,
+        rel_type: RelTypeId,
+        property: &str,
+        value: &Value,
+    ) -> Option<&'a crate::graph_index::RelIdPropertyPostingList> {
+        let probe = (rel_type, property, RelPropertyBound::Exact(value));
+        self.relationship_property_index
+            .get(&probe as &dyn RelationshipPropertyIndexLookup)
+    }
+
+    /// Zero-allocation ordered interval covering exactly `(rel_type, property, *)`
+    /// without allocating `"{property}\0"` or touching any successor property.
+    #[inline]
+    pub(super) fn relationship_property_postings<'a>(
+        &'a self,
+        rel_type: RelTypeId,
+        property: &str,
+    ) -> impl Iterator<
+        Item = (
+            &'a (RelTypeId, Arc<str>, Value),
+            &'a crate::graph_index::RelIdPropertyPostingList,
+        ),
+    > + 'a {
+        let lower = (rel_type, property, RelPropertyBound::Min);
+        let upper = (rel_type, property, RelPropertyBound::Max);
+        self.relationship_property_index.range_bounds(
+            std::ops::Bound::Included(&lower as &dyn RelationshipPropertyIndexLookup),
+            std::ops::Bound::Included(&upper as &dyn RelationshipPropertyIndexLookup),
+        )
+    }
+
     #[doc(hidden)]
     pub fn materialized_read_health(&self) -> Result<MaterializedReadHealth> {
         self.ensure_usable()?;
@@ -573,6 +752,7 @@ impl GraphStore {
         label_ids: Option<&[LabelId]>,
         admit: &mut ControlledGraphReadAllocator<'_>,
     ) -> Result<AdmittedNodeRead> {
+        #[cfg(any(test, feature = "test-support"))]
         record_read(|reads| reads.full_nodes += 1);
         let work = admit.work();
         work.charge_work(1)?;
@@ -648,6 +828,95 @@ impl GraphStore {
         })
     }
 
+    /// Scoped full point read holding caller-provided permit `P` on the stack
+    /// through cloning or decoding and passing `(node, permit)` to `on_node` so
+    /// the caller keeps the admission charge live through consumption or
+    /// transfer. Returns `Ok(true)` when missing/filtered or handled, and
+    /// `Ok(false)` when admission requested stop.
+    pub fn node_with_lease<P: GraphReadAllocation>(
+        &self,
+        id: NodeId,
+        label_ids: Option<&[LabelId]>,
+        task_context: Option<&hawdb_core::RuntimeTaskContext>,
+        admit: &mut dyn FnMut(usize) -> Result<Option<P>>,
+        on_node: &mut dyn FnMut(NodeRecord, P),
+    ) -> Result<bool> {
+        #[cfg(any(test, feature = "test-support"))]
+        record_read(|reads| reads.full_nodes += 1);
+        if let Some(task) = task_context {
+            task.charge_work(1)?;
+        }
+        if self.node_tombstones.contains(&id) {
+            return Ok(true);
+        }
+        if let Some(node) = self.nodes.get(&id) {
+            if label_ids
+                .is_some_and(|labels| !labels.iter().any(|label| node.labels.contains(label)))
+            {
+                return Ok(true);
+            }
+            let Some(allocation) = admit(node_allocation_bytes(node))? else {
+                return Ok(false);
+            };
+            let cloned = node.clone();
+            on_node(cloned, allocation);
+            return Ok(true);
+        }
+        let Some(reader) = self.canonical_base.as_ref() else {
+            return Ok(true);
+        };
+        let mut admission_error = None;
+        let mut stopped = false;
+        let result = reader.with_node_input(id, |input| {
+            if let Some(labels) = label_ids
+                && !input.matches_any_label(labels)?
+            {
+                return Ok(None);
+            }
+            input
+                .decode_selection(None, |bytes| {
+                    let refused =
+                        || CanonicalSegmentError::Source("graph read admission refused".into());
+                    match admit(bytes) {
+                        Ok(Some(allocation)) if allocation.bytes() >= bytes => Ok(allocation),
+                        Ok(Some(_)) => {
+                            admission_error = Some(HawDBError::Execution(
+                                "full node admission returned an insufficient allocation permit"
+                                    .into(),
+                            ));
+                            Err(refused())
+                        }
+                        Ok(None) => {
+                            stopped = true;
+                            Err(refused())
+                        }
+                        Err(error) => {
+                            admission_error = Some(error);
+                            Err(refused())
+                        }
+                    }
+                })
+                .map(Some)
+        });
+        if let Some(error) = admission_error {
+            return Err(error);
+        }
+        if stopped {
+            return Ok(false);
+        }
+        if let Some((node, allocation)) = result.map_err(canonical_segment_error)?.flatten() {
+            on_node(
+                NodeRecord {
+                    id: node.id,
+                    labels: node.labels,
+                    properties: node.properties,
+                },
+                allocation,
+            );
+        }
+        Ok(true)
+    }
+
     /// Admit the selected node allocation before cloning or decoding values.
     /// The immutable reader pins the same record across preflight and decoding.
     pub fn projected_node_owned_admitted(
@@ -667,6 +936,7 @@ impl GraphStore {
         required_properties: &BTreeSet<String>,
         admit: &mut dyn FnMut(usize) -> Result<()>,
     ) -> Result<Option<ProjectedNodeRecord>> {
+        #[cfg(any(test, feature = "test-support"))]
         record_read(|reads| reads.projected_nodes += 1);
         if self.node_tombstones.contains(&id) {
             return Ok(None);
@@ -705,6 +975,68 @@ impl GraphStore {
         result.map_err(canonical_segment_error).map(Option::flatten)
     }
 
+    /// Admit selected properties for `id` and feed each `(key, value)` pair
+    /// directly to `consumer` without allocating a temporary `labels` set or
+    /// intermediate `BTreeMap`. Preserves tombstone/label checks and calls
+    /// `admit(bytes)` before cloning or invoking `consumer`.
+    pub fn visit_projected_node_properties_admitted(
+        &self,
+        id: NodeId,
+        label_ids: Option<&[LabelId]>,
+        required_properties: &BTreeSet<String>,
+        admit: &mut dyn FnMut(usize) -> Result<()>,
+        consumer: &mut dyn FnMut(String, Value),
+    ) -> Result<Option<()>> {
+        #[cfg(any(test, feature = "test-support"))]
+        record_read(|reads| reads.projected_nodes += 1);
+        if self.node_tombstones.contains(&id) {
+            return Ok(None);
+        }
+        if let Some(node) = self.nodes.get(&id) {
+            if label_ids
+                .is_some_and(|labels| !labels.iter().any(|label| node.labels.contains(label)))
+            {
+                return Ok(None);
+            }
+            admit(projected_node_allocation_bytes(node, required_properties))?;
+            for name in required_properties {
+                if let Some(value) = node.properties.get(name) {
+                    consumer(name.clone(), value.clone());
+                }
+            }
+            return Ok(Some(()));
+        }
+        let Some(reader) = self.canonical_base.as_ref() else {
+            return Ok(None);
+        };
+        let mut admission_error = None;
+        let result = reader.with_node_input(id, |input| {
+            if let Some(labels) = label_ids
+                && !input.matches_any_label(labels)?
+            {
+                return Ok(None);
+            }
+            input
+                .decode_selected(required_properties, |bytes| {
+                    admit(bytes).map_err(|error| {
+                        admission_error = Some(error);
+                        CanonicalSegmentError::Source("graph read admission refused".into())
+                    })
+                })
+                .map(|(node, ())| Some(node))
+        });
+        if let Some(error) = admission_error {
+            return Err(error);
+        }
+        let Some(node) = result.map_err(canonical_segment_error)?.flatten() else {
+            return Ok(None);
+        };
+        for (key, value) in node.properties {
+            consumer(key, value);
+        }
+        Ok(Some(()))
+    }
+
     pub fn relationship_owned(&self, id: RelId) -> Result<Option<RelRecord>> {
         if self.relationship_tombstones.contains(&id) {
             return Ok(None);
@@ -725,6 +1057,7 @@ impl GraphStore {
         id: RelId,
         admit: &mut ControlledGraphReadAllocator<'_>,
     ) -> Result<AdmittedRelationshipRead> {
+        #[cfg(any(test, feature = "test-support"))]
         record_read(|reads| reads.full_relationships += 1);
         self.selected_relationship_with_allocation(id, None, admit)
     }
@@ -738,6 +1071,7 @@ impl GraphStore {
         required_properties: &BTreeSet<String>,
         admit: &mut ControlledGraphReadAllocator<'_>,
     ) -> Result<AdmittedRelationshipRead> {
+        #[cfg(any(test, feature = "test-support"))]
         record_read(|reads| reads.projected_relationships += 1);
         self.selected_relationship_with_allocation(id, Some(required_properties), admit)
     }
@@ -1046,6 +1380,151 @@ impl GraphStore {
             Some(error) => Err(error),
             None => Ok(control),
         }
+    }
+
+    /// Stream live relationships in ID order keeping only `required_properties`,
+    /// holding each concrete permit `P` on the stack across the consumer callback.
+    /// When `required_properties` is empty, resident records construct empty
+    /// `BTreeMap`s with zero property-map allocation.
+    pub fn visit_projected_relationships_with_permit<P: GraphReadAllocation>(
+        &self,
+        rel_type: Option<RelTypeId>,
+        required_properties: &BTreeSet<String>,
+        task_context: Option<&hawdb_core::RuntimeTaskContext>,
+        admit: &mut dyn FnMut(usize) -> Result<Option<P>>,
+        consumer: &mut dyn FnMut(RelRecord, P) -> Result<GraphScanControl>,
+    ) -> Result<GraphScanControl> {
+        let project_resident = |record: &RelRecord| {
+            if required_properties.is_empty() {
+                RelRecord {
+                    id: record.id,
+                    source: record.source,
+                    target: record.target,
+                    rel_type: record.rel_type,
+                    properties: BTreeMap::new(),
+                }
+            } else {
+                hawdb_core::ids::project_relationship_record_ref(record, required_properties)
+            }
+        };
+        let visit_resident =
+            |record: &RelRecord,
+             admit: &mut dyn FnMut(usize) -> Result<Option<P>>,
+             consumer: &mut dyn FnMut(RelRecord, P) -> Result<GraphScanControl>|
+             -> Result<GraphScanControl> {
+                let bytes = hawdb_core::ids::projected_relationship_allocation_bytes(
+                    record,
+                    required_properties,
+                );
+                let Some(permit) = admit(bytes)? else {
+                    return Ok(GraphScanControl::Stop);
+                };
+                if permit.bytes() < bytes {
+                    return Err(HawDBError::Execution(
+                        "relationship admission returned an insufficient allocation permit".into(),
+                    ));
+                }
+                #[cfg(any(test, feature = "test-support"))]
+                record_read(|reads| reads.projected_relationships += 1);
+                consumer(project_resident(record), permit)
+            };
+        let mut delta = self.relationships.iter().peekable();
+        if let Some(reader) = &self.canonical_base {
+            let mut stopped = false;
+            let mut callback_error = None;
+            reader
+                .scan_projected_relationship_inputs_control(required_properties, |input| {
+                    let id = input.id;
+                    let result = (|| {
+                        if let Some(task) = task_context {
+                            task.charge_work(1)?;
+                        }
+                        while delta.peek().is_some_and(|(next, _)| **next < id) {
+                            let (next, record) = delta.next().expect("peeked delta exists");
+                            if let Some(task) = task_context {
+                                task.charge_work(1)?;
+                            }
+                            if !self.relationship_tombstones.contains(next)
+                                && self.relationship_matches_type(record, rel_type)
+                                && visit_resident(record, admit, consumer)?
+                                    == GraphScanControl::Stop
+                            {
+                                return Ok(None);
+                            }
+                        }
+                        if delta.peek().is_some_and(|(next, _)| **next == id) {
+                            let (next, record) = delta.next().expect("matching delta exists");
+                            if let Some(task) = task_context {
+                                task.charge_work(1)?;
+                            }
+                            if !self.relationship_tombstones.contains(next)
+                                && self.relationship_matches_type(record, rel_type)
+                                && visit_resident(record, admit, consumer)?
+                                    == GraphScanControl::Stop
+                            {
+                                return Ok(None);
+                            }
+                            return Ok(Some(None));
+                        }
+                        if !self.relationship_tombstones.contains(&id)
+                            && rel_type.is_none_or(|selected| selected == input.layout.rel_type)
+                        {
+                            let bytes = input.layout.allocation_bytes;
+                            let Some(permit) = admit(bytes)? else {
+                                return Ok(None);
+                            };
+                            if permit.bytes() < bytes {
+                                return Err(HawDBError::Execution(
+                                    "relationship admission returned an insufficient allocation permit".into(),
+                                ));
+                            }
+                            return Ok(Some(Some(permit)));
+                        }
+                        Ok(Some(None))
+                    })();
+                    let result = match result {
+                        Ok(None) => Ok(GraphScanControl::Stop),
+                        Ok(Some(None)) => Ok(GraphScanControl::Continue),
+                        Ok(Some(Some(permit))) => {
+                            let relationship = input.decode_projected(required_properties)?;
+                            #[cfg(any(test, feature = "test-support"))]
+                            record_read(|reads| reads.projected_relationships += 1);
+                            consumer(relationship, permit)
+                        }
+                        Err(error) => Err(error),
+                    };
+                    match result {
+                        Ok(GraphScanControl::Continue) => Ok(CanonicalScanControl::Continue),
+                        Ok(GraphScanControl::Stop) => {
+                            stopped = true;
+                            Ok(CanonicalScanControl::Stop)
+                        }
+                        Err(error) => {
+                            callback_error = Some(error);
+                            Ok(CanonicalScanControl::Stop)
+                        }
+                    }
+                })
+                .map_err(canonical_segment_error)?;
+            if let Some(error) = callback_error {
+                return Err(error);
+            }
+            if stopped {
+                return Ok(GraphScanControl::Stop);
+            }
+        }
+        for (id, record) in delta {
+            if let Some(task) = task_context {
+                task.charge_work(1)?;
+            }
+            if !self.relationship_tombstones.contains(id)
+                && self.relationship_matches_type(record, rel_type)
+                && visit_resident(record, admit, consumer)? == GraphScanControl::Stop
+            {
+                return Ok(GraphScanControl::Stop);
+            }
+        }
+        Ok(GraphScanControl::Continue)
     }
 
     /// Stream live relationships in ID order, admitting each full record before
@@ -1526,6 +2005,89 @@ impl GraphStore {
         ))
     }
 
+    /// Like [`Self::scan_nodes_with_filter_pruning_admitted`], borrowing the
+    /// per-row [`crate::cow::CowSegment<NodeRecord>`] owners so resident full-node
+    /// scans can share immutable snapshot records without cloning payloads (#2341).
+    #[doc(hidden)]
+    pub fn scan_shared_nodes_with_filter_pruning_admitted<'a>(
+        &'a self,
+        catalog: &Catalog,
+        label_id: Option<LabelId>,
+        filter: Option<&PropertyFilter>,
+        admit: &mut dyn FnMut(usize) -> Result<Box<dyn crate::read_view::GraphReadAllocation>>,
+    ) -> Result<(
+        crate::scan::ScanSharedPrunedNodeScan<'a>,
+        Box<dyn crate::read_view::GraphReadAllocation>,
+    )> {
+        let admission = crate::read_view::GraphReadAdmission::new(admit);
+        let candidate = filter
+            .map(|filter| self.prune_node_candidates(catalog, label_id, filter, &admission))
+            .transpose()?
+            .flatten();
+        let candidate_count_before_pruning = self.node_count_for_label(label_id);
+        let mut nodes = crate::read_view::AdmittedVec::new(&admission)?;
+        let (strategy, pruned, exact_empty, candidate_count_before_filter) =
+            if let Some(candidate) = candidate {
+                for id in candidate.node_ids.iter() {
+                    if let Some(segment) = self.nodes.get_segment(id)
+                        && self.node_matches_label(segment, label_id)
+                        && filter.is_none_or(|filter| {
+                            property_filter_matches(filter, segment.id.0, &segment.properties)
+                        })
+                    {
+                        nodes.try_push(segment)?;
+                    }
+                }
+                (
+                    candidate.strategy,
+                    true,
+                    candidate.exact_empty,
+                    candidate.node_ids.len(),
+                )
+            } else {
+                for segment in self.nodes.segment_values() {
+                    if label_id.is_none_or(|id| segment.labels.contains(&id))
+                        && filter.is_none_or(|filter| {
+                            property_filter_matches(filter, segment.id.0, &segment.properties)
+                        })
+                    {
+                        nodes.try_push(segment)?;
+                    }
+                }
+                (
+                    ScanPruningStrategy::FullLabelScan,
+                    false,
+                    false,
+                    candidate_count_before_pruning,
+                )
+            };
+        let (nodes, allocation) = nodes.into_parts();
+        let output_count = nodes.len();
+        Ok((
+            crate::scan::ScanSharedPrunedNodeScan {
+                nodes,
+                report: ScanPruningReport {
+                    target_kind: ScanPruningTargetKind::Node,
+                    label_id,
+                    rel_type_id: None,
+                    strategy,
+                    pruned,
+                    exact_empty,
+                    candidate_count_before_pruning,
+                    pruned_candidate_count: if pruned {
+                        candidate_count_before_pruning.saturating_sub(candidate_count_before_filter)
+                    } else {
+                        0
+                    },
+                    candidate_count_before_filter,
+                    output_count,
+                    filtered_out_count: candidate_count_before_filter.saturating_sub(output_count),
+                },
+            },
+            allocation,
+        ))
+    }
+
     pub fn node_count_for_label(&self, label_id: Option<LabelId>) -> usize {
         let count = label_id.map_or(self.basic_statistics.node_count, |label_id| {
             self.basic_statistics
@@ -1826,13 +2388,29 @@ impl GraphStore {
         mut matches: impl FnMut(&Value) -> bool,
         admission: &crate::read_view::GraphReadAdmission<'_>,
     ) -> Result<crate::read_view::AdmittedKeySet<NodeId>> {
+        if let Some(label) = label_id {
+            // Bound strictly on `(LabelId, property)` so cross-type numeric
+            // comparisons (`Int`/`Float`/`Decimal`) stay exact via `matches`.
+            let entries = self.property_index.range_by(
+                move |(candidate_label, candidate_property, _)| {
+                    (*candidate_label, candidate_property.as_ref()) >= (label, property)
+                },
+                move |(candidate_label, candidate_property, _)| {
+                    (*candidate_label, candidate_property.as_ref()) <= (label, property)
+                },
+            );
+            return self.collect_node_ids(
+                entries
+                    .filter(|((_, _, value), _)| matches(value))
+                    .flat_map(|(_, ids)| ids.iter().copied()),
+                admission,
+            );
+        }
         self.collect_node_ids(
             self.property_index
                 .iter()
-                .filter(|((candidate_label, candidate_property, value), _)| {
-                    label_id.is_none_or(|label| *candidate_label == label)
-                        && candidate_property == property
-                        && matches(value)
+                .filter(|((_, candidate_property, value), _)| {
+                    candidate_property.as_ref() == property && matches(value)
                 })
                 .flat_map(|(_, ids)| ids.iter().copied()),
             admission,
@@ -1920,7 +2498,7 @@ impl GraphStore {
         value: &Value,
     ) -> impl Iterator<Item = &'a NodeRecord> + 'a {
         self.property_index
-            .get(&(label_id, property.to_string(), value.clone()))
+            .get_node_property(label_id, property, value)
             .into_iter()
             .flat_map(|node_ids| node_ids.iter())
             .filter_map(|node_id| self.nodes.get(node_id))
@@ -1960,6 +2538,7 @@ impl GraphStore {
         for value in values {
             let mut graph_control = GraphScanControl::Continue;
             let canonical_control = if let Some(projection) = equality_projection {
+                let mut node_cursor = crate::canonical::NodeLookupCursor::default();
                 let (report, control) = projection
                     .scan_equality_candidates(label_id, property, value, |node_id| {
                         if self.node_tombstones.contains(&node_id)
@@ -1968,12 +2547,14 @@ impl GraphStore {
                         {
                             return Ok(CanonicalScanControl::Continue);
                         }
-                        let node = reader.get_node(node_id)?.ok_or_else(|| {
-                            PersistentPropertyProjectionError::Corrupt(format!(
-                                "property projection references missing canonical node {}",
-                                node_id.0
-                            ))
-                        })?;
+                        let node = reader
+                            .get_node_with_cursor(node_id, &mut node_cursor)?
+                            .ok_or_else(|| {
+                                PersistentPropertyProjectionError::Corrupt(format!(
+                                    "property projection references missing canonical node {}",
+                                    node_id.0
+                                ))
+                            })?;
                         if !node.labels.contains(&label_id)
                             || node.properties.get(property) != Some(value)
                         {
@@ -2013,6 +2594,14 @@ impl GraphStore {
             if canonical_control == CanonicalScanControl::Stop {
                 return Ok(graph_control);
             }
+        }
+        if equality_projection.is_some() {
+            return self.visit_resident_nodes_by_property_index(
+                label_id,
+                property,
+                values,
+                |node| Ok(consumer(node.clone())),
+            );
         }
         for node in self.nodes.values() {
             if node.labels.contains(&label_id)
@@ -2143,19 +2732,9 @@ impl GraphStore {
                 return Ok(graph_control);
             }
         }
-        for node in self.nodes.values() {
-            if node.labels.contains(&label_id)
-                && node
-                    .properties
-                    .get(property)
-                    .is_some_and(|candidate| values.iter().any(|value| candidate == value))
-                && admission.visit_live_selection(node, decode_properties.as_ref(), &mut consumer)
-                    == GraphScanControl::Stop
-            {
-                return Ok(GraphScanControl::Stop);
-            }
-        }
-        Ok(GraphScanControl::Continue)
+        self.visit_resident_nodes_by_property_index(label_id, property, values, |node| {
+            Ok(admission.visit_live_selection(node, decode_properties.as_ref(), &mut consumer))
+        })
     }
 
     pub fn seek_nodes_by_composite_property<'a>(
@@ -2164,7 +2743,7 @@ impl GraphStore {
         predicates: &[(String, Value)],
     ) -> Vec<&'a NodeRecord> {
         self.composite_property_index
-            .get(&(label_id, predicates.to_vec()))
+            .get_composite_property(label_id, predicates)
             .into_iter()
             .flat_map(|node_ids| node_ids.iter())
             .filter_map(|node_id| self.nodes.get(node_id))
@@ -2237,17 +2816,11 @@ impl GraphStore {
                 if projection_control == CanonicalScanControl::Stop {
                     return Ok(graph_control);
                 }
-                for node in self.nodes.values() {
-                    if node.labels.contains(&label_id)
-                        && predicates
-                            .iter()
-                            .all(|(property, value)| node.properties.get(property) == Some(value))
-                        && consumer(node.clone()) == GraphScanControl::Stop
-                    {
-                        return Ok(GraphScanControl::Stop);
-                    }
-                }
-                return Ok(GraphScanControl::Continue);
+                return self.visit_resident_nodes_by_composite_index(
+                    label_id,
+                    predicates,
+                    |node| Ok(consumer(node.clone())),
+                );
             }
         }
         self.visit_nodes_by_property_owned(
@@ -2368,18 +2941,9 @@ impl GraphStore {
         if projection_control == CanonicalScanControl::Stop {
             return Ok(graph_control);
         }
-        for node in self.nodes.values() {
-            if node.labels.contains(&label_id)
-                && predicates
-                    .iter()
-                    .all(|(property, value)| node.properties.get(property) == Some(value))
-                && admission.visit_live_selection(node, decode_properties.as_ref(), &mut consumer)
-                    == GraphScanControl::Stop
-            {
-                return Ok(GraphScanControl::Stop);
-            }
-        }
-        Ok(GraphScanControl::Continue)
+        self.visit_resident_nodes_by_composite_index(label_id, predicates, |node| {
+            Ok(admission.visit_live_selection(node, decode_properties.as_ref(), &mut consumer))
+        })
     }
 
     pub fn visit_nodes_by_composite_range_owned(
@@ -2443,15 +3007,9 @@ impl GraphStore {
             if projection_control == CanonicalScanControl::Stop {
                 return Ok(graph_control);
             }
-            for node in self.nodes.values() {
-                if node.labels.contains(&label_id)
-                    && node_matches_composite_range(node, seek)
-                    && consumer(node.clone()) == GraphScanControl::Stop
-                {
-                    return Ok(GraphScanControl::Stop);
-                }
-            }
-            return Ok(GraphScanControl::Continue);
+            return self.visit_resident_nodes_by_composite_range_index(label_id, seek, |node| {
+                Ok(consumer(node.clone()))
+            });
         }
 
         let (first_property, first_value) = seek
@@ -2578,17 +3136,273 @@ impl GraphStore {
         if projection_control == CanonicalScanControl::Stop {
             return Ok(graph_control);
         }
-        for node in self.nodes.values() {
-            if node.labels.contains(&label_id) && node_matches_composite_range(node, seek) {
-                let node = admission
-                    .live_selection(node, decode_properties.as_ref())
-                    .map_err(canonical_segment_error)?;
-                if consumer(node) == GraphScanControl::Stop {
+        self.visit_resident_nodes_by_composite_range_index(label_id, seek, |node| {
+            let selected = admission
+                .live_selection(node, decode_properties.as_ref())
+                .map_err(canonical_segment_error)?;
+            Ok(consumer(selected))
+        })
+    }
+
+    /// Probes the maintained resident `property_index` in `O(|values| * log N_delta + K)`
+    /// when a matching persistent property projection guarantees the index is declared
+    /// in the catalog and maintained for every resident delta node (#2019, #2040, #2202).
+    fn visit_resident_nodes_by_property_index(
+        &self,
+        label_id: LabelId,
+        property: &str,
+        values: &[Value],
+        mut consumer: impl FnMut(&NodeRecord) -> Result<GraphScanControl>,
+    ) -> Result<GraphScanControl> {
+        if self.nodes.is_empty() || values.is_empty() {
+            return Ok(GraphScanControl::Continue);
+        }
+        let mut seen_values = (values.len() > 16).then(BTreeSet::new);
+        for (index, value) in values.iter().enumerate() {
+            if let Some(seen) = seen_values.as_mut() {
+                if !seen.insert(value) {
+                    continue;
+                }
+            } else if values[..index].contains(value) {
+                continue;
+            }
+            let Some(node_ids) = self
+                .property_index
+                .get_node_property(label_id, property, value)
+            else {
+                continue;
+            };
+            for node_id in node_ids.iter_copied() {
+                if self.node_tombstones.contains(&node_id) {
+                    continue;
+                }
+                let Some(node) = self.nodes.get(&node_id) else {
+                    continue;
+                };
+                if node.labels.contains(&label_id)
+                    && node.properties.get(property) == Some(value)
+                    && consumer(node)? == GraphScanControl::Stop
+                {
                     return Ok(GraphScanControl::Stop);
                 }
             }
         }
         Ok(GraphScanControl::Continue)
+    }
+
+    /// Probes the maintained resident `composite_property_index` in `O(log N_delta + K)`
+    /// when a matching persistent composite projection guarantees the index is declared
+    /// in the catalog and maintained for every resident delta node (#2019, #2040, #2202).
+    fn visit_resident_nodes_by_composite_index(
+        &self,
+        label_id: LabelId,
+        predicates: &[(String, Value)],
+        mut consumer: impl FnMut(&NodeRecord) -> Result<GraphScanControl>,
+    ) -> Result<GraphScanControl> {
+        if self.nodes.is_empty() {
+            return Ok(GraphScanControl::Continue);
+        }
+        let Some(node_ids) = self
+            .composite_property_index
+            .get_composite_property(label_id, predicates)
+        else {
+            return Ok(GraphScanControl::Continue);
+        };
+        for node_id in node_ids.iter_copied() {
+            if self.node_tombstones.contains(&node_id) {
+                continue;
+            }
+            let Some(node) = self.nodes.get(&node_id) else {
+                continue;
+            };
+            if node.labels.contains(&label_id)
+                && predicates
+                    .iter()
+                    .all(|(property, value)| node.properties.get(property) == Some(value))
+                && consumer(node)? == GraphScanControl::Stop
+            {
+                return Ok(GraphScanControl::Stop);
+            }
+        }
+        Ok(GraphScanControl::Continue)
+    }
+
+    /// Probes the maintained resident `composite_property_index` over tight B-tree
+    /// ranges for a full-key composite range seek (#2202).
+    fn visit_resident_nodes_by_composite_range_index(
+        &self,
+        label_id: LabelId,
+        seek: &hawdb_core::access::CompositeRangeSeek,
+        mut consumer: impl FnMut(&NodeRecord) -> Result<GraphScanControl>,
+    ) -> Result<GraphScanControl> {
+        if self.nodes.is_empty() {
+            return Ok(GraphScanControl::Continue);
+        }
+        let prefix_values = seek
+            .equality_prefix
+            .iter()
+            .map(|(_, value)| value.clone())
+            .collect::<Vec<_>>();
+        let prefix_len = prefix_values.len();
+        let target_properties = seek.index_properties.as_slice();
+        let mut visit_range = |lower_range_value: Option<Value>,
+                               upper_range_value: Option<Value>|
+         -> Result<GraphScanControl> {
+            let ge_lower =
+                |(candidate_label, key): &(LabelId, crate::graph_index::CompositePropertyKey)| {
+                    match candidate_label
+                        .cmp(&label_id)
+                        .then_with(|| key.properties.as_ref().cmp(target_properties))
+                    {
+                        std::cmp::Ordering::Less => false,
+                        std::cmp::Ordering::Greater => true,
+                        std::cmp::Ordering::Equal => {
+                            let cmp_prefix = key.values.len().min(prefix_len);
+                            match key.values[..cmp_prefix].cmp(&prefix_values[..cmp_prefix]) {
+                                std::cmp::Ordering::Less => false,
+                                std::cmp::Ordering::Greater => true,
+                                std::cmp::Ordering::Equal => {
+                                    if key.values.len() < prefix_len {
+                                        return false;
+                                    }
+                                    match (&lower_range_value, key.values.get(prefix_len)) {
+                                        (None, _) => true,
+                                        (Some(_), None) => false,
+                                        (Some(lo), Some(v)) => v >= lo,
+                                    }
+                                }
+                            }
+                        }
+                    }
+                };
+            let le_upper =
+                |(candidate_label, key): &(LabelId, crate::graph_index::CompositePropertyKey)| {
+                    match candidate_label
+                        .cmp(&label_id)
+                        .then_with(|| key.properties.as_ref().cmp(target_properties))
+                    {
+                        std::cmp::Ordering::Less => true,
+                        std::cmp::Ordering::Greater => false,
+                        std::cmp::Ordering::Equal => {
+                            let cmp_prefix = key.values.len().min(prefix_len);
+                            match key.values[..cmp_prefix].cmp(&prefix_values[..cmp_prefix]) {
+                                std::cmp::Ordering::Less => true,
+                                std::cmp::Ordering::Greater => false,
+                                std::cmp::Ordering::Equal => {
+                                    if key.values.len() < prefix_len {
+                                        return true;
+                                    }
+                                    match (&upper_range_value, key.values.get(prefix_len)) {
+                                        (None, _) => true,
+                                        (Some(_), None) => true,
+                                        (Some(hi), Some(v)) => v <= hi,
+                                    }
+                                }
+                            }
+                        }
+                    }
+                };
+            for ((candidate_label, key), node_ids) in
+                self.composite_property_index.range_by(ge_lower, le_upper)
+            {
+                if *candidate_label != label_id || key.values.len() != seek.index_properties.len() {
+                    continue;
+                }
+                for node_id in node_ids.iter_copied() {
+                    if self.node_tombstones.contains(&node_id) {
+                        continue;
+                    }
+                    let Some(node) = self.nodes.get(&node_id) else {
+                        continue;
+                    };
+                    if node.labels.contains(&label_id)
+                        && node_matches_composite_range(node, seek)
+                        && consumer(node)? == GraphScanControl::Stop
+                    {
+                        return Ok(GraphScanControl::Stop);
+                    }
+                }
+            }
+            Ok(GraphScanControl::Continue)
+        };
+
+        let lower_val = seek.lower.as_ref().map(|(value, _)| value);
+        let upper_val = seek.upper.as_ref().map(|(value, _)| value);
+        match (lower_val, upper_val) {
+            (Some(Value::String(lo)), Some(Value::String(hi))) => {
+                if lo > hi {
+                    return Ok(GraphScanControl::Continue);
+                }
+                visit_range(
+                    Some(Value::String(lo.clone())),
+                    Some(Value::String(hi.clone())),
+                )
+            }
+            (Some(Value::String(lo)), None) => visit_range(Some(Value::String(lo.clone())), None),
+            (None, Some(Value::String(hi))) => visit_range(
+                Some(Value::String(String::new())),
+                Some(Value::String(hi.clone())),
+            ),
+            (Some(Value::Int(lo)), Some(Value::Int(hi))) => {
+                if lo > hi {
+                    return Ok(GraphScanControl::Continue);
+                }
+                if visit_range(Some(Value::Int(*lo)), Some(Value::Int(*hi)))?
+                    == GraphScanControl::Stop
+                {
+                    return Ok(GraphScanControl::Stop);
+                }
+                if visit_range(
+                    Some(Value::Float((*lo as f64).next_down())),
+                    Some(Value::Float((*hi as f64).next_up())),
+                )? == GraphScanControl::Stop
+                {
+                    return Ok(GraphScanControl::Stop);
+                }
+                let lo_dec =
+                    hawdb_core::Decimal::new(i128::from(*lo), 0).expect("i64 fits decimal");
+                let hi_dec =
+                    hawdb_core::Decimal::new(i128::from(*hi), 0).expect("i64 fits decimal");
+                visit_range(Some(Value::Decimal(lo_dec)), Some(Value::Decimal(hi_dec)))
+            }
+            (Some(Value::Int(lo)), None) => {
+                if visit_range(Some(Value::Int(*lo)), Some(Value::Int(i64::MAX)))?
+                    == GraphScanControl::Stop
+                {
+                    return Ok(GraphScanControl::Stop);
+                }
+                if visit_range(
+                    Some(Value::Float((*lo as f64).next_down())),
+                    Some(Value::Float(f64::from_bits(0x7fff_ffff_ffff_ffff))),
+                )? == GraphScanControl::Stop
+                {
+                    return Ok(GraphScanControl::Stop);
+                }
+                let lo_dec =
+                    hawdb_core::Decimal::new(i128::from(*lo), 0).expect("i64 fits decimal");
+                visit_range(Some(Value::Decimal(lo_dec)), None)
+            }
+            (None, Some(Value::Int(hi))) => {
+                if visit_range(Some(Value::Int(i64::MIN)), Some(Value::Int(*hi)))?
+                    == GraphScanControl::Stop
+                {
+                    return Ok(GraphScanControl::Stop);
+                }
+                if visit_range(
+                    Some(Value::Float(f64::from_bits(u64::MAX))),
+                    Some(Value::Float((*hi as f64).next_up())),
+                )? == GraphScanControl::Stop
+                {
+                    return Ok(GraphScanControl::Stop);
+                }
+                let min_dec = hawdb_core::Decimal::new(-hawdb_core::Decimal::MAX_COEFFICIENT, 0)
+                    .expect("min decimal");
+                let hi_dec =
+                    hawdb_core::Decimal::new(i128::from(*hi), 0).expect("i64 fits decimal");
+                visit_range(Some(Value::Decimal(min_dec)), Some(Value::Decimal(hi_dec)))
+            }
+            _ => visit_range(None, None),
+        }
     }
 
     pub fn seek_nodes_by_property_range<'a>(
@@ -2599,19 +3413,21 @@ impl GraphStore {
         upper: Option<&(Value, bool)>,
     ) -> Vec<&'a NodeRecord> {
         self.property_index
-            .iter()
-            .filter_map(
-                |((candidate_label_id, candidate_property, value), node_ids)| {
-                    if *candidate_label_id != label_id || candidate_property != property {
-                        return None;
-                    }
-                    if range_bounds_match(value, lower, upper) {
-                        Some(node_ids)
-                    } else {
-                        None
-                    }
+            .range_by(
+                move |(candidate_label_id, candidate_property, _)| {
+                    (*candidate_label_id, candidate_property.as_ref()) >= (label_id, property)
+                },
+                move |(candidate_label_id, candidate_property, _)| {
+                    (*candidate_label_id, candidate_property.as_ref()) <= (label_id, property)
                 },
             )
+            .filter_map(|((_, _, value), node_ids)| {
+                if range_bounds_match(value, lower, upper) {
+                    Some(node_ids)
+                } else {
+                    None
+                }
+            })
             .flat_map(|node_ids| node_ids.iter())
             .filter_map(|node_id| self.nodes.get(node_id))
             .collect()
@@ -2762,9 +3578,9 @@ impl GraphStore {
         if self.canonical_base.is_none()
             && !self
                 .property_index
-                .iter_after(Some((label_id, property.to_owned(), Value::Null)))
+                .iter_after(Some((label_id, Arc::<str>::from(property), Value::Null)))
                 .next()
-                .is_some_and(|((label, key, _), _)| *label == label_id && key == property)
+                .is_some_and(|((label, key, _), _)| *label == label_id && key.as_ref() == property)
         {
             return Ok(None);
         }
@@ -2807,8 +3623,11 @@ impl GraphStore {
         };
         let mut keys = self
             .property_index
-            .iter_after(cursor.map(|value| (label_id, property.to_owned(), value.clone())));
-        let mut postings: Option<(&Value, std::collections::btree_set::Iter<'_, NodeId>)> = None;
+            .iter_after(cursor.map(|value| (label_id, Arc::<str>::from(property), value.clone())));
+        let mut postings: Option<(
+            &Value,
+            hawdb_storage::graph_index::PropertyPostingRefIter<'_, NodeId>,
+        )> = None;
         let mut live = std::iter::from_fn(|| loop {
             if let Some((value, ids)) = &mut postings {
                 if let Err(error) = checkpoint() {
@@ -2827,12 +3646,13 @@ impl GraphStore {
                 return Some(Err(error));
             }
             let ((label, key, value), ids) = keys.next()?;
-            if (*label, key.as_str()) > (label_id, property) {
+            if (*label, key.as_ref()) > (label_id, property) {
                 return None;
             }
-            postings =
-                (*label == label_id && key == property && range_bounds_match(value, lower, upper))
-                    .then(|| (value, ids.iter()));
+            postings = (*label == label_id
+                && key.as_ref() == property
+                && range_bounds_match(value, lower, upper))
+            .then(|| (value, ids.iter()));
         })
         .fuse()
         .peekable();
@@ -2906,19 +3726,23 @@ impl GraphStore {
         let Some((first, rest)) = tokens.split_first() else {
             return Vec::new();
         };
+        let Some(property_key) = self.property_name_interner.get(property) else {
+            return Vec::new();
+        };
         let mut candidates = self
             .full_text_property_index
-            .get(&(label_id, property.to_string(), first.clone()))
-            .map(|node_ids| node_ids.iter().copied().collect::<BTreeSet<_>>())
+            .get(&(label_id, Arc::clone(&property_key), first.clone()))
+            .map(|node_ids| node_ids.iter_copied().collect::<BTreeSet<_>>())
             .unwrap_or_default();
         for token in rest {
-            let Some(ids) =
-                self.full_text_property_index
-                    .get(&(label_id, property.to_string(), token.clone()))
-            else {
+            let Some(ids) = self.full_text_property_index.get(&(
+                label_id,
+                Arc::clone(&property_key),
+                token.clone(),
+            )) else {
                 return Vec::new();
             };
-            candidates = candidates.intersection(ids).copied().collect();
+            candidates.retain(|id| ids.contains(id));
             if candidates.is_empty() {
                 return Vec::new();
             }
@@ -3188,127 +4012,177 @@ impl GraphStore {
         direction: AdjacencyDirection,
         mut consumer: impl FnMut(RelRecord) -> GraphScanControl,
     ) -> Result<GraphScanControl> {
+        self.visit_adjacent_relationship_refs(node_id, rel_type, direction, |relationship| {
+            Ok(consumer(relationship.into_record()?))
+        })
+    }
+
+    /// Visits adjacent relationships by key, resolving a record only when
+    /// the consumer asks for it (#2161). Checkpointed adjacency entries carry
+    /// the relationship id, type and both endpoints but no record; a consumer
+    /// that needs only those never pays a canonical lookup.
+    pub fn visit_adjacent_relationship_refs(
+        &self,
+        node_id: NodeId,
+        rel_type: Option<RelTypeId>,
+        direction: AdjacencyDirection,
+        mut consumer: impl FnMut(AdjacentRelationship<'_>) -> Result<GraphScanControl>,
+    ) -> Result<GraphScanControl> {
+        let owned = |relationship: RelRecord| AdjacentRelationship::owned(relationship);
         let Some(reader) = &self.canonical_base else {
-            if let Some(rel_type) = rel_type {
-                return self.visit_live_adjacent_relationships_owned(
-                    node_id, rel_type, direction, consumer,
-                );
-            }
-            return self.visit_relationships_owned(rel_type, |relationship| {
-                let adjacent = match direction {
-                    AdjacencyDirection::Outgoing => relationship.source == node_id,
-                    AdjacencyDirection::Incoming => relationship.target == node_id,
-                };
-                if adjacent {
-                    consumer(relationship)
-                } else {
-                    GraphScanControl::Continue
-                }
-            });
+            return self.visit_live_adjacent_relationship_refs(
+                node_id,
+                rel_type,
+                direction,
+                &mut consumer,
+            );
         };
         let mut graph_control = GraphScanControl::Continue;
-        let canonical_control = {
-            let mut consume_canonical = |relationship: RelRecord| {
-                if self.relationship_tombstones.contains(&relationship.id)
-                    || self.relationships.contains_key(&relationship.id)
-                {
-                    return CanonicalScanControl::Continue;
-                }
-                if consumer(relationship) == GraphScanControl::Stop {
-                    graph_control = GraphScanControl::Stop;
-                    CanonicalScanControl::Stop
-                } else {
-                    CanonicalScanControl::Continue
-                }
-            };
-            if let Some(adjacency) = &self.canonical_adjacency {
-                let (report, control) = adjacency
-                    .scan_endpoint_entries_control(node_id, direction, rel_type, |entry| {
-                        let relationship = match entry {
-                            CanonicalAdjacencyEntry::Inline(relationship) => relationship,
-                            CanonicalAdjacencyEntry::CanonicalReference { relationship_id } => {
-                                reader
-                                    .get_relationship(relationship_id)
-                                    .map_err(|error| {
-                                        hawdb_storage::canonical_adjacency::CanonicalAdjacencyError::Source(
-                                            error.to_string(),
-                                        )
-                                    })?
-                                    .ok_or_else(|| {
-                                        hawdb_storage::canonical_adjacency::CanonicalAdjacencyError::Corrupt(format!(
-                                            "canonical adjacency references missing relationship {}",
-                                            relationship_id.0
-                                        ))
-                                    })?
+        let mut consumer_error = None;
+        let canonical_control = if let Some(adjacency) = &self.canonical_adjacency {
+            let resolves = std::cell::RefCell::new(CanonicalAdjacencyReadReport::default());
+            let (mut report, control) = adjacency
+                .scan_endpoint_inputs_control(node_id, direction, rel_type, |input| {
+                    if self
+                        .relationship_tombstones
+                        .contains(&input.relationship_id)
+                        || self.relationships.contains_key(&input.relationship_id)
+                    {
+                        return Ok(CanonicalScanControl::Continue);
+                    }
+                    let (source, target) = match direction {
+                        AdjacencyDirection::Outgoing => (node_id, input.neighbor_id),
+                        AdjacencyDirection::Incoming => (input.neighbor_id, node_id),
+                    };
+                    let id = input.relationship_id;
+                    let rel_type = input.rel_type;
+                    let record = match input.into_entry()? {
+                        CanonicalAdjacencyEntry::Inline(relationship) => {
+                            AdjacentRecord::Owned(relationship)
+                        }
+                        CanonicalAdjacencyEntry::CanonicalReference { .. } => {
+                            AdjacentRecord::Reference {
+                                reader,
+                                resolves: &resolves,
                             }
-                        };
-                        Ok(consume_canonical(relationship))
-                    })
-                    .map_err(|error| HawDBError::StorageIntegrity(error.to_string()))?;
-                let class = match direction {
-                    AdjacencyDirection::Outgoing => PersistentGraphIndexClass::ForwardAdjacency,
-                    AdjacencyDirection::Incoming => PersistentGraphIndexClass::ReverseAdjacency,
-                };
-                self.graph_index_read_metrics
-                    .record_adjacency(class, report);
-                control
-            } else {
-                let endpoint_direction = match direction {
-                    AdjacencyDirection::Outgoing => CanonicalEndpointDirection::Source,
-                    AdjacencyDirection::Incoming => CanonicalEndpointDirection::Target,
-                };
-                reader
-                    .scan_relationships_for_endpoint_control(
-                        node_id,
-                        endpoint_direction,
+                        }
+                    };
+                    let relationship = AdjacentRelationship {
+                        id,
+                        source,
+                        target,
                         rel_type,
-                        |relationship| Ok(consume_canonical(relationship)),
-                    )
-                    .map_err(canonical_segment_error)?
-                    .1
-            }
+                        record,
+                    };
+                    match consumer(relationship) {
+                        Ok(GraphScanControl::Continue) => Ok(CanonicalScanControl::Continue),
+                        Ok(GraphScanControl::Stop) => {
+                            graph_control = GraphScanControl::Stop;
+                            Ok(CanonicalScanControl::Stop)
+                        }
+                        Err(error) => {
+                            consumer_error = Some(error);
+                            graph_control = GraphScanControl::Stop;
+                            Ok(CanonicalScanControl::Stop)
+                        }
+                    }
+                })
+                .map_err(|error| HawDBError::StorageIntegrity(error.to_string()))?;
+            report.add_canonical_resolves(&resolves.into_inner());
+            let class = match direction {
+                AdjacencyDirection::Outgoing => PersistentGraphIndexClass::ForwardAdjacency,
+                AdjacencyDirection::Incoming => PersistentGraphIndexClass::ReverseAdjacency,
+            };
+            self.graph_index_read_metrics
+                .record_adjacency(class, report);
+            control
+        } else {
+            let endpoint_direction = match direction {
+                AdjacencyDirection::Outgoing => CanonicalEndpointDirection::Source,
+                AdjacencyDirection::Incoming => CanonicalEndpointDirection::Target,
+            };
+            reader
+                .scan_relationships_for_endpoint_control(
+                    node_id,
+                    endpoint_direction,
+                    rel_type,
+                    |relationship| {
+                        if self.relationship_tombstones.contains(&relationship.id)
+                            || self.relationships.contains_key(&relationship.id)
+                        {
+                            return Ok(CanonicalScanControl::Continue);
+                        }
+                        match consumer(owned(relationship)) {
+                            Ok(GraphScanControl::Continue) => Ok(CanonicalScanControl::Continue),
+                            Ok(GraphScanControl::Stop) => {
+                                graph_control = GraphScanControl::Stop;
+                                Ok(CanonicalScanControl::Stop)
+                            }
+                            Err(error) => {
+                                consumer_error = Some(error);
+                                graph_control = GraphScanControl::Stop;
+                                Ok(CanonicalScanControl::Stop)
+                            }
+                        }
+                    },
+                )
+                .map_err(canonical_segment_error)?
+                .1
         };
+        if let Some(error) = consumer_error {
+            return Err(error);
+        }
         if canonical_control == CanonicalScanControl::Stop {
             return Ok(graph_control);
         }
-        if let Some(rel_type) = rel_type {
-            return self
-                .visit_live_adjacent_relationships_owned(node_id, rel_type, direction, consumer);
-        }
-        for relationship in self.relationships.values() {
-            if rel_type.is_some_and(|rel_type| relationship.rel_type != rel_type) {
-                continue;
-            }
-            let adjacent = match direction {
-                AdjacencyDirection::Outgoing => relationship.source == node_id,
-                AdjacencyDirection::Incoming => relationship.target == node_id,
-            };
-            if adjacent && consumer(relationship.clone()) == GraphScanControl::Stop {
-                return Ok(GraphScanControl::Stop);
-            }
-        }
-        Ok(GraphScanControl::Continue)
+        self.visit_live_adjacent_relationship_refs(node_id, rel_type, direction, &mut consumer)
     }
 
-    fn visit_live_adjacent_relationships_owned(
+    /// The uncheckpointed (live) part of [`Self::visit_adjacent_relationship_refs`].
+    fn visit_live_adjacent_relationship_refs(
         &self,
         node_id: NodeId,
-        rel_type: RelTypeId,
+        rel_type: Option<RelTypeId>,
         direction: AdjacencyDirection,
-        mut consumer: impl FnMut(RelRecord) -> GraphScanControl,
+        consumer: &mut impl FnMut(AdjacentRelationship<'_>) -> Result<GraphScanControl>,
     ) -> Result<GraphScanControl> {
-        let Some(entries) = self.adjacency_relationship_ids(node_id, rel_type, direction) else {
-            return Ok(GraphScanControl::Continue);
-        };
-        for entry in entries.iter_copied() {
-            let Some(relationship) = self.relationships.get(&entry.relationship_id) else {
-                return Err(HawDBError::StorageIntegrity(format!(
-                    "live adjacency references missing relationship {}",
-                    entry.relationship_id.0
-                )));
+        if let Some(rel_type) = rel_type {
+            let Some(entries) = self.adjacency_relationship_ids(node_id, rel_type, direction)
+            else {
+                return Ok(GraphScanControl::Continue);
             };
-            if consumer(relationship.clone()) == GraphScanControl::Stop {
-                return Ok(GraphScanControl::Stop);
+            for entry in entries.iter_copied() {
+                let Some(relationship) = self.relationships.get(&entry.relationship_id) else {
+                    return Err(HawDBError::StorageIntegrity(format!(
+                        "live adjacency references missing relationship {}",
+                        entry.relationship_id.0
+                    )));
+                };
+                if consumer(AdjacentRelationship::borrowed(relationship))? == GraphScanControl::Stop
+                {
+                    return Ok(GraphScanControl::Stop);
+                }
+            }
+            return Ok(GraphScanControl::Continue);
+        }
+        let adjacency = match direction {
+            AdjacencyDirection::Outgoing => &self.outgoing,
+            AdjacencyDirection::Incoming => &self.incoming,
+        };
+        for (_, postings) in
+            adjacency.range(&(node_id, RelTypeId(0)), &(node_id, RelTypeId(u32::MAX)))
+        {
+            for entry in postings.iter_copied() {
+                let Some(relationship) = self.relationships.get(&entry.relationship_id) else {
+                    return Err(HawDBError::StorageIntegrity(format!(
+                        "live adjacency references missing relationship {}",
+                        entry.relationship_id.0
+                    )));
+                };
+                if consumer(AdjacentRelationship::borrowed(relationship))? == GraphScanControl::Stop
+                {
+                    return Ok(GraphScanControl::Stop);
+                }
             }
         }
         Ok(GraphScanControl::Continue)
@@ -3362,6 +4236,267 @@ impl GraphStore {
         )
     }
 
+    /// Returns true when ordered relationship scans on `rel_type` execute on
+    /// the resident typed adjacency path using stack permits without falling
+    /// back to boxed `ControlledGraphReadAllocator` permits.
+    pub fn supports_resident_typed_relationship_permits(
+        &self,
+        rel_type: Option<RelTypeId>,
+    ) -> bool {
+        self.canonical_base.is_none() && rel_type.is_some()
+    }
+
+    /// Like [`Self::visit_ordered_adjacent_relationships_with_allocation`],
+    /// keeping each concrete permit `P` on the stack across `consumer` on the
+    /// resident typed adjacency fast path so callers avoid boxing
+    /// `Box<dyn GraphReadAllocation>` per relationship (#2341).
+    pub fn visit_ordered_adjacent_relationships_with_permit<P: GraphReadAllocation + 'static>(
+        &self,
+        selection: (NodeId, Option<RelTypeId>, AdjacencyDirection),
+        memory_budget_bytes: usize,
+        task_context: Option<&hawdb_core::RuntimeTaskContext>,
+        admit: &mut dyn FnMut(usize) -> Result<Option<P>>,
+        consumer: &mut dyn FnMut(RelRecord) -> Result<GraphScanControl>,
+    ) -> Result<GraphScanControl> {
+        let (node_id, rel_type, direction) = selection;
+        if self.canonical_base.is_none()
+            && let Some(rel_type) = rel_type
+        {
+            return self.visit_resident_typed_relationships_with_permit(
+                (node_id, rel_type, direction),
+                None,
+                task_context,
+                admit,
+                &mut |_| true,
+                consumer,
+            );
+        }
+        let mut boxed = |bytes: usize| -> Result<Option<Box<dyn GraphReadAllocation>>> {
+            Ok(admit(bytes)?.map(|permit| Box::new(permit) as Box<dyn GraphReadAllocation>))
+        };
+        let mut allocator = ControlledGraphReadAllocator::new(&mut boxed, task_context);
+        self.visit_ordered_adjacent_relationships_with_allocation(
+            node_id,
+            rel_type,
+            direction,
+            memory_budget_bytes,
+            &mut allocator,
+            |admitted| {
+                let (record, _allocation) = admitted.into_parts();
+                consumer(record)
+            },
+        )
+    }
+
+    fn visit_resident_typed_relationships_with_permit<P: GraphReadAllocation>(
+        &self,
+        selection: (NodeId, RelTypeId, AdjacencyDirection),
+        required_properties: Option<&BTreeSet<String>>,
+        task_context: Option<&hawdb_core::RuntimeTaskContext>,
+        admit: &mut dyn FnMut(usize) -> Result<Option<P>>,
+        filter: &mut dyn FnMut(&RelRecord) -> bool,
+        consumer: &mut dyn FnMut(RelRecord) -> Result<GraphScanControl>,
+    ) -> Result<GraphScanControl> {
+        let (node_id, rel_type, direction) = selection;
+        record_adjacency_visit();
+        for entry in self
+            .adjacency_relationship_ids(node_id, rel_type, direction)
+            .into_iter()
+            .flat_map(AdjacencyPostingList::iter_copied)
+        {
+            if let Some(task) = task_context {
+                task.checkpoint().map_err(HawDBError::RuntimeTaskStopped)?;
+                task.charge_work(1)?;
+            }
+            #[cfg(any(test, feature = "test-support"))]
+            record_read(|reads| {
+                if required_properties.is_some() {
+                    reads.projected_relationships += 1;
+                } else {
+                    reads.full_relationships += 1;
+                }
+            });
+            let Some(relationship) = self.relationships.get(&entry.relationship_id).filter(|_| {
+                !self
+                    .relationship_tombstones
+                    .contains(&entry.relationship_id)
+            }) else {
+                return Err(HawDBError::StorageIntegrity(format!(
+                    "ordered adjacency references missing relationship {}",
+                    entry.relationship_id.0,
+                )));
+            };
+            let (endpoint, neighbor) = match direction {
+                AdjacencyDirection::Outgoing => (relationship.source, relationship.target),
+                AdjacencyDirection::Incoming => (relationship.target, relationship.source),
+            };
+            if endpoint != node_id
+                || neighbor != entry.neighbor_id
+                || relationship.rel_type != rel_type
+            {
+                return Err(HawDBError::StorageIntegrity(
+                    "ordered relationship does not match its adjacency key".into(),
+                ));
+            }
+            let bytes = match required_properties {
+                Some(required) => {
+                    hawdb_core::ids::projected_relationship_allocation_bytes(relationship, required)
+                }
+                None => hawdb_core::ids::relationship_allocation_bytes(relationship),
+            };
+            let Some(permit) = admit(bytes)? else {
+                return Ok(GraphScanControl::Stop);
+            };
+            if permit.bytes() < bytes {
+                return Err(HawDBError::Execution(
+                    "relationship admission returned an insufficient allocation permit".into(),
+                ));
+            }
+            if !filter(relationship) {
+                continue;
+            }
+            let record = match required_properties {
+                Some(required) => {
+                    hawdb_core::ids::project_relationship_record_ref(relationship, required)
+                }
+                None => relationship.clone(),
+            };
+            if consumer(record)? == GraphScanControl::Stop {
+                return Ok(GraphScanControl::Stop);
+            }
+        }
+        Ok(GraphScanControl::Continue)
+    }
+
+    /// Like [`Self::visit_ordered_projected_relationships_with_allocation`],
+    /// keeping each concrete permit `P` on the stack across `consumer` on the
+    /// resident typed adjacency fast path so callers avoid boxing
+    /// `Box<dyn GraphReadAllocation>` per relationship (#2341).
+    pub fn visit_ordered_projected_relationships_with_permit<P: GraphReadAllocation + 'static>(
+        &self,
+        selection: (NodeId, Option<RelTypeId>, AdjacencyDirection),
+        required_properties: &BTreeSet<String>,
+        memory_budget_bytes: usize,
+        task_context: Option<&hawdb_core::RuntimeTaskContext>,
+        admit: &mut dyn FnMut(usize) -> Result<Option<P>>,
+        consumer: &mut dyn FnMut(RelRecord) -> Result<GraphScanControl>,
+    ) -> Result<GraphScanControl> {
+        self.visit_ordered_projected_relationships_filtered_with_permit(
+            OrderedProjectedRelationshipRead {
+                selection,
+                required_properties,
+                memory_budget_bytes,
+            },
+            task_context,
+            admit,
+            &mut |_| Ok(true),
+            consumer,
+        )
+    }
+
+    /// Like [`Self::visit_ordered_projected_relationships_with_permit`], but
+    /// runs `filter` against the borrowed resident `&RelRecord` while `permit`
+    /// is held, skipping `project_relationship_record_ref` allocations for
+    /// rejected relationships (#2341).
+    pub fn visit_ordered_projected_relationships_filtered_with_permit<
+        P: GraphReadAllocation + 'static,
+    >(
+        &self,
+        read: OrderedProjectedRelationshipRead<'_>,
+        task_context: Option<&hawdb_core::RuntimeTaskContext>,
+        admit: &mut dyn FnMut(usize) -> Result<Option<P>>,
+        filter: &mut dyn FnMut(&RelRecord) -> Result<bool>,
+        consumer: &mut dyn FnMut(RelRecord) -> Result<GraphScanControl>,
+    ) -> Result<GraphScanControl> {
+        let OrderedProjectedRelationshipRead {
+            selection,
+            required_properties,
+            memory_budget_bytes,
+        } = read;
+        let (node_id, rel_type, direction) = selection;
+        if self.canonical_base.is_none()
+            && let Some(rel_type) = rel_type
+        {
+            record_adjacency_visit();
+            for entry in self
+                .adjacency_relationship_ids(node_id, rel_type, direction)
+                .into_iter()
+                .flat_map(AdjacencyPostingList::iter_copied)
+            {
+                if let Some(task) = task_context {
+                    task.checkpoint().map_err(HawDBError::RuntimeTaskStopped)?;
+                    task.charge_work(1)?;
+                }
+                #[cfg(any(test, feature = "test-support"))]
+                record_read(|reads| reads.projected_relationships += 1);
+                let Some(relationship) =
+                    self.relationships.get(&entry.relationship_id).filter(|_| {
+                        !self
+                            .relationship_tombstones
+                            .contains(&entry.relationship_id)
+                    })
+                else {
+                    return Err(HawDBError::StorageIntegrity(format!(
+                        "ordered adjacency references missing relationship {}",
+                        entry.relationship_id.0,
+                    )));
+                };
+                let (endpoint, neighbor) = match direction {
+                    AdjacencyDirection::Outgoing => (relationship.source, relationship.target),
+                    AdjacencyDirection::Incoming => (relationship.target, relationship.source),
+                };
+                if endpoint != node_id
+                    || neighbor != entry.neighbor_id
+                    || relationship.rel_type != rel_type
+                {
+                    return Err(HawDBError::StorageIntegrity(
+                        "ordered relationship does not match its adjacency key".into(),
+                    ));
+                }
+                let bytes = hawdb_core::ids::projected_relationship_allocation_bytes(
+                    relationship,
+                    required_properties,
+                );
+                let Some(permit) = admit(bytes)? else {
+                    return Ok(GraphScanControl::Stop);
+                };
+                if permit.bytes() < bytes {
+                    return Err(HawDBError::Execution(
+                        "relationship admission returned an insufficient allocation permit".into(),
+                    ));
+                }
+                if !filter(relationship)? {
+                    continue;
+                }
+                let record = hawdb_core::ids::project_relationship_record_ref(
+                    relationship,
+                    required_properties,
+                );
+                if consumer(record)? == GraphScanControl::Stop {
+                    return Ok(GraphScanControl::Stop);
+                }
+            }
+            return Ok(GraphScanControl::Continue);
+        }
+        let mut boxed = |bytes: usize| -> Result<Option<Box<dyn GraphReadAllocation>>> {
+            Ok(admit(bytes)?.map(|permit| Box::new(permit) as Box<dyn GraphReadAllocation>))
+        };
+        let mut allocator = ControlledGraphReadAllocator::new(&mut boxed, task_context);
+        self.visit_ordered_projected_relationships_with_allocation(
+            selection,
+            required_properties,
+            memory_budget_bytes,
+            &mut allocator,
+            |admitted| {
+                let (record, _allocation) = admitted.into_parts();
+                if !filter(&record)? {
+                    return Ok(GraphScanControl::Continue);
+                }
+                consumer(record)
+            },
+        )
+    }
+
     /// Visits the entries of
     /// [`Self::visit_ordered_adjacent_relationships_with_allocation`] in the
     /// same order, with the same key admission and per-entry work, but never
@@ -3397,7 +4532,7 @@ impl GraphStore {
         ) -> Result<GraphScanControl>,
     ) -> Result<GraphScanControl> {
         let (node_id, rel_type, direction) = selection;
-        ADJACENCY_VISITS.with(|visits| visits.set(visits.get().saturating_add(1)));
+        record_adjacency_visit();
         let work = admit.work();
         if let Some(rel_type) = rel_type
             && (self.canonical_base.is_none() || self.canonical_adjacency.is_some())
@@ -3584,12 +4719,211 @@ impl GraphStore {
         emit_live_adjacency_entries_before(&mut live_entries, None, admit, emit)
     }
 
+    /// Like [`Self::visit_filtered_ordered_relationships_with_allocation`] and
+    /// [`Self::visit_filtered_ordered_relationships_projected_with_allocation`],
+    /// keeping probe, key, candidate-set, and relationship permits in stack `P`
+    /// values on the resident typed adjacency path so callers avoid boxing
+    /// `Box<dyn GraphReadAllocation>` (#2341).
+    pub fn visit_filtered_ordered_relationships_with_permit<P: GraphReadAllocation + 'static>(
+        &self,
+        read: FilteredOrderedRelationshipRead<'_>,
+        task_context: Option<&hawdb_core::RuntimeTaskContext>,
+        admit: &mut dyn FnMut(usize) -> Result<Option<P>>,
+        admit_retained: &mut dyn FnMut(usize) -> Result<Option<P>>,
+        consumer: &mut dyn FnMut(RelRecord) -> Result<GraphScanControl>,
+    ) -> Result<(GraphScanControl, Option<ScanPruningReport>)> {
+        if let Some(task) = task_context {
+            task.checkpoint().map_err(HawDBError::RuntimeTaskStopped)?;
+        }
+        let FilteredOrderedRelationshipRead {
+            selection,
+            filter,
+            required_properties,
+            memory_budget_bytes,
+        } = read;
+        let (node_id, rel_type, direction) = selection;
+        let has_work_limit =
+            task_context.is_some_and(hawdb_core::RuntimeTaskContext::has_work_limit);
+        if self.canonical_base.is_none()
+            && let Some(rel_type) = rel_type
+        {
+            if !has_work_limit {
+                let adjacency_entries = self
+                    .adjacency_relationship_ids(node_id, rel_type, direction)
+                    .map(AdjacencyPostingList::len)
+                    .unwrap_or_default();
+                let stopped = std::cell::Cell::new(false);
+                let mut admit_checked = |bytes| {
+                    if stopped.get() {
+                        return Ok(None);
+                    }
+                    let permit = admit(bytes)?;
+                    stopped.set(permit.is_none());
+                    Ok(permit)
+                };
+                let mut admit_retained_checked = |bytes| {
+                    if stopped.get() {
+                        return Ok(None);
+                    }
+                    let permit = admit_retained(bytes)?;
+                    stopped.set(permit.is_none());
+                    Ok(permit)
+                };
+                let candidate = self.prune_resident_relationships_with_permit(
+                    rel_type,
+                    filter,
+                    adjacency_entries,
+                    task_context,
+                    &mut admit_checked,
+                    &mut admit_retained_checked,
+                )?;
+                if stopped.get() {
+                    return Ok((GraphScanControl::Stop, None));
+                }
+                if let Some(candidate) = candidate {
+                    let count = candidate.ids.len();
+                    let Some(mut keys) = admit_retained(0)? else {
+                        return Ok((GraphScanControl::Stop, None));
+                    };
+                    let mut charge =
+                        |bytes| grow_retained_relationship_key_allocation(&mut keys, bytes);
+                    let mut entries = Vec::new();
+                    let mut output_count = 0usize;
+                    for id in candidate.ids.iter() {
+                        if let Some(task) = task_context {
+                            task.checkpoint().map_err(HawDBError::RuntimeTaskStopped)?;
+                        }
+                        let record = self.relationships.get(id).ok_or_else(|| {
+                            HawDBError::StorageIntegrity(format!(
+                                "relationship property index references missing relationship {}",
+                                id.0
+                            ))
+                        })?;
+                        if property_filter_matches(filter, id.0, &record.properties) {
+                            output_count = output_count.saturating_add(1);
+                            if relationship_matches_endpoint(record, node_id, direction) {
+                                push_admitted_adjacency_key(
+                                    &mut entries,
+                                    ordered_relationship_key(record, direction),
+                                    memory_budget_bytes,
+                                    &mut charge,
+                                )?;
+                            }
+                        }
+                    }
+                    entries.sort_unstable();
+                    entries.dedup();
+                    for entry in entries {
+                        if emit_resident_relationship_with_permit(
+                            self,
+                            (node_id, rel_type, direction),
+                            entry,
+                            required_properties,
+                            task_context,
+                            admit,
+                            consumer,
+                        )? == GraphScanControl::Stop
+                        {
+                            return Ok((GraphScanControl::Stop, None));
+                        }
+                    }
+                    let before = self.relationship_count_for_type(Some(rel_type));
+                    return Ok((
+                        GraphScanControl::Continue,
+                        Some(ScanPruningReport {
+                            target_kind: ScanPruningTargetKind::Relationship,
+                            label_id: None,
+                            rel_type_id: Some(rel_type),
+                            strategy: candidate.strategy,
+                            pruned: true,
+                            exact_empty: count == 0,
+                            candidate_count_before_pruning: before,
+                            pruned_candidate_count: before.saturating_sub(count),
+                            candidate_count_before_filter: count,
+                            output_count,
+                            filtered_out_count: count.saturating_sub(output_count),
+                        }),
+                    ));
+                }
+            }
+            let control = self.visit_resident_typed_relationships_with_permit(
+                (node_id, rel_type, direction),
+                required_properties,
+                task_context,
+                admit,
+                &mut |relationship| {
+                    property_filter_matches(filter, relationship.id.0, &relationship.properties)
+                },
+                consumer,
+            )?;
+            return Ok((control, None));
+        }
+        let mut boxed = |bytes: usize| -> Result<Option<Box<dyn GraphReadAllocation>>> {
+            Ok(admit(bytes)?.map(|permit| Box::new(permit) as Box<dyn GraphReadAllocation>))
+        };
+        let mut allocator = ControlledGraphReadAllocator::new(&mut boxed, task_context);
+        self.visit_filtered_ordered_relationships_selected_with_allocation(
+            selection,
+            filter,
+            required_properties,
+            memory_budget_bytes,
+            &mut allocator,
+            |admitted| {
+                let (record, _allocation) = admitted.into_parts();
+                consumer(record)
+            },
+        )
+    }
+
     /// Filtered ordering retains projection pruning while admitting every
     /// selected source payload and every retained sort key before ownership.
     pub fn visit_filtered_ordered_relationships_with_allocation(
         &self,
         selection: (NodeId, Option<RelTypeId>, AdjacencyDirection),
         filter: &PropertyFilter,
+        memory_budget_bytes: usize,
+        admit: &mut ControlledGraphReadAllocator<'_>,
+        consumer: impl FnMut(AdmittedRelationshipRecord) -> Result<GraphScanControl>,
+    ) -> Result<(GraphScanControl, Option<ScanPruningReport>)> {
+        self.visit_filtered_ordered_relationships_selected_with_allocation(
+            selection,
+            filter,
+            None,
+            memory_budget_bytes,
+            admit,
+            consumer,
+        )
+    }
+
+    /// Like [`Self::visit_filtered_ordered_relationships_with_allocation`],
+    /// projecting only `required_properties` when materializing matched
+    /// relationships and evaluating `filter` on borrowed resident records
+    /// before cloning (#2341).
+    pub fn visit_filtered_ordered_relationships_projected_with_allocation(
+        &self,
+        selection: (NodeId, Option<RelTypeId>, AdjacencyDirection),
+        filter: &PropertyFilter,
+        required_properties: &BTreeSet<String>,
+        memory_budget_bytes: usize,
+        admit: &mut ControlledGraphReadAllocator<'_>,
+        consumer: impl FnMut(AdmittedRelationshipRecord) -> Result<GraphScanControl>,
+    ) -> Result<(GraphScanControl, Option<ScanPruningReport>)> {
+        admit.checkpoint()?;
+        self.visit_filtered_ordered_relationships_selected_with_allocation(
+            selection,
+            filter,
+            Some(required_properties),
+            memory_budget_bytes,
+            admit,
+            consumer,
+        )
+    }
+
+    fn visit_filtered_ordered_relationships_selected_with_allocation(
+        &self,
+        selection: (NodeId, Option<RelTypeId>, AdjacencyDirection),
+        filter: &PropertyFilter,
+        required_properties: Option<&BTreeSet<String>>,
         memory_budget_bytes: usize,
         admit: &mut ControlledGraphReadAllocator<'_>,
         mut consumer: impl FnMut(AdmittedRelationshipRecord) -> Result<GraphScanControl>,
@@ -3651,8 +4985,14 @@ impl GraphStore {
                 entries.sort_unstable();
                 entries.dedup();
                 for entry in entries {
-                    if emit_admitted_relationship(self, selection, entry, admit, &mut consumer)?
-                        == GraphScanControl::Stop
+                    if emit_admitted_relationship_selected(
+                        self,
+                        selection,
+                        entry,
+                        required_properties,
+                        admit,
+                        &mut consumer,
+                    )? == GraphScanControl::Stop
                     {
                         return Ok((GraphScanControl::Stop, None));
                     }
@@ -3680,6 +5020,72 @@ impl GraphStore {
                         consumer: &mut dyn FnMut(
             AdmittedRelationshipRecord,
         ) -> Result<GraphScanControl>| {
+            if let Some(required) = required_properties
+                && self.canonical_base.is_none()
+                && let Some(rel_type) = rel_type
+            {
+                record_adjacency_visit();
+                let work = admit.work();
+                for entry in self
+                    .adjacency_relationship_ids(node_id, rel_type, direction)
+                    .into_iter()
+                    .flat_map(AdjacencyPostingList::iter_copied)
+                {
+                    admit.checkpoint()?;
+                    work.charge_work(1)?;
+                    #[cfg(any(test, feature = "test-support"))]
+                    record_read(|reads| reads.projected_relationships += 1);
+                    let Some(relationship) =
+                        self.relationships.get(&entry.relationship_id).filter(|_| {
+                            !self
+                                .relationship_tombstones
+                                .contains(&entry.relationship_id)
+                        })
+                    else {
+                        return Err(HawDBError::StorageIntegrity(format!(
+                            "ordered adjacency references missing relationship {}",
+                            entry.relationship_id.0,
+                        )));
+                    };
+                    let (endpoint, neighbor) = match direction {
+                        AdjacencyDirection::Outgoing => (relationship.source, relationship.target),
+                        AdjacencyDirection::Incoming => (relationship.target, relationship.source),
+                    };
+                    if endpoint != node_id
+                        || neighbor != entry.neighbor_id
+                        || relationship.rel_type != rel_type
+                    {
+                        return Err(HawDBError::StorageIntegrity(
+                            "ordered relationship does not match its adjacency key".into(),
+                        ));
+                    }
+                    let bytes = hawdb_core::ids::projected_relationship_allocation_bytes(
+                        relationship,
+                        required,
+                    );
+                    let Some(allocation) = admit.reserve(bytes)? else {
+                        return Ok((GraphScanControl::Stop, None));
+                    };
+                    if allocation.bytes() < bytes {
+                        return Err(HawDBError::Execution(
+                            "relationship admission returned an insufficient allocation permit"
+                                .into(),
+                        ));
+                    }
+                    if !property_filter_matches(filter, relationship.id.0, &relationship.properties)
+                    {
+                        continue;
+                    }
+                    let record =
+                        hawdb_core::ids::project_relationship_record_ref(relationship, required);
+                    if consumer(AdmittedRelationshipRecord::new(record, allocation))?
+                        == GraphScanControl::Stop
+                    {
+                        return Ok((GraphScanControl::Stop, None));
+                    }
+                }
+                return Ok((GraphScanControl::Continue, None));
+            }
             self.visit_ordered_adjacent_relationships_with_allocation(
                 node_id,
                 rel_type,
@@ -3687,8 +5093,11 @@ impl GraphStore {
                 memory_budget_bytes,
                 admit,
                 |row| {
-                    let (record, allocation) = row.into_parts();
+                    let (mut record, allocation) = row.into_parts();
                     if property_filter_matches(filter, record.id.0, &record.properties) {
+                        if let Some(required) = required_properties {
+                            record.properties.retain(|name, _| required.contains(name));
+                        }
                         consumer(AdmittedRelationshipRecord::new(record, allocation))
                     } else {
                         Ok(GraphScanControl::Continue)
@@ -3799,8 +5208,14 @@ impl GraphStore {
         entries.sort_unstable();
         entries.dedup();
         for entry in entries {
-            if emit_admitted_relationship(self, selection, entry, admit, &mut consumer)?
-                == GraphScanControl::Stop
+            if emit_admitted_relationship_selected(
+                self,
+                selection,
+                entry,
+                required_properties,
+                admit,
+                &mut consumer,
+            )? == GraphScanControl::Stop
             {
                 return Ok((GraphScanControl::Stop, None));
             }
@@ -3876,26 +5291,10 @@ impl GraphStore {
 
         let mut graph_control = GraphScanControl::Continue;
         let mut consumer_error = None;
-        let (report, canonical_control) = adjacency
+        let mut resolves = CanonicalAdjacencyReadReport::default();
+        let (mut report, canonical_control) = adjacency
             .scan_endpoint_entries_control(node_id, direction, Some(rel_type), |entry| {
-                let relationship = match entry {
-                    CanonicalAdjacencyEntry::Inline(relationship) => relationship,
-                    CanonicalAdjacencyEntry::CanonicalReference { relationship_id } => reader
-                        .get_relationship(relationship_id)
-                        .map_err(|error| {
-                            hawdb_storage::canonical_adjacency::CanonicalAdjacencyError::Source(
-                                error.to_string(),
-                            )
-                        })?
-                        .ok_or_else(|| {
-                            hawdb_storage::canonical_adjacency::CanonicalAdjacencyError::Corrupt(
-                                format!(
-                                    "canonical adjacency references missing relationship {}",
-                                    relationship_id.0
-                                ),
-                            )
-                        })?,
-                };
+                let relationship = resolve_canonical_adjacency_entry(reader, entry, &mut resolves)?;
                 if self.relationship_tombstones.contains(&relationship.id)
                     || self.relationships.contains_key(&relationship.id)
                 {
@@ -3933,6 +5332,7 @@ impl GraphStore {
                 }
             })
             .map_err(|error| HawDBError::StorageIntegrity(error.to_string()))?;
+        report.add_canonical_resolves(&resolves);
         self.graph_index_read_metrics.record_adjacency(
             match direction {
                 AdjacencyDirection::Outgoing => PersistentGraphIndexClass::ForwardAdjacency,
@@ -4642,7 +6042,7 @@ impl GraphStore {
                 rel_type
                     .map(|rel_type| *candidate_rel_type == rel_type)
                     .unwrap_or(true)
-                    && candidate_property == property
+                    && candidate_property.as_ref() == property
                     && values.contains(value)
             })
             .flat_map(|(_, rel_ids)| rel_ids.iter().copied())
@@ -4662,7 +6062,7 @@ impl GraphStore {
                 rel_type
                     .map(|rel_type| *candidate_rel_type == rel_type)
                     .unwrap_or(true)
-                    && candidate_property == property
+                    && candidate_property.as_ref() == property
                     && !values.contains(value)
             })
             .flat_map(|(_, rel_ids)| rel_ids.iter().copied())
@@ -4680,7 +6080,7 @@ impl GraphStore {
                 rel_type
                     .map(|rel_type| *candidate_rel_type == rel_type)
                     .unwrap_or(true)
-                    && candidate_property == property
+                    && candidate_property.as_ref() == property
                     && value != &Value::Null
             })
             .flat_map(|(_, rel_ids)| rel_ids.iter().copied())
@@ -4754,7 +6154,7 @@ impl GraphStore {
                 rel_type
                     .map(|rel_type| *candidate_rel_type == rel_type)
                     .unwrap_or(true)
-                    && candidate_property == property
+                    && candidate_property.as_ref() == property
                     && range_bounds_match(value, lower, upper)
             })
             .flat_map(|(_, rel_ids)| rel_ids.iter().copied())
@@ -5092,6 +6492,109 @@ fn properties_match_composite_range(
         })
 }
 
+/// An adjacent relationship from [`GraphStore::visit_adjacent_relationship_refs`]:
+/// its key is known, its record is fetched only by [`Self::record`] (#2161).
+pub struct AdjacentRelationship<'a> {
+    pub id: RelId,
+    pub source: NodeId,
+    pub target: NodeId,
+    pub rel_type: RelTypeId,
+    record: AdjacentRecord<'a>,
+}
+
+enum AdjacentRecord<'a> {
+    Owned(RelRecord),
+    Borrowed(&'a RelRecord),
+    Reference {
+        reader: &'a CanonicalSegmentReader,
+        resolves: &'a std::cell::RefCell<CanonicalAdjacencyReadReport>,
+    },
+}
+
+impl<'a> AdjacentRelationship<'a> {
+    fn owned(relationship: RelRecord) -> Self {
+        Self {
+            id: relationship.id,
+            source: relationship.source,
+            target: relationship.target,
+            rel_type: relationship.rel_type,
+            record: AdjacentRecord::Owned(relationship),
+        }
+    }
+
+    fn borrowed(relationship: &'a RelRecord) -> Self {
+        Self {
+            id: relationship.id,
+            source: relationship.source,
+            target: relationship.target,
+            rel_type: relationship.rel_type,
+            record: AdjacentRecord::Borrowed(relationship),
+        }
+    }
+
+    /// The full record; a checkpointed reference entry is resolved through
+    /// the snapshot's canonical generation and charged to the adjacency read.
+    pub fn record(&self) -> Result<RelRecord> {
+        match &self.record {
+            AdjacentRecord::Owned(relationship) => Ok(relationship.clone()),
+            AdjacentRecord::Borrowed(relationship) => Ok((*relationship).clone()),
+            AdjacentRecord::Reference { reader, resolves } => resolve_canonical_adjacency_entry(
+                reader,
+                CanonicalAdjacencyEntry::CanonicalReference {
+                    relationship_id: self.id,
+                },
+                &mut resolves.borrow_mut(),
+            )
+            .map_err(|error| HawDBError::StorageIntegrity(error.to_string())),
+        }
+    }
+
+    /// Runs `f` on the record without cloning one the visitor already owns
+    /// (an uncheckpointed or inline entry); a reference is resolved first.
+    pub fn with_record<T>(&self, f: impl FnOnce(&RelRecord) -> T) -> Result<T> {
+        match &self.record {
+            AdjacentRecord::Owned(relationship) => Ok(f(relationship)),
+            AdjacentRecord::Borrowed(relationship) => Ok(f(relationship)),
+            AdjacentRecord::Reference { .. } => self.record().map(|record| f(&record)),
+        }
+    }
+
+    /// Like [`Self::record`], without cloning an owned record.
+    pub fn into_record(self) -> Result<RelRecord> {
+        match self.record {
+            AdjacentRecord::Owned(relationship) => Ok(relationship),
+            AdjacentRecord::Borrowed(relationship) => Ok(relationship.clone()),
+            AdjacentRecord::Reference { .. } => self.record(),
+        }
+    }
+}
+
+/// Returns the relationship an adjacency entry carries, looking a
+/// `CanonicalReference` up in `reader` (#2161) and charging that lookup to
+/// `resolves` so adjacency read accounting includes it.
+fn resolve_canonical_adjacency_entry(
+    reader: &CanonicalSegmentReader,
+    entry: CanonicalAdjacencyEntry,
+    resolves: &mut CanonicalAdjacencyReadReport,
+) -> std::result::Result<RelRecord, hawdb_storage::canonical_adjacency::CanonicalAdjacencyError> {
+    let relationship_id = match entry {
+        CanonicalAdjacencyEntry::Inline(relationship) => return Ok(relationship),
+        CanonicalAdjacencyEntry::CanonicalReference { relationship_id } => relationship_id,
+    };
+    let (relationship, read) = reader
+        .get_relationship_with_report(relationship_id)
+        .map_err(|error| {
+            hawdb_storage::canonical_adjacency::CanonicalAdjacencyError::Source(error.to_string())
+        })?;
+    resolves.record_canonical_resolve(&read);
+    relationship.ok_or_else(|| {
+        hawdb_storage::canonical_adjacency::CanonicalAdjacencyError::Corrupt(format!(
+            "canonical adjacency references missing relationship {}",
+            relationship_id.0
+        ))
+    })
+}
+
 fn ordered_relationship_key(
     relationship: &RelRecord,
     direction: AdjacencyDirection,
@@ -5104,6 +6607,23 @@ fn ordered_relationship_key(
         neighbor_id: neighbor,
         relationship_id: relationship.id,
     }
+}
+
+fn grow_retained_relationship_key_allocation(
+    allocation: &mut dyn crate::read_view::GraphReadAllocation,
+    bytes: usize,
+) -> Result<()> {
+    let required = allocation
+        .bytes()
+        .checked_add(bytes)
+        .ok_or_else(|| HawDBError::Execution("relationship key allocation size overflow".into()))?;
+    allocation.grow(bytes)?;
+    if allocation.bytes() < required {
+        return Err(HawDBError::Execution(
+            "relationship key admission returned an insufficient allocation permit".into(),
+        ));
+    }
+    Ok(())
 }
 
 fn grow_relationship_key_allocation(
@@ -5137,6 +6657,68 @@ fn relationship_probe_allocation_bytes(filter: &PropertyFilter) -> usize {
     128usize.saturating_add(count.saturating_mul(std::mem::size_of::<&Value>()))
 }
 
+fn emit_resident_relationship_with_permit<P: GraphReadAllocation>(
+    store: &GraphStore,
+    selection: (NodeId, RelTypeId, AdjacencyDirection),
+    entry: OrderedAdjacencyEntry,
+    required_properties: Option<&BTreeSet<String>>,
+    task_context: Option<&hawdb_core::RuntimeTaskContext>,
+    admit: &mut dyn FnMut(usize) -> Result<Option<P>>,
+    consumer: &mut dyn FnMut(RelRecord) -> Result<GraphScanControl>,
+) -> Result<GraphScanControl> {
+    if let Some(task) = task_context {
+        task.checkpoint().map_err(HawDBError::RuntimeTaskStopped)?;
+        task.charge_work(1)?;
+    }
+    #[cfg(any(test, feature = "test-support"))]
+    record_read(|reads| {
+        if required_properties.is_some() {
+            reads.projected_relationships += 1;
+        } else {
+            reads.full_relationships += 1;
+        }
+    });
+    let Some(relationship) = store.relationships.get(&entry.relationship_id).filter(|_| {
+        !store
+            .relationship_tombstones
+            .contains(&entry.relationship_id)
+    }) else {
+        return Err(HawDBError::StorageIntegrity(format!(
+            "ordered adjacency references missing relationship {}",
+            entry.relationship_id.0,
+        )));
+    };
+    let bytes = match required_properties {
+        Some(required) => {
+            hawdb_core::ids::projected_relationship_allocation_bytes(relationship, required)
+        }
+        None => hawdb_core::ids::relationship_allocation_bytes(relationship),
+    };
+    let Some(permit) = admit(bytes)? else {
+        return Ok(GraphScanControl::Stop);
+    };
+    if permit.bytes() < bytes {
+        return Err(HawDBError::Execution(
+            "relationship admission returned an insufficient allocation permit".into(),
+        ));
+    }
+    let (node_id, rel_type, direction) = selection;
+    let (endpoint, neighbor) = match direction {
+        AdjacencyDirection::Outgoing => (relationship.source, relationship.target),
+        AdjacencyDirection::Incoming => (relationship.target, relationship.source),
+    };
+    if endpoint != node_id || neighbor != entry.neighbor_id || relationship.rel_type != rel_type {
+        return Err(HawDBError::StorageIntegrity(
+            "ordered relationship does not match its adjacency key".into(),
+        ));
+    }
+    let record = match required_properties {
+        Some(required) => hawdb_core::ids::project_relationship_record_ref(relationship, required),
+        None => relationship.clone(),
+    };
+    consumer(record)
+}
+
 fn emit_admitted_relationship(
     store: &GraphStore,
     selection: (NodeId, Option<RelTypeId>, AdjacencyDirection),
@@ -5144,7 +6726,23 @@ fn emit_admitted_relationship(
     admit: &mut ControlledGraphReadAllocator<'_>,
     consumer: &mut impl FnMut(AdmittedRelationshipRecord) -> Result<GraphScanControl>,
 ) -> Result<GraphScanControl> {
-    let read = store.relationship_with_allocation(entry.relationship_id, admit)?;
+    emit_admitted_relationship_selected(store, selection, entry, None, admit, consumer)
+}
+
+fn emit_admitted_relationship_selected(
+    store: &GraphStore,
+    selection: (NodeId, Option<RelTypeId>, AdjacencyDirection),
+    entry: OrderedAdjacencyEntry,
+    required_properties: Option<&BTreeSet<String>>,
+    admit: &mut ControlledGraphReadAllocator<'_>,
+    consumer: &mut impl FnMut(AdmittedRelationshipRecord) -> Result<GraphScanControl>,
+) -> Result<GraphScanControl> {
+    let read = match required_properties {
+        Some(required) => {
+            store.projected_relationship_with_allocation(entry.relationship_id, required, admit)?
+        }
+        None => store.relationship_with_allocation(entry.relationship_id, admit)?,
+    };
     emit_admitted_relationship_read(selection, entry, read, consumer)
 }
 
@@ -5611,6 +7209,857 @@ fn relationship_matches_endpoint(
     match direction {
         AdjacencyDirection::Outgoing => relationship.source == node_id,
         AdjacencyDirection::Incoming => relationship.target == node_id,
+    }
+}
+
+#[cfg(test)]
+mod visit_projected_properties_tests {
+    use super::*;
+    use std::cell::Cell;
+
+    #[test]
+    fn streams_selected_properties_and_enforces_labels_tombstones_and_admission() {
+        let mut store = GraphStore::in_memory();
+        let mut catalog = crate::schema::Catalog::default();
+        let id = store
+            .create_node(
+                &mut catalog,
+                "Person",
+                BTreeMap::from([
+                    ("name".to_string(), Value::String("Ada".to_string())),
+                    ("city".to_string(), Value::String("London".to_string())),
+                    ("unused".to_string(), Value::Int(99)),
+                ]),
+            )
+            .unwrap();
+        let label = catalog.label_id("Person").unwrap();
+        let other = LabelId(label.0 + 1);
+        let needed = BTreeSet::from(["name".to_string(), "city".to_string()]);
+
+        // Direct resident hit streams only requested keys and calls admit first.
+        let mut collected = BTreeMap::new();
+        let admitted = Cell::new(0usize);
+        let found = store
+            .visit_projected_node_properties_admitted(
+                id,
+                Some(&[label]),
+                &needed,
+                &mut |bytes| {
+                    admitted.set(bytes);
+                    Ok(())
+                },
+                &mut |k, v| {
+                    collected.insert(k, v);
+                },
+            )
+            .unwrap();
+        assert_eq!(found, Some(()));
+        assert!(admitted.get() > 0);
+        assert_eq!(
+            collected,
+            BTreeMap::from([
+                ("name".to_string(), Value::String("Ada".to_string())),
+                ("city".to_string(), Value::String("London".to_string())),
+            ])
+        );
+
+        // Label mismatch returns Ok(None) without invoking admit or consumer.
+        let called = Cell::new(false);
+        let filtered = store
+            .visit_projected_node_properties_admitted(
+                id,
+                Some(&[other]),
+                &needed,
+                &mut |_| {
+                    called.set(true);
+                    Ok(())
+                },
+                &mut |_, _| {
+                    called.set(true);
+                },
+            )
+            .unwrap();
+        assert_eq!(filtered, None);
+        assert!(!called.get());
+
+        // Admission denial returns Err before invoking consumer.
+        let consumer_called = Cell::new(false);
+        let denied = store.visit_projected_node_properties_admitted(
+            id,
+            None,
+            &needed,
+            &mut |_| Err(HawDBError::Execution("denied".into())),
+            &mut |_, _| {
+                consumer_called.set(true);
+            },
+        );
+        assert!(denied.is_err());
+        assert!(!consumer_called.get());
+
+        // Deleted/tombstoned node returns Ok(None) without invoking admit or consumer.
+        store
+            .delete_nodes(&mut catalog, "Person", None, true)
+            .unwrap();
+        let called = Cell::new(false);
+        let missing = store
+            .visit_projected_node_properties_admitted(
+                id,
+                None,
+                &needed,
+                &mut |_| {
+                    called.set(true);
+                    Ok(())
+                },
+                &mut |_, _| {
+                    called.set(true);
+                },
+            )
+            .unwrap();
+        assert_eq!(missing, None);
+        assert!(!called.get());
+    }
+
+    #[test]
+    fn node_with_lease_keeps_permit_live_through_callback_and_enforces_filters() {
+        use std::cell::Cell;
+
+        struct ProbePermit {
+            bytes: usize,
+            live: std::rc::Rc<Cell<bool>>,
+        }
+        impl GraphReadAllocation for ProbePermit {
+            fn bytes(&self) -> usize {
+                self.bytes
+            }
+            fn grow(&mut self, bytes: usize) -> Result<()> {
+                self.bytes = self.bytes.saturating_add(bytes);
+                Ok(())
+            }
+        }
+        impl Drop for ProbePermit {
+            fn drop(&mut self) {
+                self.live.set(false);
+            }
+        }
+
+        let mut catalog = Catalog::default();
+        let mut store = GraphStore::in_memory();
+        let id = store
+            .create_node(
+                &mut catalog,
+                "Person",
+                BTreeMap::from([("name".to_string(), Value::String("alice".into()))]),
+            )
+            .unwrap();
+        let label = catalog.label_id("Person").unwrap();
+        let other_label = LabelId(label.0 + 1);
+
+        let live = std::rc::Rc::new(Cell::new(false));
+        let mut seen = None;
+        let ok = store
+            .node_with_lease(
+                id,
+                Some(&[label]),
+                None,
+                &mut |bytes| {
+                    live.set(true);
+                    Ok(Some(ProbePermit {
+                        bytes,
+                        live: std::rc::Rc::clone(&live),
+                    }))
+                },
+                &mut |node, permit| {
+                    assert!(live.get(), "permit must stay live through on_node");
+                    assert!(permit.bytes() > 0);
+                    seen = Some(node);
+                },
+            )
+            .unwrap();
+        assert!(ok);
+        assert_eq!(seen.as_ref().map(|n| n.id), Some(id));
+        assert!(!live.get(), "permit must drop when on_node finishes");
+
+        // Moving the permit out of on_node keeps it live until the caller drops it.
+        let mut transferred = None;
+        let ok = store
+            .node_with_lease(
+                id,
+                Some(&[label]),
+                None,
+                &mut |bytes| {
+                    live.set(true);
+                    Ok(Some(ProbePermit {
+                        bytes,
+                        live: std::rc::Rc::clone(&live),
+                    }))
+                },
+                &mut |node, permit| {
+                    assert!(live.get());
+                    transferred = Some((node, permit));
+                },
+            )
+            .unwrap();
+        assert!(ok);
+        assert!(live.get(), "transferred permit must stay live after return");
+        drop(transferred);
+        assert!(!live.get());
+
+        // Label mismatch skips admit and callback.
+        let called = Cell::new(false);
+        let ok = store
+            .node_with_lease(
+                id,
+                Some(&[other_label]),
+                None,
+                &mut |_| {
+                    called.set(true);
+                    Ok(None::<ProbePermit>)
+                },
+                &mut |_, _| called.set(true),
+            )
+            .unwrap();
+        assert!(ok);
+        assert!(!called.get());
+
+        // Returning Ok(None) stops without invoking callback.
+        let ok = store
+            .node_with_lease(
+                id,
+                None,
+                None,
+                &mut |_| Ok(None::<ProbePermit>),
+                &mut |_, _| called.set(true),
+            )
+            .unwrap();
+        assert!(!ok);
+        assert!(!called.get());
+
+        // Budget denial propagates Err without invoking callback.
+        let err = store.node_with_lease(
+            id,
+            None,
+            None,
+            &mut |_| Err::<Option<ProbePermit>, _>(HawDBError::Execution("denied".into())),
+            &mut |_, _| called.set(true),
+        );
+        assert!(err.is_err());
+        assert!(!called.get());
+        assert!(!live.get());
+
+        // Deleted/tombstoned node skips admit and callback.
+        store
+            .delete_nodes(&mut catalog, "Person", None, true)
+            .unwrap();
+        let ok = store
+            .node_with_lease(
+                id,
+                None,
+                None,
+                &mut |_| {
+                    called.set(true);
+                    Ok(None::<ProbePermit>)
+                },
+                &mut |_, _| called.set(true),
+            )
+            .unwrap();
+        assert!(ok);
+        assert!(!called.get());
+    }
+
+    #[test]
+    fn visit_ordered_projected_relationships_filtered_holds_permit_and_skips_rejected() {
+        use std::cell::Cell;
+
+        struct ProbePermit {
+            bytes: usize,
+            live: std::rc::Rc<Cell<usize>>,
+        }
+        impl GraphReadAllocation for ProbePermit {
+            fn bytes(&self) -> usize {
+                self.bytes
+            }
+            fn grow(&mut self, bytes: usize) -> Result<()> {
+                self.bytes = self.bytes.saturating_add(bytes);
+                Ok(())
+            }
+        }
+        impl Drop for ProbePermit {
+            fn drop(&mut self) {
+                self.live.set(self.live.get().saturating_sub(1));
+            }
+        }
+
+        let mut catalog = Catalog::default();
+        let mut store = GraphStore::in_memory();
+        let a = store
+            .create_node(&mut catalog, "Person", BTreeMap::new())
+            .unwrap();
+        let b = store
+            .create_node(&mut catalog, "Person", BTreeMap::new())
+            .unwrap();
+        let c = store
+            .create_node(&mut catalog, "Person", BTreeMap::new())
+            .unwrap();
+        store
+            .create_relationship(
+                &mut catalog,
+                a,
+                b,
+                "WORK_AT",
+                BTreeMap::from([
+                    ("year".to_string(), Value::Int(2015)),
+                    ("extra".to_string(), Value::String("drop-me".into())),
+                ]),
+            )
+            .unwrap();
+        store
+            .create_relationship(
+                &mut catalog,
+                a,
+                c,
+                "WORK_AT",
+                BTreeMap::from([
+                    ("year".to_string(), Value::Int(2024)),
+                    ("extra".to_string(), Value::String("drop-me".into())),
+                ]),
+            )
+            .unwrap();
+        let rel_type = catalog.rel_type_id("WORK_AT").unwrap();
+        let required = BTreeSet::from(["year".to_string()]);
+        let live = std::rc::Rc::new(Cell::new(0usize));
+        let filter_calls = Cell::new(0usize);
+        let mut seen = Vec::new();
+        let control = store
+            .visit_ordered_projected_relationships_filtered_with_permit(
+                OrderedProjectedRelationshipRead {
+                    selection: (a, Some(rel_type), AdjacencyDirection::Outgoing),
+                    required_properties: &required,
+                    memory_budget_bytes: 64 * 1024,
+                },
+                None,
+                &mut |bytes| {
+                    live.set(live.get() + 1);
+                    Ok(Some(ProbePermit {
+                        bytes,
+                        live: std::rc::Rc::clone(&live),
+                    }))
+                },
+                &mut |rel| {
+                    assert_eq!(live.get(), 1, "permit must stay live during filter");
+                    filter_calls.set(filter_calls.get() + 1);
+                    Ok(matches!(rel.properties.get("year"), Some(Value::Int(y)) if *y >= 2022))
+                },
+                &mut |rel| {
+                    assert_eq!(live.get(), 1, "permit must stay live during consumer");
+                    assert!(!rel.properties.contains_key("extra"));
+                    seen.push((rel.target, rel.properties.get("year").cloned()));
+                    Ok(GraphScanControl::Continue)
+                },
+            )
+            .unwrap();
+        assert_eq!(control, GraphScanControl::Continue);
+        assert_eq!(filter_calls.get(), 2);
+        assert_eq!(seen, vec![(c, Some(Value::Int(2024)))]);
+        assert_eq!(live.get(), 0);
+
+        // Pre-cancelled RuntimeTaskContext fails cleanly before admitting permits.
+        let token = hawdb_core::RuntimeCancellationToken::new();
+        token.cancel();
+        let stopped = hawdb_core::RuntimeTaskContext::new(token, None);
+        let err = store.visit_ordered_projected_relationships_filtered_with_permit(
+            OrderedProjectedRelationshipRead {
+                selection: (a, Some(rel_type), AdjacencyDirection::Outgoing),
+                required_properties: &required,
+                memory_budget_bytes: 64 * 1024,
+            },
+            Some(&stopped),
+            &mut |bytes| {
+                live.set(live.get() + 1);
+                Ok(Some(ProbePermit {
+                    bytes,
+                    live: std::rc::Rc::clone(&live),
+                }))
+            },
+            &mut |_| Ok(true),
+            &mut |_| Ok(GraphScanControl::Continue),
+        );
+        assert!(matches!(err, Err(HawDBError::RuntimeTaskStopped(_))));
+        assert_eq!(live.get(), 0);
+    }
+
+    #[test]
+    fn visit_one_hop_relationships_with_permit_covers_all_resident_paths_and_limits() {
+        use std::cell::Cell;
+
+        struct ProbePermit {
+            bytes: usize,
+            live: std::rc::Rc<Cell<usize>>,
+        }
+        impl GraphReadAllocation for ProbePermit {
+            fn bytes(&self) -> usize {
+                self.bytes
+            }
+            fn grow(&mut self, bytes: usize) -> Result<()> {
+                self.bytes = self.bytes.saturating_add(bytes);
+                Ok(())
+            }
+        }
+        impl Drop for ProbePermit {
+            fn drop(&mut self) {
+                self.live.set(self.live.get().saturating_sub(1));
+            }
+        }
+
+        let mut catalog = Catalog::default();
+        let mut store = GraphStore::in_memory();
+        let a = store
+            .create_node(&mut catalog, "Person", BTreeMap::new())
+            .unwrap();
+        let b = store
+            .create_node(&mut catalog, "Person", BTreeMap::new())
+            .unwrap();
+        let c = store
+            .create_node(&mut catalog, "Person", BTreeMap::new())
+            .unwrap();
+        let d = store
+            .create_node(&mut catalog, "Person", BTreeMap::new())
+            .unwrap();
+        let s2 = store
+            .create_node(&mut catalog, "Person", BTreeMap::new())
+            .unwrap();
+        store
+            .create_relationship(
+                &mut catalog,
+                s2,
+                b,
+                "KNOWS",
+                BTreeMap::from([
+                    ("w".to_string(), Value::Int(15)),
+                    ("tag".to_string(), Value::String("common".into())),
+                    ("extra".to_string(), Value::String("keep-or-drop".into())),
+                ]),
+            )
+            .unwrap();
+        store
+            .create_relationship(
+                &mut catalog,
+                s2,
+                c,
+                "KNOWS",
+                BTreeMap::from([
+                    ("w".to_string(), Value::Int(25)),
+                    ("tag".to_string(), Value::String("common".into())),
+                    ("extra".to_string(), Value::String("keep-or-drop".into())),
+                ]),
+            )
+            .unwrap();
+        store
+            .create_relationship(
+                &mut catalog,
+                a,
+                b,
+                "KNOWS",
+                BTreeMap::from([
+                    ("w".to_string(), Value::Int(3)),
+                    ("tag".to_string(), Value::String("rare".into())),
+                    ("extra".to_string(), Value::String("keep-or-drop".into())),
+                ]),
+            )
+            .unwrap();
+        store
+            .create_relationship(
+                &mut catalog,
+                a,
+                c,
+                "KNOWS",
+                BTreeMap::from([
+                    ("w".to_string(), Value::Int(10)),
+                    ("tag".to_string(), Value::String("common".into())),
+                    ("extra".to_string(), Value::String("keep-or-drop".into())),
+                ]),
+            )
+            .unwrap();
+        store
+            .create_relationship(
+                &mut catalog,
+                a,
+                d,
+                "KNOWS",
+                BTreeMap::from([
+                    ("w".to_string(), Value::Int(20)),
+                    ("tag".to_string(), Value::String("common".into())),
+                    ("extra".to_string(), Value::String("keep-or-drop".into())),
+                ]),
+            )
+            .unwrap();
+        let rel_type = catalog.rel_type_id("KNOWS").unwrap();
+        let required = BTreeSet::from(["w".to_string()]);
+        let live = std::rc::Rc::new(Cell::new(0usize));
+        let retained_live = std::rc::Rc::new(Cell::new(0usize));
+        let mut admit = |bytes| {
+            live.set(live.get() + 1);
+            Ok(Some(ProbePermit {
+                bytes,
+                live: std::rc::Rc::clone(&live),
+            }))
+        };
+        let mut admit_retained = |bytes| {
+            retained_live.set(retained_live.get() + 1);
+            Ok(Some(ProbePermit {
+                bytes,
+                live: std::rc::Rc::clone(&retained_live),
+            }))
+        };
+
+        // 1. Unfiltered, full relationship resident fast path.
+        let mut full = Vec::new();
+        let ctrl = store
+            .visit_ordered_adjacent_relationships_with_permit(
+                (a, Some(rel_type), AdjacencyDirection::Outgoing),
+                64 * 1024,
+                None,
+                &mut admit,
+                &mut |rel| {
+                    assert_eq!(live.get(), 1);
+                    assert!(rel.properties.contains_key("extra"));
+                    full.push(rel.target);
+                    Ok(GraphScanControl::Continue)
+                },
+            )
+            .unwrap();
+        assert_eq!(ctrl, GraphScanControl::Continue);
+        assert_eq!(full, vec![b, c, d]);
+        assert_eq!(live.get(), 0);
+
+        // 2. Filtered + projected, index-pruned path (returns ScanPruningReport).
+        let eq_rare = PropertyFilter::Eq {
+            property: "tag".into(),
+            value: Value::String("rare".into()),
+        };
+        let mut pruned_seen = Vec::new();
+        let (ctrl, report) = store
+            .visit_filtered_ordered_relationships_with_permit(
+                FilteredOrderedRelationshipRead {
+                    selection: (a, Some(rel_type), AdjacencyDirection::Outgoing),
+                    filter: &eq_rare,
+                    required_properties: Some(&required),
+                    memory_budget_bytes: 64 * 1024,
+                },
+                None,
+                &mut admit,
+                &mut admit_retained,
+                &mut |rel| {
+                    // Both candidate._descriptor and the per-relationship permit stay live.
+                    assert_eq!(live.get(), 2);
+                    // Both candidate.ids and the sorted adjacency keys permit stay live.
+                    assert_eq!(retained_live.get(), 2);
+                    assert!(!rel.properties.contains_key("extra"));
+                    pruned_seen.push(rel.target);
+                    Ok(GraphScanControl::Continue)
+                },
+            )
+            .unwrap();
+        assert_eq!(ctrl, GraphScanControl::Continue);
+        assert_eq!(pruned_seen, vec![b]);
+        assert!(report.is_some_and(|r| r.pruned && r.output_count == 1));
+        assert_eq!(live.get(), 0);
+        assert_eq!(retained_live.get(), 0);
+
+        // 3. Filtered + projected fallback (range exceeds adjacency_entries cap).
+        let range = PropertyFilter::Range {
+            property: "w".into(),
+            lower: Some((Value::Int(5), false)),
+            upper: None,
+        };
+        let mut fallback_proj = Vec::new();
+        let (ctrl, report) = store
+            .visit_filtered_ordered_relationships_with_permit(
+                FilteredOrderedRelationshipRead {
+                    selection: (a, Some(rel_type), AdjacencyDirection::Outgoing),
+                    filter: &range,
+                    required_properties: Some(&required),
+                    memory_budget_bytes: 64 * 1024,
+                },
+                None,
+                &mut admit,
+                &mut admit_retained,
+                &mut |rel| {
+                    assert_eq!(live.get(), 1);
+                    assert!(!rel.properties.contains_key("extra"));
+                    fallback_proj.push(rel.target);
+                    Ok(GraphScanControl::Stop)
+                },
+            )
+            .unwrap();
+        assert_eq!(ctrl, GraphScanControl::Stop);
+        assert!(report.is_none());
+        assert_eq!(fallback_proj, vec![c]);
+        assert_eq!(live.get(), 0);
+        assert_eq!(retained_live.get(), 0);
+
+        // 4. Filtered + unprojected fallback keeps all properties.
+        let mut fallback_full = Vec::new();
+        let (ctrl, report) = store
+            .visit_filtered_ordered_relationships_with_permit(
+                FilteredOrderedRelationshipRead {
+                    selection: (a, Some(rel_type), AdjacencyDirection::Outgoing),
+                    filter: &range,
+                    required_properties: None,
+                    memory_budget_bytes: 64 * 1024,
+                },
+                None,
+                &mut admit,
+                &mut admit_retained,
+                &mut |rel| {
+                    assert_eq!(live.get(), 1);
+                    assert!(rel.properties.contains_key("extra"));
+                    fallback_full.push(rel.target);
+                    Ok(GraphScanControl::Continue)
+                },
+            )
+            .unwrap();
+        assert_eq!(ctrl, GraphScanControl::Continue);
+        assert!(report.is_none());
+        assert_eq!(fallback_full, vec![c, d]);
+        assert_eq!(live.get(), 0);
+        assert_eq!(retained_live.get(), 0);
+
+        // 5. Pre-cancelled RuntimeTaskContext fails closed on both methods.
+        let token = hawdb_core::RuntimeCancellationToken::new();
+        token.cancel();
+        let stopped = hawdb_core::RuntimeTaskContext::new(token, None);
+        assert!(matches!(
+            store.visit_ordered_adjacent_relationships_with_permit(
+                (a, Some(rel_type), AdjacencyDirection::Outgoing),
+                64 * 1024,
+                Some(&stopped),
+                &mut admit,
+                &mut |_| Ok(GraphScanControl::Continue),
+            ),
+            Err(HawDBError::RuntimeTaskStopped(_))
+        ));
+        assert!(matches!(
+            store.visit_filtered_ordered_relationships_with_permit(
+                FilteredOrderedRelationshipRead {
+                    selection: (a, Some(rel_type), AdjacencyDirection::Outgoing),
+                    filter: &eq_rare,
+                    required_properties: Some(&required),
+                    memory_budget_bytes: 64 * 1024,
+                },
+                Some(&stopped),
+                &mut admit,
+                &mut admit_retained,
+                &mut |_| Ok(GraphScanControl::Continue),
+            ),
+            Err(HawDBError::RuntimeTaskStopped(_))
+        ));
+        assert_eq!(live.get(), 0);
+        assert_eq!(retained_live.get(), 0);
+    }
+
+    #[test]
+    fn visit_filtered_ordered_relationships_projected_projects_only_required_and_checks_permits() {
+        struct Permit {
+            bytes: usize,
+            live: std::rc::Rc<Cell<usize>>,
+        }
+        impl GraphReadAllocation for Permit {
+            fn bytes(&self) -> usize {
+                self.bytes
+            }
+            fn grow(&mut self, additional_bytes: usize) -> Result<()> {
+                self.bytes = self.bytes.saturating_add(additional_bytes);
+                Ok(())
+            }
+        }
+        impl Drop for Permit {
+            fn drop(&mut self) {
+                self.live.set(self.live.get().saturating_sub(1));
+            }
+        }
+
+        let mut catalog = Catalog::default();
+        let mut store = GraphStore::in_memory();
+        let a = store
+            .create_node(&mut catalog, "Person", BTreeMap::new())
+            .unwrap();
+        let b = store
+            .create_node(&mut catalog, "Person", BTreeMap::new())
+            .unwrap();
+        let c = store
+            .create_node(&mut catalog, "Person", BTreeMap::new())
+            .unwrap();
+        store
+            .create_relationship(
+                &mut catalog,
+                a,
+                b,
+                "KNOWS",
+                BTreeMap::from([
+                    ("w".to_string(), Value::Int(2)),
+                    ("tag".to_string(), Value::String("old".into())),
+                    ("extra".to_string(), Value::String("drop-me".into())),
+                ]),
+            )
+            .unwrap();
+        store
+            .create_relationship(
+                &mut catalog,
+                a,
+                c,
+                "KNOWS",
+                BTreeMap::from([
+                    ("w".to_string(), Value::Int(8)),
+                    ("tag".to_string(), Value::String("keep".into())),
+                    ("extra".to_string(), Value::String("drop-me".into())),
+                ]),
+            )
+            .unwrap();
+        let rel_type = catalog.rel_type_id("KNOWS").unwrap();
+        let selection = (a, Some(rel_type), AdjacencyDirection::Outgoing);
+        let filter = PropertyFilter::Eq {
+            property: "w".into(),
+            value: Value::Int(8),
+        };
+        let live = std::rc::Rc::new(Cell::new(0usize));
+
+        // 1. Empty projection still evaluates filter on non-projected "w" and emits zero properties.
+        let empty = BTreeSet::new();
+        let mut seen_empty = Vec::new();
+        let mut max_empty_bytes = 0usize;
+        let mut admit = |bytes: usize| -> Result<Option<Box<dyn GraphReadAllocation>>> {
+            max_empty_bytes = max_empty_bytes.max(bytes);
+            live.set(live.get() + 1);
+            Ok(Some(Box::new(Permit {
+                bytes,
+                live: std::rc::Rc::clone(&live),
+            })))
+        };
+        let mut alloc = ControlledGraphReadAllocator::new(&mut admit, None);
+        let (control, _report) = store
+            .visit_filtered_ordered_relationships_projected_with_allocation(
+                selection,
+                &filter,
+                &empty,
+                64 * 1024,
+                &mut alloc,
+                |admitted| {
+                    let (rel, _permit) = admitted.into_parts();
+                    assert!(
+                        live.get() >= 1,
+                        "admitted permit must stay live during consumer"
+                    );
+                    assert!(rel.properties.is_empty());
+                    seen_empty.push(rel.target);
+                    Ok(GraphScanControl::Continue)
+                },
+            )
+            .unwrap();
+        assert_eq!(control, GraphScanControl::Continue);
+        assert_eq!(seen_empty, vec![c]);
+        assert_eq!(live.get(), 0);
+
+        // 2. Partial projection retains only requested property; full unprojected path retains all.
+        let partial = BTreeSet::from(["tag".to_string()]);
+        let mut seen_partial = Vec::new();
+        let mut max_partial_bytes = 0usize;
+        let mut admit = |bytes: usize| -> Result<Option<Box<dyn GraphReadAllocation>>> {
+            max_partial_bytes = max_partial_bytes.max(bytes);
+            live.set(live.get() + 1);
+            Ok(Some(Box::new(Permit {
+                bytes,
+                live: std::rc::Rc::clone(&live),
+            })))
+        };
+        let mut alloc = ControlledGraphReadAllocator::new(&mut admit, None);
+        let (control, _) = store
+            .visit_filtered_ordered_relationships_projected_with_allocation(
+                selection,
+                &filter,
+                &partial,
+                64 * 1024,
+                &mut alloc,
+                |admitted| {
+                    let (rel, _permit) = admitted.into_parts();
+                    assert_eq!(rel.properties.len(), 1);
+                    assert_eq!(
+                        rel.properties.get("tag"),
+                        Some(&Value::String("keep".into()))
+                    );
+                    seen_partial.push(rel.target);
+                    Ok(GraphScanControl::Continue)
+                },
+            )
+            .unwrap();
+        assert_eq!(control, GraphScanControl::Continue);
+        assert_eq!(seen_partial, vec![c]);
+        assert!(max_empty_bytes <= max_partial_bytes);
+
+        let mut max_full_bytes = 0usize;
+        let mut full_props = 0usize;
+        let mut admit = |bytes: usize| -> Result<Option<Box<dyn GraphReadAllocation>>> {
+            max_full_bytes = max_full_bytes.max(bytes);
+            Ok(Some(Box::new(Permit {
+                bytes,
+                live: std::rc::Rc::clone(&live),
+            })))
+        };
+        let mut alloc = ControlledGraphReadAllocator::new(&mut admit, None);
+        let (control, _) = store
+            .visit_filtered_ordered_relationships_with_allocation(
+                selection,
+                &filter,
+                64 * 1024,
+                &mut alloc,
+                |admitted| {
+                    let (rel, _permit) = admitted.into_parts();
+                    full_props = rel.properties.len();
+                    Ok(GraphScanControl::Continue)
+                },
+            )
+            .unwrap();
+        assert_eq!(control, GraphScanControl::Continue);
+        assert_eq!(full_props, 3);
+        assert!(max_partial_bytes < max_full_bytes);
+
+        // 3. Denied admission stops cleanly without leaking live permits.
+        let mut deny = |_bytes: usize| -> Result<Option<Box<dyn GraphReadAllocation>>> { Ok(None) };
+        let mut alloc = ControlledGraphReadAllocator::new(&mut deny, None);
+        let (control, _) = store
+            .visit_filtered_ordered_relationships_projected_with_allocation(
+                selection,
+                &filter,
+                &partial,
+                64 * 1024,
+                &mut alloc,
+                |_| panic!("consumer must not run when admission denies"),
+            )
+            .unwrap();
+        assert_eq!(control, GraphScanControl::Stop);
+        assert_eq!(live.get(), 0);
+
+        // 4. Pre-cancelled RuntimeTaskContext fails before consumer runs.
+        let token = hawdb_core::RuntimeCancellationToken::new();
+        token.cancel();
+        let stopped = hawdb_core::RuntimeTaskContext::new(token, None);
+        let mut admit = |bytes: usize| -> Result<Option<Box<dyn GraphReadAllocation>>> {
+            live.set(live.get() + 1);
+            Ok(Some(Box::new(Permit {
+                bytes,
+                live: std::rc::Rc::clone(&live),
+            })))
+        };
+        let mut alloc = ControlledGraphReadAllocator::new(&mut admit, Some(&stopped));
+        let err = store.visit_filtered_ordered_relationships_projected_with_allocation(
+            selection,
+            &filter,
+            &partial,
+            64 * 1024,
+            &mut alloc,
+            |_| panic!("consumer must not run when cancelled"),
+        );
+        assert!(matches!(err, Err(HawDBError::RuntimeTaskStopped(_))));
+        assert_eq!(live.get(), 0);
     }
 }
 

@@ -102,6 +102,7 @@ fn assert_run_closure(root: &Path) {
         .iter()
         .map(|run| run.file.clone())
         .collect();
+    let retained = previous_selector_runs(root);
     let current = reader.manifest.generation;
     let files = mutation_run_files(root);
     for name in &referenced {
@@ -109,9 +110,27 @@ fn assert_run_closure(root: &Path) {
     }
     let leaked: Vec<_> = files
         .iter()
-        .filter(|(generation, name)| *generation + 1 < current && !referenced.contains(name))
+        .filter(|(generation, name)| {
+            *generation + 1 < current && !referenced.contains(name) && !retained.contains(name)
+        })
         .collect();
     assert!(leaked.is_empty(), "generation {current}: leaked {leaked:?}");
+}
+
+/// Mutation runs of the previous selector, whose closure is retained for
+/// open-time fallback.
+fn previous_selector_runs(root: &Path) -> std::collections::BTreeSet<String> {
+    fs::read(root.join(crate::out_of_core::PREVIOUS_MANIFEST_FILE))
+        .ok()
+        .and_then(|bytes| crate::out_of_core::SearchOutOfCoreManifestBody::decode(&bytes).ok())
+        .map(|previous| {
+            previous
+                .mutation_runs
+                .into_iter()
+                .map(|run| run.file)
+                .collect()
+        })
+        .unwrap_or_default()
 }
 
 fn mutation_run_files(root: &Path) -> Vec<(u64, String)> {
@@ -188,6 +207,7 @@ fn unreferenced_mutation_runs_are_reclaimed_and_referenced_runs_survive_a_crash(
             .iter()
             .map(|run| run.file.clone())
             .collect();
+        let retained = previous_selector_runs(root);
         let current = reader.manifest.generation;
         let files = mutation_run_files(root);
         for name in &referenced {
@@ -195,7 +215,9 @@ fn unreferenced_mutation_runs_are_reclaimed_and_referenced_runs_survive_a_crash(
         }
         let leaked: Vec<_> = files
             .iter()
-            .filter(|(generation, name)| *generation + 1 < current && !referenced.contains(name))
+            .filter(|(generation, name)| {
+                *generation + 1 < current && !referenced.contains(name) && !retained.contains(name)
+            })
             .collect();
         assert!(leaked.is_empty(), "generation {current}: leaked {leaked:?}");
     };

@@ -95,6 +95,87 @@ fn write_frame_inner(
     Ok(())
 }
 
+pub(super) fn canonical_digest_embedding<'a>(
+    embedding: Option<&'a [f32]>,
+    quantization: super::super::SearchVectorQuantizationMode,
+    scratch: &'a mut Vec<f32>,
+) -> Option<&'a [f32]> {
+    match quantization {
+        super::super::SearchVectorQuantizationMode::Float32 => embedding,
+        super::super::SearchVectorQuantizationMode::Float16DiskAnnRaBitQ => {
+            #[cfg(feature = "vector-search")]
+            {
+                let src = embedding?;
+                scratch.clear();
+                scratch.reserve(src.len());
+                for &v in src {
+                    scratch.push(hawdb_vector_projection::f16::f16_bits_to_f32(
+                        hawdb_vector_projection::f16::f32_to_f16_bits(v),
+                    ));
+                }
+                Some(scratch.as_slice())
+            }
+            #[cfg(not(feature = "vector-search"))]
+            {
+                let _ = scratch;
+                embedding
+            }
+        }
+        super::super::SearchVectorQuantizationMode::RaBitQ4BitOnly => None,
+    }
+}
+
+#[cfg(test)]
+pub(super) fn write_binary_frame_with_context(
+    output: &mut impl Write,
+    header: crate::document_encoding::Header<'_>,
+    content: &str,
+    documents_digest: &mut DocumentsDigest,
+    memory: &BuildMemory,
+    task: &RuntimeTaskContext,
+) -> Result<()> {
+    write_binary_frame_with_quantization(
+        output,
+        header,
+        content,
+        super::super::SearchVectorQuantizationMode::Float32,
+        documents_digest,
+        memory,
+        task,
+    )
+}
+
+pub(super) fn write_binary_frame_with_quantization(
+    output: &mut impl Write,
+    header: crate::document_encoding::Header<'_>,
+    content: &str,
+    quantization: super::super::SearchVectorQuantizationMode,
+    documents_digest: &mut DocumentsDigest,
+    memory: &BuildMemory,
+    task: &RuntimeTaskContext,
+) -> Result<()> {
+    let _scratch = memory
+        .spool
+        .reserve(crate::document_encoding::HEX_BUFFER_BYTES)?;
+    let mut emb_scratch = Vec::new();
+    let digest_header = crate::document_encoding::Header {
+        embedding: canonical_digest_embedding(header.embedding, quantization, &mut emb_scratch),
+        ..header
+    };
+    let (digest_bytes, digest_checksum) =
+        DocumentEncoding::digest_parts(digest_header, content, Some(task))?;
+    crate::document_encoding::streamed::write_binary_slice_frame(
+        output,
+        header,
+        content,
+        digest_bytes,
+        digest_checksum,
+        Some(task),
+    )?;
+    documents_digest.add_record(digest_checksum, digest_bytes);
+    Ok(())
+}
+
 #[cfg(test)]
 mod write_tests;
 
@@ -260,9 +341,11 @@ impl SpoolSource<'_> {
 mod stage;
 #[cfg(test)]
 pub(super) use stage::evidence::fail_unlink;
-pub use stage::SearchStagingCleanupReport;
 pub(in crate::out_of_core) use stage::StageDirectory;
-pub(in crate::out_of_core) use stage::{retry_staging_cleanup, retry_staging_cleanup_with_context};
+pub(in crate::out_of_core) use stage::{
+    retry_staging_cleanup, retry_staging_cleanup_detailed, retry_staging_cleanup_with_context,
+};
+pub use stage::{SearchStagingCleanupDetails, SearchStagingCleanupReport};
 
 #[cfg(test)]
 pub(crate) use crate::build_control::read_observation as read_evidence;

@@ -8,11 +8,25 @@ fn allocation_fixture(
     count: usize,
     id_suffix: &str,
 ) -> (Arc<LexicalProjectionReader>, Vec<SearchDocument>) {
+    allocation_fixture_with_target(
+        root,
+        count,
+        id_suffix,
+        NonZeroU64::new(1024 * 1024).unwrap(),
+    )
+}
+
+fn allocation_fixture_with_target(
+    root: &OwnedDirectory,
+    count: usize,
+    id_suffix: &str,
+    target_block_bytes: NonZeroU64,
+) -> (Arc<LexicalProjectionReader>, Vec<SearchDocument>) {
     let documents = (0..count)
         .map(|index| document(&format!("document-{index:08}{id_suffix}"), "", "needle"))
         .collect::<Vec<_>>();
     let reader = LexicalProjectionWriter::new(LexicalProjectionConfig {
-        target_block_bytes: NonZeroU64::new(1024 * 1024).unwrap(),
+        target_block_bytes,
         max_block_bytes: NonZeroU64::new(2 * 1024 * 1024).unwrap(),
         ..Default::default()
     })
@@ -32,10 +46,24 @@ fn allocation_fixture(
 #[test]
 fn lexical_query_posting_allocations_grow_with_buffers_not_entries() {
     let _serial = crate::test_allocation::serial();
-    for count in [8, 128, 4096] {
+    for (count, target_block_bytes) in [
+        (8, 1024 * 1024),
+        (128, 1024 * 1024),
+        (4096, 1024 * 1024),
+        // Force multiple multi-frame blocks to verify buffer reuse across transitions.
+        (4096, 16 * 1024),
+    ] {
         let root = OwnedDirectory::new("posting-allocations");
-        let (reader, _) = allocation_fixture(&root, count, "");
+        let (reader, _) = allocation_fixture_with_target(
+            &root,
+            count,
+            "",
+            NonZeroU64::new(target_block_bytes).unwrap(),
+        );
         let blocks = reader.posting_blocks("needle").count();
+        if target_block_bytes == 16 * 1024 {
+            assert!(blocks > 1, "expected multiple posting blocks, got {blocks}");
+        }
         let encoded = RefCell::new(PostingReadBuffer::default());
         let mut stream = TermPostingStream::new(&reader, "needle", &encoded);
         let (visited, allocations) = count_allocations(|| {
@@ -49,9 +77,10 @@ fn lexical_query_posting_allocations_grow_with_buffers_not_entries() {
         });
         assert_eq!(visited, count);
         eprintln!("posting entries={count}, blocks={blocks}, allocations={allocations}");
-        // These equal-sized blocks reuse one encoded and one decoded buffer.
+        // Multi-frame decoding allocates at most three buffers once: encoded
+        // block storage, decoded postings Vec, and intra-block FrameSpan Vec.
         assert!(
-            allocations <= 2,
+            allocations <= 3,
             "posting buffers must survive block transitions"
         );
     }

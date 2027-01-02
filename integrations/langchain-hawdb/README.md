@@ -17,8 +17,10 @@ It needs Python 3.11 or later, `hawdb` 0.28.0 or later and a
 `GraphDocument` live in `langchain-community`, which warns on import that it is
 being sunset.
 
-HawDB's on-disk format carries no compatibility promise until HawDB declares
-one, so a database may need to be recreated after an upgrade.
+Starting with v0.56.0, HawDB guarantees backward compatibility for supported
+public APIs, bindings, query behavior and stored data. New releases must read
+existing databases directly or provide a lossless migration. See the
+[compatibility policy](https://github.com/nowledge-co/hawdb/blob/main/docs/COMPATIBILITY.md).
 
 ## Usage
 

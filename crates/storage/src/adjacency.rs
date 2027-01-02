@@ -23,11 +23,7 @@ pub const ADJACENCY_MINI_DELTA_MAX_ENTRIES: usize = 64;
 pub const ADJACENCY_DELTA_CONSOLIDATION_ENTRIES: usize = ADJACENCY_MINI_DELTA_MAX_ENTRIES * 2;
 pub const ADJACENCY_DELTA_HARD_MAX_ENTRIES: usize = ADJACENCY_MINI_DELTA_MAX_ENTRIES * 8;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-pub struct OrderedAdjacencyEntry {
-    pub neighbor_id: NodeId,
-    pub relationship_id: RelId,
-}
+pub use hawdb_storage_contracts::adjacency::{AdjacencyDirection, OrderedAdjacencyEntry};
 
 /// A snapshot-friendly adjacency posting list with an immutable pivot and a
 /// bounded mini-delta for high-degree mutations.
@@ -45,36 +41,35 @@ pub struct AdjacencyPostingList {
 }
 
 #[derive(Debug)]
-enum AdjacencyPostingState {
-    Pivot(BTreeSet<OrderedAdjacencyEntry>),
-    Delta {
-        pivot: Arc<AdjacencyPostingState>,
-        sealed: Vec<Arc<BTreeMap<OrderedAdjacencyEntry, bool>>>,
-        active: BTreeMap<OrderedAdjacencyEntry, bool>,
-        len: usize,
-        read_view: OnceLock<Arc<BTreeSet<OrderedAdjacencyEntry>>>,
-    },
+struct AdjacencyPostingDelta {
+    pivot: Arc<AdjacencyPostingState>,
+    sealed: Vec<Arc<BTreeMap<OrderedAdjacencyEntry, bool>>>,
+    active: BTreeMap<OrderedAdjacencyEntry, bool>,
+    len: usize,
+    read_view: OnceLock<Arc<BTreeSet<OrderedAdjacencyEntry>>>,
 }
 
-impl Clone for AdjacencyPostingState {
+impl Clone for AdjacencyPostingDelta {
     fn clone(&self) -> Self {
-        match self {
-            Self::Pivot(pivot) => Self::Pivot(pivot.clone()),
-            Self::Delta {
-                pivot,
-                sealed,
-                active,
-                len,
-                ..
-            } => Self::Delta {
-                pivot: Arc::clone(pivot),
-                sealed: sealed.clone(),
-                active: active.clone(),
-                len: *len,
-                read_view: OnceLock::new(),
-            },
+        Self {
+            pivot: Arc::clone(&self.pivot),
+            sealed: self.sealed.clone(),
+            active: self.active.clone(),
+            len: self.len,
+            read_view: OnceLock::new(),
         }
     }
+}
+
+/// Compact adjacency state boxing `Delta` (40 bytes total instead of ~128
+/// bytes) and storing degree-1 and degree-2 buckets inline without allocating
+/// a `BTreeSet` leaf node (#2161). `Pair` entries stay strictly sorted.
+#[derive(Debug, Clone)]
+enum AdjacencyPostingState {
+    Single(OrderedAdjacencyEntry),
+    Pair([OrderedAdjacencyEntry; 2]),
+    Pivot(BTreeSet<OrderedAdjacencyEntry>),
+    Delta(Box<AdjacencyPostingDelta>),
 }
 
 impl Default for AdjacencyPostingList {
@@ -88,8 +83,24 @@ impl Default for AdjacencyPostingList {
 impl From<BTreeSet<OrderedAdjacencyEntry>> for AdjacencyPostingList {
     fn from(pivot: BTreeSet<OrderedAdjacencyEntry>) -> Self {
         Self {
-            state: Arc::new(AdjacencyPostingState::Pivot(pivot)),
+            state: Arc::new(compact_set(pivot)),
         }
+    }
+}
+
+fn compact_set(set: BTreeSet<OrderedAdjacencyEntry>) -> AdjacencyPostingState {
+    match set.len() {
+        1 => {
+            let entry = *set.first().expect("singleton adjacency set");
+            AdjacencyPostingState::Single(entry)
+        }
+        2 => {
+            let mut it = set.into_iter();
+            let first = it.next().expect("first pair entry");
+            let second = it.next().expect("second pair entry");
+            AdjacencyPostingState::Pair([first, second])
+        }
+        _ => AdjacencyPostingState::Pivot(set),
     }
 }
 
@@ -105,8 +116,10 @@ impl AdjacencyPostingList {
     #[inline]
     pub fn len(&self) -> usize {
         match self.state.as_ref() {
+            AdjacencyPostingState::Single(_) => 1,
+            AdjacencyPostingState::Pair(_) => 2,
             AdjacencyPostingState::Pivot(pivot) => pivot.len(),
-            AdjacencyPostingState::Delta { len, .. } => *len,
+            AdjacencyPostingState::Delta(delta) => delta.len,
         }
     }
 
@@ -118,14 +131,13 @@ impl AdjacencyPostingList {
     #[inline]
     pub fn contains(&self, entry: &OrderedAdjacencyEntry) -> bool {
         match self.state.as_ref() {
+            AdjacencyPostingState::Single(single) => single == entry,
+            AdjacencyPostingState::Pair([first, second]) => first == entry || second == entry,
             AdjacencyPostingState::Pivot(pivot) => pivot.contains(entry),
-            AdjacencyPostingState::Delta {
-                pivot,
-                sealed,
-                active,
-                ..
-            } => override_presence(sealed, active, entry)
-                .unwrap_or_else(|| pivot_set(pivot).contains(entry)),
+            AdjacencyPostingState::Delta(delta) => {
+                override_presence(&delta.sealed, &delta.active, entry)
+                    .unwrap_or_else(|| pivot_set(&delta.pivot).contains(entry))
+            }
         }
     }
 
@@ -134,17 +146,38 @@ impl AdjacencyPostingList {
             return false;
         }
         match self.state.as_ref() {
+            AdjacencyPostingState::Single(single) => {
+                let single = *single;
+                let pair = if entry < single {
+                    [entry, single]
+                } else {
+                    [single, entry]
+                };
+                self.replace_state(AdjacencyPostingState::Pair(pair));
+                return true;
+            }
+            AdjacencyPostingState::Pair([first, second]) => {
+                let set = BTreeSet::from([*first, *second, entry]);
+                self.replace_state(AdjacencyPostingState::Pivot(set));
+                return true;
+            }
+            AdjacencyPostingState::Pivot(pivot) if pivot.is_empty() => {
+                self.replace_state(AdjacencyPostingState::Single(entry));
+                return true;
+            }
             AdjacencyPostingState::Pivot(pivot)
                 if Arc::strong_count(&self.state) > 1
                     && pivot.len() >= ADJACENCY_PIVOT_MIN_DEGREE =>
             {
-                self.state = Arc::new(AdjacencyPostingState::Delta {
-                    pivot: Arc::clone(&self.state),
-                    sealed: Vec::new(),
-                    active: BTreeMap::from([(entry, true)]),
-                    len: pivot.len().saturating_add(1),
-                    read_view: OnceLock::new(),
-                });
+                self.state = Arc::new(AdjacencyPostingState::Delta(Box::new(
+                    AdjacencyPostingDelta {
+                        pivot: Arc::clone(&self.state),
+                        sealed: Vec::new(),
+                        active: BTreeMap::from([(entry, true)]),
+                        len: pivot.len().saturating_add(1),
+                        read_view: OnceLock::new(),
+                    },
+                )));
             }
             AdjacencyPostingState::Pivot(_) => {
                 let AdjacencyPostingState::Pivot(pivot) = Arc::make_mut(&mut self.state) else {
@@ -152,24 +185,17 @@ impl AdjacencyPostingList {
                 };
                 pivot.insert(entry);
             }
-            AdjacencyPostingState::Delta { .. } => {
-                let AdjacencyPostingState::Delta {
-                    pivot,
-                    sealed,
-                    active,
-                    len,
-                    read_view,
-                } = Arc::make_mut(&mut self.state)
-                else {
+            AdjacencyPostingState::Delta(_) => {
+                let AdjacencyPostingState::Delta(delta) = Arc::make_mut(&mut self.state) else {
                     unreachable!("matched delta state");
                 };
-                read_view.take();
-                if presence_before_active(pivot, sealed, &entry) {
-                    active.remove(&entry);
+                delta.read_view.take();
+                if presence_before_active(&delta.pivot, &delta.sealed, &entry) {
+                    delta.active.remove(&entry);
                 } else {
-                    active.insert(entry, true);
+                    delta.active.insert(entry, true);
                 }
-                *len = len.saturating_add(1);
+                delta.len = delta.len.saturating_add(1);
             }
         }
         self.finish_mutation();
@@ -181,42 +207,62 @@ impl AdjacencyPostingList {
             return false;
         }
         match self.state.as_ref() {
+            AdjacencyPostingState::Single(_) => {
+                self.replace_state(AdjacencyPostingState::Pivot(BTreeSet::new()));
+                return true;
+            }
+            AdjacencyPostingState::Pair([first, second]) => {
+                let remaining = if first == entry { *second } else { *first };
+                self.replace_state(AdjacencyPostingState::Single(remaining));
+                return true;
+            }
             AdjacencyPostingState::Pivot(pivot)
                 if Arc::strong_count(&self.state) > 1
                     && pivot.len() >= ADJACENCY_PIVOT_MIN_DEGREE =>
             {
-                self.state = Arc::new(AdjacencyPostingState::Delta {
-                    pivot: Arc::clone(&self.state),
-                    sealed: Vec::new(),
-                    active: BTreeMap::from([(*entry, false)]),
-                    len: pivot.len().saturating_sub(1),
-                    read_view: OnceLock::new(),
-                });
+                self.state = Arc::new(AdjacencyPostingState::Delta(Box::new(
+                    AdjacencyPostingDelta {
+                        pivot: Arc::clone(&self.state),
+                        sealed: Vec::new(),
+                        active: BTreeMap::from([(*entry, false)]),
+                        len: pivot.len().saturating_sub(1),
+                        read_view: OnceLock::new(),
+                    },
+                )));
             }
             AdjacencyPostingState::Pivot(_) => {
-                let AdjacencyPostingState::Pivot(pivot) = Arc::make_mut(&mut self.state) else {
+                let state = Arc::make_mut(&mut self.state);
+                let AdjacencyPostingState::Pivot(pivot) = state else {
                     unreachable!("matched pivot state");
                 };
                 pivot.remove(entry);
+                let replacement = if pivot.len() == 2 {
+                    let mut it = pivot.iter().copied();
+                    let first = it.next().expect("first pair entry");
+                    let second = it.next().expect("second pair entry");
+                    Some(AdjacencyPostingState::Pair([first, second]))
+                } else if pivot.len() == 1 {
+                    let single = *pivot.first().expect("singleton adjacency set");
+                    Some(AdjacencyPostingState::Single(single))
+                } else {
+                    None
+                };
+                if let Some(replacement) = replacement {
+                    *state = replacement;
+                }
+                return true;
             }
-            AdjacencyPostingState::Delta { .. } => {
-                let AdjacencyPostingState::Delta {
-                    pivot,
-                    sealed,
-                    active,
-                    len,
-                    read_view,
-                } = Arc::make_mut(&mut self.state)
-                else {
+            AdjacencyPostingState::Delta(_) => {
+                let AdjacencyPostingState::Delta(delta) = Arc::make_mut(&mut self.state) else {
                     unreachable!("matched delta state");
                 };
-                read_view.take();
-                if presence_before_active(pivot, sealed, entry) {
-                    active.insert(*entry, false);
+                delta.read_view.take();
+                if presence_before_active(&delta.pivot, &delta.sealed, entry) {
+                    delta.active.insert(*entry, false);
                 } else {
-                    active.remove(entry);
+                    delta.active.remove(entry);
                 }
-                *len = len.saturating_sub(1);
+                delta.len = delta.len.saturating_sub(1);
             }
         }
         self.finish_mutation();
@@ -224,8 +270,20 @@ impl AdjacencyPostingList {
     }
 
     #[inline]
-    pub fn iter(&self) -> btree_set::Iter<'_, OrderedAdjacencyEntry> {
-        self.read_view().iter()
+    pub fn iter(&self) -> AdjacencyPostingRefIter<'_> {
+        match self.state.as_ref() {
+            AdjacencyPostingState::Single(single) => {
+                AdjacencyPostingRefIter::inline(std::slice::from_ref(single))
+            }
+            AdjacencyPostingState::Pair(pair) => AdjacencyPostingRefIter::inline(pair.as_slice()),
+            AdjacencyPostingState::Pivot(pivot) => AdjacencyPostingRefIter::Set(pivot.iter()),
+            AdjacencyPostingState::Delta(delta) => AdjacencyPostingRefIter::Set(
+                delta
+                    .read_view
+                    .get_or_init(|| Arc::new(self.materialize()))
+                    .iter(),
+            ),
+        }
     }
 
     /// Iterates adjacency entries in neighbor/relationship order without
@@ -236,24 +294,30 @@ impl AdjacencyPostingList {
 
     pub fn pivot_len(&self) -> usize {
         match self.state.as_ref() {
+            AdjacencyPostingState::Single(_) => 1,
+            AdjacencyPostingState::Pair(_) => 2,
             AdjacencyPostingState::Pivot(pivot) => pivot.len(),
-            AdjacencyPostingState::Delta { pivot, .. } => pivot_set(pivot).len(),
+            AdjacencyPostingState::Delta(delta) => pivot_set(&delta.pivot).len(),
         }
     }
 
     pub fn mini_delta_len(&self) -> usize {
         match self.state.as_ref() {
-            AdjacencyPostingState::Pivot(_) => 0,
-            AdjacencyPostingState::Delta { sealed, active, .. } => {
-                sealed.iter().map(|block| block.len()).sum::<usize>() + active.len()
+            AdjacencyPostingState::Single(_)
+            | AdjacencyPostingState::Pair(_)
+            | AdjacencyPostingState::Pivot(_) => 0,
+            AdjacencyPostingState::Delta(delta) => {
+                delta.sealed.iter().map(|block| block.len()).sum::<usize>() + delta.active.len()
             }
         }
     }
 
     pub fn sealed_delta_count(&self) -> usize {
         match self.state.as_ref() {
-            AdjacencyPostingState::Pivot(_) => 0,
-            AdjacencyPostingState::Delta { sealed, .. } => sealed.len(),
+            AdjacencyPostingState::Single(_)
+            | AdjacencyPostingState::Pair(_)
+            | AdjacencyPostingState::Pivot(_) => 0,
+            AdjacencyPostingState::Delta(delta) => delta.sealed.len(),
         }
     }
 
@@ -275,10 +339,10 @@ impl AdjacencyPostingList {
     }
 
     pub fn consolidate(&mut self) -> bool {
-        if !matches!(self.state.as_ref(), AdjacencyPostingState::Delta { .. }) {
+        if !matches!(self.state.as_ref(), AdjacencyPostingState::Delta(_)) {
             return false;
         }
-        self.state = Arc::new(AdjacencyPostingState::Pivot(self.materialize()));
+        self.state = Arc::new(compact_set(self.materialize()));
         true
     }
 
@@ -286,34 +350,45 @@ impl AdjacencyPostingList {
         std::ptr::eq(self.pivot_identity(), other.pivot_identity())
     }
 
+    #[inline]
+    fn replace_state(&mut self, next: AdjacencyPostingState) {
+        if let Some(state) = Arc::get_mut(&mut self.state) {
+            *state = next;
+        } else {
+            self.state = Arc::new(next);
+        }
+    }
+
     fn finish_mutation(&mut self) {
-        if let AdjacencyPostingState::Delta {
-            sealed,
-            active,
-            read_view,
-            ..
-        } = Arc::make_mut(&mut self.state)
-            && active.len() >= ADJACENCY_MINI_DELTA_MAX_ENTRIES
+        if !matches!(self.state.as_ref(), AdjacencyPostingState::Delta(_)) {
+            return;
+        }
+        if let AdjacencyPostingState::Delta(delta) = Arc::make_mut(&mut self.state)
+            && delta.active.len() >= ADJACENCY_MINI_DELTA_MAX_ENTRIES
         {
-            read_view.take();
-            sealed.push(Arc::new(std::mem::take(active)));
+            delta.read_view.take();
+            delta
+                .sealed
+                .push(Arc::new(std::mem::take(&mut delta.active)));
         }
 
         let next_state = match self.state.as_ref() {
-            AdjacencyPostingState::Pivot(_) => None,
-            AdjacencyPostingState::Delta {
-                pivot,
-                sealed,
-                active,
-                ..
-            } if sealed.is_empty() && active.is_empty() => Some(Arc::clone(pivot)),
-            AdjacencyPostingState::Delta { sealed, active, .. }
-                if sealed.iter().map(|block| block.len()).sum::<usize>() + active.len()
+            AdjacencyPostingState::Single(_)
+            | AdjacencyPostingState::Pair(_)
+            | AdjacencyPostingState::Pivot(_) => None,
+            AdjacencyPostingState::Delta(delta)
+                if delta.sealed.is_empty() && delta.active.is_empty() =>
+            {
+                Some(Arc::clone(&delta.pivot))
+            }
+            AdjacencyPostingState::Delta(delta)
+                if delta.sealed.iter().map(|block| block.len()).sum::<usize>()
+                    + delta.active.len()
                     >= ADJACENCY_DELTA_HARD_MAX_ENTRIES =>
             {
-                Some(Arc::new(AdjacencyPostingState::Pivot(self.materialize())))
+                Some(Arc::new(compact_set(self.materialize())))
             }
-            AdjacencyPostingState::Delta { .. } => None,
+            AdjacencyPostingState::Delta(_) => None,
         };
         if let Some(next_state) = next_state {
             self.state = next_state;
@@ -324,31 +399,124 @@ impl AdjacencyPostingList {
         self.iter_copied().collect()
     }
 
-    #[inline]
-    fn read_view(&self) -> &BTreeSet<OrderedAdjacencyEntry> {
-        match self.state.as_ref() {
-            AdjacencyPostingState::Pivot(pivot) => pivot,
-            AdjacencyPostingState::Delta { read_view, .. } => read_view
-                .get_or_init(|| Arc::new(self.materialize()))
-                .as_ref(),
-        }
-    }
-
     fn pivot_identity(&self) -> *const AdjacencyPostingState {
         match self.state.as_ref() {
-            AdjacencyPostingState::Pivot(_) => Arc::as_ptr(&self.state),
-            AdjacencyPostingState::Delta { pivot, .. } => Arc::as_ptr(pivot),
+            AdjacencyPostingState::Single(_)
+            | AdjacencyPostingState::Pair(_)
+            | AdjacencyPostingState::Pivot(_) => Arc::as_ptr(&self.state),
+            AdjacencyPostingState::Delta(delta) => Arc::as_ptr(&delta.pivot),
         }
     }
 }
+
+pub enum AdjacencyPostingRefIter<'a> {
+    Inline {
+        entries: &'a [OrderedAdjacencyEntry],
+        front: usize,
+        back: usize,
+    },
+    Set(btree_set::Iter<'a, OrderedAdjacencyEntry>),
+}
+
+impl<'a> AdjacencyPostingRefIter<'a> {
+    #[inline]
+    fn inline(entries: &'a [OrderedAdjacencyEntry]) -> Self {
+        Self::Inline {
+            entries,
+            front: 0,
+            back: entries.len(),
+        }
+    }
+}
+
+impl Clone for AdjacencyPostingRefIter<'_> {
+    fn clone(&self) -> Self {
+        match self {
+            Self::Inline {
+                entries,
+                front,
+                back,
+            } => Self::Inline {
+                entries,
+                front: *front,
+                back: *back,
+            },
+            Self::Set(iter) => Self::Set(iter.clone()),
+        }
+    }
+}
+
+impl<'a> Iterator for AdjacencyPostingRefIter<'a> {
+    type Item = &'a OrderedAdjacencyEntry;
+
+    #[inline]
+    fn next(&mut self) -> Option<Self::Item> {
+        match self {
+            Self::Inline {
+                entries,
+                front,
+                back,
+            } => {
+                if *front < *back {
+                    let item = &entries[*front];
+                    *front += 1;
+                    Some(item)
+                } else {
+                    None
+                }
+            }
+            Self::Set(iter) => iter.next(),
+        }
+    }
+
+    #[inline]
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        match self {
+            Self::Inline { front, back, .. } => {
+                let n = back.saturating_sub(*front);
+                (n, Some(n))
+            }
+            Self::Set(iter) => iter.size_hint(),
+        }
+    }
+}
+
+impl DoubleEndedIterator for AdjacencyPostingRefIter<'_> {
+    #[inline]
+    fn next_back(&mut self) -> Option<Self::Item> {
+        match self {
+            Self::Inline {
+                entries,
+                front,
+                back,
+            } => {
+                if *front < *back {
+                    *back -= 1;
+                    Some(&entries[*back])
+                } else {
+                    None
+                }
+            }
+            Self::Set(iter) => iter.next_back(),
+        }
+    }
+}
+
+impl ExactSizeIterator for AdjacencyPostingRefIter<'_> {}
+impl FusedIterator for AdjacencyPostingRefIter<'_> {}
 
 pub struct AdjacencyPostingIter<'a> {
     inner: AdjacencyPostingIterInner<'a>,
 }
 
 enum AdjacencyPostingIterInner<'a> {
+    Inline {
+        entries: [OrderedAdjacencyEntry; 2],
+        index: u8,
+        len: u8,
+    },
     Pivot(btree_set::Iter<'a, OrderedAdjacencyEntry>),
-    Delta(DeltaAdjacencyPostingIter<'a>),
+    Delta(Box<DeltaAdjacencyPostingIter<'a>>),
 }
 
 struct DeltaAdjacencyPostingIter<'a> {
@@ -360,27 +528,36 @@ struct DeltaAdjacencyPostingIter<'a> {
 impl<'a> AdjacencyPostingIter<'a> {
     fn new(posting: &'a AdjacencyPostingList) -> Self {
         match posting.state.as_ref() {
+            AdjacencyPostingState::Single(single) => Self {
+                inner: AdjacencyPostingIterInner::Inline {
+                    entries: [*single, *single],
+                    index: 0,
+                    len: 1,
+                },
+            },
+            AdjacencyPostingState::Pair(pair) => Self {
+                inner: AdjacencyPostingIterInner::Inline {
+                    entries: *pair,
+                    index: 0,
+                    len: 2,
+                },
+            },
             AdjacencyPostingState::Pivot(pivot) => Self {
                 inner: AdjacencyPostingIterInner::Pivot(pivot.iter()),
             },
-            AdjacencyPostingState::Delta {
-                pivot,
-                sealed,
-                active,
-                len,
-                ..
-            } => {
-                let mut deltas = Vec::with_capacity(sealed.len() + usize::from(!active.is_empty()));
-                deltas.extend(sealed.iter().map(|block| block.iter().peekable()));
-                if !active.is_empty() {
-                    deltas.push(active.iter().peekable());
+            AdjacencyPostingState::Delta(delta) => {
+                let mut deltas =
+                    Vec::with_capacity(delta.sealed.len() + usize::from(!delta.active.is_empty()));
+                deltas.extend(delta.sealed.iter().map(|block| block.iter().peekable()));
+                if !delta.active.is_empty() {
+                    deltas.push(delta.active.iter().peekable());
                 }
                 Self {
-                    inner: AdjacencyPostingIterInner::Delta(DeltaAdjacencyPostingIter {
-                        pivot: pivot_set(pivot).iter().peekable(),
+                    inner: AdjacencyPostingIterInner::Delta(Box::new(DeltaAdjacencyPostingIter {
+                        pivot: pivot_set(&delta.pivot).iter().peekable(),
                         deltas,
-                        remaining: *len,
-                    }),
+                        remaining: delta.len,
+                    })),
                 }
             }
         }
@@ -429,6 +606,19 @@ impl Iterator for AdjacencyPostingIter<'_> {
     #[inline]
     fn next(&mut self) -> Option<Self::Item> {
         match &mut self.inner {
+            AdjacencyPostingIterInner::Inline {
+                entries,
+                index,
+                len,
+            } => {
+                if *index < *len {
+                    let item = entries[*index as usize];
+                    *index += 1;
+                    Some(item)
+                } else {
+                    None
+                }
+            }
             AdjacencyPostingIterInner::Pivot(pivot) => pivot.next().copied(),
             AdjacencyPostingIterInner::Delta(delta) => delta.next(),
         }
@@ -436,6 +626,10 @@ impl Iterator for AdjacencyPostingIter<'_> {
 
     fn size_hint(&self) -> (usize, Option<usize>) {
         match &self.inner {
+            AdjacencyPostingIterInner::Inline { index, len, .. } => {
+                let n = usize::from(len.saturating_sub(*index));
+                (n, Some(n))
+            }
             AdjacencyPostingIterInner::Pivot(pivot) => pivot.size_hint(),
             AdjacencyPostingIterInner::Delta(delta) => delta.size_hint(),
         }
@@ -475,12 +669,6 @@ fn override_presence(
             .rev()
             .find_map(|block| block.get(entry).copied())
     })
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-pub enum AdjacencyDirection {
-    Outgoing,
-    Incoming,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -662,18 +850,18 @@ mod tests {
         assert!(posting.remove(&entry(1_001)));
         reference.remove(&entry(1_001));
 
-        let AdjacencyPostingState::Delta { read_view, .. } = posting.state.as_ref() else {
+        let AdjacencyPostingState::Delta(delta) = posting.state.as_ref() else {
             panic!("posting should retain delta state");
         };
-        assert!(read_view.get().is_none());
+        assert!(delta.read_view.get().is_none());
         let mut iter = posting.iter_copied();
         assert_eq!(iter.len(), reference.len());
         assert_eq!(iter.by_ref().collect::<BTreeSet<_>>(), reference);
         assert_eq!(iter.len(), 0);
-        let AdjacencyPostingState::Delta { read_view, .. } = posting.state.as_ref() else {
+        let AdjacencyPostingState::Delta(delta) = posting.state.as_ref() else {
             panic!("posting should retain delta state");
         };
-        assert!(read_view.get().is_none());
+        assert!(delta.read_view.get().is_none());
         assert_eq!(
             snapshot.iter_copied().collect::<BTreeSet<_>>(),
             rel_ids(0..256)
@@ -717,5 +905,103 @@ mod tests {
 
     fn rel_ids_vec(range: std::ops::Range<u64>) -> Vec<OrderedAdjacencyEntry> {
         range.map(entry).collect()
+    }
+
+    #[test]
+    fn inline_single_and_pair_avoid_btreeset_and_delta_is_boxed() {
+        assert_eq!(
+            std::mem::size_of::<AdjacencyPostingState>(),
+            40,
+            "Delta must stay boxed and Single/Pair inline"
+        );
+        assert_eq!(
+            std::mem::size_of::<AdjacencyPostingList>(),
+            std::mem::size_of::<Arc<()>>()
+        );
+
+        let mut posting = AdjacencyPostingList::default();
+        assert!(posting.is_empty());
+        assert!(posting.insert(entry(20)));
+        assert!(matches!(
+            posting.state.as_ref(),
+            AdjacencyPostingState::Single(e) if *e == entry(20)
+        ));
+        assert!(!posting.insert(entry(20)));
+        assert_eq!(posting.len(), 1);
+        assert_eq!(posting.pivot_len(), 1);
+        assert_eq!(posting.mini_delta_len(), 0);
+        assert!(posting.contains(&entry(20)));
+
+        // Insert smaller element -> sorted Pair([10, 20]).
+        let snap1 = posting.clone();
+        assert!(posting.insert(entry(10)));
+        assert!(matches!(
+            posting.state.as_ref(),
+            AdjacencyPostingState::Pair(pair) if *pair == [entry(10), entry(20)]
+        ));
+        assert!(!posting.insert(entry(10)));
+        assert_eq!(snap1.iter_copied().collect::<Vec<_>>(), vec![entry(20)]);
+        assert_eq!(
+            posting.iter().copied().collect::<Vec<_>>(),
+            vec![entry(10), entry(20)]
+        );
+        assert_eq!(
+            posting.iter().rev().copied().collect::<Vec<_>>(),
+            vec![entry(20), entry(10)]
+        );
+        assert_eq!(
+            posting.iter().clone().copied().collect::<Vec<_>>(),
+            vec![entry(10), entry(20)]
+        );
+        assert_eq!(posting.iter().len(), 2);
+        assert_eq!(
+            posting.iter_copied().collect::<Vec<_>>(),
+            vec![entry(10), entry(20)]
+        );
+
+        // From singleton & pair sets use inline states.
+        assert!(matches!(
+            AdjacencyPostingList::from(BTreeSet::from([entry(5)]))
+                .state
+                .as_ref(),
+            AdjacencyPostingState::Single(_)
+        ));
+        assert!(matches!(
+            AdjacencyPostingList::from(BTreeSet::from([entry(20), entry(10)]))
+                .state
+                .as_ref(),
+            AdjacencyPostingState::Pair(pair) if *pair == [entry(10), entry(20)]
+        ));
+
+        // Promote Pair -> Pivot(3) -> Pair -> Single -> Empty.
+        let snap2 = posting.clone();
+        assert!(posting.insert(entry(15)));
+        assert!(matches!(
+            posting.state.as_ref(),
+            AdjacencyPostingState::Pivot(_)
+        ));
+        assert_eq!(
+            snap2.iter_copied().collect::<Vec<_>>(),
+            vec![entry(10), entry(20)]
+        );
+        assert_eq!(
+            posting.iter_copied().collect::<Vec<_>>(),
+            vec![entry(10), entry(15), entry(20)]
+        );
+
+        assert!(posting.remove(&entry(15)));
+        assert!(matches!(
+            posting.state.as_ref(),
+            AdjacencyPostingState::Pair(pair) if *pair == [entry(10), entry(20)]
+        ));
+        assert!(posting.remove(&entry(10)));
+        assert!(matches!(
+            posting.state.as_ref(),
+            AdjacencyPostingState::Single(e) if *e == entry(20)
+        ));
+        assert!(posting.remove(&entry(20)));
+        assert!(posting.is_empty());
+        assert_eq!(posting.iter().len(), 0);
+        assert!(!posting.remove(&entry(20)));
     }
 }

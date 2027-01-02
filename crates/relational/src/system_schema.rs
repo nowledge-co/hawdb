@@ -399,12 +399,25 @@ pub fn validate_system_schema_registry(registry: &SchemaMigrationRegistry) -> Re
 #[doc(hidden)]
 pub fn statement_writes_system_schema_registry(statement: &SqlStatement) -> bool {
     let table = match statement {
-        SqlStatement::Insert(statement) => Some(&statement.table),
+        SqlStatement::Insert(statement)
+        | SqlStatement::InsertOverriding {
+            insert: statement, ..
+        } => Some(&statement.table),
         SqlStatement::Update(statement) => Some(&statement.table),
         SqlStatement::Delete(statement) => Some(&statement.table),
         SqlStatement::CreateTable(statement) => Some(&statement.table),
+        SqlStatement::DropTable(statement) => Some(&statement.name),
         SqlStatement::CreateIndex(statement) => Some(&statement.table),
+        SqlStatement::DropIndex(statement) => Some(&statement.name),
         SqlStatement::AlterTableAddColumn(statement) => Some(&statement.table),
+        SqlStatement::AlterTableRenameTable(statement) => {
+            if statement.new_name == ENGINE_SYSTEM_SCHEMA_REGISTRY_TABLE {
+                return true;
+            }
+            Some(&statement.table)
+        }
+        SqlStatement::AlterTableRenameColumn(statement) => Some(&statement.table),
+        SqlStatement::AlterTableDropColumn(statement) => Some(&statement.table),
         SqlStatement::CreateMaterializedView(statement) => Some(&statement.name),
         SqlStatement::DropMaterializedView(statement) => Some(&statement.name),
         SqlStatement::CreateSearchIndex(statement) => {

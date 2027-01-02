@@ -11,7 +11,9 @@ fn hydration_byte_refusal_preserves_the_complete_operation_budget() {
         source.content = "body ".repeat(10 * (number + 1));
     }
     documents[1].content = "unselected ".repeat(4096);
-    let mut writer = SearchOutOfCoreGenerationWriter::create(&root, Default::default()).unwrap();
+    let mut writer = SearchOutOfCoreGenerationWriter::create(&root, Default::default())
+        .unwrap()
+        .with_storage_format(crate::out_of_core::SearchOutOfCoreStorageFormat::Compatible);
     for source in &documents {
         writer.push(source.clone()).unwrap();
     }
@@ -65,7 +67,7 @@ fn hydration_byte_refusal_preserves_the_complete_operation_budget() {
         requested,
         used: previous_segment + previous_document,
         budget: required - 1,
-        budget_option: "SearchOutOfCoreConfig.max_hydrated_bytes",
+        budget_option: hawdb_core::ResourceBudgetOption::SearchOutOfCoreConfigMaxHydratedBytes,
         message: format!(
             "search hydration requires {} bytes, exceeding {remaining}",
             previous_document + requested
@@ -114,7 +116,8 @@ fn hydration_byte_refusal_preserves_the_complete_operation_budget() {
             assert_eq!(details.requested, 3, "{details:?}");
             assert_eq!(details.budget, 2, "{details:?}");
             assert_eq!(
-                details.budget_option, "SearchOutOfCoreConfig.max_hydrated_documents",
+                details.budget_option,
+                hawdb_core::ResourceBudgetOption::SearchOutOfCoreConfigMaxHydratedDocuments,
                 "{details:?}"
             );
         }
@@ -308,7 +311,7 @@ fn text_hit_budget_is_the_same_within_and_across_segments() {
             for result in run(&reader, query) {
                 assert!(
                     matches!(&result, Err(HawDBError::ResourceBudgetExceeded(details))
-                        if details.budget_option == "SearchOutOfCoreConfig.max_hydrated_bytes"
+                        if details.budget_option == hawdb_core::ResourceBudgetOption::SearchOutOfCoreConfigMaxHydratedBytes
                             && details.budget == budget),
                     "{query} {budget}: {result:?}"
                 );
@@ -334,5 +337,183 @@ fn text_hit_budget_is_the_same_within_and_across_segments() {
         }
     }
     drop(reference);
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn admitted_two_segment_small_blocks_sidecar_hydration_does_not_overreserve_payload_lease() {
+    use crate::lexical_projection::QueryContext;
+    use crate::out_of_core::metadata_blocks::{MetadataEncoding, BLOCK_TARGET_BYTES};
+    use hawdb_executor::{QueryMemoryClass, QueryMemoryLedger};
+
+    let root = super::super::super::tests::test_dir("sidecar-two-seg-tight-budget");
+    let mut writer = SearchOutOfCoreGenerationWriter::create(&root, Default::default()).unwrap();
+    let mut docs = Vec::new();
+    for number in 0..4 {
+        let mut doc = document(number);
+        // Long document IDs make the `MetadataIndex` tail substantial inside
+        // `layout.metadata.length` while keeping both segments `<= BLOCK_TARGET_BYTES`.
+        doc.id = format!("doc-{number:02}-{}", "k".repeat(400));
+        if number == 1 {
+            doc.content = "unselected ".repeat(4096);
+        }
+        doc.metadata
+            .insert("kind".to_string(), "memory".to_string());
+        doc.metadata
+            .insert("source_id".to_string(), format!("src-{number}"));
+        doc.metadata
+            .insert("pad".to_string(), format!("p{number}-{}", "z".repeat(400)));
+        docs.push(doc.clone());
+        writer.push(doc).unwrap();
+    }
+    writer.finish().unwrap();
+
+    let reader = SearchOutOfCoreReader::open(&root).unwrap();
+    assert_eq!(reader.segments.len(), 1);
+    let artifact = &reader.segments[0];
+    assert_eq!(artifact.metadata_encoding, MetadataEncoding::Blocks1);
+    assert_eq!(artifact.descriptor.segments.len(), 2);
+    let range0 = SearchOutOfCoreReader::artifact_layout_range(artifact, 0)
+        .unwrap()
+        .metadata
+        .length;
+    let range1 = SearchOutOfCoreReader::artifact_layout_range(artifact, 1)
+        .unwrap()
+        .metadata
+        .length;
+    assert!(range0 <= BLOCK_TARGET_BYTES as u64);
+    assert!(range1 <= BLOCK_TARGET_BYTES as u64);
+
+    let make_candidate = |index: usize| SearchScoredCandidate {
+        id: docs[index].id.clone(),
+        score: 1.0,
+        vector_score: 0.0,
+        text_score: 1.0,
+        rrf_score: 0.0,
+        vector_rrf_score: 0.0,
+        text_rrf_score: 0.0,
+        vector_rank: None,
+        text_rank: Some(index + 1),
+    };
+    let candidates = vec![make_candidate(0), make_candidate(2)];
+
+    let governor = hawdb_qos::RuntimeGovernor::new(
+        hawdb_qos::RuntimeGovernorConfig::shared_host(),
+        hawdb_qos::RuntimeResourceSnapshot::from_parts(
+            hawdb_qos::RuntimeResourceBudget::from_limits(
+                NonZeroUsize::new(2).unwrap(),
+                None,
+                None,
+            ),
+            hawdb_qos::RuntimeMemorySnapshot::from_limits(
+                Some(4 << 30),
+                Some(4 << 30),
+                None,
+                None,
+                None,
+            ),
+        ),
+        hawdb_qos::IoConcurrencyBudget::new(2, 1),
+    );
+    let permit = governor
+        .try_admit(
+            hawdb_qos::RuntimeWorkRequest::foreground_query(64 << 20, 1 << 20)
+                .with_io_slots(1)
+                .with_blocking(true),
+        )
+        .unwrap();
+    let task = permit.bind_task_context(Default::default());
+    let measure_peak = |batch: &[SearchScoredCandidate]| -> usize {
+        let budget = NonZeroUsize::new(128 * 1024).unwrap();
+        let ledger = QueryMemoryLedger::new(budget);
+        let account = ledger.account(QueryMemoryClass::ExternalRead, "sidecar measure", budget);
+        let mut metrics = SearchOutOfCoreMetrics::default();
+        let mut loaded = super::super::sidecar::load(
+            &reader,
+            batch,
+            &mut metrics,
+            Some(QueryContext {
+                memory: &account,
+                task: &task,
+                execution: Some(&permit),
+                io_scope: None,
+            }),
+            SearchMode::Text,
+        )
+        .unwrap();
+        for candidate in batch {
+            assert!(loaded.remove(&candidate.id).is_some());
+        }
+        let peak = ledger.snapshot().peak_bytes;
+        drop(loaded);
+        assert_eq!(ledger.snapshot().used_bytes, 0);
+        peak
+    };
+
+    let single_seg0_peak = measure_peak(&candidates[..1]);
+    let single_seg1_peak = measure_peak(&candidates[1..]);
+    let peak_bytes = measure_peak(&candidates);
+
+    // Hydrating two `<= 16 KiB` segments under admission skips speculative
+    // `layout.metadata.length - HEADER_BYTES` preallocation so peak stays
+    // strictly below independent two-query peak and succeeds at exact budget.
+    assert!(
+        peak_bytes > 0 && peak_bytes < single_seg0_peak + single_seg1_peak,
+        "peak_bytes={peak_bytes} vs seg0={single_seg0_peak}, seg1={single_seg1_peak}, ranges {range0}/{range1}"
+    );
+    let tight_budget = NonZeroUsize::new(peak_bytes).unwrap();
+    let tight_ledger = QueryMemoryLedger::new(tight_budget);
+    let tight_account = tight_ledger.account(
+        QueryMemoryClass::ExternalRead,
+        "sidecar hydration tight",
+        tight_budget,
+    );
+    let mut tight_metrics = SearchOutOfCoreMetrics::default();
+    let mut tight_loaded = super::super::sidecar::load(
+        &reader,
+        &candidates,
+        &mut tight_metrics,
+        Some(QueryContext {
+            memory: &tight_account,
+            task: &task,
+            execution: Some(&permit),
+            io_scope: None,
+        }),
+        SearchMode::Text,
+    )
+    .unwrap();
+    assert!(tight_loaded.remove(&docs[0].id).is_some());
+    assert!(tight_loaded.remove(&docs[2].id).is_some());
+    assert_eq!(tight_ledger.snapshot().peak_bytes, peak_bytes);
+    drop(tight_loaded);
+    assert_eq!(tight_ledger.snapshot().used_bytes, 0);
+
+    let under_budget = NonZeroUsize::new(peak_bytes - 1).unwrap();
+    let under_ledger = QueryMemoryLedger::new(under_budget);
+    let under_account = under_ledger.account(
+        QueryMemoryClass::ExternalRead,
+        "sidecar hydration under",
+        under_budget,
+    );
+    let mut under_metrics = SearchOutOfCoreMetrics::default();
+    let under_result = super::super::sidecar::load(
+        &reader,
+        &candidates,
+        &mut under_metrics,
+        Some(QueryContext {
+            memory: &under_account,
+            task: &task,
+            execution: Some(&permit),
+            io_scope: None,
+        }),
+        SearchMode::Text,
+    );
+    assert!(matches!(
+        under_result,
+        Err(HawDBError::ResourceBudgetExceeded(_))
+    ));
+    assert_eq!(under_ledger.snapshot().used_bytes, 0);
+
+    drop(reader);
     fs::remove_dir_all(root).unwrap();
 }

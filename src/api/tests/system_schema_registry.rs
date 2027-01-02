@@ -853,6 +853,7 @@ fn application_cannot_claim_the_engine_system_schema_owner() {
     assert_eq!(db.commit_epoch().unwrap(), 0);
 }
 
+#[cfg(feature = "nowledge-integration")]
 #[test]
 fn embedded_open_applies_application_schema_before_returning_the_store() {
     let path = unique_test_dir("embedded_application_schema_open");
@@ -879,6 +880,7 @@ fn embedded_open_applies_application_schema_before_returning_the_store() {
     std::fs::remove_dir_all(path).unwrap();
 }
 
+#[cfg(feature = "nowledge-integration")]
 #[test]
 fn embedded_open_rejects_duplicate_application_schema_owners_before_open() {
     let path = unique_test_dir("duplicate_application_schema_owner");

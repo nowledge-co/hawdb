@@ -203,8 +203,52 @@ impl CapturedProject {
         Ok(metadata)
     }
 
+    /// Retire bootstrap evidence only after the caller has admitted writable
+    /// main data, including format and schema checks. A child authorizes no
+    /// retirement. Custody and metadata failures are retained in the report.
+    pub fn retire_admitted_legacy_bootstrap_artifacts(
+        &self,
+        branch: BranchId,
+    ) -> Option<crate::legacy_bootstrap::LegacyBootstrapRetirementReport> {
+        use crate::legacy_bootstrap::{
+            LegacyBootstrapRetirementError, LegacyBootstrapRetirementReport,
+        };
+        if branch != self.selector.main_branch_id() {
+            return None;
+        }
+        match self
+            .require_original_namespace()
+            .and_then(|()| self.metadata())
+        {
+            Ok(metadata) if metadata.main().id == branch => {
+                Some(metadata.retire_legacy_bootstrap_artifacts())
+            }
+            Ok(_) => None,
+            Err(error) => Some(LegacyBootstrapRetirementReport::failed(
+                LegacyBootstrapRetirementError::from_error(&error),
+            )),
+        }
+    }
+
     pub(crate) fn locked_catalog(&self) -> Result<branch_catalog::Catalog> {
         self.with_locked_catalog(|_, _, catalog| Ok(catalog))
+    }
+
+    /// Reads the ready catalog without creating a missing metadata lock file.
+    /// If the lock file already exists, acquires it read-only and waits within
+    /// the same bound as [`Self::locked_catalog`].
+    pub(crate) fn locked_catalog_read_only(&self) -> Result<branch_catalog::Catalog> {
+        let _descriptor_operation = self.files.io_context().internal_operation()?;
+        let context = self.files.io_context();
+        let branches = self.root.open_directory(&context, BRANCH_DIRECTORY)?;
+        let _lease = acquire_catalog_metadata_waiting_read_only(&branches)?;
+        if read_captured_selector(&self.root, &context)? != self.selector {
+            return Err(integrity("published project identity changed"));
+        }
+        let catalog =
+            branch_catalog::read_catalog_file(branches.open_child(&context, CATALOG_FILE)?)?;
+        validate_ready_catalog(self.selector, &catalog)?;
+        Ok(catalog)
     }
 
     pub(crate) fn allocation_identity(&self) -> ProjectSelector {
@@ -329,12 +373,29 @@ impl ProjectMetadata {
 
     /// Unlinks the legacy root-layout generation that the bootstrap adopted
     /// into `main`'s initial sealed root, once this published selector is
-    /// durable (#2162). Idempotent; returns the number of removed links.
-    /// A failed or interrupted pass is retried by the next writable open, and
+    /// durable and writable main data admission has succeeded (#2162, #2227),
+    /// through the held project directory. Idempotent and infallible: failures
+    /// are recorded in the returned report (#2170). A failed pass is retried
+    /// after the next successful writable main admission, and
     /// reclamation keeps the bootstrap root until no such file remains.
-    pub fn retire_legacy_bootstrap_artifacts(&self) -> Result<usize> {
-        let _descriptor_operation = self.files.io_context().internal_operation()?;
-        crate::legacy_bootstrap::retire_legacy_bootstrap_artifacts(self.files.root(), &self.catalog)
+    pub fn retire_legacy_bootstrap_artifacts(
+        &self,
+    ) -> crate::legacy_bootstrap::LegacyBootstrapRetirementReport {
+        let context = self.files.io_context();
+        let _descriptor_operation = match context.internal_operation() {
+            Ok(operation) => operation,
+            Err(error) => {
+                return crate::legacy_bootstrap::LegacyBootstrapRetirementReport::failed(
+                    crate::legacy_bootstrap::LegacyBootstrapRetirementError::from_io(error),
+                )
+            }
+        };
+        crate::legacy_bootstrap::retire_legacy_bootstrap_artifacts(
+            self.files.root(),
+            &self.root,
+            &context,
+            &self.catalog,
+        )
     }
 
     /// Read a new atomic catalog image through the original captured project.
@@ -541,7 +602,7 @@ fn publish_identity_file(path: &Path, selector: ProjectSelector, header: &str) -
     drop(file);
     // Retain candidates on failure. A failed directory durability barrier may
     // already have installed the complete intent; reopening resolves identity.
-    durability::durable_replace_file(&candidate, path)?;
+    durability::durable_replace_file_retrying(&candidate, path)?;
     Ok(())
 }
 
@@ -560,39 +621,101 @@ pub const CATALOG_METADATA_LOCK_WAIT: std::time::Duration =
 /// it, backing off from 1 ms up to this interval.
 const CATALOG_METADATA_LOCK_POLL_MAX: std::time::Duration = std::time::Duration::from_millis(20);
 
+#[derive(Clone)]
+struct CatalogLockWaitScope {
+    task: Option<hawdb_core::RuntimeTaskContext>,
+    /// Shared across one operation so multiple lock acquisitions consume one
+    /// wait budget instead of resetting to a fresh 5 s wait each time (#2105).
+    /// Lazily initialized on the first contention when the caller set no
+    /// explicit `wait_deadline`, so uncontended work before the lock does not
+    /// burn the default wait budget.
+    deadline: std::rc::Rc<std::cell::Cell<Option<hawdb_core::time::Instant>>>,
+}
+
 thread_local! {
-    static CATALOG_LOCK_TASK: std::cell::RefCell<Option<hawdb_core::RuntimeTaskContext>> =
+    static CATALOG_LOCK_SCOPE: std::cell::RefCell<Option<CatalogLockWaitScope>> =
         const { std::cell::RefCell::new(None) };
 }
 
 /// Runs `operation` with `task` bounding every wait for the branch catalog
-/// metadata lock on this thread (#2072).
+/// metadata lock on this thread (#2072, #2105).
 ///
 /// A registry operation that finds the lock held waits for it until the
 /// task's wait deadline ([`hawdb_core::RuntimeTaskContext::wait_deadline`]),
-/// or [`CATALOG_METADATA_LOCK_WAIT`] when the caller set none, and then
-/// returns the retryable `BranchBusy { resource: "branch catalog metadata",
-/// waited }`. A task cancelled or past its deadline while waiting gets its
-/// own `RuntimeTaskStopped`. Outside such a scope the default bound applies.
+/// or [`CATALOG_METADATA_LOCK_WAIT`] from the first contended wait when the
+/// caller set none, and then returns the retryable `BranchBusy { resource:
+/// "branch catalog metadata", waited }`. Multiple lock acquisitions inside
+/// one scope share a single deadline; a nested scope can tighten the deadline
+/// but never extend it. A task cancelled or past its deadline while waiting
+/// gets its own `RuntimeTaskStopped`. Outside such a scope the default bound
+/// applies.
 pub fn with_catalog_lock_wait<T>(
     task: Option<&hawdb_core::RuntimeTaskContext>,
     operation: impl FnOnce() -> T,
 ) -> T {
-    struct Restore(Option<hawdb_core::RuntimeTaskContext>);
+    struct Restore(Option<CatalogLockWaitScope>);
     impl Drop for Restore {
         fn drop(&mut self) {
             let previous = self.0.take();
-            CATALOG_LOCK_TASK.with(|task| *task.borrow_mut() = previous);
+            CATALOG_LOCK_SCOPE.with(|scope| *scope.borrow_mut() = previous);
         }
     }
-    let _restore = Restore(CATALOG_LOCK_TASK.with(|scoped| scoped.replace(task.cloned())));
+    let previous = CATALOG_LOCK_SCOPE.with(|cell| {
+        let mut guard = cell.borrow_mut();
+        let previous = guard.clone();
+        let next = match (&previous, task) {
+            (Some(outer), None) => outer.clone(),
+            (Some(outer), Some(task)) => {
+                let deadline = match (outer.deadline.get(), task.wait_deadline()) {
+                    (Some(outer_deadline), Some(inner_deadline)) => std::rc::Rc::new(
+                        std::cell::Cell::new(Some(outer_deadline.min(inner_deadline))),
+                    ),
+                    (None, Some(inner_deadline)) => {
+                        std::rc::Rc::new(std::cell::Cell::new(Some(inner_deadline)))
+                    }
+                    (_, None) => std::rc::Rc::clone(&outer.deadline),
+                };
+                CatalogLockWaitScope {
+                    task: Some(task.clone()),
+                    deadline,
+                }
+            }
+            (None, task) => CatalogLockWaitScope {
+                task: task.cloned(),
+                deadline: std::rc::Rc::new(std::cell::Cell::new(
+                    task.and_then(hawdb_core::RuntimeTaskContext::wait_deadline),
+                )),
+            },
+        };
+        *guard = Some(next);
+        previous
+    });
+    let _restore = Restore(previous);
     operation()
 }
 
 /// Takes the catalog metadata lock, waiting for a holder within the bound
 /// described by [`with_catalog_lock_wait`]. No other lock is taken here.
 fn acquire_catalog_metadata_waiting(branches: &SourceDirectory) -> Result<CatalogMetadataLease> {
-    let task = CATALOG_LOCK_TASK.with(|task| task.borrow().clone());
+    acquire_catalog_metadata_waiting_with(branches, || {
+        CatalogMetadataLease::acquire_captured(branches)
+    })
+}
+
+fn acquire_catalog_metadata_waiting_read_only(
+    branches: &SourceDirectory,
+) -> Result<Option<CatalogMetadataLease>> {
+    acquire_catalog_metadata_waiting_with(branches, || {
+        CatalogMetadataLease::acquire_captured_read_only(branches)
+    })
+}
+
+fn acquire_catalog_metadata_waiting_with<T>(
+    _branches: &SourceDirectory,
+    mut try_acquire: impl FnMut() -> io::Result<T>,
+) -> Result<T> {
+    let scope = CATALOG_LOCK_SCOPE.with(|scope| scope.borrow().clone());
+    let task = scope.as_ref().and_then(|scope| scope.task.clone());
     let stopped = |task: &Option<hawdb_core::RuntimeTaskContext>| {
         task.as_ref().map_or(Ok(()), |task| {
             task.checkpoint().map_err(HawDBError::RuntimeTaskStopped)
@@ -602,17 +725,21 @@ fn acquire_catalog_metadata_waiting(branches: &SourceDirectory) -> Result<Catalo
     let mut bound = None;
     let mut pause = std::time::Duration::from_millis(1);
     loop {
-        match CatalogMetadataLease::acquire_captured(branches) {
+        match try_acquire() {
             Ok(lease) => return Ok(lease),
             Err(error) if error.kind() == io::ErrorKind::WouldBlock => {}
             Err(error) => return Err(error.into()),
         }
         let now = hawdb_core::time::Instant::now();
         let (started, deadline) = *bound.get_or_insert_with(|| {
-            let deadline = task
-                .as_ref()
-                .and_then(hawdb_core::RuntimeTaskContext::wait_deadline)
-                .unwrap_or_else(|| now.checked_add(CATALOG_METADATA_LOCK_WAIT).unwrap_or(now));
+            let shared_deadline = scope.as_ref().and_then(|scope| scope.deadline.get());
+            let deadline = shared_deadline.unwrap_or_else(|| {
+                let deadline = now.checked_add(CATALOG_METADATA_LOCK_WAIT).unwrap_or(now);
+                if let Some(scope) = &scope {
+                    scope.deadline.set(Some(deadline));
+                }
+                deadline
+            });
             (now, deadline)
         });
         stopped(&task)?;

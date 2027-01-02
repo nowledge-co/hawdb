@@ -222,7 +222,9 @@ fn candidates(
     let set = reader.build_candidate_set(
         CandidateFilter {
             predicates: &predicates,
+            typed_predicates: None,
             eligible: None,
+            overlay: None,
         },
         &mut report,
         &mut metrics,
@@ -545,8 +547,13 @@ fn corrupt_postings_ranges_fail_closed() {
 
     let error = candidates(&reader, &filter, None).unwrap_err();
     assert!(
-        matches!(&error, HawDBError::Storage(message) if message.contains("postings payload checksum mismatch")),
+        matches!(&error, HawDBError::SearchProjectionIntegrity { detail, .. } if detail.contains("postings payload checksum mismatch")),
         "{error:?}"
+    );
+    assert!(
+        matches!(&error, HawDBError::SearchProjectionIntegrity { artifact: Some(artifact), .. }
+            if artifact.path == reader.manifest.segments[0].metadata_payload_file),
+        "the damaged file is named: {error:?}"
     );
     let mut options = options(10, None);
     options.metadata_filters = filter.clone();
@@ -557,7 +564,7 @@ fn corrupt_postings_ranges_fail_closed() {
     }
     let error = query_candidates(&reader, &filter, None).unwrap_err();
     assert!(
-        matches!(&error, HawDBError::Storage(message) if message.contains("postings payload checksum mismatch")),
+        matches!(&error, HawDBError::SearchProjectionIntegrity { detail, .. } if detail.contains("postings payload checksum mismatch")),
         "{error:?}"
     );
     // The metadata scan never reads the postings range.
@@ -805,7 +812,7 @@ fn payload_validation_refuses_inconsistent_postings() {
         mutate(&mut corrupt);
         let result = select(&corrupt, &team);
         assert!(
-            matches!(&result, Err(HawDBError::Storage(message)) if message.contains("postings")),
+            matches!(&result, Err(HawDBError::SearchProjectionIntegrity { detail: message, .. }) if message.contains("postings")),
             "mutation {number}: {result:?}"
         );
     }
@@ -976,4 +983,101 @@ fn postings_respect_documents_overwritten_or_deleted_in_newer_layers() {
     }
     drop(reader);
     fs::remove_dir_all(path).unwrap();
+}
+
+#[test]
+fn select_matches_on_stack_and_heap_mask_paths() {
+    use hawdb_executor::{QueryMemoryClass, QueryMemoryLedger};
+    let budget = NonZeroUsize::new(64 << 10).unwrap();
+    let ledger = QueryMemoryLedger::new(budget);
+    let account = ledger.account(QueryMemoryClass::ExternalRead, "postings select", budget);
+
+    for count in [3usize, 260usize] {
+        let documents = (0..count)
+            .map(|index| SearchDocument {
+                id: format!("doc:{index:04}"),
+                title: String::new(),
+                content: String::new(),
+                embedding: None,
+                metadata: BTreeMap::from([(
+                    "team".to_string(),
+                    if index % 3 == 0 { "alpha" } else { "beta" }.to_string(),
+                )]),
+            })
+            .collect::<Vec<_>>();
+        let encoded = encode(&documents, None, 1 << 20, || Ok(()))
+            .unwrap()
+            .expect("encoded postings");
+        let range = SearchOutOfCoreRange {
+            offset: 0,
+            length: encoded.payload.len() as u64,
+            checksum: checksum_bytes(&encoded.payload),
+            entry_count: count,
+        };
+        let descriptor = SearchSegmentDescriptorEntry {
+            segment_id: 1,
+            document_count: count,
+            first_document_id: documents[0].id.clone(),
+            last_document_id: documents[count - 1].id.clone(),
+            payload_range: None,
+            metadata: Default::default(),
+            has_typed_synopsis: false,
+            typed_synopsis: BTreeMap::new(),
+        };
+        let layout = SearchOutOfCoreSegmentLayout {
+            segment_id: 1,
+            vector_ordinal_base: 0,
+            metadata: range,
+            vectors: SearchOutOfCoreRange {
+                entry_count: 0,
+                ..range
+            },
+            postings: Some(range),
+        };
+        let segment = Segment::parse(&encoded.payload, &descriptor, &layout).unwrap();
+        let filter = BTreeMap::from([("team".to_string(), "alpha".to_string())]);
+        let preds = predicates(&filter);
+        let query = Query::new(&preds, None).unwrap().unwrap();
+        let selection = segment
+            .select(&query, Some(&account), &mut || Ok(()))
+            .unwrap()
+            .expect("indexed predicate");
+        let expected = (0..count)
+            .filter(|index| index % 3 == 0)
+            .collect::<Vec<_>>();
+        assert_eq!(selection.indexes(), expected.as_slice(), "count={count}");
+        drop(selection);
+        assert_eq!(ledger.snapshot().used_bytes, 0, "count={count}");
+        let mut visited = Vec::new();
+        assert!(
+            segment
+                .visit_selected(
+                    &query,
+                    Some(&account),
+                    &mut || Ok(()),
+                    |index, match_count| {
+                        assert_eq!(match_count, expected.len(), "match_count count={count}");
+                        visited.push(index);
+                        Ok(())
+                    }
+                )
+                .unwrap(),
+            "visit_selected count={count}"
+        );
+        assert_eq!(visited, expected, "visit_selected count={count}");
+        assert_eq!(
+            ledger.snapshot().used_bytes,
+            0,
+            "visit_selected count={count}"
+        );
+        let stopped = segment.visit_selected(&query, Some(&account), &mut || Ok(()), |_, _| {
+            Err(HawDBError::Execution("stop".into()))
+        });
+        assert!(stopped.is_err(), "visit_selected error count={count}");
+        assert_eq!(
+            ledger.snapshot().used_bytes,
+            0,
+            "visit_selected error refund count={count}"
+        );
+    }
 }

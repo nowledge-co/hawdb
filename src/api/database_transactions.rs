@@ -16,7 +16,28 @@ impl Database {
     /// .. }` with no transaction open. To bound that wait by the caller's
     /// own deadline, use [`Self::begin_transaction_with_context`].
     pub fn begin_transaction(&mut self) -> Result<DatabaseTransaction<'_>> {
-        self.begin_transaction_inner(None)
+        self.begin_transaction_inner_with_options(&TransactionOptions::default(), None)
+    }
+
+    /// Begins a transaction with explicit typed [`TransactionOptions`] (for
+    /// example, a custom cumulative authoritative relational index read
+    /// budget). The begin-time wait is bounded as for
+    /// [`Self::begin_transaction`].
+    pub fn begin_transaction_with_options(
+        &mut self,
+        options: TransactionOptions,
+    ) -> Result<DatabaseTransaction<'_>> {
+        self.begin_transaction_inner_with_options(&options, None)
+    }
+
+    /// Begins a transaction with explicit typed [`TransactionOptions`] and
+    /// cooperative host cancellation.
+    pub fn begin_transaction_with_options_and_context(
+        &mut self,
+        options: TransactionOptions,
+        task_context: &hawdb_core::RuntimeTaskContext,
+    ) -> Result<DatabaseTransaction<'_>> {
+        self.begin_transaction_inner_with_options(&options, Some(task_context.clone()))
     }
 
     /// Begins a transaction with explicit isolation and retained-evidence
@@ -86,8 +107,17 @@ impl Database {
         &mut self,
         task_context: Option<hawdb_core::RuntimeTaskContext>,
     ) -> Result<DatabaseTransaction<'_>> {
+        self.begin_transaction_inner_with_options(&TransactionOptions::default(), task_context)
+    }
+
+    pub(super) fn begin_transaction_inner_with_options(
+        &mut self,
+        options: &TransactionOptions,
+        task_context: Option<hawdb_core::RuntimeTaskContext>,
+    ) -> Result<DatabaseTransaction<'_>> {
         query_runtime::query_runtime_checkpoint(task_context.as_ref())?;
-        let (runtime, state) = self.transaction_parts(task_context.as_ref())?;
+        let (runtime, state) =
+            self.transaction_parts_with_options(options, task_context.as_ref())?;
         Ok(DatabaseTransaction {
             db: self,
             runtime,
@@ -96,19 +126,29 @@ impl Database {
         })
     }
 
-    /// Builds the owned runtime and statement state for one transaction.
-    /// Embedded hosts that must own the transaction object (rather than
-    /// borrow `Database`) assemble the same parts and commit through
-    /// [`commit_database_transaction_state`]. `task` bounds the wait at the
-    /// publication barrier (see [`Self::begin_transaction_with_context`]).
+    #[cfg(test)]
     pub(crate) fn transaction_parts(
         &mut self,
         task: Option<&hawdb_core::RuntimeTaskContext>,
     ) -> Result<(DatabaseTransactionRuntime, DatabaseTransactionState)> {
-        self.runtime.get_mut_for_task(task)?;
+        self.transaction_parts_with_options(&TransactionOptions::default(), task)
+    }
+
+    /// Builds the owned runtime and statement state for one transaction with
+    /// explicit [`TransactionOptions`]. Embedded hosts that must own the
+    /// transaction object (rather than borrow `Database`) assemble the same
+    /// parts and commit through [`commit_database_transaction_state`]. `task`
+    /// bounds the wait at the publication barrier (see
+    /// [`Self::begin_transaction_with_context`]).
+    pub(crate) fn transaction_parts_with_options(
+        &mut self,
+        options: &TransactionOptions,
+        task: Option<&hawdb_core::RuntimeTaskContext>,
+    ) -> Result<(DatabaseTransactionRuntime, DatabaseTransactionState)> {
+        self.runtime.get_mut_for_begin_transaction(task)?;
         Ok((
             DatabaseTransactionRuntime::from_database(self)?,
-            DatabaseTransactionState::from_database(self)?,
+            DatabaseTransactionState::from_database_with_options(self, options)?,
         ))
     }
 
@@ -216,8 +256,8 @@ impl Database {
     ) -> Result<DatabaseReadTransaction> {
         let mut snapshot =
             self.read_transaction_state(projection_relational, task_context, plan_cache)?;
-        snapshot.slow_query_snapshot = self.slow_query_log.borrow().snapshot();
-        snapshot.statement_summary_snapshot = self.statement_summary.borrow().snapshot();
+        snapshot.slow_query_snapshot = self.slow_query_log.borrow().shared_snapshot();
+        snapshot.statement_summary_snapshot = self.statement_summary.borrow().shared_snapshot();
         Ok(snapshot)
     }
 
@@ -233,8 +273,9 @@ impl Database {
             DatabaseReadTransaction {
                 session_config: SessionConfig::default(),
                 system_variables: self.system_variables.clone(),
-                catalog: runtime.catalog.clone(),
-                store: runtime.store.snapshot_for_read(),
+                catalog: Arc::new(runtime.catalog.clone()),
+                store: Arc::new(runtime.store.snapshot_for_read()),
+                snapshot_store: crate::store::GraphStore::snapshot_for_read,
                 published_read_view,
                 optimizer: runtime.optimizer.clone(),
                 plan_cache: plan_cache.map_or_else(
@@ -249,9 +290,13 @@ impl Database {
                 ),
                 relational_plan_template_cache: Arc::clone(&runtime.relational_plan_template_cache),
                 optimizer_planning_cache: Arc::clone(&runtime.optimizer_planning_cache),
-                slow_query_snapshot: Vec::new(),
-                statement_summary_snapshot: Vec::new(),
-                config: self.config.clone(),
+                slow_query_snapshot: Arc::default(),
+                statement_summary_snapshot: Arc::default(),
+                config: {
+                    let mut config = self.config.clone();
+                    config.relational_index_mode = runtime.store.relational_index_mode();
+                    config
+                },
                 branch_catalog_path: self.branch_catalog_path_from_runtime(&runtime).ok(),
                 current_branch: self.current_branch_from_runtime(&runtime),
                 projection_relational,

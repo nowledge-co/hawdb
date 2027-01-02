@@ -26,16 +26,40 @@ rust_library(
         "//crates/ddl:hawdb_ddl",
         "//crates/plan-cypher:hawdb_plan_cypher",
         "//crates/qos:hawdb_qos",
-        "//crates/storage:hawdb_storage",
+        "//crates/storage-contracts:hawdb_storage_contracts",
     ],
     proc_macro_deps = all_crate_deps(proc_macro = True),
 )
+
+_SOAK_CARTESIAN_TEST = "batch::tests::scan_permits::soak_cartesian_label_scans_fit_the_estimate_grant"
 
 rust_test(
     name = "hawdb_executor_unit_tests",
     # The complete endpoint-resolution oracle retains 3,000 nodes and every
     # indexed/unindexed reference scan. Keep it off the compilation/test pool
-    # rather than changing fixtures, assertions, profiles or its deadline.
+    # rather than changing fixtures, assertions, or profiles. Give the suite
+    # a finite 900s deadline after isolating the dominant cartesian soak test
+    # (#1466).
+    timeout = "long",
+    args = ["--skip", _SOAK_CARTESIAN_TEST],
+    tags = ["exclusive"],
+    crate = ":hawdb_executor",
+    edition = "2024",
+    aliases = aliases(normal_dev = True, proc_macro_dev = True),
+    deps = all_crate_deps(normal_dev = True),
+    proc_macro_deps = all_crate_deps(proc_macro_dev = True),
+)
+
+rust_test(
+    name = "hawdb_executor_soak_cartesian_tests",
+    # Isolated from hawdb_executor_unit_tests (#1466) because this 1,024-node
+    # out-of-core cartesian scan dominates the unit binary's wall time while
+    # retaining its full fixture, assertions, and memory-ledger checks.
+    timeout = "long",
+    args = [
+        _SOAK_CARTESIAN_TEST,
+        "--exact",
+    ],
     tags = ["exclusive"],
     crate = ":hawdb_executor",
     edition = "2024",
@@ -87,27 +111,11 @@ rust_test(
 test_suite(
     name = "hawdb_executor_tests",
     tests = [
+        ":hawdb_executor_soak_cartesian_tests",
         ":hawdb_executor_unit_tests",
         ":hawdb_morsel_oracle_tests",
-        ":hawdb_projection_allocation_tests",
         ":hawdb_query_observer_release_tests",
     ],
-)
-
-rust_test(
-    name = "hawdb_projection_allocation_tests",
-    srcs = ["tests/projection_allocation.rs"],
-    crate_root = "tests/projection_allocation.rs",
-    size = "small",
-    edition = "2024",
-    aliases = aliases(normal_dev = True, proc_macro_dev = True),
-    deps = all_crate_deps(normal_dev = True) + [
-        ":hawdb_executor",
-        "//crates/core:hawdb_core",
-        "//crates/plan-cypher:hawdb_plan_cypher",
-        "//crates/storage:hawdb_storage",
-    ],
-    proc_macro_deps = all_crate_deps(proc_macro_dev = True),
 )
 
 rust_test(

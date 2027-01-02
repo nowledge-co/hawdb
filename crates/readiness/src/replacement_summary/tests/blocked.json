@@ -1,4 +1,5 @@
 {
+  "baseline_revision": "7fedeeee27472762959cb0e048922e351ed81f7e",
   "bundle": {
     "cutover": {
       "blockers": [
@@ -50,6 +51,7 @@
     "active_search_route_ownership": {
       "blocker_codes": null,
       "explicit_route_count": null,
+      "hawdb_route_count": null,
       "lancedb_route_count": null,
       "lancedb_routes": [],
       "missing_required_routes": [],
@@ -58,8 +60,7 @@
       "protocol": null,
       "ready": false,
       "require_all_hawdb": null,
-      "required_route_count": null,
-      "hawdb_route_count": null
+      "required_route_count": null
     },
     "active_search_route_readiness": {
       "blocker_codes": null,
@@ -70,6 +71,7 @@
       "evidence_route_count": null,
       "fail_soft_not_ready_routes": [],
       "fail_soft_reason_codes_not_ready_routes": [],
+      "hawdb_route_count": null,
       "lancedb_handle_required_route_count": null,
       "lancedb_handle_required_routes": [],
       "metadata_pushdown_not_ready_routes": [],
@@ -85,7 +87,6 @@
       "repair_rebuild_markers_not_ready_routes": [],
       "require_all_hawdb": null,
       "required_route_count": null,
-      "hawdb_route_count": null,
       "zero_vector_semantics_not_ready_routes": []
     },
     "blocker_summary": {
@@ -871,9 +872,6 @@
           "workload_fixture_evidence.failed_bounded_expansion_probe_count",
           "workload_fixture_evidence.search_metadata_probe_count",
           "workload_fixture_evidence.failed_search_metadata_probe_count",
-          "workload_fixture_evidence.graph_rag_probe_count",
-          "workload_fixture_evidence.failed_graph_rag_probe_count",
-          "workload_fixture_evidence.graph_rag_reports",
           "workload_fixture_evidence.source_projection_probe_count",
           "workload_fixture_evidence.failed_source_projection_probe_count",
           "workload_fixture_evidence.source_projection_reports",
@@ -1161,6 +1159,7 @@
     "search_route_ownership": {
       "blocker_codes": null,
       "explicit_route_count": null,
+      "hawdb_route_count": null,
       "lancedb_route_count": null,
       "lancedb_routes": [],
       "missing_required_routes": [],
@@ -1169,8 +1168,7 @@
       "protocol": null,
       "ready": false,
       "require_all_hawdb": null,
-      "required_route_count": null,
-      "hawdb_route_count": null
+      "required_route_count": null
     },
     "shadow_evidence": {
       "contract_wrapper_identity": null,
@@ -1201,12 +1199,9 @@
       "blocker_codes": null,
       "bounded_expansion_probe_count": null,
       "failed_bounded_expansion_probe_count": null,
-      "failed_graph_rag_probe_count": null,
       "failed_query_count": null,
       "failed_search_metadata_probe_count": null,
       "failed_source_projection_probe_count": null,
-      "graph_rag_probe_count": null,
-      "graph_rag_reports": null,
       "present": false,
       "protocol": null,
       "query_count": null,
@@ -1216,6 +1211,5 @@
       "source_projection_probe_count": null,
       "source_projection_reports": null
     }
-  },
-  "baseline_revision": "7fedeeee27472762959cb0e048922e351ed81f7e"
+  }
 }

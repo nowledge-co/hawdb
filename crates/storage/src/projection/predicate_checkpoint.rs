@@ -235,8 +235,14 @@ fn predicate(
     sink.node()?;
     sink.bytes(b"l", layers)?;
     match item {
-        ProjectedRelationshipPredicate::And(predicates) => {
-            string(sink, "and", layers + 1)?;
+        ProjectedRelationshipPredicate::And(predicates)
+        | ProjectedRelationshipPredicate::Or(predicates) => {
+            let operator = if matches!(item, ProjectedRelationshipPredicate::And(_)) {
+                "and"
+            } else {
+                "or"
+            };
+            string(sink, operator, layers + 1)?;
             sink.bytes(b",", layers)?;
             sink.bytes(b"l", layers + 1)?;
             for (index, item) in predicates.iter().enumerate() {
@@ -250,20 +256,51 @@ fn predicate(
             property,
             value: leaf,
         }
+        | ProjectedRelationshipPredicate::Ne {
+            property,
+            value: leaf,
+        }
+        | ProjectedRelationshipPredicate::Lt {
+            property,
+            value: leaf,
+        }
+        | ProjectedRelationshipPredicate::Lte {
+            property,
+            value: leaf,
+        }
+        | ProjectedRelationshipPredicate::Gt {
+            property,
+            value: leaf,
+        }
         | ProjectedRelationshipPredicate::Gte {
             property,
             value: leaf,
         } => {
-            let operator = if matches!(item, ProjectedRelationshipPredicate::Eq { .. }) {
-                "eq"
-            } else {
-                "gte"
+            let operator = match item {
+                ProjectedRelationshipPredicate::Eq { .. } => "eq",
+                ProjectedRelationshipPredicate::Ne { .. } => "ne",
+                ProjectedRelationshipPredicate::Lt { .. } => "lt",
+                ProjectedRelationshipPredicate::Lte { .. } => "lte",
+                ProjectedRelationshipPredicate::Gt { .. } => "gt",
+                ProjectedRelationshipPredicate::Gte { .. } => "gte",
+                _ => unreachable!("matched above"),
             };
             string(sink, operator, layers + 1)?;
             sink.bytes(b",", layers)?;
             string(sink, property, layers + 1)?;
             sink.bytes(b",", layers)?;
             value(sink, leaf, layers + 1)?;
+        }
+        ProjectedRelationshipPredicate::IsNull { property }
+        | ProjectedRelationshipPredicate::IsNotNull { property } => {
+            let operator = if matches!(item, ProjectedRelationshipPredicate::IsNull { .. }) {
+                "is_null"
+            } else {
+                "is_not_null"
+            };
+            string(sink, operator, layers + 1)?;
+            sink.bytes(b",", layers)?;
+            string(sink, property, layers + 1)?;
         }
     }
     Ok(())

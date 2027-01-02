@@ -5,6 +5,11 @@
 
 use super::*;
 
+enum PlanningEviction {
+    GraphStatistics,
+    All,
+}
+
 /// How a caller-triggered checkpoint is admitted (#2070).
 pub(crate) enum CheckpointAdmission<'a> {
     /// A synchronous schema checkpoint inside commit, recovery or branch
@@ -51,7 +56,7 @@ pub(crate) enum ExplicitCheckpointWork<'a> {
     /// An exempt synchronous checkpoint, measured but never refused.
     Measured(hawdb_storage::background::CheckpointMemoryMeter),
     /// Charged to the permit of the admitted query that runs it.
-    CallerPermit(hawdb_storage::background::CheckpointWorkContext),
+    CallerPermit(hawdb_storage::background::CallerPermitCheckpointWork),
     /// Charged to an explicit maintenance admission, kept alive until
     /// publication completes.
     Admitted(ExplicitAdmissionRef<'a>),
@@ -64,7 +69,7 @@ impl ExplicitCheckpointWork<'_> {
         match self {
             Self::Unadmitted => Default::default(),
             Self::Measured(memory) => memory.work_context(),
-            Self::CallerPermit(work) => work.clone(),
+            Self::CallerPermit(caller) => caller.work().clone(),
             Self::Admitted(admission) => admission.get_mut().work(),
         }
     }
@@ -142,6 +147,15 @@ impl SynchronousSchemaCheckpointMemoryLedger {
             report.explicit_ceiling_raises = report
                 .explicit_ceiling_raises
                 .saturating_add(u64::from(admission.ceiling_raises() > 0));
+        });
+    }
+
+    fn record_caller_permit(&self, ceiling_bytes: u64, peak_bytes: u64) {
+        self.update(|report| {
+            report.explicit_runs = report.explicit_runs.saturating_add(1);
+            report.explicit_last_planned_ceiling_bytes = ceiling_bytes;
+            report.explicit_last_working_ceiling_bytes = ceiling_bytes;
+            report.explicit_last_peak_bytes = peak_bytes;
         });
     }
 
@@ -280,7 +294,7 @@ impl Database {
 
     /// The runtime governor memory capacity that [`Self::checkpoint_context`]
     /// and [`Self::settle_pending_schema_checkpoints_context`] need (#2070):
-    /// [`crate::CHECKPOINT_WORKING_MEMORY_FLOOR_BYTES`] (17,949,600 bytes
+    /// [`crate::CHECKPOINT_WORKING_MEMORY_FLOOR_BYTES`] (67,108,864 bytes
     /// with the default configuration), the fixed 64 KiB owner charge plus
     /// the rest of the floor. It is the same requirement as an automatic
     /// checkpoint round's, and the same on [`crate::ConcurrentDatabase`] and
@@ -289,8 +303,9 @@ impl Database {
     /// byte less and it is refused at once with a non-retryable
     /// [`HawDBError::RuntimeAdmissionRefused`]. Memory a checkpoint needs
     /// beyond the floor is admitted incrementally and is not part of this
-    /// requirement. Backup and the relational compactions add their own
-    /// allowances to it.
+    /// requirement. Backup and row-page compaction share the same
+    /// requirement; overflow compaction adds its unhydrated closure scan
+    /// allowance.
     pub fn explicit_checkpoint_capacity_required_bytes(&self) -> u64 {
         explicit_checkpoint_capacity_required_bytes()
     }
@@ -512,21 +527,22 @@ impl Database {
 
     /// [`Self::compact_relational_row_pages`] under the caller's admission
     /// wait, cancellation and deadline. With a runtime governor the
-    /// compaction is admitted as Foreground maintenance with a memory
-    /// controller (its configured allowance up front), with the ordering of
+    /// compaction is admitted as Foreground maintenance with the shared
+    /// 64 KiB owner charge and a memory controller, with the ordering of
     /// [`Self::checkpoint_context`]: admission first, without suspending the
     /// automatic owner, then suspension, capture and a ceiling raise if the
-    /// source grew. A refusal is the typed `RuntimeAdmissionRefused`.
+    /// source grew. A refusal is the typed `RuntimeAdmissionRefused`; an
+    /// enabled columnar shadow acquires its own builder reservation after
+    /// publication (#2099).
     ///
-    /// Working-memory floor (#2081, #2070): the admission reserves
-    /// [`crate::CHECKPOINT_WORKING_MEMORY_FLOOR_BYTES`] up front with the
-    /// owner charge, and returns the unused part once the checkpoint is
-    /// published. When the owner charge plus the floor exceed the runtime
-    /// governor's memory capacity the call is refused at once, before
-    /// planning and without waiting, with a non-retryable
-    /// [`HawDBError::RuntimeAdmissionRefused`] (`memory_saturated`), holding
-    /// nothing; hosts must not run in that state. A refusal because other
-    /// work holds the memory is retryable.
+    /// Working-memory floor (#2081, #2070, #2099): the admission reserves
+    /// [`crate::CHECKPOINT_WORKING_MEMORY_FLOOR_BYTES`] up front (owner charge
+    /// included), and returns the unused part once the checkpoint is
+    /// published. When the floor exceeds the runtime governor's memory
+    /// capacity the call is refused at once, before planning and without
+    /// waiting, with a non-retryable [`HawDBError::RuntimeAdmissionRefused`]
+    /// (`memory_saturated`), holding nothing; hosts must not run in that
+    /// state. A refusal because other work holds the memory is retryable.
     ///
     /// Invariant: while the call waits for admission it holds no runtime
     /// guard or store lock, and the automatic checkpoint is not suspended.
@@ -538,10 +554,13 @@ impl Database {
         task: &hawdb_core::RuntimeTaskContext,
     ) -> Result<crate::store::RelationalRowPageCompactionReport> {
         self.ensure_writable()?;
-        // Admit first (#2070): a caller waiting for admission must not keep
-        // the automatic owner suspended.
+        // Admit first (#2070, #2099): a caller waiting for admission must not
+        // keep the automatic owner suspended. The owner charge is the same
+        // 64 KiB as ordinary explicit checkpoints; transient buffers charge
+        // incrementally on the floor and governor.
         let mut admission = self.admit_explicit_before_suspension(task, false, |snapshot| {
-            snapshot.relational_row_page_compaction_admission_bytes(config)
+            snapshot.relational_row_page_compaction_admission_bytes(config)?;
+            Ok(hawdb_storage::background::EXPLICIT_CHECKPOINT_OWNER_MEMORY_BYTES)
         })?;
         let _suspension = self.runtime.suspend_automatic_checkpoint()?;
         let oldest_reader_epoch = self
@@ -551,6 +570,7 @@ impl Database {
             .lock()
             .expect("database reader pins lock should not be poisoned")
             .oldest_epoch();
+        let caller_admitted = admission.is_some();
         let result = {
             let mut branch_runtime_access = self.runtime.get_mut()?;
             let branch_runtime = &mut *branch_runtime_access;
@@ -563,6 +583,18 @@ impl Database {
             )
         };
         self.record_explicit_maintenance(admission.as_ref())?;
+        // Release the maintenance permit's CPU/IO slots before the columnar
+        // shadow takes its own non-waiting reservation (#2099).
+        drop(admission);
+        if caller_admitted
+            && let Ok(ref report) = result
+            && self.config.graph_columnar_shadow_checkpoint
+        {
+            self.runtime
+                .get_mut()?
+                .store
+                .record_deferred_columnar_shadow_checkpoint(report.source_commit_epoch);
+        }
         result
     }
 
@@ -639,6 +671,7 @@ impl Database {
 
     /// Refuses explicit maintenance on a read-only handle before any
     /// admission is made (#2070).
+    #[cfg(feature = "nowledge-integration")]
     pub(crate) fn ensure_explicit_maintenance_writable(&self) -> Result<()> {
         self.ensure_writable()
     }
@@ -653,7 +686,7 @@ impl Database {
     /// checkpoint does: metered, never admitted or refused (#2070). Tests use
     /// it to publish a generation on a governor below the working-memory
     /// floor, where every explicit checkpoint is refused.
-    #[cfg(test)]
+    #[cfg(all(test, feature = "background-maintenance", not(target_arch = "wasm32")))]
     pub(crate) fn checkpoint_exempt_for_test(&mut self) -> Result<()> {
         self.checkpoint_internal(None, CheckpointAdmission::Exempt)
     }
@@ -683,9 +716,7 @@ impl Database {
         let mut explicit = match admission {
             CheckpointAdmission::Exempt => ExplicitCheckpointWork::Measured(Default::default()),
             CheckpointAdmission::PreAdmitted(task) => ExplicitCheckpointWork::CallerPermit(
-                hawdb_storage::background::CheckpointWorkContext::new(
-                    task.clone().without_io_wave_controller(),
-                ),
+                hawdb_storage::background::CallerPermitCheckpointWork::new(task),
             ),
             CheckpointAdmission::Admitted(admission) => {
                 ExplicitCheckpointWork::Admitted(ExplicitAdmissionRef::Borrowed(admission))
@@ -742,12 +773,22 @@ impl Database {
                 Ok(())
             }
         };
-        if let ExplicitCheckpointWork::Admitted(admission) = &mut explicit {
-            // Published (or nothing to publish): return the unused part of
-            // the up-front floor before the adopt step (#2081).
-            admission.get_mut().release_unused_floor();
-            self.synchronous_schema_checkpoint_memory
-                .record_explicit(admission.get_mut());
+        match &mut explicit {
+            ExplicitCheckpointWork::Admitted(admission) => {
+                // Published (or nothing to publish): return the unused part of
+                // the up-front floor before the adopt step (#2081).
+                admission.get_mut().release_unused_floor();
+                self.synchronous_schema_checkpoint_memory
+                    .record_explicit(admission.get_mut());
+            }
+            ExplicitCheckpointWork::CallerPermit(caller) => {
+                if let Some((ceiling_bytes, peak_bytes)) = caller.measured_memory() {
+                    self.synchronous_schema_checkpoint_memory
+                        .record_caller_permit(ceiling_bytes, peak_bytes);
+                }
+                caller.close();
+            }
+            _ => {}
         }
         self.record_checkpoint_adopt()?;
         if durable && let Some(telemetry) = &self.telemetry {
@@ -811,6 +852,7 @@ impl Database {
             ) => Err(HawDBError::StorageIntegrity(format!(
                 "canonical relational row schema checkpoint failed after {context}; the durable WAL remains authoritative and writable reopen will retry: {error}"
             ))),
+            Err(error) if error.requires_storage_reopen() => Err(error),
             // A resource or budget refusal publishes nothing: the previous
             // checkpoint stays selected and the WAL stays authoritative. The
             // committed operation stands; the checkpoint stays pending
@@ -850,6 +892,72 @@ impl Database {
                 .checkpoint_generation_retention
                 .retains_previous(),
         })
+    }
+
+    /// Captures the descriptor reservation, durability flag, current commit
+    /// epoch, and immutable COW checkpoint source under a brief exclusive
+    /// database borrow so callers can run `source.prepare_with(...)` off-lock
+    /// (#2203).
+    #[cfg(feature = "nowledge-integration")]
+    pub(crate) fn begin_off_lock_checkpoint(
+        &mut self,
+    ) -> Result<(
+        DatabaseCheckpointSource,
+        bool,
+        u64,
+        Option<hawdb_storage::file_descriptors::DescriptorReservation>,
+    )> {
+        let descriptor_operation = self.internal_descriptor_operation()?;
+        self.ensure_writable()?;
+        let (durable, commit_epoch) = {
+            let runtime = self.runtime.get()?;
+            (
+                runtime.store.storage_recovery_report().durable,
+                runtime.store.commit_epoch(),
+            )
+        };
+        let source = self.checkpoint_source()?;
+        Ok((source, durable, commit_epoch, descriptor_operation))
+    }
+
+    #[cfg(feature = "nowledge-integration")]
+    pub(crate) fn current_commit_epoch(&self) -> Result<u64> {
+        Ok(self.runtime.get()?.store.commit_epoch())
+    }
+
+    #[cfg(feature = "nowledge-integration")]
+    pub(crate) fn finish_noop_checkpoint(
+        &mut self,
+        reclamation_work: &hawdb_storage::background::CheckpointWorkContext,
+    ) -> Result<()> {
+        let mut runtime = self.runtime.get_mut()?;
+        runtime.store.reclaim_version_history();
+        // Nothing new to publish: still retry object debt left by an
+        // earlier post-publication sweep (#1736).
+        runtime
+            .store
+            .retry_pending_object_reclamation_with_work_context(reclamation_work);
+        Ok(())
+    }
+
+    #[cfg(feature = "nowledge-integration")]
+    pub(crate) fn record_checkpoint_telemetry(
+        &self,
+        started: hawdb_core::time::Instant,
+        success: bool,
+    ) -> Result<()> {
+        if let Some(telemetry) = &self.telemetry {
+            telemetry.record_kernel(KernelTelemetry {
+                operation: KernelTelemetryOperation::Checkpoint,
+                success,
+                elapsed_micros: elapsed_micros(started),
+                item_count: 1,
+                byte_count: 0,
+                fsync_micros: 0,
+                generation: self.storage_reclamation_watermark()?.checkpoint_epoch,
+            });
+        }
+        Ok(())
     }
 
     pub(crate) fn publish_prepared_checkpoint(
@@ -973,12 +1081,12 @@ impl Database {
     }
 
     fn record_checkpoint_adopt(&mut self) -> Result<()> {
-        if let Some(peak) = self
+        let peak = self
             .runtime
             .get_mut()?
             .store
-            .take_checkpoint_adopt_peak_bytes()
-        {
+            .take_checkpoint_adopt_peak_bytes();
+        if let Some(peak) = peak {
             self.synchronous_schema_checkpoint_memory.record_adopt(peak);
         }
         Ok(())
@@ -1005,6 +1113,47 @@ impl Database {
         destination: impl AsRef<Path>,
     ) -> Result<StorageRestoreReport> {
         restore_storage_backup(backup, destination)
+    }
+
+    pub fn probe_storage(path: impl AsRef<Path>) -> Result<StorageProbe> {
+        probe_storage(path)
+    }
+
+    /// Pure read-only pre-upgrade status check built on [`Self::probe_storage`] (#2008).
+    pub fn upgrade_status(
+        path: impl AsRef<Path>,
+        backup_dir: Option<&Path>,
+    ) -> Result<hawdb_storage::upgrade::StorageUpgradeStatus> {
+        hawdb_storage::upgrade::upgrade_status(path, backup_dir)
+    }
+
+    /// Verifies a pre-upgrade backup's `COMPLETE` marker, manifest SHA-256,
+    /// and every file's checksum (#2008).
+    pub fn verify_upgrade_backup(
+        backup_path: impl AsRef<Path>,
+    ) -> Result<hawdb_storage::upgrade::UpgradeBackupMetadata> {
+        hawdb_storage::upgrade::verify_upgrade_backup(backup_path)
+    }
+
+    /// Restores a verified pre-upgrade backup to `destination` and runs a
+    /// read-only [`Self::scrub_storage`] integrity pass on the restored
+    /// directory before returning (#2008).
+    pub fn restore_upgrade_backup(
+        backup_path: impl AsRef<Path>,
+        destination: impl AsRef<Path>,
+    ) -> Result<hawdb_storage::upgrade::UpgradeBackupMetadata> {
+        let destination = destination.as_ref();
+        let metadata = hawdb_storage::upgrade::restore_upgrade_backup(backup_path, destination)?;
+        let mut database = Self::open_with_config(
+            destination,
+            DatabaseConfig {
+                read_only: true,
+                recovery_mode: RecoveryMode::Strict,
+                ..DatabaseConfig::default()
+            },
+        )?;
+        database.scrub_storage()?;
+        Ok(metadata)
     }
 
     /// Shadow write-amplification evidence of the most recent checkpoint,
@@ -1037,6 +1186,7 @@ impl Database {
         })
     }
 
+    #[cfg(feature = "nowledge-integration")]
     pub fn prepare_hawdb_lightning_bootstrap_export(
         &mut self,
     ) -> Result<HawDBLightningBootstrapExport> {
@@ -1056,6 +1206,7 @@ impl Database {
         })
     }
 
+    #[cfg(feature = "nowledge-integration")]
     pub fn hawdb_lightning_initial_import_readiness(
         &self,
         manifest: &HawDBLightningBootstrapManifest,
@@ -1070,6 +1221,7 @@ impl Database {
         })
     }
 
+    #[cfg(feature = "nowledge-integration")]
     pub fn hawdb_lightning_initial_import_cutover_catch_up_report(
         &self,
         session: &HawDBLightningInitialImportSessionReport,
@@ -1084,6 +1236,7 @@ impl Database {
         })
     }
 
+    #[cfg(feature = "nowledge-integration")]
     pub fn hawdb_lightning_initial_import_session_bundle_readiness(
         &self,
         source_bundle: &HawDBLightningInitialImportSourceBundleReadiness,
@@ -1093,6 +1246,7 @@ impl Database {
         hawdb_lightning_initial_import_session_bundle_readiness(source_bundle, session, catch_up)
     }
 
+    #[cfg(feature = "nowledge-integration")]
     pub fn hawdb_lightning_initial_import_decode_durable_state(
         &self,
         manifest: &HawDBLightningBootstrapManifest,
@@ -1101,6 +1255,7 @@ impl Database {
         hawdb_lightning_initial_import_decode_durable_state(manifest, raw)
     }
 
+    #[cfg(feature = "nowledge-integration")]
     pub fn hawdb_lightning_initial_import_startup_readiness(
         &self,
         inputs: HawDBLightningInitialImportReadinessInputs<'_>,
@@ -1115,6 +1270,7 @@ impl Database {
         })
     }
 
+    #[cfg(feature = "nowledge-integration")]
     pub fn hawdb_lightning_initial_import_recovery_readiness(
         &self,
         inputs: HawDBLightningInitialImportReadinessInputs<'_>,
@@ -1129,6 +1285,7 @@ impl Database {
         })
     }
 
+    #[cfg(feature = "nowledge-integration")]
     pub fn hawdb_lightning_initial_import_plan(
         &self,
         encoded_graph_stream: &str,
@@ -1149,6 +1306,7 @@ impl Database {
         })
     }
 
+    #[cfg(feature = "nowledge-integration")]
     pub fn hawdb_lightning_initial_import_plan_with_document_identities(
         &self,
         encoded_graph_stream: &str,
@@ -1171,6 +1329,7 @@ impl Database {
         })
     }
 
+    #[cfg(feature = "nowledge-integration")]
     pub fn hawdb_lightning_initial_import_apply(
         &mut self,
         encoded_graph_stream: &str,
@@ -1189,6 +1348,7 @@ impl Database {
         )
     }
 
+    #[cfg(feature = "nowledge-integration")]
     pub fn hawdb_lightning_initial_import_apply_with_document_identities(
         &mut self,
         encoded_graph_stream: &str,
@@ -1208,6 +1368,7 @@ impl Database {
         )
     }
 
+    #[cfg(feature = "nowledge-integration")]
     pub(super) fn hawdb_lightning_initial_import_apply_internal(
         &mut self,
         encoded_graph_stream: &str,
@@ -1421,6 +1582,7 @@ impl Database {
         })
     }
 
+    #[cfg(feature = "nowledge-integration")]
     pub fn hawdb_lightning_bootstrap_export_background_work_plan(
         &self,
         hint: BackgroundWorkHint,
@@ -1439,6 +1601,7 @@ impl Database {
         })
     }
 
+    #[cfg(feature = "nowledge-integration")]
     pub fn prepare_background_hawdb_lightning_bootstrap_export(
         &mut self,
         policy: &LocalQosPolicy,
@@ -1454,6 +1617,7 @@ impl Database {
         self.prepare_hawdb_lightning_bootstrap_export()
     }
 
+    #[cfg(feature = "nowledge-integration")]
     pub fn prepare_scheduled_background_hawdb_lightning_bootstrap_export(
         &mut self,
     ) -> Result<HawDBLightningBootstrapExport> {
@@ -1473,6 +1637,7 @@ impl Database {
         result
     }
 
+    #[cfg(feature = "nowledge-integration")]
     pub(super) fn hawdb_lightning_bootstrap_export_estimated_operations(&self) -> Result<usize> {
         Ok({
             let runtime = self.runtime.get()?;
@@ -1509,66 +1674,114 @@ impl Database {
         &mut self,
         options: &crate::store::OptimizerStatisticsRefreshOptions,
     ) -> Result<crate::store::OptimizerStatisticsRefreshReport> {
-        self.ensure_writable()?;
-        if !self.runtime.get()?.store.is_out_of_core() {
-            // A resident checkpoint recomputes statistics itself, so the
-            // refreshed resident distributions are published without one.
-            let report = self.refresh_store_optimizer_statistics(options)?;
-            self.invalidate_optimizer_plans_after_statistics_refresh()?;
-            return Ok(report);
-        }
-        let previous_statistics = self.runtime.get()?.store.checkpoint_statistics_snapshot();
-        let previous_dirty_state = self
-            .runtime
-            .get()?
-            .store
-            .advanced_statistics_dirty_snapshot();
-        let mut report = self.refresh_store_optimizer_statistics(options)?;
-        if let Err(error) = self.checkpoint() {
-            self.runtime
-                .get_mut()?
-                .store
-                .restore_checkpoint_statistics(previous_statistics, previous_dirty_state);
-            return Err(error);
-        }
-        report.checkpoint_persisted = true;
-        self.invalidate_optimizer_plans_after_statistics_refresh()?;
-        Ok(report)
+        self.refresh_optimizer_statistics_external_optional(options)?
+            .ok_or_else(|| {
+                HawDBError::Execution(
+                    "optimizer statistics refresh was discarded because the store changed before publication".to_string(),
+                )
+            })
     }
 
-    /// Runs the store refresh under the database write guard and records how
-    /// long the guard was held, including its release.
-    fn refresh_store_optimizer_statistics(
+    /// Computes refreshed optimizer statistics from a pinned read snapshot
+    /// without holding the database write guard, then swaps them in under a
+    /// short write guard (#2033). Returns `Ok(None)` if concurrent writes
+    /// exceeded the bounded dirty-delta window or published newer statistics,
+    /// leaving live statistics intact and incrementing
+    /// `background_refresh_discarded`.
+    fn refresh_optimizer_statistics_external_optional(
         &mut self,
         options: &crate::store::OptimizerStatisticsRefreshOptions,
-    ) -> Result<crate::store::OptimizerStatisticsRefreshReport> {
+    ) -> Result<Option<crate::store::OptimizerStatisticsRefreshReport>> {
+        self.ensure_writable()?;
+        options.validate()?;
+        let (snapshot_store, snapshot_dirty_state, catalog, out_of_core, pin) = {
+            let branch_runtime = self.runtime.get()?;
+            if !branch_runtime.store.has_durable_storage() {
+                return Err(HawDBError::Execution(
+                    "external optimizer statistics refresh requires durable storage".to_string(),
+                ));
+            }
+            let (_view, pin) = Self::pin_runtime_read_view(&branch_runtime);
+            (
+                // Read-only statistics scan: physical retention is already held
+                // by `pin`, so avoid pinning MVCC conflict history (#2163).
+                branch_runtime.store.snapshot_for_read(),
+                branch_runtime.store.advanced_statistics_dirty_snapshot(),
+                branch_runtime.catalog.clone(),
+                branch_runtime.store.is_out_of_core(),
+                pin,
+            )
+        };
+        let computed = snapshot_store.compute_optimizer_statistics_external(&catalog, options);
+        drop(snapshot_store);
+        drop(pin);
+        let (statistics, mut report) = computed?;
         let started;
-        let report = {
+        let outcome = {
             let mut branch_runtime_access = self.runtime.get_mut()?;
             started = std::time::Instant::now();
-            let branch_runtime = &mut *branch_runtime_access;
-            branch_runtime
-                .store
-                .refresh_optimizer_statistics_external(&branch_runtime.catalog, options)
+            branch_runtime_access.store.install_refreshed_statistics(
+                statistics,
+                report.source_commit_epoch,
+                snapshot_dirty_state,
+            )
         };
         self.runtime
             .get()?
             .store
             .record_optimizer_statistics_refresh_write_guard_hold(started.elapsed());
-        report
+        let (previous_statistics, previous_dirty_state) = match outcome {
+            hawdb_storage::store::StatisticsInstallOutcome::Installed {
+                previous_statistics,
+                previous_dirty_state,
+            } => (previous_statistics, previous_dirty_state),
+            hawdb_storage::store::StatisticsInstallOutcome::Discarded => return Ok(None),
+        };
+        if out_of_core {
+            if let Err(error) = self.checkpoint() {
+                self.runtime
+                    .get_mut()?
+                    .store
+                    .restore_checkpoint_statistics(*previous_statistics, previous_dirty_state);
+                return Err(error);
+            }
+            report.checkpoint_persisted = true;
+        }
+        self.evict_planning_caches(PlanningEviction::GraphStatistics)?;
+        Ok(Some(report))
     }
 
-    fn invalidate_optimizer_plans_after_statistics_refresh(&self) -> Result<()> {
-        *self.runtime.get()?.plan_cache.borrow_mut() = PlanCache::with_byte_limits(
+    /// Release the selected runtime's shared physical plans, derived schema
+    /// and statistics snapshots, graph bindings and SQL templates. Resets
+    /// cache counters. Does not modify authoritative statistics, catalog,
+    /// prepared handles or private reader caches. Concurrent requests may
+    /// repopulate caches during or after the call.
+    pub fn clear_query_caches(&self) -> Result<()> {
+        self.evict_planning_caches(PlanningEviction::All)
+    }
+
+    fn evict_planning_caches(&self, scope: PlanningEviction) -> Result<()> {
+        let runtime = self.runtime.get()?;
+        {
+            let mut planning = runtime.optimizer_planning_cache.borrow_mut();
+            match scope {
+                PlanningEviction::GraphStatistics => planning.invalidate_statistics(),
+                PlanningEviction::All => planning.invalidate(),
+            }
+        }
+        let fresh = PlanCache::with_byte_limits(
             self.config.max_plan_cache_entries,
             Some(self.config.max_physical_plan_cache_bytes),
             Some(self.config.max_physical_plan_cache_entry_bytes),
         );
-        self.runtime
-            .get()?
-            .optimizer_planning_cache
-            .borrow_mut()
-            .invalidate();
+        // Release potentially large plan trees after releasing the shared guard.
+        let retired = std::mem::replace(&mut *runtime.plan_cache.borrow_mut(), fresh);
+        drop(retired);
+        // Graph statistics affect graph plan cost. SQL templates bind
+        // independently against a relational schema epoch and parameter shape.
+        if matches!(scope, PlanningEviction::All) {
+            runtime.relational_plan_template_cache.clear();
+        }
         Ok(())
     }
 
@@ -1592,7 +1805,7 @@ impl Database {
             .store
             .record_optimizer_statistics_refresh_write_guard_hold(started.elapsed());
         refreshed?;
-        self.invalidate_optimizer_plans_after_statistics_refresh()
+        self.evict_planning_caches(PlanningEviction::GraphStatistics)
     }
 
     /// Which optimizer-statistics path planning uses, the cached
@@ -1723,8 +1936,7 @@ impl Database {
         let Some(_memory) = self.admit_optimizer_statistics_refresh_memory(options)? else {
             return Ok(None);
         };
-        self.refresh_optimizer_statistics_external(options)
-            .map(Some)
+        self.refresh_optimizer_statistics_external_optional(options)
     }
 
     /// Like [`Self::refresh_background_optimizer_statistics`], admitted and
@@ -1749,9 +1961,7 @@ impl Database {
             return Ok(None);
         };
 
-        let result = self
-            .refresh_optimizer_statistics_external(options)
-            .map(Some);
+        let result = self.refresh_optimizer_statistics_external_optional(options);
         permit.finish_with_outcome(result.is_ok());
         result
     }
@@ -1791,31 +2001,50 @@ impl Database {
 
     pub fn storage_checkpoint_background_work_plan(
         &self,
+        hint: BackgroundWorkHint,
+    ) -> Result<Option<BackgroundWorkPlan>> {
+        let policy = *self.local_qos_scheduler().policy();
+        self.storage_checkpoint_background_work_plan_for(&policy, hint)
+    }
+
+    /// A storage checkpoint is one whole-store durability pass whose cost is
+    /// bounded by the store's dirty delta and checkpoint working-memory floor,
+    /// not by the per-task operation cap meant for incremental background
+    /// units. Its QoS charge is therefore the estimated operation count
+    /// clamped to `policy`'s per-task cap: a small store is charged its real
+    /// count, a large store one full task slot. Background enablement, the
+    /// total and per-class budgets, and stricter host limits still apply
+    /// (#2034, mirroring #2031).
+    fn storage_checkpoint_background_work_plan_for(
+        &self,
+        policy: &LocalQosPolicy,
         mut hint: BackgroundWorkHint,
     ) -> Result<Option<BackgroundWorkPlan>> {
-        Ok({
-            if self.config.read_only {
-                return Ok(None);
-            }
-            let pressure = self.storage_pressure_snapshot()?;
-            if !pressure.recommends_checkpoint() {
-                return Ok(None);
-            }
-            hint.recent_delta_operations = hint
-                .recent_delta_operations
-                .max(self.runtime.get()?.store.checkpoint_estimated_operations());
-            hint.source_graph_commit_lag = hint.source_graph_commit_lag.max(
-                pressure
-                    .current_commit_epoch
-                    .saturating_sub(pressure.checkpoint_commit_epoch),
-            );
-            hint.staleness_millis = hint.staleness_millis.max(pressure.wal_age_millis);
-            Some(BackgroundWorkPlan::background(
-                WorkClass::Mutation,
-                self.runtime.get()?.store.checkpoint_estimated_operations(),
-                hint,
-            ))
-        })
+        if self.config.read_only {
+            return Ok(None);
+        }
+        let pressure = self.storage_pressure_snapshot()?;
+        if !pressure.recommends_checkpoint() {
+            return Ok(None);
+        }
+        let estimated_operations = self.runtime.get()?.store.checkpoint_estimated_operations();
+        hint.recent_delta_operations = hint.recent_delta_operations.max(estimated_operations);
+        hint.source_graph_commit_lag = hint.source_graph_commit_lag.max(
+            pressure
+                .current_commit_epoch
+                .saturating_sub(pressure.checkpoint_commit_epoch),
+        );
+        hint.staleness_millis = hint.staleness_millis.max(pressure.wal_age_millis);
+        let charged_operations = policy
+            .max_background_operations
+            .map_or(estimated_operations, |cap| {
+                estimated_operations.min(cap.max(1))
+            });
+        Ok(Some(BackgroundWorkPlan::background(
+            WorkClass::Mutation,
+            charged_operations,
+            hint,
+        )))
     }
 
     /// Attempts pressure-triggered checkpoint work under the supplied background
@@ -1827,7 +2056,7 @@ impl Database {
         hint: BackgroundWorkHint,
     ) -> Result<()> {
         self.ensure_runtime_capability(hawdb_core::RuntimeCapability::BackgroundMaintenance)?;
-        let Some(plan) = self.storage_checkpoint_background_work_plan(hint)? else {
+        let Some(plan) = self.storage_checkpoint_background_work_plan_for(policy, hint)? else {
             return Ok(());
         };
         policy.admit_or_refuse(state, &plan.request)?;
@@ -1838,10 +2067,12 @@ impl Database {
     /// scheduler. For an explicit App-triggered checkpoint, use [`Self::checkpoint`].
     pub fn checkpoint_scheduled_background(&mut self, hint: BackgroundWorkHint) -> Result<()> {
         self.ensure_runtime_capability(hawdb_core::RuntimeCapability::BackgroundMaintenance)?;
-        let Some(plan) = self.storage_checkpoint_background_work_plan(hint)? else {
+        let scheduler = self.local_qos_scheduler_for_work();
+        let Some(plan) =
+            self.storage_checkpoint_background_work_plan_for(scheduler.policy(), hint)?
+        else {
             return Ok(());
         };
-        let scheduler = self.local_qos_scheduler_for_work();
         let permit = scheduler.try_start_or_refuse(plan.request)?;
         let result = self.checkpoint();
         permit.finish_with_outcome(result.is_ok());
@@ -2332,14 +2563,14 @@ impl Database {
         &self,
         max_estimated_operations: usize,
     ) -> Result<usize> {
+        let items = self
+            .runtime
+            .get()?
+            .store
+            .plan_schema_maintenance(&self.runtime.get()?.catalog);
         Ok({
             let mut used_estimated_operations = 0usize;
-            for item in self
-                .runtime
-                .get()?
-                .store
-                .plan_schema_maintenance(&self.runtime.get()?.catalog)
-            {
+            for item in items {
                 let Some(next) = used_estimated_operations.checked_add(item.estimated_operations)
                 else {
                     continue;
@@ -2374,9 +2605,21 @@ impl Database {
         }
     }
 
+    #[cfg(feature = "nowledge-integration")]
     pub fn background_maintenance_candidates(
         &self,
         search_index: Option<&SearchIndex>,
+        options: BackgroundMaintenanceOptions,
+    ) -> Result<Vec<BackgroundMaintenanceCandidate>> {
+        let policy = *self.local_qos_scheduler().policy();
+        self.background_maintenance_candidates_for(search_index, &policy, options)
+    }
+
+    #[cfg(feature = "nowledge-integration")]
+    fn background_maintenance_candidates_for(
+        &self,
+        search_index: Option<&SearchIndex>,
+        policy: &LocalQosPolicy,
         options: BackgroundMaintenanceOptions,
     ) -> Result<Vec<BackgroundMaintenanceCandidate>> {
         Ok({
@@ -2384,7 +2627,7 @@ impl Database {
 
             if options.include_storage_checkpoint
                 && let Some(plan) =
-                    self.storage_checkpoint_background_work_plan(options.hint.clone())?
+                    self.storage_checkpoint_background_work_plan_for(policy, options.hint.clone())?
             {
                 candidates.push(BackgroundMaintenanceCandidate::new(
                     BackgroundMaintenanceKind::StorageCheckpoint,
@@ -2543,6 +2786,7 @@ impl Database {
         })
     }
 
+    #[cfg(feature = "nowledge-integration")]
     pub fn rank_background_maintenance(
         &self,
         search_index: Option<&SearchIndex>,
@@ -2551,7 +2795,8 @@ impl Database {
         options: BackgroundMaintenanceOptions,
     ) -> Result<Vec<RankedBackgroundMaintenance>> {
         Ok({
-            let candidates = self.background_maintenance_candidates(search_index, options)?;
+            let candidates =
+                self.background_maintenance_candidates_for(search_index, policy, options)?;
             let plans = candidates
                 .iter()
                 .map(|candidate| candidate.plan.clone())
@@ -2575,6 +2820,7 @@ impl Database {
         })
     }
 
+    #[cfg(feature = "nowledge-integration")]
     pub fn background_maintenance_summary(
         &self,
         search_index: Option<&SearchIndex>,
@@ -2658,11 +2904,12 @@ pub(crate) fn caller_permit_checkpoint_refusal(
             resource: hawdb_core::ResourceBudgetKind::MemoryBytes,
             scope: hawdb_core::ResourceBudgetScope::Query,
             owner: "Cypher CHECKPOINT".to_string(),
-            memory_class: Some("checkpoint_working_memory"),
+            memory_class: Some(hawdb_core::MemoryClass::CheckpointWorkingMemory),
             requested: needed,
             used: 0,
             budget: has,
-            budget_option: "RuntimeTaskContext.memory_reservation.memory_bytes",
+            budget_option:
+                hawdb_core::ResourceBudgetOption::RuntimeTaskContextMemoryReservationMemoryBytes,
             message: format!(
                 "a query that runs CHECKPOINT needs a permit with at least {needed} bytes of \
                  memory (has {has}): CHECKPOINT runs under the query's own permit, which must \

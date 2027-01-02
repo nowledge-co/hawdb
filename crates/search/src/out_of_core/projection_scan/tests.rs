@@ -355,3 +355,270 @@ fn projection_scan_missing_artifact_refuses_reopen_and_preserves_existing_pin() 
     drop(reader);
     fs::remove_dir_all(path).unwrap();
 }
+
+#[cfg(feature = "full-text-search")]
+fn dense_row(id: &str, dim: usize, seed: usize) -> SearchProjectionRow {
+    let embedding: Vec<f32> = (0..dim)
+        .map(|i| ((seed * 31 + i * 17) % 1000) as f32 / 1000.0)
+        .collect();
+    SearchProjectionRow {
+        kind: SearchProjectionKind::Memory,
+        external_id: id.into(),
+        title: format!("title {id}"),
+        body: format!("document body for {id} with searchable tokens alpha beta gamma"),
+        embedding: Some(embedding),
+        source_id: None,
+        metadata: BTreeMap::from([("space_id".into(), "team".into())]),
+    }
+}
+
+#[test]
+#[cfg(feature = "full-text-search")]
+fn projection_scan_multi_segment_overwrites_tombstones_and_deduplicated_vectors() {
+    let path = super::super::tests::test_dir("projection-scan-multi-seg-dedup");
+    let options = SearchOutOfCoreGenerationBuildOptions::default();
+    let mut writer = SearchOutOfCoreGenerationWriter::create(&path, options.clone())
+        .unwrap()
+        .with_storage_format(SearchOutOfCoreStorageFormat::CompactDeduplicated);
+    let mut expected = BTreeMap::new();
+    for i in 0..48usize {
+        let r = dense_row(&format!("doc-{i:04}"), 32, i);
+        expected.insert(format!("memory:doc-{i:04}"), r.clone().into_document());
+        writer.push(r.into_document()).unwrap();
+    }
+    writer.finish().unwrap();
+    let base = SearchOutOfCoreReader::open(&path).unwrap();
+
+    // Apply delta overwriting even IDs in range 0..24, deleting 1..=9 odd IDs,
+    // and inserting new IDs overlapping the base range (`doc-0010b`..).
+    let mut upserts = Vec::new();
+    for i in (0..24usize).step_by(2) {
+        let r = dense_row(&format!("doc-{i:04}"), 32, 1000 + i);
+        expected.insert(format!("memory:doc-{i:04}"), r.clone().into_document());
+        upserts.push(r);
+    }
+    for i in 0..12usize {
+        let r = dense_row(&format!("doc-{i:04}b"), 32, 2000 + i);
+        expected.insert(format!("memory:doc-{i:04}b"), r.clone().into_document());
+        upserts.push(r);
+    }
+    let deletes: Vec<String> = (1..10usize)
+        .step_by(2)
+        .map(|i| {
+            let id = format!("memory:doc-{i:04}");
+            expected.remove(&id);
+            id
+        })
+        .collect();
+    SearchOutOfCoreGenerationWriter::prepare_delta(
+        &base,
+        crate::SearchProjectionDelta {
+            upserts,
+            deletes,
+            ..Default::default()
+        },
+        options.clone(),
+    )
+    .unwrap()
+    .finish()
+    .unwrap();
+    drop(base);
+
+    let reader = SearchOutOfCoreReader::open(&path).unwrap();
+    assert!(
+        reader
+            .segments
+            .iter()
+            .any(|s| s.vector_storage.is_deduplicated()),
+        "expected CompactDeduplicated external vector storage"
+    );
+    assert!(
+        reader.segments.len() >= 2,
+        "expected multi-segment reader, got {}",
+        reader.segments.len()
+    );
+    let scan_budget = SearchProjectionScanBudget {
+        max_rows: expected.len(),
+        max_payload_bytes: expected
+            .values()
+            .map(|document| payload_bytes(document).unwrap())
+            .sum(),
+        max_encoded_record_bytes: 16 * 1024,
+    };
+    let mut actual = BTreeMap::new();
+    let report = reader
+        .visit_projection_documents(
+            scan_budget,
+            &RuntimeTaskContext::default(),
+            &mut |document| {
+                assert!(actual
+                    .insert(document.id.clone(), document.clone())
+                    .is_none());
+                Ok(())
+            },
+        )
+        .unwrap();
+    assert_eq!(report.document_count, scan_budget.max_rows);
+    assert_eq!(report.payload_bytes, scan_budget.max_payload_bytes);
+    assert_eq!(actual, expected);
+    // One byte under exact payload budget must fail before any callback.
+    let mut calls = 0;
+    assert!(reader
+        .visit_projection_documents(
+            SearchProjectionScanBudget {
+                max_payload_bytes: scan_budget.max_payload_bytes - 1,
+                ..scan_budget
+            },
+            &RuntimeTaskContext::default(),
+            &mut |_| {
+                calls += 1;
+                Ok(())
+            },
+        )
+        .is_err());
+    assert_eq!(calls, 0);
+
+    // Also verify delta overlay superseding an external-vector live document.
+    let mut overlay = SearchOutOfCoreDeltaOverlay::default();
+    let override_row = dense_row("doc-0002", 32, 9999);
+    let override_doc = override_row.clone().into_document();
+    expected.insert(override_doc.id.clone(), override_doc);
+    overlay
+        .validate_and_apply(
+            crate::SearchProjectionDelta {
+                upserts: vec![override_row],
+                ..Default::default()
+            },
+            &reader,
+            &options,
+            &RuntimeTaskContext::default(),
+        )
+        .unwrap();
+    let overlay_budget = SearchProjectionScanBudget {
+        max_rows: expected.len(),
+        max_payload_bytes: expected
+            .values()
+            .map(|document| payload_bytes(document).unwrap())
+            .sum(),
+        max_encoded_record_bytes: 16 * 1024,
+    };
+    let mut overlay_actual = BTreeMap::new();
+    let overlay_report = reader
+        .visit_projection_documents_with_overlay(
+            Some(&overlay),
+            overlay_budget,
+            &RuntimeTaskContext::default(),
+            &mut |document| {
+                assert!(overlay_actual
+                    .insert(document.id.clone(), document.clone())
+                    .is_none());
+                Ok(())
+            },
+        )
+        .unwrap();
+    assert_eq!(overlay_report.document_count, overlay_budget.max_rows);
+    assert_eq!(
+        overlay_report.payload_bytes,
+        overlay_budget.max_payload_bytes
+    );
+    assert_eq!(overlay_actual, expected);
+
+    drop(reader);
+    fs::remove_dir_all(path).unwrap();
+}
+
+#[cfg(all(test, target_os = "linux", feature = "full-text-search"))]
+fn proc_io_rchar_syscr() -> (u64, u64) {
+    let text = fs::read_to_string("/proc/self/io").unwrap_or_default();
+    let mut rchar = 0u64;
+    let mut syscr = 0u64;
+    for line in text.lines() {
+        if let Some(rest) = line.strip_prefix("rchar: ") {
+            rchar = rest.trim().parse().unwrap_or(0);
+        } else if let Some(rest) = line.strip_prefix("syscr: ") {
+            syscr = rest.trim().parse().unwrap_or(0);
+        }
+    }
+    (rchar, syscr)
+}
+
+#[test]
+#[cfg(all(target_os = "linux", feature = "full-text-search"))]
+#[ignore = "measurement fixture for #2607; run explicitly in release"]
+fn measure_projection_scan_pass1_overhead() {
+    use std::time::Instant;
+
+    let path = super::super::tests::test_dir("projection-scan-bench-2607");
+    let options = SearchOutOfCoreGenerationBuildOptions::default();
+    let mut writer = SearchOutOfCoreGenerationWriter::create(&path, options.clone())
+        .unwrap()
+        .with_storage_format(SearchOutOfCoreStorageFormat::CompactDeduplicated);
+    for i in 0..2000usize {
+        writer
+            .push(dense_row(&format!("doc-{i:05}"), 128, i).into_document())
+            .unwrap();
+    }
+    writer.finish().unwrap();
+    let base = SearchOutOfCoreReader::open(&path).unwrap();
+    let mut upserts = Vec::new();
+    for i in (0..800usize).step_by(2) {
+        upserts.push(dense_row(&format!("doc-{i:05}"), 128, 5000 + i));
+    }
+    let deletes: Vec<String> = (1..400usize)
+        .step_by(2)
+        .map(|i| format!("memory:doc-{i:05}"))
+        .collect();
+    SearchOutOfCoreGenerationWriter::prepare_delta(
+        &base,
+        crate::SearchProjectionDelta {
+            upserts,
+            deletes,
+            ..Default::default()
+        },
+        options.clone(),
+    )
+    .unwrap()
+    .finish()
+    .unwrap();
+    drop(base);
+
+    let reader = SearchOutOfCoreReader::open(&path).unwrap();
+    let scan_budget = SearchProjectionScanBudget {
+        max_rows: 10_000,
+        max_payload_bytes: 64 * 1024 * 1024,
+        max_encoded_record_bytes: 64 * 1024,
+    };
+    let task = RuntimeTaskContext::default();
+    let mut samples = Vec::new();
+    let mut last_report = None;
+    for _ in 0..3 {
+        let (r0, s0) = proc_io_rchar_syscr();
+        let t0 = Instant::now();
+        let mut count = 0usize;
+        let report = reader
+            .visit_projection_documents(scan_budget, &task, &mut |_| {
+                count += 1;
+                Ok(())
+            })
+            .unwrap();
+        let ms = t0.elapsed().as_secs_f64() * 1000.0;
+        let (r1, s1) = proc_io_rchar_syscr();
+        assert_eq!(count, report.document_count);
+        samples.push((ms, r1 - r0, s1 - s0));
+        last_report = Some(report);
+    }
+    let report = last_report.unwrap();
+    samples.sort_by(|a, b| a.0.total_cmp(&b.0));
+    let med = samples[1];
+    eprintln!(
+        "[#2607] segments={} docs={} payload_bytes={} median_ms={:.2} rchar={} syscr={}",
+        reader.segments.len(),
+        report.document_count,
+        report.payload_bytes,
+        med.0,
+        med.1,
+        med.2,
+    );
+    drop(reader);
+    fs::remove_dir_all(path).unwrap();
+}

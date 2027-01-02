@@ -31,10 +31,14 @@ use std::io::{BufWriter, Write};
 
 pub(super) mod checkpoint;
 mod codec;
+pub(super) mod dir_migrate;
+pub(super) mod dir_tree;
 
-pub(super) use codec::{read_descriptor, ROOT_DESCRIPTOR_BYTES};
-use codec::{validate_descriptor, WireDescriptor};
-const ROOT_DESCRIPTOR_BINDING_OFFSET: usize = 100;
+use codec::validate_descriptor;
+pub(super) use codec::{
+    read_descriptor, read_descriptor_at, WireDescriptor, ROOT_DESCRIPTOR_BYTES,
+};
+pub(super) const ROOT_DESCRIPTOR_BINDING_OFFSET: usize = 100;
 
 pub(super) struct RootBuildOutput {
     pub tables: Vec<RelationalRowPageTableRoot>,
@@ -131,7 +135,7 @@ pub(super) struct PageArtifactWriter {
 impl PageArtifactWriter {
     pub(super) fn new(file: File, limits: RelationalRowPageLimits) -> Self {
         Self {
-            writer: BufWriter::new(file),
+            writer: BufWriter::with_capacity(256 * 1024, file),
             hasher: IntegrityHasher::new(),
             page_count: 0,
             byte_count: 0,
@@ -155,11 +159,16 @@ impl PageArtifactWriter {
         let next_page_count = self.page_count.checked_add(1).ok_or_else(|| {
             RelationalRowPagePublicationError::Admission("row-page count overflow".to_string())
         })?;
-        let encoded = match &self.work {
-            Some(work) => {
-                crate::relational::row_page::checkpoint::encode(&page.page, self.limits, work)?
-            }
-            None => page.page.encode(self.limits)?,
+        let (encoded, _encoded_charge) = match &self.work {
+            Some(work) => crate::relational::row_page::checkpoint::encode_with_charge(
+                &page.page,
+                self.limits,
+                work,
+            )?,
+            None => (
+                page.page.encode(self.limits)?,
+                crate::background::CheckpointMemoryCharge::default(),
+            ),
         };
         // Dirty budgets charge `encoded_len`; it must equal the bytes written.
         debug_assert_eq!(page.page.encoded_len(self.limits)?, encoded.len() as u64);
@@ -386,14 +395,14 @@ pub(super) fn write_root_artifacts(
             (Some(base_table), Some(schema)) => {
                 let same = match &writer.work {
                     Some(work) => checkpoint::same_schema(&base_table.schema, schema, work)?,
-                    None => base_table.schema == *schema,
+                    None => checkpoint::same_incremental_schema(&base_table.schema, schema),
                 };
                 if !same {
                     return Err(RelationalRowPagePublicationError::Admission(format!(
                         "table {table_name} schema changed during incremental row-page publication"
                     )));
                 }
-                &base_table.schema
+                schema
             }
             (Some(base_table), _) => &base_table.schema,
             (None, Some(schema)) => schema,
@@ -516,6 +525,7 @@ pub(super) fn write_root_artifacts(
             page_count,
             lower_bound: bounds.lower.unwrap_or_default(),
             upper_bound: bounds.upper.unwrap_or_default(),
+            dir_root: None,
         });
         if let Some(unit) = unit {
             unit.finish();

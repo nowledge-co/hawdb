@@ -9,6 +9,7 @@ use std::path::PathBuf;
 
 mod diskann;
 mod eligibility;
+mod generation_limit;
 mod incremental;
 
 struct Fixture(PathBuf);
@@ -168,7 +169,9 @@ fn vector_index_build_refuses_incomplete_input_and_invalid_nonnull_vectors() {
         ))
     ));
     let mut limited = VectorIndexBuildOptions::default();
-    limited.feed.work = NonZeroUsize::new(1).unwrap();
+    let mut feed = limited.feed_limits();
+    feed.work = NonZeroUsize::new(1).unwrap();
+    limited.feed = Some(feed);
     assert!(matches!(
         db.create_vector_index(
             "feed",
@@ -678,6 +681,342 @@ fn vector_index_rebuild_replaces_updates_deletes_and_nulls_without_mixing_old_pi
         assert_eq!(
             language_rows(&mut reopened, &permit, graph),
             expected_current
+        );
+    }
+}
+
+#[test]
+fn vector_index_cypher_explain_uses_the_pinned_metric() {
+    let query = "CALL vector_index_search('docs', $q, candidates := 8, topK := 1) YIELD node, distance RETURN distance";
+    let filtered_query = "MATCH (d:Document) CALL vector_index_search('docs', $q, mode := 'filtered_ann', eligible := d, candidates := 8, topK := 1, maxWork := 16) YIELD node, distance RETURN distance";
+    let parameters =
+        BTreeMap::from([("q".into(), Value::Vector(Vector::new(&[1.0, 0.0]).unwrap()))]);
+    for (distance, label) in [
+        (VectorDistance::Cosine, "metric=cosine"),
+        (VectorDistance::Euclidean, "metric=euclidean"),
+    ] {
+        let fixture = Fixture::new();
+        let mut db = fixture.database();
+        db.query("CREATE NODE TABLE Document").unwrap();
+        db.query("CREATE PROPERTY ON NODE TABLE Document(embedding) TYPE VECTOR(2)")
+            .unwrap();
+        db.query_with_params("CREATE (:Document {embedding: $q})", &parameters)
+            .unwrap();
+        let consumer = db
+            .create_vector_index(
+                "docs",
+                &VectorIndexField::NodeProperty {
+                    table: "Document".into(),
+                    property: "embedding".into(),
+                },
+                fixture.0.join("index"),
+                registration(),
+                VectorIndexBuildOptions {
+                    distance,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        let permit = db
+            .search_projection_consumer_read_permit(
+                RuntimeWorkRequest::foreground_query(128 << 20, 4 << 20).with_io_wave_slots(1),
+            )
+            .unwrap();
+        let read = db
+            .begin_read_transaction()
+            .unwrap()
+            .bind_vector_index(&consumer, &permit)
+            .unwrap();
+        let explained = read.explain_query_with_params(query, &parameters).unwrap();
+        let plan = explained.physical_plan.explain(0);
+        let rendered = explained.to_string();
+        assert!(plan.contains(label), "{plan}");
+        assert!(
+            explained.trace.selected_plan.contains(label),
+            "{}",
+            explained.trace.selected_plan
+        );
+        assert!(rendered.contains(label), "{rendered}");
+
+        let filtered = read
+            .explain_query_with_params(filtered_query, &parameters)
+            .unwrap();
+        assert!(
+            filtered.physical_plan.explain(0).contains(label),
+            "{}",
+            filtered.physical_plan.explain(0)
+        );
+        assert!(
+            filtered.trace.selected_plan.contains(label),
+            "{}",
+            filtered.trace.selected_plan
+        );
+
+        assert!(read
+            .explain_query_with_params(&query.replace("docs", "other"), &parameters)
+            .is_err());
+
+        let unbound = read
+            .source
+            .explain_query_with_params(query, &parameters)
+            .unwrap();
+        let unbound_plan = unbound.physical_plan.explain(0);
+        assert!(unbound_plan.contains("metric=unbound"), "{unbound_plan}");
+        assert!(
+            unbound.trace.selected_plan.contains("metric=unbound"),
+            "{}",
+            unbound.trace.selected_plan
+        );
+        assert_eq!(
+            explained.trace.selected_plan_fingerprint,
+            unbound.trace.selected_plan_fingerprint
+        );
+    }
+
+    let fixture = Fixture::new();
+    let mut db = fixture.database();
+    db.query_sql("CREATE TABLE docs (id INTEGER PRIMARY KEY, embedding VECTOR(2))")
+        .unwrap();
+    let consumer = db
+        .create_vector_index(
+            "docs",
+            &VectorIndexField::SqlColumn {
+                table: "docs".into(),
+                column: "embedding".into(),
+            },
+            fixture.0.join("sql-index"),
+            registration(),
+            VectorIndexBuildOptions {
+                distance: VectorDistance::Euclidean,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    let permit = db
+        .search_projection_consumer_read_permit(
+            RuntimeWorkRequest::foreground_query(128 << 20, 4 << 20).with_io_wave_slots(1),
+        )
+        .unwrap();
+    let read = db
+        .begin_read_transaction()
+        .unwrap()
+        .bind_vector_index(&consumer, &permit)
+        .unwrap();
+    let error = read
+        .explain_query_with_params(query, &parameters)
+        .unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains("Cypher vector index search requires a node property index"),
+        "{error}"
+    );
+}
+
+#[test]
+fn vector_index_cypher_external_explain_uses_the_pinned_metric() {
+    use crate::api::query_runtime::{parse_runtime_execution, QueryExecutionOptions};
+    use crate::executor::{ExternalReadOperator, NoExternalReadOperator};
+    use hawdb_core::VectorIndexDescriptor;
+
+    struct BoundDescriptorExternal<'a>(&'a VectorIndexDescriptor);
+    impl ExternalReadOperator for BoundDescriptorExternal<'_> {
+        fn bound_vector_index_descriptor(&self) -> Option<&VectorIndexDescriptor> {
+            Some(self.0)
+        }
+
+        fn execute_vector_seed(
+            &mut self,
+            request: hawdb_executor::VectorSeedExecutionRequest<'_>,
+        ) -> crate::Result<hawdb_executor::VectorSeedExecutionOutput> {
+            NoExternalReadOperator.execute_vector_seed(request)
+        }
+    }
+
+    let explain_query = "EXPLAIN CALL vector_index_search('docs', $q, candidates := 8, topK := 1) YIELD node, distance RETURN distance";
+    let mismatched_explain = explain_query.replace("'docs'", "'other'");
+    let parameters =
+        BTreeMap::from([("q".into(), Value::Vector(Vector::new(&[1.0, 0.0]).unwrap()))]);
+
+    let assert_explain_row = |output: &crate::QueryOutput, expected_metric: &str| -> String {
+        assert_eq!(output.rows.len(), 1);
+        let row = &output.rows[0];
+        let Some(Value::String(plan)) = row.get("plan") else {
+            panic!("missing plan column: {row:?}");
+        };
+        let Some(Value::String(selected_plan)) = row.get("selected_plan") else {
+            panic!("missing selected_plan column: {row:?}");
+        };
+        let Some(Value::String(fingerprint)) = row.get("selected_plan_fingerprint") else {
+            panic!("missing selected_plan_fingerprint column: {row:?}");
+        };
+        assert!(plan.contains(expected_metric), "{plan}");
+        assert!(selected_plan.contains(expected_metric), "{selected_plan}");
+        fingerprint.clone()
+    };
+
+    for (distance, label) in [
+        (VectorDistance::Cosine, "metric=cosine"),
+        (VectorDistance::Euclidean, "metric=euclidean"),
+    ] {
+        let fixture = Fixture::new();
+        let mut db = fixture.database();
+        db.query("CREATE NODE TABLE Document").unwrap();
+        db.query("CREATE PROPERTY ON NODE TABLE Document(embedding) TYPE VECTOR(2)")
+            .unwrap();
+        db.query_with_params("CREATE (:Document {embedding: $q})", &parameters)
+            .unwrap();
+        let consumer = db
+            .create_vector_index(
+                "docs",
+                &VectorIndexField::NodeProperty {
+                    table: "Document".into(),
+                    property: "embedding".into(),
+                },
+                fixture.0.join("index"),
+                registration(),
+                VectorIndexBuildOptions {
+                    distance,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        let permit = db
+            .search_projection_consumer_read_permit(
+                RuntimeWorkRequest::foreground_query(128 << 20, 4 << 20).with_io_wave_slots(1),
+            )
+            .unwrap();
+        let mut read = db
+            .begin_read_transaction()
+            .unwrap()
+            .bind_vector_index(&consumer, &permit)
+            .unwrap();
+        let definition = read.definition().clone();
+
+        // 1. Non-streaming read-transaction EXPLAIN route (`src/api/read.rs`).
+        let mut bound_external = BoundDescriptorExternal(&definition);
+        let (first_read, _) = read
+            .source
+            .query_prepared_request_traced_internal(
+                explain_query,
+                parse_runtime_execution(explain_query).unwrap(),
+                &parameters,
+                QueryExecutionOptions::for_bounded_read(None, None, None),
+                &mut bound_external,
+            )
+            .unwrap();
+        let first_read_fp = assert_explain_row(&first_read, label);
+
+        // Repeated request stays consistent and keeps the VectorIndexSearch cache-bypass policy.
+        let (second_read, _) = read
+            .source
+            .query_prepared_request_traced_internal(
+                explain_query,
+                parse_runtime_execution(explain_query).unwrap(),
+                &parameters,
+                QueryExecutionOptions::for_bounded_read(None, None, None),
+                &mut bound_external,
+            )
+            .unwrap();
+        let second_read_fp = assert_explain_row(&second_read, label);
+        assert_eq!(
+            second_read.rows[0].get("plan_cache_lookup"),
+            Some(&Value::String("bypass".into()))
+        );
+        assert_eq!(first_read_fp, second_read_fp);
+
+        // Unbound EXPLAIN after bound requests still reports metric=unbound.
+        let (unbound_read, _) = read
+            .source
+            .query_prepared_request_traced_internal(
+                explain_query,
+                parse_runtime_execution(explain_query).unwrap(),
+                &parameters,
+                QueryExecutionOptions::for_bounded_read(None, None, None),
+                &mut NoExternalReadOperator,
+            )
+            .unwrap();
+        let unbound_read_fp = assert_explain_row(&unbound_read, "metric=unbound");
+        assert_eq!(first_read_fp, unbound_read_fp);
+
+        let mismatch_err = read
+            .source
+            .query_prepared_request_traced_internal(
+                &mismatched_explain,
+                parse_runtime_execution(&mismatched_explain).unwrap(),
+                &parameters,
+                QueryExecutionOptions::for_bounded_read(None, None, None),
+                &mut bound_external,
+            )
+            .err()
+            .expect("mismatched index must fail on read EXPLAIN");
+        assert!(
+            mismatch_err
+                .to_string()
+                .contains("query index differs from the bound index definition"),
+            "{mismatch_err}"
+        );
+        drop(read);
+
+        // 2. Non-streaming database EXPLAIN route (`src/api/query_runtime.rs`).
+        let (first_db, _) = db
+            .query_with_params_trace_and_external_with_context(
+                explain_query,
+                &parameters,
+                true,
+                &mut bound_external,
+                None,
+                None,
+            )
+            .unwrap();
+        let first_db_fp = assert_explain_row(&first_db, label);
+
+        let (second_db, _) = db
+            .query_with_params_trace_and_external_with_context(
+                explain_query,
+                &parameters,
+                true,
+                &mut bound_external,
+                None,
+                None,
+            )
+            .unwrap();
+        let second_db_fp = assert_explain_row(&second_db, label);
+        assert_eq!(
+            second_db.rows[0].get("plan_cache_lookup"),
+            Some(&Value::String("bypass".into()))
+        );
+        assert_eq!(first_db_fp, second_db_fp);
+
+        let (unbound_db, _) = db
+            .query_with_params_trace_and_external_with_context(
+                explain_query,
+                &parameters,
+                true,
+                &mut NoExternalReadOperator,
+                None,
+                None,
+            )
+            .unwrap();
+        let unbound_db_fp = assert_explain_row(&unbound_db, "metric=unbound");
+        assert_eq!(first_db_fp, unbound_db_fp);
+
+        let db_mismatch_err = db
+            .query_with_params_trace_and_external_with_context(
+                &mismatched_explain,
+                &parameters,
+                true,
+                &mut bound_external,
+                None,
+                None,
+            )
+            .err()
+            .expect("mismatched index must fail on database EXPLAIN");
+        assert!(
+            db_mismatch_err
+                .to_string()
+                .contains("query index differs from the bound index definition"),
+            "{db_mismatch_err}"
         );
     }
 }
@@ -1459,24 +1798,9 @@ fn vector_index_sql_rejects_unsupported_shapes_and_bindings() {
     let source = "vector_index_search('rows', $1, candidates => 8, top_k => 1)";
     let mut cases = vec![
         (
-            format!("SELECT DISTINCT id FROM {source}"),
-            vec![embedding.clone()],
-            "single source",
-        ),
-        (
-            format!("SELECT id FROM {source} GROUP BY id"),
-            vec![embedding.clone()],
-            "single source",
-        ),
-        (
             format!("SELECT id FROM {source} FOR UPDATE"),
             vec![embedding.clone()],
-            "single source",
-        ),
-        (
-            format!("SELECT v.id FROM {source} AS v JOIN vectors AS x ON v.id = x.id"),
-            vec![embedding.clone()],
-            "single source",
+            "row-level locking",
         ),
         (
             "SELECT id FROM vector_index_search('rows', 'bad', candidates => 8, top_k => 1)".into(),
@@ -1519,6 +1843,131 @@ fn vector_index_sql_rejects_unsupported_shapes_and_bindings() {
             "{sql}: {rejected:?}"
         );
     }
+}
+
+#[test]
+fn vector_index_sql_supports_join_group_by_having_distinct_and_aggregates() {
+    use crate::{QueryStreamOptions, VectorIndexLanguageBudget, VectorIndexSqlRequest};
+    let fixture = Fixture::new();
+    let mut db = fixture.database();
+    db.query_sql(
+        "CREATE TABLE vectors (id BIGINT PRIMARY KEY, grp TEXT NOT NULL, embedding VECTOR(2))",
+    )
+    .unwrap();
+    db.query_sql(
+        "CREATE TABLE groups (name TEXT PRIMARY KEY, label TEXT NOT NULL, active BOOLEAN NOT NULL)",
+    )
+    .unwrap();
+    db.query_sql(
+        "INSERT INTO groups (name, label, active) VALUES \
+         ('g1', 'alpha', true), ('g2', 'beta', false)",
+    )
+    .unwrap();
+    for (id, grp, coords) in [
+        (1i64, "g1", [1.0f32, 0.0]),
+        (2, "g1", [0.9, 0.1]),
+        (3, "g2", [0.0, 1.0]),
+        (4, "orphan", [0.8, 0.2]),
+    ] {
+        db.query_sql_with_params(
+            "INSERT INTO vectors (id, grp, embedding) VALUES ($1, $2, $3)",
+            &[
+                Value::Int(id),
+                Value::String(grp.into()),
+                Value::Vector(Vector::new(&coords).unwrap()),
+            ],
+        )
+        .unwrap();
+    }
+    let consumer = db
+        .create_vector_index(
+            "rows",
+            &sql_field(),
+            fixture.0.join("sql-composed"),
+            registration(),
+            Default::default(),
+        )
+        .unwrap();
+    let permit = db
+        .search_projection_consumer_read_permit(
+            RuntimeWorkRequest::foreground_query(256 << 20, 4 << 20).with_io_wave_slots(1),
+        )
+        .unwrap();
+    let read = db
+        .begin_read_transaction()
+        .unwrap()
+        .bind_vector_index(&consumer, &permit)
+        .unwrap();
+    let embedding = Value::Vector(Vector::new(&[1.0, 0.0]).unwrap());
+    let run = |sql: &str| {
+        let mut rows = Vec::new();
+        read.query_sql_streaming(
+            &permit,
+            VectorIndexLanguageBudget {
+                index_working_bytes: NonZeroUsize::new(32 << 20).unwrap(),
+                index_result_bytes: NonZeroUsize::new(1 << 20).unwrap(),
+            },
+            VectorIndexSqlRequest {
+                sql,
+                parameters: std::slice::from_ref(&embedding),
+                output_limits: QueryStreamOptions::default(),
+                task: RuntimeTaskContext::default()
+                    .with_memory_reservation(RuntimeMemoryReservation::new(256 << 20, 4 << 20)),
+            },
+            |row| {
+                rows.push(row);
+                Ok(())
+            },
+        )
+        .unwrap();
+        rows
+    };
+
+    // Approximate mode: JOIN + WHERE across both tables
+    let joined = run("SELECT v.id, g.label \
+         FROM vector_index_search('rows', $1, candidates => 8, top_k => 4) AS v \
+         JOIN groups AS g ON v.grp = g.name \
+         WHERE g.active = true \
+         ORDER BY v.id ASC");
+    assert_eq!(joined.len(), 2);
+    assert_eq!(joined[0]["id"], Value::Int(1));
+    assert_eq!(joined[0]["label"], Value::String("alpha".into()));
+    assert_eq!(joined[1]["id"], Value::Int(2));
+
+    // LEFT JOIN preserving unmatched orphan row
+    let left_joined = run("SELECT v.id, g.label \
+         FROM vector_index_search('rows', $1, candidates => 8, top_k => 4) AS v \
+         LEFT JOIN groups AS g ON v.grp = g.name \
+         WHERE v.grp = 'orphan' \
+         ORDER BY v.id ASC");
+    assert_eq!(left_joined.len(), 1);
+    assert_eq!(left_joined[0]["id"], Value::Int(4));
+    assert_eq!(left_joined[0]["label"], Value::Null);
+
+    // GROUP BY + HAVING + COUNT(*) + MIN(distance)
+    let grouped = run("SELECT grp, COUNT(*) AS n, MIN(distance) AS best \
+         FROM vector_index_search('rows', $1, candidates => 8, top_k => 4) \
+         GROUP BY grp \
+         HAVING COUNT(*) >= 2");
+    assert_eq!(grouped.len(), 1);
+    assert_eq!(grouped[0]["grp"], Value::String("g1".into()));
+    assert_eq!(grouped[0]["n"], Value::Int(2));
+
+    // DISTINCT
+    let distinct = run("SELECT DISTINCT grp \
+         FROM vector_index_search('rows', $1, candidates => 8, top_k => 4) \
+         ORDER BY grp ASC");
+    assert_eq!(distinct.len(), 3);
+
+    // Eligible exact mode: JOIN + mixed source & joined WHERE predicates
+    let exact_joined = run("SELECT v.id, g.label \
+         FROM vector_index_search('rows', $1, mode => 'exact', top_k => 4, max_work => 10) AS v \
+         JOIN groups AS g ON v.grp = g.name \
+         WHERE v.grp = 'g1' AND g.active = true \
+         ORDER BY v.id ASC");
+    assert_eq!(exact_joined.len(), 2);
+    assert_eq!(exact_joined[0]["id"], Value::Int(1));
+    assert_eq!(exact_joined[1]["id"], Value::Int(2));
 }
 
 #[test]
@@ -1850,4 +2299,170 @@ fn vector_index_sql_checks_callback_cancellation_and_preserves_consumer_errors()
         assert_eq!(report.output_rows, top_k);
         assert_eq!(retried, expected[..top_k]);
     }
+}
+
+/// A build budget that cannot also spare the general query batch ceiling
+/// (16 MiB) still hydrates single rows, in build, catch-up and rebuild.
+#[test]
+fn vector_index_hydration_does_not_require_the_query_batch_ceiling() {
+    let fixture = Fixture::new();
+    let mut db = fixture.database();
+    db.query_sql("CREATE TABLE vectors (id BIGINT PRIMARY KEY, embedding VECTOR(2))")
+        .unwrap();
+    db.query("CREATE NODE TABLE Document").unwrap();
+    db.query("CREATE PROPERTY ON NODE TABLE Document(embedding) TYPE VECTOR(2)")
+        .unwrap();
+    let insert = |db: &mut Database, id: i64| {
+        let embedding = Value::Vector(Vector::new(&[1.0, id as f32]).unwrap());
+        db.query_sql_with_params(
+            "INSERT INTO vectors (id, embedding) VALUES ($1, $2)",
+            &[Value::Int(id), embedding.clone()],
+        )
+        .unwrap();
+        db.query_with_params(
+            "CREATE (:Document {id: $id, embedding: $embedding})",
+            &BTreeMap::from([
+                ("id".into(), Value::Int(id)),
+                ("embedding".into(), embedding),
+            ]),
+        )
+        .unwrap();
+    };
+    for id in 0..3 {
+        insert(&mut db, id);
+    }
+    let options = || VectorIndexBuildOptions {
+        memory_bytes: NonZeroUsize::new(18 << 20).unwrap(),
+        ..Default::default()
+    };
+    let node_field = VectorIndexField::NodeProperty {
+        table: "Document".into(),
+        property: "embedding".into(),
+    };
+    let mut consumers = Vec::new();
+    for (name, field) in [("sql", sql_field()), ("node", node_field)] {
+        let consumer = db
+            .create_vector_index(
+                name,
+                &field,
+                fixture.0.join(name),
+                registration(),
+                options(),
+            )
+            .unwrap_or_else(|error| panic!("{name} build: {error}"));
+        assert_eq!(consumer.document_count().unwrap(), 3, "{name}");
+        consumers.push((name, consumer));
+    }
+    insert(&mut db, 3);
+    for (name, consumer) in &mut consumers {
+        db.catch_up_vector_index(consumer, options())
+            .unwrap_or_else(|error| panic!("{name} catch up: {error}"));
+        assert_eq!(consumer.document_count().unwrap(), 4, "{name}");
+        db.rebuild_vector_index(consumer, options())
+            .unwrap_or_else(|error| panic!("{name} rebuild: {error}"));
+        assert_eq!(consumer.document_count().unwrap(), 4, "{name}");
+    }
+}
+
+/// Graph node hydration never needed the batch ceiling free up front, so a
+/// large row limit must not require it from the default build budget.
+#[test]
+fn vector_index_node_build_with_a_large_row_limit_fits_the_default_budget() {
+    let fixture = Fixture::new();
+    let mut db = fixture.database();
+    db.query("CREATE NODE TABLE Document").unwrap();
+    db.query("CREATE PROPERTY ON NODE TABLE Document(embedding) TYPE VECTOR(2)")
+        .unwrap();
+    let insert = |db: &mut Database, id: i64| {
+        db.query_with_params(
+            "CREATE (:Document {id: $id, embedding: $embedding})",
+            &BTreeMap::from([
+                ("id".into(), Value::Int(id)),
+                (
+                    "embedding".into(),
+                    Value::Vector(Vector::new(&[1.0, id as f32]).unwrap()),
+                ),
+            ]),
+        )
+        .unwrap();
+    };
+    insert(&mut db, 0);
+    let options = || VectorIndexBuildOptions {
+        max_row_payload_bytes: NonZeroUsize::new(8 << 20).unwrap(),
+        ..Default::default()
+    };
+    let field = VectorIndexField::NodeProperty {
+        table: "Document".into(),
+        property: "embedding".into(),
+    };
+    let mut consumer = db
+        .create_vector_index(
+            "node",
+            &field,
+            fixture.0.join("node"),
+            registration(),
+            options(),
+        )
+        .unwrap_or_else(|error| panic!("build: {error}"));
+    insert(&mut db, 1);
+    db.catch_up_vector_index(&mut consumer, options())
+        .unwrap_or_else(|error| panic!("catch up: {error}"));
+    assert_eq!(consumer.document_count().unwrap(), 2);
+}
+
+#[test]
+fn vector_index_exhausted_build_budget_names_memory_bytes() {
+    let fixture = Fixture::new();
+    let mut db = fixture.database();
+    db.query_sql("CREATE TABLE vectors (id BIGINT PRIMARY KEY, embedding VECTOR(2))")
+        .unwrap();
+    db.query_sql_with_params(
+        "INSERT INTO vectors (id, embedding) VALUES ($1, $2)",
+        &[
+            Value::Int(1),
+            Value::Vector(Vector::new(&[1.0, 0.0]).unwrap()),
+        ],
+    )
+    .unwrap();
+    // Room for the descriptor metadata but not for hydrating one row.
+    for memory_bytes in [1 << 20, 3 << 20, 4 << 20] {
+        let error = db
+            .create_vector_index(
+                "tight",
+                &sql_field(),
+                fixture.0.join(format!("tight-{memory_bytes}")),
+                registration(),
+                VectorIndexBuildOptions {
+                    memory_bytes: NonZeroUsize::new(memory_bytes).unwrap(),
+                    ..Default::default()
+                },
+            )
+            .expect_err("budget must be refused");
+        assert!(
+            error
+                .to_string()
+                .contains("VectorIndexBuildOptions.memory_bytes"),
+            "{memory_bytes}: {error}"
+        );
+    }
+}
+
+#[test]
+fn vector_index_feed_limits_follow_max_documents_unless_set() {
+    let mut options = VectorIndexBuildOptions::default();
+    assert_eq!(options.feed_limits().work.get(), 6_400_000);
+    assert_eq!(options.feed_limits().items.get(), 1_000_000);
+    options.max_documents = NonZeroUsize::new(2_000_000).unwrap();
+    assert_eq!(options.feed_limits().items.get(), 4_000_000);
+    options.max_documents = NonZeroUsize::MIN;
+    assert_eq!(options.feed_limits().work.get(), 1_000_000);
+    options.max_documents = NonZeroUsize::MAX;
+    assert_eq!(options.feed_limits().work, NonZeroUsize::MAX);
+    let explicit = ProjectionFeedLimits {
+        work: NonZeroUsize::MIN,
+        items: NonZeroUsize::MIN,
+        bytes: NonZeroUsize::MIN,
+    };
+    options.feed = Some(explicit);
+    assert_eq!(options.feed_limits().work, NonZeroUsize::MIN);
 }

@@ -12,9 +12,10 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use crate::{relational::RelationalPrimaryKeyChangeCapture, NodeId, NodeRecord, RelId};
+use crate::{relational::RelationalPrimaryKeyChangeCapture, NodeId, NodeRecord, RelId, RelRecord};
 use hawdb_core::{Catalog, SchemaObjectState, Value};
 use std::collections::BTreeMap;
+use std::num::NonZeroUsize;
 
 #[doc(hidden)]
 pub mod artifact;
@@ -22,42 +23,17 @@ pub mod artifact;
 pub(crate) mod predicate_checkpoint;
 mod predicate_decode;
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ProjectedGraphDefinition {
-    pub node_labels: Vec<String>,
-    pub rel_types: Vec<String>,
-    pub relationship_predicates: BTreeMap<String, ProjectedRelationshipPredicate>,
-}
+pub use hawdb_storage_contracts::projection::{
+    ProjectedGraphDefinition, ProjectedRelationshipPredicate,
+};
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum ProjectedRelationshipPredicate {
-    And(Vec<ProjectedRelationshipPredicate>),
-    Eq { property: String, value: Value },
-    Gte { property: String, value: Value },
-}
-
-impl ProjectedRelationshipPredicate {
-    #[doc(hidden)]
-    pub fn matches_with_work_context(
-        &self,
-        properties: &BTreeMap<String, Value>,
-        work: &crate::background::CheckpointWorkContext,
-    ) -> crate::Result<bool> {
-        predicate_checkpoint::evaluate::matches(self, properties, work)
-    }
-
-    pub fn matches(&self, properties: &BTreeMap<String, Value>) -> bool {
-        match self {
-            Self::And(predicates) => predicates
-                .iter()
-                .all(|predicate| predicate.matches(properties)),
-            Self::Eq { property, value } => properties.get(property) == Some(value),
-            Self::Gte { property, value } => properties
-                .get(property)
-                .and_then(|actual| crate::predicate::comparable_value_ordering(actual, value))
-                .is_some_and(|ordering| !ordering.is_lt()),
-        }
-    }
+#[doc(hidden)]
+pub fn predicate_matches_with_work_context(
+    predicate: &ProjectedRelationshipPredicate,
+    properties: &BTreeMap<String, Value>,
+    work: &crate::background::CheckpointWorkContext,
+) -> crate::Result<bool> {
+    predicate_checkpoint::evaluate::matches(predicate, properties, work)
 }
 
 pub(crate) fn encode_projected_relationship_predicates(
@@ -108,8 +84,37 @@ fn projected_relationship_predicate_to_value(predicate: &ProjectedRelationshipPr
                     .collect(),
             ),
         ]),
+        ProjectedRelationshipPredicate::Or(predicates) => Value::List(vec![
+            Value::String("or".to_string()),
+            Value::List(
+                predicates
+                    .iter()
+                    .map(projected_relationship_predicate_to_value)
+                    .collect(),
+            ),
+        ]),
         ProjectedRelationshipPredicate::Eq { property, value } => Value::List(vec![
             Value::String("eq".to_string()),
+            Value::String(property.clone()),
+            value.clone(),
+        ]),
+        ProjectedRelationshipPredicate::Ne { property, value } => Value::List(vec![
+            Value::String("ne".to_string()),
+            Value::String(property.clone()),
+            value.clone(),
+        ]),
+        ProjectedRelationshipPredicate::Lt { property, value } => Value::List(vec![
+            Value::String("lt".to_string()),
+            Value::String(property.clone()),
+            value.clone(),
+        ]),
+        ProjectedRelationshipPredicate::Lte { property, value } => Value::List(vec![
+            Value::String("lte".to_string()),
+            Value::String(property.clone()),
+            value.clone(),
+        ]),
+        ProjectedRelationshipPredicate::Gt { property, value } => Value::List(vec![
+            Value::String("gt".to_string()),
             Value::String(property.clone()),
             value.clone(),
         ]),
@@ -117,6 +122,14 @@ fn projected_relationship_predicate_to_value(predicate: &ProjectedRelationshipPr
             Value::String("gte".to_string()),
             Value::String(property.clone()),
             value.clone(),
+        ]),
+        ProjectedRelationshipPredicate::IsNull { property } => Value::List(vec![
+            Value::String("is_null".to_string()),
+            Value::String(property.clone()),
+        ]),
+        ProjectedRelationshipPredicate::IsNotNull { property } => Value::List(vec![
+            Value::String("is_not_null".to_string()),
+            Value::String(property.clone()),
         ]),
     }
 }
@@ -211,6 +224,55 @@ pub fn projection_document_id_for_label_and_properties(
         .filter(|id| !id.is_empty())
         .unwrap_or_else(|| node_id.0.to_string());
     Some(format!("{kind}:{external_id}"))
+}
+
+/// Stable relationship-to-search projection identity owned by the storage
+/// contract. Never falls back to ephemeral physical [`RelId`].
+pub fn projection_document_id_for_relationship(
+    catalog: &Catalog,
+    relationship: &RelRecord,
+    stable_id: Option<&Value>,
+) -> Option<String> {
+    let rel_type = catalog.rel_type_name(relationship.rel_type)?;
+    projection_document_id_for_rel_type_and_properties(
+        rel_type,
+        &relationship.properties,
+        stable_id,
+    )
+}
+
+/// Use identical scalar validation for document creation, deletion and snapshot rebind.
+#[doc(hidden)]
+pub fn relationship_projection_scalar_id(value: &Value) -> Option<String> {
+    match value {
+        Value::Null | Value::List(_) | Value::Map(_) | Value::Vector(_) | Value::Binary(_) => None,
+        _ => {
+            let s = projection_value_to_string(value);
+            (!s.trim().is_empty() && !s.chars().any(char::is_control)).then_some(s)
+        }
+    }
+}
+
+/// Builds `relationship:<rel_type>:<external_id>` from `properties["id"]` or
+/// an explicit `stable_id` mapping. Rejects empty, whitespace-only, or
+/// control-character segments and `:` inside `rel_type`. Returns `None` when
+/// neither yields a valid non-empty scalar/temporal external identifier.
+pub fn projection_document_id_for_rel_type_and_properties(
+    rel_type: &str,
+    properties: &BTreeMap<String, Value>,
+    stable_id: Option<&Value>,
+) -> Option<String> {
+    if rel_type.trim().is_empty()
+        || rel_type.contains(':')
+        || rel_type.chars().any(char::is_control)
+    {
+        return None;
+    }
+    let external_id = properties
+        .get("id")
+        .and_then(relationship_projection_scalar_id)
+        .or_else(|| stable_id.and_then(relationship_projection_scalar_id))?;
+    Some(format!("relationship:{rel_type}:{external_id}"))
 }
 
 fn projection_kind_for_label(label: &str) -> Option<&'static str> {
@@ -684,10 +746,177 @@ impl SearchProjectionChangefeedStatus {
     }
 }
 
+pub const DEFAULT_MAX_RELATIONSHIP_SEARCH_CHANGES: usize = 4_096;
+pub const DEFAULT_MAX_RELATIONSHIP_SEARCH_CHANGE_BYTES: usize = 256 * 1024;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RelationshipChangeCaptureLimits {
+    pub max_entries: NonZeroUsize,
+    pub max_bytes: NonZeroUsize,
+}
+
+impl Default for RelationshipChangeCaptureLimits {
+    fn default() -> Self {
+        Self {
+            max_entries: NonZeroUsize::new(DEFAULT_MAX_RELATIONSHIP_SEARCH_CHANGES)
+                .expect("default max relationship search changes is non-zero"),
+            max_bytes: NonZeroUsize::new(DEFAULT_MAX_RELATIONSHIP_SEARCH_CHANGE_BYTES)
+                .expect("default max relationship search change bytes is non-zero"),
+        }
+    }
+}
+
+impl RelationshipChangeCaptureLimits {
+    pub const fn new(max_entries: NonZeroUsize, max_bytes: NonZeroUsize) -> Self {
+        Self {
+            max_entries,
+            max_bytes,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RelationshipChangeRebuildReason {
+    SchemaRewrite,
+    CaptureLimitExceeded,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RelationshipChangeCapture {
+    Captured {
+        upsert_rel_ids: Vec<u64>,
+        delete_rel_document_ids: Vec<String>,
+        encoded_bytes: usize,
+    },
+    RequiresRebuild {
+        reason: RelationshipChangeRebuildReason,
+    },
+}
+
+impl RelationshipChangeCapture {
+    pub fn operation_count(&self) -> usize {
+        match self {
+            Self::Captured {
+                upsert_rel_ids,
+                delete_rel_document_ids,
+                ..
+            } => upsert_rel_ids
+                .len()
+                .saturating_add(delete_rel_document_ids.len()),
+            Self::RequiresRebuild { .. } => 0,
+        }
+    }
+
+    pub const fn encoded_bytes(&self) -> usize {
+        match self {
+            Self::Captured { encoded_bytes, .. } => *encoded_bytes,
+            Self::RequiresRebuild { .. } => 0,
+        }
+    }
+
+    pub fn estimated_retained_bytes(&self) -> usize {
+        match self {
+            Self::Captured {
+                upsert_rel_ids,
+                delete_rel_document_ids,
+                ..
+            } => std::mem::size_of::<Self>()
+                .saturating_add(
+                    upsert_rel_ids
+                        .capacity()
+                        .saturating_mul(std::mem::size_of::<u64>()),
+                )
+                .saturating_add(
+                    delete_rel_document_ids
+                        .capacity()
+                        .saturating_mul(std::mem::size_of::<String>()),
+                )
+                .saturating_add(
+                    delete_rel_document_ids
+                        .iter()
+                        .map(String::capacity)
+                        .sum::<usize>(),
+                ),
+            Self::RequiresRebuild { .. } => std::mem::size_of::<Self>(),
+        }
+    }
+
+    pub const fn requires_rebuild(&self) -> bool {
+        matches!(self, Self::RequiresRebuild { .. })
+    }
+
+    pub fn exceeds_limits(&self, limits: RelationshipChangeCaptureLimits) -> bool {
+        match self {
+            Self::Captured {
+                upsert_rel_ids,
+                delete_rel_document_ids,
+                encoded_bytes,
+            } => {
+                upsert_rel_ids
+                    .len()
+                    .saturating_add(delete_rel_document_ids.len())
+                    > limits.max_entries.get()
+                    || *encoded_bytes > limits.max_bytes.get()
+            }
+            Self::RequiresRebuild { .. } => false,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SearchProjectionRelationshipChange {
+    pub commit_epoch: u64,
+    pub changes: RelationshipChangeCapture,
+}
+
+impl SearchProjectionRelationshipChange {
+    pub const fn mutation_id(&self) -> SearchProjectionMutationId {
+        SearchProjectionMutationId(self.commit_epoch)
+    }
+
+    pub fn operation_count(&self) -> usize {
+        self.changes.operation_count()
+    }
+
+    pub fn estimated_retained_bytes(&self) -> usize {
+        std::mem::size_of::<Self>().saturating_add(self.changes.estimated_retained_bytes())
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SearchProjectionRelationshipChangefeedStatus {
+    pub enabled: bool,
+    pub graph_commit_epoch: u64,
+    pub resume_floor_commit_epoch: u64,
+    pub oldest_retained_mutation_id: Option<SearchProjectionMutationId>,
+    pub newest_retained_mutation_id: Option<SearchProjectionMutationId>,
+    pub first_rebuild_required_mutation_id: Option<SearchProjectionMutationId>,
+    pub retained_mutation_count: usize,
+    pub retained_bytes: usize,
+    pub max_retained_bytes: Option<usize>,
+    pub restart_recoverable: bool,
+}
+
+impl SearchProjectionRelationshipChangefeedStatus {
+    pub const fn can_resume_after(self, source_graph_commit_epoch: u64) -> bool {
+        self.enabled
+            && source_graph_commit_epoch >= self.resume_floor_commit_epoch
+            && source_graph_commit_epoch <= self.graph_commit_epoch
+    }
+
+    pub const fn is_cursor_ahead(self, source_graph_commit_epoch: u64) -> bool {
+        source_graph_commit_epoch > self.graph_commit_epoch
+    }
+
+    pub const fn requires_rebuild_after(self, source_graph_commit_epoch: u64) -> bool {
+        !self.enabled || source_graph_commit_epoch < self.resume_floor_commit_epoch
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::{projection_document_id_for_node, ProjectedGraphArtifactData};
-    use crate::{NodeId, NodeRecord};
+    use crate::{NodeId, NodeRecord, RelId, RelRecord};
     use hawdb_core::{Catalog, Value};
     use std::collections::{BTreeMap, BTreeSet};
 
@@ -736,6 +965,40 @@ mod tests {
         assert_eq!(
             projection_document_id_for_node(&catalog, &fallback),
             Some("source_chunk:9".to_string())
+        );
+    }
+
+    #[test]
+    fn projection_document_id_for_relationship_never_falls_back_to_physical_rel_id() {
+        let mut catalog = Catalog::default();
+        let rel_type = catalog.get_or_create_rel_type("RELATES_TO");
+        let with_id = RelRecord {
+            id: RelId(42),
+            source: NodeId(1),
+            target: NodeId(2),
+            rel_type,
+            properties: BTreeMap::from([("id".to_string(), Value::String("edge-1".to_string()))]),
+        };
+        assert_eq!(
+            super::projection_document_id_for_relationship(&catalog, &with_id, None),
+            Some("relationship:RELATES_TO:edge-1".to_string())
+        );
+
+        let without_id = RelRecord {
+            id: RelId(99),
+            source: NodeId(1),
+            target: NodeId(2),
+            rel_type,
+            properties: BTreeMap::new(),
+        };
+        assert_eq!(
+            super::projection_document_id_for_relationship(&catalog, &without_id, None),
+            None
+        );
+        let mapped = Value::String("uuid-99".to_string());
+        assert_eq!(
+            super::projection_document_id_for_relationship(&catalog, &without_id, Some(&mapped)),
+            Some("relationship:RELATES_TO:uuid-99".to_string())
         );
     }
 }

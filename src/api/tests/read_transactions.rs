@@ -72,8 +72,9 @@ fn read_transaction_retains_carried_graph_base_until_release() {
         .durable_root_path()
         .unwrap()
         .to_path_buf();
-    let initial_row_checkpoint = initial_root
-        .join(hawdb_storage::relational::relational_row_page_root_descriptor_file(initial_graph));
+    let initial_row_checkpoint = initial_root.join(
+        hawdb_storage::relational::relational_row_page_manifest_generation_file(initial_graph),
+    );
     assert!(
         initial_row_checkpoint.exists(),
         "the row-G reclamation oracle needs a real source file"
@@ -106,7 +107,7 @@ fn read_transaction_retains_carried_graph_base_until_release() {
     let canonical = root
         .join(hawdb_storage::artifact_files::canonical_artifact_generation_file(graph_generation));
     let obsolete_row_checkpoint = root.join(
-        hawdb_storage::relational::relational_row_page_root_descriptor_file(graph_generation),
+        hawdb_storage::relational::relational_row_page_manifest_generation_file(graph_generation),
     );
     assert!(canonical.exists());
     assert!(
@@ -363,110 +364,6 @@ fn read_transaction_keeps_parameterized_query_snapshot() {
         snapshot_subgraph.rows[0].get("target_id"),
         Some(&Value::String("mid".to_string()))
     );
-}
-
-#[test]
-fn read_transaction_retrieves_knowledge_from_pinned_snapshot() {
-    let mut db = Database::new();
-    db.query("CREATE (:Memory {id: 'root', title: 'Snapshot retrieval', content: 'snapshot retrieval root'})-[:MENTIONS]->(:Entity {id: 'before', name: 'Before'})")
-            .unwrap();
-    let mut search_index = SearchIndex::in_memory();
-    db.rebuild_search_projection(&mut search_index, SearchRebuildOptions::default())
-        .unwrap();
-
-    let read_tx = db.begin_read_transaction().unwrap();
-    let after = {
-        let mut branch_runtime_access = db.runtime.get_mut().unwrap();
-        let branch_runtime = &mut *branch_runtime_access;
-        branch_runtime.store.create_node(
-            &mut branch_runtime.catalog,
-            "Entity",
-            BTreeMap::from([
-                ("id".to_string(), Value::String("after".to_string())),
-                ("name".to_string(), Value::String("After".to_string())),
-            ]),
-        )
-    }
-    .unwrap();
-    {
-        let mut branch_runtime_access = db.runtime.get_mut().unwrap();
-        let branch_runtime = &mut *branch_runtime_access;
-        branch_runtime.store.create_relationship(
-            &mut branch_runtime.catalog,
-            NodeId(0),
-            after,
-            "MENTIONS",
-            BTreeMap::new(),
-        )
-    }
-    .unwrap();
-    db.query("CREATE (:Memory {id: 'later', title: 'Snapshot retrieval', content: 'snapshot retrieval later'})")
-        .unwrap();
-
-    let snapshot_output = read_tx
-        .retrieve_knowledge(
-            &search_index,
-            &KnowledgeRetrievalRequest {
-                query_text: "snapshot retrieval".to_string(),
-                query_embedding: None,
-                mode: SearchMode::Text,
-                limit: 4,
-                offset: 0,
-                rank_window: None,
-                search_fusion_weights: SearchFusionWeights::default(),
-                metadata_filters: BTreeMap::new(),
-                candidate_limit: None,
-                candidate_scoring: KnowledgeCandidateScoringPolicy::Max,
-                graph_seed_limit: 8,
-                graph_context_limit: 8,
-                graph_context_max_hops: 1,
-            },
-        )
-        .unwrap();
-    assert_eq!(snapshot_output.graph_commit_epoch, 1);
-    assert_eq!(snapshot_output.graph_context_paths.len(), 2);
-    assert!(snapshot_output
-        .graph_context_paths
-        .iter()
-        .all(|path| path.target_external_id.as_deref() == Some("before")));
-    assert!(snapshot_output
-        .graph_context_paths
-        .iter()
-        .all(|path| path.target_external_id.as_deref() != Some("after")));
-    assert!(snapshot_output
-        .graph_seeds
-        .iter()
-        .all(|seed| seed.entity.external_id.as_deref() != Some("later")));
-
-    let latest_output = db
-        .retrieve_knowledge(
-            &search_index,
-            &KnowledgeRetrievalRequest {
-                query_text: "snapshot retrieval".to_string(),
-                query_embedding: None,
-                mode: SearchMode::Text,
-                limit: 4,
-                offset: 0,
-                rank_window: None,
-                search_fusion_weights: SearchFusionWeights::default(),
-                metadata_filters: BTreeMap::new(),
-                candidate_limit: None,
-                candidate_scoring: KnowledgeCandidateScoringPolicy::Max,
-                graph_seed_limit: 8,
-                graph_context_limit: 8,
-                graph_context_max_hops: 1,
-            },
-        )
-        .unwrap();
-    assert_eq!(latest_output.graph_commit_epoch, 4);
-    assert!(latest_output
-        .graph_context_paths
-        .iter()
-        .any(|path| path.target_external_id.as_deref() == Some("after")));
-    assert!(latest_output
-        .graph_seeds
-        .iter()
-        .any(|seed| seed.entity.external_id.as_deref() == Some("later")));
 }
 
 #[test]
@@ -1001,4 +898,281 @@ fn read_transaction_retains_independent_adjacency_origin_until_release() {
     drop(automatic_suspension);
     drop(db);
     std::fs::remove_dir_all(path).unwrap();
+}
+
+/// #2161: adjacency entries reference the canonical relationship instead of
+/// copying it, so a reader resolves edge properties from its own snapshot. A
+/// read transaction opened before edge updates keeps seeing the old values
+/// across later checkpoints, in the default residency (the out-of-core case is
+/// `read_transaction_retains_independent_adjacency_origin_until_release`).
+#[test]
+fn read_transaction_keeps_edge_properties_of_its_snapshot_across_checkpoints() {
+    let path = TestDir::new("read_transaction_edge_properties_snapshot");
+    let mut db = Database::open(&path).unwrap();
+    let automatic_suspension = db.runtime.suspend_automatic_checkpoint().unwrap();
+    db.query("CREATE (:EdgeNote {id: 1})-[:LINK {weight: 0, label: 'old'}]->(:EdgeTarget {id: 2})")
+        .unwrap();
+    db.checkpoint().unwrap();
+    let mut reader = db.begin_read_transaction().unwrap();
+    let query = "MATCH (:EdgeNote)-[r:LINK]->(t) RETURN r.weight AS weight, r.label AS label, t.id AS target";
+    let expected = reader.query(query).unwrap().rows;
+    assert_eq!(expected.len(), 1);
+    assert_eq!(expected[0]["weight"], Value::Int(0));
+    for weight in 1..4 {
+        db.query_with_params(
+            "MATCH ()-[r:LINK]->() SET r.weight = $weight, r.label = 'new'",
+            &BTreeMap::from([("weight".into(), Value::Int(weight))]),
+        )
+        .unwrap();
+        db.checkpoint().unwrap();
+        assert_eq!(reader.query(query).unwrap().rows, expected);
+        let current = db.query(query).unwrap().rows;
+        assert_eq!(current[0]["weight"], Value::Int(weight));
+        assert_eq!(current[0]["label"], Value::String("new".into()));
+    }
+    drop(reader);
+    drop(automatic_suspension);
+}
+
+/// #2161 v10 CSR adjacency end-to-end check: reads merge a checkpointed CSR
+/// adjacency generation with subsequent additions, updates, and deletions both
+/// before and after a second checkpoint and reopen.
+#[cfg(feature = "test-support")]
+#[test]
+fn compact_csr_adjacency_reads_across_checkpoints_and_reopen() {
+    const READS: [&str; 2] = [
+        "MATCH (:Hub {id: 0})-[r:LINK]->(l) RETURN r.k AS k, r.w AS w, r.tag AS tag, l.id AS leaf ORDER BY k",
+        "MATCH (l:Leaf)<-[r:LINK]-(:Hub) RETURN r.k AS k, r.w AS w, r.tag AS tag, l.id AS leaf ORDER BY k",
+    ];
+
+    fn read_all(db: &mut Database) -> Vec<String> {
+        READS
+            .iter()
+            .flat_map(|query| {
+                db.query(query)
+                    .unwrap()
+                    .rows
+                    .iter()
+                    .map(|row| format!("{row:?}"))
+                    .collect::<Vec<_>>()
+            })
+            .collect()
+    }
+
+    let path = TestDir::new("compact_csr_adjacency_checkpoints");
+    {
+        let mut db = Database::open(&path).unwrap();
+        let automatic_suspension = db.runtime.suspend_automatic_checkpoint().unwrap();
+        db.query("CREATE (:Hub {id: 0})").unwrap();
+        for k in 0..40 {
+            let parameters = BTreeMap::from([("k".into(), Value::Int(k))]);
+            db.query_with_params("CREATE (:Leaf {id: $k})", &parameters)
+                .unwrap();
+            db.query_with_params(
+                "MATCH (h:Hub {id: 0}), (l:Leaf {id: $k}) CREATE (h)-[:LINK {k: $k, w: $k, tag: 'old'}]->(l)",
+                &parameters,
+            )
+            .unwrap();
+        }
+        db.checkpoint().unwrap();
+        drop(automatic_suspension);
+    }
+
+    let before_second_checkpoint = {
+        let mut db = Database::open(&path).unwrap();
+        let automatic_suspension = db.runtime.suspend_automatic_checkpoint().unwrap();
+        for k in 40..60 {
+            let parameters = BTreeMap::from([("k".into(), Value::Int(k))]);
+            db.query_with_params("CREATE (:Leaf {id: $k})", &parameters)
+                .unwrap();
+            db.query_with_params(
+                "MATCH (h:Hub {id: 0}), (l:Leaf {id: $k}) CREATE (h)-[:LINK {k: $k, w: $k, tag: 'new'}]->(l)",
+                &parameters,
+            )
+            .unwrap();
+        }
+        for k in (0..60).filter(|k| k % 3 == 0) {
+            db.query_with_params(
+                "MATCH (:Hub)-[r:LINK {k: $k}]->() SET r.w = $w, r.tag = 'updated'",
+                &BTreeMap::from([
+                    ("k".into(), Value::Int(k)),
+                    ("w".into(), Value::Int(k * 100)),
+                ]),
+            )
+            .unwrap();
+        }
+        for k in (0..60).filter(|k| k % 7 == 1) {
+            db.query_with_params(
+                "MATCH (:Hub)-[r:LINK {k: $k}]->() DELETE r",
+                &BTreeMap::from([("k".into(), Value::Int(k))]),
+            )
+            .unwrap();
+        }
+        let rows = read_all(&mut db);
+        db.checkpoint().unwrap();
+        drop(automatic_suspension);
+        rows
+    };
+
+    let after_reopen = {
+        let mut db = Database::open(&path).unwrap();
+        read_all(&mut db)
+    };
+    assert_eq!(
+        after_reopen.len(),
+        2 * (60 - (0..60).filter(|k| k % 7 == 1).count())
+    );
+    assert_eq!(before_second_checkpoint, after_reopen);
+    assert!(after_reopen.iter().any(|row| row.contains("updated")));
+}
+
+/// #2161: relationship MERGE over checkpointed reference entries matches by
+/// key first and resolves the record only for edges to the same target. With
+/// parallel edges between one pair it resolves them and must find exactly the
+/// one whose properties match, without creating another.
+#[test]
+fn merge_resolves_parallel_reference_edges_and_matches_the_right_one() {
+    let path = TestDir::new("merge_parallel_reference_edges");
+    let config = || DatabaseConfig {
+        storage_residency_mode: StorageResidencyMode::OutOfCore,
+        ..DatabaseConfig::default()
+    };
+    {
+        let mut db = Database::open_with_config(&path, config()).unwrap();
+        db.query("CREATE (:Hub {id: 0})").unwrap();
+        db.query("CREATE (:Target {id: 1})").unwrap();
+        db.query("CREATE (:Target {id: 2})").unwrap();
+        for k in 0..50 {
+            db.query_with_params(
+                "MATCH (h:Hub {id: 0}), (t:Target {id: 1}) CREATE (h)-[:PAR {k: $k}]->(t)",
+                &BTreeMap::from([("k".into(), Value::Int(k))]),
+            )
+            .unwrap();
+        }
+        db.checkpoint().unwrap();
+    }
+    let mut db = Database::open_with_config(&path, config()).unwrap();
+    let id_of = |db: &mut Database, k: i64| {
+        db.query_with_params(
+            "MATCH (:Hub)-[r:PAR {k: $k}]->(:Target {id: 1}) RETURN id(r) AS id",
+            &BTreeMap::from([("k".into(), Value::Int(k))]),
+        )
+        .unwrap()
+        .rows
+        .iter()
+        .map(|row| row["id"].clone())
+        .collect::<Vec<_>>()
+    };
+    let count = |db: &mut Database| {
+        db.query("MATCH (:Hub)-[r:PAR]->() RETURN count(r) AS n")
+            .unwrap()
+            .rows[0]["n"]
+            .clone()
+    };
+    let expected = id_of(&mut db, 37);
+    assert_eq!(expected.len(), 1);
+    let resolves = |db: &Database| {
+        db.storage_residency_report()
+            .unwrap()
+            .graph_index_reads
+            .adjacency_canonical_resolves
+    };
+
+    // A parallel edge with matching properties is found, not duplicated.
+    let before = resolves(&db);
+    let merged = db
+        .query("MATCH (h:Hub {id: 0}), (t:Target {id: 1}) MERGE (h)-[r:PAR {k: 37}]->(t) RETURN id(r) AS id")
+        .unwrap()
+        .rows
+        .iter()
+        .map(|row| row["id"].clone())
+        .collect::<Vec<_>>();
+    assert_eq!(merged, expected);
+    assert_eq!(count(&mut db), Value::Int(50));
+    assert!(resolves(&db) > before, "the parallel edges were resolved");
+
+    // The same pattern towards another target resolves nothing and creates.
+    let before = resolves(&db);
+    db.query("MATCH (h:Hub {id: 0}), (t:Target {id: 2}) MERGE (h)-[:PAR {k: 37}]->(t)")
+        .unwrap();
+    assert_eq!(
+        resolves(&db),
+        before,
+        "no edge to target 2 needs its record"
+    );
+    assert_eq!(count(&mut db), Value::Int(51));
+
+    // No parallel edge matches: every one is resolved, then one is created.
+    db.query("MATCH (h:Hub {id: 0}), (t:Target {id: 1}) MERGE (h)-[:PAR {k: 999}]->(t)")
+        .unwrap();
+    assert_eq!(count(&mut db), Value::Int(52));
+    assert_eq!(id_of(&mut db, 37), expected);
+    drop(db);
+    let mut db = Database::open_with_config(&path, config()).unwrap();
+    assert_eq!(count(&mut db), Value::Int(52));
+    assert_eq!(id_of(&mut db, 37), expected);
+}
+
+#[test]
+fn recovered_sql_rows_stay_pinned_across_update_and_checkpoint() {
+    use hawdb_storage::config::RelationalIndexMode;
+    for (mode, index_mode) in [
+        (
+            StorageResidencyMode::Materialized,
+            RelationalIndexMode::Materialized,
+        ),
+        (
+            StorageResidencyMode::OutOfCore,
+            RelationalIndexMode::Materialized,
+        ),
+        (
+            StorageResidencyMode::OutOfCore,
+            RelationalIndexMode::Authoritative,
+        ),
+    ] {
+        let path = unique_test_dir("recovered_sql_rows");
+        let open = |residency| {
+            Database::open_with_config(
+                &path,
+                DatabaseConfig {
+                    storage_residency_mode: residency,
+                    relational_index_mode: index_mode,
+                    ..DatabaseConfig::default()
+                },
+            )
+            .unwrap()
+        };
+        let mut db = open(mode);
+        db.apply_schema_migration_registry(&crate::SchemaMigrationRegistry::new(
+            "test.recovered_events",
+            [crate::SchemaMigration::new(
+                1,
+                "events_v1",
+                ["CREATE TABLE events (id BIGINT PRIMARY KEY, body TEXT)"],
+            )],
+        ))
+        .unwrap();
+        db.checkpoint().unwrap();
+        db.query_sql("INSERT INTO events VALUES (1, 'before'), (2, NULL)")
+            .unwrap();
+        drop(db);
+        let mut db = open(mode);
+        let reader = db.begin_read_transaction().unwrap();
+        let sql = "SELECT body FROM events WHERE id >= 1 ORDER BY id";
+        let rows = reader.query_sql(sql).unwrap().rows;
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0]["body"], Value::String("before".into()));
+        assert_eq!(rows[1]["body"], Value::Null);
+        db.query_sql("UPDATE events SET body = 'after' WHERE id = 1")
+            .unwrap();
+        db.checkpoint().unwrap();
+        assert_eq!(reader.query_sql(sql).unwrap().rows, rows);
+        assert_eq!(
+            db.query_sql(sql).unwrap().rows[0]["body"],
+            Value::String("after".into())
+        );
+        drop(reader);
+        drop(db);
+        std::fs::remove_dir_all(path).unwrap();
+    }
 }

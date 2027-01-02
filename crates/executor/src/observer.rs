@@ -15,7 +15,7 @@
 //! Execution-report observer contract for host integration.
 
 use crate::BlockingOperatorMemoryReport;
-use hawdb_storage::scan::ScanPruningReport;
+use hawdb_storage_contracts::scan::ScanPruningReport;
 
 mod profile;
 mod query;
@@ -60,6 +60,13 @@ pub trait ExecutionObserver {
     fn record_simple_case_dispatch(&self, _tables: usize, _lookups: usize) {}
 
     fn record_blocking_memory_report(&self, _report: BlockingOperatorMemoryReport) {}
+
+    #[doc(hidden)]
+    fn record_operator_start(&self, _plan: &hawdb_plan_cypher::PhysicalPlan) {}
+
+    #[doc(hidden)]
+    fn record_operator_output(&self, _plan: &hawdb_plan_cypher::PhysicalPlan, _output_rows: usize) {
+    }
 }
 
 #[derive(Debug, Default, Clone, Copy)]

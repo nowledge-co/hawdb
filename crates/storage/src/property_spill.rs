@@ -43,14 +43,18 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
+const ARTIFACT_HEADER_PREFIX: &[u8; 14] = b"HAWDBPROPSPILL";
 const ARTIFACT_HEADER: &[u8; 16] = b"HAWDBPROPSPILL01";
+const BLOCK_HEADER_PREFIX: &[u8; 6] = b"SKNPRP";
 const BLOCK_HEADER: &[u8; 8] = b"SKNPRP01";
+const HEADER_MAGIC_VERSION: u16 = 1;
 const MANIFEST_HEADER: &str = "HAWDB_PROPERTY_SPILL_MANIFEST_V1";
 const ARTIFACT_ID: u64 = 0x534b_5052_5350_4c31;
 const DESCRIPTOR_ARTIFACT_ID: u64 = 0x534b_5052_5350_4431;
 const BLOCK_ID_BASE: u64 = 1 << 62;
 const BLOCK_FIXED_BYTES: u64 = 8 + 8 + 8 + 4;
 const RECORD_FIXED_BYTES: u64 = 8 + 8;
+const DESCRIPTOR_VALUE_MAGIC_PREFIX: &[u8; 7] = b"SKPSDSC";
 const DESCRIPTOR_VALUE_MAGIC: &[u8; 8] = b"SKPSDSC1";
 const DESCRIPTOR_VALUE_VERSION: u16 = 1;
 const DESCRIPTOR_VALUE_BYTES: usize = 68;
@@ -121,6 +125,7 @@ pub enum PropertySpillError {
     Read(SegmentReadError),
     DescriptorTree(GraphDescriptorTreeError),
     Work(crate::background::CheckpointWorkError),
+    UnsupportedFormat(hawdb_core::StorageFormatError),
     Corrupt(String),
     ValueTooLarge { value_bytes: u64, max_bytes: u64 },
     BlockTooLarge { block_bytes: u64, max_bytes: u64 },
@@ -133,6 +138,7 @@ impl Display for PropertySpillError {
             Self::Read(error) => Display::fmt(error, formatter),
             Self::DescriptorTree(error) => Display::fmt(error, formatter),
             Self::Work(error) => Display::fmt(error, formatter),
+            Self::UnsupportedFormat(error) => Display::fmt(error, formatter),
             Self::Corrupt(message) => formatter.write_str(message),
             Self::ValueTooLarge {
                 value_bytes,
@@ -159,6 +165,7 @@ impl Error for PropertySpillError {
             Self::Read(error) => Some(error),
             Self::DescriptorTree(error) => Some(error),
             Self::Work(error) => Some(error),
+            Self::UnsupportedFormat(error) => Some(error),
             _ => None,
         }
     }
@@ -226,6 +233,20 @@ impl PropertySpillBlockDescriptor {
         key: &[u8],
         value: &[u8],
     ) -> Result<Self, PropertySpillError> {
+        if let hawdb_core::VersionedMagic::Newer(found) = hawdb_core::parse_versioned_magic(
+            DESCRIPTOR_VALUE_MAGIC_PREFIX,
+            1,
+            value,
+            DESCRIPTOR_VALUE_VERSION,
+        ) {
+            return Err(PropertySpillError::UnsupportedFormat(
+                hawdb_core::StorageFormatError::unsupported_version(
+                    hawdb_core::PROPERTY_SPILL_FORMAT,
+                    found,
+                    DESCRIPTOR_VALUE_VERSION,
+                ),
+            ));
+        }
         if key.len() != 8
             || value.len() != DESCRIPTOR_VALUE_BYTES
             || &value[..8] != DESCRIPTOR_VALUE_MAGIC
@@ -237,6 +258,15 @@ impl PropertySpillBlockDescriptor {
         let version = u16::from_le_bytes(value[8..10].try_into().expect("fixed-width u16"));
         let flags = u16::from_le_bytes(value[10..12].try_into().expect("fixed-width u16"));
         let reserved = u32::from_le_bytes(value[64..68].try_into().expect("fixed-width u32"));
+        if version > DESCRIPTOR_VALUE_VERSION {
+            return Err(PropertySpillError::UnsupportedFormat(
+                hawdb_core::StorageFormatError::unsupported_version(
+                    hawdb_core::PROPERTY_SPILL_FORMAT,
+                    version,
+                    DESCRIPTOR_VALUE_VERSION,
+                ),
+            ));
+        }
         if version != DESCRIPTOR_VALUE_VERSION || flags != 0 || reserved != 0 {
             return Err(PropertySpillError::Corrupt(format!(
                 "property spill descriptor has unsupported version {version}, flags {flags}, or reserved fields"
@@ -1066,6 +1096,20 @@ impl PropertySpillReader {
         }
         let mut header = [0u8; 24];
         File::open(&path)?.read_exact(&mut header)?;
+        if let hawdb_core::VersionedMagic::Newer(found) = hawdb_core::parse_versioned_magic(
+            ARTIFACT_HEADER_PREFIX,
+            2,
+            &header,
+            HEADER_MAGIC_VERSION,
+        ) {
+            return Err(PropertySpillError::UnsupportedFormat(
+                hawdb_core::StorageFormatError::unsupported_version(
+                    hawdb_core::PROPERTY_SPILL_FORMAT,
+                    found,
+                    HEADER_MAGIC_VERSION,
+                ),
+            ));
+        }
         if &header[..16] != ARTIFACT_HEADER {
             return Err(PropertySpillError::Corrupt(
                 "property spill artifact has an invalid header".to_string(),
@@ -1372,6 +1416,17 @@ fn decode_block_value_inner(
     descriptor: &PropertySpillBlockDescriptor,
     wanted: Option<u64>,
 ) -> Result<Option<Arc<[u8]>>, PropertySpillError> {
+    if let hawdb_core::VersionedMagic::Newer(found) =
+        hawdb_core::parse_versioned_magic(BLOCK_HEADER_PREFIX, 2, bytes, HEADER_MAGIC_VERSION)
+    {
+        return Err(PropertySpillError::UnsupportedFormat(
+            hawdb_core::StorageFormatError::unsupported_version(
+                hawdb_core::PROPERTY_SPILL_FORMAT,
+                found,
+                HEADER_MAGIC_VERSION,
+            ),
+        ));
+    }
     let mut cursor = Cursor::new(bytes);
     if cursor.read_exact(8)? != BLOCK_HEADER {
         return Err(PropertySpillError::Corrupt(format!(
@@ -1481,6 +1536,7 @@ fn property_spill_error_requires_poison(error: &PropertySpillError) -> bool {
                 | GraphDescriptorTreeError::Corrupt(_)
         ),
         PropertySpillError::Work(_)
+        | PropertySpillError::UnsupportedFormat(_)
         | PropertySpillError::ValueTooLarge { .. }
         | PropertySpillError::BlockTooLarge { .. } => false,
     }
@@ -1754,5 +1810,44 @@ mod tests {
                 descriptor
             );
         }
+    }
+
+    #[test]
+    fn newer_property_spill_magics_return_typed_unsupported_format() {
+        let descriptor_error =
+            PropertySpillBlockDescriptor::decode_descriptor_tree_entry(&[0; 8], b"SKPSDSC2")
+                .expect_err("SKPSDSC2 must refuse");
+        assert!(matches!(
+            descriptor_error,
+            PropertySpillError::UnsupportedFormat(
+                hawdb_core::StorageFormatError::UnsupportedVersion {
+                    format: hawdb_core::PROPERTY_SPILL_FORMAT,
+                    found: 2,
+                    supported: 1,
+                }
+            )
+        ));
+        let descriptor = PropertySpillBlockDescriptor {
+            block_id: 1,
+            min_spill_id: 1,
+            max_spill_id: 1,
+            offset: 0,
+            length: NonZeroU64::new(1).unwrap(),
+            value_count: 1,
+            content_digest: content_digest(b""),
+        };
+        let block_error =
+            decode_block_value_inner(b"SKNPRP02", ManifestGeneration(1), &descriptor, None)
+                .expect_err("SKNPRP02 must refuse");
+        assert!(matches!(
+            block_error,
+            PropertySpillError::UnsupportedFormat(
+                hawdb_core::StorageFormatError::UnsupportedVersion {
+                    format: hawdb_core::PROPERTY_SPILL_FORMAT,
+                    found: 2,
+                    supported: 1,
+                }
+            )
+        ));
     }
 }

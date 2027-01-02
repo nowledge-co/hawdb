@@ -26,7 +26,7 @@ use hawdb_plan_cypher::{
     PhysicalPlan, ProjectionExpression, ScalarBinaryOp, SortDirection, SortItem, SortKey,
     SCORING_RERANK_SCORE_COLUMN,
 };
-use hawdb_storage::scan::ScanPruningReport;
+use hawdb_storage_contracts::scan::ScanPruningReport;
 
 /// Scores the complete candidate stream and ranks through the shared,
 /// accounted TopN implementation, including its spill and stable-tie rules.
@@ -42,11 +42,13 @@ pub fn stream_scoring_rerank_batches(
     emit: &mut dyn FnMut(BindingBatch) -> Result<BatchControl>,
 ) -> Result<BatchControl> {
     stream_scoring_batches(
-        input,
-        score_column,
-        ScoringEvaluator::Legacy(spec),
-        crate::scoring::reference_time_millis(),
-        limit,
+        ScoringBatchSpec {
+            input,
+            score_column,
+            spec: ScoringEvaluator::Legacy(spec),
+            reference_time: crate::scoring::reference_time_millis(),
+            limit,
+        },
         source,
         context,
         execution_limit,
@@ -67,11 +69,13 @@ pub fn stream_scoring_program_batches(
     emit: &mut dyn FnMut(BindingBatch) -> Result<BatchControl>,
 ) -> Result<BatchControl> {
     stream_scoring_batches(
-        input,
-        score_column,
-        ScoringEvaluator::Program(program),
-        reference_time_millis,
-        limit,
+        ScoringBatchSpec {
+            input,
+            score_column,
+            spec: ScoringEvaluator::Program(program),
+            reference_time: reference_time_millis,
+            limit,
+        },
         source,
         context,
         execution_limit,
@@ -116,18 +120,28 @@ impl ScoringEvaluator<'_> {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-fn stream_scoring_batches(
-    input: &PhysicalPlan,
-    score_column: &str,
-    spec: ScoringEvaluator<'_>,
+struct ScoringBatchSpec<'a> {
+    input: &'a PhysicalPlan,
+    score_column: &'a str,
+    spec: ScoringEvaluator<'a>,
     reference_time: u64,
     limit: usize,
+}
+
+fn stream_scoring_batches(
+    scoring: ScoringBatchSpec<'_>,
     source: &mut dyn BindingBatchSource,
     context: BatchExecutionContext<'_>,
     execution_limit: ExecutionLimit,
     emit: &mut dyn FnMut(BindingBatch) -> Result<BatchControl>,
 ) -> Result<BatchControl> {
+    let ScoringBatchSpec {
+        input,
+        score_column,
+        spec,
+        reference_time,
+        limit,
+    } = scoring;
     runtime_checkpoint(context.task_context)?;
     if let ScoringEvaluator::Legacy(spec) = spec {
         spec.validate().map_err(|error| {
@@ -209,22 +223,26 @@ impl BindingBatchSource for ScoringSource<'_, '_> {
         emit: &mut dyn FnMut(BindingBatch) -> Result<BatchControl>,
     ) -> Result<BatchControl> {
         let context = self.context;
+        let input_account = context.memory_ledger.account(
+            QueryMemoryClass::PipelineBatch,
+            self.spec.input_account(),
+            context.memory.batch_payload_bytes,
+        );
+        let output_account = context.memory_ledger.account(
+            QueryMemoryClass::PipelineBatch,
+            format!("{} output batch", self.spec.operator()),
+            context.memory.batch_payload_bytes,
+        );
         self.source.execute(input, execution_limit, &mut |batch| {
             runtime_checkpoint(context.task_context)?;
             let input_bytes = batch.iter().fold(0usize, |total, row| {
                 total.saturating_add(binding_memory_bytes(row))
             });
-            let input_account = context.memory_ledger.account(
-                QueryMemoryClass::PipelineBatch,
-                self.spec.input_account(),
-                context.memory.batch_payload_bytes,
-            );
             let mut input_lease = input_account.reserve(input_bytes)?;
-            let mut output = TransformBatchBuilder::new(
-                self.spec.operator(),
+            let mut output = TransformBatchBuilder::with_account(
                 context.memory.batch_rows.get(),
                 context.memory.batch_payload_bytes,
-                context.memory_ledger,
+                &output_account,
             )?;
             let mut output_bytes = 0usize;
             for mut binding in batch {
@@ -257,7 +275,9 @@ impl BindingBatchSource for ScoringSource<'_, '_> {
                     )));
                 }
                 if !output.is_empty()
-                    && output_bytes.saturating_add(bytes) > context.memory.batch_payload_bytes.get()
+                    && (output_bytes.saturating_add(bytes)
+                        > context.memory.batch_payload_bytes.get()
+                        || output.would_exceed_payload(bytes))
                 {
                     if output.emit(emit)? == BatchControl::Stop {
                         return Ok(BatchControl::Stop);
@@ -266,7 +286,7 @@ impl BindingBatchSource for ScoringSource<'_, '_> {
                 }
                 // Reserve and check the final footprint before creating the
                 // score column. The scalar evaluator allocates no report.
-                output.reserve_before_allocation()?;
+                output.reserve_before_allocation_for_row(bytes)?;
                 binding
                     .values
                     .insert(SCORING_RERANK_SCORE_COLUMN.to_string(), Value::Float(score));

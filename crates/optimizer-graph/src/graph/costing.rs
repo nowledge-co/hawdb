@@ -229,6 +229,7 @@ pub(super) fn estimate_physical_plan_cost_with_context(
         .as_plan_cost()
 }
 
+#[cfg_attr(not(target_arch = "wasm32"), stacksafe::stacksafe)]
 fn estimate_costed_plan_with_context<'a>(
     plan: &'a PhysicalPlan,
     catalog: &OptimizerCatalog,
@@ -432,7 +433,7 @@ fn estimate_local_operator_cost(
         PhysicalPlan::NodeCountExec { .. } | PhysicalPlan::RelationshipCountExec { .. } => {
             PlanCostBreakdown::new(1, 1, 0, 0, 0)
         }
-        PhysicalPlan::UnwindExec { rows, .. } => {
+        PhysicalPlan::UnwindExec { rows, .. } | PhysicalPlan::PositionedUnwindExec { rows, .. } => {
             let count = rows.len() as u64;
             PlanCostBreakdown::new(count.max(1), count, 0, 0, 0)
         }
@@ -577,6 +578,12 @@ fn estimate_local_operator_cost(
                 .saturating_add(right.estimated_rows)
                 .saturating_add(rows);
             PlanCostBreakdown::combine_with_cpu(left, right, rows, work, 0)
+        }
+        PhysicalPlan::UnionAllExec { .. } => {
+            let left = inputs[0].expect("left input cost");
+            let right = inputs[1].expect("right input cost");
+            let rows = left.estimated_rows.saturating_add(right.estimated_rows);
+            PlanCostBreakdown::combine_with_cpu(left, right, rows, rows, 0)
         }
         PhysicalPlan::NodeCartesianProductExec { .. } => {
             let left_cost = inputs[0].expect("left input cost");
@@ -810,6 +817,7 @@ fn estimate_local_operator_cost(
             let heap_depth = retained_rows.max(2).ilog2().max(1) as u64;
             let spec = program.specification();
             let feature_work = (spec.terms.len().saturating_add(spec.decay.len()) as u64)
+                .saturating_add(program.extra_property_reads() as u64)
                 .saturating_add(if seed_graph_input.is_some() { 2 } else { 0 });
             let evaluation_cost = input_cost
                 .estimated_rows
@@ -842,10 +850,12 @@ fn estimate_local_operator_cost(
         PhysicalPlan::CreateNodeLabel { .. }
         | PhysicalPlan::CreateRelationshipType { .. }
         | PhysicalPlan::CreateNodeTable { .. }
+        | PhysicalPlan::CreateNodeTableWithSchema { .. }
         | PhysicalPlan::CreateRelationshipTable { .. }
         | PhysicalPlan::CreateProperty { .. }
         | PhysicalPlan::AlterTableState { .. }
         | PhysicalPlan::AlterPropertyState { .. }
+        | PhysicalPlan::AlterPropertyDefault { .. }
         | PhysicalPlan::CreateIndex { .. }
         | PhysicalPlan::CreateCompositeIndex { .. }
         | PhysicalPlan::CreateRangeIndex { .. }

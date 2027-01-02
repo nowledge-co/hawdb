@@ -71,6 +71,30 @@ impl<'a> Admission<'a> {
         Ok(())
     }
 
+    pub(super) fn reserve_exact<T>(&mut self, values: &mut Vec<T>, count: usize) -> Result<()> {
+        self.checkpoint()?;
+        if count == 0 {
+            return Ok(());
+        }
+        let old_bytes = checked_mul(values.capacity(), size_of::<T>())?;
+        let new_len = checked_add(values.len(), count)?;
+        let new_bytes = checked_mul(new_len, size_of::<T>())?;
+        self.lease.grow(new_bytes)?;
+        if let Err(error) = values.try_reserve_exact(count) {
+            self.lease.shrink(new_bytes);
+            return Err(HawDBError::Storage(format!(
+                "cannot allocate a decoded field: {error}"
+            )));
+        }
+        if values.capacity() > new_len {
+            return Err(HawDBError::Execution(
+                "decoded field capacity exceeded admission".into(),
+            ));
+        }
+        self.lease.shrink(old_bytes);
+        Ok(())
+    }
+
     pub(super) fn admit_field(&self, index: usize) -> Result<()> {
         self.checkpoint()?;
         if index >= self.max_metadata_fields {

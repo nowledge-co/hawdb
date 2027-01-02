@@ -18,8 +18,10 @@ use hawdb_plan_cypher::ScalarBinaryOp;
 
 mod borrowed;
 pub(crate) use borrowed::{
-    evaluate_projection_borrowed, evaluate_projection_in_graph, ExpressionGraph, ProjectedValue,
+    evaluate_projection_borrowed, evaluate_projection_in_graph, node_value_bytes,
+    relationship_value_bytes, ExpressionGraph, ProjectedValue,
 };
+pub(super) use borrowed::{evaluate_projection_in_graph_with_work, ListWork};
 
 pub fn insert_projected_value<V>(values: &mut BTreeMap<String, V>, name: &str, value: V) {
     let mut candidate = name.to_string();
@@ -185,13 +187,41 @@ pub(crate) fn path_value(nodes: Vec<Value>, relationships: Vec<Value>) -> Value 
     ]))
 }
 
+/// Builds a path value carrying only its length (`length(p)` / `p IS NULL`).
+pub(crate) fn path_length_value(length: usize) -> Value {
+    Value::Map(BTreeMap::from([(
+        PATH_LENGTH_KEY.to_string(),
+        Value::Int(length as i64),
+    )]))
+}
+
+/// Builds a path value carrying only its length and projected node values.
+pub(crate) fn path_nodes_value(length: usize, nodes: Vec<Value>) -> Value {
+    Value::Map(BTreeMap::from([
+        (PATH_LENGTH_KEY.to_string(), Value::Int(length as i64)),
+        (PATH_NODES_KEY.to_string(), Value::List(nodes)),
+    ]))
+}
+
 pub(crate) fn node_value(node: &NodeRecord, catalog: &Catalog) -> Value {
-    let mut values = node.properties.clone();
-    values.insert("_id".to_string(), Value::Int(node.id.0 as i64));
+    build_node_value(node.id, &node.labels, node.properties.clone(), catalog)
+}
+
+pub(crate) fn node_value_record_owned(record: NodeRecord, catalog: &Catalog) -> Value {
+    build_node_value(record.id, &record.labels, record.properties, catalog)
+}
+
+fn build_node_value(
+    id: hawdb_storage_contracts::NodeId,
+    labels: &std::collections::BTreeSet<hawdb_core::LabelId>,
+    mut values: BTreeMap<String, Value>,
+    catalog: &Catalog,
+) -> Value {
+    values.insert("_id".to_string(), Value::Int(id.0 as i64));
     values.insert(
         "labels".to_string(),
         Value::List(
-            node.labels
+            labels
                 .iter()
                 .filter_map(|label_id| catalog.label_name(*label_id))
                 .map(|label| Value::String(label.to_string()))
@@ -202,20 +232,42 @@ pub(crate) fn node_value(node: &NodeRecord, catalog: &Catalog) -> Value {
 }
 
 pub(crate) fn relationship_value(relationship: &RelRecord, catalog: &Catalog) -> Value {
-    let mut values = relationship.properties.clone();
-    values.insert("_id".to_string(), Value::Int(relationship.id.0 as i64));
-    values.insert(
-        "source_id".to_string(),
-        Value::Int(relationship.source.0 as i64),
-    );
-    values.insert(
-        "target_id".to_string(),
-        Value::Int(relationship.target.0 as i64),
-    );
+    build_relationship_value(
+        relationship.id,
+        relationship.source,
+        relationship.target,
+        relationship.rel_type,
+        relationship.properties.clone(),
+        catalog,
+    )
+}
+
+pub(crate) fn relationship_value_owned(relationship: RelRecord, catalog: &Catalog) -> Value {
+    build_relationship_value(
+        relationship.id,
+        relationship.source,
+        relationship.target,
+        relationship.rel_type,
+        relationship.properties,
+        catalog,
+    )
+}
+
+fn build_relationship_value(
+    id: hawdb_storage_contracts::RelId,
+    source: hawdb_storage_contracts::NodeId,
+    target: hawdb_storage_contracts::NodeId,
+    rel_type: hawdb_core::RelTypeId,
+    mut values: BTreeMap<String, Value>,
+    catalog: &Catalog,
+) -> Value {
+    values.insert("_id".to_string(), Value::Int(id.0 as i64));
+    values.insert("source_id".to_string(), Value::Int(source.0 as i64));
+    values.insert("target_id".to_string(), Value::Int(target.0 as i64));
     values.insert(
         "type".to_string(),
         catalog
-            .rel_type_name(relationship.rel_type)
+            .rel_type_name(rel_type)
             .map(|rel_type| Value::String(rel_type.to_string()))
             .unwrap_or(Value::Null),
     );
@@ -246,6 +298,88 @@ pub fn binding_identity_key(binding: &Binding, variable: &str) -> Option<(u8, u6
                 .get(variable)
                 .map(|relationship| (1, relationship.id.0))
         })
+}
+
+/// Resolves a graph variable binding to its identity key (`Some(Some((kind, id)))`),
+/// `NULL` (`Some(None)`), or missing (`None`, leaving the caller to raise the
+/// standard missing-variable error).
+pub(super) fn graph_variable_identity(
+    binding: &Binding,
+    variable: &str,
+) -> Option<Option<(u8, u64)>> {
+    if let Some(key) = binding_identity_key(binding, variable) {
+        return Some(Some(key));
+    }
+    (binding.values.get(variable) == Some(&Value::Null)).then_some(None)
+}
+
+/// Compares two graph variables by `(entity_kind, id)` without materializing
+/// `node_value` / `relationship_value` maps or cloning properties (#1484).
+/// Returns `None` when either variable is missing so the caller can fall back
+/// to the standard evaluation error path.
+pub(super) fn compare_graph_variables(
+    binding: &Binding,
+    left: &str,
+    right: &str,
+) -> Option<Option<bool>> {
+    match (
+        graph_variable_identity(binding, left)?,
+        graph_variable_identity(binding, right)?,
+    ) {
+        (Some(left), Some(right)) => Some(Some(left == right)),
+        (None, _) | (_, None) => Some(None),
+    }
+}
+
+/// Evaluates `variable IN [v1, v2, ...]` directly by `(entity_kind, id)` when
+/// every list element is a graph variable or `NULL` literal, avoiding full
+/// entity map materialization and property clones (#1484).
+/// Returns `Ok(None)` when any variable is missing so standard error reporting
+/// stays intact.
+pub(super) fn graph_variable_in_list(
+    binding: &Binding,
+    variable: &str,
+    items: &[ProjectionExpression],
+    work: &ListWork,
+) -> Result<Option<Value>> {
+    if !items.iter().all(|item| {
+        matches!(
+            item,
+            ProjectionExpression::Variable { .. } | ProjectionExpression::Literal(Value::Null)
+        )
+    }) {
+        return Ok(None);
+    }
+    let Some(target) = graph_variable_identity(binding, variable) else {
+        return Ok(None);
+    };
+    let mut matched = false;
+    let mut unknown = false;
+    for item in items {
+        let candidate = match item {
+            ProjectionExpression::Variable { variable } => {
+                let Some(id) = graph_variable_identity(binding, variable) else {
+                    return Ok(None);
+                };
+                id
+            }
+            ProjectionExpression::Literal(Value::Null) => None,
+            _ => unreachable!("checked above"),
+        };
+        match (target, candidate) {
+            (Some(target), Some(candidate)) if target == candidate => matched = true,
+            (None, _) | (_, None) => unknown = true,
+            (Some(_), Some(_)) => {}
+        }
+    }
+    work.charge(items.len())?;
+    Ok(Some(if matched {
+        Value::Bool(true)
+    } else if unknown {
+        Value::Null
+    } else {
+        Value::Bool(false)
+    }))
 }
 
 fn scalar_truth(value: &Value) -> Result<PredicateTruth> {
@@ -470,7 +604,7 @@ mod case_tests {
                 binding.nodes.insert(
                     "n".into(),
                     NodeRecord {
-                        id: hawdb_storage::NodeId(1),
+                        id: hawdb_storage_contracts::NodeId(1),
                         labels: Default::default(),
                         properties,
                     },
@@ -713,5 +847,204 @@ mod arithmetic_tests {
                 evaluate_projection_expression(&expression, &catalog, &binding).unwrap_err();
             assert!(error.to_string().contains(message), "{error}");
         }
+    }
+
+    #[test]
+    fn graph_variable_comparisons_and_in_list_use_identity_with_three_valued_logic() {
+        use crate::binding::GraphSlots;
+        use hawdb_core::ids::{NodeId, RelId};
+        use hawdb_core::RelTypeId;
+        use std::collections::BTreeSet;
+
+        let catalog = Catalog::default();
+        let node_with_name = NodeRecord {
+            id: NodeId(7),
+            labels: BTreeSet::new(),
+            properties: BTreeMap::from([("name".to_string(), Value::String("alice".into()))]),
+        };
+        let node_empty = NodeRecord {
+            id: NodeId(7),
+            labels: BTreeSet::new(),
+            properties: BTreeMap::new(),
+        };
+        let node_other = NodeRecord {
+            id: NodeId(9),
+            labels: BTreeSet::new(),
+            properties: BTreeMap::new(),
+        };
+        let rel_a = RelRecord {
+            id: RelId(7),
+            source: NodeId(1),
+            target: NodeId(2),
+            rel_type: RelTypeId(1),
+            properties: BTreeMap::from([("weight".to_string(), Value::Int(10))]),
+        };
+        let rel_a_empty = RelRecord {
+            id: RelId(7),
+            source: NodeId(1),
+            target: NodeId(2),
+            rel_type: RelTypeId(1),
+            properties: BTreeMap::new(),
+        };
+        let binding = Binding {
+            values: BTreeMap::from([("missing_opt".to_string(), Value::Null)]),
+            nodes: GraphSlots::from(BTreeMap::from([
+                ("a".to_string(), node_with_name),
+                ("a_proj".to_string(), node_empty),
+                ("b".to_string(), node_other),
+            ])),
+            relationships: GraphSlots::from(BTreeMap::from([
+                ("r1".to_string(), rel_a),
+                ("r2".to_string(), rel_a_empty),
+            ])),
+        };
+        let var = |name: &str| ProjectionExpression::Variable {
+            variable: name.to_string(),
+        };
+        let eval = |expr: &ProjectionExpression| {
+            evaluate_projection_expression(expr, &catalog, &binding).unwrap()
+        };
+
+        // Equality / inequality compare identity even when projected property sets differ.
+        assert_eq!(
+            compare_graph_variables(&binding, "a", "a_proj"),
+            Some(Some(true))
+        );
+        assert_eq!(
+            compare_graph_variables(&binding, "a", "b"),
+            Some(Some(false))
+        );
+        assert_eq!(
+            compare_graph_variables(&binding, "r1", "r2"),
+            Some(Some(true))
+        );
+        assert_eq!(
+            compare_graph_variables(&binding, "a", "r1"),
+            Some(Some(false))
+        );
+        assert_eq!(
+            compare_graph_variables(&binding, "a", "missing_opt"),
+            Some(None)
+        );
+        assert_eq!(compare_graph_variables(&binding, "a", "absent"), None);
+
+        assert_eq!(
+            eval(&ProjectionExpression::Binary {
+                left: Box::new(var("a")),
+                op: ScalarBinaryOp::Eq,
+                right: Box::new(var("a_proj")),
+            }),
+            Value::Bool(true)
+        );
+        assert_eq!(
+            eval(&ProjectionExpression::Binary {
+                left: Box::new(var("a")),
+                op: ScalarBinaryOp::NotEq,
+                right: Box::new(var("a_proj")),
+            }),
+            Value::Bool(false)
+        );
+        assert_eq!(
+            eval(&ProjectionExpression::Binary {
+                left: Box::new(var("r1")),
+                op: ScalarBinaryOp::Eq,
+                right: Box::new(var("r2")),
+            }),
+            Value::Bool(true)
+        );
+        // Node vs relationship with same numeric id are distinct.
+        assert_eq!(
+            eval(&ProjectionExpression::Binary {
+                left: Box::new(var("a")),
+                op: ScalarBinaryOp::Eq,
+                right: Box::new(var("r1")),
+            }),
+            Value::Bool(false)
+        );
+        // Three-valued logic with optional-match NULL variable.
+        assert_eq!(
+            eval(&ProjectionExpression::Binary {
+                left: Box::new(var("a")),
+                op: ScalarBinaryOp::Eq,
+                right: Box::new(var("missing_opt")),
+            }),
+            Value::Null
+        );
+        assert_eq!(
+            eval(&ProjectionExpression::IsNull {
+                expression: Box::new(var("a")),
+                negated: false,
+            }),
+            Value::Bool(false)
+        );
+        assert_eq!(
+            eval(&ProjectionExpression::IsNull {
+                expression: Box::new(var("missing_opt")),
+                negated: false,
+            }),
+            Value::Bool(true)
+        );
+        assert_eq!(
+            eval(&ProjectionExpression::IsNull {
+                expression: Box::new(var("missing_opt")),
+                negated: true,
+            }),
+            Value::Bool(false)
+        );
+
+        // `variable IN [v1, null, v2]` fast path preserves 3VL and missing-variable errors.
+        assert_eq!(
+            eval(&ProjectionExpression::Binary {
+                left: Box::new(var("a")),
+                op: ScalarBinaryOp::In,
+                right: Box::new(ProjectionExpression::List(vec![
+                    var("b"),
+                    ProjectionExpression::Literal(Value::Null),
+                    var("a_proj"),
+                ])),
+            }),
+            Value::Bool(true)
+        );
+        assert_eq!(
+            eval(&ProjectionExpression::Binary {
+                left: Box::new(var("b")),
+                op: ScalarBinaryOp::In,
+                right: Box::new(ProjectionExpression::List(vec![
+                    var("a"),
+                    ProjectionExpression::Literal(Value::Null),
+                ])),
+            }),
+            Value::Null
+        );
+        assert_eq!(
+            eval(&ProjectionExpression::Binary {
+                left: Box::new(var("missing_opt")),
+                op: ScalarBinaryOp::In,
+                right: Box::new(ProjectionExpression::List(vec![])),
+            }),
+            Value::Bool(false)
+        );
+        assert_eq!(
+            eval(&ProjectionExpression::Binary {
+                left: Box::new(var("missing_opt")),
+                op: ScalarBinaryOp::In,
+                right: Box::new(ProjectionExpression::List(vec![var("a")])),
+            }),
+            Value::Null
+        );
+        let missing_err = evaluate_projection_expression(
+            &ProjectionExpression::Binary {
+                left: Box::new(var("a")),
+                op: ScalarBinaryOp::In,
+                right: Box::new(ProjectionExpression::List(vec![var("a_proj"), var("nope")])),
+            },
+            &catalog,
+            &binding,
+        )
+        .unwrap_err();
+        assert!(
+            missing_err.to_string().contains("missing variable 'nope'"),
+            "{missing_err}"
+        );
     }
 }

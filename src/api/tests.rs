@@ -12,19 +12,17 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+#[cfg(feature = "nowledge-integration")]
 use super::{
-    nowledge_deep_search_graph_seed_limit, validate_hawdb_lightning_graph_stream,
-    BackgroundMaintenanceKind, BackgroundMaintenanceOptions, CanonicalStableIdMapping, Database,
-    DatabaseConfig, DatabaseReadTransaction, DerivedArtifactJobStatus,
+    validate_hawdb_lightning_graph_stream, BackgroundMaintenanceKind, BackgroundMaintenanceOptions,
+    CanonicalStableIdMapping, KnowledgeFanoutReasonCode,
+    HAWDB_LIGHTNING_BOOTSTRAP_PROTOCOL_VERSION,
+};
+use super::{
+    Database, DatabaseConfig, DatabaseReadTransaction, DerivedArtifactJobStatus,
     ExternalContentArtifactJobCompletion, ExternalContentArtifactRuntimeManifest,
-    KnowledgeCandidateScoringPolicy, KnowledgeCandidateSource, KnowledgeFallbackReasonCode,
-    KnowledgeFanoutReasonCode, KnowledgeGraphPathDirection, KnowledgeRetrievalEmptyReasonCode,
-    KnowledgeRetrievalRequest, KnowledgeRetrievalStage, KnowledgeTruncationReasonCode,
     NowledgeGraphAdapter, NowledgeGraphStatement, PlanCacheBypassReason, PlanCacheLookup,
     QueryOutput, QueryStreamOptions, RecoveryMode, SearchProjectionGraphDeltaRequest,
-    HAWDB_LIGHTNING_BOOTSTRAP_PROTOCOL_VERSION, NOWLEDGE_DEEP_SEARCH_FILTERED_RANK_WINDOW,
-    NOWLEDGE_DEEP_SEARCH_GRAPH_CONTEXT_MAX_HOPS, NOWLEDGE_DEEP_SEARCH_MIN_GRAPH_SEED_LIMIT,
-    NOWLEDGE_DEEP_SEARCH_MIN_RANK_WINDOW,
 };
 use crate::optimizer::PlanCost;
 use crate::qos::{
@@ -35,24 +33,31 @@ use crate::schema::{
     ConstraintKind, ConstraintSubject, IndexKind, PropertyType, SchemaObjectState, TableKind,
 };
 use crate::search::{
-    MetadataRepairOptions, SearchDocument, SearchFallbackReasonCode, SearchFusionWeights,
-    SearchIndex, SearchMode, SearchProjectionDelta, SearchProjectionKind, SearchProjectionRow,
-    SearchRebuildOptions, SearchTruncationReasonCode,
+    MetadataRepairOptions, SearchDocument, SearchFusionWeights, SearchIndex, SearchMode,
+    SearchProjectionDelta, SearchProjectionKind, SearchProjectionRow, SearchRebuildOptions,
 };
 use crate::store::{DatabaseDoctor, NodeId, WalDoctorOptions, DENSE_ADJACENCY_DEGREE_THRESHOLD};
+#[cfg(feature = "nowledge-integration")]
 use crate::EmbeddedStorageRecoveryReport;
 use crate::{HawDBError, Result, Value};
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::{Cursor, Write};
 use std::num::NonZeroUsize;
 
+#[cfg(feature = "vector-search")]
+mod adaptive_fusion;
 mod aggregates;
+mod alter_ddl;
+#[cfg(feature = "test-support")]
 mod anchored_match;
 mod augmentation_jobs_interrupt;
 mod augmentation_jobs_lifecycle;
 mod augmentation_jobs_reads;
+mod authoritative_transaction_index_budget;
+#[cfg(feature = "nowledge-integration")]
 mod background_maintenance;
 mod block_checkpoint;
+#[cfg(feature = "nowledge-integration")]
 mod canonical_snapshot;
 mod cartesian_predicate_pushdown;
 #[cfg(feature = "background-maintenance")]
@@ -76,8 +81,12 @@ mod decimal;
 mod default_pipeline;
 mod delete_mutations;
 mod descriptor_capacity;
+mod dimagent_embedded;
 mod disjunctive_seed_union;
+mod drop_ddl;
+#[cfg(feature = "test-support")]
 mod early_match_predicates;
+#[cfg(feature = "test-support")]
 mod edge_predicates;
 mod entity_label_functions;
 mod entity_labels;
@@ -88,16 +97,22 @@ mod graph_analytics;
 mod graph_bundle_integrity;
 mod graph_change_epoch;
 mod graph_hash_join;
+#[cfg(feature = "test-support")]
 mod graph_match_reads;
 mod graph_meta;
-mod graph_rag_schema_guidance;
+mod graph_query_streaming_memory;
 mod hidden_row_id;
+#[cfg(feature = "vector-search")]
+mod hybrid_cost_model;
+mod hybrid_diagnostics;
+mod identity_columns;
 mod identity_group_keys;
 #[cfg(feature = "test-support")]
 pub(super) mod immutable_retirement_reads;
 mod index_twin_differential;
 mod induced_edge_reads;
 mod joint_ndv_statistics;
+mod json_functions;
 mod knowledge_community_entity_visibility;
 mod knowledge_community_memories;
 mod knowledge_context_memory_preview;
@@ -131,15 +146,6 @@ mod knowledge_relationship_batch_deletes;
 mod knowledge_relationship_create_upserts;
 mod knowledge_relationship_deletes;
 mod knowledge_relationship_updates;
-mod knowledge_retrieval;
-mod knowledge_retrieval_candidates;
-mod knowledge_retrieval_diagnostics;
-mod knowledge_retrieval_fallbacks;
-mod knowledge_retrieval_filters;
-mod knowledge_retrieval_graph_context;
-mod knowledge_retrieval_identity;
-mod knowledge_retrieval_pipeline;
-mod knowledge_retrieval_ranking;
 mod kuzu_string_cast;
 mod label_lifecycle;
 mod list_functions;
@@ -169,11 +175,13 @@ mod ordered_composite;
 mod ordered_range;
 mod out_of_core_delta_and_wal_limit_errors;
 mod out_of_core_labeled_expand;
+mod out_of_core_relational_upgrade;
 mod out_of_core_relationship_set;
 mod pagerank;
 mod partial_indexes;
 mod pattern_expressions;
 mod pattern_identity_imports;
+#[cfg(feature = "test-support")]
 mod point_read_reuse;
 mod predicates;
 mod pressure_snapshot_cost;
@@ -206,16 +214,22 @@ mod relational_projection_expressions;
 mod relational_range;
 mod relational_row_dirty_budget;
 mod relational_update_delete_outcomes;
+mod relational_work_policy;
 mod relationship_or_predicates;
 mod relationship_patterns;
 mod relationship_property_mutations;
 mod relationship_property_seeds;
 mod relationship_reads;
+mod relationship_search_projection;
 mod relationship_type_disjunction;
+#[cfg(feature = "test-support")]
 mod relationship_value_point_reads;
 mod relationship_writes_from_rows;
 mod result_column_order;
+#[cfg(feature = "vector-search")]
+mod resumable_vector_cursor;
 mod row_bound_pattern_properties;
+mod row_dir_auto_migrate;
 mod row_goal_planning;
 mod runtime_capabilities;
 mod scalar_math_reduce_endpoints;
@@ -229,6 +243,7 @@ mod search_projection_rebuild_facade;
 mod search_projection_schema_states;
 mod set_expressions;
 mod set_mutations;
+mod shared_eligibility;
 mod shortest_paths;
 mod simple_case_dispatch;
 mod skill_lifecycle;
@@ -246,13 +261,16 @@ mod sql_current_timestamp;
 mod sql_timestamp;
 mod statistics;
 mod statistics_refresh_policy;
+mod storage_probe;
 mod storage_recovery;
+mod storage_upgrade;
 mod synthesized_source_reads;
 mod system_introspection;
 mod system_schema_cypher;
 mod system_schema_registry;
 mod system_variables;
 mod temporal;
+mod temporal_traversal;
 mod thread_compaction_reads;
 mod thread_distillation_reads;
 mod thread_lifecycle;
@@ -265,6 +283,7 @@ mod unbounded_var_length;
 mod unlabeled_endpoint_mutations;
 mod unwind_node_match;
 mod wal_record_limit;
+mod window_functions;
 
 #[test]
 fn database_instance_identity_rejects_poisoned_store() {
@@ -2855,6 +2874,63 @@ fn unique_test_dir(name: &str) -> std::path::PathBuf {
         .unwrap()
         .as_nanos();
     std::env::temp_dir().join(format!("hawdb_{name}_{nanos}"))
+}
+
+/// Drop-guarded temporary directory removed on normal return and panic unwind (#2126).
+struct TestDir(std::path::PathBuf);
+
+impl TestDir {
+    fn new(name: &str) -> Self {
+        Self(unique_test_dir(name))
+    }
+
+    fn path(&self) -> &std::path::Path {
+        &self.0
+    }
+}
+
+impl std::ops::Deref for TestDir {
+    type Target = std::path::Path;
+
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+impl AsRef<std::path::Path> for TestDir {
+    fn as_ref(&self) -> &std::path::Path {
+        &self.0
+    }
+}
+
+impl Drop for TestDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+#[test]
+fn test_dir_removes_directory_on_drop_and_panic() {
+    let normal_path = {
+        let dir = TestDir::new("test_dir_drop_guard");
+        std::fs::create_dir_all(dir.path()).unwrap();
+        std::fs::write(dir.join("marker"), b"ok").unwrap();
+        assert!(dir.exists());
+        dir.path().to_path_buf()
+    };
+    assert!(!normal_path.exists());
+
+    let panic_path = std::sync::Mutex::new(None);
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let dir = TestDir::new("test_dir_panic_guard");
+        std::fs::create_dir_all(dir.path()).unwrap();
+        std::fs::write(dir.join("marker"), b"panic").unwrap();
+        *panic_path.lock().unwrap() = Some(dir.path().to_path_buf());
+        panic!("simulated test failure");
+    }));
+    assert!(result.is_err());
+    let panic_path = panic_path.into_inner().unwrap().unwrap();
+    assert!(!panic_path.exists());
 }
 
 fn active_wal_path(path: impl AsRef<std::path::Path>) -> std::path::PathBuf {

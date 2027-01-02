@@ -63,6 +63,7 @@ mod replay_search_scan_tests;
 #[cfg(test)]
 mod replay_search_related_tests;
 
+#[cfg(test)]
 pub(crate) fn decode_binary_wal_record_with_work_context(
     bytes: &[u8],
     work: &CheckpointWorkContext,
@@ -97,6 +98,81 @@ pub(crate) fn decode_binary_wal_record_with_work_context(
         Err(CheckpointOperationError::Operation(error)) => Err(error),
         // A stop during WAL decoding is the typed task stop; other work
         // refusals keep their execution text.
+        Err(CheckpointOperationError::Work(error)) => Err(HawDBError::or_stop(&error, || {
+            HawDBError::Execution(format!("checkpoint WAL decoding refused: {error}"))
+        })),
+    }
+}
+
+pub(crate) fn decode_binary_wal_frame_into_with_work_context(
+    bytes: &[u8],
+    work: &CheckpointWorkContext,
+    memory: &mut crate::background::CheckpointAllocationOwner,
+    chunk_ops: &mut Vec<WalOp>,
+) -> Result<BinaryWalFrameDecode<crate::wal::checkpoint::CheckpointWalEntry>> {
+    match work.classify(|work| {
+        let context = DecodeContext {
+            work: work.clone(),
+            memory: std::cell::RefCell::new(std::mem::take(memory)),
+        };
+        let result = record_decode::decode_frame_record_into(
+            bytes,
+            &ControlledOpDecoder(&context),
+            chunk_ops,
+        );
+        let updated_memory = context.memory.into_inner();
+        match result {
+            Ok(BinaryWalFrameDecode::Entry {
+                entry,
+                commit_epoch,
+            }) => {
+                work.checkpoint().map_err(HawDBError::from_storage_error)?;
+                Ok(BinaryWalFrameDecode::Entry {
+                    entry: crate::wal::checkpoint::CheckpointWalEntry::new(entry, updated_memory),
+                    commit_epoch,
+                })
+            }
+            Ok(BinaryWalFrameDecode::BatchChunk {
+                lsn,
+                commit_epoch,
+                chunk_index,
+            }) => {
+                *memory = updated_memory;
+                work.checkpoint().map_err(HawDBError::from_storage_error)?;
+                Ok(BinaryWalFrameDecode::BatchChunk {
+                    lsn,
+                    commit_epoch,
+                    chunk_index,
+                })
+            }
+            Ok(BinaryWalFrameDecode::BatchCommit {
+                lsn,
+                commit_epoch,
+                chunk_index,
+            }) => {
+                *memory = updated_memory;
+                work.checkpoint().map_err(HawDBError::from_storage_error)?;
+                Ok(BinaryWalFrameDecode::BatchCommit {
+                    lsn,
+                    commit_epoch,
+                    chunk_index,
+                })
+            }
+            Ok(BinaryWalFrameDecode::Corrupt(reason)) => {
+                *memory = updated_memory;
+                Ok(BinaryWalFrameDecode::Corrupt(reason))
+            }
+            Err(error) => {
+                *memory = updated_memory;
+                Err(error)
+            }
+        }
+    }) {
+        Ok(decoded) => Ok(decoded),
+        Err(CheckpointOperationError::Operation(HawDBError::Storage(reason))) => {
+            Ok(BinaryWalFrameDecode::Corrupt(reason))
+        }
+        Err(CheckpointOperationError::Operation(error)) => Err(error),
         Err(CheckpointOperationError::Work(error)) => Err(HawDBError::or_stop(&error, || {
             HawDBError::Execution(format!("checkpoint WAL decoding refused: {error}"))
         })),
@@ -432,6 +508,7 @@ impl<'a, 'w> OpFields<'a, 'w> {
     }
 }
 
+#[cfg(test)]
 fn decode_binary_wal_record_inner(
     bytes: &[u8],
     work: &DecodeContext,

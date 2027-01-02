@@ -57,6 +57,14 @@ impl PublishedConcurrentRead {
         Ok(())
     }
 
+    /// Returns this publication's reader pin id when no borrowed query or
+    /// explicit read transaction holds a clone of either the publication or
+    /// its pin.
+    pub(crate) fn idle_pin_id(view: &Arc<Self>) -> Option<u64> {
+        (Arc::strong_count(view) == 1 && Arc::strong_count(&view.snapshot.0._pin) == 1)
+            .then_some(view.snapshot.0._pin.id)
+    }
+
     pub(crate) fn begin_read_transaction(&self) -> Result<DatabaseReadTransaction> {
         let mut snapshot = self.snapshot.fork(None)?;
         // Observation tables include reads completed since the last write.
@@ -133,7 +141,7 @@ impl PublishedConcurrentRead {
             )
     }
 
-    pub(super) fn query_prepared_request(
+    pub(crate) fn query_prepared_request(
         &self,
         prepared: PreparedRuntimeQuery,
         request: crate::QueryRequest<'_>,
@@ -152,8 +160,11 @@ impl PublishedConcurrentRead {
                     .expect("read execution supplies a profile"),
             });
         }
-        self.begin_read_transaction()?
-            .query_prepared_request(prepared, request)
+        let mut read = match request.task_context {
+            Some(context) => self.begin_read_transaction_with_context(context)?,
+            None => self.begin_read_transaction()?,
+        };
+        read.query_prepared_request(prepared, request)
     }
 
     pub(crate) fn accepts_prepared(&self, prepared: &PreparedRuntimeQuery) -> bool {
@@ -398,6 +409,34 @@ mod tests {
     }
 
     #[test]
+    fn sql_readers_share_the_pinned_catalog_until_mutable_graph_access() {
+        let db = Database::new().into_concurrent();
+        db.query_sql("CREATE TABLE records (id BIGINT PRIMARY KEY)")
+            .unwrap();
+        let first = db.begin_read_transaction().unwrap();
+        let mut second = db.begin_read_transaction().unwrap();
+        let fork = first.fork_at_same_snapshot(None).unwrap();
+        assert!(Arc::ptr_eq(&first.catalog, &second.catalog));
+        assert!(Arc::ptr_eq(&first.store, &second.store));
+        assert!(Arc::ptr_eq(&first.catalog, &fork.catalog));
+        assert!(Arc::ptr_eq(&first.store, &fork.store));
+        first.query_sql("SELECT id FROM records").unwrap();
+        assert!(Arc::ptr_eq(&first.catalog, &second.catalog));
+        assert!(Arc::ptr_eq(&first.store, &second.store));
+        second.query("RETURN 1 AS n").unwrap();
+        assert!(!Arc::ptr_eq(&first.catalog, &second.catalog));
+        assert!(!Arc::ptr_eq(&first.store, &second.store));
+        db.query_sql("CREATE TABLE added (id BIGINT PRIMARY KEY)")
+            .unwrap();
+        assert!(first.query_sql("SELECT id FROM added").is_err());
+        assert!(fork.query_sql("SELECT id FROM added").is_err());
+        let latest = db.begin_read_transaction().unwrap();
+        assert!(!Arc::ptr_eq(&first.catalog, &latest.catalog));
+        assert!(!Arc::ptr_eq(&first.store, &latest.store));
+        latest.query_sql("SELECT id FROM added").unwrap();
+    }
+
+    #[test]
     fn reader_pressure_excludes_only_the_idle_internal_publication() {
         let db = Database::new().into_concurrent();
         let epoch = db.commit_epoch().unwrap();
@@ -489,6 +528,46 @@ mod tests {
     }
 
     #[test]
+    fn readers_share_observations_only_until_the_next_record() {
+        let db = ConcurrentDatabase::new(Database::new_with_config(crate::DatabaseConfig {
+            slow_query_log_threshold_micros: 0,
+            slow_query_log_capacity: 1,
+            statement_summary_capacity: 1,
+            ..Default::default()
+        }));
+        let sql = "SELECT id FROM events WHERE id=1";
+        db.query_sql("CREATE TABLE events (id BIGINT PRIMARY KEY)")
+            .unwrap();
+        db.query_sql(sql).unwrap();
+        let first = db.begin_read_transaction().unwrap();
+        let second = db.begin_read_transaction().unwrap();
+        assert!(Arc::ptr_eq(
+            &first.slow_query_snapshot,
+            &second.slow_query_snapshot
+        ));
+        assert!(Arc::ptr_eq(
+            &first.statement_summary_snapshot,
+            &second.statement_summary_snapshot
+        ));
+        let seq = first.slow_query_snapshot[0].sequence;
+
+        // Updating an existing digest has no effect on the data epoch.
+        db.query_sql(sql).unwrap();
+        let next = db.begin_read_transaction().unwrap();
+        assert_eq!(first.commit_epoch(), next.commit_epoch());
+        assert_eq!(next.statement_summary_snapshot[0].execution_count, 2);
+        assert_eq!(next.slow_query_snapshot[0].sequence, seq + 1);
+        db.query_sql("SELECT id FROM events").unwrap();
+        let evicted = db.begin_read_transaction().unwrap();
+        assert_ne!(
+            next.statement_summary_snapshot[0].digest,
+            evicted.statement_summary_snapshot[0].digest
+        );
+        assert_eq!(first.statement_summary_snapshot[0].execution_count, 1);
+        assert_eq!(first.slow_query_snapshot[0].sequence, seq);
+    }
+
+    #[test]
     fn published_primary_key_reads_keep_row_and_payload_limits() {
         let mut database = Database::new();
         database
@@ -540,7 +619,17 @@ mod tests {
 
     #[test]
     fn committed_read_publication_waits_for_group_durability() {
-        for fail_sync in [false, true] {
+        assert_committed_read_publication_waits_for_group_durability(false);
+    }
+
+    #[test]
+    #[cfg(feature = "test-support")]
+    fn committed_read_publication_waits_for_group_durability_after_sync_failure() {
+        assert_committed_read_publication_waits_for_group_durability(true);
+    }
+
+    fn assert_committed_read_publication_waits_for_group_durability(fail_sync: bool) {
+        {
             let path = std::env::temp_dir().join(format!(
                 "hawdb-read-publication-{}",
                 hawdb_core::generate_uuidv7().unwrap()
@@ -576,9 +665,12 @@ mod tests {
                     release_events
                         .recv_timeout(Duration::from_secs(30))
                         .unwrap();
+                    #[cfg(feature = "test-support")]
                     if fail_sync {
                         crate::store::set_wal_group_sync_failpoint(true);
                     }
+                    #[cfg(not(feature = "test-support"))]
+                    let _ = fail_sync;
                     Ok(result)
                 })
             });

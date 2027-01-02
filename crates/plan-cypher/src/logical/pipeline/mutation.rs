@@ -338,8 +338,64 @@ impl RowContext<'_> {
                     },
                 })
             }
+            ValueExpressionKind::Temporal {
+                function,
+                arguments,
+            } => {
+                let bound = arguments
+                    .iter()
+                    .map(|argument| self.temporal_argument(argument))
+                    .collect::<Result<Vec<_>>>()?;
+                let all_static = bound
+                    .iter()
+                    .all(|argument| matches!(argument, BatchMutationValue::Static(_)));
+                if all_static {
+                    let static_args = bound
+                        .into_iter()
+                        .map(|argument| match argument {
+                            BatchMutationValue::Static(value) => value,
+                            _ => unreachable!("checked all static"),
+                        })
+                        .collect::<Vec<_>>();
+                    return hawdb_core::temporal::evaluate(
+                        *function,
+                        &static_args,
+                        hawdb_core::temporal::statement_now(),
+                    )
+                    .map(BatchMutationValue::Static)
+                    .map_err(|error| HawDBError::Semantic(error.to_string()));
+                }
+                Ok(BatchMutationValue::Temporal {
+                    function: *function,
+                    arguments: bound,
+                })
+            }
             _ => bind_value(value, self.parameters).map(BatchMutationValue::Static),
         }
+    }
+
+    fn temporal_argument(&self, value: &ValueExpression) -> Result<BatchMutationValue> {
+        let ValueExpressionKind::Map(entries) = &value.kind else {
+            return self.value(value);
+        };
+        let bound = entries
+            .iter()
+            .map(|(key, entry)| Ok((key.clone(), self.value(entry)?)))
+            .collect::<Result<BTreeMap<_, _>>>()?;
+        let all_static = bound
+            .values()
+            .all(|entry| matches!(entry, BatchMutationValue::Static(_)));
+        if all_static {
+            let static_entries = bound
+                .into_iter()
+                .map(|(key, entry)| match entry {
+                    BatchMutationValue::Static(value) => (key, value),
+                    _ => unreachable!("checked all static"),
+                })
+                .collect();
+            return Ok(BatchMutationValue::Static(Value::Map(static_entries)));
+        }
+        Ok(BatchMutationValue::Map(bound))
     }
 }
 
@@ -432,8 +488,34 @@ fn bind_atomic_mutation_pipeline(
     };
     match &clause.kind {
         ClauseKind::Create(patterns) => {
-            let projection = mutation_return(tail, "CREATE")?;
+            let (after_create, projection) = match tail.split_last() {
+                Some((
+                    Clause {
+                        kind: ClauseKind::Return(projection),
+                        ..
+                    },
+                    preceding,
+                )) => (preceding, Some(projection)),
+                _ => (tail, None),
+            };
+            let post_sets = if after_create.is_empty() {
+                Vec::new()
+            } else if after_create
+                .iter()
+                .all(|clause| matches!(clause.kind, ClauseKind::Set(_)))
+            {
+                set_tail(after_create)?
+            } else {
+                return Err(HawDBError::Semantic(
+                    "CREATE has unsupported following clauses".to_string(),
+                ));
+            };
             if patterns.len() > 1 {
+                if !post_sets.is_empty() {
+                    return Err(HawDBError::Semantic(
+                        "CREATE has unsupported following clauses".to_string(),
+                    ));
+                }
                 if !input.patterns.is_empty()
                     || patterns.iter().any(|pattern| !pattern.steps.is_empty())
                 {
@@ -485,6 +567,51 @@ fn bind_atomic_mutation_pipeline(
                 return Err(unsupported("CREATE requires a pattern"));
             };
             require_unbound_path(pattern)?;
+            if !post_sets.is_empty() {
+                if !input.patterns.is_empty() && !pattern.steps.is_empty() {
+                    let prefix = &query.clauses[..query.clauses.len() - clauses.len()];
+                    return match_set::bind_create_relationship_with_sets(
+                        prefix, &input, pattern, &post_sets, projection, parameters,
+                    );
+                }
+                if input.patterns.is_empty() && pattern.steps.is_empty() {
+                    require_node_label(&pattern.first)?;
+                    let node_var =
+                        (!pattern.first.anonymous).then_some(pattern.first.variable.as_str());
+                    let mut properties = bind_properties(&pattern.first.properties, parameters)?;
+                    for set in &post_sets {
+                        if node_var != Some(set.variable.as_str()) {
+                            return Err(HawDBError::Semantic(format!(
+                                "unknown variable '{}' in set item: SET requires a bound node or relationship",
+                                set.variable
+                            )));
+                        }
+                        let SetValueExpression::Value(value) = &set.value else {
+                            return Err(HawDBError::Semantic(
+                                "CREATE has unsupported following clauses".to_string(),
+                            ));
+                        };
+                        properties.insert(set.property.clone(), bind_value(value, parameters)?);
+                    }
+                    let plan = LogicalPlan::CreateNode {
+                        label: pattern.first.label.clone(),
+                        properties,
+                    };
+                    return match projection {
+                        Some(projection) => returns::bind(
+                            plan,
+                            MutationReturnState::Written,
+                            created_bindings(pattern),
+                            projection,
+                            parameters,
+                        ),
+                        None => Ok(plan),
+                    };
+                }
+                return Err(HawDBError::Semantic(
+                    "CREATE has unsupported following clauses".to_string(),
+                ));
+            }
             let plan = relationship::bind_create(&input, pattern, parameters)?;
             match projection {
                 Some(projection) => returns::bind(

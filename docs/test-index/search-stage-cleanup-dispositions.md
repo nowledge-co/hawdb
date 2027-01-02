@@ -6,8 +6,9 @@ Replay: `cargo test --locked -p hawdb-search --lib spool::`; `cargo test --locke
 
 Protects public cleanup reports when a writer drops behind an occupied I/O
 wave, a retry lacks fresh admission, or an admitted retry is cancelled while
-awaiting that wave. Pending I/O saturation is separate from persistent/unknown
-native cleanup failures. Pre-effect memory/I/O refusal preserves the previous
+awaiting that wave. Exhaustive Rust literals and patterns pin the original report fields.
+The detailed API counts pending I/O saturation as a subset of the original
+blocked total and distinguishes it from persistent or unknown failures. Pre-effect memory/I/O refusal preserves the previous
 pending disposition, native evidence, retained memory and disk reservation;
 `admission_refusals` counts only the current call's refused attempts. Cancellation
 remains typed. A later admitted retry removes the stage and releases accounting.

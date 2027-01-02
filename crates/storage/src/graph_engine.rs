@@ -42,6 +42,23 @@ pub trait GraphReadEngine {
 
     fn basic_statistics(&self) -> BasicGraphStatistics;
 
+    /// Direct node-count lookup for one label, avoiding full
+    /// `BasicGraphStatistics` map materialization on the planning hot path.
+    fn label_node_count(&self, label: hawdb_core::LabelId) -> u64 {
+        self.basic_statistics()
+            .label_counts
+            .get(&label)
+            .copied()
+            .unwrap_or(0)
+    }
+
+    /// Process-local monotonic stamp identifying the store's ordered-index
+    /// capability view (`supports_ordered_node_range` and
+    /// `supports_ordered_node_composite`). `None` opts out of capability caching.
+    fn ordered_index_capability_stamp(&self) -> Option<u64> {
+        None
+    }
+
     fn statistics(&self, catalog: &Catalog) -> GraphStatistics;
 
     /// Whether a declared range index delivers ascending `Value::cmp` order
@@ -115,6 +132,10 @@ pub trait GraphReadEngine {
     fn search_projection_changefeed_status(
         &self,
     ) -> crate::projection::SearchProjectionChangefeedStatus;
+
+    fn search_projection_relationship_changefeed_status(
+        &self,
+    ) -> crate::projection::SearchProjectionRelationshipChangefeedStatus;
 
     fn append_table_schema(&self, table: &str) -> Option<&AppendTableSchema>;
 

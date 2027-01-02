@@ -9,8 +9,18 @@ repository.workspace = true
 homepage.workspace = true
 
 [dependencies]
-hawdb-core = { path = "../core", version = "0.43.1" }
-hawdb-qos = { path = "../qos", version = "0.43.1" }
-hawdb-scheduler = { path = "../scheduler", version = "0.43.1" }
-hawdb-storage = { path = "../storage", version = "0.43.1" }
+hawdb-core = { path = "../core", version = "0.59.0" }
+hawdb-qos = { path = "../qos", version = "0.59.0" }
+hawdb-scheduler = { path = "../scheduler", version = "0.59.0" }
+hawdb-storage = { path = "../storage", version = "0.59.0", default-features = false }
 tokio = { version = "1.49", features = ["rt-multi-thread", "sync", "time"] }
+
+[dev-dependencies]
+hawdb-storage = { path = "../storage", version = "0.59.0", default-features = false, features = ["test-zstd"] }
+
+[[bench]]
+name = "runtime_scheduler_hotpaths"
+harness = false
+
+[lints]
+workspace = true

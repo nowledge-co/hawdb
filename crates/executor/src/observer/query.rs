@@ -17,7 +17,7 @@
 use super::ExecutionObserver;
 use crate::binding::Binding;
 use hawdb_plan_cypher::{visit_plan_with_ids, PhysicalOperatorId, PhysicalPlan};
-use hawdb_storage::scan::ScanPruningReport;
+use hawdb_storage_contracts::scan::ScanPruningReport;
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -314,6 +314,14 @@ impl ExecutionObserver for QueryExecutionObserver {
 
     fn record_blocking_memory_report(&self, report: crate::BlockingOperatorMemoryReport) {
         QueryExecutionObserver::record_blocking_memory_report(self, report);
+    }
+
+    fn record_operator_start(&self, plan: &PhysicalPlan) {
+        QueryExecutionObserver::record_operator_start(self, plan);
+    }
+
+    fn record_operator_output(&self, plan: &PhysicalPlan, output_rows: usize) {
+        QueryExecutionObserver::record_operator_output(self, plan, output_rows);
     }
 }
 

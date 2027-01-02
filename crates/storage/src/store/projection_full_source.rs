@@ -3,7 +3,9 @@
 
 //! Exhaustive pinned baseline input, separate from retained change history.
 use super::*;
-use crate::canonical::{CanonicalLabelAction, CanonicalNodeLabelCursor};
+use crate::canonical::{
+    CanonicalLabelAction, CanonicalNodeLabelCursor, CanonicalRelationshipIterator,
+};
 use crate::relational::{
     RelationalHydrationBudget, RelationalKey, RelationalRowPageProjectedRange,
     RelationalRowPageProjectedRangeFields, RelationalRowPageSnapshotReadError,
@@ -45,6 +47,9 @@ pub enum ProjectionFullSourceItem<'a> {
     GraphNodeCandidate {
         node_id: u64,
     },
+    GraphRelationshipCandidate {
+        rel_id: u64,
+    },
     RelationalTable {
         table: &'a str,
     },
@@ -55,6 +60,14 @@ pub enum ProjectionFullSourceItem<'a> {
     End {
         source_epoch: u64,
     },
+}
+
+struct RelBaseIter(CanonicalRelationshipIterator);
+
+impl std::fmt::Debug for RelBaseIter {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RelBaseIter").finish_non_exhaustive()
+    }
 }
 
 /// Owns an immutable source/history pin and private resume state. Completion
@@ -68,6 +81,10 @@ pub struct ProjectionFullSourceCursor {
     label_base: Option<CanonicalNodeLabelCursor>,
     label_delta_after: Option<NodeId>,
     label_nodes_complete: bool,
+    rel_types: Option<Vec<RelTypeId>>,
+    rel_base: Option<RelBaseIter>,
+    rel_delta_after: Option<RelId>,
+    rel_complete: bool,
     table: usize,
     announced: bool,
     last: Option<RelationalKey>,
@@ -100,8 +117,25 @@ impl GraphStore {
         total: ProjectionFeedLimits,
         limits: ProjectionFullSourceLimits,
         task: RuntimeTaskContext,
+        labels: Option<Vec<LabelId>>,
+        tables: Option<Vec<String>>,
+    ) -> std::result::Result<ProjectionFullSourceCursor, ProjectionFeedError> {
+        self.capture_projection_source_domains_with_relationships(
+            total, limits, task, labels, tables, None,
+        )
+    }
+
+    /// Enumerate declared node labels, relational tables, and optionally
+    /// relationship types on one pinned snapshot.
+    #[doc(hidden)]
+    pub fn capture_projection_source_domains_with_relationships(
+        &self,
+        total: ProjectionFeedLimits,
+        limits: ProjectionFullSourceLimits,
+        task: RuntimeTaskContext,
         mut labels: Option<Vec<LabelId>>,
         mut tables: Option<Vec<String>>,
+        mut rel_types: Option<Vec<RelTypeId>>,
     ) -> std::result::Result<ProjectionFullSourceCursor, ProjectionFeedError> {
         self.ensure_usable().map_err(ProjectionFeedError::Source)?;
         task.checkpoint().map_err(|reason| {
@@ -113,6 +147,10 @@ impl GraphStore {
             .saturating_add(labels.as_ref().map_or(0, |ids| {
                 ids.capacity()
                     .saturating_mul(std::mem::size_of::<LabelId>())
+            }))
+            .saturating_add(rel_types.as_ref().map_or(0, |ids| {
+                ids.capacity()
+                    .saturating_mul(std::mem::size_of::<RelTypeId>())
             }));
         if let Some(names) = &mut tables {
             if names.len() > limits.max_tables.get() {
@@ -187,13 +225,27 @@ impl GraphStore {
             labels.sort_unstable();
             labels.dedup();
         }
+        if let Some(rel_types) = &mut rel_types {
+            rel_types.sort_unstable();
+            rel_types.dedup();
+        }
         let label_nodes_complete = labels.as_ref().is_some_and(Vec::is_empty);
+        let rel_complete = rel_types.as_ref().is_none_or(Vec::is_empty);
         let source = Box::new(self.snapshot_for_read());
         let label_base = if !label_nodes_complete && source.canonical_base_out_of_core {
             source
                 .canonical_base
                 .clone()
                 .map(CanonicalNodeLabelCursor::new)
+        } else {
+            None
+        };
+        let rel_base = if !rel_complete {
+            source
+                .canonical_base
+                .as_ref()
+                .map(CanonicalSegmentReader::relationship_records)
+                .map(RelBaseIter)
         } else {
             None
         };
@@ -205,6 +257,10 @@ impl GraphStore {
             label_base,
             label_delta_after: None,
             label_nodes_complete,
+            rel_types,
+            rel_base,
+            rel_delta_after: None,
+            rel_complete,
             table: 0,
             announced: false,
             last: None,
@@ -431,6 +487,10 @@ impl ProjectionFullSourceCursor {
                 if !self.advance_labels(step, &mut used, visitor)? {
                     break;
                 }
+            } else if !self.rel_complete {
+                if !self.advance_relationships(step, &mut used, visitor)? {
+                    break;
+                }
             } else if self.table < self.tables.len() {
                 if !self.announced {
                     let bytes = self.tables[self.table].len();
@@ -601,6 +661,81 @@ impl ProjectionFullSourceCursor {
             }
         }
         self.label_nodes_complete = true;
+        Ok(true)
+    }
+
+    fn advance_relationships(
+        &mut self,
+        step: ProjectionFeedLimits,
+        used: &mut ProjectionFeedUsage,
+        visitor: &mut impl FnMut(ProjectionFullSourceItem<'_>) -> Result<()>,
+    ) -> std::result::Result<bool, ProjectionFeedError> {
+        let Some(selected_types) = self.rel_types.as_ref() else {
+            self.rel_complete = true;
+            return Ok(true);
+        };
+        let work = 1usize.saturating_add(
+            1 + (usize::BITS - selected_types.len().max(1).leading_zeros()) as usize,
+        );
+        while self.rel_base.is_some() {
+            self.source
+                .ensure_usable()
+                .map_err(ProjectionFeedError::Source)?;
+            self.task.checkpoint().map_err(|reason| {
+                ProjectionFeedError::Source(HawDBError::RuntimeTaskStopped(reason))
+            })?;
+            if !self.charge(step, used, work, 1, 8)? {
+                return Ok(false);
+            }
+            let next = self.rel_base.as_mut().expect("rel base iterator").0.next();
+            match next {
+                Some(Ok(rel)) => {
+                    let selected = self
+                        .rel_types
+                        .as_ref()
+                        .is_some_and(|types| types.binary_search(&rel.rel_type).is_ok());
+                    if selected
+                        && !self.source.relationship_tombstones.contains(&rel.id)
+                        && !self.source.relationships.contains_key(&rel.id)
+                    {
+                        visitor(ProjectionFullSourceItem::GraphRelationshipCandidate {
+                            rel_id: rel.id.0,
+                        })
+                        .map_err(ProjectionFeedError::Callback)?;
+                    }
+                }
+                Some(Err(error)) => {
+                    let result = Err::<(), _>(canonical_segment_error(error));
+                    self.source.poison_on_storage_error(&result);
+                    result.map_err(ProjectionFeedError::Source)?;
+                }
+                None => {
+                    self.rel_base = None;
+                }
+            }
+        }
+        let rels = self.source.relationships.clone();
+        for (id, rel) in rels.iter_after(self.rel_delta_after) {
+            self.source
+                .ensure_usable()
+                .map_err(ProjectionFeedError::Source)?;
+            self.task.checkpoint().map_err(|reason| {
+                ProjectionFeedError::Source(HawDBError::RuntimeTaskStopped(reason))
+            })?;
+            if !self.charge(step, used, work, 1, 8)? {
+                return Ok(false);
+            }
+            let selected = self
+                .rel_types
+                .as_ref()
+                .is_some_and(|types| types.binary_search(&rel.rel_type).is_ok());
+            self.rel_delta_after = Some(*id);
+            if selected && !self.source.relationship_tombstones.contains(id) {
+                visitor(ProjectionFullSourceItem::GraphRelationshipCandidate { rel_id: id.0 })
+                    .map_err(ProjectionFeedError::Callback)?;
+            }
+        }
+        self.rel_complete = true;
         Ok(true)
     }
 

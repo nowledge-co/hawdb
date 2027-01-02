@@ -353,7 +353,7 @@ fn decode_inner(
         "projected graph artifact version",
         work,
     )?;
-    if !matches!(artifact_version, 1 | PROJECTED_GRAPH_ARTIFACT_VERSION) {
+    if !matches!(artifact_version, 1 | 2 | PROJECTED_GRAPH_ARTIFACT_VERSION) {
         return Err(HawDBError::Storage(format!(
             "unsupported projected graph artifact version: {artifact_version}"
         )));
@@ -389,7 +389,7 @@ fn decode_inner(
                 *raw_edge_count,
             )),
             (
-                PROJECTED_GRAPH_ARTIFACT_VERSION,
+                2 | PROJECTED_GRAPH_ARTIFACT_VERSION,
                 ["graph", raw_name, raw_node_labels, raw_rel_types, raw_relationship_predicates, raw_node_count, raw_edge_count],
             ) => Some((
                 *raw_name,

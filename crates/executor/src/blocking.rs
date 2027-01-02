@@ -18,7 +18,8 @@ use crate::binding::{binding_memory_bytes, value_memory_bytes, Binding, TopNBind
 use crate::expression::{
     binding_has_variable, binding_identity_key, binding_property, binding_value,
     evaluate_projection_in_graph, group_key_memory_bytes, group_output_binding,
-    insert_projected_value, ExpressionGraph, GroupKeyValue, KeyMemory, PreparedKey,
+    group_output_binding_cached, insert_projected_value, BorrowedGroupKey, ExpressionGraph,
+    GroupKey, GroupKeyValue, GroupSlotKeyCache, KeyMemory, PreparedKey,
 };
 use crate::kernel::{ensure_operator_item_fits, OperatorMemoryTracker, SpillBudgetTracker};
 use crate::observer::ExecutionObserver;
@@ -196,7 +197,12 @@ pub fn stream_cartesian_product_batches(
             } else {
                 for run in &runs {
                     runtime_checkpoint(context.task_context)?;
-                    let mut reader = run.reader()?;
+                    let workspace = spill::workspace::MergeWorkspace::new(
+                        &spill_budget,
+                        std::iter::once(run),
+                        false,
+                    )?;
+                    let mut reader = workspace.reader(run)?;
                     while let Some(record) = reader.read_binding_record(
                         context.memory.blocking_operator_bytes.get(),
                         &spill_budget,
@@ -237,6 +243,7 @@ struct CartesianOutput {
     batch: BindingBatch,
     emitted: usize,
     tracker: OperatorMemoryTracker,
+    spare_slot_bytes: usize,
 }
 
 impl CartesianOutput {
@@ -254,6 +261,7 @@ impl CartesianOutput {
             batch: Vec::new(),
             emitted: 0,
             tracker: OperatorMemoryTracker::with_account(memory_budget, account),
+            spare_slot_bytes: 0,
         }
     }
 
@@ -265,18 +273,46 @@ impl CartesianOutput {
     ) -> Result<BatchControl> {
         let reserved_bytes = binding_memory_bytes(left).saturating_add(binding_memory_bytes(right));
         ensure_operator_item_fits(self.operator, reserved_bytes, &self.tracker)?;
-        if self.tracker.would_exceed(reserved_bytes)
+        let mut net_reserved =
+            crate::pipeline::net_binding_row_bytes(reserved_bytes, self.spare_slot_bytes);
+        if self.tracker.would_exceed(net_reserved)
             && !self.batch.is_empty()
             && self.emit(emit)? == BatchControl::Stop
         {
             return Ok(BatchControl::Stop);
         }
-        self.tracker.try_charge(reserved_bytes)?;
+        net_reserved =
+            crate::pipeline::net_binding_row_bytes(reserved_bytes, self.spare_slot_bytes);
+        if let Err(error) = self.tracker.try_charge(net_reserved) {
+            if matches!(
+                error,
+                HawDBError::ResourceBudgetExceeded(ref cause)
+                    if cause.resource == hawdb_core::ResourceBudgetKind::MemoryBytes
+            ) && !self.batch.is_empty()
+            {
+                if self.emit(emit)? == BatchControl::Stop {
+                    return Ok(BatchControl::Stop);
+                }
+                net_reserved =
+                    crate::pipeline::net_binding_row_bytes(reserved_bytes, self.spare_slot_bytes);
+                self.tracker.try_charge(net_reserved)?;
+            } else {
+                return Err(error);
+            }
+        }
         let binding = merge_cartesian_bindings(left, right);
         let actual_bytes = binding_memory_bytes(&binding);
         self.tracker
             .release(reserved_bytes.saturating_sub(actual_bytes));
-        crate::pipeline::reserve_binding_slot(&mut self.batch);
+        let used_row_bytes = self.tracker.used_bytes;
+        crate::pipeline::consume_or_grow_binding_slot_for_tracker(
+            &mut self.batch,
+            self.batch_rows,
+            self.tracker.budget_bytes,
+            used_row_bytes,
+            &mut self.tracker,
+            &mut self.spare_slot_bytes,
+        );
         self.batch.push(binding);
         self.emitted = self.emitted.saturating_add(1);
         if self.batch.len() == self.batch_rows && self.emit(emit)? == BatchControl::Stop {
@@ -306,6 +342,7 @@ impl CartesianOutput {
     ) -> Result<BatchControl> {
         let outgoing = std::mem::take(&mut self.batch);
         self.tracker.reset();
+        self.spare_slot_bytes = 0;
         emit(outgoing)
     }
 
@@ -316,7 +353,14 @@ impl CartesianOutput {
 
 fn merge_cartesian_bindings(left: &Binding, right: &Binding) -> Binding {
     let mut values = left.values.clone();
-    values.extend(right.values.clone());
+    if !right.values.is_empty() {
+        values.extend(
+            right
+                .values
+                .iter()
+                .map(|(name, value)| (name.clone(), value.clone())),
+        );
+    }
     let mut nodes = left.nodes.clone();
     nodes.extend_shared(&right.nodes);
     let mut relationships = left.relationships.clone();
@@ -345,7 +389,7 @@ pub use admitted_hash_join::{
 };
 pub use aggregate::*;
 pub use distinct::*;
-pub use join::stream_hash_join_batches;
+pub use join::{stream_hash_join_batches, stream_hash_join_batches_filtered, HashJoinPairFilter};
 pub use sort::*;
 
 #[cfg(test)]

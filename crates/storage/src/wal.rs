@@ -16,7 +16,10 @@
 
 pub mod binary;
 mod checkpoint;
-pub(crate) use checkpoint::{CheckpointWalCursorEvent, CheckpointWalRecordCursor};
+pub(crate) use checkpoint::{
+    open_validated_wal_range_reader, update_integrity_with_work, CheckpointWalCursorEvent,
+    CheckpointWalRecordCursor, CheckpointWalRecordPayloads,
+};
 pub mod frame;
 pub mod group_commit;
 use crate::file_io::{self as fs, File, OpenOptions};
@@ -114,7 +117,7 @@ fn wal_file_identity(path: &Path) -> Result<(u64, Sha256Digest)> {
     let mut file = File::open(path)?;
     let mut integrity = IntegrityHasher::new();
     let mut encoded_len = 0u64;
-    let mut buffer = vec![0u8; 1024 * 1024];
+    let mut buffer = vec![0u8; 64 * 1024];
     loop {
         let read = file.read(&mut buffer)?;
         if read == 0 {
@@ -178,7 +181,7 @@ fn copy_wal_exclusive(
         let mut destination_file = destination_file;
         let mut integrity = IntegrityHasher::new();
         let mut encoded_len = 0u64;
-        let mut buffer = vec![0u8; 1024 * 1024];
+        let mut buffer = vec![0u8; 64 * 1024];
         loop {
             let read = source.read(&mut buffer)?;
             if read == 0 {
@@ -393,41 +396,182 @@ impl WalRecordCursor {
         reason = "the fallible WAL event API reports an explicit Eof event"
     )]
     pub fn next(&mut self) -> Result<WalCursorEvent> {
-        match self.reader.next_event()? {
-            frame::BinaryWalReadEvent::Record {
-                payload,
-                start_offset,
-                end_offset,
-            } => {
-                let payload_len = payload.len() as u64;
-                let payload_sha256 = hawdb_integrity::sha256(&payload);
-                match binary::decode_binary_wal_record(&payload)? {
-                    binary::BinaryWalRecordDecode::Entry { entry, .. } => {
-                        Ok(WalCursorEvent::Entry {
-                            entry,
-                            start_offset,
-                            encoded_len: end_offset - start_offset,
-                            payload_len,
-                            payload_sha256,
-                        })
+        struct PendingChunkedTxn {
+            lsn: u64,
+            commit_epoch: u64,
+            next_chunk_index: u32,
+            start_offset: u64,
+            payload_len: u64,
+            hasher: hawdb_integrity::IntegrityHasher,
+            ops: Vec<WalOp>,
+        }
+
+        let mut pending: Option<PendingChunkedTxn> = None;
+        loop {
+            match self.reader.next_event()? {
+                frame::BinaryWalReadEvent::Record {
+                    payload,
+                    start_offset,
+                    end_offset,
+                } => {
+                    let chunk_len = payload.len() as u64;
+                    if let Some(active) = pending.as_mut() {
+                        match binary::decode_binary_wal_frame_into(&payload, &mut active.ops)? {
+                            binary::BinaryWalFrameDecode::BatchChunk {
+                                lsn,
+                                commit_epoch,
+                                chunk_index,
+                            } => {
+                                if lsn != active.lsn
+                                    || commit_epoch != active.commit_epoch
+                                    || chunk_index != active.next_chunk_index
+                                {
+                                    return Ok(WalCursorEvent::Corrupt {
+                                        offset: start_offset,
+                                        reason: format!(
+                                            "chunked WAL sequence mismatch: expected lsn={} epoch={} chunk={}, got lsn={lsn} epoch={commit_epoch} chunk={chunk_index}",
+                                            active.lsn, active.commit_epoch, active.next_chunk_index
+                                        ),
+                                    });
+                                }
+                                let Some(next_chunk_index) = active.next_chunk_index.checked_add(1)
+                                else {
+                                    return Ok(WalCursorEvent::Corrupt {
+                                        offset: start_offset,
+                                        reason: "chunked WAL chunk_index overflow".to_string(),
+                                    });
+                                };
+                                active.next_chunk_index = next_chunk_index;
+                                active.payload_len = active.payload_len.saturating_add(chunk_len);
+                                active.hasher.update(&payload);
+                            }
+                            binary::BinaryWalFrameDecode::BatchCommit {
+                                lsn,
+                                commit_epoch,
+                                chunk_index,
+                            } => {
+                                if lsn != active.lsn
+                                    || commit_epoch != active.commit_epoch
+                                    || chunk_index != active.next_chunk_index
+                                {
+                                    return Ok(WalCursorEvent::Corrupt {
+                                        offset: start_offset,
+                                        reason: format!(
+                                            "chunked WAL commit mismatch: expected lsn={} epoch={} chunk={}, got lsn={lsn} epoch={commit_epoch} chunk={chunk_index}",
+                                            active.lsn, active.commit_epoch, active.next_chunk_index
+                                        ),
+                                    });
+                                }
+                                let mut completed = pending.take().expect("open chunked txn");
+                                completed.payload_len =
+                                    completed.payload_len.saturating_add(chunk_len);
+                                completed.hasher.update(&payload);
+                                let payload_sha256 = completed.hasher.finish().sha256;
+                                return Ok(WalCursorEvent::Entry {
+                                    entry: WalEntry {
+                                        lsn: completed.lsn,
+                                        op: WalOp::Batch(completed.ops),
+                                    },
+                                    start_offset: completed.start_offset,
+                                    encoded_len: end_offset - completed.start_offset,
+                                    payload_len: completed.payload_len,
+                                    payload_sha256,
+                                });
+                            }
+                            binary::BinaryWalFrameDecode::Entry { .. } => {
+                                return Ok(WalCursorEvent::Corrupt {
+                                    offset: start_offset,
+                                    reason:
+                                        "non-chunk WAL record interrupts an open chunked transaction"
+                                            .to_string(),
+                                });
+                            }
+                            binary::BinaryWalFrameDecode::Corrupt(reason) => {
+                                return Ok(WalCursorEvent::Corrupt {
+                                    offset: start_offset,
+                                    reason,
+                                });
+                            }
+                        }
+                    } else {
+                        let mut chunk_ops = Vec::new();
+                        match binary::decode_binary_wal_frame_into(&payload, &mut chunk_ops)? {
+                            binary::BinaryWalFrameDecode::Entry { entry, .. } => {
+                                let payload_sha256 = hawdb_integrity::sha256(&payload);
+                                return Ok(WalCursorEvent::Entry {
+                                    entry,
+                                    start_offset,
+                                    encoded_len: end_offset - start_offset,
+                                    payload_len: chunk_len,
+                                    payload_sha256,
+                                });
+                            }
+                            binary::BinaryWalFrameDecode::BatchChunk {
+                                lsn,
+                                commit_epoch,
+                                chunk_index,
+                            } => {
+                                if chunk_index != 0 {
+                                    return Ok(WalCursorEvent::Corrupt {
+                                        offset: start_offset,
+                                        reason: format!(
+                                            "chunked WAL transaction starts with chunk_index {chunk_index}"
+                                        ),
+                                    });
+                                }
+                                let mut hasher = hawdb_integrity::IntegrityHasher::new();
+                                hasher.update(&payload);
+                                pending = Some(PendingChunkedTxn {
+                                    lsn,
+                                    commit_epoch,
+                                    next_chunk_index: 1,
+                                    start_offset,
+                                    payload_len: chunk_len,
+                                    hasher,
+                                    ops: chunk_ops,
+                                });
+                            }
+                            binary::BinaryWalFrameDecode::BatchCommit { .. } => {
+                                return Ok(WalCursorEvent::Corrupt {
+                                    offset: start_offset,
+                                    reason: "chunked WAL commit record without preceding chunks"
+                                        .to_string(),
+                                });
+                            }
+                            binary::BinaryWalFrameDecode::Corrupt(reason) => {
+                                return Ok(WalCursorEvent::Corrupt {
+                                    offset: start_offset,
+                                    reason,
+                                });
+                            }
+                        }
                     }
-                    binary::BinaryWalRecordDecode::Corrupt(reason) => Ok(WalCursorEvent::Corrupt {
-                        offset: start_offset,
+                }
+                frame::BinaryWalReadEvent::TornTail {
+                    valid_prefix_len,
+                    reason,
+                } => {
+                    let valid_prefix_len = pending
+                        .as_ref()
+                        .map_or(valid_prefix_len, |active| active.start_offset);
+                    return Ok(WalCursorEvent::TornTail {
+                        valid_prefix_len,
                         reason,
-                    }),
+                    });
+                }
+                frame::BinaryWalReadEvent::Corrupt { offset, reason } => {
+                    return Ok(WalCursorEvent::Corrupt { offset, reason });
+                }
+                frame::BinaryWalReadEvent::Eof => {
+                    if let Some(active) = pending {
+                        return Ok(WalCursorEvent::TornTail {
+                            valid_prefix_len: active.start_offset,
+                            reason: "incomplete chunked WAL transaction at end of file".to_string(),
+                        });
+                    }
+                    return Ok(WalCursorEvent::Eof);
                 }
             }
-            frame::BinaryWalReadEvent::TornTail {
-                valid_prefix_len,
-                reason,
-            } => Ok(WalCursorEvent::TornTail {
-                valid_prefix_len,
-                reason,
-            }),
-            frame::BinaryWalReadEvent::Corrupt { offset, reason } => {
-                Ok(WalCursorEvent::Corrupt { offset, reason })
-            }
-            frame::BinaryWalReadEvent::Eof => Ok(WalCursorEvent::Eof),
         }
     }
 }
@@ -475,6 +619,24 @@ pub enum WalOp {
         table: String,
         property: String,
         state: SchemaObjectState,
+    },
+    /// Advances the durable resume cursor for an in-progress property
+    /// `DEFAULT` backfill. Encoded as a distinct binary op code so older
+    /// binaries fail closed instead of dropping the cursor.
+    AdvancePropertyBackfillCursor {
+        table_kind: TableKind,
+        table: String,
+        property: String,
+        last_record_id: u64,
+    },
+    /// Attaches a creation-time default to an existing `Public` property
+    /// descriptor. Encoded as a distinct binary op code so older binaries fail
+    /// closed instead of dropping the default.
+    SetPropertyDefault {
+        table_kind: TableKind,
+        table: String,
+        property: String,
+        default: Box<DeclaredPropertyDefault>,
     },
     GcTableDescriptor {
         table_kind: TableKind,
@@ -569,11 +731,46 @@ pub enum WalOp {
 
 impl WalOp {
     /// Whether adjacency must be rebuilt after committing this operation.
-    /// Relationship properties count because adjacency entries may inline them.
+    /// Relationship properties count because adjacency entries may inline them;
+    /// node properties, index DDL, and constraint DDL do not.
     pub fn changes_adjacency(&self) -> bool {
         match self {
             Self::Batch(operations) => operations.iter().any(Self::changes_adjacency),
             Self::SetNodeProperty { .. } => false,
+            _ => self.changes_graph_data(),
+        }
+    }
+
+    /// Whether committing this operation changes canonical graph data,
+    /// property spill, or structural graph schema (excluding index-only and
+    /// constraint-only DDL). Note that creating an index or constraint on a
+    /// previously unknown label or relationship type still mutates the catalog,
+    /// which the catalog reuse check catches separately.
+    pub fn changes_graph_data(&self) -> bool {
+        match self {
+            Self::Batch(operations) => operations.iter().any(Self::changes_graph_data),
+            Self::CreateIndex { .. }
+            | Self::CreateCompositeIndex { .. }
+            | Self::CreateRangeIndex { .. }
+            | Self::CreateFullTextIndex { .. }
+            | Self::CreateUniqueConstraint { .. }
+            | Self::CreateNodePropertyExistsConstraint { .. }
+            | Self::CreateRelationshipUniqueConstraint { .. }
+            | Self::CreateRelationshipPropertyExistsConstraint { .. } => false,
+            _ => self.changes_graph(),
+        }
+    }
+
+    /// Whether committing this operation can change persistent property
+    /// projection contents (graph data, structural graph schema, or index DDL,
+    /// excluding constraint-only DDL).
+    pub fn changes_property_projection(&self) -> bool {
+        match self {
+            Self::Batch(operations) => operations.iter().any(Self::changes_property_projection),
+            Self::CreateUniqueConstraint { .. }
+            | Self::CreateNodePropertyExistsConstraint { .. }
+            | Self::CreateRelationshipUniqueConstraint { .. }
+            | Self::CreateRelationshipPropertyExistsConstraint { .. } => false,
             _ => self.changes_graph(),
         }
     }
@@ -599,6 +796,8 @@ impl WalOp {
             | WalOp::CreateProperty { .. }
             | WalOp::AlterTableState { .. }
             | WalOp::AlterPropertyState { .. }
+            | WalOp::AdvancePropertyBackfillCursor { .. }
+            | WalOp::SetPropertyDefault { .. }
             | WalOp::GcTableDescriptor { .. }
             | WalOp::GcPropertyDescriptor { .. }
             | WalOp::CreateIndex { .. }
@@ -702,6 +901,30 @@ impl WalEntry {
                 encode_string(table),
                 encode_string(property),
                 encode_schema_object_state(*state)
+            ),
+            WalOp::AdvancePropertyBackfillCursor {
+                table_kind,
+                table,
+                property,
+                last_record_id,
+            } => format!(
+                "advance_property_backfill_cursor\t{}\t{}\t{}\t{}",
+                encode_table_kind(*table_kind),
+                encode_string(table),
+                encode_string(property),
+                last_record_id
+            ),
+            WalOp::SetPropertyDefault {
+                table_kind,
+                table,
+                property,
+                default,
+            } => format!(
+                "set_property_default\t{}\t{}\t{}{}",
+                encode_table_kind(*table_kind),
+                encode_string(table),
+                encode_string(property),
+                encode_create_property_extension(Some(default), '\t')
             ),
             WalOp::GcTableDescriptor { table_kind, table } => format!(
                 "gc_table_descriptor\t{}\t{}",
@@ -916,6 +1139,30 @@ fn encode_wal_op_for_batch(op: &WalOp) -> Result<String> {
             encode_string(table),
             encode_string(property),
             encode_schema_object_state(*state)
+        ),
+        WalOp::AdvancePropertyBackfillCursor {
+            table_kind,
+            table,
+            property,
+            last_record_id,
+        } => format!(
+            "advance_property_backfill_cursor,{},{},{},{}",
+            encode_table_kind(*table_kind),
+            encode_string(table),
+            encode_string(property),
+            last_record_id
+        ),
+        WalOp::SetPropertyDefault {
+            table_kind,
+            table,
+            property,
+            default,
+        } => format!(
+            "set_property_default,{},{},{}{}",
+            encode_table_kind(*table_kind),
+            encode_string(table),
+            encode_string(property),
+            encode_create_property_extension(Some(default), ',')
         ),
         WalOp::GcTableDescriptor { table_kind, table } => {
             format!(
@@ -1183,6 +1430,8 @@ pub fn apply_wal_op_to_snapshot(
         | WalOp::CreateProperty { .. }
         | WalOp::AlterTableState { .. }
         | WalOp::AlterPropertyState { .. }
+        | WalOp::AdvancePropertyBackfillCursor { .. }
+        | WalOp::SetPropertyDefault { .. }
         | WalOp::GcTableDescriptor { .. }
         | WalOp::GcPropertyDescriptor { .. }
         | WalOp::CreateIndex { .. }

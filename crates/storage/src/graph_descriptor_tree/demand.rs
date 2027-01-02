@@ -25,7 +25,7 @@ use crate::cache::{
 use crate::file_io::File;
 use crate::graph_descriptor_page::{
     encode_verified_view, GraphDescriptorKind, GraphDescriptorPageError, GraphDescriptorPageRef,
-    GraphDescriptorPageView,
+    GraphDescriptorPageRefView, GraphDescriptorPageView,
 };
 use hawdb_integrity::IntegrityHasher;
 use std::collections::BTreeSet;
@@ -38,8 +38,15 @@ use std::sync::Arc;
 
 mod checkpoint;
 mod leaf_scope;
+#[cfg(any(test, feature = "test-support"))]
+pub use leaf_scope::descriptor_retained_leaf_hits_for_test;
+pub use leaf_scope::DescriptorLeafScope;
 use leaf_scope::RetainedLeaf;
-pub use leaf_scope::{descriptor_retained_leaf_hits_for_test, DescriptorLeafScope};
+
+// Borrow the callback at the traversal boundary so all callers share the
+// recursive page walker, including retained-leaf scans and exhaustive scrubs.
+type ScanConsumer<'a> = dyn FnMut(&[u8], &[u8]) -> Result<GraphDescriptorTreeScanControl, GraphDescriptorTreeError>
+    + 'a;
 
 const DEFAULT_MAX_READ_PAGES: u64 = 4_096;
 const DEFAULT_MAX_READ_BYTES: u64 = 64 * 1024 * 1024;
@@ -152,7 +159,7 @@ impl GraphDescriptorTreeDemandReader {
         );
         Ok(Self {
             root,
-            page_artifact: root_reader.paths.page_artifact.clone(),
+            page_artifact: root_reader.paths.page_artifact,
             config,
             cache,
             store_id,
@@ -170,7 +177,7 @@ impl GraphDescriptorTreeDemandReader {
         &self,
         prefix: &[u8],
         limits: GraphDescriptorTreeReadLimits,
-        consumer: impl FnMut(
+        mut consumer: impl FnMut(
             &[u8],
             &[u8],
         )
@@ -185,8 +192,8 @@ impl GraphDescriptorTreeDemandReader {
         self.scan_bound(
             GraphDescriptorTreeScanStart::Prefix(prefix),
             limits,
-            false,
-            consumer,
+            None,
+            &mut consumer,
         )
     }
 
@@ -195,11 +202,12 @@ impl GraphDescriptorTreeDemandReader {
     /// that leaf, and retains the leaf this scan reaches. Results, order,
     /// limits and failure handling equal [`Self::scan_prefix`]; only the read
     /// report differs on a retained hit (one page, no cache lookup).
+    #[cfg(test)]
     pub(crate) fn scan_prefix_retained(
         &self,
         prefix: &[u8],
         limits: GraphDescriptorTreeReadLimits,
-        consumer: impl FnMut(
+        mut consumer: impl FnMut(
             &[u8],
             &[u8],
         )
@@ -214,8 +222,8 @@ impl GraphDescriptorTreeDemandReader {
         self.scan_bound(
             GraphDescriptorTreeScanStart::Prefix(prefix),
             limits,
-            true,
-            consumer,
+            Some(prefix),
+            &mut consumer,
         )
     }
 
@@ -223,7 +231,7 @@ impl GraphDescriptorTreeDemandReader {
         &self,
         lower_bound: &[u8],
         limits: GraphDescriptorTreeReadLimits,
-        consumer: impl FnMut(
+        mut consumer: impl FnMut(
             &[u8],
             &[u8],
         )
@@ -238,8 +246,38 @@ impl GraphDescriptorTreeDemandReader {
         self.scan_bound(
             GraphDescriptorTreeScanStart::LowerBound(lower_bound),
             limits,
-            false,
-            consumer,
+            None,
+            &mut consumer,
+        )
+    }
+
+    /// [`Self::scan_from`] that, inside a [`DescriptorLeafScope`], reuses a
+    /// verified retained leaf whenever `[lower_bound, upper_bound]` (plus the
+    /// first stopping key `> upper_bound`, or the entire single-leaf tree)
+    /// lies inside that leaf. Callers must return [`GraphDescriptorTreeScanControl::Stop`]
+    /// on or before the first key strictly greater than `upper_bound`.
+    pub(crate) fn scan_from_retained(
+        &self,
+        lower_bound: &[u8],
+        upper_bound: &[u8],
+        limits: GraphDescriptorTreeReadLimits,
+        mut consumer: impl FnMut(
+            &[u8],
+            &[u8],
+        )
+            -> Result<GraphDescriptorTreeScanControl, GraphDescriptorTreeError>,
+    ) -> Result<
+        (
+            GraphDescriptorTreeReadReport,
+            GraphDescriptorTreeScanControl,
+        ),
+        GraphDescriptorTreeError,
+    > {
+        self.scan_bound(
+            GraphDescriptorTreeScanStart::LowerBound(lower_bound),
+            limits,
+            Some(upper_bound),
+            &mut consumer,
         )
     }
 
@@ -248,7 +286,7 @@ impl GraphDescriptorTreeDemandReader {
         &self,
         upper_bound: &[u8],
         limits: GraphDescriptorTreeReadLimits,
-        consumer: impl FnMut(
+        mut consumer: impl FnMut(
             &[u8],
             &[u8],
         )
@@ -263,8 +301,8 @@ impl GraphDescriptorTreeDemandReader {
         self.scan_bound(
             GraphDescriptorTreeScanStart::UpperBound(upper_bound),
             limits,
-            false,
-            consumer,
+            None,
+            &mut consumer,
         )
     }
 
@@ -272,12 +310,8 @@ impl GraphDescriptorTreeDemandReader {
         &self,
         start: GraphDescriptorTreeScanStart<'_>,
         limits: GraphDescriptorTreeReadLimits,
-        retain: bool,
-        mut consumer: impl FnMut(
-            &[u8],
-            &[u8],
-        )
-            -> Result<GraphDescriptorTreeScanControl, GraphDescriptorTreeError>,
+        retain_upper: Option<&[u8]>,
+        consumer: &mut ScanConsumer<'_>,
     ) -> Result<
         (
             GraphDescriptorTreeReadReport,
@@ -308,26 +342,36 @@ impl GraphDescriptorTreeDemandReader {
             )));
         }
         let mut state = TraversalState::new(limits, self.root.page_count, false)?;
-        let retained_prefix = match start {
-            GraphDescriptorTreeScanStart::Prefix(prefix) if retain && leaf_scope::is_open() => {
-                Some(prefix)
+        let retain_active = retain_upper.is_some() && leaf_scope::is_open();
+        let retained = if retain_active {
+            match (start, retain_upper) {
+                (GraphDescriptorTreeScanStart::Prefix(prefix), Some(_)) => {
+                    leaf_scope::retained_leaf(&self.root, self.config.page_limits, prefix)
+                }
+                (GraphDescriptorTreeScanStart::LowerBound(lower), Some(upper)) => {
+                    leaf_scope::retained_leaf_for_range(
+                        &self.root,
+                        self.config.page_limits,
+                        lower,
+                        upper,
+                    )
+                }
+                _ => None,
             }
-            _ => None,
+        } else {
+            None
         };
-        let retained = retained_prefix.and_then(|prefix| {
-            leaf_scope::retained_leaf(&self.root, self.config.page_limits, prefix)
-        });
         let result = match (&retained, &self.root.root) {
-            (Some(leaf), _) => self.scan_retained_leaf(leaf, start, &mut state, &mut consumer),
+            (Some(leaf), _) => self.scan_retained_leaf(leaf, start, &mut state, consumer),
             (None, Some(root)) if start.range_may_match(root) => {
-                state.capture_leaf = retained_prefix.is_some();
+                state.capture_leaf = retain_active;
                 self.scan_page(
-                    root,
+                    root.as_view(),
                     self.root.height,
                     start,
                     true,
                     &mut state,
-                    &mut consumer,
+                    consumer,
                 )
             }
             (None, Some(_) | None) => Ok(GraphDescriptorTreeScanControl::Continue),
@@ -362,11 +406,7 @@ impl GraphDescriptorTreeDemandReader {
 
     fn deep_visit_inner(
         &self,
-        consumer: &mut impl FnMut(
-            &[u8],
-            &[u8],
-        )
-            -> Result<GraphDescriptorTreeScanControl, GraphDescriptorTreeError>,
+        consumer: &mut ScanConsumer<'_>,
     ) -> Result<GraphDescriptorTreeScrubReport, GraphDescriptorTreeError> {
         let artifact_bytes_hashed = self.verify_whole_artifact()?;
         let limits = GraphDescriptorTreeReadLimits {
@@ -381,7 +421,7 @@ impl GraphDescriptorTreeDemandReader {
         state.verify_global_key_order = true;
         let control = match &self.root.root {
             Some(root) => self.scan_page(
-                root,
+                root.as_view(),
                 self.root.height,
                 GraphDescriptorTreeScanStart::All,
                 false,
@@ -452,25 +492,21 @@ impl GraphDescriptorTreeDemandReader {
 
     fn scan_page(
         &self,
-        reference: &GraphDescriptorPageRef,
+        reference: GraphDescriptorPageRefView<'_>,
         remaining_height: u32,
         start: GraphDescriptorTreeScanStart<'_>,
         use_cache: bool,
         state: &mut TraversalState,
-        consumer: &mut impl FnMut(
-            &[u8],
-            &[u8],
-        )
-            -> Result<GraphDescriptorTreeScanControl, GraphDescriptorTreeError>,
+        consumer: &mut ScanConsumer<'_>,
     ) -> Result<GraphDescriptorTreeScanControl, GraphDescriptorTreeError> {
-        state.admit_page(reference)?;
-        let page = self.read_page(reference, use_cache, &mut state.report)?;
+        state.admit_page(&reference)?;
+        let page = self.read_page(&reference, use_cache, &mut state.report)?;
         state.report.maximum_depth = state
             .report
             .maximum_depth
             .max(self.root.height.saturating_sub(remaining_height));
         self.scan_loaded_page(
-            (reference, &page),
+            (&reference, &page),
             remaining_height,
             start,
             use_cache,
@@ -487,38 +523,24 @@ impl GraphDescriptorTreeDemandReader {
         leaf: &RetainedLeaf,
         start: GraphDescriptorTreeScanStart<'_>,
         state: &mut TraversalState,
-        consumer: &mut impl FnMut(
-            &[u8],
-            &[u8],
-        )
-            -> Result<GraphDescriptorTreeScanControl, GraphDescriptorTreeError>,
+        consumer: &mut ScanConsumer<'_>,
     ) -> Result<GraphDescriptorTreeScanControl, GraphDescriptorTreeError> {
-        state.admit_page(&leaf.reference)?;
+        let view = leaf.reference.as_view();
+        state.admit_page(&view)?;
         state.report.retained_leaf_hits = 1;
         state.report.maximum_depth = state.report.maximum_depth.max(self.root.height);
-        self.scan_loaded_page(
-            (&leaf.reference, &leaf.page),
-            0,
-            start,
-            true,
-            state,
-            consumer,
-        )
+        self.scan_loaded_page((&view, &leaf.page), 0, start, true, state, consumer)
     }
 
     /// Scan a page already admitted and read (or retained) for `reference`.
     fn scan_loaded_page(
         &self,
-        (reference, page): (&GraphDescriptorPageRef, &GraphDescriptorPageView),
+        (reference, page): (&GraphDescriptorPageRefView<'_>, &GraphDescriptorPageView),
         remaining_height: u32,
         start: GraphDescriptorTreeScanStart<'_>,
         use_cache: bool,
         state: &mut TraversalState,
-        consumer: &mut impl FnMut(
-            &[u8],
-            &[u8],
-        )
-            -> Result<GraphDescriptorTreeScanControl, GraphDescriptorTreeError>,
+        consumer: &mut ScanConsumer<'_>,
     ) -> Result<GraphDescriptorTreeScanControl, GraphDescriptorTreeError> {
         let (first, last, reverse, comparisons) = match start {
             GraphDescriptorTreeScanStart::All => (0, page.len(), false, 0),
@@ -551,7 +573,7 @@ impl GraphDescriptorTreeDemandReader {
                 // The last verified leaf reached is the likeliest to hold the
                 // next ascending prefix.
                 state.captured_leaf = Some(RetainedLeaf {
-                    reference: Arc::new(reference.clone()),
+                    reference: Arc::new(reference.to_owned_ref()),
                     page: page.clone(),
                 });
             }
@@ -611,14 +633,13 @@ impl GraphDescriptorTreeDemandReader {
                 } else {
                     first + offset
                 };
-                let (lower, upper) = page.child_bounds(index)?;
-                if !start.bounds_may_match(lower, upper) {
+                let child = page.child_view(index, self.config.page_limits)?;
+                if !start.bounds_may_match(child.lower_bound, child.upper_bound) {
                     // Ordered, disjoint ranges cannot match this prefix later.
                     break;
                 }
-                let child = page.child(index, self.config.page_limits)?;
                 if self.scan_page(
-                    &child,
+                    child,
                     remaining_height - 1,
                     start,
                     use_cache,
@@ -635,7 +656,7 @@ impl GraphDescriptorTreeDemandReader {
 
     fn read_page(
         &self,
-        reference: &GraphDescriptorPageRef,
+        reference: &GraphDescriptorPageRefView<'_>,
         use_cache: bool,
         report: &mut GraphDescriptorTreeReadReport,
     ) -> Result<GraphDescriptorPageView, GraphDescriptorTreeError> {
@@ -653,7 +674,7 @@ impl GraphDescriptorTreeDemandReader {
                 .cache_hits
                 .checked_add(1)
                 .ok_or_else(|| admission("graph descriptor cache hit accounting overflow"))?;
-            return GraphDescriptorPageView::from_verified_cache(
+            return GraphDescriptorPageView::from_verified_cache_validated(
                 encoded.into_bytes(),
                 reference,
                 self.root.kind,
@@ -687,22 +708,30 @@ impl GraphDescriptorTreeDemandReader {
         file.seek(SeekFrom::Start(reference.offset))?;
         let page_bytes = usize::try_from(reference.length.get())
             .map_err(|_| admission("graph descriptor page length does not fit this platform"))?;
+        let input_memory = self
+            .cache
+            .reserve_read_buffer(page_bytes)
+            .map_err(|error| admission(error.to_string()))?;
         let mut encoded = vec![0u8; page_bytes];
         file.read_exact(&mut encoded)?;
         report.storage_bytes_read = next_storage_bytes;
-        let encoded = encode_verified_view(
-            reference,
+        let (encoded, mut memory) = encode_verified_view(
+            &reference.to_owned_ref(),
             self.root.kind,
             self.root.source_commit_epoch,
             encoded,
             self.config.page_limits,
+            &self.cache,
         )
         .map_err(GraphDescriptorTreeError::Page)?;
+        drop(input_memory);
         let encoded = if use_cache {
-            match self
-                .cache
-                .insert_verified(cache_key, verification_tag, encoded)
-            {
+            match self.cache.insert_verified_admitted(
+                cache_key,
+                verification_tag,
+                encoded,
+                &mut memory,
+            ) {
                 Ok(lease) => lease.into_bytes(),
                 Err(error) => {
                     let (reason, encoded) = error.into_parts();
@@ -717,7 +746,8 @@ impl GraphDescriptorTreeDemandReader {
                                         "graph descriptor cache rejection accounting overflow",
                                     )
                                 })?;
-                            encoded.into()
+                            crate::cache::SegmentBytes::from_admitted(encoded, memory.take())
+                                .map_err(|error| admission(error.to_string()))?
                         }
                         error => {
                             return Err(corrupt(format!(
@@ -728,9 +758,10 @@ impl GraphDescriptorTreeDemandReader {
                 }
             }
         } else {
-            encoded.into()
+            crate::cache::SegmentBytes::from_admitted(encoded, memory.take())
+                .map_err(|error| admission(error.to_string()))?
         };
-        GraphDescriptorPageView::from_verified_cache(
+        GraphDescriptorPageView::from_verified_cache_validated(
             encoded,
             reference,
             self.root.kind,
@@ -742,7 +773,7 @@ impl GraphDescriptorTreeDemandReader {
 
     fn validate_selected_reference(
         &self,
-        reference: &GraphDescriptorPageRef,
+        reference: &GraphDescriptorPageRefView<'_>,
     ) -> Result<(), GraphDescriptorTreeError> {
         reference
             .validate(self.config.page_limits)
@@ -849,7 +880,7 @@ impl TraversalState {
             visited: if dense_tracking {
                 VisitedPages::dense(root_page_count)?
             } else {
-                VisitedPages::Sparse(BTreeSet::new())
+                VisitedPages::inline()
             },
             leaf_pages: 0,
             previous_key: None,
@@ -861,7 +892,7 @@ impl TraversalState {
 
     fn admit_page(
         &mut self,
-        reference: &GraphDescriptorPageRef,
+        reference: &GraphDescriptorPageRefView<'_>,
     ) -> Result<(), GraphDescriptorTreeError> {
         if !self.visited.insert(reference)? {
             return Err(corrupt(
@@ -896,12 +927,28 @@ impl TraversalState {
     }
 }
 
+const INLINE_VISITED_PAGES: usize = 8;
+
 enum VisitedPages {
+    Inline {
+        entries: [(u64, u64, u64); INLINE_VISITED_PAGES],
+        len: usize,
+    },
     Sparse(BTreeSet<(u64, u64, u64)>),
-    Dense { words: Vec<u64>, page_count: u64 },
+    Dense {
+        words: Vec<u64>,
+        page_count: u64,
+    },
 }
 
 impl VisitedPages {
+    fn inline() -> Self {
+        Self::Inline {
+            entries: [(0, 0, 0); INLINE_VISITED_PAGES],
+            len: 0,
+        }
+    }
+
     fn dense(page_count: u64) -> Result<Self, GraphDescriptorTreeError> {
         let word_count = page_count
             .checked_add(u64::BITS as u64 - 1)
@@ -917,14 +964,32 @@ impl VisitedPages {
 
     fn insert(
         &mut self,
-        reference: &GraphDescriptorPageRef,
+        reference: &GraphDescriptorPageRefView<'_>,
     ) -> Result<bool, GraphDescriptorTreeError> {
+        let key = (
+            reference.artifact_id,
+            reference.physical_generation,
+            reference.page_id.get(),
+        );
         match self {
-            Self::Sparse(visited) => Ok(visited.insert((
-                reference.artifact_id,
-                reference.physical_generation,
-                reference.page_id.get(),
-            ))),
+            Self::Inline { entries, len } => {
+                if entries[..*len].contains(&key) {
+                    return Ok(false);
+                }
+                if *len < INLINE_VISITED_PAGES {
+                    entries[*len] = key;
+                    *len += 1;
+                    return Ok(true);
+                }
+                let mut visited = BTreeSet::new();
+                for &existing in &entries[..*len] {
+                    visited.insert(existing);
+                }
+                visited.insert(key);
+                *self = Self::Sparse(visited);
+                Ok(true)
+            }
+            Self::Sparse(visited) => Ok(visited.insert(key)),
             Self::Dense { words, page_count } => {
                 let page_id = reference.page_id.get();
                 if page_id > *page_count {

@@ -83,12 +83,24 @@ pub(super) fn append(
     work.checkpoint().map_err(work_error)
 }
 
+#[cfg(test)]
 pub(super) fn encode(
     page: &ImmutableRelationalRowPage,
     limits: RelationalRowPageLimits,
     work: &CheckpointWorkContext,
 ) -> Result<Vec<u8>, RelationalRowPageError> {
-    super::encoding::encode(page, limits, &super::encoding::ControlledWork(work))
+    let (encoded, _charge) = encode_with_charge(page, limits, work)?;
+    Ok(encoded)
+}
+
+pub(super) fn encode_with_charge(
+    page: &ImmutableRelationalRowPage,
+    limits: RelationalRowPageLimits,
+    work: &CheckpointWorkContext,
+) -> Result<(Vec<u8>, crate::background::CheckpointMemoryCharge), RelationalRowPageError> {
+    let charged = super::encoding::ChargedWork::new(work, limits.max_page_bytes.get());
+    let encoded = super::encoding::encode(page, limits, &charged)?;
+    Ok((encoded, charged.into_output_charge()))
 }
 
 #[cfg(test)]

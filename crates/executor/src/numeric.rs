@@ -47,7 +47,7 @@ use crate::SharedExecutorPool;
 use crate::{ExecutionLimit, ExecutionMemoryConfig, QueryMemoryAccount, QueryMemoryLedger};
 use hawdb_core::{Catalog, HawDBError, Result, RuntimeTaskContext, Value};
 use hawdb_plan_cypher::{PhysicalPlan, PlanChildren, Predicate, Projection, ProjectionExpression};
-use hawdb_storage::{scan::ScanPruningReport, NodeRecord};
+use hawdb_storage_contracts::{scan::ScanPruningReport, NodeRecord};
 use lending::{
     admitted_numeric_batch_rows, LendingBatchCursor, NumericNodeBatch, NumericNodeBatchCursor,
 };
@@ -731,15 +731,19 @@ impl<'a> NumericFragment<'a> {
             )?
         } else if parallel {
             stream_parallel_borrowed_numeric_nodes(
-                self,
-                items,
-                label_id,
-                morsel_rows,
-                lending_scan,
-                columnar_schema.expect("parallel typed scan has a columnar schema"),
-                typed_morsel_memory.expect("parallel typed scan has a memory estimate"),
-                admission.max_workers(),
-                pool.expect("parallel morsel execution requires a shared pool"),
+                ParallelNumericScanPlan {
+                    fragment: self,
+                    items,
+                    label_id,
+                    morsel_rows,
+                    lending_scan,
+                    columnar_schema: columnar_schema
+                        .expect("parallel typed scan has a columnar schema"),
+                    morsel_memory: typed_morsel_memory
+                        .expect("parallel typed scan has a memory estimate"),
+                    max_workers: admission.max_workers(),
+                    pool: pool.expect("parallel morsel execution requires a shared pool"),
+                },
                 context,
                 execution_limit,
                 emit,
@@ -760,10 +764,10 @@ impl<'a> NumericFragment<'a> {
         context
             .observer
             .record_scan_pruning_report(ScanPruningReport {
-                target_kind: hawdb_storage::scan::ScanPruningTargetKind::Node,
+                target_kind: hawdb_storage_contracts::scan::ScanPruningTargetKind::Node,
                 label_id: Some(label_id),
                 rel_type_id: None,
-                strategy: hawdb_storage::scan::ScanPruningStrategy::FullLabelScan,
+                strategy: hawdb_storage_contracts::scan::ScanPruningStrategy::FullLabelScan,
                 pruned: false,
                 exact_empty: candidate_count == 0,
                 candidate_count_before_pruning: candidate_count,
@@ -845,10 +849,9 @@ struct NumericMorselPreparation<'plan, 'task> {
     task_context: Option<&'task RuntimeTaskContext>,
 }
 
-#[allow(clippy::too_many_arguments)]
-fn stream_parallel_borrowed_numeric_nodes(
-    fragment: NumericFragment<'_>,
-    items: &[Projection],
+struct ParallelNumericScanPlan<'a> {
+    fragment: NumericFragment<'a>,
+    items: &'a [Projection],
     label_id: hawdb_core::LabelId,
     morsel_rows: NonZeroUsize,
     lending_scan: LendingNumericScan,
@@ -856,10 +859,25 @@ fn stream_parallel_borrowed_numeric_nodes(
     morsel_memory: NumericMorselMemory,
     max_workers: usize,
     pool: SharedExecutorPool,
+}
+
+fn stream_parallel_borrowed_numeric_nodes(
+    plan: ParallelNumericScanPlan<'_>,
     context: NumericExecutionContext<'_>,
     execution_limit: ExecutionLimit,
     emit: NumericOutput<'_>,
 ) -> Result<(usize, bool)> {
+    let ParallelNumericScanPlan {
+        fragment,
+        items,
+        label_id,
+        morsel_rows,
+        lending_scan,
+        columnar_schema,
+        morsel_memory,
+        max_workers,
+        pool,
+    } = plan;
     // Cooperating workers share an execution-local stop signal. A failed query
     // must not poison a caller's reusable parent context or hide its budget error.
     let task_context = context
@@ -1529,7 +1547,7 @@ mod tests {
     use hawdb_core::Value;
     use hawdb_plan_cypher::ComparisonOp;
     use hawdb_plan_cypher::{Projection, ProjectionExpression};
-    use hawdb_storage::{NodeId, NodeRecord};
+    use hawdb_storage_contracts::{NodeId, NodeRecord};
     use std::collections::{BTreeMap, BTreeSet};
     use std::num::NonZeroUsize;
 
@@ -1718,20 +1736,20 @@ mod tests {
     #[test]
     pub(super) fn parallel_resource_failure_preserves_parent_context_and_original_error() {
         use super::*;
-        use hawdb_storage::store::GraphStore;
 
         let mut catalog = Catalog::default();
-        let mut store = GraphStore::in_memory();
-        for value in 0..8 {
-            store
-                .create_node(
-                    &mut catalog,
-                    "Item",
-                    BTreeMap::from([("score".into(), Value::Int(value))]),
-                )
-                .unwrap();
-        }
         let label_id = catalog.get_or_create_label("Item");
+        let mut store = crate::batch::tests::store::ReadFixture {
+            allow_borrowed_scan: true,
+            ..Default::default()
+        };
+        for value in 0..8 {
+            store.nodes.push(NodeRecord {
+                id: NodeId(value as u64),
+                labels: BTreeSet::from([label_id]),
+                properties: BTreeMap::from([("score".into(), Value::Int(value))]),
+            });
+        }
         let fragment = NumericFragment {
             label: "Item",
             property: "score",
@@ -1777,18 +1795,20 @@ mod tests {
                     consume(1)
                 };
                 let result = stream_parallel_borrowed_numeric_nodes(
-                    fragment,
-                    &items,
-                    label_id,
-                    NonZeroUsize::MIN,
-                    LendingNumericScan {
-                        batch_rows: 1,
-                        needs_node_ids: false,
+                    ParallelNumericScanPlan {
+                        fragment,
+                        items: &items,
+                        label_id,
+                        morsel_rows: NonZeroUsize::MIN,
+                        lending_scan: LendingNumericScan {
+                            batch_rows: 1,
+                            needs_node_ids: false,
+                        },
+                        columnar_schema: Arc::clone(&schema),
+                        morsel_memory: numeric_morsel_memory(1, 1, false, &schema),
+                        max_workers: 2,
+                        pool: pool.clone(),
                     },
-                    Arc::clone(&schema),
-                    numeric_morsel_memory(1, 1, false, &schema),
-                    2,
-                    pool.clone(),
                     NumericExecutionContext {
                         catalog: &catalog,
                         store: &store,

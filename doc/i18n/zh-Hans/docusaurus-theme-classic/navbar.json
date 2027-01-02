@@ -1,0 +1,32 @@
+{
+  "title": {
+    "message": "HawDB"
+  },
+  "logo.alt": {
+    "message": "HawDB 图标"
+  },
+  "item.label.Overview": {
+    "message": "概览"
+  },
+  "item.label.Get Started": {
+    "message": "快速开始"
+  },
+  "item.label.Develop": {
+    "message": "开发指南"
+  },
+  "item.label.Operations": {
+    "message": "运维与存储"
+  },
+  "item.label.Reference": {
+    "message": "参考手册"
+  },
+  "item.label.Playground": {
+    "message": "在线体验"
+  },
+  "item.label.hawdb.ai": {
+    "message": "官网"
+  },
+  "item.label.GitHub": {
+    "message": "GitHub"
+  }
+}

@@ -26,10 +26,10 @@ fn roundtrips_ordered_records() {
         record(u64::MAX, &[0xff, 0x00, 0x7f]),
     ];
     let payload = encode(&records).unwrap();
-    assert_eq!(
-        payload.len(),
-        CHECKPOINT_BLOCK_RECORD_PREFIX_BYTES * 3 + 5 + 13 + 3
-    );
+    let expected_len = (varint_u64_len(0) + varint_u32_len(5) + 5)
+        + (varint_u64_len(7) + varint_u32_len(13) + 13)
+        + (varint_u64_len(u64::MAX - 7) + varint_u32_len(3) + 3);
+    assert_eq!(payload.len(), expected_len);
 
     let decoded = CheckpointBlockPayload::decode(&payload, 3).unwrap();
     assert_eq!(decoded.record_count(), 3);
@@ -39,6 +39,27 @@ fn roundtrips_ordered_records() {
     assert_eq!(found[0].payload(), b"first");
     assert_eq!(found[2].key(), u64::MAX);
     assert_eq!(decoded.records().len(), 3);
+
+    // Cross multiple 64-record persisted offset index boundaries and verify
+    // corrupted offset index trailer fails closed.
+    let many_payloads: Vec<[u8; 3]> = (0..140u16).map(|i| [i as u8, 0x5a, 0xa5]).collect();
+    let many: Vec<_> = many_payloads
+        .iter()
+        .enumerate()
+        .map(|(i, p)| CheckpointBlockRecord::new(100 + i as u64 * 3, p.as_slice()))
+        .collect();
+    let encoded_many = encode(&many).unwrap();
+    let decoded_many = CheckpointBlockPayload::decode(&encoded_many, many.len() as u32).unwrap();
+    assert_eq!(decoded_many.records().collect::<Vec<_>>(), many);
+    let mut bad_index = encoded_many.clone();
+    let last = bad_index.len() - 1;
+    bad_index[last] ^= 0x01;
+    assert!(matches!(
+        CheckpointBlockPayload::decode(&bad_index, many.len() as u32),
+        Err(CheckpointBlockPayloadError::Corrupt(
+            "checkpoint block offset index does not match frame boundary"
+        ))
+    ));
 }
 
 #[test]
@@ -95,7 +116,7 @@ fn rejects_record_count_mismatch() {
 fn rejects_truncated_frames_and_trailing_bytes() {
     let payload = encode(&[record(1, b"record payload")]).unwrap();
     assert!(matches!(
-        CheckpointBlockPayload::decode(&payload[..11], 1),
+        CheckpointBlockPayload::decode(&payload[..1], 1),
         Err(CheckpointBlockPayloadError::Corrupt(
             "checkpoint block record prefix is truncated"
         ))
@@ -113,9 +134,7 @@ fn rejects_truncated_frames_and_trailing_bytes() {
         ))
     ));
 
-    let mut zero_length = Vec::new();
-    zero_length.extend_from_slice(&1u64.to_le_bytes());
-    zero_length.extend_from_slice(&0u32.to_le_bytes());
+    let zero_length = vec![1u8, 0u8];
     assert!(matches!(
         CheckpointBlockPayload::decode(&zero_length, 1),
         Err(CheckpointBlockPayloadError::Corrupt(
@@ -123,10 +142,7 @@ fn rejects_truncated_frames_and_trailing_bytes() {
         ))
     ));
 
-    let mut oversized = Vec::new();
-    oversized.extend_from_slice(&1u64.to_le_bytes());
-    oversized.extend_from_slice(&100u32.to_le_bytes());
-    oversized.push(0x5a);
+    let oversized = vec![1u8, 100u8, 0x5a];
     assert!(matches!(
         CheckpointBlockPayload::decode(&oversized, 1),
         Err(CheckpointBlockPayloadError::Corrupt(

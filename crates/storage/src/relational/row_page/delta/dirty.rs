@@ -118,7 +118,7 @@ impl DirtyEntries {
         Ok(())
     }
 
-    pub(super) fn insert(
+    pub(super) fn insert<const CONTROLLED: bool>(
         &mut self,
         key: RowDeltaKey,
         mut value: RowDeltaValue,
@@ -145,6 +145,12 @@ impl DirtyEntries {
                 drop(key);
                 drop(incoming_key_memory);
                 Ok(Some(std::mem::replace(existing, value)))
+            }
+            Err(position) if !CONTROLLED => {
+                // Capacity and private ownership were admitted above. Move the
+                // suffix once, without allocating or cloning its payloads.
+                entries.insert(position, (key, value));
+                Ok(None)
             }
             Err(position) => {
                 entries.push((key, value));

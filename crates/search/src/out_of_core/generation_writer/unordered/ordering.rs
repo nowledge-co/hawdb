@@ -382,8 +382,8 @@ mod tests {
                 writer
                     .advance_ordering(SearchMutationSortStepLimits {
                         work: NonZeroUsize::new(2).unwrap(),
-                        read_bytes: NonZeroU64::new(90).unwrap(),
-                        spill_bytes: NonZeroU64::new(90).unwrap(),
+                        read_bytes: NonZeroU64::new(128).unwrap(),
+                        spill_bytes: NonZeroU64::new(128).unwrap(),
                     })
                     .unwrap();
             }

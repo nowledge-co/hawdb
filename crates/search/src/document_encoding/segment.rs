@@ -62,15 +62,7 @@ impl<'a, T: RecordSource> SegmentEncoding<'a, T> {
             });
         }
         let mut length = EncodedLength::default();
-        write_segment(
-            &mut CheckedSink {
-                sink: &mut length,
-                task,
-            },
-            documents,
-            kind,
-        )
-        .map_err(|_| {
+        write_segment(&mut CheckedSink::new(&mut length, task), documents, kind).map_err(|_| {
             if let Some(error) = task.and_then(|task| crate::build_control::checkpoint(task).err())
             {
                 return error;
@@ -105,12 +97,8 @@ impl<'a, T: RecordSource> SegmentEncoding<'a, T> {
             }
             return Ok(());
         }
-        IoSink {
-            writer,
-            error: None,
-            remaining: self.bytes,
-        }
-        .write_checked(|sink| write_segment(sink, self.documents, self.kind))
+        IoSink::new(writer, self.bytes)
+            .write_checked(|sink| write_segment(sink, self.documents, self.kind))
     }
 }
 

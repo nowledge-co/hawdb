@@ -12,10 +12,17 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+#![cfg_attr(not(test), warn(clippy::print_stdout, clippy::print_stderr))]
+
+#[doc(hidden)]
+pub mod execution_reports;
 mod logical;
+mod output_schema;
+pub use output_schema::logical_output_columns;
 mod physical;
 mod root;
 
+pub use hawdb_cypher::ListPosition;
 pub use hawdb_vector_planning::vector::*;
 pub use logical::*;
 pub use physical::*;

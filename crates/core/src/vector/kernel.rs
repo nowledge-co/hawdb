@@ -192,7 +192,7 @@ impl Kernel {
 /// Operand bytes read between checkpoints stay within 64 KiB for one left and
 /// four right operands.
 #[cfg(all(
-    any(target_arch = "x86", target_arch = "x86_64"),
+    any(target_arch = "x86", target_arch = "x86_64", target_arch = "aarch64"),
     target_endian = "little"
 ))]
 const FOUR_WORK_COORDINATES: usize = (64 * 1024 / (5 * size_of::<f32>())) & !3;
@@ -215,30 +215,76 @@ pub(super) fn calculate_four(
         && matches!(mode, Mode::PreparedCosine | Mode::Euclidean)
         && Kernel::get().1 == "avx2"
     {
-        let mut sums: [Sums; 4] = Default::default();
-        for start in (0..left.len()).step_by(FOUR_WORK_COORDINATES) {
-            checkpoint()?;
-            let end = left.len().min(start + FOUR_WORK_COORDINATES);
-            let block = Input::Slice(left).block(start, end);
-            let rows = right.map(|input| input.block(start, end));
-            // SAFETY: the selected kernel established AVX2 support; all blocks
-            // have equal lengths and hold initialized little-endian coordinates.
-            let valid = unsafe {
-                if matches!(mode, Mode::Euclidean) {
-                    avx2::run_four::<true>(block, rows, &mut sums)
-                } else {
-                    avx2::run_four::<false>(block, rows, &mut sums)
+        return run_four_blocks(
+            left,
+            right,
+            mode,
+            checkpoint,
+            |euclidean, block, rows, sums| {
+                // SAFETY: the selected kernel established AVX2 support; all blocks
+                // have equal lengths and hold initialized little-endian coordinates.
+                unsafe {
+                    if euclidean {
+                        avx2::run_four::<true>(block, rows, sums)
+                    } else {
+                        avx2::run_four::<false>(block, rows, sums)
+                    }
                 }
-            };
-            if !valid {
-                return Ok(None);
-            }
-        }
-        checkpoint()?;
-        return Ok(Some(sums));
+            },
+        );
+    }
+    #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+    if left.len() >= 16
+        && right.iter().all(|input| input.len() == left.len())
+        && matches!(mode, Mode::PreparedCosine | Mode::Euclidean)
+        && Kernel::get().1 == "neon"
+    {
+        return run_four_blocks(
+            left,
+            right,
+            mode,
+            checkpoint,
+            |euclidean, block, rows, sums| {
+                // SAFETY: the selected kernel established NEON support; all blocks
+                // have equal lengths and hold initialized little-endian coordinates.
+                unsafe {
+                    if euclidean {
+                        neon::run_four::<true>(block, rows, sums)
+                    } else {
+                        neon::run_four::<false>(block, rows, sums)
+                    }
+                }
+            },
+        );
     }
     let _ = (left, right, mode, checkpoint);
     Ok(None)
+}
+
+#[cfg(all(
+    any(target_arch = "x86", target_arch = "x86_64", target_arch = "aarch64"),
+    target_endian = "little"
+))]
+fn run_four_blocks(
+    left: &[f32],
+    right: [Input<'_>; 4],
+    mode: Mode,
+    checkpoint: &mut dyn FnMut() -> Result<()>,
+    mut run: impl FnMut(bool, Input<'_>, [Input<'_>; 4], &mut [Sums; 4]) -> bool,
+) -> Result<Option<[Sums; 4]>> {
+    let euclidean = matches!(mode, Mode::Euclidean);
+    let mut sums: [Sums; 4] = Default::default();
+    for start in (0..left.len()).step_by(FOUR_WORK_COORDINATES) {
+        checkpoint()?;
+        let end = left.len().min(start + FOUR_WORK_COORDINATES);
+        let block = Input::Slice(left).block(start, end);
+        let rows = right.map(|input| input.block(start, end));
+        if !run(euclidean, block, rows, &mut sums) {
+            return Ok(None);
+        }
+    }
+    checkpoint()?;
+    Ok(Some(sums))
 }
 
 unsafe fn scalar(left: Input<'_>, right: Input<'_>, mode: Mode, sums: &mut Sums) -> bool {

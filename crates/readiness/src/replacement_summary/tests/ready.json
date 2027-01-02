@@ -1,8 +1,10 @@
 {
+  "baseline_revision": "7fedeeee27472762959cb0e048922e351ed81f7e",
   "bundle": {
     "active_search_route_ownership": {
       "blocker_codes": [],
       "explicit_route_count": 8,
+      "hawdb_route_count": 8,
       "lancedb_route_count": 0,
       "lancedb_routes": [],
       "missing_required_routes": [],
@@ -10,14 +12,14 @@
       "protocol": "hawdb-nowledge-mem-search-route-ownership-v1",
       "ready": true,
       "require_all_hawdb": true,
-      "required_route_count": 8,
-      "hawdb_route_count": 8
+      "required_route_count": 8
     },
     "active_search_route_readiness": {
       "blocker_codes": [],
       "candidate_not_ready_routes": [],
       "evidence_route_count": 8,
       "fail_soft_not_ready_routes": [],
+      "hawdb_route_count": 8,
       "lancedb_handle_required_route_count": 0,
       "lancedb_handle_required_routes": [],
       "metadata_pushdown_not_ready_routes": [],
@@ -29,8 +31,7 @@
       "ready": true,
       "ready_route_count": 8,
       "require_all_hawdb": true,
-      "required_route_count": 8,
-      "hawdb_route_count": 8
+      "required_route_count": 8
     },
     "bounded_read_evidence": {
       "blocker_codes": [],
@@ -1557,6 +1558,7 @@
     "search_route_ownership": {
       "blocker_codes": [],
       "explicit_route_count": 6,
+      "hawdb_route_count": 6,
       "lancedb_route_count": 0,
       "lancedb_routes": [],
       "missing_required_routes": [],
@@ -1564,8 +1566,7 @@
       "protocol": "hawdb-nowledge-mem-search-route-ownership-v1",
       "ready": true,
       "require_all_hawdb": true,
-      "required_route_count": 6,
-      "hawdb_route_count": 6
+      "required_route_count": 6
     },
     "selected_checks": 2,
     "shadow_ready": {
@@ -1590,35 +1591,9 @@
       "blocker_codes": [],
       "bounded_expansion_probe_count": 2,
       "failed_bounded_expansion_probe_count": 0,
-      "failed_graph_rag_probe_count": 0,
       "failed_query_count": 0,
       "failed_search_metadata_probe_count": 0,
       "failed_source_projection_probe_count": 0,
-      "graph_rag_probe_count": 1,
-      "graph_rag_reports": [
-        {
-          "blocking_operator_count": 0,
-          "common_path_count": 1,
-          "context_epoch": 42,
-          "error_class": null,
-          "estimated_payload_bytes": 128,
-          "execution_row_cap": 5,
-          "label_count": 2,
-          "max_rows": 4,
-          "name": "memory-to-entity",
-          "parameter_requirement_count": 1,
-          "payload_budget_exceeded": false,
-          "property_count": 3,
-          "ready": true,
-          "relationship_type_count": 1,
-          "route_count": 1,
-          "row_budget_exceeded": false,
-          "row_count": 1,
-          "schema_fingerprint": 1001,
-          "schema_protocol": "hawdb-graph-rag-schema-context-v1",
-          "streaming": false
-        }
-      ],
       "present": true,
       "protocol": "hawdb-nowledge-graph-route-workload-fixture-v1",
       "query_count": 26,
@@ -1648,6 +1623,7 @@
     "active_search_route_ownership": {
       "blocker_codes": [],
       "explicit_route_count": 8,
+      "hawdb_route_count": 8,
       "lancedb_route_count": 0,
       "lancedb_routes": [],
       "missing_required_routes": [],
@@ -1656,8 +1632,7 @@
       "protocol": "hawdb-nowledge-mem-search-route-ownership-v1",
       "ready": true,
       "require_all_hawdb": true,
-      "required_route_count": 8,
-      "hawdb_route_count": 8
+      "required_route_count": 8
     },
     "active_search_route_readiness": {
       "blocker_codes": [],
@@ -1668,6 +1643,7 @@
       "evidence_route_count": 8,
       "fail_soft_not_ready_routes": [],
       "fail_soft_reason_codes_not_ready_routes": [],
+      "hawdb_route_count": 8,
       "lancedb_handle_required_route_count": 0,
       "lancedb_handle_required_routes": [],
       "metadata_pushdown_not_ready_routes": [],
@@ -1683,7 +1659,6 @@
       "repair_rebuild_markers_not_ready_routes": [],
       "require_all_hawdb": true,
       "required_route_count": 8,
-      "hawdb_route_count": 8,
       "zero_vector_semantics_not_ready_routes": []
     },
     "blocker_summary": {
@@ -2573,6 +2548,7 @@
     "search_route_ownership": {
       "blocker_codes": [],
       "explicit_route_count": 6,
+      "hawdb_route_count": 6,
       "lancedb_route_count": 0,
       "lancedb_routes": [],
       "missing_required_routes": [],
@@ -2581,8 +2557,7 @@
       "protocol": "hawdb-nowledge-mem-search-route-ownership-v1",
       "ready": true,
       "require_all_hawdb": true,
-      "required_route_count": 6,
-      "hawdb_route_count": 6
+      "required_route_count": 6
     },
     "shadow_evidence": {
       "contract_wrapper_identity": "nowledge-previous-wrapper:test",
@@ -2613,35 +2588,9 @@
       "blocker_codes": [],
       "bounded_expansion_probe_count": 2,
       "failed_bounded_expansion_probe_count": 0,
-      "failed_graph_rag_probe_count": 0,
       "failed_query_count": 0,
       "failed_search_metadata_probe_count": 0,
       "failed_source_projection_probe_count": 0,
-      "graph_rag_probe_count": 1,
-      "graph_rag_reports": [
-        {
-          "blocking_operator_count": 0,
-          "common_path_count": 1,
-          "context_epoch": 42,
-          "error_class": null,
-          "estimated_payload_bytes": 128,
-          "execution_row_cap": 5,
-          "label_count": 2,
-          "max_rows": 4,
-          "name": "memory-to-entity",
-          "parameter_requirement_count": 1,
-          "payload_budget_exceeded": false,
-          "property_count": 3,
-          "ready": true,
-          "relationship_type_count": 1,
-          "route_count": 1,
-          "row_budget_exceeded": false,
-          "row_count": 1,
-          "schema_fingerprint": 1001,
-          "schema_protocol": "hawdb-graph-rag-schema-context-v1",
-          "streaming": false
-        }
-      ],
       "present": true,
       "protocol": "hawdb-nowledge-graph-route-workload-fixture-v1",
       "query_count": 26,
@@ -2665,6 +2614,5 @@
         }
       ]
     }
-  },
-  "baseline_revision": "7fedeeee27472762959cb0e048922e351ed81f7e"
+  }
 }

@@ -72,6 +72,7 @@ FORMAT_ALLOWLIST = {
     ("crates/executor/src/kernel.rs", "failed to reserve merge descriptors"): "FileDescriptorError: no stop",
     ("crates/executor/src/load_csv.rs", "LOAD CSV cannot access"): "std::fs::canonicalize io::Error: no task context",
     ("crates/search/src/lexical_projection/block_encoding.rs", "invalid lexical posting frame"): "&'static str",
+    ("crates/search/src/lexical_projection/posting_directory.rs", "invalid lexical directory bucket entry"): "serde_json::Error from in-memory slice: no stop",
     ("crates/search/src/lexical_projection.rs", "invalid lexical posting frame"): "&'static str",
     ("crates/search/src/resident_diskann.rs", "resident DiskANN allocation refused"): "RuntimeMemoryError::Stopped is matched first",
     ("crates/search/src/vector_execution.rs", "vector physical execution failed"): "VectorExecutionError without its Source arm: plan/score invariants, no stop",

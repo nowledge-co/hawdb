@@ -14,17 +14,20 @@ EXTENDS Integers, FiniteSets, Naturals
 (* particular free-space outcome.                                          *)
 (***************************************************************************)
 
-CONSTANT Blocks, Readers, MaxGeneration, RemoveLiveBlocks, DropPreviousGeneration
+CONSTANT Blocks, Readers, MaxGeneration, RemoveLiveBlocks, DropPreviousGeneration,
+         SkipSweepRevalidation
 
 ASSUME /\ Blocks # {}
        /\ Readers # {}
        /\ MaxGeneration \in Nat
        /\ RemoveLiveBlocks \in BOOLEAN
        /\ DropPreviousGeneration \in BOOLEAN
+       /\ SkipSweepRevalidation \in BOOLEAN
 
 Generations == 0..MaxGeneration
 ReaderGenerations == (-1)..MaxGeneration
 WriterPhases == {"idle", "building", "manifestDurable"}
+SweepPhases == {"idle", "marked"}
 RetentionPolicies == {"current-and-previous", "current-only"}
 
 VARIABLES
@@ -35,7 +38,9 @@ VARIABLES
     readerGeneration,
     writerPhase,
     targetGeneration,
-    retentionPolicy
+    retentionPolicy,
+    sweepPhase,
+    sweepRoots
 
 vars == <<
     currentGeneration,
@@ -45,7 +50,9 @@ vars == <<
     readerGeneration,
     writerPhase,
     targetGeneration,
-    retentionPolicy
+    retentionPolicy,
+    sweepPhase,
+    sweepRoots
 >>
 
 NoReaders == \A reader \in Readers: readerGeneration[reader] = -1
@@ -59,6 +66,8 @@ Init ==
     /\ writerPhase = "idle"
     /\ targetGeneration = 0
     /\ retentionPolicy \in RetentionPolicies
+    /\ sweepPhase = "idle"
+    /\ sweepRoots = {}
 
 BeginRead(reader) ==
     /\ readerGeneration[reader] = -1
@@ -71,7 +80,9 @@ BeginRead(reader) ==
         publishedBlocks,
         writerPhase,
         targetGeneration,
-        retentionPolicy
+        retentionPolicy,
+        sweepPhase,
+        sweepRoots
         >>
 
 EndRead(reader) ==
@@ -84,7 +95,9 @@ EndRead(reader) ==
         publishedBlocks,
         writerPhase,
         targetGeneration,
-        retentionPolicy
+        retentionPolicy,
+        sweepPhase,
+        sweepRoots
         >>
 
 BeginCheckpoint ==
@@ -98,7 +111,9 @@ BeginCheckpoint ==
         manifestBlocks,
         publishedBlocks,
         readerGeneration,
-        retentionPolicy
+        retentionPolicy,
+        sweepPhase,
+        sweepRoots
         >>
 
 PublishBlock(block) ==
@@ -112,7 +127,9 @@ PublishBlock(block) ==
         readerGeneration,
         writerPhase,
         targetGeneration,
-        retentionPolicy
+        retentionPolicy,
+        sweepPhase,
+        sweepRoots
         >>
 
 PersistManifest(blocks) ==
@@ -127,7 +144,9 @@ PersistManifest(blocks) ==
         publishedBlocks,
         readerGeneration,
         targetGeneration,
-        retentionPolicy
+        retentionPolicy,
+        sweepPhase,
+        sweepRoots
         >>
 
 PublishGeneration ==
@@ -141,7 +160,9 @@ PublishGeneration ==
         manifestBlocks,
         publishedBlocks,
         readerGeneration,
-        retentionPolicy
+        retentionPolicy,
+        sweepPhase,
+        sweepRoots
         >>
 
 RetentionFloor ==
@@ -170,14 +191,66 @@ Removed(retained) ==
        THEN unreferenced \cup {CHOOSE block \in LiveBlocks(retained): TRUE}
        ELSE unreferenced
 
-(* A prepared manifest and reader pins remain roots even when they are not
-   selected by the retention policy. Production serializes root capture with
-   publication; this action uses the same atomic root snapshot. *)
+(* Cooperative sweep captures the root snapshot while no unpublished root
+   guard is active, may yield while writers or readers proceed, and must
+   revalidate the root snapshot and writer guard before unlinking blocks. *)
 PinnedRoots == {readerGeneration[r] : r \in {r \in Readers: readerGeneration[r] >= 0}}
+CurrentRoots == RetainedAfterDrop \cup PinnedRoots
+
+StartSweep ==
+    /\ sweepPhase = "idle"
+    /\ writerPhase = "idle"
+    /\ sweepPhase' = "marked"
+    /\ sweepRoots' = CurrentRoots
+    /\ UNCHANGED <<
+        currentGeneration,
+        availableGenerations,
+        manifestBlocks,
+        publishedBlocks,
+        readerGeneration,
+        writerPhase,
+        targetGeneration,
+        retentionPolicy
+        >>
+
+RestartSweep ==
+    /\ sweepPhase = "marked"
+    /\ sweepPhase' = "idle"
+    /\ sweepRoots' = {}
+    /\ UNCHANGED <<
+        currentGeneration,
+        availableGenerations,
+        manifestBlocks,
+        publishedBlocks,
+        readerGeneration,
+        writerPhase,
+        targetGeneration,
+        retentionPolicy
+        >>
+
+FinishSweep ==
+    /\ sweepPhase = "marked"
+    /\ (SkipSweepRevalidation \/ (writerPhase = "idle" /\ CurrentRoots = sweepRoots))
+    /\ availableGenerations' =
+        IF SkipSweepRevalidation
+        THEN availableGenerations
+        ELSE sweepRoots
+    /\ publishedBlocks' = publishedBlocks \ Removed(sweepRoots)
+    /\ sweepPhase' = "idle"
+    /\ sweepRoots' = {}
+    /\ UNCHANGED <<
+        currentGeneration,
+        manifestBlocks,
+        readerGeneration,
+        writerPhase,
+        targetGeneration,
+        retentionPolicy
+        >>
 
 Reclaim ==
+    /\ sweepPhase = "idle"
     /\ writerPhase \in {"idle", "manifestDurable"}
-    /\ LET retained == RetainedAfterDrop \cup PinnedRoots
+    /\ LET retained == CurrentRoots
             protected == IF writerPhase = "manifestDurable"
                          THEN retained \cup {targetGeneration}
                          ELSE retained
@@ -189,13 +262,17 @@ Reclaim ==
         readerGeneration,
         writerPhase,
         targetGeneration,
-        retentionPolicy
+        retentionPolicy,
+        sweepPhase,
+        sweepRoots
         >>
 
 Crash ==
     /\ writerPhase' = "idle"
     /\ targetGeneration' = 0
     /\ readerGeneration' = [reader \in Readers |-> -1]
+    /\ sweepPhase' = "idle"
+    /\ sweepRoots' = {}
     /\ UNCHANGED <<
         currentGeneration,
         availableGenerations,
@@ -211,6 +288,9 @@ Next ==
     \/ \E block \in Blocks: PublishBlock(block)
     \/ \E blocks \in SUBSET publishedBlocks: PersistManifest(blocks)
     \/ PublishGeneration
+    \/ StartSweep
+    \/ RestartSweep
+    \/ FinishSweep
     \/ Reclaim
     \/ Crash
 
@@ -226,6 +306,8 @@ TypeOK ==
     /\ writerPhase \in WriterPhases
     /\ targetGeneration \in Generations
     /\ retentionPolicy \in RetentionPolicies
+    /\ sweepPhase \in SweepPhases
+    /\ sweepRoots \subseteq Generations
 
 SelectedGenerationAvailable ==
     currentGeneration \in availableGenerations

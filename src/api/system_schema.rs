@@ -17,17 +17,22 @@ use crate::error::{HawDBError, Result};
 use crate::value::Value;
 use hawdb_relational::system_schema::{
     decode_applied_system_schema_migration_query_row, engine_system_schema_registry,
-    is_engine_system_schema_bootstrap, read_applied_system_schema_migrations,
-    state_with_engine_system_schema, system_schema_migration_id,
+    read_applied_system_schema_migrations, system_schema_migration_id,
     validate_applied_system_schema_migrations, validate_engine_system_schema_registry_table,
-    validate_engine_system_schema_state, validate_system_schema_registry,
-    AppliedSystemSchemaMigration, SystemSchemaLedger, ENGINE_SYSTEM_SCHEMA_OWNER,
-    ENGINE_SYSTEM_SCHEMA_REGISTRY_INSERT_SQL, ENGINE_SYSTEM_SCHEMA_REGISTRY_TABLE,
+    validate_system_schema_registry, AppliedSystemSchemaMigration, SystemSchemaLedger,
+    ENGINE_SYSTEM_SCHEMA_OWNER, ENGINE_SYSTEM_SCHEMA_REGISTRY_INSERT_SQL,
+    ENGINE_SYSTEM_SCHEMA_REGISTRY_TABLE,
+};
+#[cfg(feature = "nowledge-integration")]
+use hawdb_relational::system_schema::{
+    is_engine_system_schema_bootstrap, state_with_engine_system_schema,
+    validate_engine_system_schema_state,
 };
 pub use hawdb_relational::{
     SchemaMigration, SchemaMigrationRegistry, SchemaMigrationReport, SchemaMigrationStatus,
     SystemSchemaMigration, SystemSchemaRegistry, SystemSchemaStatus, SystemSchemaUpgradeReport,
 };
+#[cfg(feature = "nowledge-integration")]
 use hawdb_storage::relational::RelationalState;
 
 /// The outcome of applying system schema registries through
@@ -108,12 +113,110 @@ pub(crate) enum PostSchemaCheckpoint<'a> {
     SelfAdmitting,
     /// The caller made the apply's single explicit maintenance admission
     /// before it took the write access (the embedded store handle): the
-    /// migration working memory as the owner charge, plus the checkpoint
-    /// working-memory floor and the task-scoped I/O slot. The checkpoint
-    /// runs under it with `CheckpointAdmission::Admitted` and admits nothing
-    /// again; it re-estimates its working ceiling on the source captured
-    /// after the migrations and raises it without re-admitting.
+    /// 64 KiB explicit checkpoint owner charge, the checkpoint
+    /// working-memory floor and the task-scoped I/O slot. Migration statements
+    /// run bound to its incremental memory controller (#2101), and the
+    /// post-schema checkpoint runs under it with
+    /// `CheckpointAdmission::Admitted` without admitting again.
+    #[cfg_attr(not(feature = "nowledge-integration"), allow(dead_code))]
     Admitted(&'a mut hawdb_storage::background::ExplicitCheckpointAdmission),
+}
+
+/// Builds a non-cancellable, deadline-free task context that carries an
+/// admitted maintenance controller for schema migration statements (#2101).
+/// The caller checks cancellation for the last time before entering the
+/// migration batch so a batch is never interrupted mid-way.
+fn schema_migration_task_context(
+    admission: &hawdb_storage::background::ExplicitCheckpointAdmission,
+) -> hawdb_core::RuntimeTaskContext {
+    let admitted = admission.task();
+    let mut context = hawdb_core::RuntimeTaskContext::default();
+    if let Some(controller) = admitted.memory_controller() {
+        context = context.with_memory_controller(std::sync::Arc::clone(controller));
+    }
+    if let Some(reservation) = admitted.memory_reservation() {
+        context = context.with_memory_reservation(reservation);
+    }
+    context
+}
+
+/// Maps a refused incremental migration charge to a typed
+/// `ResourceBudgetExceeded` error before commit / WAL append (#2101).
+fn schema_migration_memory_refusal(error: &hawdb_core::RuntimeMemoryError) -> HawDBError {
+    let (requested, available, retryable) = match error {
+        hawdb_core::RuntimeMemoryError::ReservationExceeded {
+            requested_bytes,
+            available_bytes,
+        } => (*requested_bytes, *available_bytes, false),
+        hawdb_core::RuntimeMemoryError::AdmissionDenied {
+            requested_bytes,
+            available_bytes,
+            retryable,
+        } => (*requested_bytes, *available_bytes, *retryable),
+        hawdb_core::RuntimeMemoryError::Pressure => (0, 0, true),
+        hawdb_core::RuntimeMemoryError::Stopped(reason) => {
+            return HawDBError::RuntimeTaskStopped(*reason);
+        }
+        hawdb_core::RuntimeMemoryError::Closed => {
+            return HawDBError::Execution("schema migration memory controller is closed".into());
+        }
+    };
+    hawdb_core::ResourceBudgetError {
+        resource: hawdb_core::ResourceBudgetKind::MemoryBytes,
+        scope: hawdb_core::ResourceBudgetScope::Operator,
+        owner: "schema migration".into(),
+        memory_class: Some(hawdb_core::MemoryClass::SchemaMigrationWorkingMemory),
+        requested,
+        used: 0,
+        budget: available,
+        budget_option:
+            hawdb_core::ResourceBudgetOption::RuntimeTaskContextMemoryReservationMemoryBytes,
+        message: format!("schema migration exceeded available working memory: {error}"),
+        retryable,
+    }
+    .into()
+}
+
+/// Reserves incremental working memory for a pending Cypher graph index build
+/// before committing the migration batch (#2101).
+fn reserve_cypher_index_migration_memory(
+    database: &Database,
+    task_context: Option<&hawdb_core::RuntimeTaskContext>,
+    statement: &str,
+) -> Result<Option<Box<dyn hawdb_core::RuntimeMemoryPermit>>> {
+    use hawdb_core::schema::IndexKind;
+    use hawdb_cypher::ast::Statement;
+    let Some(task) = task_context else {
+        return Ok(None);
+    };
+    if task.memory_controller().is_none() {
+        return Ok(None);
+    }
+    let (label, properties, kind) = match parse_system_schema_cypher(statement)? {
+        Statement::CreateIndex(index) => (index.label, vec![index.property], IndexKind::Equality),
+        Statement::CreateRangeIndex(index) => (index.label, vec![index.property], IndexKind::Range),
+        Statement::CreateCompositeIndex(index) => {
+            (index.label, index.properties, IndexKind::Equality)
+        }
+        Statement::CreateFullTextIndex(index) => {
+            (index.label, vec![index.property], IndexKind::FullText)
+        }
+        _ => return Ok(None),
+    };
+    let bytes = {
+        let runtime = database.runtime.get()?;
+        runtime.store.estimate_property_index_build_bytes(
+            &runtime.catalog,
+            &label,
+            &properties,
+            kind,
+        )
+    };
+    if bytes == 0 {
+        return Ok(None);
+    }
+    task.reserve_working_memory(bytes)
+        .map_err(|error| schema_migration_memory_refusal(&error))
 }
 
 /// A registry's pending suffix, verified before any write.
@@ -312,7 +415,7 @@ impl Database {
         })
     }
 
-    pub(super) fn apply_engine_system_schema(&mut self) -> Result<SchemaMigrationReport> {
+    pub(crate) fn apply_engine_system_schema(&mut self) -> Result<SchemaMigrationReport> {
         let mut reports = self
             // The engine registry is SQL-only, so it never makes a
             // post-schema checkpoint due: nothing is admitted here.
@@ -541,34 +644,89 @@ impl Database {
         }
 
         let mut applied_versions = Vec::with_capacity(plans.len());
+        let mut migration_guard = if !pending_owners.is_empty() {
+            let mut runtime = self.runtime.get_mut()?;
+            let runtime = &mut *runtime;
+            runtime
+                .store
+                .begin_authoritative_schema_migration(&runtime.catalog)?
+        } else {
+            None
+        };
         if !pending_owners.is_empty() {
-            let mut transaction = self.begin_transaction()?;
-            for plan in &plans {
-                let registry = plan.registry;
-                let mut versions = Vec::with_capacity(plan.pending.len());
-                for migration in &plan.pending {
-                    for statement in migration.statements() {
-                        if registry.owner() == ENGINE_SYSTEM_SCHEMA_OWNER {
-                            transaction.query_system_schema_sql(statement)?;
-                        } else {
-                            transaction.query_sql(statement)?;
+            let migration_task = match &mut *checkpoint {
+                PostSchemaCheckpoint::Admitted(admission) => {
+                    let blocking_ceiling =
+                        u64::try_from(self.config.execution_memory.blocking_operator_bytes.get())
+                            .unwrap_or(u64::MAX);
+                    admission.raise_working_ceiling(blocking_ceiling);
+                    Some(schema_migration_task_context(admission))
+                }
+                PostSchemaCheckpoint::SelfAdmitting => None,
+            };
+            let mut migration_memory_permits = Vec::new();
+            // Pre-reserve estimated working memory for pending Cypher index
+            // builds before opening/committing the migration transaction so
+            // any governor refusal aborts cleanly before WAL append (#2101).
+            let reserve_result = (|| -> Result<()> {
+                if migration_task.is_some() {
+                    for plan in &plans {
+                        for migration in &plan.pending {
+                            for statement in migration.cypher_statements() {
+                                if let Some(permit) = reserve_cypher_index_migration_memory(
+                                    self,
+                                    migration_task.as_ref(),
+                                    statement,
+                                )? {
+                                    migration_memory_permits.push(permit);
+                                }
+                            }
                         }
                     }
-                    for statement in migration.cypher_statements() {
-                        transaction.query(statement)?;
-                    }
-                    insert_migration_record(
-                        &mut transaction,
-                        registry.owner(),
-                        migration.version(),
-                        migration.name(),
-                        &migration.checksum(registry.owner()),
-                    )?;
-                    versions.push(migration.version());
                 }
-                applied_versions.push(versions);
+                Ok(())
+            })();
+            let commit_result = reserve_result.and_then(|()| -> Result<()> {
+                let mut transaction = self.begin_transaction_inner(migration_task.clone())?;
+                for plan in &plans {
+                    let registry = plan.registry;
+                    let mut versions = Vec::with_capacity(plan.pending.len());
+                    for migration in &plan.pending {
+                        for statement in migration.statements() {
+                            if registry.owner() == ENGINE_SYSTEM_SCHEMA_OWNER {
+                                transaction.query_system_schema_sql(statement)?;
+                            } else {
+                                transaction.query_internal_sql(statement)?;
+                            }
+                        }
+                        for statement in migration.cypher_statements() {
+                            transaction.query(statement)?;
+                        }
+                        insert_migration_record(
+                            &mut transaction,
+                            registry.owner(),
+                            migration.version(),
+                            migration.name(),
+                            &migration.checksum(registry.owner()),
+                        )?;
+                        versions.push(migration.version());
+                    }
+                    applied_versions.push(versions);
+                }
+                transaction.commit()?;
+                Ok(())
+            });
+            drop(migration_memory_permits);
+            if let Err(error) = commit_result {
+                if let Some(guard) = migration_guard.take() {
+                    let _ = self
+                        .runtime
+                        .get_mut()?
+                        .store
+                        .finish_authoritative_schema_migration(guard);
+                }
+                return Err(error);
             }
-            transaction.commit()?;
         } else {
             applied_versions.resize_with(plans.len(), Vec::new);
         }
@@ -578,8 +736,14 @@ impl Database {
         // now, before the host's first write, so that write does not scan the
         // label. The check also runs when nothing is pending, so a checkpoint
         // that failed after an earlier commit is retried on the next apply.
-        let checkpoint_due =
-            !self.config.read_only && self.registry_graph_indexes_await_checkpoint(registries)?;
+        let checkpoint_due = !self.config.read_only
+            && (self.registry_graph_indexes_await_checkpoint(registries)?
+                || migration_guard.is_some()
+                    && self
+                        .runtime
+                        .get()?
+                        .store
+                        .needs_authoritative_schema_checkpoint());
         let mut checkpoint_error = None;
         if checkpoint_due {
             // The migrations are already recorded. A failure here is reported
@@ -602,6 +766,23 @@ impl Database {
             }
         }
         let checkpointed = checkpoint_due && checkpoint_error.is_none();
+        if let Some(guard) = migration_guard.take() {
+            if let Some(error) = checkpoint_error {
+                // The migration committed while the store was temporarily
+                // downgraded from Authoritative to Shadow. Without the
+                // post-migration checkpoint we cannot re-enter Authoritative
+                // in place, so fail closed and require reopen rather than
+                // leaving a live Authoritative handle stuck in Shadow mode.
+                if let Ok(runtime) = self.runtime.get() {
+                    runtime.store.mark_post_wal_apply_poisoned();
+                }
+                return Err(error);
+            }
+            self.runtime
+                .get_mut()?
+                .store
+                .finish_authoritative_schema_migration(guard)?;
+        }
 
         let commit_epoch_after = self.commit_epoch()?;
         let reports = plans
@@ -755,14 +936,17 @@ impl Database {
             .collect()
     }
 
+    #[cfg(feature = "nowledge-integration")]
     pub(super) fn has_only_engine_system_schema_bootstrap(&self) -> Result<bool> {
         is_engine_system_schema_bootstrap(self.runtime.get()?.store.relational_state())
     }
 
+    #[cfg(feature = "nowledge-integration")]
     pub(super) fn validate_hawdb_lightning_system_schema(state: &RelationalState) -> Result<()> {
         validate_engine_system_schema_state(state)
     }
 
+    #[cfg(feature = "nowledge-integration")]
     pub(super) fn hawdb_lightning_relational_state(&self) -> Result<RelationalState> {
         state_with_engine_system_schema(self.runtime.get()?.store.relational_state())
     }
@@ -770,7 +954,49 @@ impl Database {
 
 #[cfg(test)]
 mod facade_tests {
-    use super::{SchemaMigration, SchemaMigrationRegistry, SchemaMigrationReport};
+    use super::{
+        reserve_cypher_index_migration_memory, SchemaMigration, SchemaMigrationRegistry,
+        SchemaMigrationReport,
+    };
+    use crate::{Database, HawDBError};
+    use hawdb_core::{
+        RuntimeMemoryController, RuntimeMemoryError, RuntimeMemoryPermit, RuntimeTaskContext,
+    };
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::sync::Arc;
+
+    #[derive(Debug)]
+    struct TestController {
+        charged: AtomicU64,
+        refuse_retryable: bool,
+    }
+
+    #[derive(Debug)]
+    struct TestPermit(u64);
+
+    impl RuntimeMemoryPermit for TestPermit {
+        fn bytes(&self) -> u64 {
+            self.0
+        }
+    }
+
+    impl RuntimeMemoryController for TestController {
+        fn reserve(
+            &self,
+            bytes: u64,
+            _ceiling: u64,
+        ) -> std::result::Result<Box<dyn RuntimeMemoryPermit>, RuntimeMemoryError> {
+            self.charged.fetch_add(bytes, Ordering::AcqRel);
+            if self.refuse_retryable {
+                return Err(RuntimeMemoryError::AdmissionDenied {
+                    requested_bytes: bytes,
+                    available_bytes: 0,
+                    retryable: true,
+                });
+            }
+            Ok(Box::new(TestPermit(bytes)))
+        }
+    }
 
     #[test]
     fn facade_reexports_relational_system_schema_contracts_without_conversion() {
@@ -778,6 +1004,49 @@ mod facade_tests {
         let _: fn(SchemaMigrationRegistry) -> hawdb_relational::SchemaMigrationRegistry =
             |value| value;
         let _: fn(SchemaMigrationReport) -> hawdb_relational::SchemaMigrationReport = |value| value;
+    }
+
+    #[test]
+    fn cypher_index_migration_charges_controller_and_maps_retryable_refusal() {
+        let mut db = Database::new();
+        db.query("CREATE (:Memory {k: 'a'})").unwrap();
+        db.query("CREATE (:Memory {k: 'b'})").unwrap();
+
+        let allowing = Arc::new(TestController {
+            charged: AtomicU64::new(0),
+            refuse_retryable: false,
+        });
+        let allow_task = RuntimeTaskContext::default().with_memory_controller(allowing.clone());
+        let permit = reserve_cypher_index_migration_memory(
+            &db,
+            Some(&allow_task),
+            "CREATE INDEX ON :Memory(k)",
+        )
+        .unwrap()
+        .expect("pending index build must reserve working memory");
+        assert!(permit.bytes() > 0);
+        assert_eq!(allowing.charged.load(Ordering::Acquire), permit.bytes());
+        drop(permit);
+
+        let refusing = Arc::new(TestController {
+            charged: AtomicU64::new(0),
+            refuse_retryable: true,
+        });
+        let refuse_task = RuntimeTaskContext::default().with_memory_controller(refusing.clone());
+        let error = reserve_cypher_index_migration_memory(
+            &db,
+            Some(&refuse_task),
+            "CREATE INDEX ON :Memory(k)",
+        )
+        .unwrap_err();
+        assert!(refusing.charged.load(Ordering::Acquire) > 0);
+        assert!(matches!(
+            error,
+            HawDBError::ResourceBudgetExceeded(ref refused)
+                if refused.memory_class == Some(hawdb_core::MemoryClass::SchemaMigrationWorkingMemory)
+                    && refused.retryable
+        ));
+        assert!(error.is_retryable());
     }
 }
 

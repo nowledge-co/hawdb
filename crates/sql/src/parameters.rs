@@ -40,9 +40,14 @@ pub fn prepare_postgres_sql(input: &str) -> Result<PreparedPostgresStatement> {
         && matches!(
             &statement,
             SqlStatement::CreateTable(_)
+                | SqlStatement::DropTable(_)
                 | SqlStatement::CreateMaterializedView(_)
                 | SqlStatement::CreateIndex(_)
+                | SqlStatement::DropIndex(_)
                 | SqlStatement::AlterTableAddColumn(_)
+                | SqlStatement::AlterTableRenameTable(_)
+                | SqlStatement::AlterTableRenameColumn(_)
+                | SqlStatement::AlterTableDropColumn(_)
         )
     {
         return Err(HawDBError::Semantic(
@@ -75,10 +80,17 @@ fn collect_statement_parameters(statement: &SqlStatement, positions: &mut BTreeS
         SqlStatement::CreateMaterializedView(create) => {
             collect_select_parameters(&create.query, positions)
         }
-        SqlStatement::DropMaterializedView(_)
+        SqlStatement::DropTable(_)
+        | SqlStatement::DropIndex(_)
+        | SqlStatement::DropMaterializedView(_)
         | SqlStatement::CreateSearchIndex(_)
-        | SqlStatement::DropSearchIndex(_) => {}
-        SqlStatement::Insert(insert) => collect_insert_parameters(insert, positions),
+        | SqlStatement::DropSearchIndex(_)
+        | SqlStatement::AlterTableRenameTable(_)
+        | SqlStatement::AlterTableRenameColumn(_)
+        | SqlStatement::AlterTableDropColumn(_) => {}
+        SqlStatement::Insert(insert) | SqlStatement::InsertOverriding { insert, .. } => {
+            collect_insert_parameters(insert, positions)
+        }
         SqlStatement::Update(update) => collect_update_parameters(update, positions),
         SqlStatement::Delete(delete) => collect_delete_parameters(delete, positions),
         SqlStatement::CreateTable(create) => {
@@ -98,6 +110,7 @@ fn collect_statement_parameters(statement: &SqlStatement, positions: &mut BTreeS
     }
 }
 
+#[cfg_attr(not(target_arch = "wasm32"), stacksafe::stacksafe)]
 fn collect_query_parameters(query: &SqlQueryStatement, positions: &mut BTreeSet<usize>) {
     for cte in &query.with {
         match &cte.body {
@@ -117,6 +130,7 @@ fn collect_query_parameters(query: &SqlQueryStatement, positions: &mut BTreeSet<
     collect_bound_parameter(query.offset, positions);
 }
 
+#[cfg_attr(not(target_arch = "wasm32"), stacksafe::stacksafe)]
 fn collect_query_body_parameters(body: &SqlQueryBody, positions: &mut BTreeSet<usize>) {
     match body {
         SqlQueryBody::Select(select) => collect_select_parameters(select, positions),
@@ -220,6 +234,7 @@ fn collect_select_parameters(select: &SelectStatement, positions: &mut BTreeSet<
     collect_bound_parameter(select.offset, positions);
 }
 
+#[cfg_attr(not(target_arch = "wasm32"), stacksafe::stacksafe)]
 fn collect_subquery_predicate_parameters(
     predicate: &crate::SqlSubqueryPredicate,
     positions: &mut BTreeSet<usize>,

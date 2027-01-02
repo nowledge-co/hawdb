@@ -212,7 +212,10 @@ fn query_hydration_preserves_wire_grammar_budgets_and_unselected_integrity() {
             )
         },
     );
-    assert!(matches!(result, Err(HawDBError::Storage(_))));
+    assert!(matches!(
+        result,
+        Err(HawDBError::SearchProjectionIntegrity { .. })
+    ));
     assert_eq!(ledger.snapshot().used_bytes, 0);
     let blocker = account.reserve(grant.get() - 1).unwrap();
     assert!(matches!(
@@ -357,4 +360,70 @@ fn a_refused_frame_window_after_an_admitted_decoder_stays_typed() {
     window_refused(reader.verify_content_segments(&task).map(drop));
     drop((task, permit, reader));
     fs::remove_dir_all(root).unwrap();
+}
+
+/// Admission limits are refusals, not evidence of damage: they keep the
+/// original (non-integrity) error type, so a host never rebuilds because of
+/// them. A checksum mismatch stays the typed integrity error.
+#[test]
+fn envelope_admission_limits_are_not_projection_integrity() {
+    let documents = (0..4)
+        .map(|i| document(format!("doc:{i:04}"), "x".repeat(64)))
+        .collect::<Vec<_>>();
+    let mut text = String::from("HAWDB_SEARCH_SEGMENT_V1\n");
+    for document in &documents {
+        text.push_str(&crate::encode_search_document_line(document));
+    }
+    let segment = descriptor(&documents);
+    let encoded = crate::encode_search_snapshot_text(&text).unwrap();
+    let ids = BTreeSet::from([documents[0].id.clone()]);
+    let grant = NonZeroUsize::new(16 << 20).unwrap();
+    let ledger = QueryMemoryLedger::new(grant);
+    let account = ledger.account(QueryMemoryClass::ExternalRead, "hydration query", grant);
+    let task = RuntimeTaskContext::default();
+    let query = QueryContext {
+        memory: &account,
+        task: &task,
+        execution: None,
+        io_scope: None,
+    };
+    let run = |max_uncompressed: u64, max_header: usize, checksum: u64| {
+        read_validated_with_account(
+            Cursor::new(&encoded),
+            encoded.len() as u64,
+            checksum,
+            max_uncompressed,
+            Some(DecodeAdmission {
+                memory: &account,
+                task: &task,
+                max_header_bytes: max_header,
+            }),
+            |text| {
+                select_records(
+                    text,
+                    Bounds::of(&segment),
+                    &ids,
+                    HydrationBudget {
+                        limit: 16384,
+                        used: 0,
+                    },
+                    16384,
+                    query,
+                    true,
+                )
+            },
+        )
+        .map(drop)
+    };
+    let good = checksum_bytes(&encoded);
+    run(text.len() as u64, 4096, good).unwrap();
+    for (label, error) in [
+        ("uncompressed limit", run(1, 4096, good).unwrap_err()),
+        ("header limit", run(text.len() as u64, 1, good).unwrap_err()),
+    ] {
+        assert_eq!(error.code(), "storage", "{label}: {error:?}");
+        assert!(!error.is_retryable(), "{label}: {error:?}");
+    }
+    let damage = run(text.len() as u64, 4096, good ^ 1).unwrap_err();
+    assert_eq!(damage.code(), "search_projection_integrity", "{damage:?}");
 }

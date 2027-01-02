@@ -112,8 +112,37 @@ fn controlled_materialized_view_recovery_matches_wal_and_releases_admission() {
             table: "documents".into(),
             keys: vec![RelationalKey(vec![RelationalValue::Text("id-2".into())])],
         },
+        RelationalWrite::DropIndex {
+            table: "stats".into(),
+            index: "stats_payload".into(),
+        },
         RelationalWrite::DropMaterializedView {
             table: "stats".into(),
+        },
+        RelationalWrite::AddColumn {
+            table: "documents".into(),
+            column: RelationalColumnSchema {
+                name: "extra".into(),
+                scalar_type: RelationalScalarType::Text,
+                nullable: true,
+                default: None,
+            },
+        },
+        RelationalWrite::RenameColumn {
+            table: "documents".into(),
+            old_name: "extra".into(),
+            new_name: "note".into(),
+        },
+        RelationalWrite::DropColumn {
+            table: "documents".into(),
+            column: "note".into(),
+        },
+        RelationalWrite::RenameTable {
+            table: "documents".into(),
+            new_name: "docs_v2".into(),
+        },
+        RelationalWrite::DropTable {
+            table: "docs_v2".into(),
         },
     ] {
         let transaction = RelationalTransaction {
@@ -350,6 +379,26 @@ fn owned_relational_wal_decode_preserves_all_write_variants_and_access_captures(
                 default: None,
             },
         },
+        RelationalWrite::DropIndex {
+            table: "messages".into(),
+            index: "by_id".into(),
+        },
+        RelationalWrite::RenameColumn {
+            table: "messages".into(),
+            old_name: "extra".into(),
+            new_name: "note".into(),
+        },
+        RelationalWrite::DropColumn {
+            table: "messages".into(),
+            column: "note".into(),
+        },
+        RelationalWrite::RenameTable {
+            table: "messages".into(),
+            new_name: "messages_v2".into(),
+        },
+        RelationalWrite::DropTable {
+            table: "messages_v2".into(),
+        },
     ]);
     let access = RelationalReplayAccessSet::from_decoded_entries(vec![RelationalReplayAccess {
         table: "messages".into(),
@@ -537,10 +586,16 @@ fn controlled_metadata_clone_denies_wide_names_and_keeps_shared_count_ownership(
             assert!(!cloned
                 .detached_row_counts
                 .shares_storage_with(&source.detached_row_counts));
+            // `segments` shares immutable `Arc<str>` keys, so only `schemas` and
+            // `detached_row_counts` reserve copies of the wide table name.
+            assert!(Arc::ptr_eq(
+                cloned.segments.get_key_value(name.as_str()).unwrap().0,
+                source.segments.get_key_value(name.as_str()).unwrap().0
+            ));
             assert!(
                 matches!(work.task_context().reserve_working_memory(ceiling),
                 Err(hawdb_core::RuntimeMemoryError::ReservationExceeded { available_bytes, .. })
-                if available_bytes <= ceiling - 3 * 128 * 1024)
+                if available_bytes <= ceiling - 2 * 128 * 1024)
             );
             let retained = cloned.detached_row_counts.clone();
             drop(cloned);
@@ -2936,6 +2991,7 @@ fn controlled_index_page_split_and_incremental_removal_match_ordinary() {
             RelationalKey(vec![RelationalValue::BigInt(id)]),
         );
     }
+    source.materialize_checkpoint_pages();
     let mut ordinary = source.clone();
     let mut controlled = source.clone();
     let context = CheckpointDecodeContext {
@@ -2991,6 +3047,7 @@ fn controlled_index_page_cancellation_keeps_original_directory_and_retries() {
     let mut source = RelationalIndexPages::default();
     let original = RelationalKey(vec![RelationalValue::BigInt(0)]);
     source.insert_posting(original.clone(), original.clone());
+    source.materialize_checkpoint_pages();
     let mut target = source.clone();
     let probe = Arc::new(CheckpointWorkProbe::default());
     probe
@@ -3038,6 +3095,7 @@ fn controlled_index_page_wide_copy_refusal_preserves_unmodified_postings() {
     let added = RelationalKey(vec![RelationalValue::BigInt(1)]);
     let mut source = RelationalIndexPages::default();
     source.insert_posting(wide.clone(), existing.clone());
+    source.materialize_checkpoint_pages();
     for (ceiling, succeeds) in [(16 * 1024, false), (16 * 1024 * 1024, true)] {
         let governor = RuntimeGovernor::detect(
             RuntimeGovernorConfig {
@@ -3087,6 +3145,90 @@ fn controlled_index_page_wide_copy_refusal_preserves_unmodified_postings() {
         drop(permit);
         assert_eq!(governor.snapshot().admitted_memory_bytes, 0);
     }
+}
+
+#[test]
+fn index_and_posting_pages_share_arc_keys_and_prefix_scan_does_not_allocate() {
+    assert_eq!(
+        std::mem::size_of::<Arc<RelationalKey>>(),
+        std::mem::size_of::<usize>()
+    );
+
+    let mut postings = RelationalKeySetPages::default();
+    for id in 0..256 {
+        postings.insert(RelationalKey(vec![RelationalValue::BigInt(id)]));
+    }
+    let posting_snapshot = postings.clone();
+    let dup = RelationalKey(vec![RelationalValue::BigInt(10)]);
+    assert!(!postings.insert(dup));
+    assert!(postings.pages.shares_storage_with(&posting_snapshot.pages));
+
+    // CoW insert across a 256 -> 257 split must share Arc<RelationalKey> for existing entries.
+    assert!(postings.insert(RelationalKey(vec![RelationalValue::BigInt(256)])));
+    let original_ptrs: Vec<_> = posting_snapshot
+        .pages
+        .iter()
+        .flat_map(|page| page.iter().map(Arc::as_ptr))
+        .collect();
+    let updated_ptrs: Vec<_> = postings
+        .pages
+        .iter()
+        .flat_map(|page| page.iter().map(Arc::as_ptr))
+        .take(256)
+        .collect();
+    assert_eq!(postings.page_count(), 2);
+    assert_eq!(original_ptrs, updated_ptrs);
+
+    // Same invariant on RelationalIndexPages for both index keys and posting keys.
+    let mut index = RelationalIndexPages::default();
+    for cid in 0..64 {
+        let index_key = RelationalKey(vec![
+            RelationalValue::BigInt(cid),
+            RelationalValue::BigInt(cid * 10),
+        ]);
+        let pk = RelationalKey(vec![RelationalValue::BigInt(cid)]);
+        assert!(index.insert_posting(index_key, pk));
+    }
+    let index_snapshot = index.clone();
+    let existing_index_key = RelationalKey(vec![
+        RelationalValue::BigInt(5),
+        RelationalValue::BigInt(50),
+    ]);
+    let existing_pk = RelationalKey(vec![RelationalValue::BigInt(5)]);
+    assert!(!index.insert_posting(existing_index_key.clone(), existing_pk));
+    assert!(index.pages.shares_storage_with(&index_snapshot.pages));
+
+    let extra_pk = RelationalKey(vec![RelationalValue::BigInt(999)]);
+    assert!(index.insert_posting(existing_index_key, extra_pk));
+    let snapshot_key_ptrs: Vec<_> = index_snapshot
+        .pages
+        .iter()
+        .flat_map(|page| page.keys().map(Arc::as_ptr))
+        .collect();
+    let updated_key_ptrs: Vec<_> = index
+        .pages
+        .iter()
+        .flat_map(|page| page.keys().map(Arc::as_ptr))
+        .collect();
+    assert_eq!(snapshot_key_ptrs, updated_key_ptrs);
+
+    // Prefix lookups must not clone the prefix key.
+    let prefix = RelationalKey(vec![RelationalValue::BigInt(5)]);
+    let mut visited_sets = 0usize;
+    let mut visited_entries = 0usize;
+    let observer = crate::test_allocator::AllocationObservation::start_all();
+    index.visit_prefix(&prefix, |_| {
+        visited_sets += 1;
+        true
+    });
+    index.visit_prefix_entries(&prefix, |_, _| {
+        visited_entries += 1;
+        true
+    });
+    let allocs = observer.finish_bytes();
+    assert_eq!(visited_sets, 1);
+    assert_eq!(visited_entries, 2);
+    assert_eq!(allocs, 0);
 }
 
 #[test]
@@ -3999,15 +4141,11 @@ fn controlled_materialized_schema_recovery_matches_all_capture_combinations_and_
                 let actual_postings = &actual.segments["content_anchors"].indexes[name];
                 assert_eq!(
                     actual_postings
-                        .pages
-                        .iter()
-                        .flat_map(|page| page.iter())
+                        .iter_entries()
                         .map(|(key, set)| (key, set.iter().collect::<Vec<_>>()))
                         .collect::<Vec<_>>(),
                     postings
-                        .pages
-                        .iter()
-                        .flat_map(|page| page.iter())
+                        .iter_entries()
                         .map(|(key, set)| (key, set.iter().collect::<Vec<_>>()))
                         .collect::<Vec<_>>()
                 );
@@ -4267,5 +4405,384 @@ fn controlled_conflict_probe_admits_selected_unique_definition_before_wide_copy(
         drop(work);
         drop(permit);
         assert_eq!(governor.snapshot().admitted_memory_bytes, 0);
+    }
+}
+
+#[test]
+fn relational_state_clone_shares_metadata_maps_and_ref_staging_matches_owned() {
+    let base = RelationalState::default()
+        .stage_transaction(
+            RelationalTransaction {
+                writes: vec![RelationalWrite::CreateTable(RelationalTableSchema {
+                    name: "docs".into(),
+                    columns: vec![
+                        RelationalColumnSchema {
+                            name: "id".into(),
+                            scalar_type: RelationalScalarType::BigInt,
+                            nullable: false,
+                            default: None,
+                        },
+                        RelationalColumnSchema {
+                            name: "body".into(),
+                            scalar_type: RelationalScalarType::Text,
+                            nullable: false,
+                            default: None,
+                        },
+                    ],
+                    primary_key: vec!["id".into()],
+                    unique_constraints: Vec::new(),
+                    indexes: Vec::new(),
+                    foreign_keys: Vec::new(),
+                    materialized_view: None,
+                })],
+            },
+            RelationalMutationLimits::default(),
+            RelationalOverflowConfig::default(),
+        )
+        .unwrap();
+
+    // Cloning RelationalState shares both schemas and segments CowSegments with 0 allocations.
+    let observer = crate::test_allocator::AllocationObservation::start_all();
+    let cloned = base.clone();
+    let bytes = observer.finish_bytes();
+    assert_eq!(bytes, 0, "RelationalState::clone should not allocate");
+    assert_eq!(base.schemas.len(), cloned.schemas.len());
+    assert_eq!(base.segments.len(), cloned.segments.len());
+
+    // Borrowed staging matches owned staging across Insert, UpdateWhere, DeleteWhere, DeleteByPrimaryKey.
+    let tx = RelationalTransaction {
+        writes: vec![
+            RelationalWrite::Insert {
+                table: "docs".into(),
+                rows: vec![
+                    RelationalRow::new(vec![
+                        RelationalValue::BigInt(1),
+                        RelationalValue::Text("a".into()),
+                    ]),
+                    RelationalRow::new(vec![
+                        RelationalValue::BigInt(2),
+                        RelationalValue::Text("b".into()),
+                    ]),
+                ],
+                mode: RelationalInsertMode::Error,
+            },
+            RelationalWrite::UpdateWhere {
+                table: "docs".into(),
+                assignments: vec![RelationalUpdateAssignment {
+                    column: "body".into(),
+                    value: RelationalUpdateValue::Value(RelationalValue::Text("b2".into())),
+                }],
+                predicate: RelationalPredicate::Compare {
+                    column: "id".into(),
+                    op: RelationalComparisonOp::Eq,
+                    value: RelationalValue::BigInt(2),
+                },
+            },
+            RelationalWrite::DeleteByPrimaryKey {
+                table: "docs".into(),
+                keys: vec![RelationalKey(vec![RelationalValue::BigInt(1)])],
+            },
+            RelationalWrite::DeleteWhere {
+                table: "docs".into(),
+                predicate: RelationalPredicate::Compare {
+                    column: "id".into(),
+                    op: RelationalComparisonOp::Eq,
+                    value: RelationalValue::BigInt(999),
+                },
+            },
+        ],
+    };
+    let limits = RelationalMutationLimits::default();
+    let overflow = RelationalOverflowConfig::default();
+    let pk_limits = RelationalPrimaryKeyChangeCaptureLimits::default();
+    let owned = base
+        .stage_transaction_with_primary_key_changes_and_row_capture(
+            tx.clone(),
+            limits,
+            overflow,
+            None,
+            None,
+            pk_limits,
+            None,
+            true,
+        )
+        .unwrap();
+    let borrowed = base
+        .stage_transaction_with_primary_key_changes_and_row_capture_ref(
+            &tx, limits, overflow, None, None, pk_limits, None, true,
+        )
+        .unwrap();
+    assert_eq!(owned.mutation_outcomes, borrowed.mutation_outcomes);
+    assert_eq!(owned.primary_key_changes, borrowed.primary_key_changes);
+    assert_eq!(
+        owned.state.rows("docs").collect::<Vec<_>>(),
+        borrowed.state.rows("docs").collect::<Vec<_>>()
+    );
+    // Original snapshot stays isolated after mutations.
+    assert_eq!(base.row_count("docs"), 0);
+    assert_eq!(borrowed.state.row_count("docs"), 1);
+}
+
+#[test]
+fn controlled_live_pages_conversion_handles_split_empty_cancel_and_wide_refusal() {
+    use crate::background::{CheckpointDecodeContext, CheckpointWorkContext, CheckpointWorkProbe};
+    use hawdb_qos::{
+        IoConcurrencyBudget, LocalQosPolicy, LocalQosScheduler, RuntimeGovernor,
+        RuntimeGovernorConfig, RuntimeTaskContext, RuntimeWorkRequest,
+    };
+
+    // 1. Multi-bucket live_pages -> pages conversion with exact 256 -> 257 split
+    //    and empty-bucket cleanup (entering change_posting_with_work_context directly
+    //    with live_pages.is_some()).
+    let bucket_0: Vec<LiveIndexSubPage> = (0..16i64)
+        .map(|s| {
+            let entries = (0..16i64)
+                .map(|j| {
+                    let id = (s * 16 + j) * 2;
+                    let key = RelationalKey(vec![RelationalValue::BigInt(id)]);
+                    let mut postings = RelationalKeySetPages::default();
+                    postings.insert(key.clone());
+                    (Arc::new(key), postings)
+                })
+                .collect::<Vec<_>>();
+            LiveIndexSubPage::from(entries)
+        })
+        .collect();
+    let bucket_1 = vec![LiveIndexSubPage::from(
+        (1000..1004i64)
+            .map(|id| {
+                let key = RelationalKey(vec![RelationalValue::BigInt(id)]);
+                let mut postings = RelationalKeySetPages::default();
+                postings.insert(key.clone());
+                (Arc::new(key), postings)
+            })
+            .collect::<Vec<_>>(),
+    )];
+    let live_source = RelationalIndexPages {
+        deferred: None,
+        pages: RelationalIndexDirectory::default(),
+        live_pages: Some(LiveIndexDirectory::from(vec![
+            LiveIndexBucket::from(bucket_0),
+            LiveIndexBucket::from(bucket_1),
+        ])),
+    };
+    assert!(live_source.live_pages.is_some());
+    let mut controlled = live_source.clone();
+    let mut ordinary = live_source.clone();
+    let context = CheckpointDecodeContext {
+        work: Default::default(),
+        memory: Default::default(),
+    };
+    // Key 255 falls inside bucket 0 (256 even keys 0..=510) -> triggers 256 -> 257 split while preserving bucket 1.
+    let split_key = RelationalKey(vec![RelationalValue::BigInt(255)]);
+    assert!(controlled
+        .insert_posting_with_allocations(split_key.clone(), split_key.clone(), Some(&context))
+        .unwrap());
+    assert!(ordinary.insert_posting(split_key.clone(), split_key.clone()));
+    assert!(controlled.live_pages.is_none());
+    assert!(live_source.live_pages.is_some());
+    assert_eq!(controlled.pages.len(), 3);
+    assert!(controlled
+        .pages
+        .iter()
+        .all(|page| page.len() <= RELATIONAL_INDEX_PAGE_MAX_KEYS));
+    assert_eq!(controlled.pages.iter().map(|p| p.len()).sum::<usize>(), 261);
+    for id in (0..256i64)
+        .map(|i| i * 2)
+        .chain(std::iter::once(255))
+        .chain(1000..1004i64)
+    {
+        let key = RelationalKey(vec![RelationalValue::BigInt(id)]);
+        assert_eq!(
+            controlled
+                .get(&key)
+                .map(|set| set.iter().collect::<Vec<_>>()),
+            ordinary.get(&key).map(|set| set.iter().collect::<Vec<_>>())
+        );
+    }
+
+    // Empty-bucket removal directly from live_pages clears the directory cleanly.
+    let mut single_live = RelationalIndexPages::default();
+    let solo = RelationalKey(vec![RelationalValue::BigInt(7)]);
+    single_live.insert_posting(solo.clone(), solo.clone());
+    assert!(single_live.live_pages.is_some());
+    single_live
+        .remove_posting_with_allocations(&solo, &solo, Some(&context))
+        .unwrap();
+    assert!(single_live.live_pages.is_none());
+    assert!(single_live.pages.is_empty());
+    assert!(single_live.get(&solo).is_none());
+
+    // 2. Cancellation during live_pages -> pages conversion preserves the shared
+    //    live_pages snapshot intact and allows a clean retry.
+    let mut cancel_source = RelationalIndexPages::default();
+    for id in 0..4i64 {
+        let key = RelationalKey(vec![RelationalValue::BigInt(id)]);
+        cancel_source.insert_posting(key.clone(), key);
+    }
+    assert!(cancel_source.live_pages.is_some());
+    let mut cancel_target = cancel_source.clone();
+    let probe = Arc::new(CheckpointWorkProbe::default());
+    probe
+        .cancel_after
+        .store(2, std::sync::atomic::Ordering::SeqCst);
+    let scheduler = LocalQosScheduler::new(LocalQosPolicy {
+        max_background_operations: Some(1),
+        max_total_background_operations: Some(1),
+        ..Default::default()
+    });
+    let cancel_ctx = CheckpointDecodeContext {
+        work: probe.context(scheduler.clone()),
+        memory: Default::default(),
+    };
+    let added = RelationalKey(vec![RelationalValue::BigInt(99)]);
+    assert!(matches!(
+        cancel_target.insert_posting_with_allocations(
+            added.clone(),
+            added.clone(),
+            Some(&cancel_ctx)
+        ),
+        Err(RelationalError::Stopped(
+            hawdb_core::RuntimeCancellationReason::Cancelled
+        ))
+    ));
+    probe.assert_released(&scheduler);
+    assert!(cancel_target.live_pages.is_some());
+    assert!(cancel_target
+        .live_pages
+        .as_ref()
+        .unwrap()
+        .shares_storage_with(cancel_source.live_pages.as_ref().unwrap()));
+    assert!(cancel_target.get(&added).is_none());
+    assert!(cancel_target
+        .insert_posting_with_allocations(added.clone(), added.clone(), Some(&context))
+        .unwrap());
+    assert!(cancel_target.live_pages.is_none());
+    assert!(cancel_target.get(&added).is_some());
+    assert!(cancel_source.get(&added).is_none());
+
+    // 3. Wide-key admission refusal directly from live_pages performs zero wide copies,
+    //    leaves live_pages unmodified, and releases all working-memory reservations.
+    let wide = RelationalKey(vec![RelationalValue::Text("k".repeat(128 * 1024))]);
+    let existing = RelationalKey(vec![RelationalValue::BigInt(0)]);
+    let next_pk = RelationalKey(vec![RelationalValue::BigInt(1)]);
+    let mut wide_source = RelationalIndexPages::default();
+    wide_source.insert_posting(wide.clone(), existing);
+    assert!(wide_source.live_pages.is_some());
+    for (ceiling, succeeds) in [(16 * 1024, false), (16 * 1024 * 1024, true)] {
+        let governor = RuntimeGovernor::detect(
+            RuntimeGovernorConfig {
+                memory_budget_bytes: Some(ceiling),
+                ..RuntimeGovernorConfig::shared_host()
+            },
+            IoConcurrencyBudget::new(2, 1),
+        );
+        governor.pin_resources();
+        let permit = governor
+            .try_admit(RuntimeWorkRequest::background_maintenance(ceiling))
+            .unwrap();
+        let work =
+            CheckpointWorkContext::new(permit.bind_task_context(RuntimeTaskContext::default()));
+        let wide_ctx = CheckpointDecodeContext {
+            work: work.clone(),
+            memory: Default::default(),
+        };
+        let mut target = wide_source.clone();
+        let wide_arg = wide.clone();
+        let next_pk_arg = next_pk.clone();
+        let observer = crate::test_allocator::AllocationObservation::start();
+        let result = target.insert_posting_with_allocations(wide_arg, next_pk_arg, Some(&wide_ctx));
+        let copies = observer.finish();
+        if succeeds {
+            assert!(result.unwrap());
+            assert!(target.live_pages.is_none());
+            assert_eq!(target.get(&wide).unwrap().len, 2);
+            assert_eq!(wide_source.get(&wide).unwrap().len, 1);
+            let snapshot = target.clone();
+            drop(target);
+            drop(wide_ctx);
+            assert!(matches!(
+                work.task_context().reserve_working_memory(ceiling),
+                Err(hawdb_core::RuntimeMemoryError::ReservationExceeded {
+                    available_bytes,
+                    ..
+                }) if available_bytes < ceiling - 128 * 1024
+            ));
+            drop(snapshot);
+        } else {
+            assert!(matches!(result, Err(RelationalError::Admission(_))));
+            assert_eq!(copies, 0);
+            assert!(target.live_pages.is_some());
+            assert!(target
+                .live_pages
+                .as_ref()
+                .unwrap()
+                .shares_storage_with(wide_source.live_pages.as_ref().unwrap()));
+            assert_eq!(target.get(&wide).unwrap().len, 1);
+            drop(target);
+            drop(wide_ctx);
+        }
+        assert!(matches!(
+            work.task_context().reserve_working_memory(ceiling),
+            Err(hawdb_core::RuntimeMemoryError::ReservationExceeded {
+                available_bytes,
+                ..
+            }) if available_bytes == ceiling
+        ));
+        drop(work);
+        drop(permit);
+        assert_eq!(governor.snapshot().admitted_memory_bytes, 0);
+    }
+}
+
+#[test]
+fn reopened_secondary_postings_share_resident_primary_keys() {
+    let mut create = create_upsert_table();
+    let RelationalWrite::CreateTable(schema) = &mut create.writes[0] else {
+        panic!("fixture schema");
+    };
+    schema.indexes.push(RelationalIndexSchema {
+        name: "by_payload".into(),
+        columns: vec!["payload".into()],
+        included_columns: Vec::new(),
+        unique: false,
+        predicate: None,
+    });
+    // Exercise both singleton unique entries and a multi-page posting list.
+    let count = RELATIONAL_POSTING_PAGE_MAX_KEYS + 1;
+    let limits = RelationalMutationLimits::default();
+    let overflow = RelationalOverflowConfig::default();
+    let state = RelationalState::default()
+        .stage_transaction(create, limits, overflow)
+        .unwrap()
+        .stage_transaction(
+            RelationalTransaction {
+                writes: vec![RelationalWrite::Insert {
+                    table: "documents".into(),
+                    rows: (0..count)
+                        .map(|id| upsert_row(&format!("doc-{id}"), &format!("owner-{id}"), "same"))
+                        .collect(),
+                    mode: RelationalInsertMode::Error,
+                }],
+            },
+            limits,
+            overflow,
+        )
+        .unwrap();
+    let bytes = encode_relational_checkpoint(1, &state).unwrap();
+    let recovered =
+        decode_relational_checkpoint(&bytes, RelationalDecodeLimits::checkpoint()).unwrap();
+    let segment = &recovered.state.segments["documents"];
+    assert_eq!(segment.indexes.len(), 2);
+    for index in segment.indexes.values() {
+        let mut seen = 0;
+        for (_, postings) in index.iter_entries() {
+            for key in postings.iter() {
+                let (resident, _) = segment.rows.get_key_value(key).unwrap();
+                assert!(std::ptr::eq(resident, key));
+                seen += 1;
+            }
+        }
+        assert_eq!(seen, count);
     }
 }

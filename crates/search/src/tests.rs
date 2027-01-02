@@ -51,6 +51,7 @@ use std::num::{NonZeroU64, NonZeroUsize};
 
 /// A refused QoS background admission is a typed, non-poisoning refusal
 /// (#1926), never a storage error.
+#[cfg(feature = "background-maintenance")]
 #[track_caller]
 fn assert_background_refusal(error: &HawDBError, requested: u64, available: u64, retryable: bool) {
     assert_eq!(
@@ -377,7 +378,8 @@ fn search_report_exposes_child_retriever_summary() {
     assert_eq!(vector.descriptor_pruned_count, 0);
     assert_eq!(vector.scalar_filtered_count, 0);
     assert_eq!(vector.reranked_candidate_count, 2);
-    assert_eq!(vector.raw_vector_bytes_read, 40);
+    // Resident DiskANN scores each graph candidate once without double-scoring in rerank_raw (#2209).
+    assert_eq!(vector.raw_vector_bytes_read, 24);
     assert_eq!(vector.index_covered_document_count, 3);
     assert_eq!(vector.index_candidate_document_count, 3);
     assert!(vector.index_coverage_complete);
@@ -1618,6 +1620,10 @@ fn search_fallback_reason_codes_have_stable_string_encodings() {
             "diskann_cache_budget_exceeded",
         ),
         (
+            SearchFallbackReasonCode::DiskAnnGraphUnavailable,
+            "diskann_graph_unavailable",
+        ),
+        (
             SearchFallbackReasonCode::QueryEmbeddingMissing,
             "query_embedding_missing",
         ),
@@ -1949,6 +1955,383 @@ fn tokenizer_normalizes_common_english_suffixes() {
     assert_eq!(thread_hits[0].id, "memory");
     assert_eq!(archive_hits[0].id, "memory");
     assert_eq!(chunk_hits[0].id, "memory");
+}
+
+#[test]
+#[cfg(feature = "full-text-search")]
+fn text_search_folds_diacritics_and_nfd_marks() {
+    let mut legacy = SearchIndex::in_memory();
+    legacy
+        .upsert(SearchDocument {
+            id: "nfc".to_string(),
+            title: "Vertrag verlängern".to_string(),
+            content: "Berliner Straße".to_string(),
+            embedding: None,
+            metadata: BTreeMap::new(),
+        })
+        .unwrap();
+    assert!(legacy
+        .search("verlangern", None, SearchMode::Text, 10)
+        .unwrap()
+        .is_empty());
+
+    let mut index = SearchIndex::in_memory()
+        .with_analyzer_lexicon(SearchAnalyzerLexicon::default().with_unicode_folding(true));
+    index
+        .upsert(SearchDocument {
+            id: "nfc".to_string(),
+            title: "Vertrag verlängern".to_string(),
+            content: "Berliner Straße".to_string(),
+            embedding: None,
+            metadata: BTreeMap::new(),
+        })
+        .unwrap();
+    index
+        .upsert(SearchDocument {
+            id: "nfd".to_string(),
+            title: "Frist verla\u{0308}ngern".to_string(),
+            content: "Hauptstrasse".to_string(),
+            embedding: None,
+            metadata: BTreeMap::new(),
+        })
+        .unwrap();
+    index
+        .upsert(SearchDocument {
+            id: "plain".to_string(),
+            title: "Vertrag verlangern".to_string(),
+            content: "Nebenstrasse".to_string(),
+            embedding: None,
+            metadata: BTreeMap::new(),
+        })
+        .unwrap();
+
+    let folded_hits = index
+        .search("verlangern", None, SearchMode::Text, 10)
+        .unwrap();
+    let mut folded_ids = folded_hits
+        .iter()
+        .map(|hit| hit.id.as_str())
+        .collect::<Vec<_>>();
+    folded_ids.sort();
+    assert_eq!(folded_ids, vec!["nfc", "nfd", "plain"]);
+
+    let strasse_hits = index.search("strasse", None, SearchMode::Text, 10).unwrap();
+    assert!(
+        strasse_hits.iter().any(|hit| hit.id == "nfc"),
+        "{strasse_hits:?}"
+    );
+
+    let exact_hits = index
+        .search("verlängern", None, SearchMode::Text, 10)
+        .unwrap();
+    let nfc_score = exact_hits
+        .iter()
+        .find(|hit| hit.id == "nfc")
+        .unwrap()
+        .text_score;
+    let plain_score = exact_hits
+        .iter()
+        .find(|hit| hit.id == "plain")
+        .unwrap()
+        .text_score;
+    assert!(
+        nfc_score > plain_score,
+        "exact match ({nfc_score}) should rank above folded-only ({plain_score})"
+    );
+}
+
+#[test]
+#[cfg(feature = "full-text-search")]
+fn skip_policy_keeps_folded_term_within_max_term_bytes() {
+    let policy = SearchLexicalTermPolicy::new(std::num::NonZeroU64::new(8).unwrap())
+        .unwrap()
+        .with_oversized_term_policy(SearchLexicalOversizedTermPolicy::Skip);
+    let mut index = SearchIndex::in_memory()
+        .with_analyzer_lexicon(SearchAnalyzerLexicon::empty().with_unicode_folding(true))
+        .with_lexical_term_policy(policy)
+        .unwrap();
+    index
+        .upsert(SearchDocument {
+            id: "folded-in-budget".to_string(),
+            title: "éééééééé".to_string(),
+            content: String::new(),
+            embedding: None,
+            metadata: BTreeMap::new(),
+        })
+        .unwrap();
+    let hits = index
+        .search("eeeeeeee", None, SearchMode::Text, 10)
+        .unwrap();
+    assert_eq!(
+        hits.iter().map(|hit| hit.id.as_str()).collect::<Vec<_>>(),
+        vec!["folded-in-budget"]
+    );
+}
+
+#[test]
+#[cfg(feature = "full-text-search")]
+fn search_index_language_stemming_german_english_and_digest_stability() {
+    use crate::lexical_projection::analyzer_digest;
+
+    let legacy = SearchAnalyzerLexicon::default();
+    let fold = SearchAnalyzerLexicon::default().with_unicode_folding(true);
+    let de = SearchAnalyzerLexicon::default().with_analyzer_language(crate::SearchLanguage::German);
+    let en =
+        SearchAnalyzerLexicon::default().with_analyzer_language(crate::SearchLanguage::English);
+    // Distinct digests across Legacy, UnicodeFold, German, and English.
+    assert_ne!(analyzer_digest(&legacy), analyzer_digest(&fold));
+    assert_ne!(analyzer_digest(&fold), analyzer_digest(&de));
+    assert_ne!(analyzer_digest(&de), analyzer_digest(&en));
+    // Clearing language restores the exact v4 UnicodeFold digest.
+    assert_eq!(
+        analyzer_digest(&de.clone().without_analyzer_language()),
+        analyzer_digest(&fold)
+    );
+    // Selecting Legacy clears language and restores exact v3 Legacy digest.
+    assert_eq!(
+        analyzer_digest(
+            &de.clone()
+                .with_lexical_analyzer_mode(SearchLexicalAnalyzerMode::Legacy)
+        ),
+        analyzer_digest(&legacy)
+    );
+    // Compound splitting shifts both digest paths and is cleared by Legacy /
+    // without_analyzer_language().
+    let de_compound = de.clone().with_compound_splitting(true);
+    assert_ne!(analyzer_digest(&de), analyzer_digest(&de_compound));
+    let task = hawdb_core::RuntimeTaskContext::default();
+    assert_eq!(
+        crate::lexical_projection::analyzer_digest_with_context(&de_compound, &task).unwrap(),
+        analyzer_digest(&de_compound)
+    );
+    assert_eq!(
+        crate::lexical_projection::analyzer_digest_with_context(&de, &task).unwrap(),
+        analyzer_digest(&de)
+    );
+    let cleared_lang = de_compound.clone().without_analyzer_language();
+    assert!(!cleared_lang.compound_splitting());
+    assert_eq!(analyzer_digest(&cleared_lang), analyzer_digest(&fold));
+    let cleared_legacy = de_compound
+        .clone()
+        .with_lexical_analyzer_mode(SearchLexicalAnalyzerMode::Legacy);
+    assert!(!cleared_legacy.compound_splitting());
+    assert_eq!(analyzer_digest(&cleared_legacy), analyzer_digest(&legacy));
+
+    let mut de_index = SearchIndex::in_memory().with_analyzer_lexicon(de);
+    de_index
+        .upsert(SearchDocument {
+            id: "de1".into(),
+            title: "Rechnungen verlängern".into(),
+            content: "Berliner Straße".into(),
+            embedding: None,
+            metadata: BTreeMap::new(),
+        })
+        .unwrap();
+    for query in [
+        "Rechnung",
+        "verlangern",
+        "verlaengern",
+        "verla\u{0308}ngern",
+        "strasse",
+    ] {
+        let hits = de_index.search(query, None, SearchMode::Text, 10).unwrap();
+        assert_eq!(
+            hits.iter().map(|h| h.id.as_str()).collect::<Vec<_>>(),
+            vec!["de1"],
+            "query={query:?}"
+        );
+    }
+
+    let mut en_index = SearchIndex::in_memory().with_analyzer_lexicon(en);
+    en_index
+        .upsert(SearchDocument {
+            id: "en1".into(),
+            title: "Monthly invoices".into(),
+            content: "ﬁles attached".into(),
+            embedding: None,
+            metadata: BTreeMap::new(),
+        })
+        .unwrap();
+    for query in ["invoice", "file"] {
+        let hits = en_index.search(query, None, SearchMode::Text, 10).unwrap();
+        assert_eq!(
+            hits.iter().map(|h| h.id.as_str()).collect::<Vec<_>>(),
+            vec!["en1"],
+            "query={query:?}"
+        );
+    }
+}
+
+#[test]
+#[cfg(feature = "full-text-search")]
+fn search_index_cjk_analyzers_and_digest_stability() {
+    use crate::lexical_projection::{analyzer_digest, analyzer_digest_with_context};
+
+    let legacy = SearchAnalyzerLexicon::default();
+    let fold = SearchAnalyzerLexicon::default().with_unicode_folding(true);
+    let de = SearchAnalyzerLexicon::default().with_analyzer_language(crate::SearchLanguage::German);
+    let zh =
+        SearchAnalyzerLexicon::default().with_analyzer_language(crate::SearchLanguage::Chinese);
+    let ja =
+        SearchAnalyzerLexicon::default().with_analyzer_language(crate::SearchLanguage::Japanese);
+    let ko = SearchAnalyzerLexicon::default().with_analyzer_language(crate::SearchLanguage::Korean);
+    let digests = [
+        analyzer_digest(&legacy),
+        analyzer_digest(&fold),
+        analyzer_digest(&de),
+        analyzer_digest(&zh),
+        analyzer_digest(&ja),
+        analyzer_digest(&ko),
+    ];
+    for i in 0..digests.len() {
+        for j in (i + 1)..digests.len() {
+            assert_ne!(digests[i], digests[j], "digest collision at ({i}, {j})");
+        }
+    }
+    let task = hawdb_core::RuntimeTaskContext::default();
+    for lex in [&zh, &ja, &ko] {
+        assert_eq!(
+            analyzer_digest_with_context(lex, &task).unwrap(),
+            analyzer_digest(lex)
+        );
+        assert_eq!(
+            analyzer_digest(&lex.clone().without_analyzer_language()),
+            analyzer_digest(&fold)
+        );
+        assert_eq!(
+            analyzer_digest(
+                &lex.clone()
+                    .with_lexical_analyzer_mode(SearchLexicalAnalyzerMode::Legacy)
+            ),
+            analyzer_digest(&legacy)
+        );
+    }
+
+    for (lex, doc_title, doc_content, queries) in [
+        (
+            zh,
+            "資料庫",
+            "廣東話 講嘢",
+            vec!["资料库", "广东话", "講嘢"],
+        ),
+        (
+            ja,
+            "ｻｰﾊﾞｰ",
+            "か\u{3099}っこう 検索",
+            vec!["サーバー", "がっこう", "検索"],
+        ),
+        (
+            ko,
+            "한국어를",
+            "집에서 中가나다",
+            vec!["한국어", "집", "가나"],
+        ),
+    ] {
+        let mut index = SearchIndex::in_memory().with_analyzer_lexicon(lex);
+        index
+            .upsert(SearchDocument {
+                id: "cjk1".into(),
+                title: doc_title.into(),
+                content: doc_content.into(),
+                embedding: None,
+                metadata: BTreeMap::new(),
+            })
+            .unwrap();
+        for query in queries {
+            let hits = index.search(query, None, SearchMode::Text, 10).unwrap();
+            assert_eq!(
+                hits.iter().map(|h| h.id.as_str()).collect::<Vec<_>>(),
+                vec!["cjk1"],
+                "query={query:?}"
+            );
+        }
+    }
+}
+
+#[test]
+#[cfg(feature = "full-text-search")]
+fn search_index_indic_analyzers_and_digest_stability() {
+    use crate::lexical_projection::{analyzer_digest, analyzer_digest_with_context};
+
+    let legacy = SearchAnalyzerLexicon::default();
+    let fold = SearchAnalyzerLexicon::default().with_unicode_folding(true);
+    let zh =
+        SearchAnalyzerLexicon::default().with_analyzer_language(crate::SearchLanguage::Chinese);
+    let ml =
+        SearchAnalyzerLexicon::default().with_analyzer_language(crate::SearchLanguage::Malayalam);
+    let ta = SearchAnalyzerLexicon::default().with_analyzer_language(crate::SearchLanguage::Tamil);
+    let hi = SearchAnalyzerLexicon::default().with_analyzer_language(crate::SearchLanguage::Hindi);
+    let digests = [
+        analyzer_digest(&legacy),
+        analyzer_digest(&fold),
+        analyzer_digest(&zh),
+        analyzer_digest(&ml),
+        analyzer_digest(&ta),
+        analyzer_digest(&hi),
+    ];
+    for i in 0..digests.len() {
+        for j in (i + 1)..digests.len() {
+            assert_ne!(digests[i], digests[j], "digest collision at ({i}, {j})");
+        }
+    }
+    let task = hawdb_core::RuntimeTaskContext::default();
+    for lex in [&ml, &ta, &hi] {
+        assert_eq!(
+            analyzer_digest_with_context(lex, &task).unwrap(),
+            analyzer_digest(lex)
+        );
+        assert_eq!(
+            analyzer_digest(&lex.clone().without_analyzer_language()),
+            analyzer_digest(&fold)
+        );
+        assert_eq!(
+            analyzer_digest(
+                &lex.clone()
+                    .with_lexical_analyzer_mode(SearchLexicalAnalyzerMode::Legacy)
+            ),
+            analyzer_digest(&legacy)
+        );
+    }
+
+    for (lex, doc_title, doc_content, queries) in [
+        (
+            ml,
+            "കേരളം അവന\u{0D4D}\u{200D}",
+            "കൊച്ചി വിഷയങ്ങൾ",
+            vec!["കേരളത്തിൽ", "അവൻ", "ക\u{0D46}\u{0D3E}ച്ചി", "വിഷയം"],
+        ),
+        (
+            ta,
+            "தமிழ்நாடு ஶ்ரீ",
+            "புத்தகங்கள்",
+            vec!["தமிழ்நாட்டில்", "ஸ்ரீ", "புத்தகம்"],
+        ),
+        (
+            hi,
+            "किताबें फ़ाइल",
+            "चाँद विद्यार्थी",
+            vec!["किताब", "फाइल", "चांद", "विद्यार्थियों"],
+        ),
+    ] {
+        let mut index = SearchIndex::in_memory().with_analyzer_lexicon(lex);
+        index
+            .upsert(SearchDocument {
+                id: "indic1".into(),
+                title: doc_title.into(),
+                content: doc_content.into(),
+                embedding: None,
+                metadata: BTreeMap::new(),
+            })
+            .unwrap();
+        for query in queries {
+            let hits = index.search(query, None, SearchMode::Text, 10).unwrap();
+            assert_eq!(
+                hits.iter().map(|h| h.id.as_str()).collect::<Vec<_>>(),
+                vec!["indic1"],
+                "query={query:?}"
+            );
+        }
+    }
 }
 
 #[test]
@@ -2867,6 +3250,208 @@ fn in_memory_checkpoint_reports_no_projection_writes() {
     assert_eq!(report.projection_generation, 0);
     assert_eq!(report.projection_bytes_written, 0);
     assert!(!report.snapshot_streamed);
+}
+
+#[test]
+fn apply_projection_delta_rejects_regressing_source_epoch_without_mutating_state() {
+    let path = unique_test_dir("delta_epoch_monotonic");
+    let mut index = SearchIndex::open(&path).unwrap();
+    let doc = |id: &str, body: &str| SearchProjectionRow {
+        kind: SearchProjectionKind::Memory,
+        external_id: id.into(),
+        title: "title".into(),
+        body: body.into(),
+        embedding: None,
+        source_id: None,
+        metadata: BTreeMap::new(),
+    };
+    index
+        .apply_projection_delta(SearchProjectionDelta {
+            upserts: vec![doc("a", "initial")],
+            source_graph_commit_epoch: Some(5),
+            ..Default::default()
+        })
+        .unwrap();
+    index.checkpoint_with_report().unwrap();
+    assert_eq!(
+        index
+            .projection_freshness()
+            .durable_source_graph_commit_epoch,
+        Some(5)
+    );
+
+    // Regressing Some(4) < Some(5) fails closed as a typed, non-retryable error
+    // without touching any document or epoch.
+    let err = index
+        .apply_projection_delta(SearchProjectionDelta {
+            upserts: vec![doc("b", "must not apply")],
+            deletes: vec!["memory:a".into()],
+            source_graph_commit_epoch: Some(4),
+            ..Default::default()
+        })
+        .unwrap_err();
+    assert!(
+        matches!(err, HawDBError::Semantic(ref msg) if msg.contains("4") && msg.contains("5")),
+        "{err:?}"
+    );
+    assert!(!err.is_retryable_transaction_conflict());
+    assert!(index.document("memory:a").is_some());
+    assert!(index.document("memory:b").is_none());
+    assert_eq!(
+        index.projection_freshness().source_graph_commit_epoch,
+        Some(5)
+    );
+
+    // A subsequent checkpoint preserves the durable epoch.
+    index.checkpoint_with_report().unwrap();
+    assert_eq!(
+        index
+            .projection_freshness()
+            .durable_source_graph_commit_epoch,
+        Some(5)
+    );
+
+    // Equal epoch Some(5) is accepted idempotently.
+    index
+        .apply_projection_delta(SearchProjectionDelta {
+            upserts: vec![doc("c", "same epoch")],
+            source_graph_commit_epoch: Some(5),
+            ..Default::default()
+        })
+        .unwrap();
+    assert!(index.document("memory:c").is_some());
+    assert_eq!(
+        index.projection_freshness().source_graph_commit_epoch,
+        Some(5)
+    );
+
+    // None leaves the existing epoch unchanged.
+    index
+        .apply_projection_delta(SearchProjectionDelta {
+            upserts: vec![doc("d", "no epoch")],
+            source_graph_commit_epoch: None,
+            ..Default::default()
+        })
+        .unwrap();
+    assert!(index.document("memory:d").is_some());
+    assert_eq!(
+        index.projection_freshness().source_graph_commit_epoch,
+        Some(5)
+    );
+
+    // Strictly greater epoch advances cleanly.
+    index
+        .apply_projection_delta(SearchProjectionDelta {
+            upserts: vec![doc("e", "newer epoch")],
+            source_graph_commit_epoch: Some(6),
+            ..Default::default()
+        })
+        .unwrap();
+    assert_eq!(
+        index.projection_freshness().source_graph_commit_epoch,
+        Some(6)
+    );
+    drop(index);
+    std::fs::remove_dir_all(path).unwrap();
+}
+
+#[test]
+fn apply_projection_delta_and_checkpoint_refuses_busy_lease_without_mutating_state() {
+    let path = unique_test_dir("resident_delta_busy_lease");
+    let mut index = SearchIndex::open(&path).unwrap();
+    let initial = SearchProjectionRow {
+        kind: SearchProjectionKind::Memory,
+        external_id: "doc-a".into(),
+        title: "alpha".into(),
+        body: "original resident document".into(),
+        embedding: None,
+        source_id: None,
+        metadata: BTreeMap::new(),
+    };
+    index
+        .apply_projection_delta_and_checkpoint(SearchProjectionDelta {
+            upserts: vec![initial],
+            source_graph_commit_epoch: Some(1),
+            ..Default::default()
+        })
+        .unwrap();
+
+    let before_selector = std::fs::read(path.join(out_of_core::OUT_OF_CORE_MANIFEST_FILE)).unwrap();
+    let before_freshness = index.projection_freshness();
+    assert_eq!(before_freshness.source_graph_commit_epoch, Some(1));
+    assert_eq!(before_freshness.durable_source_graph_commit_epoch, Some(1));
+
+    let blocked_delta = || SearchProjectionDelta {
+        upserts: vec![SearchProjectionRow {
+            kind: SearchProjectionKind::Memory,
+            external_id: "doc-b".into(),
+            title: "beta".into(),
+            body: "replacement document".into(),
+            embedding: None,
+            source_id: None,
+            metadata: BTreeMap::new(),
+        }],
+        deletes: vec!["memory:doc-a".into()],
+        source_graph_commit_epoch: Some(2),
+        ..Default::default()
+    };
+
+    // Hold the external publication lease so checkpointing cannot proceed.
+    let lease = out_of_core::SearchProjectionPublishLease::acquire(&path).unwrap();
+    let err = index
+        .apply_projection_delta_and_checkpoint(blocked_delta())
+        .unwrap_err();
+    assert!(matches!(err, HawDBError::ProjectionBusy), "{err:?}");
+
+    // Zero in-memory mutation, zero epoch advance, and zero on-disk head change.
+    assert!(index.document("memory:doc-a").is_some());
+    assert!(index.document("memory:doc-b").is_none());
+    #[cfg(feature = "full-text-search")]
+    {
+        let text_opts = || SearchQueryOptions {
+            limit: 10,
+            offset: 0,
+            rank_window: None,
+            fusion_weights: SearchFusionWeights::default(),
+            metadata_filters: BTreeMap::new(),
+            policy_epoch: None,
+        };
+        let hits_a = index
+            .search_with_options("original", None, SearchMode::Text, text_opts())
+            .unwrap();
+        assert_eq!(hits_a.total_hits, 1);
+        let hits_b = index
+            .search_with_options("replacement", None, SearchMode::Text, text_opts())
+            .unwrap();
+        assert_eq!(hits_b.total_hits, 0);
+    }
+    assert_eq!(index.projection_freshness(), before_freshness);
+    assert_eq!(
+        std::fs::read(path.join(out_of_core::OUT_OF_CORE_MANIFEST_FILE)).unwrap(),
+        before_selector
+    );
+
+    // Releasing the lease allows retrying the exact same delta cleanly.
+    drop(lease);
+    index
+        .apply_projection_delta_and_checkpoint(blocked_delta())
+        .unwrap();
+    assert!(index.document("memory:doc-a").is_none());
+    assert!(index.document("memory:doc-b").is_some());
+    let after_freshness = index.projection_freshness();
+    assert_eq!(after_freshness.source_graph_commit_epoch, Some(2));
+    assert_eq!(after_freshness.durable_source_graph_commit_epoch, Some(2));
+    drop(index);
+
+    let reopened = SearchIndex::open(&path).unwrap();
+    assert!(reopened.document("memory:doc-a").is_none());
+    assert!(reopened.document("memory:doc-b").is_some());
+    assert_eq!(
+        reopened.projection_freshness().source_graph_commit_epoch,
+        Some(2)
+    );
+    drop(reopened);
+    std::fs::remove_dir_all(path).unwrap();
 }
 
 #[test]
@@ -6794,6 +7379,41 @@ fn metadata_repair_marks_full_reindex_when_rows_are_missing() {
 }
 
 #[test]
+fn resident_markers_write_atomically_and_bypass_deferred_sync_scope() {
+    let path = unique_test_dir("resident_marker_durable");
+    let index = SearchIndex::open(&path).unwrap();
+    let scope = hawdb_storage::durability::DeferredSyncScope::register(&path).unwrap();
+
+    index.mark_metadata_repair_needed("repair-reason").unwrap();
+    assert_eq!(scope.pending(), (0, 0));
+    assert_eq!(
+        std::fs::read_to_string(path.join(METADATA_REPAIR_MARKER)).unwrap(),
+        "repair-reason"
+    );
+
+    index.mark_full_reindex_needed("reason-one").unwrap();
+    index.mark_full_reindex_needed("reason-two").unwrap();
+    assert_eq!(scope.pending(), (0, 0));
+    assert_eq!(
+        std::fs::read_to_string(path.join(FULL_REINDEX_MARKER)).unwrap(),
+        "reason-one\nreason-two"
+    );
+
+    // No temporary marker files should remain on disk.
+    for entry in std::fs::read_dir(&path).unwrap() {
+        let name = entry.unwrap().file_name().to_string_lossy().to_string();
+        assert!(
+            !name.contains(".tmp."),
+            "unexpected leftover marker temp file: {name}"
+        );
+    }
+
+    drop(scope);
+    drop(index);
+    std::fs::remove_dir_all(path).unwrap();
+}
+
+#[test]
 #[cfg(feature = "full-text-search")]
 fn search_index_mutations_preserve_retained_lexical_delta_snapshots() {
     let path = unique_test_dir("retained_lexical_delta");
@@ -7499,4 +8119,253 @@ fn unique_test_dir(name: &str) -> PathBuf {
         .unwrap()
         .as_nanos();
     std::env::temp_dir().join(format!("hawdb_search_{name}_{nanos}"))
+}
+
+#[cfg(feature = "full-text-search")]
+fn alpha_query_token(idx: usize) -> String {
+    const ALPHABET: [u8; 16] = *b"bcdfghjkmnpqrtvx";
+    let mut chars = [b'q'; 6];
+    let mut rem = idx;
+    for slot in chars[1..].iter_mut().rev() {
+        *slot = ALPHABET[rem & 0x0f];
+        rem >>= 4;
+    }
+    String::from_utf8(chars.to_vec()).unwrap()
+}
+
+#[cfg(feature = "full-text-search")]
+#[test]
+fn search_index_max_lexical_query_terms_works_across_checkpoint_and_scales_analyzed_limit() {
+    let path = unique_test_dir("max_query_terms_resident");
+    let target_words: Vec<String> = (0..80).map(alpha_query_token).collect();
+    let long_query = target_words.join(" ");
+    {
+        let mut index = SearchIndex::open(&path).unwrap();
+        index
+            .upsert(SearchDocument {
+                id: "memory:target".into(),
+                title: "target".into(),
+                content: target_words[..5].join(" "),
+                embedding: None,
+                metadata: BTreeMap::new(),
+            })
+            .unwrap();
+        index.checkpoint().unwrap();
+    }
+
+    // Reopened SearchIndex starts at Exact + 64, and raising max_lexical_query_terms
+    // takes effect on both the cached projection and analyzed-term bound.
+    let mut reopened = SearchIndex::open(&path).unwrap();
+    assert_eq!(reopened.max_lexical_query_terms().get(), 64);
+    assert_eq!(
+        reopened.lexical_query_term_policy(),
+        LexicalQueryTermPolicy::Exact
+    );
+    let options = SearchQueryOptions {
+        limit: 5,
+        offset: 0,
+        rank_window: None,
+        fusion_weights: SearchFusionWeights::default(),
+        metadata_filters: BTreeMap::new(),
+        policy_epoch: None,
+    };
+    let err = reopened
+        .try_search_with_options(&long_query, None, SearchMode::Text, options.clone())
+        .unwrap_err();
+    assert!(err.to_string().contains("max_query_terms"), "{err}");
+
+    reopened.set_lexical_query_term_policy(LexicalQueryTermPolicy::MostSelective);
+    let reduced_res = reopened
+        .try_search_with_options(&long_query, None, SearchMode::Text, options.clone())
+        .unwrap();
+    assert!(reduced_res.text_query_terms_reduced());
+    assert!(!reduced_res.hits.is_empty());
+    let reduced_report = candidate_evidence::search_candidate_report(
+        &candidate_evidence::SearchCandidateRequest::text(&long_query, 5),
+        CompressedVectorSearchMode::Disabled,
+        &reduced_res,
+    );
+    assert!(reduced_report.text_query_terms_reduced);
+    assert!(!reduced_report.truncated);
+    assert_eq!(
+        reduced_report.json()["text_query_terms_reduced"],
+        serde_json::json!(true)
+    );
+    assert!(reduced_report
+        .fallback_reason_codes
+        .contains(&"text_query_terms_reduced".to_string()));
+
+    // Raising cap to 1100 (> 1024 default analyzed bound) scales the analyzed
+    // limit to 1100: 530 distinct words (1059 distinct unigram+phrase analyzed
+    // terms, > 1024) succeed without reduction, while 560 words (1119 analyzed
+    // terms) still fail closed.
+    reopened.set_max_lexical_query_terms(std::num::NonZeroUsize::new(1100).unwrap());
+    let no_reduce_query: String = (0..530)
+        .map(alpha_query_token)
+        .collect::<Vec<_>>()
+        .join(" ");
+    let no_reduce_res = reopened
+        .try_search_with_options(&no_reduce_query, None, SearchMode::Text, options.clone())
+        .unwrap();
+    assert!(!no_reduce_res.text_query_terms_reduced());
+    let no_reduce_report = candidate_evidence::search_candidate_report(
+        &candidate_evidence::SearchCandidateRequest::text(&no_reduce_query, 5),
+        CompressedVectorSearchMode::Disabled,
+        &no_reduce_res,
+    );
+    assert!(!no_reduce_report.text_query_terms_reduced);
+    assert!(!no_reduce_report
+        .fallback_reason_codes
+        .contains(&"text_query_terms_reduced".to_string()));
+
+    let overflow_query: String = (0..560)
+        .map(alpha_query_token)
+        .collect::<Vec<_>>()
+        .join(" ");
+    let overflow_err = reopened
+        .try_search_with_options(&overflow_query, None, SearchMode::Text, options)
+        .unwrap_err();
+    assert!(
+        overflow_err
+            .to_string()
+            .contains("max_query_analyzed_terms"),
+        "{overflow_err}"
+    );
+
+    drop(reopened);
+    fs::remove_dir_all(path).unwrap();
+}
+
+#[test]
+fn search_summary_builders_preserve_present_absent_and_typed_synopsis() {
+    let docs: Vec<SearchDocument> = (0..32)
+        .map(|i| {
+            let mut metadata = BTreeMap::new();
+            metadata.insert("space_id".to_string(), format!("space-{}", i % 4));
+            metadata.insert("kind".to_string(), format!("kind-{}", i % 8));
+            metadata.insert(
+                "importance".to_string(),
+                format!("{:.2}", (i % 10) as f64 / 2.0),
+            );
+            metadata.insert(
+                "created_at".to_string(),
+                format!("2026-12-{:02}T00:00:00Z", (i % 28) + 1),
+            );
+            metadata.insert("source_tag".to_string(), format!("src-{}", i % 6));
+            if i % 2 == 0 {
+                metadata.insert("optional_flag".to_string(), "true".to_string());
+            }
+            SearchDocument {
+                id: format!("doc-{i:06}"),
+                title: format!("title {i}"),
+                content: String::new(),
+                embedding: None,
+                metadata,
+            }
+        })
+        .collect();
+    let doc_refs: Vec<&SearchDocument> = docs.iter().collect();
+    let fields: BTreeSet<String> = [
+        "space_id",
+        "kind",
+        "importance",
+        "created_at",
+        "source_tag",
+        "optional_flag",
+        "absent_field",
+    ]
+    .into_iter()
+    .map(str::to_string)
+    .collect();
+
+    let filter = SearchFilterSegmentSummary::from_documents(&doc_refs, &fields);
+    assert_eq!(filter.document_count, 32);
+    assert_eq!(filter.present_counts.get("space_id"), Some(&32));
+    assert_eq!(filter.present_counts.get("optional_flag"), Some(&16));
+    assert!(!filter.present_counts.contains_key("absent_field"));
+    assert!(!filter.values.contains_key("absent_field"));
+    assert!(filter.numeric_ranges.contains_key("importance"));
+    assert!(filter.timestamp_ranges.contains_key("created_at"));
+    assert_eq!(filter.values["space_id"].len(), 4);
+    assert_eq!(filter.values["kind"].len(), 8);
+
+    let entry = SearchSegmentDescriptorEntry::from_documents_with_typed_synopsis(
+        7, &doc_refs, &fields, true,
+    );
+    assert_eq!(entry.segment_id, 7);
+    assert_eq!(entry.first_document_id, "doc-000000");
+    assert_eq!(entry.last_document_id, "doc-000031");
+    assert_eq!(entry.document_count, 32);
+    assert!(entry.has_typed_synopsis);
+    assert!(entry.metadata.contains_key("absent_field"));
+    assert_eq!(entry.metadata["absent_field"].present_count, 0);
+    assert_eq!(entry.metadata["optional_flag"].present_count, 16);
+    assert!(entry.metadata["importance"].numeric_range.is_some());
+    assert!(entry.metadata["created_at"].timestamp_range.is_some());
+    assert!(!entry.typed_synopsis.contains_key("space_id"));
+    assert!(!entry.typed_synopsis.contains_key("absent_field"));
+    assert!(entry.typed_synopsis.contains_key("importance"));
+    assert!(entry.typed_synopsis.contains_key("optional_flag"));
+}
+
+#[test]
+fn metadata_filter_normalization_and_field_visitor_preserve_semantics_and_borrow() {
+    use std::borrow::Cow;
+    for raw in [
+        "",
+        "   ",
+        "b3",
+        "  b3  ",
+        "B3",
+        "  Café  ",
+        "ß",
+        "中文",
+        "a-b_1",
+    ] {
+        let cow = normalize_metadata_filter_value_cow(raw);
+        let expected = raw.trim().to_lowercase();
+        assert_eq!(cow.as_ref(), expected.as_str(), "raw={raw:?}");
+        let should_borrow = {
+            let t = raw.trim();
+            t.is_ascii() && !t.bytes().any(|b| b.is_ascii_uppercase())
+        };
+        assert_eq!(
+            matches!(cow, Cow::Borrowed(_)),
+            should_borrow,
+            "borrow mismatch raw={raw:?}"
+        );
+    }
+    assert!(matches!(
+        search_segment_summary_value_cow("kind", "memory"),
+        Cow::Borrowed("memory")
+    ));
+    assert_eq!(
+        search_segment_summary_value_cow("bucket", "  Topic-A "),
+        "topic-a"
+    );
+    assert!(matches!(
+        search_segment_summary_value_cow("bucket", "b3"),
+        Cow::Borrowed("b3")
+    ));
+
+    let doc = SearchDocument {
+        id: "d1".into(),
+        title: "t".into(),
+        content: "c".into(),
+        embedding: None,
+        metadata: BTreeMap::from([
+            ("bucket".into(), "b3".into()),
+            ("labels".into(), "  [\"Alpha\", \" \", \"Beta\"] ".into()),
+            ("metadata.tags".into(), "one, , two ,three".into()),
+        ]),
+    };
+    let collect = |field: &str| {
+        let mut out = Vec::new();
+        visit_document_field_values(&doc, field, |v| out.push(v.to_string()));
+        out
+    };
+    assert_eq!(collect("bucket"), vec!["b3"]);
+    assert_eq!(collect("labels"), vec!["Alpha", "Beta"]);
+    assert_eq!(collect("metadata.tags"), vec!["one", "two", "three"]);
+    assert!(collect("missing").is_empty());
 }

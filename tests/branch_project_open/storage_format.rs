@@ -226,15 +226,18 @@ fn unsupported_active_wal_preserves_open_readiness_and_doctor_evidence() {
             drop(database);
             assert_eq!(files(&project.0), before);
         }
-        let options = hawdb::EmbeddedStoreOpenOptions::graph_only(
-            &project.0,
-            hawdb::GraphMode::WritableCutover,
-        );
-        let Err(error) = hawdb::EmbeddedStore::open_with_options(options) else {
-            panic!("readiness accepted incompatible storage");
-        };
-        assert_refusal(error, &expected);
-        assert_eq!(files(&project.0), before);
+        #[cfg(feature = "nowledge-integration")]
+        {
+            let options = hawdb::EmbeddedStoreOpenOptions::graph_only(
+                &project.0,
+                hawdb::GraphMode::WritableCutover,
+            );
+            let Err(error) = hawdb::EmbeddedStore::open_with_options(options) else {
+                panic!("readiness accepted incompatible storage");
+            };
+            assert_refusal(error, &expected);
+            assert_eq!(files(&project.0), before);
+        }
         assert_refusal(
             DatabaseDoctor::plan_wal_tail_repair(&project.0, WalDoctorOptions::default())
                 .unwrap_err(),
@@ -445,10 +448,10 @@ fn newer_row_page_manifest_is_unsupported_format_not_corruption() {
     let path = project.0.join(
         hawdb_storage::relational::relational_row_page_manifest_generation_file(binding.generation),
     );
-    // A later release (#1901) writes `SKRPGM06`; the durable manifest binds
-    // its exact bytes, so only the row-page reader can refuse it.
+    // A later release writes `SKRPGM07` (above supported `SKRPGM06`); the
+    // durable manifest binds its exact bytes, so only the row-page reader can refuse it.
     let mut encoded = std::fs::read(&path).unwrap();
-    encoded[..8].copy_from_slice(b"SKRPGM06");
+    encoded[..8].copy_from_slice(b"SKRPGM07");
     let digest = hawdb_integrity::integrity_digest(&encoded);
     binding.manifest_artifact.encoded_crc32c = digest.crc32c.get();
     binding.manifest_artifact.encoded_sha256 = digest.sha256;
@@ -458,8 +461,8 @@ fn newer_row_page_manifest_is_unsupported_format_not_corruption() {
     let before = files(&project.0);
     let expected = StorageFormatError::UnsupportedVersion {
         format: hawdb::RELATIONAL_ROW_PAGE_FORMAT,
-        found: 6,
-        supported: 5,
+        found: 7,
+        supported: 6,
     };
     assert_refusal(
         DatabaseDoctor::plan_wal_tail_repair(&project.0, WalDoctorOptions::default()).unwrap_err(),
@@ -543,12 +546,17 @@ fn newer_wal_file_header_is_unsupported_format_without_repair() {
         assert_refusal(error, &expected);
         assert_eq!(files(&project.0), before);
     }
-    let options =
-        hawdb::EmbeddedStoreOpenOptions::graph_only(&project.0, hawdb::GraphMode::WritableCutover);
-    let Err(error) = hawdb::EmbeddedStore::open_with_options(options) else {
-        panic!("readiness accepted incompatible storage");
-    };
-    assert_refusal(error, &expected);
+    #[cfg(feature = "nowledge-integration")]
+    {
+        let options = hawdb::EmbeddedStoreOpenOptions::graph_only(
+            &project.0,
+            hawdb::GraphMode::WritableCutover,
+        );
+        let Err(error) = hawdb::EmbeddedStore::open_with_options(options) else {
+            panic!("readiness accepted incompatible storage");
+        };
+        assert_refusal(error, &expected);
+    }
     assert_refusal(
         DatabaseDoctor::plan_wal_tail_repair(&project.0, WalDoctorOptions::default()).unwrap_err(),
         &expected,

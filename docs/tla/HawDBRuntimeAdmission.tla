@@ -6,60 +6,73 @@ EXTENDS Integers, Naturals, FiniteSets
 (* stable with respect to sensed headroom, but a resource refresh may       *)
 (* change it when the sensed host or cgroup policy ceiling changes; explicit *)
 (* configuration remains an upper bound. The budget is further bounded by   *)
-(* sensed availability. A request                                            *)
-(* above current capacity terminates non-retryably before any dynamic gate. *)
-(* A request within capacity but above the uncommitted budget waits. A      *)
-(* capacity shrink does not revoke admitted work; it blocks further         *)
-(* admission, and an affected waiter terminates on its next retry.          *)
-(* Progress floor (#2003): with nothing admitted, a request within capacity *)
-(* is admitted even above the budget. The implementation further limits the *)
-(* floor to Foreground work that fits sensed availability; admitting every  *)
-(* such request here over-approximates it for the safety properties. The   *)
-(* model has no retained memory: the implementation's "no active permit"   *)
-(* is "nothing admitted" here, and retained bytes count toward capacity.    *)
-(* Incremental floor (#2070): an admitted owner charges further bytes one   *)
-(* allocation at a time (Grow). A charge within the uncommitted budget is   *)
-(* admitted; above it, only when this owner is the only admitted one and    *)
-(* the total stays within capacity. The implementation further limits this  *)
-(* to a running Foreground owner and to sensed availability.                *)
+(* sensed availability. A request above current capacity terminates         *)
+(* non-retryably before any dynamic gate. Within capacity, a request admits *)
+(* against the uncommitted budget or waits. A capacity shrink does not      *)
+(* revoke admitted work; it blocks further admission, and an affected       *)
+(* waiter terminates on its next retry.                                     *)
+(* Progress floor (#2003, #2389): when no active permit is held             *)
+(* (ActiveCount = 0), a Foreground or Background request fitting within     *)
+(* remaining capacity (AdmittedBytes + size <= capacity, including retained *)
+(* memory) is admitted even above the dynamic budget. A 0-byte active       *)
+(* permit counts toward ActiveCount and blocks the progress floor even if   *)
+(* AdmittedBytes = 0.                                                       *)
+(* Incremental floor (#2070): an admitted sole owner may grow one           *)
+(* allocation at a time up to capacity even above budget.                   *)
+(* Unadmitted resident accounting (charge_resident) adjusts retained bytes  *)
+(* directly without going through admission, and is tracked separately from *)
+(* admission steps just like Refresh.                                       *)
 (***************************************************************************)
 
-CONSTANT MaxCapacity, Waiters
+CONSTANT MaxCapacity, Waiters,
+         SkipStaticCapacityCheck, FloorWithoutIdleCheck,
+         GrowFloorWithoutSoleOwner, FloorIgnoresRetained
 
 ASSUME /\ MaxCapacity \in Nat \ {0}
        /\ Waiters # {}
+       /\ {SkipStaticCapacityCheck, FloorWithoutIdleCheck,
+           GrowFloorWithoutSoleOwner, FloorIgnoresRetained} \subseteq BOOLEAN
 
-Sizes == 1..(MaxCapacity + 1)
+Sizes == 0..(MaxCapacity + 1)
+GrowSizes == 1..MaxCapacity
 Statuses == {"idle", "waiting", "admitted", "rejected", "cancelled"}
+StepKinds == {"init", "admit", "charge_resident", "refresh", "other"}
 
 VARIABLES
     capacity,
     budget,
     requested,
-    status
+    status,
+    retained,
+    lastStep
 
-vars == <<capacity, budget, requested, status>>
+vars == <<capacity, budget, requested, status, retained, lastStep>>
 
-AdmittedBytes ==
-    LET admitted == {waiter \in Waiters: status[waiter] = "admitted"}
-    IN LET Sum[chosen \in SUBSET admitted] ==
+AdmittedWaiters == {waiter \in Waiters: status[waiter] = "admitted"}
+ActiveCount == Cardinality(AdmittedWaiters)
+
+WaiterBytes ==
+    LET Sum[chosen \in SUBSET AdmittedWaiters] ==
             IF chosen = {} THEN 0
             ELSE LET waiter == CHOOSE waiter \in chosen: TRUE
                  IN requested[waiter] + Sum[chosen \ {waiter}]
-       IN Sum[admitted]
+    IN Sum[AdmittedWaiters]
+
+AdmittedBytes == WaiterBytes + retained
 
 UncommittedBudget == budget - AdmittedBytes
 
-FloorAdmits(size) == AdmittedBytes = 0 /\ size <= capacity
+FloorAdmits(size) ==
+    /\ (ActiveCount = 0 \/ FloorWithoutIdleCheck)
+    /\ (IF FloorIgnoresRetained THEN WaiterBytes ELSE AdmittedBytes) + size <= capacity
 
 Admissible(size) == size <= UncommittedBudget \/ FloorAdmits(size)
-
-AdmittedWaiters == {waiter \in Waiters: status[waiter] = "admitted"}
 
 SoleOwner(waiter) == AdmittedWaiters = {waiter}
 
 GrowFloorAdmits(waiter, size) ==
-    SoleOwner(waiter) /\ AdmittedBytes + size <= capacity
+    /\ (SoleOwner(waiter) \/ GrowFloorWithoutSoleOwner)
+    /\ AdmittedBytes + size <= capacity
 
 GrowAdmissible(waiter, size) ==
     size <= UncommittedBudget \/ GrowFloorAdmits(waiter, size)
@@ -69,79 +82,92 @@ Init ==
     /\ budget \in 0..capacity
     /\ requested = [waiter \in Waiters |-> 0]
     /\ status = [waiter \in Waiters |-> "idle"]
+    /\ retained = 0
+    /\ lastStep = "init"
 
-(***************************************************************************)
-(* Submission runs the static capacity check first: an over-capacity       *)
-(* request is rejected terminally even if every dynamic gate is busy.      *)
-(* Within capacity, the request admits against the uncommitted budget or   *)
-(* waits.                                                                  *)
-(***************************************************************************)
 Submit(waiter, size) ==
     /\ status[waiter] = "idle"
     /\ requested' = [requested EXCEPT ![waiter] = size]
-    /\ status' =
-        [status EXCEPT ![waiter] =
-            IF size > capacity THEN "rejected"
+    /\ LET nextStatus ==
+            IF size > capacity /\ ~SkipStaticCapacityCheck THEN "rejected"
             ELSE IF Admissible(size) THEN "admitted"
-            ELSE "waiting"]
-    /\ UNCHANGED <<capacity, budget>>
+            ELSE "waiting"
+       IN /\ status' = [status EXCEPT ![waiter] = nextStatus]
+          /\ lastStep' = IF nextStatus = "admitted" THEN "admit" ELSE "other"
+    /\ UNCHANGED <<capacity, budget, retained>>
 
 Retry(waiter) ==
     /\ status[waiter] = "waiting"
     /\ IF requested[waiter] > capacity
-          THEN status' = [status EXCEPT ![waiter] = "rejected"]
+          THEN /\ status' = [status EXCEPT ![waiter] = "rejected"]
+               /\ lastStep' = "other"
           ELSE /\ Admissible(requested[waiter])
                /\ status' = [status EXCEPT ![waiter] = "admitted"]
-    /\ UNCHANGED <<capacity, budget, requested>>
+               /\ lastStep' = "admit"
+    /\ UNCHANGED <<capacity, budget, requested, retained>>
 
-(***************************************************************************)
-(* An admitted owner charges one more allocation. A refused charge leaves  *)
-(* the owner and its earlier charges unchanged (no step), so it is not      *)
-(* modelled. Release refunds the owner and all of its charges.              *)
-(***************************************************************************)
 Grow(waiter, size) ==
     /\ status[waiter] = "admitted"
     /\ requested[waiter] + size <= MaxCapacity + 1
     /\ GrowAdmissible(waiter, size)
     /\ requested' = [requested EXCEPT ![waiter] = @ + size]
-    /\ UNCHANGED <<capacity, budget, status>>
+    /\ lastStep' = "admit"
+    /\ UNCHANGED <<capacity, budget, status, retained>>
 
-(***************************************************************************)
-(* A resource refresh may move both capacity and budget, including to zero. *)
-(* Existing admissions are not revoked when the policy ceiling shrinks.     *)
-(***************************************************************************)
+ChargeRetained(delta) ==
+    /\ retained + delta <= MaxCapacity + 1
+    /\ Admissible(delta)
+    /\ retained' = retained + delta
+    /\ lastStep' = "admit"
+    /\ UNCHANGED <<capacity, budget, requested, status>>
+
+ChargeResident(delta) ==
+    /\ retained + delta <= MaxCapacity + 1
+    /\ retained' = retained + delta
+    /\ lastStep' = "charge_resident"
+    /\ UNCHANGED <<capacity, budget, requested, status>>
+
+ReleaseRetained(delta) ==
+    /\ delta <= retained
+    /\ retained' = retained - delta
+    /\ lastStep' = "other"
+    /\ UNCHANGED <<capacity, budget, requested, status>>
+
 Refresh ==
     /\ \E next_capacity \in 0..MaxCapacity:
           \E next_budget \in 0..next_capacity:
             /\ capacity' = next_capacity
             /\ budget' = next_budget
-    /\ UNCHANGED <<requested, status>>
+    /\ lastStep' = "refresh"
+    /\ UNCHANGED <<requested, status, retained>>
 
 Release(waiter) ==
     /\ status[waiter] = "admitted"
     /\ status' = [status EXCEPT ![waiter] = "idle"]
     /\ requested' = [requested EXCEPT ![waiter] = 0]
-    /\ UNCHANGED <<capacity, budget>>
+    /\ lastStep' = "other"
+    /\ UNCHANGED <<capacity, budget, retained>>
 
-(***************************************************************************)
-(* Cancellation and deadlines terminate a wait; rejected and cancelled     *)
-(* are terminal for the submitted request.                                 *)
-(***************************************************************************)
 Cancel(waiter) ==
     /\ status[waiter] = "waiting"
     /\ status' = [status EXCEPT ![waiter] = "cancelled"]
-    /\ UNCHANGED <<capacity, budget, requested>>
+    /\ lastStep' = "other"
+    /\ UNCHANGED <<capacity, budget, requested, retained>>
 
 Reset(waiter) ==
     /\ status[waiter] \in {"rejected", "cancelled"}
     /\ status' = [status EXCEPT ![waiter] = "idle"]
     /\ requested' = [requested EXCEPT ![waiter] = 0]
-    /\ UNCHANGED <<capacity, budget>>
+    /\ lastStep' = "other"
+    /\ UNCHANGED <<capacity, budget, retained>>
 
 Next ==
     \/ \E waiter \in Waiters: \E size \in Sizes: Submit(waiter, size)
     \/ \E waiter \in Waiters: Retry(waiter)
-    \/ \E waiter \in Waiters: \E size \in Sizes: Grow(waiter, size)
+    \/ \E waiter \in Waiters: \E size \in GrowSizes: Grow(waiter, size)
+    \/ \E delta \in GrowSizes: ChargeRetained(delta)
+    \/ \E delta \in GrowSizes: ChargeResident(delta)
+    \/ \E delta \in GrowSizes: ReleaseRetained(delta)
     \/ Refresh
     \/ \E waiter \in Waiters: Release(waiter)
     \/ \E waiter \in Waiters: Cancel(waiter)
@@ -152,15 +178,12 @@ TypeOK ==
     /\ budget \in 0..capacity
     /\ requested \in [Waiters -> 0..(MaxCapacity + 1)]
     /\ status \in [Waiters -> Statuses]
+    /\ retained \in 0..(MaxCapacity + 1)
+    /\ lastStep \in StepKinds
 
 BudgetNeverExceedsCapacity ==
     budget <= capacity
 
-(***************************************************************************)
-(* A statically unsatisfiable submission never enters the waiting state. A  *)
-(* later capacity shrink may temporarily leave an over-capacity waiter, but *)
-(* Retry is then enabled and can only terminate that waiter.                 *)
-(***************************************************************************)
 OverCapacityWaiterIsRejectable ==
     \A waiter \in Waiters:
         status[waiter] = "waiting" /\ requested[waiter] > capacity
@@ -176,38 +199,20 @@ TerminalRejectionRequiresCurrentOverCapacity ==
         status[waiter] # "rejected" /\ status'[waiter] = "rejected"
             => requested'[waiter] > capacity']_vars
 
-(***************************************************************************)
-(* Refresh may create overcommit by lowering capacity below active work.    *)
-(* Admission itself must never create it, and no admission may increase an  *)
-(* existing overcommit. Release is the only way for admitted bytes to fall. *)
-(***************************************************************************)
 AdmissionNeverCreatesCapacityOvercommit ==
-    [][AdmittedBytes' > AdmittedBytes
+    [][lastStep' = "admit" /\ AdmittedBytes' > AdmittedBytes
         => AdmittedBytes' <= capacity']_vars
 
 CapacityOvercommitNeverGrows ==
-    [][AdmittedBytes > capacity
+    [][lastStep' = "admit" /\ AdmittedBytes > capacity
         => AdmittedBytes' <= AdmittedBytes]_vars
 
-(***************************************************************************)
-(* Only the progress floor admits above the budget, and only when nothing  *)
-(* else is admitted, so it never stacks a second over-budget reservation.  *)
-(* The incremental floor grows only a sole admitted owner: an over-budget  *)
-(* step starts from at most one admitted owner, and an admission that adds *)
-(* a second owner never ends above the budget.                             *)
-(***************************************************************************)
 BudgetOvercommitOnlyFromIdle ==
-    [][AdmittedBytes' > AdmittedBytes /\ AdmittedBytes' > budget'
-        => Cardinality(AdmittedWaiters) <= 1
-           /\ Cardinality(AdmittedWaiters') <= 1]_vars
+    [][lastStep' = "admit" /\ AdmittedBytes' > AdmittedBytes /\ AdmittedBytes' > budget'
+        => ActiveCount <= 1 /\ ActiveCount' <= 1]_vars
 
-(***************************************************************************)
-(* With two or more admitted owners, admitted bytes above the budget can   *)
-(* only be left over from a refresh or an earlier sole-owner floor; no     *)
-(* step increases them.                                                    *)
-(***************************************************************************)
 SharedGovernorNeverGrowsAboveBudget ==
-    [][Cardinality(AdmittedWaiters) >= 2 /\ AdmittedBytes' > AdmittedBytes
+    [][lastStep' = "admit" /\ ActiveCount >= 2 /\ AdmittedBytes' > AdmittedBytes
         => AdmittedBytes' <= budget']_vars
 
 Spec == Init /\ [][Next]_vars

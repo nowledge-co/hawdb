@@ -12,6 +12,11 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+#![cfg_attr(not(test), warn(clippy::print_stdout, clippy::print_stderr))]
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod test_allocator;
+
 #[doc(hidden)]
 pub mod analytics;
 #[doc(hidden)]
@@ -53,6 +58,8 @@ pub use output::{QueryCounters, QueryOutput};
 #[doc(hidden)]
 pub mod pipeline;
 #[doc(hidden)]
+pub mod plan_analysis;
+#[doc(hidden)]
 pub mod predicate;
 pub mod profile;
 mod read_output;
@@ -67,7 +74,6 @@ pub mod scoring;
 pub mod spill;
 #[doc(hidden)]
 pub mod store;
-mod store_adapter;
 #[doc(hidden)]
 pub mod transform;
 #[doc(hidden)]
@@ -96,7 +102,7 @@ pub use limit::ExecutionLimit;
 pub use memory::ExecutionMemoryConfig;
 pub use memory_ledger::{
     QueryMemoryAccount, QueryMemoryClass, QueryMemoryClassSnapshot, QueryMemoryLease,
-    QueryMemoryLedger, QueryMemoryLedgerSnapshot,
+    QueryMemoryLedger, QueryMemoryLedgerSnapshot, QueryMemoryReclaimer, QueryMemoryReclaimerGuard,
 };
 pub use morsel::{
     admit_morsels, execute_morsels_ordered, Morsel, MorselAdmission, MorselAdmissionRequest,

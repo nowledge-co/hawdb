@@ -28,6 +28,8 @@ pub(super) struct DescriptorSpool {
     pub(super) segment_count: u64,
     /// Some entry omits a value set, so the descriptor uses the V4 grammar.
     pub(super) omits_value_summaries: bool,
+    /// Opt-in V5 descriptor carrying exact `i64` / timestamp-millis synopses.
+    pub(super) has_typed_synopses: bool,
     _path: OwnedPath,
     _buffer_memory: QueryMemoryLease,
 }
@@ -57,6 +59,7 @@ impl DescriptorSpool {
             checksum: Crc32cHasher::new(),
             segment_count: 0,
             omits_value_summaries: false,
+            has_typed_synopses: false,
             _path: path,
             _buffer_memory: buffer_memory,
         })
@@ -84,6 +87,7 @@ impl DescriptorSpool {
         };
         write_segment_to(&mut output, descriptor, task)?;
         self.omits_value_summaries |= descriptor.omits_value_summaries();
+        self.has_typed_synopses |= descriptor.has_typed_synopsis;
         self.segment_count = self
             .segment_count
             .checked_add(1)
@@ -119,7 +123,9 @@ impl DescriptorSpool {
         writeln!(
             checked,
             "{}",
-            if self.omits_value_summaries {
+            if self.has_typed_synopses {
+                crate::SEARCH_SEGMENT_DESCRIPTOR_V5_HEADER
+            } else if self.omits_value_summaries {
                 crate::SEARCH_SEGMENT_DESCRIPTOR_V4_HEADER
             } else {
                 "HAWDB_SEARCH_SEGMENTS_V3"

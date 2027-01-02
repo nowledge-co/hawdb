@@ -16,7 +16,9 @@ use hawdb_storage::immutable_object::{ObjectKind, ObjectReference};
 use std::io::{self, Write};
 use std::num::NonZeroU64;
 
+const MAGIC_PREFIX: &[u8; 6] = b"HAWCGM";
 const MAGIC: &[u8; 8] = b"HAWCGM02";
+const FORMAT_VERSION: u16 = 2;
 const REFERENCE_BYTES: usize = 1 + 2 + 8 + 32;
 const CHECKSUM_BYTES: usize = 32;
 const HEADER_BYTES: usize = 8 + 4 * 16 + 2 + 4 * 8 + 16 + REFERENCE_BYTES + 4;
@@ -192,6 +194,17 @@ impl<'a> MetadataView<'a> {
         crate::build_control::checkpoint(task)?;
         if bytes.len() > limits.encoded_bytes {
             return Err(limit_exceeded());
+        }
+        if let hawdb_core::VersionedMagic::Newer(found) =
+            hawdb_core::parse_versioned_magic(MAGIC_PREFIX, 2, bytes, FORMAT_VERSION)
+        {
+            return Err(HawDBError::UnsupportedStorageFormat(
+                hawdb_core::StorageFormatError::unsupported_version(
+                    hawdb_core::SEARCH_GENERATION_METADATA_FORMAT,
+                    found,
+                    FORMAT_VERSION,
+                ),
+            ));
         }
         if u32::try_from(bytes.len()).is_err() {
             return Err(invalid());
@@ -442,3 +455,29 @@ impl<'a> Cursor<'a> {
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod version_tests {
+    use super::*;
+
+    #[test]
+    fn newer_generation_metadata_magic_returns_typed_unsupported_format() {
+        let limits = MetadataLimits {
+            encoded_bytes: 64,
+            artifacts: 1,
+            artifact_bytes: 64,
+        };
+        let error = MetadataView::decode(b"HAWCGM03", limits, &RuntimeTaskContext::default())
+            .expect_err("HAWCGM03 must refuse");
+        assert_eq!(
+            error,
+            HawDBError::UnsupportedStorageFormat(
+                hawdb_core::StorageFormatError::UnsupportedVersion {
+                    format: hawdb_core::SEARCH_GENERATION_METADATA_FORMAT,
+                    found: 3,
+                    supported: 2,
+                }
+            )
+        );
+    }
+}

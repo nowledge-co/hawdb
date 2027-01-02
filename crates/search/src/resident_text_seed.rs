@@ -131,22 +131,38 @@ impl SearchIndex {
         let control = Control {
             memory: Some(Memory::Query(memory)),
             task: Some(task),
+            skip_term_bytes_above: self.lexical_config.skip_term_bytes_above(),
             ..Control::default()
         };
         let mut query_terms = BTreeMap::<String, usize>::new();
         let mut term_nodes = memory.reserve(0)?;
-        visit_admitted_token_list(query_text, &self.analyzer_lexicon, control, |term, _| {
-            if query_terms.contains_key(term.as_str()) {
-                return Ok(());
-            }
-            if query_terms.len() >= self.lexical_config.analyzed_query_term_limit() {
-                return Err(self.lexical_config.analyzed_query_term_error());
-            }
-            term_nodes.grow(size_of::<(String, usize)>() + 128 + term.len())?;
-            let index = query_terms.len();
-            query_terms.insert(term.as_str().to_owned(), index);
-            Ok(())
-        })?;
+        visit_admitted_token_list(
+            query_text,
+            &self.analyzer_lexicon,
+            Control {
+                query: true,
+                ..control
+            },
+            |term, _| {
+                if !crate::lexical_projection::admit_or_skip_term_bytes(
+                    term.len() as u64,
+                    self.lexical_config.max_term_bytes,
+                    self.lexical_config.oversized_term_policy,
+                )? {
+                    return Ok(());
+                }
+                if query_terms.contains_key(term.as_str()) {
+                    return Ok(());
+                }
+                if query_terms.len() >= self.lexical_config.analyzed_query_term_limit() {
+                    return Err(self.lexical_config.analyzed_query_term_error());
+                }
+                term_nodes.grow(size_of::<(String, usize)>() + 128 + term.len())?;
+                let index = query_terms.len();
+                query_terms.insert(term.as_str().to_owned(), index);
+                Ok(())
+            },
+        )?;
         if query_terms.is_empty() {
             return Ok(SearchResidentTextSeedOutput {
                 scores: BTreeMap::new(),
@@ -177,6 +193,7 @@ impl SearchIndex {
                 &mut terms,
                 &delta,
                 self.lexical_config.max_term_bytes,
+                self.lexical_config.max_query_terms,
                 self.lexical_config.query_term_policy,
                 Some(context),
             )?;
@@ -307,9 +324,8 @@ impl SearchIndex {
                 if frequency == 0 || df == 0 {
                     continue;
                 }
-                let idf = (1.0
-                    + (corpus_document_count as f64 - df as f64 + 0.5) / (df as f64 + 0.5))
-                    .ln();
+                let idf =
+                    ((corpus_document_count as f64 - df as f64 + 0.5) / (df as f64 + 0.5)).ln_1p();
                 let frequency = frequency as f64;
                 let denominator = frequency
                     + BM25_K1
@@ -349,7 +365,7 @@ pub(crate) fn complete_candidate_budget_error(limit: usize, requested: usize) ->
         requested: requested as u64,
         used: 0,
         budget: limit as u64,
-        budget_option: "text_search.maxCandidates",
+        budget_option: hawdb_core::ResourceBudgetOption::TextSearchMaxCandidates,
         message: "complete lexical domain exceeds its candidate ceiling".into(),
         retryable: false,
     }
@@ -366,6 +382,12 @@ pub(super) fn count_document_tokens<T: Borrow<str> + Ord>(
     let mut document_len = 0usize;
     for (field, weight) in document_token_fields(document) {
         visit_admitted_field_token_list(field, analyzer, control, |term| {
+            if control
+                .skip_term_bytes_above
+                .is_some_and(|limit| term.len() as u64 > limit.get())
+            {
+                return Ok(());
+            }
             document_len = document_len.saturating_add(weight);
             if let Some(index) = query_terms.get(term.as_str()) {
                 frequencies[*index] = frequencies[*index].saturating_add(weight);
@@ -518,7 +540,7 @@ mod tests {
         for cap in [0, 1] {
             assert!(
                 matches!(index.complete_text_seed_scores_with_context("graph", &filters, cap, &memory, &task),
-                Err(HawDBError::ResourceBudgetExceeded(cause)) if cause.budget_option == "text_search.maxCandidates" && cause.budget == cap as u64)
+                Err(HawDBError::ResourceBudgetExceeded(cause)) if cause.budget_option == hawdb_core::ResourceBudgetOption::TextSearchMaxCandidates && cause.budget == cap as u64)
             );
         }
         assert!(index

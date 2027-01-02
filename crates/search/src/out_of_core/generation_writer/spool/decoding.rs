@@ -153,16 +153,157 @@ impl<R: Read> FrameReader<'_, R> {
     }
 
     fn document(&mut self) -> Result<SearchDocument> {
-        for expected in b"doc\t" {
-            if self.next()? != Some(*expected) {
-                return Err(self.invalid("has an invalid document prefix"));
-            }
+        let mut prefix = [0u8; 4];
+        for slot in &mut prefix {
+            *slot = self
+                .next()?
+                .ok_or_else(|| self.invalid("has an invalid document prefix"))?;
+        }
+        if &prefix == crate::document_encoding::streamed::BINARY_SPOOL_RECORD_PREFIX {
+            return self.binary_document();
+        }
+        if &prefix != b"doc\t" {
+            return Err(self.invalid("has an invalid document prefix"));
         }
         let id = self.string_column()?;
         let title = self.string_column()?;
         let content = self.string_column()?;
         let embedding = self.embedding()?;
         let metadata = self.metadata()?;
+        Ok(SearchDocument {
+            id,
+            title,
+            content,
+            embedding,
+            metadata,
+        })
+    }
+
+    fn read_exact_bytes(&mut self, output: &mut [u8]) -> Result<()> {
+        let mut offset = 0usize;
+        while offset < output.len() {
+            if !self.fill()? {
+                return Err(self.invalid("is truncated"));
+            }
+            let take = (self.filled - self.position).min(output.len() - offset);
+            output[offset..offset + take]
+                .copy_from_slice(&self.buffer[self.position..self.position + take]);
+            self.position += take;
+            self.consumed += take as u64;
+            offset += take;
+        }
+        Ok(())
+    }
+
+    fn read_u32(&mut self) -> Result<u32> {
+        let mut bytes = [0u8; 4];
+        self.read_exact_bytes(&mut bytes)?;
+        Ok(u32::from_le_bytes(bytes))
+    }
+
+    fn read_u64(&mut self) -> Result<u64> {
+        let mut bytes = [0u8; 8];
+        self.read_exact_bytes(&mut bytes)?;
+        Ok(u64::from_le_bytes(bytes))
+    }
+
+    fn read_raw_string(&mut self, len: usize) -> Result<String> {
+        if len as u64 > self.remaining_bytes() {
+            return Err(self.invalid("string field exceeds record length"));
+        }
+        let mut bytes = Vec::new();
+        self.reserve_exact(&mut bytes, len)?;
+        bytes.resize(len, 0);
+        self.read_exact_bytes(&mut bytes)?;
+        String::from_utf8(bytes).map_err(|_| self.invalid("has a decoded field that is not UTF-8"))
+    }
+
+    fn remaining_bytes(&self) -> u64 {
+        (self.filled - self.position + self.unread) as u64
+    }
+
+    fn reserve_exact<T>(&mut self, values: &mut Vec<T>, count: usize) -> Result<()> {
+        if let Some(admission) = &mut self.admission {
+            admission.reserve_exact(values, count)
+        } else {
+            values.try_reserve_exact(count).map_err(|error| {
+                self.invalid(format_args!("cannot allocate a decoded field: {error}"))
+            })
+        }
+    }
+
+    fn binary_embedding(&mut self) -> Result<Option<Vec<f32>>> {
+        let tag = self.read_u32()?;
+        if tag == 0 {
+            return Ok(None);
+        }
+        let count = (tag - 1) as usize;
+        let byte_len = (count as u64)
+            .checked_mul(4)
+            .ok_or_else(|| self.invalid("embedding length overflows"))?;
+        if byte_len > self.remaining_bytes() {
+            return Err(self.invalid("embedding exceeds record length"));
+        }
+        let mut values = Vec::new();
+        self.reserve_exact(&mut values, count)?;
+        let mut raw = [0u8; 1024];
+        let mut remaining = count;
+        while remaining > 0 {
+            let batch = remaining.min(raw.len() / 4);
+            self.read_exact_bytes(&mut raw[..batch * 4])?;
+            for bytes in raw[..batch * 4].as_chunks::<4>().0 {
+                values.push(f32::from_le_bytes(*bytes));
+            }
+            remaining -= batch;
+        }
+        Ok(Some(values))
+    }
+
+    fn binary_metadata(&mut self) -> Result<BTreeMap<String, String>> {
+        let count = self.read_u32()? as usize;
+        let mut metadata = BTreeMap::new();
+        for index in 0..count {
+            if let Some(admission) = &self.admission {
+                admission.admit_field(index)?;
+            }
+            let key_len = self.read_u32()? as usize;
+            let key = self.read_raw_string(key_len)?;
+            let val_len = self.read_u32()? as usize;
+            let value = self.read_raw_string(val_len)?;
+            let key_bytes = key.capacity();
+            if metadata.contains_key(&key) {
+                let previous = metadata.insert(key, value).expect("existing metadata key");
+                let released = key_bytes + previous.capacity();
+                drop(previous);
+                if let Some(admission) = &mut self.admission {
+                    admission.release(released);
+                }
+            } else {
+                if !metadata.is_empty()
+                    && let Some(admission) = &mut self.admission
+                {
+                    admission.reserve_entry()?;
+                }
+                metadata.insert(key, value);
+            }
+        }
+        Ok(metadata)
+    }
+
+    fn binary_document(&mut self) -> Result<SearchDocument> {
+        let id_len = self.read_u32()? as usize;
+        let id = self.read_raw_string(id_len)?;
+        let title_len = self.read_u32()? as usize;
+        let title = self.read_raw_string(title_len)?;
+        let content_len = self.read_u64()?;
+        let content_size =
+            usize::try_from(content_len).map_err(|_| self.invalid("content length overflows"))?;
+        let content = self.read_raw_string(content_size)?;
+        let embedding = self.binary_embedding()?;
+        let metadata = self.binary_metadata()?;
+        let _digest_bytes = self.read_u64()?;
+        let _digest_checksum = self.read_u64()?;
+        self.end()?;
         Ok(SearchDocument {
             id,
             title,

@@ -155,7 +155,37 @@ const QUERIES: &[(&str, bool, Option<&str>)] = &[
     (
         "MATCH (a:Person)-[:KNOWS]->(b) WITH DISTINCT a, count(*) AS c RETURN a.id AS ai, c",
         false,
-        None,
+        Some("graph_keys=slots"),
+    ),
+    (
+        "MATCH (a:Person)-[:KNOWS]->(b) WITH DISTINCT a, count(*) AS c WHERE c > 1 ORDER BY c DESC, a.id LIMIT 3 RETURN a.id AS ai, a.bio AS bio, c",
+        true,
+        Some("graph_keys=slots"),
+    ),
+    (
+        "MATCH (a:Person)-[:KNOWS]->(b) RETURN DISTINCT a",
+        false,
+        Some("graph_keys=distinct_slots"),
+    ),
+    (
+        "MATCH (a:Person)-[r:LIKES]->(b) RETURN DISTINCT r",
+        false,
+        Some("graph_keys=distinct_slots"),
+    ),
+    (
+        "MATCH (a:Person)-[:KNOWS]->(b) RETURN DISTINCT a ORDER BY a.id LIMIT 3",
+        true,
+        Some("graph_keys=distinct_slots"),
+    ),
+    (
+        "MATCH (a:Person)-[:KNOWS]->(b) RETURN DISTINCT a, count(*) AS c",
+        false,
+        Some("graph_keys=slots"),
+    ),
+    (
+        "MATCH (a:Person {admin: true}) OPTIONAL MATCH (a)-[:LIKES]->(b:Person) RETURN DISTINCT a, b",
+        false,
+        Some("graph_keys=distinct_slots"),
     ),
 ];
 

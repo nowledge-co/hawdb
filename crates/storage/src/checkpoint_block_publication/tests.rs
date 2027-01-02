@@ -320,7 +320,7 @@ fn rejects_table_entries_that_disagree_with_the_block_header() {
 fn rejects_swapped_blocks_with_mismatched_parts() {
     let root = test_root("part-mismatch");
     let mut store = ImmutableObjectStore::open(&root).unwrap();
-    let target = (BLOCK_HEADER_BYTES + BLOCK_DIGEST_BYTES + 22 * 2) as u64;
+    let target = (BLOCK_HEADER_BYTES + BLOCK_DIGEST_BYTES + 12 * 2) as u64;
     let mut plan_config = config(8);
     plan_config.target_block_bytes = NonZeroU64::new(target).unwrap();
     let plan = plan(
@@ -368,7 +368,7 @@ fn rejects_table_entries_with_no_published_block() {
         records(&[(0, b"a")]),
         config(4),
     );
-    let entries = CheckpointBlockEntries::from_entries(plan.entries().cloned().collect()).unwrap();
+    let entries = CheckpointBlockEntries::from_entries(plan.entries().copied().collect()).unwrap();
 
     let error = publish_checkpoint_block_table(&mut store, entries).unwrap_err();
     assert!(matches!(error, CheckpointBlockPublicationError::Object(_)));
@@ -590,7 +590,7 @@ fn publishes_a_complete_generation_and_reopens_it() {
             checkpoint_block_table::decode(&store.read(published.table()).unwrap()).unwrap();
         let manifest =
             checkpoint_block_manifest::decode(&store.read(published.manifest()).unwrap()).unwrap();
-        manifest.verify(store, &table).unwrap();
+        checkpoint_block_manifest::verify(&manifest, store, &table).unwrap();
         assert_eq!(manifest.descriptors(), published.descriptors());
         (table, manifest)
     };
@@ -637,7 +637,7 @@ fn publishes_an_empty_generation_and_reuses_identical_objects() {
     assert!(table.is_empty());
     let manifest =
         checkpoint_block_manifest::decode(&store.read(published.manifest()).unwrap()).unwrap();
-    manifest.verify(&store, &table).unwrap();
+    checkpoint_block_manifest::verify(&manifest, &store, &table).unwrap();
 
     let repeated =
         publish_checkpoint_block_generation(&mut store, 1, 1, CheckpointBlockEntries::new())
@@ -793,7 +793,7 @@ fn refuses_a_generation_with_an_unverified_spill_closure() {
         ));
     }
     let manifest =
-        CheckpointBlockManifest::from_table_and_descriptors(&store, 1, 1, table, descriptors)
+        checkpoint_block_manifest::from_table_and_descriptors(&store, 1, 1, table, descriptors)
             .unwrap();
     let encoded = checkpoint_block_manifest::encode(&manifest).unwrap();
     let reference = ObjectReference::for_bytes(
@@ -1086,7 +1086,7 @@ fn automatic_metadata_mark_yields_and_completes_multiple_large_roots_without_quo
     assert!(references.table().byte_length > 4 * 1024 * 1024);
     // Two live roots share their large table and payloads. The old per-root
     // ledger amplified this sharing and could never fit supported inventories.
-    let binding = CheckpointBlockManifest::from_table_and_descriptors(
+    let binding = checkpoint_block_manifest::from_table_and_descriptors(
         &store,
         8,
         10,
@@ -1123,7 +1123,11 @@ fn automatic_metadata_mark_yields_and_completes_multiple_large_roots_without_quo
             .map(|descriptor| descriptor.reference()),
     );
     obsolete.extend(old_references.descriptor_pages().iter().copied());
-    let orphan = ObjectReference::for_bytes(ObjectKind::CheckpointBlock, 1, b"orphan block");
+    let orphan = ObjectReference::for_bytes(
+        ObjectKind::CheckpointBlock,
+        crate::checkpoint_block::BLOCK_FORMAT_VERSION,
+        b"orphan block",
+    );
     store.publish(orphan, b"orphan block").unwrap();
     let roots = [published.manifest(), second];
     let evidence = Default::default();
@@ -1254,7 +1258,11 @@ fn automatic_sweep_restarts_before_unlink_when_a_candidate_becomes_live() {
     };
     let first = publish(1, b"first");
     let second = publish(2, b"second");
-    let orphan = ObjectReference::for_bytes(ObjectKind::CheckpointBlock, 1, b"orphan");
+    let orphan = ObjectReference::for_bytes(
+        ObjectKind::CheckpointBlock,
+        crate::checkpoint_block::BLOCK_FORMAT_VERSION,
+        b"orphan",
+    );
     store.publish(orphan, b"orphan").unwrap();
     let mut progress = BlockMarkProgress::default();
     let mut barriers = 0;
@@ -1308,7 +1316,11 @@ fn automatic_sweep_retains_a_candidate_replaced_between_dispatches() {
     use crate::immutable_object::{AutomaticSweepStep, BlockMarkProgress};
     let root = test_root("automatic-candidate-change");
     let mut store = ImmutableObjectStore::open(&root).unwrap();
-    let orphan = ObjectReference::for_bytes(ObjectKind::CheckpointBlock, 1, b"orphan");
+    let orphan = ObjectReference::for_bytes(
+        ObjectKind::CheckpointBlock,
+        crate::checkpoint_block::BLOCK_FORMAT_VERSION,
+        b"orphan",
+    );
     store.publish(orphan, b"orphan").unwrap();
     let mut progress = BlockMarkProgress::default();
     let mut barrier = false;

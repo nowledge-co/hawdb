@@ -406,9 +406,9 @@ fn checkpoint_units_canonical_accumulator_memory_related_replacement_overlap_den
     let work = CheckpointWorkContext::new(task.clone()).with_scheduler(local.clone());
     let mut actual = accumulator(work.clone(), CanonicalSegmentKind::Nodes);
     actual.push(1, &[0x9f; 8], None).unwrap();
-    assert_eq!(actual.records.capacity(), 20);
+    assert_eq!(actual.records.capacity(), 10);
     let initial = used(&task, ceiling);
-    let next_charge = initial + 20;
+    let next_charge = initial + 10;
     let blocker = task
         .reserve_working_memory(ceiling - initial - next_charge + 1)
         .unwrap();
@@ -424,9 +424,9 @@ fn checkpoint_units_canonical_accumulator_memory_related_replacement_overlap_den
     drop(blocker);
     assert_eq!(used(&task, ceiling), initial);
     actual.push(2, &[0x9f; 8], None).unwrap();
-    assert_eq!(actual.records.capacity(), 40);
+    assert_eq!(actual.records.capacity(), 20);
     assert_eq!(actual.record_count, 2);
-    assert_eq!(actual.records.len(), 40);
+    assert_eq!(actual.records.len(), 20);
     drop(actual);
     assert_eq!(used(&task, ceiling), 0);
     drop(work);
@@ -452,14 +452,14 @@ fn checkpoint_units_canonical_accumulator_memory_related_validation_before_capac
         actual.push(16, &[0x9f; 8], None),
         Err(CanonicalSegmentError::Corrupt(_))
     ));
-    actual.segment.config.max_record_bytes = NonZeroU64::new(19).unwrap();
+    actual.segment.config.max_record_bytes = NonZeroU64::new(9).unwrap();
     assert!(matches!(
         actual.push(18, &[0x9f; 8], None),
         Err(CanonicalSegmentError::RecordTooLarge { .. })
     ));
     assert_eq!(actual.records, before);
     assert_eq!(used(&task, ceiling), retained);
-    actual.segment.config.max_record_bytes = NonZeroU64::new(20).unwrap();
+    actual.segment.config.max_record_bytes = NonZeroU64::new(10).unwrap();
     actual.segment.record_count = u32::MAX;
     assert!(matches!(
         actual.push(18, &[0x9f; 8], None),

@@ -3,7 +3,7 @@
 
 use super::*;
 use hawdb_core::RuntimeCancellationToken;
-use hawdb_storage::{RelId, RelRecord};
+use hawdb_storage_contracts::{RelId, RelRecord};
 
 #[test]
 fn relationship_count_source_releases_admission_on_every_exit() {

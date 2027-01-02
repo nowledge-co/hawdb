@@ -24,6 +24,12 @@ const MANIFEST: &str = include_str!("../../fixtures/migration_manifest_v1.json")
 /// outcome stays recorded as rejected; the transition is asserted here.
 const MAIN_1489_UNBOUNDED_TRANSITIONS: [&str; 1] = ["owner-0094"];
 
+/// Reviewed corpus cases that #1796/#2013 move from parser rejection to
+/// acceptance: Kuzu-style CREATE NODE TABLE with column declarations and
+/// PRIMARY KEY. Their frozen outcome stays recorded as rejected; the
+/// transition is asserted here.
+const MAIN_2013_CREATE_NODE_TABLE_TRANSITIONS: [&str; 2] = ["mem-0140", "mem-0467"];
+
 #[test]
 fn migration_corpus_preserves_parser_outcomes_and_source_inventory() {
     let manifest: Value = serde_json::from_str(MANIFEST).unwrap();
@@ -31,6 +37,7 @@ fn migration_corpus_preserves_parser_outcomes_and_source_inventory() {
     let stage_changes = migration["parser_stage_changes"].as_object().unwrap();
     let mut requalified = BTreeSet::new();
     let mut requalified_1489 = BTreeSet::new();
+    let mut requalified_2013 = BTreeSet::new();
     let mut current_outcomes = BTreeMap::new();
     let mut ids = BTreeSet::new();
     let mut origins = BTreeMap::new();
@@ -54,6 +61,10 @@ fn migration_corpus_preserves_parser_outcomes_and_source_inventory() {
             assert_eq!(case["parse"], "rejected", "{id}");
             assert_eq!(outcome, "accepted", "{id} at {source}: {parsed:?}");
             requalified_1489.insert(id.to_string());
+        } else if MAIN_2013_CREATE_NODE_TABLE_TRANSITIONS.contains(&id) {
+            assert_eq!(case["parse"], "rejected", "{id}");
+            assert_eq!(outcome, "accepted", "{id} at {source}: {parsed:?}");
+            requalified_2013.insert(id.to_string());
         } else if let Some(change) = stage_changes.get(id) {
             assert_eq!(case["parse"], change["prior_parse"], "{id}");
             assert_eq!(outcome, change["parse"], "{id} at {source}: {parsed:?}");
@@ -96,7 +107,14 @@ fn migration_corpus_preserves_parser_outcomes_and_source_inventory() {
             .map(|id| id.to_string())
             .collect()
     );
-    let transitioned = requalified.len() + requalified_1489.len();
+    assert_eq!(
+        requalified_2013,
+        MAIN_2013_CREATE_NODE_TABLE_TRANSITIONS
+            .iter()
+            .map(|id| id.to_string())
+            .collect()
+    );
+    let transitioned = requalified.len() + requalified_1489.len() + requalified_2013.len();
     assert_eq!(
         current_outcomes["accepted"],
         outcomes["accepted"] + transitioned

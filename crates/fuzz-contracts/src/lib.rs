@@ -14,6 +14,8 @@
 
 //! Portable contracts for deterministic Nowledge query fuzz harnesses.
 
+#![cfg_attr(not(test), warn(clippy::print_stdout, clippy::print_stderr))]
+
 use hawdb_core::{HawDBError, RelationalErrorSurface, Value};
 use std::collections::BTreeMap;
 
@@ -153,6 +155,7 @@ pub fn nowledge_query_fuzz_harness_report(
 pub const fn nowledge_query_fuzz_error_class(error: &HawDBError) -> &'static str {
     match error {
         HawDBError::UnsupportedStorageFormat(_) => "unsupported_storage_format",
+        HawDBError::StorageUpgrade(_) => "storage_upgrade",
         HawDBError::Parse(_) => "parse",
         HawDBError::Semantic(_) => "semantic",
         HawDBError::Execution(_)
@@ -181,6 +184,7 @@ pub const fn nowledge_query_fuzz_error_class(error: &HawDBError) -> &'static str
         | HawDBError::SearchProjectionRebuildRefused { .. }
         | HawDBError::SearchProjectionRebuildRequired { .. }
         | HawDBError::SearchProjectionOwnershipMarkerCorrupt { .. }
+        | HawDBError::SearchProjectionIntegrity { .. }
         | HawDBError::SearchProjectionOwnershipMismatch { .. }
         | HawDBError::SearchProjectionEpochAdvanceRefused { .. }
         | HawDBError::SearchProjectionPrefixBehindSource { .. }
@@ -204,6 +208,7 @@ pub const fn nowledge_query_fuzz_error_class(error: &HawDBError) -> &'static str
             ..
         }
         | HawDBError::FileDescriptors(_)
+        | HawDBError::DiskCapacity(_)
         | HawDBError::StorageIntegrity(_)
         | HawDBError::WalRecoveryIo { .. }
         | HawDBError::PublishOutcomeUnknown { .. }

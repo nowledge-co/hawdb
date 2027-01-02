@@ -32,12 +32,7 @@ pub(crate) fn encode_checkpoint_body_with_work_context<'a>(
         changes.clone(),
         work,
     )?;
-    let encode_string = |value: &str| hex(value.as_bytes(), work);
-    let encode_string_vec = |values: &[String]| strings(values, work);
-    let encode_u64_vec = |values| numbers(values, work);
     let encode_value_vec = |values: &[hawdb_core::Value]| values_text(values, work);
-    let encode_search_projection_relational_primary_key_changes =
-        |capture: &RelationalPrimaryKeyChangeCapture| capture_text(capture, work);
     let mut body = Body::new(work);
     body.write(format_args!("{CHECKPOINT_HEADER_V1}\n"))?;
     body.write(format_args!("version\t{STORAGE_VERSION}\n"))?;
@@ -70,75 +65,105 @@ pub(crate) fn encode_checkpoint_body_with_work_context<'a>(
         ))?;
     }
     if let Some(source_fingerprint) = image.initial_import_source_fingerprint {
-        body.write(format_args!(
-            "initial_import_source_fingerprint\t{}\n",
-            encode_string(source_fingerprint)?
-        ))?;
+        body.write(format_args!("initial_import_source_fingerprint\t"))?;
+        write_hex(&mut body, source_fingerprint.as_bytes())?;
+        body.write(format_args!("\n"))?;
     }
     for change in changes {
-        let (relational_kind, relational_changes) =
-            encode_search_projection_relational_primary_key_changes(
-                &change.relational_primary_key_changes,
-            )?;
         body.write(format_args!(
-            "search_projection_change\t{}\t{}\t{}\t{}\t{}\n",
-            change.commit_epoch,
-            encode_u64_vec(change.upsert_node_ids.iter().copied())?,
-            encode_string_vec(&change.delete_document_ids)?,
-            relational_kind,
-            relational_changes,
+            "search_projection_change\t{}\t",
+            change.commit_epoch
         ))?;
+        write_numbers(&mut body, change.upsert_node_ids.iter().copied())?;
+        body.write(format_args!("\t"))?;
+        write_strings(&mut body, &change.delete_document_ids)?;
+        body.write(format_args!("\t"))?;
+        write_capture_text(&mut body, &change.relational_primary_key_changes)?;
+        body.write(format_args!("\n"))?;
+    }
+    if has_relationship_search_projection_section(image) {
+        validate_search_projection_relationship_checkpoint_changes(
+            image.search_projection_relationship_change_log_start_epoch,
+            image.commit_epoch,
+            image.search_projection_relationship_changes.iter(),
+        )?;
+        body.write(format_args!(
+            "search_projection_relationship_change_log_start_epoch\t{}\n",
+            image.search_projection_relationship_change_log_start_epoch
+        ))?;
+        for change in image.search_projection_relationship_changes {
+            let kind = encode_relationship_search_projection_change_kind(&change.changes);
+            let (upserts, deletes) = match &change.changes {
+                RelationshipChangeCapture::Captured {
+                    upsert_rel_ids,
+                    delete_rel_document_ids,
+                    ..
+                } => (
+                    upsert_rel_ids.as_slice(),
+                    delete_rel_document_ids.as_slice(),
+                ),
+                RelationshipChangeCapture::RequiresRebuild { .. } => (&[][..], &[][..]),
+            };
+            body.write(format_args!(
+                "search_projection_relationship_change\t{}\t{}\t",
+                change.commit_epoch, kind
+            ))?;
+            write_numbers(&mut body, upserts.iter().copied())?;
+            body.write(format_args!("\t"))?;
+            write_strings(&mut body, deletes)?;
+            body.write(format_args!("\n"))?;
+        }
     }
     for label in image.catalog.labels() {
         if !label.name.is_empty() {
-            body.write(format_args!(
-                "label\t{}\t{}\n",
-                label.id.0,
-                encode_string(&label.name)?
-            ))?;
+            body.write(format_args!("label\t{}\t", label.id.0))?;
+            write_hex(&mut body, label.name.as_bytes())?;
+            body.write(format_args!("\n"))?;
         }
     }
     for rel_type in image.catalog.rel_types() {
         if !rel_type.name.is_empty() {
-            body.write(format_args!(
-                "rel_type\t{}\t{}\n",
-                rel_type.id.0,
-                encode_string(&rel_type.name)?
-            ))?;
+            body.write(format_args!("rel_type\t{}\t", rel_type.id.0))?;
+            write_hex(&mut body, rel_type.name.as_bytes())?;
+            body.write(format_args!("\n"))?;
         }
     }
     for index in image.catalog.property_indexes() {
         body.write(format_args!(
-            "property_index\t{}\t{}\t{}\t{}\n",
-            index.id.0,
-            index.label_id.0,
-            encode_string(&index.property)?,
-            encode_index_kind(index.kind)
+            "property_index\t{}\t{}\t",
+            index.id.0, index.label_id.0
         ))?;
+        write_hex(&mut body, index.property.as_bytes())?;
+        body.write(format_args!("\t{}\n", encode_index_kind(index.kind)))?;
     }
     for index in image.catalog.composite_property_indexes() {
         body.write(format_args!(
-            "composite_property_index\t{}\t{}\t{}\n",
-            index.id.0,
-            index.label_id.0,
-            encode_string_vec(&index.properties)?
+            "composite_property_index\t{}\t{}\t",
+            index.id.0, index.label_id.0
         ))?;
+        write_strings(&mut body, &index.properties)?;
+        body.write(format_args!("\n"))?;
     }
     for table in image.catalog.table_descriptors() {
         body.write(format_args!(
-            "table\t{}\t{}\t{}\t{}\n",
+            "table\t{}\t{}\t",
             table.id.0,
-            encode_table_kind(table.kind),
-            encode_string(&table.name)?,
+            encode_table_kind(table.kind)
+        ))?;
+        write_hex(&mut body, table.name.as_bytes())?;
+        body.write(format_args!(
+            "\t{}\n",
             encode_schema_object_state(table.state)
         ))?;
     }
     for property in image.catalog.property_descriptors() {
         body.write(format_args!(
-            "property\t{}\t{}\t{}\t{}\t{}\t{}\n",
-            property.id.0,
-            property.table_id.0,
-            encode_string(&property.name)?,
+            "property\t{}\t{}\t",
+            property.id.0, property.table_id.0
+        ))?;
+        write_hex(&mut body, property.name.as_bytes())?;
+        body.write(format_args!(
+            "\t{}\t{}\t{}\n",
             encode_property_type(property.value_type),
             encode_nullable(property.nullable),
             encode_schema_object_state(property.state)
@@ -146,11 +171,28 @@ pub(crate) fn encode_checkpoint_body_with_work_context<'a>(
     }
     for property in image.catalog.property_descriptors() {
         if let Some(default) = &property.default {
+            body.write(format_args!("property_default\t{}\t", property.id.0))?;
+            write_hex(
+                &mut body,
+                crate::text::encode_property_default(&default.value).as_bytes(),
+            )?;
+            body.write(format_args!("\t"))?;
+            write_hex(
+                &mut body,
+                crate::text::encode_value(&default.backfill_value).as_bytes(),
+            )?;
+            body.write(format_args!("\n"))?;
+        }
+    }
+    for (property_id, last_record_id) in image.catalog.property_backfill_cursors() {
+        if image
+            .catalog
+            .property_descriptor(property_id)
+            .is_some_and(|property| property.state == hawdb_core::SchemaObjectState::Backfill)
+        {
             body.write(format_args!(
-                "property_default\t{}\t{}\t{}\n",
-                property.id.0,
-                encode_string(&crate::text::encode_property_default(&default.value))?,
-                encode_string(&crate::text::encode_value(&default.backfill_value))?
+                "property_backfill_cursor\t{}\t{}\n",
+                property_id.0, last_record_id
             ))?;
         }
     }
@@ -159,44 +201,44 @@ pub(crate) fn encode_checkpoint_body_with_work_context<'a>(
             continue;
         };
         body.write(format_args!(
-            "unique_constraint\t{}\t{}\t{}\n",
-            constraint.id.0,
-            label_id.0,
-            encode_string(&constraint.property)?
+            "unique_constraint\t{}\t{}\t",
+            constraint.id.0, label_id.0
         ))?;
+        write_hex(&mut body, constraint.property.as_bytes())?;
+        body.write(format_args!("\n"))?;
     }
     for constraint in image.catalog.node_property_exists_constraints() {
         let ConstraintSubject::Node(label_id) = constraint.subject else {
             continue;
         };
         body.write(format_args!(
-            "node_property_exists_constraint\t{}\t{}\t{}\n",
-            constraint.id.0,
-            label_id.0,
-            encode_string(&constraint.property)?
+            "node_property_exists_constraint\t{}\t{}\t",
+            constraint.id.0, label_id.0
         ))?;
+        write_hex(&mut body, constraint.property.as_bytes())?;
+        body.write(format_args!("\n"))?;
     }
     for constraint in image.catalog.relationship_property_exists_constraints() {
         let ConstraintSubject::Relationship(rel_type_id) = constraint.subject else {
             continue;
         };
         body.write(format_args!(
-            "relationship_property_exists_constraint\t{}\t{}\t{}\n",
-            constraint.id.0,
-            rel_type_id.0,
-            encode_string(&constraint.property)?
+            "relationship_property_exists_constraint\t{}\t{}\t",
+            constraint.id.0, rel_type_id.0
         ))?;
+        write_hex(&mut body, constraint.property.as_bytes())?;
+        body.write(format_args!("\n"))?;
     }
     for constraint in image.catalog.relationship_unique_constraints() {
         let ConstraintSubject::Relationship(rel_type_id) = constraint.subject else {
             continue;
         };
         body.write(format_args!(
-            "relationship_unique_constraint\t{}\t{}\t{}\n",
-            constraint.id.0,
-            rel_type_id.0,
-            encode_string(&constraint.property)?
+            "relationship_unique_constraint\t{}\t{}\t",
+            constraint.id.0, rel_type_id.0
         ))?;
+        write_hex(&mut body, constraint.property.as_bytes())?;
+        body.write(format_args!("\n"))?;
     }
     let statistics = image.statistics;
     body.write(format_args!(
@@ -303,75 +345,76 @@ pub(crate) fn encode_checkpoint_body_with_work_context<'a>(
     }
     for ((label_id, property), count) in &statistics.property_distinct_counts {
         body.write(format_args!(
-            "stat_property_distinct_count\t{}\t{}\t{}\n",
-            label_id.0,
-            encode_string(property)?,
-            count
+            "stat_property_distinct_count\t{}\t",
+            label_id.0
         ))?;
+        write_hex(&mut body, property.as_bytes())?;
+        body.write(format_args!("\t{count}\n"))?;
     }
     for ((rel_type_id, property), count) in &statistics.rel_property_distinct_counts {
         body.write(format_args!(
-            "stat_rel_property_distinct_count\t{}\t{}\t{}\n",
-            rel_type_id.0,
-            encode_string(property)?,
-            count
+            "stat_rel_property_distinct_count\t{}\t",
+            rel_type_id.0
         ))?;
+        write_hex(&mut body, property.as_bytes())?;
+        body.write(format_args!("\t{count}\n"))?;
     }
     for ((rel_type_id, property), values) in &statistics.rel_property_histograms {
         body.write(format_args!(
-            "stat_rel_property_histogram\t{}\t{}\t{}\n",
-            rel_type_id.0,
-            encode_string(property)?,
-            encode_value_vec(values)?
+            "stat_rel_property_histogram\t{}\t",
+            rel_type_id.0
         ))?;
+        write_hex(&mut body, property.as_bytes())?;
+        body.write(format_args!("\t{}\n", encode_value_vec(values)?))?;
     }
     for ((rel_type_id, property), sampled) in &statistics.sampled_rel_property_histograms {
         body.write(format_args!(
-            "stat_rel_property_histogram_sampled\t{}\t{}\t{}\n",
-            rel_type_id.0,
-            encode_string(property)?,
-            encode_bool(*sampled)
+            "stat_rel_property_histogram_sampled\t{}\t",
+            rel_type_id.0
         ))?;
+        write_hex(&mut body, property.as_bytes())?;
+        body.write(format_args!("\t{}\n", encode_bool(*sampled)))?;
     }
     for ((label_id, property), values) in &statistics.property_histograms {
-        body.write(format_args!(
-            "stat_property_histogram\t{}\t{}\t{}\n",
-            label_id.0,
-            encode_string(property)?,
-            encode_value_vec(values)?
-        ))?;
+        body.write(format_args!("stat_property_histogram\t{}\t", label_id.0))?;
+        write_hex(&mut body, property.as_bytes())?;
+        body.write(format_args!("\t{}\n", encode_value_vec(values)?))?;
     }
     for ((label_id, property), sampled) in &statistics.sampled_property_histograms {
         body.write(format_args!(
-            "stat_property_histogram_sampled\t{}\t{}\t{}\n",
-            label_id.0,
-            encode_string(property)?,
-            encode_bool(*sampled)
+            "stat_property_histogram_sampled\t{}\t",
+            label_id.0
         ))?;
+        write_hex(&mut body, property.as_bytes())?;
+        body.write(format_args!("\t{}\n", encode_bool(*sampled)))?;
     }
     for ((label, property), distribution) in &statistics.property_distributions {
+        body.write(format_args!("stat_property_distribution\t{}\t", label.0))?;
+        write_hex(&mut body, property.as_bytes())?;
         body.write(format_args!(
-            "stat_property_distribution\t{}\t{}\t{}\n",
-            label.0,
-            encode_string(property)?,
+            "\t{}\n",
             crate::statistics::distribution::encode(distribution)?
         ))?;
     }
     for ((rel_type, property), distribution) in &statistics.rel_property_distributions {
         body.write(format_args!(
-            "stat_rel_property_distribution\t{}\t{}\t{}\n",
-            rel_type.0,
-            encode_string(property)?,
+            "stat_rel_property_distribution\t{}\t",
+            rel_type.0
+        ))?;
+        write_hex(&mut body, property.as_bytes())?;
+        body.write(format_args!(
+            "\t{}\n",
             crate::statistics::distribution::encode(distribution)?
         ))?;
     }
     for (name, definition) in image.projected_graphs {
-        body.write(format_args!(
-            "project_graph\t{}\t{}\t{}\t",
-            encode_string(name)?,
-            encode_string_vec(&definition.node_labels)?,
-            encode_string_vec(&definition.rel_types)?
-        ))?;
+        body.write(format_args!("project_graph\t"))?;
+        write_hex(&mut body, name.as_bytes())?;
+        body.write(format_args!("\t"))?;
+        write_strings(&mut body, &definition.node_labels)?;
+        body.write(format_args!("\t"))?;
+        write_strings(&mut body, &definition.rel_types)?;
+        body.write(format_args!("\t"))?;
         crate::projection::predicate_checkpoint::encode_into(
             &definition.relationship_predicates,
             work,
@@ -434,44 +477,46 @@ impl fmt::Write for Body<'_> {
     }
 }
 
-fn hex(input: &[u8], work: &CheckpointWorkContext) -> Result<String> {
+fn write_hex(body: &mut Body<'_>, input: &[u8]) -> Result<()> {
     const HEX: &[u8; 16] = b"0123456789abcdef";
-    let mut output = String::new();
     for block in input.chunks(32 * 1024) {
-        let unit = work.start_unit().map_err(HawDBError::from_storage_error)?;
+        let unit = body
+            .work
+            .start_unit()
+            .map_err(HawDBError::from_storage_error)?;
         for byte in block {
-            output.push(char::from(HEX[usize::from(byte >> 4)]));
-            output.push(char::from(HEX[usize::from(byte & 15)]));
+            body.output.push(char::from(HEX[usize::from(byte >> 4)]));
+            body.output.push(char::from(HEX[usize::from(byte & 15)]));
         }
         unit.finish();
     }
-    work.checkpoint().map_err(HawDBError::from_storage_error)?;
-    Ok(output)
+    body.work
+        .checkpoint()
+        .map_err(HawDBError::from_storage_error)
 }
 
-fn strings(values: &[String], work: &CheckpointWorkContext) -> Result<String> {
-    let mut body = Body::new(work);
+fn write_strings(body: &mut Body<'_>, values: &[String]) -> Result<()> {
     for (position, value) in values.iter().enumerate() {
-        body.write(format_args!(
-            "{}{}",
-            if position == 0 { "" } else { ":" },
-            hex(value.as_bytes(), work)?
-        ))?;
+        if position != 0 {
+            body.write(format_args!(":"))?;
+        }
+        write_hex(body, value.as_bytes())?;
     }
-    work.checkpoint().map_err(HawDBError::from_storage_error)?;
-    Ok(body.output)
+    body.work
+        .checkpoint()
+        .map_err(HawDBError::from_storage_error)
 }
 
-fn numbers(values: impl Iterator<Item = u64>, work: &CheckpointWorkContext) -> Result<String> {
-    let mut body = Body::new(work);
+fn write_numbers(body: &mut Body<'_>, values: impl Iterator<Item = u64>) -> Result<()> {
     for (position, value) in values.enumerate() {
         body.write(format_args!(
             "{}{value}",
             if position == 0 { "" } else { "," }
         ))?;
     }
-    work.checkpoint().map_err(HawDBError::from_storage_error)?;
-    Ok(body.output)
+    body.work
+        .checkpoint()
+        .map_err(HawDBError::from_storage_error)
 }
 
 fn values_text(
@@ -483,44 +528,51 @@ fn values_text(
     Ok(body)
 }
 
-fn capture_text(
+fn write_capture_text(
+    body: &mut Body<'_>,
     capture: &RelationalPrimaryKeyChangeCapture,
-    work: &CheckpointWorkContext,
-) -> Result<(String, String)> {
+) -> Result<()> {
     let RelationalPrimaryKeyChangeCapture::Captured { tables, .. } = capture else {
-        let unit = work.start_unit().map_err(HawDBError::from_storage_error)?;
+        let unit = body
+            .work
+            .start_unit()
+            .map_err(HawDBError::from_storage_error)?;
         let result = encode_search_projection_relational_primary_key_changes(capture);
         unit.finish();
-        work.checkpoint().map_err(HawDBError::from_storage_error)?;
-        return result;
+        body.work
+            .checkpoint()
+            .map_err(HawDBError::from_storage_error)?;
+        let (kind, changes) = result?;
+        return body.write(format_args!("{kind}\t{changes}"));
     };
-    let mut body = Body::new(work);
+    body.write(format_args!("exact\t"))?;
     for (position, table) in tables.iter().enumerate() {
-        body.write(format_args!(
-            "{}{}=",
-            if position == 0 { "" } else { ";" },
-            hex(table.table.as_bytes(), work)?
-        ))?;
-        for (position, key) in table.primary_keys.iter().enumerate() {
-            let encoded =
-                crate::relational::encode_relational_primary_key_with_checkpoint_work(key, work)
-                    .map_err(|error| match error {
-                        crate::relational::CheckpointKeyEncodeError::Key(error) => {
-                            HawDBError::from_storage_error(error)
-                        }
-                        crate::relational::CheckpointKeyEncodeError::Work(error) => {
-                            HawDBError::from_storage_error(error)
-                        }
-                    })?;
-            body.write(format_args!(
-                "{}{}",
-                if position == 0 { "" } else { ":" },
-                hex(&encoded, work)?
-            ))?;
+        if position != 0 {
+            body.write(format_args!(";"))?;
+        }
+        write_hex(body, table.table.as_bytes())?;
+        body.write(format_args!("="))?;
+        for (key_pos, key) in table.primary_keys.iter().enumerate() {
+            let encoded = crate::relational::encode_relational_primary_key_with_checkpoint_work(
+                key, body.work,
+            )
+            .map_err(|error| match error {
+                crate::relational::CheckpointKeyEncodeError::Key(error) => {
+                    HawDBError::from_storage_error(error)
+                }
+                crate::relational::CheckpointKeyEncodeError::Work(error) => {
+                    HawDBError::from_storage_error(error)
+                }
+            })?;
+            if key_pos != 0 {
+                body.write(format_args!(":"))?;
+            }
+            write_hex(body, &encoded)?;
         }
     }
-    work.checkpoint().map_err(HawDBError::from_storage_error)?;
-    Ok(("exact".into(), body.output))
+    body.work
+        .checkpoint()
+        .map_err(HawDBError::from_storage_error)
 }
 
 fn ordered<T>(

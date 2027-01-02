@@ -747,3 +747,266 @@ fn scoring_overwrite_uses_final_resident_values_at_the_candidate_cap() {
         }
     }
 }
+
+#[test]
+fn scoring_variable_size_large_final_row_bounds_spare_slots_and_respects_downstream_stop() {
+    use hawdb_core::graph_rag::{MissingScoringFeature, ScoringCombination, ScoringProgram};
+    use hawdb_plan_cypher::SCORING_RERANK_SCORE_COLUMN;
+
+    let small = Binding::values(BTreeMap::from([
+        ("id".into(), Value::Int(1)),
+        ("score".into(), Value::Float(0.25)),
+        ("authority".into(), Value::Float(1.0)),
+    ]));
+    let large = Binding::values(BTreeMap::from([
+        ("id".into(), Value::Int(2)),
+        ("score".into(), Value::Float(0.75)),
+        ("authority".into(), Value::Float(1.0)),
+        ("body".into(), Value::String("x".repeat(4096))),
+    ]));
+    let extra = Binding::values(BTreeMap::from([
+        ("id".into(), Value::Int(3)),
+        ("score".into(), Value::Float(0.5)),
+        ("authority".into(), Value::Float(1.0)),
+    ]));
+
+    let small_scored_bytes = crate::binding::binding_memory_bytes_replacing_value(
+        &small,
+        SCORING_RERANK_SCORE_COLUMN,
+        &Value::Float(0.25),
+    );
+    let large_scored_bytes = crate::binding::binding_memory_bytes_replacing_value(
+        &large,
+        SCORING_RERANK_SCORE_COLUMN,
+        &Value::Float(0.75),
+    );
+    // Exact payload budget for [small, large] with zero spare room after both rows.
+    let budget = small_scored_bytes + large_scored_bytes;
+    let memory = ExecutionMemoryConfig {
+        query_memory_bytes: NonZeroUsize::new(2 * 1024 * 1024).unwrap(),
+        blocking_operator_bytes: NonZeroUsize::new(1024 * 1024).unwrap(),
+        batch_payload_bytes: NonZeroUsize::new(budget).unwrap(),
+        batch_rows: NonZeroUsize::new(32).unwrap(),
+        ..Default::default()
+    };
+    let catalog = Catalog::default();
+    let program = ScoringProgram::new(
+        ScoringCombination::WeightedSum,
+        MissingScoringFeature::Reject,
+        spec(),
+    )
+    .unwrap();
+
+    // First verify complete emission stays within payload + spare slot budget.
+    let ledger = QueryMemoryLedger::new(memory.query_memory_bytes);
+    let context = BatchExecutionContext {
+        catalog: &catalog,
+        memory: &memory,
+        memory_ledger: &ledger,
+        task_context: None,
+        observer: &crate::observer::NoopExecutionObserver,
+        graph: None,
+    };
+    let mut source = Source::new(vec![small.clone(), large.clone(), extra.clone()], 2);
+    let mut batches = Vec::new();
+    stream_scoring_program_batches(
+        &PhysicalPlan::EmptyExec,
+        "score",
+        &program,
+        1234,
+        3,
+        &mut source,
+        context,
+        ExecutionLimit::unlimited(),
+        &mut |batch| {
+            let payload: usize = batch
+                .iter()
+                .map(crate::binding::binding_memory_bytes)
+                .sum();
+            let spare = (batch.capacity() - batch.len()) * std::mem::size_of::<Binding>();
+            assert!(
+                payload + spare <= budget,
+                "scored batch footprint {} (payload={payload}, spare={spare}) exceeded budget {budget}",
+                payload + spare
+            );
+            batches.push(batch);
+            Ok(BatchControl::Continue)
+        },
+    )
+    .unwrap();
+    assert_eq!(batches.iter().map(Vec::len).sum::<usize>(), 3);
+    assert_eq!(ledger.snapshot().used_bytes, 0);
+
+    // Now verify downstream Stop halts after the first batch without emitting more batches.
+    let stop_ledger = QueryMemoryLedger::new(memory.query_memory_bytes);
+    let stop_context = BatchExecutionContext {
+        catalog: &catalog,
+        memory: &memory,
+        memory_ledger: &stop_ledger,
+        task_context: None,
+        observer: &crate::observer::NoopExecutionObserver,
+        graph: None,
+    };
+    let mut stop_source = Source::new(vec![small, large, extra], 2);
+    let mut emitted_batches = 0usize;
+    let control = stream_scoring_program_batches(
+        &PhysicalPlan::EmptyExec,
+        "score",
+        &program,
+        1234,
+        3,
+        &mut stop_source,
+        stop_context,
+        ExecutionLimit::unlimited(),
+        &mut |batch| {
+            let payload: usize = batch.iter().map(crate::binding::binding_memory_bytes).sum();
+            let spare = (batch.capacity() - batch.len()) * std::mem::size_of::<Binding>();
+            assert!(payload + spare <= budget);
+            emitted_batches += 1;
+            Ok(BatchControl::Stop)
+        },
+    )
+    .unwrap();
+    assert_eq!(control, BatchControl::Stop);
+    assert_eq!(emitted_batches, 1);
+    assert_eq!(stop_ledger.snapshot().used_bytes, 0);
+}
+
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+#[test]
+fn scoring_program_datetime_transform_and_stability_match_resident_and_spilled_top_n() {
+    use crate::observer::ExecutionObserver;
+    use crate::BlockingOperatorMemoryReport;
+    use hawdb_core::graph_rag::{
+        DecayTerm, MissingScoringFeature, ScoringCombination, ScoringProgram, StabilityModulator,
+        TermTransform,
+    };
+    use hawdb_core::temporal::parse_datetime;
+    use hawdb_plan_cypher::SCORING_RERANK_SCORE_COLUMN;
+    use std::cell::RefCell;
+    use std::num::NonZeroU64;
+
+    #[derive(Default)]
+    struct Reports(RefCell<Vec<BlockingOperatorMemoryReport>>);
+    impl ExecutionObserver for Reports {
+        fn record_blocking_memory_report(&self, report: BlockingOperatorMemoryReport) {
+            self.0.borrow_mut().push(report);
+        }
+    }
+    struct Directory(std::path::PathBuf);
+    impl Drop for Directory {
+        fn drop(&mut self) {
+            std::fs::remove_dir_all(&self.0).unwrap();
+        }
+    }
+
+    let base_dt = parse_datetime("2026-01-01T00:00:00Z").unwrap();
+    let ref_ms = (base_dt.unix_timestamp_nanos().div_euclid(1_000_000) + 20_000) as u64;
+    let originals: Vec<_> = (0..16)
+        .map(|ordinal| {
+            Binding::values(BTreeMap::from([
+                ("ordinal".into(), Value::Int(ordinal)),
+                ("score".into(), Value::Float(1.0 + (ordinal % 4) as f64)),
+                ("created".into(), Value::DateTime(base_dt)),
+                ("stability".into(), Value::Int(ordinal)),
+            ]))
+        })
+        .collect();
+    let program = ScoringProgram::new(
+        ScoringCombination::WeightedSum,
+        MissingScoringFeature::Reject,
+        ScoringSpec {
+            terms: vec![ScoringTerm {
+                weight: 1.0,
+                feature: ScoreFeature::SearchScore,
+            }],
+            decay: vec![DecayTerm {
+                feature: ScoreFeature::TimestampProperty("created".into()),
+                half_life: 10.0,
+                min_factor: 0.0,
+            }],
+        },
+    )
+    .unwrap()
+    .with_term_transform(0, TermTransform::Log1p)
+    .unwrap()
+    .with_decay_stability(
+        0,
+        StabilityModulator {
+            stability_property: "stability".into(),
+            transform: TermTransform::Log1p,
+            gain: 1.0,
+            min_scale: 0.5,
+            max_scale: 4.0,
+        },
+    )
+    .unwrap();
+    let catalog = Catalog::default();
+    let path = std::env::temp_dir().join(format!(
+        "hawdb-scoring-temporal-spill-{}",
+        std::process::id()
+    ));
+    std::fs::create_dir(&path).unwrap();
+    let directory = Directory(path);
+    let mut results = Vec::new();
+    for blocking_bytes in [65_536, 1024] {
+        let memory = ExecutionMemoryConfig {
+            blocking_operator_bytes: NonZeroUsize::new(blocking_bytes).unwrap(),
+            query_memory_bytes: NonZeroUsize::new(131_072).unwrap(),
+            batch_payload_bytes: NonZeroUsize::new(1024).unwrap(),
+            batch_rows: NonZeroUsize::new(4).unwrap(),
+            min_spill_free_bytes: NonZeroU64::MIN,
+            spill_directory: directory.0.clone(),
+            ..ExecutionMemoryConfig::default()
+        };
+        let ledger = QueryMemoryLedger::new(memory.query_memory_bytes);
+        let reports = Reports::default();
+        let context = BatchExecutionContext {
+            catalog: &catalog,
+            memory: &memory,
+            memory_ledger: &ledger,
+            task_context: None,
+            observer: &reports,
+            graph: None,
+        };
+        let mut source = Source::new(originals.clone(), 2);
+        let mut output = Vec::new();
+        stream_scoring_program_batches(
+            &PhysicalPlan::EmptyExec,
+            "score",
+            &program,
+            ref_ms,
+            8,
+            &mut source,
+            context,
+            ExecutionLimit::unlimited(),
+            &mut |batch| {
+                output.extend(batch);
+                Ok(BatchControl::Continue)
+            },
+        )
+        .unwrap();
+        assert_eq!(ledger.snapshot().used_bytes, 0);
+        assert_eq!(output.len(), 8);
+        let report = reports.0.borrow();
+        assert_eq!(report.len(), 1);
+        assert_eq!(report[0].operator, "ScoringProgramExec");
+        assert_eq!(
+            report[0].spill_run_count > 0,
+            blocking_bytes == 1024,
+            "both spill and resident paths must actually execute"
+        );
+        results.push(
+            output
+                .into_iter()
+                .map(|row| {
+                    let Value::Float(score) = row.values[SCORING_RERANK_SCORE_COLUMN] else {
+                        panic!("expected float score");
+                    };
+                    (row.values["ordinal"].clone(), score.to_bits())
+                })
+                .collect::<Vec<_>>(),
+        );
+    }
+    assert_eq!(results[0], results[1]);
+}

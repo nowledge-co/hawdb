@@ -35,6 +35,7 @@
 //! [`confirm_logical_dump_publication`] and, for an export,
 //! [`verify_logical_dump`].
 
+mod archive;
 mod export;
 mod files;
 mod import;
@@ -44,7 +45,7 @@ mod value;
 use std::num::NonZeroUsize;
 use std::path::Path;
 
-use crate::api::{Database, DatabaseReadTransaction, SchemaMigrationRegistry};
+use crate::api::{Database, DatabaseConfig, DatabaseReadTransaction, SchemaMigrationRegistry};
 use crate::embedded::HawDBEmbedded;
 use crate::{HawDBError, Result};
 
@@ -157,6 +158,12 @@ pub fn verify_logical_dump(path: impl AsRef<Path>) -> Result<LogicalDumpVerifyRe
     import::verify(path.as_ref())
 }
 
+/// Verifies a portable single-buffer logical dump archive (`HWDUMP01`) without
+/// touching the filesystem.
+pub fn verify_logical_dump_archive(bytes: &[u8]) -> Result<LogicalDumpVerifyReport> {
+    import::verify_archive(bytes)
+}
+
 /// Reconciles a publication that failed with
 /// [`HawDBError::PublishOutcomeUnknown`]: checks that `destination` is a
 /// directory and synchronizes it and its parent directory, so its name
@@ -182,6 +189,15 @@ impl DatabaseReadTransaction {
     ) -> Result<LogicalDumpExportReport> {
         export::export(self, destination.as_ref(), options)
     }
+
+    /// Encodes this pinned snapshot into a self-contained checksummed logical
+    /// dump archive (`HWDUMP01`) without touching the filesystem.
+    pub fn export_logical_dump_archive(
+        &self,
+        options: &LogicalDumpOptions,
+    ) -> Result<(Vec<u8>, LogicalDumpExportReport)> {
+        export::export_archive(self, options)
+    }
 }
 
 impl Database {
@@ -201,6 +217,43 @@ impl Database {
     ) -> Result<LogicalDumpExportReport> {
         self.begin_read_transaction()?
             .export_logical_dump(destination, options)
+    }
+
+    /// Exports the selected branch's current snapshot into a self-contained
+    /// checksummed logical dump archive (`HWDUMP01`) without touching the
+    /// filesystem.
+    pub fn export_logical_dump_archive(&self) -> Result<(Vec<u8>, LogicalDumpExportReport)> {
+        self.export_logical_dump_archive_with_options(&LogicalDumpOptions::default())
+    }
+
+    pub fn export_logical_dump_archive_with_options(
+        &self,
+        options: &LogicalDumpOptions,
+    ) -> Result<(Vec<u8>, LogicalDumpExportReport)> {
+        self.begin_read_transaction()?
+            .export_logical_dump_archive(options)
+    }
+
+    /// Builds a new in-memory database configured with `config` from a
+    /// self-contained logical dump archive (`HWDUMP01`) without touching the
+    /// filesystem.
+    pub fn import_logical_dump_archive_with_config(
+        bytes: &[u8],
+        config: DatabaseConfig,
+    ) -> Result<(Self, LogicalDumpImportReport)> {
+        Self::import_logical_dump_archive_with_options(
+            bytes,
+            config,
+            &LogicalDumpOptions::default(),
+        )
+    }
+
+    pub fn import_logical_dump_archive_with_options(
+        bytes: &[u8],
+        config: DatabaseConfig,
+        options: &LogicalDumpOptions,
+    ) -> Result<(Self, LogicalDumpImportReport)> {
+        import::import_archive(bytes, config, options, None)
     }
 
     /// Builds a new database at `destination` (which must not exist) from the
@@ -223,7 +276,24 @@ impl Database {
         destination: impl AsRef<Path>,
         options: &LogicalDumpOptions,
     ) -> Result<LogicalDumpImportReport> {
-        import::import(source.as_ref(), destination.as_ref(), options, None)
+        Self::import_logical_dump_with_index_mode(
+            source,
+            destination,
+            options,
+            crate::RelationalIndexMode::default(),
+        )
+    }
+
+    /// Imports into a private staging database. Persistent modes publish and
+    /// verify a checkpoint index generation before exposing the destination.
+    /// Open the result with the desired read mode on each handle.
+    pub fn import_logical_dump_with_index_mode(
+        source: impl AsRef<Path>,
+        destination: impl AsRef<Path>,
+        options: &LogicalDumpOptions,
+        mode: crate::RelationalIndexMode,
+    ) -> Result<LogicalDumpImportReport> {
+        import::import(source.as_ref(), destination.as_ref(), options, None, mode)
     }
 
     /// Imports like [`Database::import_logical_dump_with_options`], and first
@@ -245,6 +315,7 @@ impl Database {
             destination.as_ref(),
             options,
             Some(registries),
+            crate::RelationalIndexMode::default(),
         )
     }
 

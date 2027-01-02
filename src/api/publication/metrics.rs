@@ -14,9 +14,9 @@
 
 //! Fixed-memory qualification counters for the actual publication owner lock.
 
+use hawdb_core::time::Instant;
 use serde::Serialize;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::Instant;
 
 const BUCKETS: usize = 64;
 

@@ -39,27 +39,49 @@ impl<'a> VerifiedRetention<'a> {
         let work = verified.work;
         let resident_vector_absence_verified = verified.resident_vector_absence_verified;
         let resident_vector_receipt_verified = verified.resident_vector_receipt_verified;
-        let generations =
-            verified
-                .generations
-                .map_or_else(SearchProjectionGenerations::default, |current| {
-                    let rabitq = current.rabitq_generations.last().copied();
-                    SearchProjectionGenerations {
-                        lexical: current.lexical_generations.last().copied(),
-                        out_of_core: Some(current.active_generation),
-                        retained_lexical: current.lexical_generations,
-                        retained_out_of_core: current.out_of_core_generations,
-                        retained_mutation_runs: current.mutation_run_generations,
-                        // Only the captured, verified closure can name retained
-                        // standalone vector generations.
-                        rabitq,
-                        retained_rabitq: current.rabitq_generations,
-                        rabitq_remove_all: resident_vector_absence_verified,
-                        out_of_core_discovery_failed: false,
-                        rabitq_discovery_failed: !resident_vector_absence_verified
-                            && (!resident_vector_receipt_verified || rabitq.is_none()),
-                    }
-                });
+        let resident_snapshot_absent = verified.resident_snapshot_absent;
+        let mut fallback_merge = crate::out_of_core::recovery::FallbackClosureMerge {
+            prev_absent: false,
+            synced_absent_or_valid: false,
+            fallback_unreadable: false,
+        };
+        let generations = verified
+            .generations
+            .map(|mut current| {
+                fallback_merge =
+                    crate::out_of_core::recovery::merge_previous_closure_and_check_reclaim(
+                        root_label,
+                        &mut current,
+                    );
+                current
+            })
+            .map_or_else(SearchProjectionGenerations::default, |current| {
+                let rabitq = current.rabitq_generations.last().copied();
+                SearchProjectionGenerations {
+                    lexical: current.lexical_generations.last().copied(),
+                    out_of_core: Some(current.active_generation),
+                    retained_lexical: current.lexical_generations,
+                    retained_out_of_core: current.out_of_core_generations,
+                    retained_mutation_runs: current.mutation_run_generations,
+                    // Only the captured, verified closure can name retained
+                    // standalone vector generations.
+                    rabitq,
+                    retained_rabitq: current.rabitq_generations,
+                    rabitq_remove_all: resident_vector_absence_verified
+                        && !fallback_merge.fallback_unreadable,
+                    out_of_core_discovery_failed: false,
+                    rabitq_discovery_failed: (!resident_vector_absence_verified
+                        && (!resident_vector_receipt_verified || rabitq.is_none()))
+                        || fallback_merge.fallback_unreadable,
+                    unnumbered_resident_aliases_obsolete:
+                        crate::out_of_core::captured_selectors_allow_retiring_resident_aliases(
+                            publication,
+                        ),
+                    reclaim_unreferenced_previous: resident_snapshot_absent
+                        && fallback_merge.prev_absent
+                        && fallback_merge.synced_absent_or_valid,
+                }
+            });
         Ok(Self {
             publication,
             identity: publication.source_identity(),
@@ -130,8 +152,34 @@ impl<'a> CleanupSource<'a> {
             publication,
         })
     }
-    pub(super) fn protects<S: AsRef<str>>(&self, candidate: &CleanupCandidate<S>) -> bool {
-        self.publication.protects(candidate.artifact_key())
+    /// Atomically checks `protects(candidate)` and executes `remove()` under
+    /// the root's eviction-unlink serialization lock so a concurrent pooled
+    /// descriptor eviction cannot pin and close its FD between `protects()`
+    /// and `unlink()`. Returns `None` when `candidate` is protected.
+    pub(super) fn try_remove_if_unprotected<S: AsRef<str>>(
+        &self,
+        candidate: &CleanupCandidate<S>,
+        remove: impl FnOnce() -> io::Result<()>,
+    ) -> Option<io::Result<()>> {
+        self.publication.with_eviction_unlink_lock(|| {
+            if self.publication.protects(candidate.artifact_key()) {
+                None
+            } else {
+                Some(remove())
+            }
+        })
+    }
+    pub(super) fn try_remove_unnumbered_alias(
+        &self,
+        remove: impl FnOnce() -> io::Result<()>,
+    ) -> Option<io::Result<()>> {
+        self.publication.with_eviction_unlink_lock(|| {
+            if self.publication.has_readers() {
+                None
+            } else {
+                Some(remove())
+            }
+        })
     }
     pub(super) fn remove(&self, name: &str) -> io::Result<()> {
         self.directory

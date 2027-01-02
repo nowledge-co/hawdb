@@ -412,3 +412,90 @@ fn join_equalities_require_exactly_one_qualified_target_and_keep_the_first() {
         BTreeMap::from([("owner".to_owned(), column(Some("u"), "id"))])
     );
 }
+
+#[test]
+fn text_key_probes_require_a_complete_conjunct_and_obey_admission() {
+    let bind = |value: &SqlValue| match value {
+        SqlValue::Parameter(position) => Some(position.to_string()),
+        _ => None,
+    };
+    let list = Expr::unspanned(ExprKind::InList {
+        left: Box::new(Expr::column(column(Some("m"), "id"))),
+        values: [2, 1, 2]
+            .map(|p| Expr::value(SqlValue::Parameter(p)))
+            .to_vec(),
+        negated: false,
+    });
+    let small = compare("id", SqlComparisonOp::Eq, 1);
+    assert_eq!(plan_text_key_probes(&list, "id", 1, bind), None);
+    assert_eq!(
+        plan_text_key_probes(&list, "id", 2, bind),
+        Some(BTreeSet::from(["1".into(), "2".into()]))
+    );
+    assert_eq!(
+        plan_text_key_probes(&and(list.clone(), small.clone()), "id", 2, bind),
+        Some(BTreeSet::from(["1".into()]))
+    );
+    assert_eq!(plan_text_key_probes(&or(list, small), "id", 2, bind), None);
+    assert_eq!(
+        plan_text_key_probes(&compare("other", SqlComparisonOp::Eq, 1), "id", 1, bind),
+        None
+    );
+}
+
+#[test]
+fn conjunctive_in_lists_extract_only_positive_conjuncts() {
+    let positive = Expr::unspanned(ExprKind::InList {
+        left: Box::new(Expr::column(column(Some("m"), "thread_storage_id"))),
+        values: vec![
+            Expr::value(SqlValue::Parameter(1)),
+            Expr::value(SqlValue::Parameter(2)),
+        ],
+        negated: false,
+    });
+    let negated = Expr::unspanned(ExprKind::InList {
+        left: Box::new(Expr::column(column(None, "excluded_id"))),
+        values: vec![Expr::value(SqlValue::Parameter(3))],
+        negated: true,
+    });
+    let disjunctive = or(
+        Expr::unspanned(ExprKind::InList {
+            left: Box::new(Expr::column(column(None, "disjunct_id"))),
+            values: vec![Expr::value(SqlValue::Parameter(4))],
+            negated: false,
+        }),
+        compare("other", SqlComparisonOp::Eq, 5),
+    );
+    let predicate = and(positive, and(negated, disjunctive));
+    let mut lists = Vec::new();
+    collect_conjunctive_in_lists(&predicate, &mut lists);
+    assert_eq!(lists.len(), 1);
+    assert_eq!(lists[0].0.name, "thread_storage_id");
+    assert_eq!(lists[0].1.len(), 2);
+}
+
+#[test]
+fn visit_conjunctive_equalities_matches_collect_order_and_duplicates() {
+    let predicate = and(
+        and(
+            compare("a", SqlComparisonOp::Eq, 1),
+            compare("b", SqlComparisonOp::Eq, 2),
+        ),
+        and(
+            compare("a", SqlComparisonOp::Eq, 3),
+            or(
+                compare("ignored", SqlComparisonOp::Eq, 4),
+                compare("also_ignored", SqlComparisonOp::Eq, 5),
+            ),
+        ),
+    );
+    let mut collected = Vec::new();
+    collect_conjunctive_equalities(&predicate, &mut collected);
+    let mut visited = Vec::new();
+    visit_conjunctive_equalities(&predicate, &mut |col, val| visited.push((col, val)));
+    assert_eq!(visited, collected);
+    assert_eq!(visited.len(), 3);
+    assert_eq!(visited[0].0.name, "a");
+    assert_eq!(visited[1].0.name, "b");
+    assert_eq!(visited[2].0.name, "a");
+}

@@ -36,6 +36,8 @@ pub use registered::{
     RegisteredConsumerPreparation, RegisteredConsumerProjector, RegisteredConsumerRecovery,
 };
 
+#[doc(hidden)]
+pub mod block_reader;
 mod control;
 #[doc(hidden)]
 pub mod generation_metadata;
@@ -497,7 +499,7 @@ impl<'birth> ConsumerStationaryTargetLease<'birth> {
         }
         let task = permit.bind_task_context(task);
         let mut target = Self::acquire(birth, &task)?;
-        target.memory.host_admission = Some(std::sync::Arc::clone(&permit));
+        target.memory.host_admission = Some(std::sync::Arc::clone(&permit).into());
         target.host_admission = Some(permit);
         Ok(target)
     }
@@ -656,7 +658,7 @@ impl ConsumerCandidateOutput<'_, '_> {
         target_name: &str,
         expected: ObjectReference,
     ) -> Result<ConsumerCandidateArtifact> {
-        self.install_artifact_inner(source, source_name, target_name, expected, false)
+        self.install_artifact_inner(source, source_name, target_name, expected, false, None)
     }
 
     /// Reuse a producer artifact whose complete data barrier already finished.
@@ -669,8 +671,16 @@ impl ConsumerCandidateOutput<'_, '_> {
         source_name: &str,
         target_name: &str,
         expected: ObjectReference,
+        retained_staging: &mut Option<hawdb_storage::file_io::CopiedLinkStaging>,
     ) -> Result<ConsumerCandidateArtifact> {
-        self.install_artifact_inner(source, source_name, target_name, expected, true)
+        self.install_artifact_inner(
+            source,
+            source_name,
+            target_name,
+            expected,
+            true,
+            Some(retained_staging),
+        )
     }
 
     fn install_artifact_inner(
@@ -680,6 +690,7 @@ impl ConsumerCandidateOutput<'_, '_> {
         target_name: &str,
         expected: ObjectReference,
         sealed_link: bool,
+        retained_staging: Option<&mut Option<hawdb_storage::file_io::CopiedLinkStaging>>,
     ) -> Result<ConsumerCandidateArtifact> {
         use crate::build_memory::SPOOL_BUFFER_BYTES;
         use std::num::NonZeroUsize;
@@ -727,10 +738,20 @@ impl ConsumerCandidateOutput<'_, '_> {
                 ));
             }
             if length > self.remaining_bytes {
-                return Err(HawDBError::Storage(format!(
-                    "consumer candidate artifact requires {length} bytes, exceeding remaining {}",
-                    self.remaining_bytes
-                )));
+                return Err(crate::build_control::ConfiguredBudgetRefusal {
+                    resource: hawdb_core::ResourceBudgetKind::SpillBytes,
+                    scope: hawdb_core::ResourceBudgetScope::Operator,
+                    owner: "consumer candidate artifact",
+                    requested: length,
+                    used: 0,
+                    budget: self.remaining_bytes,
+                    budget_option: hawdb_core::ResourceBudgetOption::ConsumerCandidateSessionRemainingBytes,
+                    message: format!(
+                        "consumer candidate artifact requires {length} bytes, exceeding remaining {}",
+                        self.remaining_bytes
+                    ),
+                }
+                .into_error());
             }
             let mut hasher = ObjectReferenceWriter::new(ObjectKind::CheckpointArtifact, 1, length)
                 .map_err(|error| HawDBError::StorageIntegrity(error.to_string()))?;
@@ -788,7 +809,20 @@ impl ConsumerCandidateOutput<'_, '_> {
                 // native link is attempted, retain the charged bytes and born
                 // target custody even if its acknowledgement/barrier fails.
                 self.remaining_bytes -= length;
-                source.link_child_new(&target_context, source_name, &input, target, target_name)?;
+                let task = &self.task;
+                source.link_child_new_with_controls(
+                    &target_context,
+                    source_name,
+                    &input,
+                    target,
+                    target_name,
+                    hawdb_storage::file_io::LinkChildControls {
+                        cancel: &mut || {
+                            crate::build_control::checkpoint(task).map_err(std::io::Error::other)
+                        },
+                        retained_staging,
+                    },
+                )?;
             }
             target.sync(&target_context)?;
             Ok(ConsumerCandidateArtifact { length, reference })
@@ -818,10 +852,20 @@ impl ConsumerCandidateOutput<'_, '_> {
         let length = input.encoded_len(limits, &self.task)?;
         let length_u64 = length as u64;
         if length_u64 > self.remaining_bytes {
-            return Err(HawDBError::Storage(format!(
-                "consumer generation metadata requires {length_u64} bytes, exceeding remaining {}",
-                self.remaining_bytes
-            )));
+            return Err(crate::build_control::ConfiguredBudgetRefusal {
+                resource: hawdb_core::ResourceBudgetKind::SpillBytes,
+                scope: hawdb_core::ResourceBudgetScope::Operator,
+                owner: "consumer generation metadata",
+                requested: length_u64,
+                used: 0,
+                budget: self.remaining_bytes,
+                budget_option: hawdb_core::ResourceBudgetOption::ConsumerCandidateSessionRemainingBytes,
+                message: format!(
+                    "consumer generation metadata requires {length_u64} bytes, exceeding remaining {}",
+                    self.remaining_bytes
+                ),
+            }
+            .into_error());
         }
         let _frame = self.memory.spool.reserve(length)?;
         let _scratch = self.memory.spool.reserve(SPOOL_BUFFER_BYTES)?;

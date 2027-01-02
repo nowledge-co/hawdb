@@ -23,7 +23,10 @@ use std::collections::BTreeSet;
 use std::fmt::{self, Display, Formatter};
 use std::path::{Component, Path};
 
+const MAGIC_PREFIX: &[u8; 10] = b"HAWDBROOTV";
+const MAGIC_SUFFIX: &[u8; 1] = b"\0";
 const MAGIC: &[u8; 12] = b"HAWDBROOTV2\0";
+const FORMAT_VERSION: u16 = 2;
 const REFERENCE_BYTES: usize = 1 + 2 + 8 + 32;
 const MAX_CHECKPOINT_REFERENCES: usize = 4096;
 const MAX_CHECKPOINT_BINDINGS: usize = 4096;
@@ -64,6 +67,7 @@ pub struct SealedRoot {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SealedRootError {
     InvalidMagic,
+    UnsupportedFormat(hawdb_core::StorageFormatError),
     Truncated,
     ChecksumMismatch,
     TrailingBytes,
@@ -90,8 +94,12 @@ pub enum SealedRootError {
 
 impl Display for SealedRootError {
     fn fmt(&self, formatter: &mut Formatter<'_>) -> fmt::Result {
+        if let Self::UnsupportedFormat(error) = self {
+            return Display::fmt(error, formatter);
+        }
         let message = match self {
             Self::InvalidMagic => "sealed root has an unknown format",
+            Self::UnsupportedFormat(_) => unreachable!("handled above"),
             Self::Truncated => "sealed root is truncated",
             Self::ChecksumMismatch => "sealed root checksum mismatch",
             Self::TrailingBytes => "sealed root has trailing bytes",
@@ -125,7 +133,14 @@ impl Display for SealedRootError {
     }
 }
 
-impl std::error::Error for SealedRootError {}
+impl std::error::Error for SealedRootError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::UnsupportedFormat(error) => Some(error),
+            _ => None,
+        }
+    }
+}
 
 impl SealedRoot {
     /// Exclusive end of the contiguous WAL prefix covered by this root.
@@ -284,6 +299,23 @@ impl SealedRoot {
     }
 
     pub fn decode(encoded: &[u8]) -> Result<Self, SealedRootError> {
+        if let hawdb_core::VersionedMagic::Newer(found) =
+            hawdb_core::parse_versioned_magic_with_suffix(
+                MAGIC_PREFIX,
+                1,
+                MAGIC_SUFFIX,
+                encoded,
+                FORMAT_VERSION,
+            )
+        {
+            return Err(SealedRootError::UnsupportedFormat(
+                hawdb_core::StorageFormatError::unsupported_version(
+                    hawdb_core::SEALED_ROOT_FORMAT,
+                    found,
+                    FORMAT_VERSION,
+                ),
+            ));
+        }
         if encoded.len() > MAX_ENCODED_BYTES {
             return Err(SealedRootError::EncodedTooLarge);
         }
@@ -671,5 +703,34 @@ mod tests {
 
         let encoded = root.encode().expect("encode multiple path bindings");
         assert_eq!(SealedRoot::decode(&encoded), Ok(root));
+    }
+
+    #[test]
+    fn newer_sealed_root_magic_returns_typed_unsupported_format() {
+        let error = SealedRoot::decode(b"HAWDBROOTV3\0").expect_err("v3 sealed root must refuse");
+        assert_eq!(
+            error,
+            SealedRootError::UnsupportedFormat(
+                hawdb_core::StorageFormatError::UnsupportedVersion {
+                    format: hawdb_core::SEALED_ROOT_FORMAT,
+                    found: 3,
+                    supported: 2,
+                }
+            )
+        );
+        assert_eq!(
+            hawdb_core::HawDBError::from_storage_error(error),
+            hawdb_core::HawDBError::UnsupportedStorageFormat(
+                hawdb_core::StorageFormatError::UnsupportedVersion {
+                    format: hawdb_core::SEALED_ROOT_FORMAT,
+                    found: 3,
+                    supported: 2,
+                }
+            )
+        );
+        assert_eq!(
+            SealedRoot::decode(b"HAWDBROOTV0\0"),
+            Err(SealedRootError::Truncated)
+        );
     }
 }

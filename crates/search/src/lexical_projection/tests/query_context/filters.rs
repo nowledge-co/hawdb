@@ -118,15 +118,17 @@ fn denied_stable_filter_still_validates_every_posting() {
         "a",
         2,
         &postings,
-        &[1.0, 1.0],
-        &LexicalMiniDelta::default(),
-        None,
-        2.0,
+        DocumentScoreContext {
+            stream_idf: &[1.0, 1.0],
+            delta: &LexicalMiniDelta::default(),
+            global_statistics: None,
+            average_document_len: 2.0,
+            reuse_filter: true,
+        },
         &mut |_| {
             calls += 1;
             Ok(false)
         },
-        true,
         &mut collector,
     );
     assert!(

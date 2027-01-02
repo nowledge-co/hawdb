@@ -20,7 +20,7 @@ use hawdb_core::{
     Catalog, HawDBError, LabelId, RelTypeId, RuntimeCancellationToken, RuntimeTaskContext, Value,
 };
 use hawdb_plan_cypher::ProjectionExpression;
-use hawdb_storage::{NodeId, NodeRecord, RelId, RelRecord};
+use hawdb_storage_contracts::{NodeId, NodeRecord, RelId, RelRecord};
 use std::collections::BTreeSet;
 use std::num::NonZeroUsize;
 
@@ -939,7 +939,7 @@ fn projection_moves_unchanged_columns_and_copies_everything_else() {
         .iter()
         .map(|(name, value)| (name.clone(), value.as_ref().clone()))
         .collect::<BTreeMap<_, _>>();
-    let sources = claim_projection_values(values, &input);
+    let sources = claim_projection_values(PreparedProjectionValues::Map(values), &input);
     let claimed = sources
         .iter()
         .filter_map(|(name, source)| {

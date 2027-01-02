@@ -39,6 +39,14 @@ impl<'a> MetadataVisit<'a> {
             selected: Some(selected),
         }
     }
+
+    pub(super) fn keys(self) -> Option<&'a crate::MetadataKeys> {
+        self.keys
+    }
+
+    pub(super) fn selected_indexes(self) -> Option<&'a [usize]> {
+        self.selected
+    }
 }
 
 impl SearchOutOfCoreReader {
@@ -51,7 +59,36 @@ impl SearchOutOfCoreReader {
         plan: MetadataVisit<'_>,
         visit: impl FnMut(&SearchMetadataDocument) -> Result<()>,
     ) -> Result<()> {
+        self.visit_query_metadata_segment_unlocated(
+            artifact, segment, metrics, context, plan, visit,
+        )
+        .map_err(|error| artifact.locate(super::SegmentFile::Metadata, error))
+    }
+
+    fn visit_query_metadata_segment_unlocated(
+        &self,
+        artifact: &SearchOutOfCoreSegmentReader,
+        segment: &SearchSegmentDescriptorEntry,
+        metrics: &mut SearchOutOfCoreMetrics,
+        context: QueryContext<'_>,
+        plan: MetadataVisit<'_>,
+        visit: impl FnMut(&SearchMetadataDocument) -> Result<()>,
+    ) -> Result<()> {
         let layout = Self::artifact_layout_range(artifact, segment.segment_id)?;
+        if artifact.metadata_encoding == super::metadata_blocks::MetadataEncoding::Blocks1 {
+            return super::metadata_blocks::visit_segment(
+                super::metadata_blocks::SegmentRef {
+                    artifact,
+                    segment,
+                    layout,
+                    max_uncompressed_bytes: self.config.max_uncompressed_segment_bytes.get(),
+                },
+                metrics,
+                context,
+                plan,
+                visit,
+            );
+        }
         let range = layout.metadata;
         let input = crate::build_memory::read::QueryFileRange {
             file: &artifact.metadata_payload,
@@ -96,7 +133,10 @@ impl SearchOutOfCoreReader {
 }
 
 fn invalid(reason: &str) -> HawDBError {
-    HawDBError::Storage(format!("search metadata {reason}"))
+    HawDBError::SearchProjectionIntegrity {
+        detail: format!("search metadata {reason}"),
+        artifact: None,
+    }
 }
 
 fn visit_records(

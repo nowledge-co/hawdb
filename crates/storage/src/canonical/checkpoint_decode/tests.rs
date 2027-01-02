@@ -17,14 +17,14 @@ use super::*;
 fn payload(value: &Value, relationship: bool) -> Vec<u8> {
     let mut bytes = Vec::new();
     if relationship {
-        bytes.extend_from_slice(&1u64.to_le_bytes());
-        bytes.extend_from_slice(&2u64.to_le_bytes());
-        bytes.extend_from_slice(&3u32.to_le_bytes());
+        encode_varint_u64(1, &mut bytes);
+        encode_varint_u64(2, &mut bytes);
+        encode_varint_u32(3, &mut bytes);
     } else {
-        bytes.extend_from_slice(&0u32.to_le_bytes());
+        encode_varint_u32(0, &mut bytes);
     }
-    bytes.extend_from_slice(&1u32.to_le_bytes());
-    bytes.extend_from_slice(&0u32.to_le_bytes());
+    encode_varint_u32(1, &mut bytes);
+    encode_varint_u32(0, &mut bytes);
     encode_value(value, &mut bytes, 1).unwrap();
     bytes
 }
@@ -100,8 +100,8 @@ fn checkpoint_units_canonical_decode_matches_independent_corrupt_record_rejectio
         trailing.push(0);
         cases.push(trailing);
         let mut unknown_key = base.clone();
-        let offset = if is_relationship { 24 } else { 8 };
-        unknown_key[offset..offset + 4].copy_from_slice(&99u32.to_le_bytes());
+        let offset = if is_relationship { 4 } else { 2 };
+        unknown_key[offset] = 99;
         cases.push(unknown_key);
         let mut invalid_boolean = payload(&Value::Bool(true), is_relationship);
         *invalid_boolean.last_mut().unwrap() = 2;
@@ -237,6 +237,6 @@ fn checkpoint_units_canonical_shared_record_backend_generated_byte_mutations_agr
             }
         }
     }
-    assert_eq!(cases, 134_144);
+    assert_eq!(cases, 50_176);
     assert!(accepted > 0 && rejected > 0);
 }

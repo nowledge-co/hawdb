@@ -85,11 +85,14 @@ fn stable_identity_error(error: StableIdentityMappingError) -> HawDBError {
 pub(super) struct DurableStore {
     pub(super) previous_graph_generation: Option<u64>,
     pub(super) previous_adjacency_generation: Option<u64>,
+    pub(super) previous_property_projection_generation: Option<u64>,
     graph_artifact_generation: u64,
     pub(super) graph_artifact_source_commit_epoch: u64,
+    property_projection_generation: Option<u64>,
+    property_projection_source_commit_epoch: Option<u64>,
     pub(super) checkpoint_graph_catalog: Option<super::Catalog>,
     project_files: crate::file_descriptors::ProjectFileDescriptors,
-    _directory_lease: Arc<DatabaseDirectoryLease>,
+    pub(super) _directory_lease: Arc<DatabaseDirectoryLease>,
     pub(super) branch_runtime: Option<super::immutable_root::BranchRuntimeBinding>,
     pub(super) allocation_project: Option<crate::branch_project::CapturedProject>,
     // UUID-leased branch admission may reconstruct derived row/index deltas
@@ -125,6 +128,10 @@ pub(super) struct DurableStore {
     property_projection_manifest_encoded_checksum: Option<u64>,
     property_projection_manifest_encoded_sha256: Option<Sha256Digest>,
     pub(super) relational_row_generation_artifacts: Option<RelationalRowPageGenerationArtifacts>,
+    /// Cached in-memory flag for whether the bound row-page manifest is already
+    /// chunked (`SKRPGM06`), avoiding background manifest reopens and transient
+    /// FD usage on migrated stores.
+    pub(super) relational_row_dir_chunked: Option<bool>,
     pub(super) relational_overflow_generation_artifacts:
         Option<RelationalOverflowGenerationArtifacts>,
     pub(super) relational_index_generation_artifacts: Option<RelationalIndexGenerationArtifacts>,
@@ -137,11 +144,14 @@ pub(super) struct DurableStore {
     pub(super) wal_replay_start_lsn: u64,
     pub(super) next_lsn: u64,
     pub(super) wal_bytes: u64,
+    pub(super) synced_wal_bytes: u64,
     // Age of checkpoint debt, rather than time since the most recent write.
     // Reopening starts a fresh monotonic observation window; active writes
     // never move its beginning forward.
     pub(super) wal_uncheckpointed_since: Option<std::time::Instant>,
     pub(super) wal_tail_repair: Option<hawdb_storage::doctor::WalTailRepairReport>,
+    pub(super) wal_payload_scratch: Vec<u8>,
+    pub(super) wal_frame_scratch: Vec<u8>,
     wal_recovery_fence: Option<(PathBuf, Option<super::wal_fence::WalRecoveryFence>)>,
     /// Commit epoch recorded in binary WAL records (spec §3.4.3). Advisory:
     /// replay derives commit epochs from LSN order, exactly as before.
@@ -155,6 +165,9 @@ pub(super) struct DurableStore {
     pub(super) canonical_segments: Option<CanonicalSegmentReader>,
     pub(super) canonical_adjacency: Option<CanonicalAdjacencyReader>,
     pub(super) persistent_property_projection: Option<PersistentPropertyProjectionReader>,
+    /// Populated only when opened with `relational_only_v9_recovery` and a
+    /// planned v9 graph checkpoint format error was tolerated.
+    pub(super) skipped_v9_graph_format_error: Option<hawdb_core::StorageFormatError>,
     stable_id_mapping_reader: Option<Arc<StableIdentityMappingReader>>,
     pub(super) source_scan_reader: FileSegmentRangeReader,
     durability: DurabilityPolicy,
@@ -163,6 +176,7 @@ pub(super) struct DurableStore {
     max_record_bytes: Option<usize>,
     max_batch_operations: Option<usize>,
     pub(super) telemetry: Option<Arc<dyn StorageTelemetrySink>>,
+    pub(super) wal_sync_metrics: Option<Arc<hawdb_storage::telemetry::WalSyncMetrics>>,
     wal_sync_group: Option<WalSyncGroupState>,
     // Process-local knowledge, initialized only from the durable checkpoint.
     // Reading/replaying a WAL or choosing a synchronous future write policy
@@ -176,13 +190,22 @@ pub(super) struct DurableStore {
     /// Persistent property projection builds refused by a budget (#2019).
     pub(super) property_projection_budget_refusals: Arc<PropertyProjectionBudgetRefusals>,
     wal_free_space_probe: WalFreeSpaceProbeState,
+    disk_capacity_policy:
+        Arc<std::sync::RwLock<(Option<hawdb_storage::pressure::DiskCapacityPolicy>, u64)>>,
+    #[cfg(any(test, feature = "test-support"))]
+    pub(super) disk_capacity_sample_override: Option<Option<(u64, u64)>>,
+    #[cfg(any(test, feature = "test-support"))]
+    pub(super) destination_capacity_sample_override: Option<Option<(u64, u64)>>,
+    #[cfg(test)]
+    pub(super) backup_capacity_sample_override: Option<Option<(u64, u64)>>,
+    disk_capacity_monitor: Arc<hawdb_storage::pressure::disk_capacity::DiskCapacityMonitor>,
 }
 
 #[derive(Debug, Clone, Default)]
 struct WalFreeSpaceProbeState {
     last_available_bytes: Option<u64>,
     wal_bytes_since_probe: u64,
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-support"))]
     available_bytes_override: Option<u64>,
     #[cfg(test)]
     probe_count: u64,
@@ -225,6 +248,54 @@ pub(super) struct ObjectReclamationDebt {
 pub(super) use hawdb_storage::checkpoint::CheckpointImage;
 
 #[derive(Debug)]
+pub(super) struct StagedDirectoryLease {
+    slot: Arc<std::sync::Mutex<Option<PathBuf>>>,
+    path: PathBuf,
+}
+
+impl StagedDirectoryLease {
+    /// Runs atomic staging-directory creation while holding the custody slot
+    /// mutex and publishes custody only after creation succeeds (#2274).
+    ///
+    /// Holding the slot mutex across `create()` prevents both races:
+    /// - If a leaked same-generation `.checkpoint.<gen>.prepare` already
+    ///   exists, `create()` fails and the slot stays `None` throughout, so a
+    ///   scanner can never attribute that leaked directory to this owner.
+    /// - If `create()` succeeds, any scanner sampling the slot after seeing
+    ///   the new directory on disk blocks until `Some(reported)` is stored,
+    ///   preventing unreported-creation false positives.
+    pub(super) fn create_with<F, E>(
+        slot: &Arc<std::sync::Mutex<Option<PathBuf>>>,
+        create: F,
+    ) -> std::result::Result<(PathBuf, Self), E>
+    where
+        F: FnOnce() -> std::result::Result<PathBuf, E>,
+    {
+        let mut guard = slot.lock().unwrap_or_else(|error| error.into_inner());
+        let path = create()?;
+        let reported = std::fs::canonicalize(&path).unwrap_or_else(|_| path.clone());
+        *guard = Some(reported.clone());
+        drop(guard);
+        Ok((
+            path,
+            Self {
+                slot: Arc::clone(slot),
+                path: reported,
+            },
+        ))
+    }
+}
+
+impl Drop for StagedDirectoryLease {
+    fn drop(&mut self) {
+        let mut guard = self.slot.lock().unwrap_or_else(|error| error.into_inner());
+        if guard.as_ref() == Some(&self.path) {
+            *guard = None;
+        }
+    }
+}
+
+#[derive(Debug)]
 #[doc(hidden)]
 pub struct PreparedCheckpoint {
     pub(super) reclamation_work: crate::background::CheckpointWorkContext,
@@ -251,6 +322,11 @@ pub struct PreparedCheckpoint {
     pub(super) relational_row_compaction_report: Option<super::RelationalRowPageCompactionReport>,
     pub(super) manifest_artifacts: CheckpointManifestArtifacts,
     pub(super) staging_path: PathBuf,
+    pub(super) clear_row_dir_migrate: bool,
+    pub(super) staged_migrated_dir_gen: Option<u64>,
+    pub(super) relational_row_dir_chunked: Option<bool>,
+    // Last: cleared only after publication or discard removes staging_path.
+    pub(super) staging_lease: Option<StagedDirectoryLease>,
 }
 
 pub(super) use hawdb_storage::derived_repair::DerivedArtifactBuildConfig;
@@ -345,10 +421,13 @@ struct DurableStoreOpenOptions {
     max_batch_operations: Option<usize>,
     checkpoint_generation_retention: CheckpointGenerationRetention,
     automatic_tail_repair: Option<WalReplayConfig>,
+    disk_capacity_policy: Option<hawdb_storage::pressure::DiskCapacityPolicy>,
     /// Immutable object namespace for a branch-backed store. Ordinary stores
     /// derive it from `artifact_path`; branch materialization keeps objects in
     /// a sibling directory instead.
     immutable_object_root: Option<PathBuf>,
+    relational_only_v9_recovery: bool,
+    derived_repair: bool,
 }
 
 pub(super) use hawdb_storage::artifact_binding::{
@@ -364,6 +443,8 @@ pub(super) struct CanonicalAdjacencyCheckpointArtifacts {
 pub(super) struct CheckpointManifestArtifacts {
     pub(super) graph_generation: u64,
     pub(super) graph_source_commit_epoch: u64,
+    pub(super) property_projection_generation: u64,
+    pub(super) property_projection_source_commit_epoch: u64,
     pub(super) checkpoint: DurableArtifactMetadata,
     pub(super) relational_checkpoint: Option<DurableArtifactMetadata>,
     pub(super) canonical_manifest: DurableArtifactMetadata,
@@ -405,7 +486,12 @@ impl DurableStore {
         &self,
         proposed: crate::branch_project::ProjectSelector,
     ) -> Result<crate::branch_project::ProjectSelector> {
-        if self.read_only || self.branch_runtime.is_some() {
+        if self.read_only {
+            return Err(HawDBError::ReadOnly {
+                operation: "reserve_branch_project_identity",
+            });
+        }
+        if self.branch_runtime.is_some() {
             return Err(HawDBError::Storage(
                 "project bootstrap requires the writable legacy directory lease".into(),
             ));
@@ -437,6 +523,10 @@ impl DurableStore {
         self.project_files.io_context()
     }
 
+    pub(super) fn spill_io_context(&self) -> crate::file_descriptors::SpillIoContext {
+        self.project_files.spill_io_context()
+    }
+
     pub(super) fn file_descriptor_metrics(&self) -> crate::file_descriptors::FileDescriptorMetrics {
         self.project_files.metrics()
     }
@@ -464,10 +554,13 @@ impl DurableStore {
                 max_record_bytes: replay_config.max_record_bytes,
                 max_batch_operations: replay_config.max_batch_operations,
                 checkpoint_generation_retention: replay_config.checkpoint_generation_retention,
+                disk_capacity_policy: replay_config.disk_capacity_policy,
                 automatic_tail_repair: (replay_config.recovery_mode
                     == hawdb_storage::config::RecoveryMode::AutoRepairTornTail)
                     .then_some(replay_config),
                 immutable_object_root: None,
+                relational_only_v9_recovery: false,
+                derived_repair: false,
             },
         )
     }
@@ -475,11 +568,7 @@ impl DurableStore {
     pub(super) fn open_existing_only(
         path: &Path,
         durability: DurabilityPolicy,
-        segment_cache_capacity_bytes: u64,
-        max_graph_manifest_open_bytes: u64,
-        max_wal_bytes: Option<u64>,
-        max_record_bytes: Option<usize>,
-        max_batch_operations: Option<usize>,
+        replay_config: WalReplayConfig,
     ) -> Result<Self> {
         Self::validate_read_only_path(path)?;
         Self::open_existing(
@@ -488,15 +577,18 @@ impl DurableStore {
             DurableStoreOpenOptions {
                 read_only: true,
                 initialize_if_empty: false,
-                load_rebuildable_artifacts: true,
+                load_rebuildable_artifacts: !replay_config.relational_only_v9_recovery,
+                disk_capacity_policy: None,
                 automatic_tail_repair: None,
-                segment_cache_capacity_bytes,
-                max_graph_manifest_open_bytes,
-                max_wal_bytes,
-                max_record_bytes,
-                max_batch_operations,
+                segment_cache_capacity_bytes: replay_config.segment_cache_capacity_bytes,
+                max_graph_manifest_open_bytes: replay_config.max_graph_manifest_open_bytes,
+                max_wal_bytes: replay_config.max_bytes,
+                max_record_bytes: replay_config.max_record_bytes,
+                max_batch_operations: replay_config.max_batch_operations,
                 checkpoint_generation_retention: CheckpointGenerationRetention::default(),
                 immutable_object_root: None,
+                relational_only_v9_recovery: replay_config.relational_only_v9_recovery,
+                derived_repair: false,
             },
         )
     }
@@ -539,6 +631,7 @@ impl DurableStore {
                 read_only: true,
                 initialize_if_empty: false,
                 load_rebuildable_artifacts: false,
+                disk_capacity_policy: None,
                 automatic_tail_repair: None,
                 segment_cache_capacity_bytes,
                 max_graph_manifest_open_bytes,
@@ -547,6 +640,8 @@ impl DurableStore {
                 max_batch_operations,
                 checkpoint_generation_retention: CheckpointGenerationRetention::default(),
                 immutable_object_root: None,
+                relational_only_v9_recovery: false,
+                derived_repair: true,
             },
         )
     }
@@ -626,8 +721,11 @@ impl DurableStore {
             max_record_bytes: replay_config.max_record_bytes,
             max_batch_operations: replay_config.max_batch_operations,
             checkpoint_generation_retention: replay_config.checkpoint_generation_retention,
+            disk_capacity_policy: replay_config.disk_capacity_policy,
             automatic_tail_repair: None,
             immutable_object_root: None,
+            relational_only_v9_recovery: replay_config.relational_only_v9_recovery,
+            derived_repair: false,
         }
     }
 
@@ -649,8 +747,16 @@ impl DurableStore {
             max_batch_operations,
             checkpoint_generation_retention,
             automatic_tail_repair,
+            disk_capacity_policy,
             immutable_object_root,
+            relational_only_v9_recovery,
+            derived_repair,
         } = options;
+        if relational_only_v9_recovery && !read_only {
+            return Err(HawDBError::Semantic(
+                "relational-only v9 recovery requires a read-only store".to_string(),
+            ));
+        }
         if max_graph_manifest_open_bytes == 0 {
             return Err(HawDBError::Storage(
                 "max_graph_manifest_open_bytes must be non-zero".to_string(),
@@ -662,8 +768,14 @@ impl DurableStore {
             // An unmounted read-only runtime has no private files to inspect.
             Some(mount) => (mount.branch_lease, Some(mount.manifest)),
             None => {
-                let lease = DatabaseDirectoryLease::acquire(path)
-                    .map_err(HawDBError::from_storage_error)?;
+                let lease = if relational_only_v9_recovery {
+                    DatabaseDirectoryLease::acquire_read_only(path)
+                } else if read_only && !derived_repair {
+                    DatabaseDirectoryLease::acquire_read_only_requiring_lock(path)
+                } else {
+                    DatabaseDirectoryLease::acquire(path)
+                }
+                .map_err(HawDBError::from_storage_error)?;
                 if load_rebuildable_artifacts {
                     derived_repair::reject_pending_derived_artifact_repair(path)?;
                 }
@@ -706,27 +818,66 @@ impl DurableStore {
         let segment_cache = Arc::new(SegmentCache::new(segment_cache_capacity_bytes));
         let store_id = store_id_for_path(artifact_path)?;
         let mut graph_manifest_budget = GraphManifestOpenBudget::new(max_graph_manifest_open_bytes);
-        let canonical_segments = load_published_canonical_segments(
+        let mut skipped_v9_graph_format_error = None;
+        let canonical_segments = match load_published_canonical_segments(
             artifact_path,
             immutable_object_root.as_deref(),
             manifest,
             Arc::clone(&segment_cache),
             store_id,
             &mut graph_manifest_budget,
-        )?;
-        let canonical_adjacency = load_rebuildable_artifacts
-            .then(|| {
-                load_published_canonical_adjacency(
-                    artifact_path,
-                    manifest,
-                    Arc::clone(&segment_cache),
-                    store_id,
-                    &mut graph_manifest_budget,
-                )
-            })
-            .transpose()?
-            .flatten();
-        let persistent_property_projection = load_rebuildable_artifacts
+            read_only,
+        ) {
+            Ok(_) if relational_only_v9_recovery => None,
+            Ok(segments) => segments,
+            Err(error) if relational_only_v9_recovery => {
+                if let Some(format_error) =
+                    artifacts::planned_v9_graph_checkpoint_format_error(&error)
+                {
+                    skipped_v9_graph_format_error = Some(format_error);
+                    None
+                } else {
+                    return Err(error);
+                }
+            }
+            Err(error) => return Err(error),
+        };
+        let canonical_adjacency = if relational_only_v9_recovery {
+            match load_published_canonical_adjacency(
+                artifact_path,
+                manifest,
+                Arc::clone(&segment_cache),
+                store_id,
+                &mut graph_manifest_budget,
+            ) {
+                Ok(_) => None,
+                Err(error) => {
+                    if let Some(format_error) =
+                        artifacts::planned_v9_graph_checkpoint_format_error(&error)
+                    {
+                        skipped_v9_graph_format_error.get_or_insert(format_error);
+                        None
+                    } else {
+                        return Err(error);
+                    }
+                }
+            }
+        } else {
+            load_rebuildable_artifacts
+                .then(|| {
+                    load_published_canonical_adjacency(
+                        artifact_path,
+                        manifest,
+                        Arc::clone(&segment_cache),
+                        store_id,
+                        &mut graph_manifest_budget,
+                    )
+                })
+                .transpose()?
+                .flatten()
+        };
+        let persistent_property_projection = (load_rebuildable_artifacts
+            && !relational_only_v9_recovery)
             .then(|| {
                 load_published_property_projection(
                     artifact_path,
@@ -779,10 +930,16 @@ impl DurableStore {
             relational_checkpoint_encoded_sha256: None,
             previous_graph_generation: None,
             previous_adjacency_generation: None,
+            previous_property_projection_generation: None,
             graph_artifact_generation: manifest
                 .graph_generation()
                 .unwrap_or(manifest.checkpoint_epoch),
             graph_artifact_source_commit_epoch: manifest.graph_source_commit_epoch(),
+            property_projection_generation: manifest.property_projection_generation(),
+            property_projection_source_commit_epoch: manifest
+                .property_projection_manifest_encoded_len
+                .is_some()
+                .then(|| manifest.property_projection_source_commit_epoch()),
             checkpoint_graph_catalog: None,
             canonical_manifest_encoded_len: manifest.canonical_manifest_encoded_len,
             canonical_manifest_encoded_checksum: manifest.canonical_manifest_encoded_checksum,
@@ -801,6 +958,7 @@ impl DurableStore {
             property_projection_manifest_encoded_sha256: manifest
                 .property_projection_manifest_encoded_sha256,
             relational_row_generation_artifacts: manifest.relational_row_generation_artifacts,
+            relational_row_dir_chunked: None,
             relational_overflow_generation_artifacts: manifest
                 .relational_overflow_generation_artifacts,
             relational_index_generation_artifacts: manifest.relational_index_generation_artifacts,
@@ -813,9 +971,12 @@ impl DurableStore {
             wal_replay_start_lsn: manifest.wal_replay_start_lsn,
             next_lsn: manifest.next_lsn,
             wal_bytes,
+            synced_wal_bytes: wal_bytes,
             wal_uncheckpointed_since: (wal_bytes > WAL_BINARY_FILE_HEADER_BYTES as u64)
                 .then(std::time::Instant::now),
             wal_tail_repair,
+            wal_payload_scratch: Vec::new(),
+            wal_frame_scratch: Vec::new(),
             wal_recovery_fence: None,
             wal_commit_epoch: manifest.checkpoint_commit_epoch,
             max_wal_bytes,
@@ -827,6 +988,7 @@ impl DurableStore {
             canonical_segments,
             canonical_adjacency,
             persistent_property_projection,
+            skipped_v9_graph_format_error,
             stable_id_mapping_reader: None,
             source_scan_reader,
             durability,
@@ -835,6 +997,7 @@ impl DurableStore {
             max_record_bytes,
             max_batch_operations,
             telemetry: None,
+            wal_sync_metrics: None,
             wal_sync_group: None,
             known_durable_commit_epoch: manifest.checkpoint_commit_epoch,
             wal_namespace_known_durable: false,
@@ -843,11 +1006,59 @@ impl DurableStore {
             )),
             property_projection_budget_refusals: Arc::default(),
             wal_free_space_probe: WalFreeSpaceProbeState::default(),
+            disk_capacity_policy: Arc::new(std::sync::RwLock::new((disk_capacity_policy, 0))),
+            #[cfg(test)]
+            backup_capacity_sample_override: None,
+            disk_capacity_monitor: Arc::default(),
+            #[cfg(any(test, feature = "test-support"))]
+            disk_capacity_sample_override: None,
+            #[cfg(any(test, feature = "test-support"))]
+            destination_capacity_sample_override: None,
         })
     }
 
     pub(super) fn root_path(&self) -> &Path {
         &self.root_path
+    }
+
+    pub(super) fn disk_capacity_policy(
+        &self,
+    ) -> Option<hawdb_storage::pressure::DiskCapacityPolicy> {
+        self.disk_capacity_policy
+            .read()
+            .unwrap_or_else(|error| error.into_inner())
+            .0
+    }
+
+    pub(super) fn disk_capacity_policy_with_generation(
+        &self,
+    ) -> Option<(hawdb_storage::pressure::DiskCapacityPolicy, u64)> {
+        let guard = self
+            .disk_capacity_policy
+            .read()
+            .unwrap_or_else(|error| error.into_inner());
+        guard.0.map(|policy| (policy, guard.1))
+    }
+
+    pub(super) fn set_disk_capacity_policy(
+        &mut self,
+        policy: Option<hawdb_storage::pressure::DiskCapacityPolicy>,
+    ) {
+        let mut guard = self
+            .disk_capacity_policy
+            .write()
+            .unwrap_or_else(|error| error.into_inner());
+        let generation = self.disk_capacity_monitor.reset();
+        *guard = (policy, generation);
+        drop(guard);
+        self.wal_free_space_probe.last_available_bytes = None;
+    }
+
+    pub(super) fn set_disk_capacity_observer(
+        &self,
+        observer: Option<Arc<dyn hawdb_storage::pressure::DiskCapacityObserver>>,
+    ) {
+        self.disk_capacity_monitor.set_observer(observer);
     }
 
     pub(super) fn reserve_branch_admission_resources(
@@ -1016,4 +1227,74 @@ thread_local! {
     pub(in crate::store) static AFTER_CAPTURED_WAL_APPEND_OPEN: std::cell::RefCell<Option<Box<dyn FnOnce()>>> = const {
         std::cell::RefCell::new(None)
     };
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::RecoveryMode;
+    use crate::schema::Catalog;
+    use crate::store::GraphStore;
+    use hawdb_core::Value;
+    use std::collections::BTreeMap;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    #[test]
+    fn derived_repair_keeps_exclusive_lease_and_excludes_read_only_open() {
+        let nonce = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let path = std::env::temp_dir().join(format!(
+            "hawdb-derived-repair-lock-{}-{nonce}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&path).unwrap();
+        {
+            let mut catalog = Catalog::default();
+            let mut store = GraphStore::open(&path, &mut catalog).unwrap();
+            store
+                .create_node(
+                    &mut catalog,
+                    "Record",
+                    BTreeMap::from([("id".into(), Value::Int(7))]),
+                )
+                .unwrap();
+            store.checkpoint(&catalog).unwrap();
+        }
+
+        let replay = WalReplayConfig {
+            recovery_mode: RecoveryMode::Strict,
+            ..WalReplayConfig::default()
+        };
+        let _project_files = doctor::repair_file_descriptors(&path).unwrap();
+        let repair_store = DurableStore::open_for_derived_repair(
+            &path,
+            DurabilityPolicy::default(),
+            replay.segment_cache_capacity_bytes,
+            replay.max_graph_manifest_open_bytes,
+            replay.max_bytes,
+            replay.max_record_bytes,
+            replay.max_batch_operations,
+        )
+        .unwrap();
+        assert!(
+            repair_store._directory_lease.is_writable(),
+            "derived repair must hold a writable exclusive directory lease"
+        );
+        let mut reader_catalog = Catalog::default();
+        let err = GraphStore::open_read_only_with_durability_and_replay_config(
+            &path,
+            &mut reader_catalog,
+            DurabilityPolicy::default(),
+            replay,
+        )
+        .unwrap_err();
+        assert!(
+            err.to_string().contains("already open"),
+            "ordinary read-only open must be rejected during derived repair, got: {err}"
+        );
+        drop(repair_store);
+        std::fs::remove_dir_all(path).unwrap();
+    }
 }

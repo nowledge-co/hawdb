@@ -41,7 +41,9 @@ impl<'a> IndexedNodeStats<'a> {
     }
 
     pub(super) fn report(&self, observer: &dyn crate::observer::ExecutionObserver) {
-        use hawdb_storage::scan::{ScanPruningReport, ScanPruningStrategy, ScanPruningTargetKind};
+        use hawdb_storage_contracts::scan::{
+            ScanPruningReport, ScanPruningStrategy, ScanPruningTargetKind,
+        };
         let Some(property) = self.property.get() else {
             return;
         };
@@ -70,6 +72,34 @@ impl<'a> MatchRuntime<'a> {
         label: Option<LabelId>,
         row: &Binding,
     ) -> Result<Option<IndexedNodeAccess<'a>>> {
+        // One index union keeps equal keys and parallel paths distinct at
+        // the correct level. The comprehension still checks its full WHERE.
+        if let (Some((property, [a, b])), Some(label)) = (self.endpoint_keys, label)
+            && matches!(self.program.steps.first(),Some(GraphMatchStep::Node(first)) if std::ptr::eq(first,node))
+            && self
+                .context
+                .catalog
+                .has_scalar_property_index(label, property)
+        {
+            let keys = [Value::Int(a), Value::Int(b)];
+            let keys = &keys[..if a == b { 1 } else { 2 }];
+            let allocation = crate::scan::owned::admit_access_copy(
+                self.account,
+                self.context.task_context,
+                std::iter::once(property),
+                keys.iter(),
+            )?;
+            return Ok(Some(IndexedNodeAccess {
+                label,
+                property,
+                access: NodeProjectionAccess::PropertyValues {
+                    property: property.into(),
+                    values: keys.to_vec(),
+                },
+                reported: false,
+                _allocation: allocation,
+            }));
+        }
         if let Some(access) = self.pattern_property_access(node, label)? {
             return Ok(Some(access));
         }

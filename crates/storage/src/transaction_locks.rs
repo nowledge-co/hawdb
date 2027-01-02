@@ -26,6 +26,8 @@ use std::ops::Bound;
 
 #[cfg(test)]
 mod differential;
+mod scheduler;
+pub use scheduler::LockScheduler;
 
 pub const DEFAULT_LOCK_ESCALATION_ENTRIES_PER_TABLE: usize = 64;
 pub(crate) const DEFAULT_MAX_LOCK_TABLE_ENTRIES: usize = 65_536;
@@ -83,14 +85,20 @@ pub enum LockTarget {
     GraphRelationshipType {
         rel_type: String,
     },
+    GraphAllNodes,
     GraphNode {
         node_id: u64,
     },
+    GraphAllRelationships,
     GraphRelationship {
         relationship_id: u64,
     },
+    GraphAllNodeDeleteGuards,
     GraphNodeDeleteGuard {
         node_id: u64,
+    },
+    GraphAllAdjacency {
+        direction: GraphAdjacencyDirection,
     },
     GraphAdjacency {
         node_id: u64,
@@ -171,6 +179,13 @@ impl LockRequest {
         }
     }
 
+    pub fn graph_all_nodes(mode: LockMode) -> Self {
+        Self {
+            mode,
+            target: LockTarget::GraphAllNodes,
+        }
+    }
+
     pub fn graph_label(mode: LockMode, label: impl Into<String>) -> Self {
         Self {
             mode,
@@ -196,10 +211,31 @@ impl LockRequest {
         }
     }
 
+    pub fn graph_all_relationships(mode: LockMode) -> Self {
+        Self {
+            mode,
+            target: LockTarget::GraphAllRelationships,
+        }
+    }
+
     pub fn graph_node_delete_guard(mode: LockMode, node_id: u64) -> Self {
         Self {
             mode,
             target: LockTarget::GraphNodeDeleteGuard { node_id },
+        }
+    }
+
+    pub fn graph_all_node_delete_guards(mode: LockMode) -> Self {
+        Self {
+            mode,
+            target: LockTarget::GraphAllNodeDeleteGuards,
+        }
+    }
+
+    pub fn graph_all_adjacency(mode: LockMode, direction: GraphAdjacencyDirection) -> Self {
+        Self {
+            mode,
+            target: LockTarget::GraphAllAdjacency { direction },
         }
     }
 
@@ -298,11 +334,22 @@ impl LockTable {
                 let mode = covering_mode(request.mode, &narrow_locks);
                 LockRequest::relational_table(mode, table.to_string())
             }
-            LockTarget::GraphAdjacency {
-                node_id,
-                rel_type: Some(_),
-                direction,
-            } => {
+            LockTarget::GraphNode { .. } => {
+                let narrow_locks = self
+                    .locks
+                    .iter()
+                    .filter(|held| {
+                        held.transaction_id == transaction_id
+                            && matches!(held.request.target, LockTarget::GraphNode { .. })
+                    })
+                    .collect::<Vec<_>>();
+                if narrow_locks.len().saturating_add(1) <= self.limits.escalation_entries_per_table
+                {
+                    return request;
+                }
+                LockRequest::graph_all_nodes(covering_mode(request.mode, &narrow_locks))
+            }
+            LockTarget::GraphNodeDeleteGuard { .. } => {
                 let narrow_locks = self
                     .locks
                     .iter()
@@ -310,11 +357,7 @@ impl LockTable {
                         held.transaction_id == transaction_id
                             && matches!(
                                 held.request.target,
-                                LockTarget::GraphAdjacency {
-                                    node_id: held_node_id,
-                                    rel_type: Some(_),
-                                    direction: held_direction,
-                                } if held_node_id == *node_id && held_direction == *direction
+                                LockTarget::GraphNodeDeleteGuard { .. }
                             )
                     })
                     .collect::<Vec<_>>();
@@ -322,12 +365,87 @@ impl LockTable {
                 {
                     return request;
                 }
-                LockRequest::graph_adjacency(
-                    covering_mode(request.mode, &narrow_locks),
-                    *node_id,
-                    None,
-                    *direction,
-                )
+                LockRequest::graph_all_node_delete_guards(covering_mode(
+                    request.mode,
+                    &narrow_locks,
+                ))
+            }
+            LockTarget::GraphRelationship { .. } => {
+                let narrow_locks = self
+                    .locks
+                    .iter()
+                    .filter(|held| {
+                        held.transaction_id == transaction_id
+                            && matches!(held.request.target, LockTarget::GraphRelationship { .. })
+                    })
+                    .collect::<Vec<_>>();
+                if narrow_locks.len().saturating_add(1) <= self.limits.escalation_entries_per_table
+                {
+                    return request;
+                }
+                LockRequest::graph_all_relationships(covering_mode(request.mode, &narrow_locks))
+            }
+            LockTarget::GraphAdjacency {
+                node_id,
+                rel_type,
+                direction,
+            } => {
+                let direction_locks = self
+                    .locks
+                    .iter()
+                    .filter(|held| {
+                        held.transaction_id == transaction_id
+                            && matches!(
+                                held.request.target,
+                                LockTarget::GraphAdjacency {
+                                    direction: held_direction,
+                                    ..
+                                } if held_direction == *direction
+                            )
+                    })
+                    .collect::<Vec<_>>();
+                let mut distinct_nodes = BTreeSet::from([*node_id]);
+                for held in &direction_locks {
+                    if let LockTarget::GraphAdjacency {
+                        node_id: held_node_id,
+                        ..
+                    } = held.request.target
+                    {
+                        distinct_nodes.insert(held_node_id);
+                    }
+                }
+                if distinct_nodes.len() > self.limits.escalation_entries_per_table {
+                    return LockRequest::graph_all_adjacency(
+                        covering_mode(request.mode, &direction_locks),
+                        *direction,
+                    );
+                }
+                if rel_type.is_some() {
+                    let narrow_locks = direction_locks
+                        .into_iter()
+                        .filter(|held| {
+                            matches!(
+                                held.request.target,
+                                LockTarget::GraphAdjacency {
+                                    node_id: held_node_id,
+                                    rel_type: Some(_),
+                                    ..
+                                } if held_node_id == *node_id
+                            )
+                        })
+                        .collect::<Vec<_>>();
+                    if narrow_locks.len().saturating_add(1)
+                        > self.limits.escalation_entries_per_table
+                    {
+                        return LockRequest::graph_adjacency(
+                            covering_mode(request.mode, &narrow_locks),
+                            *node_id,
+                            None,
+                            *direction,
+                        );
+                    }
+                }
+                request
             }
             _ => request,
         }
@@ -453,9 +571,13 @@ fn lock_request_estimated_bytes(request: &LockRequest) -> usize {
             .saturating_add(bound_estimated_bytes(lower))
             .saturating_add(bound_estimated_bytes(upper)),
         LockTarget::GraphAllocation { .. }
+        | LockTarget::GraphAllNodes
         | LockTarget::GraphNode { .. }
+        | LockTarget::GraphAllRelationships
         | LockTarget::GraphRelationship { .. }
+        | LockTarget::GraphAllNodeDeleteGuards
         | LockTarget::GraphNodeDeleteGuard { .. }
+        | LockTarget::GraphAllAdjacency { .. }
         | LockTarget::GraphAdjacency { .. } => 0,
         LockTarget::GraphLabel { label } => label.len(),
         LockTarget::GraphRelationshipType { rel_type } => rel_type.len(),
@@ -488,17 +610,50 @@ fn bound_estimated_bytes(bound: &Bound<RelationalKey>) -> usize {
     )
 }
 
+/// Largest queue for which waiters that only indirectly wait for a requester
+/// are passed as well (see `LockWaitQueue::blockers_for_holder`).
+pub const MAX_INDIRECT_WAITERS: usize = 64;
+
 /// Bounded FIFO metadata for requests waiting on logical locks. One request
 /// per transaction may wait at a time; callers serialize all operations with
 /// the granted lock table. Compatible requests may pass older waiters.
 #[derive(Debug, Default)]
 pub struct LockWaitQueue {
     requests: VecDeque<HeldLock>,
+    labels: BTreeMap<u64, String>,
     estimated_bytes: usize,
     limits: LockTableLimits,
 }
 
 impl LockWaitQueue {
+    /// Associates a diagnostic label with `transaction_id` for deadlock error
+    /// formatting (#2157). Cleared when [`Self::clear_label`] is called.
+    pub fn set_label(&mut self, transaction_id: u64, label: impl Into<String>) {
+        self.labels.insert(transaction_id, label.into());
+    }
+
+    pub fn clear_label(&mut self, transaction_id: u64) {
+        self.labels.remove(&transaction_id);
+    }
+
+    pub(crate) fn wait_edge(
+        &self,
+        waiter: u64,
+        blocker: u64,
+    ) -> Option<hawdb_core::DeadlockWaitEdge> {
+        let held = self
+            .requests
+            .iter()
+            .find(|entry| entry.transaction_id == waiter)?;
+        Some(hawdb_core::DeadlockWaitEdge {
+            waiter,
+            waiter_label: self.labels.get(&waiter).cloned(),
+            blocker,
+            blocker_label: self.labels.get(&blocker).cloned(),
+            mode: lock_mode_label(held.request.mode).to_string(),
+            target: redacted_lock_target(&held.request.target),
+        })
+    }
     pub fn enqueue(&mut self, transaction_id: u64, request: &LockRequest) -> Result<()> {
         if let Some(existing) = self
             .requests
@@ -554,45 +709,245 @@ impl LockWaitQueue {
             .collect()
     }
 
-    /// Derive dependencies from current ownership and queue order, rather than
-    /// retaining stale edges after grant, timeout, rollback or cancellation.
-    /// The BFS stores only visited waiters and parents, not a quadratic graph.
-    pub fn check_deadlock(&self, transaction_id: u64, locks: &LockTable) -> Result<()> {
-        let requests = self
-            .requests
+    /// Queue-order blockers of `request`, except older waiters that wait for
+    /// `transaction_id`, directly (a lock it already holds) or indirectly.
+    ///
+    /// FIFO priority exists so that arrivals cannot starve an older waiter.
+    /// A requester that holds what the older waiter is waiting for is not an
+    /// arrival that starves it: queueing the requester behind that waiter
+    /// would make a certain cycle (requester -> waiter -> requester), for
+    /// example a maintenance `Database` exclusive request queued behind a user
+    /// transaction's row lock, which then asks for another lock. Letting the
+    /// holder proceed cannot starve the waiter: the set of holders it waits for
+    /// only shrinks, because new conflicting requests queue behind it.
+    pub fn blockers_for_holder(
+        &self,
+        transaction_id: u64,
+        request: &LockRequest,
+        locks: &LockTable,
+    ) -> BTreeSet<u64> {
+        if self.requests.len() > MAX_INDIRECT_WAITERS {
+            return self
+                .direct_blockers(transaction_id, request, locks)
+                .collect();
+        }
+        let mut reaching = None;
+        self.requests
             .iter()
-            .map(|pending| (pending.transaction_id, &pending.request))
-            .collect::<BTreeMap<_, _>>();
-        let mut parents = BTreeMap::from([(transaction_id, None)]);
-        let mut pending = VecDeque::from([transaction_id]);
-        while let Some(waiter) = pending.pop_front() {
-            let Some(request) = requests.get(&waiter) else {
-                continue; // An active owner that is not waiting cannot close a cycle.
-            };
-            let mut blockers = locks.blockers(waiter, request);
-            blockers.extend(self.blockers(waiter, request));
-            for blocker in blockers {
-                if blocker == transaction_id {
-                    let mut path = vec![waiter];
-                    let mut cursor = waiter;
-                    while let Some(parent) = parents[&cursor] {
-                        path.push(parent);
-                        cursor = parent;
-                    }
-                    path.reverse();
-                    path.push(transaction_id);
-                    return Err(deadlock_error(transaction_id, &path));
-                }
-                if requests.contains_key(&blocker)
-                    && let std::collections::btree_map::Entry::Vacant(entry) =
-                        parents.entry(blocker)
-                {
-                    entry.insert(Some(waiter));
-                    pending.push_back(blocker);
+            .take_while(|r| r.transaction_id != transaction_id)
+            .filter(|r| requests_conflict(&r.request, request))
+            .filter(|r| {
+                !reaching
+                    .get_or_insert_with(|| {
+                        self.plain_edges(locks, transaction_id)
+                            .reaching(transaction_id)
+                    })
+                    .contains(&r.transaction_id)
+            })
+            .map(|r| r.transaction_id)
+            .collect()
+    }
+
+    // A large queue only needs the requester's grants. Build this list once,
+    // and only if a conflicting older request actually exists.
+    fn direct_blockers<'a>(
+        &'a self,
+        id: u64,
+        request: &'a LockRequest,
+        locks: &'a LockTable,
+    ) -> impl Iterator<Item = u64> + 'a {
+        let mut owned = None;
+        self.requests
+            .iter()
+            .take_while(move |r| r.transaction_id != id)
+            .filter(move |r| requests_conflict(&r.request, request))
+            .filter(move |r| {
+                let held = owned.get_or_insert_with(|| {
+                    locks
+                        .locks
+                        .iter()
+                        .filter(|h| h.transaction_id == id)
+                        .map(|h| &h.request)
+                        .collect::<Vec<_>>()
+                });
+                !held.iter().any(|h| requests_conflict(h, &r.request))
+            })
+            .map(|r| r.transaction_id)
+    }
+
+    /// Only queued owners can extend a path. For a requester outside the
+    /// queue, one extra mask records waiters blocked by its grants.
+    fn plain_edges(&self, locks: &LockTable, target: u64) -> PlainEdges {
+        assert!(self.requests.len() <= MAX_INDIRECT_WAITERS);
+        let ids: Vec<_> = self.requests.iter().map(|r| r.transaction_id).collect();
+        let mut out = vec![0_u64; ids.len()];
+        let mut hard = vec![0_u64; ids.len()];
+        let mut external = 0;
+        for (index, waiter) in self.requests.iter().enumerate() {
+            for (older_index, older) in self.requests.iter().take(index).enumerate() {
+                if requests_conflict(&older.request, &waiter.request) {
+                    out[index] |= 1 << older_index;
                 }
             }
         }
-        Ok(())
+        for held in &locks.locks {
+            let owner = ids.iter().position(|&id| id == held.transaction_id);
+            if owner.is_none() && held.transaction_id != target {
+                continue;
+            }
+            for (i, waiter) in self.requests.iter().enumerate() {
+                if owner != Some(i) && requests_conflict(&held.request, &waiter.request) {
+                    if let Some(j) = owner {
+                        out[i] |= 1 << j;
+                        hard[j] |= 1 << i;
+                    } else {
+                        external |= 1 << i;
+                    }
+                }
+            }
+        }
+        PlainEdges {
+            ids,
+            out,
+            hard,
+            external,
+        }
+    }
+
+    /// Reference each grant at most once, irrespective of fan-out. Owners
+    /// outside the queue cannot extend a path back to the requester.
+    pub fn check_deadlock(&self, root: u64, locks: &LockTable) -> Result<()> {
+        let mut waiting: BTreeMap<_, _> = self
+            .requests
+            .iter()
+            .enumerate()
+            .map(|(i, r)| (r.transaction_id, (i, Vec::new())))
+            .collect();
+        for held in &locks.locks {
+            if let Some((_, grants)) = waiting.get_mut(&held.transaction_id) {
+                grants.push(&held.request);
+            }
+        }
+        // BFS only needs undiscovered vertices and the edge back to root.
+        // Removing a discovered blocker also avoids repeatedly allocating
+        // the same dense FIFO rows. Keep the usual sorted tie breaking.
+        let mut candidates: Vec<_> = waiting.iter().collect();
+        let mut edges = None;
+        check_cycle(
+            root,
+            |id| waiting.contains_key(&id),
+            |id| {
+                let (pos, held) = &waiting[&id];
+                let request = &self.requests[*pos].request;
+                let mut blockers = BTreeSet::new();
+                let mut reaching = None;
+                let mut bypass = |other: u64, older: &LockRequest| {
+                    if self.requests.len() > MAX_INDIRECT_WAITERS {
+                        return held.iter().any(|grant| requests_conflict(grant, older));
+                    }
+                    reaching
+                        .get_or_insert_with(|| {
+                            edges
+                                .get_or_insert_with(|| self.plain_edges(locks, root))
+                                .reaching(id)
+                        })
+                        .contains(&other)
+                };
+                candidates.retain(|&(&other, (prior, grants))| {
+                    if other == id {
+                        return other == root;
+                    }
+                    let older = &self.requests[*prior].request;
+                    if grants.iter().any(|grant| requests_conflict(grant, request))
+                        || (prior < pos
+                            && requests_conflict(older, request)
+                            && !bypass(other, older))
+                    {
+                        blockers.insert(other);
+                        return other == root;
+                    }
+                    true
+                });
+                blockers
+            },
+            |waiter, blocker| self.wait_edge(waiter, blocker),
+        )
+    }
+}
+
+// Both the incremental scheduler and the full-scan fallback must report the
+// same deterministic shortest cycle. Each queued vertex is visited once.
+fn check_cycle(
+    transaction_id: u64,
+    waiting: impl Fn(u64) -> bool,
+    mut blockers_for: impl FnMut(u64) -> BTreeSet<u64>,
+    mut edge_for: impl FnMut(u64, u64) -> Option<hawdb_core::DeadlockWaitEdge>,
+) -> Result<()> {
+    if !waiting(transaction_id) {
+        return Ok(());
+    }
+    let mut parents = BTreeMap::from([(transaction_id, None)]);
+    let mut pending = VecDeque::from([transaction_id]);
+    while let Some(waiter) = pending.pop_front() {
+        for blocker in blockers_for(waiter) {
+            if blocker == transaction_id {
+                let mut path = vec![waiter];
+                let mut cursor = waiter;
+                while let Some(parent) = parents[&cursor] {
+                    path.push(parent);
+                    cursor = parent;
+                }
+                path.reverse();
+                path.push(transaction_id);
+                let edges = path
+                    .windows(2)
+                    .filter_map(|pair| edge_for(pair[0], pair[1]))
+                    .collect();
+                return Err(deadlock_error_with_edges(transaction_id, &path, edges));
+            }
+            if waiting(blocker)
+                && let std::collections::btree_map::Entry::Vacant(entry) = parents.entry(blocker)
+            {
+                entry.insert(Some(waiter));
+                pending.push_back(blocker);
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Plain wait-for edges between queued requests, by index into the queue.
+struct PlainEdges {
+    ids: Vec<u64>,
+    /// Bit j of row i represents a dependency on queued transaction j.
+    out: Vec<u64>,
+    /// Waiters blocked by each queued owner, excluding FIFO-only edges.
+    hard: Vec<u64>,
+    external: u64,
+}
+
+impl PlainEdges {
+    fn reaching(&self, target: u64) -> BTreeSet<u64> {
+        let target_index = self.ids.iter().position(|id| *id == target);
+        // The last hop must be an ownership conflict. Do not pass through
+        // the target itself to justify a bypass with its own FIFO edge.
+        let mut reaching = target_index.map_or(self.external, |t| self.hard[t]);
+        loop {
+            let mut next = reaching;
+            for (index, edges) in self.out.iter().enumerate() {
+                if Some(index) != target_index && edges & reaching != 0 {
+                    next |= 1 << index;
+                }
+            }
+            if next == reaching {
+                break;
+            }
+            reaching = next;
+        }
+        (0..self.ids.len())
+            .filter(|&index| Some(index) != target_index && reaching >> index & 1 == 1)
+            .map(|index| self.ids[index])
+            .collect()
     }
 }
 
@@ -714,6 +1069,29 @@ fn target_covers(held: &LockTarget, requested: &LockTarget) -> bool {
                 rel_type: requested,
             },
         ) => held == requested,
+        (LockTarget::GraphAllNodes, LockTarget::GraphAllNodes | LockTarget::GraphNode { .. }) => {
+            true
+        }
+        (
+            LockTarget::GraphAllNodeDeleteGuards,
+            LockTarget::GraphAllNodeDeleteGuards | LockTarget::GraphNodeDeleteGuard { .. },
+        ) => true,
+        (
+            LockTarget::GraphAllRelationships,
+            LockTarget::GraphAllRelationships | LockTarget::GraphRelationship { .. },
+        ) => true,
+        (
+            LockTarget::GraphAllAdjacency {
+                direction: held_direction,
+            },
+            LockTarget::GraphAllAdjacency {
+                direction: requested_direction,
+            }
+            | LockTarget::GraphAdjacency {
+                direction: requested_direction,
+                ..
+            },
+        ) => held_direction == requested_direction,
         (LockTarget::GraphNode { node_id: held }, LockTarget::GraphNode { node_id: requested })
         | (
             LockTarget::GraphNodeDeleteGuard { node_id: held },
@@ -807,6 +1185,39 @@ fn targets_overlap(left: &LockTarget, right: &LockTarget) -> bool {
             LockTarget::GraphRelationshipType { rel_type: left },
             LockTarget::GraphRelationshipType { rel_type: right },
         ) => left == right,
+        (LockTarget::GraphAllNodes, LockTarget::GraphAllNodes | LockTarget::GraphNode { .. })
+        | (LockTarget::GraphNode { .. }, LockTarget::GraphAllNodes) => true,
+        (
+            LockTarget::GraphAllNodeDeleteGuards,
+            LockTarget::GraphAllNodeDeleteGuards | LockTarget::GraphNodeDeleteGuard { .. },
+        )
+        | (LockTarget::GraphNodeDeleteGuard { .. }, LockTarget::GraphAllNodeDeleteGuards) => true,
+        (
+            LockTarget::GraphAllRelationships,
+            LockTarget::GraphAllRelationships | LockTarget::GraphRelationship { .. },
+        )
+        | (LockTarget::GraphRelationship { .. }, LockTarget::GraphAllRelationships) => true,
+        (
+            LockTarget::GraphAllAdjacency {
+                direction: left_direction,
+            },
+            LockTarget::GraphAllAdjacency {
+                direction: right_direction,
+            }
+            | LockTarget::GraphAdjacency {
+                direction: right_direction,
+                ..
+            },
+        )
+        | (
+            LockTarget::GraphAdjacency {
+                direction: left_direction,
+                ..
+            },
+            LockTarget::GraphAllAdjacency {
+                direction: right_direction,
+            },
+        ) => left_direction == right_direction,
         (LockTarget::GraphNode { node_id: left }, LockTarget::GraphNode { node_id: right })
         | (
             LockTarget::GraphNodeDeleteGuard { node_id: left },
@@ -905,6 +1316,10 @@ fn lock_target_cmp(left: &LockTarget, right: &LockTarget) -> Ordering {
             LockTarget::GraphNodeDeleteGuard { node_id: right },
         ) => left.cmp(right),
         (
+            LockTarget::GraphAllAdjacency { direction: left },
+            LockTarget::GraphAllAdjacency { direction: right },
+        ) => left.cmp(right),
+        (
             LockTarget::GraphAdjacency {
                 node_id: left_node,
                 rel_type: left_type,
@@ -931,10 +1346,14 @@ fn lock_target_rank(target: &LockTarget) -> u8 {
         LockTarget::GraphAllocation { .. } => 3,
         LockTarget::GraphLabel { .. } => 4,
         LockTarget::GraphRelationshipType { .. } => 5,
-        LockTarget::GraphNode { .. } => 6,
-        LockTarget::GraphNodeDeleteGuard { .. } => 7,
-        LockTarget::GraphRelationship { .. } => 8,
-        LockTarget::GraphAdjacency { .. } => 9,
+        LockTarget::GraphAllNodes => 6,
+        LockTarget::GraphNode { .. } => 7,
+        LockTarget::GraphAllNodeDeleteGuards => 8,
+        LockTarget::GraphNodeDeleteGuard { .. } => 9,
+        LockTarget::GraphAllRelationships => 10,
+        LockTarget::GraphRelationship { .. } => 11,
+        LockTarget::GraphAllAdjacency { .. } => 12,
+        LockTarget::GraphAdjacency { .. } => 13,
     }
 }
 
@@ -960,11 +1379,96 @@ fn upper_is_before_lower(upper: &Bound<RelationalKey>, lower: &Bound<RelationalK
     }
 }
 
+fn lock_mode_label(mode: LockMode) -> &'static str {
+    match mode {
+        LockMode::Shared => "Shared",
+        LockMode::Exclusive => "Exclusive",
+        LockMode::OptimisticCommit => "OptimisticCommit",
+    }
+}
+
+fn bound_kind(bound: &Bound<RelationalKey>) -> &'static str {
+    match bound {
+        Bound::Unbounded => "unbounded",
+        Bound::Included(_) => "incl",
+        Bound::Excluded(_) => "excl",
+    }
+}
+
+/// Returns a human-readable, redacted description of `target` suitable for
+/// deadlock errors (#2157). Relational key boundary values are never included
+/// verbatim so user data cannot leak into logs or error messages.
+pub fn redacted_lock_target(target: &LockTarget) -> String {
+    match target {
+        LockTarget::Database => "database".to_string(),
+        LockTarget::RelationalTable { table } => format!("relational_table({table})"),
+        LockTarget::RelationalRange {
+            namespace: LockNamespace::RelationalIndex { table, columns },
+            lower,
+            upper,
+        } => {
+            let shape = if lower == upper && matches!(lower, Bound::Included(_)) {
+                "point".to_string()
+            } else {
+                format!("{}:{}", bound_kind(lower), bound_kind(upper))
+            };
+            format!("relational_range({table}[{}], {shape})", columns.join(","))
+        }
+        LockTarget::GraphAllocation { kind } => match kind {
+            GraphAllocationKind::Node => "graph_allocation(node)".to_string(),
+            GraphAllocationKind::Relationship => "graph_allocation(relationship)".to_string(),
+        },
+        LockTarget::GraphLabel { label } => format!("graph_label({label})"),
+        LockTarget::GraphRelationshipType { rel_type } => {
+            format!("graph_relationship_type({rel_type})")
+        }
+        LockTarget::GraphAllNodes => "graph_all_nodes".to_string(),
+        LockTarget::GraphNode { node_id } => format!("graph_node({node_id})"),
+        LockTarget::GraphAllRelationships => "graph_all_relationships".to_string(),
+        LockTarget::GraphRelationship { relationship_id } => {
+            format!("graph_relationship({relationship_id})")
+        }
+        LockTarget::GraphAllNodeDeleteGuards => "graph_all_node_delete_guards".to_string(),
+        LockTarget::GraphNodeDeleteGuard { node_id } => {
+            format!("graph_node_delete_guard({node_id})")
+        }
+        LockTarget::GraphAllAdjacency { direction } => match direction {
+            GraphAdjacencyDirection::Outgoing => "graph_all_adjacency(outgoing)".to_string(),
+            GraphAdjacencyDirection::Incoming => "graph_all_adjacency(incoming)".to_string(),
+        },
+        LockTarget::GraphAdjacency {
+            node_id,
+            rel_type,
+            direction,
+        } => {
+            let dir = match direction {
+                GraphAdjacencyDirection::Outgoing => "outgoing",
+                GraphAdjacencyDirection::Incoming => "incoming",
+            };
+            match rel_type {
+                Some(rel_type) => {
+                    format!("graph_adjacency(node={node_id}, rel_type={rel_type}, dir={dir})")
+                }
+                None => format!("graph_adjacency(node={node_id}, dir={dir})"),
+            }
+        }
+    }
+}
+
 fn deadlock_error(victim: u64, cycle: &[u64]) -> HawDBError {
+    deadlock_error_with_edges(victim, cycle, Vec::new())
+}
+
+fn deadlock_error_with_edges(
+    victim: u64,
+    cycle: &[u64],
+    wait_edges: Vec<hawdb_core::DeadlockWaitEdge>,
+) -> HawDBError {
     HawDBError::TransactionRetryRequired(Box::new(hawdb_core::TransactionRetryError {
         transaction_id: victim,
         reason: hawdb_core::TransactionRetryReason::Deadlock {
             wait_cycle: cycle.to_vec(),
+            wait_edges,
         },
         already_aborted: false,
     }))
@@ -985,6 +1489,91 @@ mod tests {
         upper: Bound<RelationalKey>,
     ) -> LockRequest {
         LockRequest::relational_range(mode, "messages", vec!["id".to_string()], lower, upper)
+    }
+
+    #[test]
+    fn deadlock_error_names_contended_lock_targets_labels_and_redacts_relational_keys() {
+        let mut scheduler = LockScheduler::default();
+        scheduler.set_transaction_label(1, "tx-writer-a");
+        scheduler.set_transaction_label(2, "tx-writer-b");
+        let secret = "SUPER_SECRET_VALUE_DO_NOT_LEAK";
+        let secret_key = RelationalKey(vec![RelationalValue::Text(secret.to_string())]);
+        let secret_lock = LockRequest::relational_point(
+            LockMode::Exclusive,
+            "secrets",
+            vec!["token".to_string()],
+            secret_key,
+        );
+        let node_lock = LockRequest::graph_node(LockMode::Exclusive, 10);
+
+        assert!(scheduler
+            .acquire_or_wait(1, node_lock.clone(), |_| {})
+            .unwrap()
+            .is_none());
+        assert!(scheduler
+            .acquire_or_wait(2, secret_lock.clone(), |_| {})
+            .unwrap()
+            .is_none());
+        assert!(scheduler
+            .acquire_or_wait(2, node_lock, |_| {})
+            .unwrap()
+            .is_some());
+        let error = scheduler
+            .acquire_or_wait(1, secret_lock, |_| {})
+            .unwrap_err();
+        let display = error.to_string();
+        let debug = format!("{error:?}");
+        assert!(
+            display.starts_with(
+                "deadlock detected; transaction 1 selected as victim; wait cycle: 1 -> 2 -> 1; edges: "
+            ),
+            "{display}"
+        );
+        assert!(
+            !display.contains(secret) && !debug.contains(secret),
+            "relational key value leaked into deadlock error: {display}"
+        );
+        let HawDBError::TransactionRetryRequired(retry) = error else {
+            panic!("expected TransactionRetryRequired, got {error:?}");
+        };
+        let hawdb_core::TransactionRetryReason::Deadlock {
+            wait_cycle,
+            wait_edges,
+        } = retry.reason
+        else {
+            panic!("expected Deadlock reason");
+        };
+        assert_eq!(wait_cycle, vec![1, 2, 1]);
+        assert_eq!(
+            wait_edges,
+            vec![
+                hawdb_core::DeadlockWaitEdge {
+                    waiter: 1,
+                    waiter_label: Some("tx-writer-a".to_string()),
+                    blocker: 2,
+                    blocker_label: Some("tx-writer-b".to_string()),
+                    mode: "Exclusive".to_string(),
+                    target: "relational_range(secrets[token], point)".to_string(),
+                },
+                hawdb_core::DeadlockWaitEdge {
+                    waiter: 2,
+                    waiter_label: Some("tx-writer-b".to_string()),
+                    blocker: 1,
+                    blocker_label: Some("tx-writer-a".to_string()),
+                    mode: "Exclusive".to_string(),
+                    target: "graph_node(10)".to_string(),
+                },
+            ]
+        );
+        assert!(display.contains("1(tx-writer-a) waits for 2(tx-writer-b) on Exclusive relational_range(secrets[token], point)"));
+        assert!(
+            display.contains("2(tx-writer-b) waits for 1(tx-writer-a) on Exclusive graph_node(10)")
+        );
+
+        // Release clears labels so reused transaction IDs never inherit stale labels.
+        scheduler.release(1, |_| {});
+        scheduler.release(2, |_| {});
+        assert!(!scheduler.has_transaction_label(1) && !scheduler.has_transaction_label(2));
     }
 
     #[test]
@@ -1036,7 +1625,38 @@ mod tests {
     }
 
     #[test]
-    fn wait_queue_detects_queue_owner_cycles_without_stale_dependencies() {
+    fn wait_queue_lets_a_holder_pass_a_waiter_that_waits_for_it() {
+        let mut locks = LockTable::default();
+        locks
+            .grant(1, LockRequest::graph_node(LockMode::Exclusive, 1))
+            .unwrap();
+        let mut queue = LockWaitQueue::default();
+        // A maintenance Database X waits behind transaction 1's row lock.
+        queue
+            .enqueue(2, &LockRequest::database(LockMode::Exclusive))
+            .unwrap();
+        queue.check_deadlock(2, &locks).unwrap();
+        // Transaction 1 asks for another lock: queueing it behind the X that
+        // waits for it would be a certain deadlock, so it passes.
+        let wanted = LockRequest::graph_node(LockMode::Exclusive, 2);
+        assert_eq!(queue.blockers(1, &wanted), BTreeSet::from([2]));
+        assert!(queue.blockers_for_holder(1, &wanted, &locks).is_empty());
+        queue.enqueue(1, &wanted).unwrap();
+        queue.check_deadlock(1, &locks).unwrap();
+        queue.remove(1);
+        // A transaction that holds nothing the waiter needs still queues
+        // behind it (no starvation of the waiter by new arrivals).
+        assert_eq!(
+            queue.blockers_for_holder(3, &wanted, &locks),
+            BTreeSet::from([2])
+        );
+    }
+
+    #[test]
+    fn wait_queue_lets_a_holder_pass_indirect_waiters_but_not_past_the_cap() {
+        // A holds R1; W (Database X) waits for A; V holds nothing A needs and
+        // queues behind W for R2. A asks for R2: V indirectly waits for A (via
+        // W), so passing both is safe and queueing A behind V is a certain cycle.
         let mut locks = LockTable::default();
         locks
             .grant(1, LockRequest::graph_node(LockMode::Exclusive, 1))
@@ -1044,6 +1664,46 @@ mod tests {
         let mut queue = LockWaitQueue::default();
         queue
             .enqueue(2, &LockRequest::database(LockMode::Exclusive))
+            .unwrap();
+        queue
+            .enqueue(3, &LockRequest::graph_node(LockMode::Exclusive, 2))
+            .unwrap();
+        let wanted = LockRequest::graph_node(LockMode::Exclusive, 2);
+        assert_eq!(queue.blockers(1, &wanted), BTreeSet::from([2, 3]));
+        assert!(queue.blockers_for_holder(1, &wanted, &locks).is_empty());
+        queue.enqueue(1, &wanted).unwrap();
+        queue.check_deadlock(1, &locks).unwrap();
+        queue.remove(1);
+        // A fourth transaction that holds nothing the waiters need still queues
+        // behind both.
+        assert_eq!(
+            queue.blockers_for_holder(4, &wanted, &locks),
+            BTreeSet::from([2, 3])
+        );
+        // Past the cap only direct waiters are passed: V (indirect) is not.
+        for id in 10..(10 + MAX_INDIRECT_WAITERS as u64) {
+            queue
+                .enqueue(id, &LockRequest::graph_node(LockMode::Exclusive, id))
+                .unwrap();
+        }
+        assert_eq!(
+            queue.blockers_for_holder(1, &wanted, &locks),
+            BTreeSet::from([3])
+        );
+    }
+
+    #[test]
+    fn wait_queue_detects_real_lock_cycles_and_forgets_stale_dependencies() {
+        let mut locks = LockTable::default();
+        locks
+            .grant(1, LockRequest::graph_node(LockMode::Exclusive, 1))
+            .unwrap();
+        locks
+            .grant(2, LockRequest::graph_node(LockMode::Exclusive, 2))
+            .unwrap();
+        let mut queue = LockWaitQueue::default();
+        queue
+            .enqueue(2, &LockRequest::graph_node(LockMode::Exclusive, 1))
             .unwrap();
         queue.check_deadlock(2, &locks).unwrap();
         queue
@@ -1056,9 +1716,44 @@ mod tests {
         assert!(error.to_string().contains("1 -> 2 -> 1"));
         queue.remove(2);
         queue.check_deadlock(1, &locks).unwrap();
-        assert!(queue
-            .blockers(1, &LockRequest::graph_node(LockMode::Exclusive, 2))
-            .is_empty());
+    }
+
+    #[test]
+    #[ignore = "manual measurement; run with --ignored --nocapture"]
+    fn measure_check_deadlock_with_a_full_queue() {
+        // 64 queued waiters: waiter i holds node i and wants node i-1 (a chain),
+        // plus a Database X at the head; the last one closes no cycle.
+        let mut locks = LockTable::default();
+        let mut queue = LockWaitQueue::default();
+        for id in 1..=64u64 {
+            locks
+                .grant(id, LockRequest::graph_node(LockMode::Exclusive, id))
+                .unwrap();
+        }
+        for id in 1..=64u64 {
+            let wanted = if id == 1 {
+                LockRequest::database(LockMode::Exclusive)
+            } else {
+                LockRequest::graph_node(LockMode::Exclusive, id - 1)
+            };
+            queue.enqueue(id, &wanted).unwrap();
+        }
+        let started = std::time::Instant::now();
+        let rounds = 200;
+        for _ in 0..rounds {
+            let _ = queue.check_deadlock(64, &locks);
+        }
+        let per = started.elapsed().as_secs_f64() * 1e6 / rounds as f64;
+        let started = std::time::Instant::now();
+        for _ in 0..rounds {
+            let _ = queue.blockers_for_holder(
+                64,
+                &LockRequest::graph_node(LockMode::Exclusive, 63),
+                &locks,
+            );
+        }
+        let gate = started.elapsed().as_secs_f64() * 1e6 / rounds as f64;
+        eprintln!("MEASURE check_deadlock(64 waiters)={per:.1}us grant_gate={gate:.1}us");
     }
 
     #[test]
@@ -1101,30 +1796,65 @@ mod tests {
                     .enqueue(id as u64, &request(wanted[id].0, wanted[id].1))
                     .unwrap();
             }
-            let mut edges = [[false; 3]; 3];
+            // Plain wait-for edges: granted conflicting owners and older
+            // conflicting queue entries, without the holder exception.
+            let mut plain = [[false; 3]; 3];
+            let mut hard = [[false; 3]; 3];
             for id in 0..3 {
+                let (mode, mask) = wanted[id];
+                for other in order.into_iter().take_while(|&other| other != id) {
+                    if conflict[mode][wanted[other].0] && mask & wanted[other].1 != 0 {
+                        plain[id][other] = true;
+                    }
+                }
+                for other in 0..3 {
+                    hard[id][other] =
+                        other != id && conflict[mode][held[other].0] && mask & held[other].1 != 0;
+                    plain[id][other] |= hard[id][other];
+                }
+            }
+            let closure = |edges: [[bool; 3]; 3]| {
+                let mut reach = edges;
+                for middle in 0..3 {
+                    for from in 0..3 {
+                        for to in 0..3 {
+                            reach[from][to] |= reach[from][middle] && reach[middle][to];
+                        }
+                    }
+                }
+                reach
+            };
+            // Only a hard edge may enter the target. Compute a separate
+            // forward closure for each possible requester.
+            let mut edges = plain;
+            for id in 0..3 {
+                let mut paths = plain;
+                for from in 0..3 {
+                    paths[from][id] = hard[from][id];
+                }
+                let plain_reach = closure(paths);
                 let (mode, mask) = wanted[id];
                 let mut older = BTreeSet::new();
                 for other in order.into_iter().take_while(|&other| other != id) {
                     if conflict[mode][wanted[other].0] && mask & wanted[other].1 != 0 {
-                        older.insert(other as u64);
-                        edges[id][other] = true;
+                        if plain_reach[other][id] {
+                            // Only the queue edge is dropped; a granted lock
+                            // `other` holds against `id` still blocks it.
+                            edges[id][other] = other != id
+                                && conflict[mode][held[other].0]
+                                && mask & held[other].1 != 0;
+                        } else {
+                            older.insert(other as u64);
+                        }
                     }
                 }
-                assert_eq!(queue.blockers(id as u64, &request(mode, mask)), older);
-                for other in 0..3 {
-                    edges[id][other] |=
-                        other != id && conflict[mode][held[other].0] && mask & held[other].1 != 0;
-                }
+                assert_eq!(
+                    queue.blockers_for_holder(id as u64, &request(mode, mask), &locks),
+                    older
+                );
             }
-            for middle in 0..3 {
-                for from in 0..3 {
-                    for to in 0..3 {
-                        edges[from][to] |= edges[from][middle] && edges[middle][to];
-                    }
-                }
-            }
-            for (id, reachable) in edges.iter().enumerate() {
+            let reach = closure(edges);
+            for (id, reachable) in reach.iter().enumerate() {
                 assert_eq!(
                     queue.check_deadlock(id as u64, &locks).is_err(),
                     reachable[id]
@@ -1631,5 +2361,87 @@ mod tests {
         assert_eq!(graph.edges, BTreeMap::from([(1, BTreeSet::from([3]))]));
         graph.remove_transaction(3);
         assert!(graph.edges.is_empty());
+    }
+
+    #[test]
+    fn graph_entity_locks_escalate_to_domain_locks_and_stay_bounded() {
+        let mut table = LockTable::default();
+        // Exceed the 65,536 lock-table hard cap in node count: domain escalation
+        // collapses narrow GraphNode locks into one GraphAllNodes lock at entry 65.
+        for node_id in 1u64..=70_000 {
+            let req = LockRequest::graph_node(LockMode::Exclusive, node_id);
+            if !table.covers_all(1, std::slice::from_ref(&req)) {
+                let normalized = table.normalized_request(1, req);
+                table.grant(1, normalized).unwrap();
+            }
+        }
+        assert_eq!(table.lock_count(), 1);
+        assert!(table.covers_all(1, &[LockRequest::graph_node(LockMode::Exclusive, 999_999)]));
+        assert_eq!(
+            table.blockers(2, &LockRequest::graph_node(LockMode::Shared, 42)),
+            BTreeSet::from([1])
+        );
+        // GraphAllNodes must remain orthogonal to relational and relationship locks.
+        assert!(table
+            .blockers(
+                2,
+                &LockRequest::relational_table(LockMode::Exclusive, "messages")
+            )
+            .is_empty());
+        assert!(table
+            .blockers(2, &LockRequest::graph_relationship(LockMode::Exclusive, 1))
+            .is_empty());
+
+        // Relationship, delete-guard, and cross-node adjacency locks escalate
+        // independently while keeping directions orthogonal.
+        for id in 1u64..=(DEFAULT_LOCK_ESCALATION_ENTRIES_PER_TABLE as u64 + 1) {
+            let rel = table
+                .normalized_request(2, LockRequest::graph_relationship(LockMode::Exclusive, id));
+            table.grant(2, rel).unwrap();
+            let guard = table.normalized_request(
+                2,
+                LockRequest::graph_node_delete_guard(LockMode::Shared, id),
+            );
+            table.grant(2, guard).unwrap();
+            let adj = table.normalized_request(
+                2,
+                LockRequest::graph_adjacency(
+                    LockMode::Exclusive,
+                    id,
+                    Some(1),
+                    GraphAdjacencyDirection::Outgoing,
+                ),
+            );
+            table.grant(2, adj).unwrap();
+        }
+        assert_eq!(table.lock_count(), 4);
+        assert!(table.covers_all(
+            2,
+            &[LockRequest::graph_relationship(LockMode::Exclusive, 9999)]
+        ));
+        assert!(table.covers_all(
+            2,
+            &[LockRequest::graph_node_delete_guard(LockMode::Shared, 9999)]
+        ));
+        assert!(table.covers_all(
+            2,
+            &[LockRequest::graph_adjacency(
+                LockMode::Exclusive,
+                9999,
+                Some(7),
+                GraphAdjacencyDirection::Outgoing,
+            )]
+        ));
+        assert!(table
+            .blockers(
+                3,
+                &LockRequest::graph_adjacency(
+                    LockMode::Exclusive,
+                    9999,
+                    Some(7),
+                    GraphAdjacencyDirection::Incoming,
+                )
+            )
+            .is_empty());
     }
 }

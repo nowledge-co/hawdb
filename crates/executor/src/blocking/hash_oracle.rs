@@ -17,7 +17,7 @@
 use super::*;
 use hawdb_core::RuntimeCancellationToken;
 use hawdb_plan_cypher::{ProjectionExpression, ScalarBinaryOp};
-use hawdb_storage::{NodeId, NodeRecord};
+use hawdb_storage_contracts::{NodeId, NodeRecord};
 use std::cell::RefCell;
 use std::collections::BTreeSet;
 use std::num::NonZeroU64;

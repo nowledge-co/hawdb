@@ -10,6 +10,7 @@ use super::*;
 use crate::api::automatic_checkpoint::{Control, OwnerProgress};
 use crate::embedded_store::EmbeddedStoreHandle;
 use crate::{EmbeddedStoreOpenOptions, GraphMode};
+use std::collections::BTreeSet;
 use std::time::{Duration, Instant};
 
 // Descriptor refusals are tested elsewhere. Background maintenance may hold
@@ -237,26 +238,137 @@ fn recover(root: &Path, branch: Uuid, recovery: Recovery, rounds: usize, context
     }
 }
 
-/// Windows bound on rename cuts (#2171). The recorder keeps Windows renames
-/// pending (it models no Windows namespace barrier, #2184), so each later
-/// checkpoint also observes still-pending renames of earlier overflow
-/// extents and an unbounded sweep never ends. A Windows probe saw every
-/// distinct file kind within the first 58 rename cuts; Linux and macOS end
-/// naturally after ~76. Every cut still reopens the image, checks the graph
-/// and SQL rows and runs the next checkpoint, and the per-kind coverage
-/// assertion below still applies.
-const WINDOWS_RENAME_CUTS: usize = 64;
+/// Every exclusively created file family that each cut schedule must hit.
+const EXPECTED_FAMILIES: &[&str] = &[
+    "checkpoint..hawdb",
+    "canonical..manifest.hawdb",
+    "properties..manifest.hawdb",
+    "property-index..manifest.hawdb",
+    "append-.segment.hawdb",
+    "append-.manifest.hawdb",
+    "relational-row-pages-.pages.hawdb",
+    "relational-row-pages-.manifest.hawdb",
+    "relational-row-dir-.blocks.hawdb",
+    "relational-overflow-.extents.hawdb",
+    "relational-overflow-.manifest.hawdb",
+    "relational-overflow-root-.descriptors.hawdb",
+];
 
-fn cut_limit(event: IoEvent) -> usize {
-    if cfg!(windows) && event == IoEvent::Rename {
-        WINDOWS_RENAME_CUTS
-    } else {
-        usize::MAX
+/// Legacy flat `SKRPGM02..=05` row-page directory families preserved alongside
+/// the default `SKRPGM06` `blocks` family because legacy recovery remains supported.
+const LEGACY_ROW_PAGE_FAMILIES: &[&str] = &[
+    "relational-row-root-.descriptors.hawdb",
+    "relational-row-root-.keys.hawdb",
+];
+
+/// Stop sweeping only after this many consecutive cuts produce no unseen
+/// `(file kind, publication phase)` pair. Replaces the fixed 64-cut Windows
+/// rename cap (#2216): Windows keeps earlier renames pending (#2184), so
+/// overflow-extent renames repeat forever, while Linux and macOS still end
+/// naturally when `take_observation()` returns `None`.
+const CONSECUTIVE_DUPLICATE_CUT_LIMIT: usize = 64;
+
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+struct PublicationPhase {
+    event: &'static str,
+    boundary: &'static str,
+    directory: String,
+    temporary: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+struct CutKey {
+    file_kind: String,
+    publication_phase: PublicationPhase,
+}
+
+impl CutKey {
+    fn from_observation(
+        event: IoEvent,
+        boundary: ObservationBoundary,
+        branch: Uuid,
+        observed_path: &Path,
+    ) -> Self {
+        let file_name = observed_path
+            .file_name()
+            .unwrap()
+            .to_string_lossy()
+            .into_owned();
+        let file_kind: String = file_name
+            .chars()
+            .filter(|character| !character.is_ascii_digit())
+            .collect();
+        let branch_prefix = PathBuf::from("branches").join(branch.to_string());
+        let directory = observed_path
+            .parent()
+            .map(|parent| {
+                parent
+                    .strip_prefix(&branch_prefix)
+                    .unwrap_or(parent)
+                    .to_string_lossy()
+                    .replace('\\', "/")
+            })
+            .unwrap_or_default();
+        let temporary = file_name.ends_with(".tmp");
+        Self {
+            file_kind,
+            publication_phase: PublicationPhase {
+                event: match event {
+                    IoEvent::CreateFile => "CreateFile",
+                    IoEvent::Rename => "Rename",
+                    _ => "Other",
+                },
+                boundary: match boundary {
+                    ObservationBoundary::Before => "Before",
+                    ObservationBoundary::After => "After",
+                },
+                directory,
+                temporary,
+            },
+        }
     }
 }
 
-/// Cuts one checkpoint per round at the next unseen event until a checkpoint
-/// has no further event of this kind.
+struct CutCoverageTracker {
+    covered: BTreeSet<CutKey>,
+    seen_families: BTreeMap<String, usize>,
+    consecutive_duplicates: usize,
+    duplicate_limit: usize,
+}
+
+impl CutCoverageTracker {
+    fn new(duplicate_limit: usize) -> Self {
+        Self {
+            covered: BTreeSet::new(),
+            seen_families: BTreeMap::new(),
+            consecutive_duplicates: 0,
+            duplicate_limit,
+        }
+    }
+
+    /// Records an observed cut and returns `Some(unique_index)` the first time
+    /// this `(file kind, publication phase)` pair is seen, or `None` if it is
+    /// already covered.
+    fn record(&mut self, key: CutKey) -> Option<usize> {
+        *self.seen_families.entry(key.file_kind.clone()).or_default() += 1;
+        if self.covered.insert(key) {
+            self.consecutive_duplicates = 0;
+            Some(self.covered.len() - 1)
+        } else {
+            self.consecutive_duplicates += 1;
+            None
+        }
+    }
+
+    fn should_stop_on_duplicates(&self) -> bool {
+        self.consecutive_duplicates >= self.duplicate_limit
+    }
+}
+
+/// Cuts one checkpoint per round at the next unseen event until either a
+/// checkpoint has no further event of this kind or the sweep sees
+/// `CONSECUTIVE_DUPLICATE_CUT_LIMIT` consecutive already-covered
+/// `(file kind, publication phase)` pairs.
 fn cut_every(event: IoEvent, boundary: ObservationBoundary, child: bool, automatic: bool) {
     let mut fixture = Fixture::with_max_open_files(MAX_OPEN_FILES);
     let mut database = Database::open_with_durability_and_config(
@@ -283,9 +395,10 @@ fn cut_every(event: IoEvent, boundary: ObservationBoundary, child: bool, automat
             .query_sql_with_params("USE BRANCH ID $1", &[Value::Uuid(branch)])
             .unwrap();
     }
-    let mut seen = BTreeMap::<String, usize>::new();
+    let mut tracker = CutCoverageTracker::new(CONSECUTIVE_DUPLICATE_CUT_LIMIT);
     let mut images = 0;
-    for skip in 0..cut_limit(event) {
+    let mut skipped_duplicates = 0;
+    for skip in 0.. {
         let rounds = skip + 2;
         let suspension =
             automatic.then(|| database.runtime.suspend_automatic_checkpoint().unwrap());
@@ -316,15 +429,16 @@ fn cut_every(event: IoEvent, boundary: ObservationBoundary, child: bool, automat
         let Some(snapshot) = fixture.model.take_observation().unwrap() else {
             break;
         };
-        let name = snapshot
-            .observed_path()
-            .and_then(|path| path.file_name())
-            .unwrap()
-            .to_string_lossy()
-            .chars()
-            .filter(|character| !character.is_ascii_digit())
-            .collect::<String>();
-        *seen.entry(name.clone()).or_default() += 1;
+        let key =
+            CutKey::from_observation(event, boundary, branch, snapshot.observed_path().unwrap());
+        let name = key.file_kind.clone();
+        let Some(unique_index) = tracker.record(key) else {
+            skipped_duplicates += 1;
+            if tracker.should_stop_on_duplicates() {
+                break;
+            }
+            continue;
+        };
         // A killed process keeps every write; a power loss may keep none of
         // the uncovered ones.
         let recoveries: &[Recovery] = if child {
@@ -333,10 +447,10 @@ fn cut_every(event: IoEvent, boundary: ObservationBoundary, child: bool, automat
             &[Recovery::Database, Recovery::Handle, Recovery::Automatic]
         };
         // The manual creation cuts pair every kind with every owner; the other
-        // schedules rotate the owners to bound the number of images.
+        // schedules rotate the owners deterministically per unique cut key.
         let every_owner = event == IoEvent::CreateFile && !automatic;
         for (index, &recovery) in recoveries.iter().enumerate() {
-            if !every_owner && index != skip % recoveries.len() {
+            if !every_owner && index != unique_index % recoveries.len() {
                 continue;
             }
             let root = fixture.image(&snapshot, &snapshot.persist_all_plan());
@@ -359,8 +473,10 @@ fn cut_every(event: IoEvent, boundary: ObservationBoundary, child: bool, automat
         );
         images += 1;
     }
+    let seen = tracker.seen_families;
     println!(
-        "{event:?} {boundary:?} child={child} automatic={automatic}: {images} images {seen:?}"
+        "{event:?} {boundary:?} child={child} automatic={automatic}: {images} images, {} unique keys, {skipped_duplicates} duplicate cuts skipped {seen:?}",
+        tracker.covered.len(),
     );
     // Every exclusively created kind must have been cut, not only present.
     let suffix = if event == IoEvent::CreateFile {
@@ -368,24 +484,82 @@ fn cut_every(event: IoEvent, boundary: ObservationBoundary, child: bool, automat
     } else {
         ""
     };
-    for family in [
-        "checkpoint..hawdb",
-        "canonical..manifest.hawdb",
-        "properties..manifest.hawdb",
-        "property-index..manifest.hawdb",
-        "append-.segment.hawdb",
-        "append-.manifest.hawdb",
-        "relational-row-pages-.pages.hawdb",
-        "relational-row-pages-.manifest.hawdb",
-        "relational-row-root-.descriptors.hawdb",
-        "relational-row-root-.keys.hawdb",
-        "relational-overflow-.extents.hawdb",
-        "relational-overflow-.manifest.hawdb",
-        "relational-overflow-root-.descriptors.hawdb",
-    ] {
+    for family in EXPECTED_FAMILIES {
         let family = format!("{family}{suffix}");
         assert!(seen.contains_key(&family), "no {family} cut in {seen:?}");
     }
+}
+
+#[test]
+fn cut_coverage_dedups_by_file_kind_and_publication_phase() {
+    let branch = Uuid::nil();
+    let mut tracker = CutCoverageTracker::new(3);
+    let make_key = |event, boundary, rel: &str| {
+        CutKey::from_observation(
+            event,
+            boundary,
+            branch,
+            &PathBuf::from("branches").join(branch.to_string()).join(rel),
+        )
+    };
+
+    // Successive generations of the same kind and phase deduplicate.
+    assert_eq!(
+        tracker.record(make_key(
+            IoEvent::Rename,
+            ObservationBoundary::Before,
+            "data/relational-overflow-1.extents.hawdb"
+        )),
+        Some(0)
+    );
+    assert_eq!(
+        tracker.record(make_key(
+            IoEvent::Rename,
+            ObservationBoundary::Before,
+            "data/relational-overflow-2.extents.hawdb"
+        )),
+        None
+    );
+    assert!(!tracker.should_stop_on_duplicates());
+
+    // A different directory, event, boundary, or `.tmp` state is a distinct key
+    // and resets the consecutive-duplicate counter.
+    assert_eq!(
+        tracker.record(make_key(
+            IoEvent::CreateFile,
+            ObservationBoundary::After,
+            "data/relational-overflow-3.extents.hawdb.tmp"
+        )),
+        Some(1)
+    );
+    assert_eq!(tracker.consecutive_duplicates, 0);
+    assert_eq!(
+        tracker.record(make_key(
+            IoEvent::Rename,
+            ObservationBoundary::Before,
+            "other/relational-overflow-4.extents.hawdb"
+        )),
+        Some(2)
+    );
+
+    // Stops only after hitting the duplicate limit without any new key.
+    for generation in 5..=6 {
+        let rel = format!("data/relational-overflow-{generation}.extents.hawdb");
+        assert_eq!(
+            tracker.record(make_key(IoEvent::Rename, ObservationBoundary::Before, &rel)),
+            None
+        );
+        assert!(!tracker.should_stop_on_duplicates());
+    }
+    assert_eq!(
+        tracker.record(make_key(
+            IoEvent::Rename,
+            ObservationBoundary::Before,
+            "data/relational-overflow-7.extents.hawdb"
+        )),
+        None
+    );
+    assert!(tracker.should_stop_on_duplicates());
 }
 
 #[test]
@@ -416,6 +590,68 @@ fn automatic_checkpoint_unrenamed_files_do_not_block_the_next_checkpoint() {
 #[test]
 fn automatic_checkpoint_created_files_do_not_block_the_next_checkpoint() {
     cut_every(IoEvent::CreateFile, ObservationBoundary::After, false, true);
+}
+
+#[test]
+fn legacy_row_page_leftover_families_do_not_block_recovery() {
+    struct Cleanup(PathBuf);
+    impl Drop for Cleanup {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+    let root = std::env::temp_dir().join(format!(
+        "hawdb-legacy-row-page-leftover-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let _cleanup = Cleanup(root.clone());
+    std::fs::create_dir_all(&root).unwrap();
+
+    let mut database = Database::open_with_durability_and_config(
+        &root,
+        DurabilityPolicy::SyncOnEveryWrite,
+        config(),
+    )
+    .unwrap();
+    seed(&mut database);
+    let branch = database
+        .describe_branch(BranchSelector::Name("main".into()))
+        .unwrap()
+        .id;
+    drop(database);
+
+    // Plant leftover `.tmp` files for both legacy flat row-page families on a
+    // plain directory (no attached PowerLossModel) alongside the active
+    // generation and verify recovery + next checkpoint succeed and remove every
+    // planted `.tmp` file.
+    let data = root.join(format!("branches/{branch}/data"));
+    let next_gen = 2_u64;
+    let mut planted = Vec::new();
+    for family in LEGACY_ROW_PAGE_FAMILIES {
+        let name = family.replace("-.", &format!("-{next_gen}."));
+        let path = data.join(format!("{name}.tmp"));
+        std::fs::write(&path, b"partial-legacy-write").unwrap();
+        assert!(path.exists(), "expected planted leftover {name}.tmp");
+        planted.push(path);
+    }
+    recover(
+        &root,
+        branch,
+        Recovery::Database,
+        1,
+        "legacy row-page leftover families",
+    );
+    for path in &planted {
+        assert!(
+            !path.exists(),
+            "leftover {} was not cleaned",
+            path.display()
+        );
+    }
 }
 
 /// A fixture whose owner publishes as soon as `suspension` is released.

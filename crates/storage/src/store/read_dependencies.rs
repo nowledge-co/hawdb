@@ -132,14 +132,25 @@ impl GraphReadDependencies {
     pub fn exact_relational_row_count(&self) -> usize {
         self.keys
             .iter()
-            .filter(|(key, _)| matches!(key, VersionKey::RelationalRow { .. }))
+            .filter(|(key, _)| {
+                matches!(
+                    key,
+                    VersionKey::RelationalRow { .. } | VersionKey::ReadRelationalPointColumn { .. }
+                )
+            })
             .count()
     }
 
     pub fn relational_index_prefix_count(&self) -> usize {
         self.keys
             .iter()
-            .filter(|(key, _)| matches!(key, VersionKey::ReadRelationalIndexPrefix { .. }))
+            .filter(|(key, _)| {
+                matches!(
+                    key,
+                    VersionKey::ReadRelationalIndexPrefix { .. }
+                        | VersionKey::ReadRelationalPrimaryPrefix { .. }
+                )
+            })
             .count()
     }
 
@@ -179,7 +190,11 @@ impl GraphReadDependencies {
         // subsume arbitrary physical node or adjacency reads.
         if !self.refused {
             let covering_scope = match &key {
-                VersionKey::RelationalRow { table, .. }
+                VersionKey::ReadRelationalPointColumn { table, .. }
+                | VersionKey::RelationalRow { table, .. } => Some(
+                    VersionKey::ReadRelationalTableDomain(table.as_ref().to_owned()),
+                ),
+                VersionKey::ReadRelationalPrimaryPrefix { table, .. }
                 | VersionKey::ReadRelationalIndexPrefix { table, .. } => {
                     Some(VersionKey::ReadRelationalTableDomain(table.clone()))
                 }
@@ -283,11 +298,13 @@ impl ValidationFailureCounters {
                 | VersionKey::ReadRelationshipDomain(_)
                 | VersionKey::ReadRelationalTableDomain(_)
                 | VersionKey::ReadNodeProperty { .. }
+                | VersionKey::ReadRelationalPrimaryPrefix { .. }
                 | VersionKey::ReadRelationalIndexPrefix { .. } => &self.domain,
                 VersionKey::Schema => &self.schema,
                 VersionKey::GraphNode(_)
                 | VersionKey::GraphRelationship(_)
                 | VersionKey::GraphAdjacency { .. }
+                | VersionKey::ReadRelationalPointColumn { .. }
                 | VersionKey::RelationalRow { .. }
                 | VersionKey::RelationalIndex { .. }
                 | VersionKey::ForeignKey { .. }
@@ -341,14 +358,14 @@ impl GraphStore {
             HawDBError::Execution("source synchronization requires persistent storage".into())
         })?;
         if durable.read_only {
-            return Err(HawDBError::Execution(
-                "source synchronization requires writable storage".into(),
-            ));
+            return Err(HawDBError::ReadOnly {
+                operation: "synchronize_source_prefix",
+            });
         }
         match durable.synchronize_source_prefix() {
             Ok(epoch) => Ok(epoch),
             Err(error) => {
-                if matches!(error, HawDBError::StorageIntegrity(_)) {
+                if error.requires_storage_reopen() {
                     self.post_wal_apply_poisoned
                         .store(true, AtomicOrdering::Release);
                 }
@@ -389,6 +406,13 @@ impl GraphStore {
         })
     }
 
+    /// Checks whether `captured` belongs to the same live read-dependency
+    /// source as this store handle or published snapshot.
+    #[doc(hidden)]
+    pub fn shares_read_dependency_source(&self, captured: &GraphReadDependencies) -> bool {
+        Arc::ptr_eq(&self.read_dependency_readers, &captured.readers)
+    }
+
     /// Kernel-only validation under canonical ownership. The caller must retain
     /// that ownership through publication; this check is not a reusable permit.
     #[doc(hidden)]
@@ -401,6 +425,21 @@ impl GraphStore {
             self.read_dependency_validation_failures.record(error);
         }
         result
+    }
+
+    /// Kernel-only. While holding the canonical owner, validate the entire
+    /// read prefix and move its history pin to the replacement snapshot.
+    /// Keep all keys, budget accounting and the original tracking lease for
+    /// final commit validation. Failure leaves the capture untouched.
+    #[doc(hidden)]
+    pub fn advance_read_dependencies(
+        &self,
+        captured: &mut GraphReadDependencies,
+    ) -> std::result::Result<(), GraphReadDependencyError> {
+        self.validate_read_dependencies(captured)?;
+        captured._pin = self.version_snapshot_pins.pin(self.commit_epoch);
+        captured.source_epoch = self.commit_epoch;
+        Ok(())
     }
 
     fn validate_read_dependencies_inner(
@@ -437,7 +476,45 @@ impl GraphStore {
             .map(|(key, _)| key)
             .chain(barrier_keys.iter())
             .chain(has_read_summary.then_some(&VersionKey::ReadBarrier));
+        let mut remaining = 4096usize;
         for key in keys {
+            if let VersionKey::ReadRelationalPointColumn {
+                table,
+                key: id,
+                column: Some(_),
+            } = key
+            {
+                let all = VersionKey::ReadRelationalPointColumn {
+                    table: Arc::clone(table),
+                    key: *id,
+                    column: None,
+                };
+                if let Some(stamp) = self.version_index.stamp(&all)
+                    && stamp.commit_epoch > captured.source_epoch
+                {
+                    return Err(GraphReadDependencyError::Conflict(VersionConflict {
+                        key: all,
+                        committed_epoch: stamp.commit_epoch,
+                    }));
+                }
+            }
+            if let VersionKey::ReadRelationalPrimaryPrefix {
+                table,
+                prefix,
+                scope: crate::version::PrimaryPrefixScope::ThroughFirst(first),
+            } = key
+            {
+                if self.commit_epoch != captured.source_epoch {
+                    self.validate_first_key(
+                        captured.source_epoch,
+                        table,
+                        prefix,
+                        *first,
+                        &mut remaining,
+                    )?;
+                }
+                continue;
+            }
             if let Some(stamp) = self.version_index.stamp(key)
                 && stamp.commit_epoch > captured.source_epoch
             {
@@ -551,6 +628,42 @@ mod tests {
         let mut captured = store.capture_read_dependencies(16, 4096).unwrap();
         captured.record(key).unwrap();
         captured
+    }
+
+    #[test]
+    fn advancing_a_capture_keeps_prior_keys_and_refuses_invalid_sources() {
+        let mut store = GraphStore::default();
+        let mut catalog = Catalog::default();
+        let mut reads = capture(&store, VersionKey::ReadNodeDomain(Some("Memory".into())));
+        let base = reads.source_epoch();
+        store
+            .commit_mutations(&mut catalog, vec![create("Other")])
+            .unwrap();
+        assert!(matches!(
+            store
+                .snapshot_for_read()
+                .advance_read_dependencies(&mut reads),
+            Err(GraphReadDependencyError::SourceChanged)
+        ));
+        assert_eq!(reads.source_epoch(), base);
+        store.advance_read_dependencies(&mut reads).unwrap();
+        let advanced = reads.source_epoch();
+        assert!(advanced > base);
+        assert_eq!(store.version_snapshot_pins.oldest_epoch(), Some(advanced));
+        store
+            .commit_mutations(&mut catalog, vec![create("Memory")])
+            .unwrap();
+        assert!(matches!(
+            store.advance_read_dependencies(&mut reads),
+            Err(GraphReadDependencyError::Conflict(_))
+        ));
+        assert_eq!(reads.source_epoch(), advanced);
+        assert!(matches!(
+            store.validate_read_dependencies(&reads),
+            Err(GraphReadDependencyError::Conflict(_))
+        ));
+        drop(reads);
+        assert!(!store.tracks_read_dependencies());
     }
 
     #[test]

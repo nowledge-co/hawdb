@@ -13,10 +13,11 @@
 // limitations under the License.
 
 use super::{
-    SearchDocument, SearchFallbackReasonCode, VectorRelevanceQuery, VectorSearchBackend,
+    SearchFallbackReasonCode, VectorRelevanceQuery, VectorSearchBackend,
     VectorSearchExecutionOptions,
 };
 use crate::error::{HawDBError, Result};
+use crate::resident_documents::CandidateDocuments;
 use hawdb_cascades::{OptimizerContext, QueryFamily, ResourceHints, VectorPrecision};
 use hawdb_core::{ResourceBudgetError, ResourceBudgetKind, ResourceBudgetScope};
 use hawdb_executor::{
@@ -26,7 +27,6 @@ use hawdb_executor::{
 };
 use hawdb_vector_planning::plan_vector_search;
 use hawdb_vector_planning::VectorSearchLogicalPlan;
-use std::collections::BTreeMap;
 #[cfg(feature = "qualification")]
 use std::collections::BTreeSet;
 
@@ -63,7 +63,12 @@ pub(super) fn query_can_generate_candidates(
 }
 
 pub(super) struct SearchVectorExecution {
-    pub scores: BTreeMap<String, f64>,
+    /// Positive finite raw scores returned by `execute_vector_plan`, unique by
+    /// `id` and ordered by descending score then ascending `id`.
+    pub scores: Vec<VectorRawScore>,
+    /// Total positive finite candidates scored before optional page-end
+    /// materialization truncation (equals `scores.len()` unless truncated).
+    pub score_count: usize,
     pub candidate_ids: Vec<String>,
     pub report: VectorExecutionReport,
 }
@@ -73,11 +78,15 @@ pub(super) struct SearchVectorExecutionRequest<'a, 'b> {
     /// Final raw scores use the index's own metric, never a cosine default.
     pub metric: hawdb_core::VectorDistance,
     pub scoring: crate::SearchVectorScoring,
-    pub documents: &'a [&'a SearchDocument],
+    pub documents: CandidateDocuments<'a>,
     pub backend: VectorSearchBackend<'a>,
     pub filter_fields: Vec<String>,
     pub limit: usize,
     pub rank_window: Option<usize>,
+    /// When `Some(cap)`, resident DiskANN retains borrowed `&str` candidates
+    /// across the full navigation window and clones only the top `cap` IDs
+    /// while preserving full-window candidate counts in `report`/`score_count`.
+    pub materialize_limit: Option<usize>,
     pub capture_candidate_ids: bool,
     pub vector_execution_options: VectorSearchExecutionOptions<'a>,
     pub fallback_reason_codes: &'b mut Vec<SearchFallbackReasonCode>,
@@ -96,6 +105,7 @@ pub(super) fn execute_search_vector_plan(
         filter_fields,
         limit,
         rank_window,
+        materialize_limit,
         capture_candidate_ids,
         vector_execution_options,
         fallback_reason_codes,
@@ -164,22 +174,38 @@ pub(super) fn execute_search_vector_plan(
         candidate_scan_metrics: None,
         #[cfg(feature = "vector-search")]
         candidate_memory: None,
+        #[cfg(feature = "vector-search")]
+        resident_materialize_limit: materialize_limit,
+        #[cfg(feature = "vector-search")]
+        resident_full_candidate_count: None,
         capture_candidate_ids,
         vector_execution_options,
     };
+    #[cfg(not(feature = "vector-search"))]
+    let _ = materialize_limit;
     let output = execute_vector_plan(&planned.plan, &mut source).map_err(|error| match error {
         hawdb_executor::VectorExecutionError::Source(error) => error,
         error => HawDBError::Storage(format!("vector physical execution failed: {error}")),
     })?;
+    let mut scores = output.scores;
+    scores.retain(|score| score.score > 0.0);
+    #[cfg(feature = "vector-search")]
+    let (report, score_count) = if let Some(full_count) = source.resident_full_candidate_count {
+        let mut report = output.report;
+        report.generated_candidate_count = full_count;
+        report.reranked_candidate_count = full_count;
+        report.returned_count = full_count;
+        (report, full_count)
+    } else {
+        (output.report, scores.len())
+    };
+    #[cfg(not(feature = "vector-search"))]
+    let (report, score_count) = (output.report, scores.len());
     Ok(SearchVectorExecution {
         candidate_ids: output.candidate_ids,
-        scores: output
-            .scores
-            .into_iter()
-            .filter(|score| score.score > 0.0)
-            .map(|score| (score.id, score.score))
-            .collect(),
-        report: output.report,
+        scores,
+        score_count,
+        report,
     })
 }
 
@@ -188,7 +214,7 @@ struct SearchVectorSource<'a, 'b> {
     query_embedding: &'a [f32],
     metric: hawdb_core::VectorDistance,
     scoring: crate::SearchVectorScoring,
-    documents: &'a [&'a SearchDocument],
+    documents: CandidateDocuments<'a>,
     backend: VectorSearchBackend<'a>,
     fallback_reason_codes: &'b mut Vec<SearchFallbackReasonCode>,
     fallback_reasons: &'b mut Vec<String>,
@@ -196,6 +222,10 @@ struct SearchVectorSource<'a, 'b> {
     candidate_scan_metrics: Option<VectorCandidateScanMetrics>,
     #[cfg(feature = "vector-search")]
     candidate_memory: Option<Box<dyn hawdb_core::RuntimeMemoryPermit>>,
+    #[cfg(feature = "vector-search")]
+    resident_materialize_limit: Option<usize>,
+    #[cfg(feature = "vector-search")]
+    resident_full_candidate_count: Option<usize>,
     capture_candidate_ids: bool,
     #[cfg_attr(not(feature = "vector-search"), allow(dead_code))]
     vector_execution_options: VectorSearchExecutionOptions<'a>,
@@ -220,8 +250,10 @@ impl VectorExecutionSource for SearchVectorSource<'_, '_> {
                     self.documents,
                     self.query_embedding,
                     request.candidate_limit,
+                    self.resident_materialize_limit,
                     self.vector_execution_options,
                 )?;
+                self.resident_full_candidate_count = Some(output.full_candidate_count);
                 self.raw_vector_bytes_read = self
                     .raw_vector_bytes_read
                     .saturating_add(output.candidate_vector_bytes);
@@ -255,8 +287,18 @@ impl VectorExecutionSource for SearchVectorSource<'_, '_> {
                     .iter()
                     .filter(|document| document.embedding.is_some())
                     .count();
-                let allowlist = (filtered_vector_count != projection.manifest().document_count)
-                    .then_some(self.documents);
+                let owned_allowlist;
+                let allowlist = if filtered_vector_count != projection.manifest().document_count {
+                    match self.documents {
+                        CandidateDocuments::Filtered(slice) => Some(slice),
+                        CandidateDocuments::All(_) => {
+                            owned_allowlist = self.documents.to_vec();
+                            Some(owned_allowlist.as_slice())
+                        }
+                    }
+                } else {
+                    None
+                };
                 match projection.search_candidates_for_documents_with_options(
                     self.query_embedding,
                     request.candidate_limit,
@@ -266,6 +308,7 @@ impl VectorExecutionSource for SearchVectorSource<'_, '_> {
                         max_working_bytes: self.vector_execution_options.max_working_bytes,
                         kernel: self.vector_execution_options.kernel.projection_preference(),
                         task_context: self.vector_execution_options.task_context,
+                        release_mapped_pages: self.vector_execution_options.releases_mapped_pages(),
                     },
                 ) {
                     Ok(output) => {
@@ -322,39 +365,32 @@ impl VectorExecutionSource for SearchVectorSource<'_, '_> {
     fn rerank_raw(&mut self, request: VectorRawRerankRequest<'_>) -> Result<Vec<VectorRawScore>> {
         self.checkpoint()?;
         debug_assert_eq!(request.embedding_dimension, self.query_embedding.len());
-        let candidate_bytes = request.candidates.iter().fold(0usize, |total, candidate| {
-            total
-                .saturating_add(std::mem::size_of::<VectorCandidate>())
-                .saturating_add(std::mem::size_of::<VectorRawScore>())
-                .saturating_add(candidate.id.capacity().saturating_mul(2))
-        });
-        let lookup_bytes = self
-            .documents
-            .len()
-            .saturating_mul(std::mem::size_of::<(&str, &SearchDocument)>().saturating_mul(3));
-        let required_working_bytes = candidate_bytes.saturating_add(lookup_bytes);
+        let candidate_bytes = estimated_rerank_candidate_bytes(request.candidates);
         let max_working_bytes = self.vector_execution_options.max_working_bytes;
-        if required_working_bytes > max_working_bytes {
-            return Err(working_memory_refusal(
-                "raw vector rerank",
-                required_working_bytes,
-                0,
-                max_working_bytes,
-                format!(
-                    "raw vector rerank requires {required_working_bytes} estimated bytes, exceeding admitted working memory {max_working_bytes}"
-                ),
-            ));
+        #[cfg(feature = "vector-search")]
+        if matches!(self.backend, VectorSearchBackend::DiskAnn { .. }) {
+            // Resident DiskANN already scored every candidate and overlay hit
+            // with the exact `VectorRelevanceQuery` and accounted their raw
+            // vector bytes; forward those scores without rebuilding a corpus
+            // map or double-scoring (#2209).
+            ensure_rerank_working_memory(candidate_bytes, max_working_bytes)?;
+            let mut scores = Vec::with_capacity(request.candidates.len());
+            for candidate in request.candidates {
+                self.checkpoint()?;
+                scores.push(VectorRawScore {
+                    id: candidate.id.clone(),
+                    score: candidate.score,
+                });
+            }
+            return Ok(scores);
         }
-        let documents = self
-            .documents
-            .iter()
-            .map(|document| (document.id.as_str(), *document))
-            .collect::<BTreeMap<_, _>>();
+        let required_working_bytes = candidate_bytes;
+        ensure_rerank_working_memory(required_working_bytes, max_working_bytes)?;
         let mut query_scorer = self.query_scorer;
         let mut scores = Vec::with_capacity(request.candidates.len());
         for candidate in request.candidates {
             self.checkpoint()?;
-            let Some(document) = documents.get(candidate.id.as_str()) else {
+            let Some(document) = self.documents.get(candidate.id.as_str()) else {
                 continue;
             };
             let Some(embedding) = document.embedding.as_deref() else {
@@ -393,6 +429,47 @@ impl VectorExecutionSource for SearchVectorSource<'_, '_> {
             "supported Nowledge filters must be descriptor-safe"
         );
         Ok(request.candidates)
+    }
+
+    fn forwards_validated_candidates_in_rerank(&self) -> bool {
+        #[cfg(feature = "vector-search")]
+        {
+            matches!(self.backend, VectorSearchBackend::DiskAnn { .. })
+        }
+        #[cfg(not(feature = "vector-search"))]
+        {
+            false
+        }
+    }
+
+    fn rerank_raw_owned(
+        &mut self,
+        embedding_dimension: usize,
+        candidates: Vec<VectorCandidate>,
+    ) -> Result<Vec<VectorRawScore>> {
+        #[cfg(feature = "vector-search")]
+        if matches!(self.backend, VectorSearchBackend::DiskAnn { .. }) {
+            self.checkpoint()?;
+            debug_assert_eq!(embedding_dimension, self.query_embedding.len());
+            let candidate_bytes = estimated_rerank_candidate_bytes(&candidates);
+            ensure_rerank_working_memory(
+                candidate_bytes,
+                self.vector_execution_options.max_working_bytes,
+            )?;
+            let mut scores = Vec::with_capacity(candidates.len());
+            for candidate in candidates {
+                self.checkpoint()?;
+                scores.push(VectorRawScore {
+                    id: candidate.id,
+                    score: candidate.score,
+                });
+            }
+            return Ok(scores);
+        }
+        self.rerank_raw(VectorRawRerankRequest {
+            embedding_dimension,
+            candidates: &candidates,
+        })
     }
 
     fn raw_vector_bytes_read(&self) -> u64 {
@@ -488,7 +565,7 @@ impl<'a> SearchVectorSource<'a, '_> {
         let mut candidates = Vec::new();
         let mut id_bytes = 0usize;
         let mut admitted_bytes = 0usize;
-        for document in self.documents {
+        for document in self.documents.iter() {
             self.checkpoint()?;
             let Some(embedding) = document.embedding.as_deref() else {
                 continue;
@@ -554,11 +631,39 @@ fn working_memory_refusal(
         requested: bytes(requested),
         used: bytes(used),
         budget: bytes(budget),
-        budget_option: "VectorSearchExecutionOptions.max_working_bytes",
+        budget_option:
+            hawdb_core::ResourceBudgetOption::VectorSearchExecutionOptionsMaxWorkingBytes,
         message,
         retryable: false,
     }
     .into()
+}
+
+fn estimated_rerank_candidate_bytes(candidates: &[VectorCandidate]) -> usize {
+    candidates.iter().fold(0usize, |total, candidate| {
+        total
+            .saturating_add(std::mem::size_of::<VectorCandidate>())
+            .saturating_add(std::mem::size_of::<VectorRawScore>())
+            .saturating_add(candidate.id.capacity().saturating_mul(2))
+    })
+}
+
+fn ensure_rerank_working_memory(
+    required_working_bytes: usize,
+    max_working_bytes: usize,
+) -> Result<()> {
+    if required_working_bytes > max_working_bytes {
+        return Err(working_memory_refusal(
+            "raw vector rerank",
+            required_working_bytes,
+            0,
+            max_working_bytes,
+            format!(
+                "raw vector rerank requires {required_working_bytes} estimated bytes, exceeding admitted working memory {max_working_bytes}"
+            ),
+        ));
+    }
+    Ok(())
 }
 
 fn vector_bytes(dimension: usize) -> u64 {

@@ -96,8 +96,23 @@ impl StorageScrubCounters {
 
 impl DurableStore {
     pub(in crate::store) fn scrub_storage(&self) -> Result<StorageScrubReport> {
-        let manifest = DurableManifest::load(&self.manifest_path)?;
-        let mut scrub = StorageScrubCounters::new(fs::metadata(&self.manifest_path)?.len());
+        // Read-only branch mounts never materialize the disposable
+        // `runtime/manifest.hawdb` (#2029); fall back to the authoritative
+        // sealed-root durable manifest object when the local file is absent.
+        let (manifest, manifest_bytes) = if self.manifest_path.try_exists()? {
+            (
+                DurableManifest::load(&self.manifest_path)?,
+                fs::metadata(&self.manifest_path)?.len(),
+            )
+        } else if let Some(branch) = &self.branch_runtime {
+            branch.published_manifest_with_len()?
+        } else {
+            (
+                DurableManifest::load(&self.manifest_path)?,
+                fs::metadata(&self.manifest_path)?.len(),
+            )
+        };
+        let mut scrub = StorageScrubCounters::new(manifest_bytes);
 
         if let (
             Some(generation),
@@ -272,42 +287,79 @@ impl DurableStore {
             row_binding.manifest_artifact.encoded_sha256,
             "relational row-page generation manifest",
         )?;
-        for (path, metadata, artifact) in [
-            (
-                self.root_path.join(
-                    hawdb_storage::relational::relational_row_page_artifact_file(
-                        row_binding.generation,
-                    ),
+        scrub.verify_path(
+            &self.root_path.join(
+                hawdb_storage::relational::relational_row_page_artifact_file(
+                    row_binding.generation,
                 ),
-                row_root.manifest().page_artifact,
-                "relational row-page artifact",
             ),
-            (
-                self.root_path.join(
-                    hawdb_storage::relational::relational_row_page_root_descriptor_file(
-                        row_binding.generation,
+            row_root.manifest().page_artifact.encoded_len,
+            u64::from(row_root.manifest().page_artifact.encoded_crc32c),
+            row_root.manifest().page_artifact.encoded_sha256,
+            "relational row-page artifact",
+        )?;
+        if row_root.manifest().format_version == 6 {
+            if row_root.manifest().root_descriptor_artifact.encoded_len > 0 {
+                scrub.verify_path(
+                    &self.root_path.join(
+                        hawdb_storage::relational::relational_row_page_dir_blocks_file(
+                            row_binding.generation,
+                        ),
                     ),
-                ),
-                row_root.manifest().root_descriptor_artifact,
-                "relational row-page descriptor artifact",
-            ),
-            (
-                self.root_path.join(
-                    hawdb_storage::relational::relational_row_page_root_key_file(
-                        row_binding.generation,
+                    row_root.manifest().root_descriptor_artifact.encoded_len,
+                    u64::from(row_root.manifest().root_descriptor_artifact.encoded_crc32c),
+                    row_root.manifest().root_descriptor_artifact.encoded_sha256,
+                    "relational row-page directory blocks artifact",
+                )?;
+            }
+            let (hist_files, hist_bytes) = row_root.scrub_dir_blocks().map_err(|error| {
+                HawDBError::StorageIntegrity(format!(
+                    "corrupt historical relational row-page directory blocks: {error}"
+                ))
+            })?;
+            scrub.checked_file_count = scrub.checked_file_count.saturating_add(hist_files);
+            scrub.checked_bytes = scrub.checked_bytes.saturating_add(hist_bytes);
+            scrub.sha256_verified_file_count =
+                scrub.sha256_verified_file_count.saturating_add(hist_files);
+            for table in &row_root.manifest().tables {
+                row_root
+                    .visit_table_pages(&table.table, |_| Ok(()))
+                    .map_err(|error| {
+                        HawDBError::StorageIntegrity(format!(
+                            "corrupt chunked row-page directory for table {}: {error}",
+                            table.table
+                        ))
+                    })?;
+            }
+        } else {
+            for (path, metadata, artifact) in [
+                (
+                    self.root_path.join(
+                        hawdb_storage::relational::relational_row_page_root_descriptor_file(
+                            row_binding.generation,
+                        ),
                     ),
+                    row_root.manifest().root_descriptor_artifact,
+                    "relational row-page descriptor artifact",
                 ),
-                row_root.manifest().root_key_artifact,
-                "relational row-page key artifact",
-            ),
-        ] {
-            scrub.verify_path(
-                &path,
-                metadata.encoded_len,
-                u64::from(metadata.encoded_crc32c),
-                metadata.encoded_sha256,
-                artifact,
-            )?;
+                (
+                    self.root_path.join(
+                        hawdb_storage::relational::relational_row_page_root_key_file(
+                            row_binding.generation,
+                        ),
+                    ),
+                    row_root.manifest().root_key_artifact,
+                    "relational row-page key artifact",
+                ),
+            ] {
+                scrub.verify_path(
+                    &path,
+                    metadata.encoded_len,
+                    u64::from(metadata.encoded_crc32c),
+                    metadata.encoded_sha256,
+                    artifact,
+                )?;
+            }
         }
 
         if let (Some(expected_len), Some(expected_checksum), Some(expected_sha256)) = (
@@ -405,9 +457,12 @@ impl DurableStore {
                         .to_string(),
                 ));
             }
-            reader
-                .deep_scrub()
-                .map_err(|error| HawDBError::StorageIntegrity(error.to_string()))?;
+            reader.deep_scrub().map_err(|error| match error {
+                hawdb_storage::canonical::CanonicalSegmentError::UnsupportedFormat(format) => {
+                    HawDBError::UnsupportedStorageFormat(format)
+                }
+                other => HawDBError::StorageIntegrity(other.to_string()),
+            })?;
         }
 
         if let Some(binding) = manifest.canonical_adjacency_generation_artifacts {
@@ -479,7 +534,12 @@ impl DurableStore {
                 max_block_bytes,
             )
             .and_then(|reader| reader.deep_scrub())
-            .map_err(|error| HawDBError::StorageIntegrity(error.to_string()))?;
+            .map_err(|error| match error {
+                hawdb_storage::canonical_adjacency::CanonicalAdjacencyError::UnsupportedFormat(
+                    format,
+                ) => HawDBError::UnsupportedStorageFormat(format),
+                other => HawDBError::StorageIntegrity(other.to_string()),
+            })?;
         }
 
         if let (Some(expected_len), Some(expected_checksum), Some(expected_sha256)) = (
@@ -577,7 +637,7 @@ impl DurableStore {
             manifest.property_projection_manifest_encoded_sha256,
         ) {
             let generation = manifest
-                .graph_generation()
+                .property_projection_generation()
                 .expect("validated property projection metadata has a checkpoint generation");
             let manifest_path = self
                 .root_path
@@ -741,6 +801,12 @@ impl DurableStore {
 
     fn scrub_wal(&self) -> Result<(usize, u64)> {
         if !self.wal_path.exists() {
+            // Read-only branch mounts treat the empty runtime WAL anchor as
+            // virtual (#2029); the branch's active and sealed WAL intervals
+            // are verified during admission.
+            if !self.recovery_artifact_writes_allowed && self.branch_runtime.is_some() {
+                return Ok((0, 0));
+            }
             if self.checkpoint_epoch > 0 {
                 return Err(HawDBError::Storage(format!(
                     "manifest WAL generation {} is missing during scrub",

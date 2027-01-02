@@ -96,6 +96,7 @@ thread_local! {
             slots: Vec::new(),
         })
     };
+    #[cfg(any(test, feature = "test-support"))]
     static DESCRIPTOR_SEEKS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
 }
 
@@ -140,16 +141,27 @@ impl Drop for CanonicalPointReadScope {
     }
 }
 
-/// Canonical descriptor-tree seeks by point reads on this thread. Diagnostic
-/// for tests; always compiled so test builds without the `test-support`
-/// feature still link.
+/// Canonical descriptor-tree seeks by point reads on this thread (#1993).
+#[cfg(any(test, feature = "test-support"))]
 #[doc(hidden)]
 pub fn point_descriptor_seeks_for_test() -> u64 {
     DESCRIPTOR_SEEKS.with(std::cell::Cell::get)
 }
 
+#[cfg(any(test, feature = "test-support"))]
 pub(super) fn record_descriptor_seek() {
     DESCRIPTOR_SEEKS.with(|seeks| seeks.set(seeks.get().saturating_add(1)));
+}
+
+#[cfg(not(any(test, feature = "test-support")))]
+#[inline(always)]
+pub(super) fn record_descriptor_seek() {}
+
+/// Whether a [`CanonicalPointReadScope`] is currently open on this thread.
+pub(super) fn is_open() -> bool {
+    SCOPE
+        .try_with(|scope| scope.borrow().depth > 0)
+        .unwrap_or(false)
 }
 
 /// The retained segment of `reader` that covers `id`, if a scope is open.

@@ -19,9 +19,7 @@
 use std::ffi::c_char;
 use std::panic::{catch_unwind, AssertUnwindSafe};
 
-use hawdb::{
-    HawDBEmbedded, LogicalDumpExportReport, LogicalDumpImportReport, LogicalDumpVerifyReport,
-};
+use hawdb::{LogicalDumpExportReport, LogicalDumpImportReport, LogicalDumpVerifyReport};
 use serde_json::json;
 
 use crate::{
@@ -161,6 +159,7 @@ pub unsafe extern "C" fn hawdb_export(
                     reason_fields: None,
                     live_overlay_limit: None,
                     storage_limit: None,
+                    disk_capacity: None,
                 });
             }
             inner
@@ -206,6 +205,39 @@ pub unsafe extern "C" fn hawdb_import(
     err_out: *mut HawdbBuffer,
 ) -> bool {
     unsafe {
+        hawdb_import_with_options(
+            src_path,
+            src_len,
+            dest_path,
+            dest_len,
+            std::ptr::null(),
+            0,
+            report_out,
+            err_out,
+        )
+    }
+}
+
+/// Like [`hawdb_import`] with optional UTF-8 JSON options. Only
+/// `relational_index_mode` is accepted (same values as `hawdb_open`).
+/// Persistent modes build and verify index roots before publication.
+/// Select the serving mode again when opening the destination.
+///
+/// # Safety
+/// Same as [`hawdb_import`]. `options_json` must be NULL or readable for
+/// `options_len` bytes.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn hawdb_import_with_options(
+    src_path: *const c_char,
+    src_len: usize,
+    dest_path: *const c_char,
+    dest_len: usize,
+    options_json: *const c_char,
+    options_len: usize,
+    report_out: *mut HawdbBuffer,
+    err_out: *mut HawdbBuffer,
+) -> bool {
+    unsafe {
         clear_buffer(report_out);
         clear_buffer(err_out);
     }
@@ -228,9 +260,40 @@ pub unsafe extern "C" fn hawdb_import(
                 "dest_path",
             )
         }?;
-        HawDBEmbedded::import_logical_dump(source, destination)
-            .map(|report| import_report_json(&report))
-            .map_err(|error| FfiError::open(&error))
+        let mut mode = hawdb::RelationalIndexMode::default();
+        if let Some(text) = unsafe {
+            crate::read_opt_str(
+                FfiStr {
+                    ptr: options_json,
+                    len: options_len,
+                },
+                "options_json",
+            )
+        }? {
+            let options: serde_json::Map<String, serde_json::Value> = serde_json::from_str(text)
+                .map_err(|error| {
+                    FfiError::invalid(format!(
+                        "hawdb: expected an import options JSON object: {error}"
+                    ))
+                })?;
+            for (key, value) in options {
+                if key != "relational_index_mode" {
+                    return Err(FfiError::invalid(format!(
+                        "hawdb: unknown import option {key:?}"
+                    )));
+                }
+                mode = crate::open_options::index_mode(&value)?;
+            }
+        }
+        hawdb_binding_zstd::install();
+        hawdb::Database::import_logical_dump_with_index_mode(
+            source,
+            destination,
+            &hawdb::LogicalDumpOptions::default(),
+            mode,
+        )
+        .map(|report| import_report_json(&report))
+        .map_err(|error| FfiError::open(&error))
     }));
     unsafe { finish(result, report_out, err_out) }
 }

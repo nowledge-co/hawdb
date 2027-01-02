@@ -14,7 +14,8 @@
  * limitations under the License.
  */
 
-// Shared by the page and browser smoke so they exercise the same wire protocol.
+// Shared by the page, browser smoke, and Node worker_threads tests so they
+// exercise the same wire protocol.
 export function createWorkerClient(worker, { onResponse = () => {}, onFailure = () => {} } = {}) {
   const pending = new Map();
   let nextId = 0;
@@ -23,23 +24,48 @@ export function createWorkerClient(worker, { onResponse = () => {}, onFailure = 
   function fail(error) {
     if (failure) return;
     failure = error instanceof Error ? error : new Error(String(error));
-    worker.terminate();
+    try {
+      Promise.resolve(worker.terminate?.()).catch(() => {});
+    } catch {
+      // Ignore synchronous terminate errors while failing the client closed.
+    }
     for (const entry of pending.values()) entry.reject(failure);
     pending.clear();
     onFailure(failure);
   }
 
-  worker.onmessage = ({ data }) => {
-    const entry = pending.get(data.id);
+  function handleMessage(data) {
+    const entry = pending.get(data?.id);
     if (!entry) return;
     pending.delete(data.id);
     onResponse(data);
     entry.resolve(data);
-    if (data.restart_required) fail(new Error(data.error.message));
+    if (data.restart_required) fail(new Error(data.error?.message || "Worker restart required."));
+  }
+
+  const workerFailure = (event) => {
+    const message = event instanceof Error
+      ? event.message
+      : event?.message || "Worker failed. Start a new instance or reload to restart.";
+    fail(new Error(message));
   };
-  const workerFailure = (event) => fail(new Error(event.message || "Worker failed. Reload to restart."));
-  worker.onerror = workerFailure;
-  worker.onmessageerror = workerFailure;
+
+  if (typeof worker.addEventListener === "function") {
+    worker.addEventListener("message", ({ data }) => handleMessage(data));
+    worker.addEventListener("error", workerFailure);
+    worker.addEventListener("messageerror", workerFailure);
+  } else if (typeof worker.on === "function") {
+    worker.on("message", handleMessage);
+    worker.on("error", workerFailure);
+    worker.on("messageerror", workerFailure);
+    worker.on("exit", (code) => {
+      fail(new Error(`Worker exited (${code}).`));
+    });
+  } else {
+    worker.onmessage = ({ data }) => handleMessage(data);
+    worker.onerror = workerFailure;
+    worker.onmessageerror = workerFailure;
+  }
 
   return {
     get failed() { return Boolean(failure); },

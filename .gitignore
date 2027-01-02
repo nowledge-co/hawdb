@@ -23,3 +23,19 @@ MODULE.bazel.lock
 
 # Python bytecode
 __pycache__/
+
+# Ephemeral Google Workload Identity credentials
+gha-creds-*.json
+
+# Docusaurus documentation site build artifacts and dependencies
+/doc/node_modules/
+/doc/build/
+/doc/.docusaurus/
+/doc/.cache-loader/
+/doc/.wrangler/
+
+# Android Gradle and staged JNI library outputs
+/bindings/android/.gradle/
+/bindings/android/build/
+/bindings/android/local.properties
+/bindings/android/src/main/jniLibs/

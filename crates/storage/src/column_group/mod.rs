@@ -108,6 +108,8 @@ pub enum ColumnGroupError {
     Io(std::io::Error),
     /// The caller handed the writer data the format cannot represent.
     Unsupported(String),
+    /// The artifact bytes require a newer format reader capability.
+    UnsupportedFormat(hawdb_core::StorageFormatError),
     /// The artifact bytes violate the format contract.
     Corrupt(String),
     /// A deletion vector was presented against a group or generation it is
@@ -143,6 +145,7 @@ impl Display for ColumnGroupError {
     fn fmt(&self, formatter: &mut Formatter<'_>) -> fmt::Result {
         match self {
             Self::Io(error) => Display::fmt(error, formatter),
+            Self::UnsupportedFormat(error) => Display::fmt(error, formatter),
             Self::Unsupported(message) | Self::Corrupt(message) => formatter.write_str(message),
             Self::DeletionVectorGroupMismatch {
                 expected_group,
@@ -193,6 +196,7 @@ impl Error for ColumnGroupError {
     fn source(&self) -> Option<&(dyn Error + 'static)> {
         match self {
             Self::Io(error) => Some(error),
+            Self::UnsupportedFormat(error) => Some(error),
             _ => None,
         }
     }

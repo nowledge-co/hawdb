@@ -97,6 +97,7 @@ impl Fixture {
             publication: None,
             stationary: None,
             expected_stationary_manifest: None,
+            allow_under_exclusive_migration: false,
         }
     }
 }
@@ -724,6 +725,8 @@ fn cleanup_uses_one_captured_namespace_with_scratch_probe(retry: bool, check_scr
         retained_rabitq: current.rabitq_generations,
         out_of_core_discovery_failed: false,
         rabitq_discovery_failed: false,
+        unnumbered_resident_aliases_obsolete: false,
+        reclaim_unreferenced_previous: false,
     };
     let foreign_directory_before = std::fs::metadata(&fixture.root)
         .unwrap()
@@ -1142,4 +1145,273 @@ fn governed_cleanup_spills_reopens_and_removes_only_in_its_captured_scratch_name
     drop(publication);
     assert_eq!(memory.ledger.snapshot().used_bytes, 0);
     assert_eq!(governor.snapshot().active_background_io_slots, 0);
+}
+
+#[test]
+fn captured_cleanup_verification_stays_within_single_segment_memory_across_many_segments() {
+    use crate::out_of_core::generation_writer::{
+        SearchOutOfCoreGenerationBuildOptions, SearchOutOfCoreGenerationWriter,
+    };
+
+    struct Cleanup(PathBuf);
+    impl Drop for Cleanup {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    // Enough segments that holding them all costs over twice the streaming peak.
+    const SEGMENTS: usize = 64;
+    const DOCS_PER_SEG: usize = 40;
+    let dir = crate::test_temp_dir().join(format!(
+        "hawdb-streaming-cleanup-{}",
+        hawdb_core::generate_uuidv7().unwrap()
+    ));
+    let _cleanup = Cleanup(dir.clone());
+    let root = dir.join("search");
+    let _project = ProjectFileDescriptors::acquire(
+        &root,
+        hawdb_storage::file_descriptors::DEFAULT_MAX_OPEN_FILES,
+    )
+    .unwrap();
+    let opts = SearchOutOfCoreGenerationBuildOptions {
+        max_content_documents: std::num::NonZeroUsize::new(DOCS_PER_SEG).unwrap(),
+        ..Default::default()
+    };
+    let mut writer = SearchOutOfCoreGenerationWriter::create(&root, opts).unwrap();
+    for seg in 0..SEGMENTS {
+        for i in 0..DOCS_PER_SEG {
+            let id = seg * DOCS_PER_SEG + i;
+            let body = (0..120)
+                .map(|w| format!("seg{seg}doc{i}term{w}"))
+                .collect::<Vec<_>>()
+                .join(" ");
+            writer
+                .push(
+                    crate::SearchProjectionRow {
+                        kind: crate::SearchProjectionKind::Memory,
+                        external_id: format!("d{id:05}"),
+                        title: format!("title {id}"),
+                        body,
+                        embedding: Some(vec![1.0, 0.0, 0.0, 0.0]),
+                        metadata: std::collections::BTreeMap::new(),
+                        source_id: None,
+                    }
+                    .into_document(),
+                )
+                .unwrap();
+        }
+    }
+    writer.finish().unwrap();
+
+    // Update documents across distinct base segments to create mutation runs.
+    let mut reader = SearchOutOfCoreReader::open(&root).unwrap();
+    for target in [0usize, SEGMENTS / 2] {
+        let id = target * DOCS_PER_SEG;
+        let row = crate::SearchProjectionRow {
+            kind: crate::SearchProjectionKind::Memory,
+            external_id: format!("d{id:05}"),
+            title: format!("updated {id}"),
+            body: format!("updated body {id}"),
+            embedding: Some(vec![0.0, 1.0, 0.0, 0.0]),
+            metadata: std::collections::BTreeMap::new(),
+            source_id: None,
+        };
+        SearchOutOfCoreGenerationWriter::prepare_delta(
+            &reader,
+            crate::SearchProjectionDelta {
+                upserts: vec![row],
+                ..Default::default()
+            },
+            Default::default(),
+        )
+        .unwrap()
+        .finish()
+        .unwrap();
+        reader.refresh().unwrap();
+    }
+
+    let manifest_bytes = std::fs::read(root.join(OUT_OF_CORE_MANIFEST_FILE)).unwrap();
+    let manifest = SearchOutOfCoreManifestBody::decode(&manifest_bytes).unwrap();
+    let config = SearchOutOfCoreConfig::default();
+
+    // Measure peak ledger bytes needed when all segments are held at once.
+    let full_gov = governor();
+    let full_permit = full_gov
+        .try_admit(RuntimeWorkRequest::background_maintenance(32 << 20).with_io_wave_slots(1))
+        .unwrap();
+    let full_task = full_permit.bind_task_context(Default::default());
+    let full_mem = BuildMemory::new(&full_task).unwrap();
+    let full_admission = ReadAdmission {
+        memory: &full_mem,
+        task: &full_task,
+        permit: crate::build_memory::read::ReadPermit::Governed(&full_permit),
+    };
+    let mut full_pub = SearchProjectionPublishLease::acquire_for_cleanup(&root).unwrap();
+    full_pub.admit_cleanup_resources(&full_admission).unwrap();
+    let full_capture = full_pub.cleanup_capture(&full_admission).unwrap();
+    let full_closure = load_artifact_closure_with_context(
+        ClosureLoadContext {
+            cleanup_source: None,
+            validation_source: None,
+            capture: Some(&full_capture),
+            root: &root,
+            config: &config,
+            analyzer_lexicon: &reader.analyzer_lexicon,
+            lexical_term_policy: Default::default(),
+            lexical_source_policy: Default::default(),
+            previous: None,
+            admission: Some(&full_admission),
+            fd_pool: None,
+            max_artifact_read_bytes: u64::MAX,
+        },
+        manifest,
+    )
+    .unwrap();
+    let full_peak = full_mem.ledger.snapshot().peak_bytes;
+    drop(full_closure);
+    drop(full_capture);
+    drop(full_pub);
+    assert_eq!(full_mem.ledger.snapshot().used_bytes, 0);
+
+    // Budget strictly smaller than full-closure peak must still succeed via
+    // streaming per-segment cleanup validation.
+    let tight_budget = ((full_peak as u64) * 3) / 4;
+    let tight_gov = governor();
+    let tight_permit = tight_gov
+        .try_admit(RuntimeWorkRequest::background_maintenance(tight_budget).with_io_wave_slots(1))
+        .unwrap();
+    let tight_task = tight_permit.bind_task_context(Default::default());
+    let tight_mem = BuildMemory::new(&tight_task).unwrap();
+    let tight_admission = ReadAdmission {
+        memory: &tight_mem,
+        task: &tight_task,
+        permit: crate::build_memory::read::ReadPermit::Governed(&tight_permit),
+    };
+    let mut tight_pub = SearchProjectionPublishLease::acquire_for_cleanup(&root).unwrap();
+    tight_pub.admit_cleanup_resources(&tight_admission).unwrap();
+    let verified = captured_artifact_generations(
+        &root,
+        &tight_pub,
+        &reader.analyzer_lexicon,
+        &tight_task,
+        Default::default(),
+        Some(&tight_admission),
+    )
+    .unwrap();
+    let streaming_peak = tight_mem.ledger.snapshot().peak_bytes;
+    assert!(verified.generations.is_some());
+    assert!(
+        streaming_peak < full_peak / 2,
+        "streaming cleanup peak ({streaming_peak}) should be well below full-closure peak ({full_peak})"
+    );
+    drop(verified);
+    drop(tight_pub);
+    assert_eq!(tight_mem.ledger.snapshot().used_bytes, 0);
+}
+
+#[cfg(feature = "vector-search")]
+#[test]
+fn admitted_root_probe_query_uses_rabitq_on_rabitq_only_projection() {
+    use crate::out_of_core::{
+        CandidateQuery, SearchOutOfCoreGenerationBuildOptions, SearchOutOfCoreGenerationWriter,
+    };
+    use crate::{SearchEmbeddingManifest, SearchMode, SearchQueryOptions};
+
+    let root = crate::test_temp_dir().join(format!(
+        "hawdb-admitted-root-rabitq-only-{}",
+        hawdb_core::generate_uuidv7().unwrap()
+    ));
+    let _project = ProjectFileDescriptors::acquire(
+        &root,
+        hawdb_storage::file_descriptors::DEFAULT_MAX_OPEN_FILES,
+    )
+    .unwrap();
+    let opts = SearchOutOfCoreGenerationBuildOptions {
+        vector_backend: None,
+        source_graph_commit_epoch: Some(17),
+        embedding_manifest: Some(SearchEmbeddingManifest {
+            model: "test-model".to_string(),
+            version: Some("v1".to_string()),
+            dimension: 2,
+        }),
+        rabitq_bit_width: hawdb_vector_projection::RaBitQBitWidth::One,
+        ..SearchOutOfCoreGenerationBuildOptions::default()
+    };
+    let mut writer = SearchOutOfCoreGenerationWriter::create(&root, opts).unwrap();
+    for number in 0..32usize {
+        let angle = (number as f32) * 0.1;
+        writer
+            .push(SearchDocument {
+                id: format!("memory:{number:03}"),
+                title: format!("doc {number}"),
+                content: format!("graph vector {number}"),
+                embedding: Some(vec![angle.cos(), angle.sin()]),
+                metadata: BTreeMap::new(),
+            })
+            .unwrap();
+    }
+    writer.finish().unwrap();
+    let reader = SearchOutOfCoreReader::open_with_config(
+        &root,
+        SearchOutOfCoreConfig {
+            max_vector_candidates: NonZeroUsize::new(16).unwrap(),
+            ..SearchOutOfCoreConfig::default()
+        },
+    )
+    .unwrap();
+    let gov = governor();
+    let open_permit = gov
+        .try_admit(RuntimeWorkRequest::background_maintenance(32 << 20).with_io_wave_slots(1))
+        .unwrap();
+    let open_task = open_permit.bind_task_context(Default::default());
+    let open_mem = BuildMemory::new(&open_task).unwrap();
+    let open_admission = ReadAdmission {
+        memory: &open_mem,
+        task: &open_task,
+        permit: crate::build_memory::read::ReadPermit::Governed(&open_permit),
+    };
+    let opened = open(OpenContext {
+        root: &root,
+        config: reader.config.clone(),
+        analyzer_lexicon: reader.analyzer_lexicon.clone(),
+        lexical_term_policy: Default::default(),
+        lexical_source_policy: Default::default(),
+        admission: Some(&open_admission),
+        project: Some(&_project),
+        max_artifact_read_bytes: u64::MAX,
+        publication: None,
+        stationary: None,
+        expected_stationary_manifest: None,
+        allow_under_exclusive_migration: false,
+    })
+    .unwrap();
+    let query_permit = gov
+        .try_admit(RuntimeWorkRequest::foreground_query(16 << 20, 1 << 20).with_io_wave_slots(1))
+        .unwrap();
+    let query_task = query_permit.bind_task_context(Default::default());
+    let output = opened
+        .probe_query(CandidateQuery {
+            text: "",
+            embedding: Some(&[1.0, 0.0]),
+            mode: SearchMode::Vector,
+            options: SearchQueryOptions {
+                limit: 5,
+                offset: 0,
+                rank_window: Some(16),
+                fusion_weights: Default::default(),
+                metadata_filters: BTreeMap::new(),
+                policy_epoch: None,
+            },
+            task: &query_task,
+            permit: &query_permit,
+        })
+        .unwrap();
+    assert_eq!(
+        output.result().retrievers[0].backend,
+        "hawdb_rabitq_out_of_core_candidate_projection",
+        "fallback={:?}",
+        output.result().fallback_reason_codes
+    );
+    assert!(output.metrics().rabitq_payload_bytes_read > 0);
 }

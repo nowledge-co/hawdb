@@ -32,6 +32,7 @@ fn a_commit_cancelled_while_waiting_for_its_drain_applies_nothing_and_releases_a
     let mut db = Database::open_with_config(&fixture.0, config()).unwrap();
     let lines = fill_below_trigger(&mut db);
     let epoch = db.commit_epoch().unwrap();
+    let before = completed(&db);
     let pause = RequestedDrainPause::install(&db);
     // A host governor that admits the transaction; the checkpoint owner keeps
     // its own resources, so the permit cannot starve the drain.
@@ -70,8 +71,12 @@ fn a_commit_cancelled_while_waiting_for_its_drain_applies_nothing_and_releases_a
         pause.wait_until_drain_is_held();
         assert_eq!(governor.snapshot().active_foreground_tasks, 1);
         cancellation.cancel();
+        // Wait for the cancelled writer to exit and clear `headroom_demand`
+        // before releasing the owner, so the owner never starts a drain for
+        // the cancelled commit.
+        let error = writer.join().unwrap().unwrap_err();
         pause.release();
-        writer.join().unwrap().unwrap_err()
+        error
     });
     assert!(
         error
@@ -82,6 +87,9 @@ fn a_commit_cancelled_while_waiting_for_its_drain_applies_nothing_and_releases_a
     // The cancellation woke the waiting commit before the held owner started
     // its drain; with the commit gone, nothing makes that drain due.
     assert_eq!(db.commit_epoch().unwrap(), epoch);
+    let report = db.automatic_checkpoint_report().unwrap().unwrap();
+    assert_eq!(report.completed_checkpoints, before, "{report:?}");
+    assert!(!report.preparing, "{report:?}");
     assert_line_absent(db.query_sql(&line_query(lines)).unwrap().rows, lines);
     assert_eq!(governor.snapshot().active_foreground_tasks, 0);
     assert_eq!(governor.snapshot().admitted_memory_bytes, 0);
@@ -130,8 +138,12 @@ fn a_commit_whose_deadline_expires_while_waiting_for_its_drain_applies_nothing()
         // Waiting for the clock is the condition under test, not a handoff.
         std::thread::sleep(deadline.saturating_duration_since(Instant::now()));
         assert!(Instant::now() >= deadline);
+        // Wait for the expired writer to exit and clear `headroom_demand`
+        // before releasing the owner, so the owner never starts a drain for
+        // the expired commit.
+        let outcome = writer.join().unwrap();
         pause.release();
-        writer.join().unwrap()
+        outcome
     });
     let error = result.unwrap_err();
     assert!(
@@ -143,6 +155,7 @@ fn a_commit_whose_deadline_expires_while_waiting_for_its_drain_applies_nothing()
     // The deadline itself ended the wait, before the held owner started the
     // drain (#1933).
     assert_eq!(db.commit_epoch().unwrap(), epoch);
+    assert_eq!(completed(&db), before);
     assert!(!db.storage_handle_poisoned().unwrap());
     assert_line_absent(db.query_sql(&line_query(lines)).unwrap().rows, lines);
     // The runtime and publication barrier were released: the same district
@@ -636,8 +649,12 @@ fn pre_drain_crash_child() {
     assert!((0.6..0.7).contains(&filled), "{filled}");
     assert_eq!(debt(&db).relational_live.row_recovery_delta_entries, 0);
     std::fs::write(acknowledged_path(&root), lines.to_string()).unwrap();
+    let mut busy_retries = 0;
     for _ in 0..5 {
-        insert_line_range(&mut db, lines..lines + DISTRICT_LINES).unwrap();
+        // A bounded-wait refusal applies nothing and leaves the requested drain
+        // running; retry it so host load cannot replace the crash point below.
+        commit_with_busy_retries(&mut db, lines..lines + DISTRICT_LINES, &mut busy_retries)
+            .unwrap();
         lines += DISTRICT_LINES;
         std::fs::write(acknowledged_path(&root), lines.to_string()).unwrap();
     }
@@ -683,8 +700,13 @@ fn crash_during_a_pre_commit_drain_recovers_every_acknowledged_commit() {
         assert_order_lines(&mut reopened, acknowledged);
         // The recovered handle admits the district, draining first when
         // recovery replayed the fill into the live overlay.
-        insert_line_range(&mut reopened, acknowledged..acknowledged + DISTRICT_LINES)
-            .unwrap_or_else(|error| panic!("district after {point} recovery: {error}"));
+        let mut busy_retries = 0;
+        commit_with_busy_retries(
+            &mut reopened,
+            acknowledged..acknowledged + DISTRICT_LINES,
+            &mut busy_retries,
+        )
+        .unwrap_or_else(|error| panic!("district after {point} recovery: {error}"));
         let lines = acknowledged + DISTRICT_LINES;
         assert_order_lines(&mut reopened, lines);
         reopened.checkpoint().unwrap();

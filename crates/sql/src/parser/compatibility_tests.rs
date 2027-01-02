@@ -298,3 +298,92 @@ fn bulk_values_fit_the_active_composite_lock_workload_without_raising_peg_limits
         );
     }
 }
+
+#[test]
+fn named_primary_and_foreign_key_constraints_keep_names_and_reject_unsupported_forms() {
+    let sql = "CREATE TABLE orders (
+        w_id BIGINT,
+        o_id BIGINT,
+        c_id BIGINT,
+        CONSTRAINT pk_orders PRIMARY KEY (w_id, o_id),
+        CONSTRAINT fk_orders_customer FOREIGN KEY (w_id, c_id) REFERENCES customer (w_id, c_id)
+    )";
+    let SqlStatement::CreateTable(table) = parse_postgres_sql(sql).unwrap() else {
+        panic!("expected CREATE TABLE");
+    };
+    assert_eq!(table.constraints.len(), 2);
+    assert!(matches!(
+        &table.constraints[0],
+        crate::ast::SqlTableConstraint::Named { name, constraint }
+            if name == "pk_orders"
+                && matches!(
+                    constraint.as_ref(),
+                    crate::ast::SqlTableConstraint::PrimaryKey(columns)
+                        if columns == &["w_id".to_string(), "o_id".to_string()]
+                )
+    ));
+    assert!(matches!(
+        &table.constraints[1],
+        crate::ast::SqlTableConstraint::Named { name, constraint }
+            if name == "fk_orders_customer"
+                && matches!(
+                    constraint.as_ref(),
+                    crate::ast::SqlTableConstraint::ForeignKey { columns, reference }
+                        if columns == &["w_id".to_string(), "c_id".to_string()]
+                            && reference.table.name == "customer"
+                )
+    ));
+
+    let col_sql = "CREATE TABLE items (
+        id BIGINT CONSTRAINT pk_item PRIMARY KEY,
+        parent_id BIGINT CONSTRAINT fk_item_parent REFERENCES parent (id)
+    )";
+    let SqlStatement::CreateTable(col_table) = parse_postgres_sql(col_sql).unwrap() else {
+        panic!("expected CREATE TABLE");
+    };
+    assert!(!col_table.columns[0].nullable);
+    assert_eq!(col_table.constraints.len(), 2);
+    assert!(matches!(
+        &col_table.constraints[0],
+        crate::ast::SqlTableConstraint::Named { name, constraint }
+            if name == "pk_item"
+                && matches!(
+                    constraint.as_ref(),
+                    crate::ast::SqlTableConstraint::PrimaryKey(columns)
+                        if columns == &["id".to_string()]
+                )
+    ));
+    assert!(matches!(
+        &col_table.constraints[1],
+        crate::ast::SqlTableConstraint::Named { name, constraint }
+            if name == "fk_item_parent"
+                && matches!(
+                    constraint.as_ref(),
+                    crate::ast::SqlTableConstraint::ForeignKey { columns, reference }
+                        if columns == &["parent_id".to_string()]
+                            && reference.table.name == "parent"
+                )
+    ));
+
+    for (bad_sql, needle) in [
+        (
+            r#"CREATE TABLE t (id BIGINT, CONSTRAINT "" PRIMARY KEY (id))"#,
+            "constraint name must not be empty",
+        ),
+        (
+            "CREATE TABLE t (id BIGINT, CONSTRAINT u_id UNIQUE (id))",
+            "named UNIQUE constraint 'u_id'",
+        ),
+        (
+            "CREATE TABLE t (id BIGINT, CONSTRAINT c_pos CHECK (id > 0))",
+            "CHECK and inline index constraint 'c_pos'",
+        ),
+        (
+            "CREATE TABLE t (id BIGINT CONSTRAINT nn_id NOT NULL)",
+            "named column constraint 'nn_id'",
+        ),
+    ] {
+        let err = parse_postgres_sql(bad_sql).unwrap_err();
+        assert!(err.to_string().contains(needle), "sql={bad_sql}, err={err}");
+    }
+}

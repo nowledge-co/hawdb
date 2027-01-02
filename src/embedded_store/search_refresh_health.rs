@@ -30,8 +30,7 @@ impl EmbeddedStore {
             Err(error) => error,
         };
         let serving_generation = self
-            .out_of_core_search_projection
-            .as_ref()
+            .out_of_core_search_projection()
             .map_or(0, |projection| projection.reader.generation());
         let failed_at_unix_ms = crate::time::SystemTime::now()
             .duration_since(crate::time::UNIX_EPOCH)

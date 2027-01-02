@@ -91,7 +91,7 @@ fn registered_stationary_late_generation_and_resident_refusals_retire_birth_befo
         } else {
             limits.generation_bytes = NonZeroU64::MIN;
         }
-        CREATION_LIMITS.set(Some(limits));
+        LIMITS_OVERRIDE.set(Some(limits));
         assert!(db
             .create_search_projection_consumer(id("bounds"), &path, options(100), initialize)
             .is_err());
@@ -108,6 +108,32 @@ fn registered_stationary_late_generation_and_resident_refusals_retire_birth_befo
             .unwrap();
         assert_eq!(consumer.search_index().unwrap().document_count(), 1);
     }
+}
+
+#[test]
+fn registered_stationary_reopen_ignores_the_build_generation_bound() {
+    let fixture = Fixture::new();
+    let mut db = fixture.database();
+    append(&mut db, 1);
+    let path = fixture.0.join("projection");
+    drop(
+        db.create_search_projection_consumer(id("above"), &path, options(100), initialize)
+            .unwrap(),
+    );
+    drop(db);
+    let mut db = fixture.database();
+    // Every published artifact is larger than one byte.
+    LIMITS_OVERRIDE.set(Some(
+        RegisteredConsumerLimits::default().with_generation_bytes(NonZeroU64::MIN),
+    ));
+    let consumer = db
+        .open_search_projection_consumer(&id("above"), &path)
+        .unwrap();
+    assert!(
+        LIMITS_OVERRIDE.take().is_none(),
+        "reopen must take the limit"
+    );
+    assert_eq!(consumer.search_index().unwrap().document_count(), 1);
 }
 
 #[test]
@@ -745,4 +771,187 @@ fn registered_stationary_terminal_cleanup_retries_after_completed_row_is_compact
         initialize,
     )
     .unwrap();
+}
+
+#[cfg(all(target_os = "linux", feature = "test-support"))]
+#[test]
+fn registered_stationary_android_copy_fallback_failed_unlink_retries_custody_and_preserves_lookalike(
+) {
+    let fixture = Fixture::new();
+    let mut db = fixture.database();
+    append(&mut db, 1);
+    let path = fixture.0.join("projection");
+    let lookalike_name = format!(".hawdb-link-{}-lookalike", std::process::id());
+    let lookalike = path.join(&lookalike_name);
+
+    // Inject failed sync + two failed unlinks (inline cleanup and immediate
+    // retire) so UnsealedRegisteredConsumer must retain the exact staging
+    // custody and captured parent across retries.
+    let error = hawdb_storage::file_io::SourceDirectory::with_linux_copy_link_fallback(
+        hawdb_storage::file_io::LinuxCopyLinkFaultPlan {
+            fail_sync: true,
+            fail_rename: false,
+            fail_unlinks: 2,
+            ..Default::default()
+        },
+        || {
+            db.create_search_projection_consumer(
+                id("android-fallback"),
+                &path,
+                options(100),
+                |snapshot, index| {
+                    initialize(snapshot, index)?;
+                    std::fs::write(&lookalike, b"unrelated lookalike must survive").unwrap();
+                    Ok(())
+                },
+            )
+        },
+    )
+    .unwrap()
+    .unwrap_err();
+    assert!(
+        error.to_string().contains("staging cleanup failed"),
+        "failed cleanup must be surfaced: {error}"
+    );
+    assert_eq!(
+        db.runtime
+            .get()
+            .unwrap()
+            .projection_consumers
+            .recovery
+            .len(),
+        1
+    );
+    assert!(
+        !path
+            .join("search_projection.out_of_core.manifest.hawdb")
+            .exists(),
+        "failed fallback must leave no final manifest file"
+    );
+
+    let staged_files: Vec<String> = std::fs::read_dir(&path)
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+        .filter(|name| name.starts_with(".hawdb-link-") && name != &lookalike_name)
+        .collect();
+    assert_eq!(
+        staged_files.len(),
+        1,
+        "expected exactly one uncleaned staging file beside lookalike: {staged_files:?}"
+    );
+    let staged_path = path.join(&staged_files[0]);
+    assert!(staged_path.is_file());
+    assert_eq!(
+        std::fs::read(&lookalike).unwrap(),
+        b"unrelated lookalike must survive"
+    );
+
+    // Retry once I/O recovers: our exact staged file is removed using the
+    // original custody, while the unrelated lookalike with the same prefix is
+    // still refused and preserved.
+    let retry_err = db
+        .open_or_create_search_projection_consumer(
+            id("android-fallback"),
+            &path,
+            options(100),
+            initialize,
+        )
+        .unwrap_err();
+    assert!(
+        retry_err.to_string().contains("unknown child"),
+        "unrelated lookalike must still refuse cleanup: {retry_err}"
+    );
+    assert!(
+        !staged_path.exists(),
+        "original staging custody must remove our staged file on retry"
+    );
+    assert!(!path
+        .join("search_projection.out_of_core.manifest.hawdb")
+        .exists());
+    assert_eq!(
+        std::fs::read(&lookalike).unwrap(),
+        b"unrelated lookalike must survive"
+    );
+
+    // Only the test that planted the unrelated lookalike removes it; the next
+    // retry retires the unsealed birth and completes creation cleanly.
+    std::fs::remove_file(&lookalike).unwrap();
+    let consumer = db
+        .open_or_create_search_projection_consumer(
+            id("android-fallback"),
+            &path,
+            options(100),
+            initialize,
+        )
+        .unwrap();
+    assert_eq!(consumer.search_index().unwrap().document_count(), 1);
+    assert!(db
+        .runtime
+        .get()
+        .unwrap()
+        .projection_consumers
+        .recovery
+        .is_empty());
+}
+
+#[cfg(all(target_os = "linux", feature = "test-support"))]
+#[test]
+fn registered_stationary_android_copy_fallback_identity_and_unlink_failure_recovers_on_retry() {
+    let fixture = Fixture::new();
+    let mut db = fixture.database();
+    append(&mut db, 1);
+    let path = fixture.0.join("projection");
+
+    let error = hawdb_storage::file_io::SourceDirectory::with_linux_copy_link_fallback(
+        hawdb_storage::file_io::LinuxCopyLinkFaultPlan {
+            fail_identities: 1,
+            fail_unlinks: 2,
+            ..Default::default()
+        },
+        || {
+            db.create_search_projection_consumer(
+                id("android-identity-fallback"),
+                &path,
+                options(100),
+                initialize,
+            )
+        },
+    )
+    .unwrap()
+    .unwrap_err();
+    assert!(
+        error.to_string().contains("staging cleanup failed"),
+        "failed cleanup must be surfaced: {error}"
+    );
+    assert_eq!(
+        db.runtime
+            .get()
+            .unwrap()
+            .projection_consumers
+            .recovery
+            .len(),
+        1
+    );
+    assert!(!path
+        .join("search_projection.out_of_core.manifest.hawdb")
+        .exists());
+
+    // Once I/O recovers, retry resolves identity from the held descriptor,
+    // removes the exact staged file, retires the unsealed birth, and succeeds.
+    let consumer = db
+        .open_or_create_search_projection_consumer(
+            id("android-identity-fallback"),
+            &path,
+            options(100),
+            initialize,
+        )
+        .unwrap();
+    assert_eq!(consumer.search_index().unwrap().document_count(), 1);
+    assert!(db
+        .runtime
+        .get()
+        .unwrap()
+        .projection_consumers
+        .recovery
+        .is_empty());
 }

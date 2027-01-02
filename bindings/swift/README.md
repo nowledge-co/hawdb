@@ -52,8 +52,10 @@ Static linking instead requires the platform-specific native dependencies
 listed in the archive's manifest. For iOS, use the static XCFramework package
 below. watchOS, tvOS, visionOS, Mac Catalyst, and Windows are outside this scope.
 
-HawDB's on-disk format carries **no compatibility promise** until HawDB declares
-one. An engine upgrade may require recreating development databases.
+Starting with v0.56.0, HawDB guarantees backward compatibility for supported
+public APIs, bindings, query behavior and stored data. New releases must read
+existing databases directly or provide a lossless migration. See the
+[compatibility policy](https://github.com/nowledge-co/hawdb/blob/main/docs/COMPATIBILITY.md).
 
 ## iOS and XCFramework
 
@@ -183,7 +185,9 @@ let database = try Database(
         maxReadResultRows: 10_000,
         maxReadIntermediateRows: 100_000,
         maxReadResultPayloadBytes: 8_388_608,
-        relationalMonotonicAppendFastPath: false
+        relationalMonotonicAppendFastPath: false,
+        deploymentProfile: .mobileEmbedded,
+        namespaceDurabilityAnchor: appSupportDirectory.path
     )
 )
 ```
@@ -279,3 +283,13 @@ Swift Foundation/module compilation and the existing C ABI engine build. The
 iOS lane additionally cross-compiles the three release-profile archives and
 target-specific Clippy metadata; these costs are separate from simulator test
 execution. No timing or remote CI speedup is claimed.
+
+### Cached native builds
+
+The Apple builder defaults to Bazel for all three Rust slices and retains the
+compiler's native-link diagnostics as declared cacheable outputs. CI restores
+dependency caches, builds locally and uploads per-slice BEP evidence.
+See the [cache policy](../../docs/NATIVE_BUILD_CACHE.md).
+`python3 bindings/swift/build-apple.py --backend cargo` retains the explicit
+Cargo developer path; CI does not silently fall back to it. Strict Cargo Clippy,
+Swift device compilation and complete simulator tests remain independent checks.

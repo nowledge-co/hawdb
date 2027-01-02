@@ -1,4 +1,4 @@
-load("@bazel_skylib//rules:common_settings.bzl", "string_flag")
+load("@bazel_skylib//rules:common_settings.bzl", "bool_flag", "string_flag")
 load("@crate_index//:defs.bzl", "aliases", "all_crate_deps")
 load("@python_test_deps//:requirements.bzl", "requirement")
 load("@rules_python//python:defs.bzl", "py_test")
@@ -8,6 +8,17 @@ load("//:benchmarks.bzl", "HAWDB_BENCHMARKS", "HAWDB_BENCHMARK_TARGETS", "hawdb_
 load("//:windows_native_features.bzl", "WINDOWS_NATIVE_FEATURE_PROFILES", "feature_profile_test_binary", "windows_native_features")
 
 package(default_visibility = ["//visibility:public"])
+
+# Explicitly selected by test commands; ordinary builds contain no codec fixture.
+bool_flag(
+    name = "compression_test_support",
+    build_setting_default = False,
+)
+
+config_setting(
+    name = "compression_test_support_enabled",
+    flag_values = {":compression_test_support": "true"},
+)
 
 # Cargo-parity features are independent of the repository-wide build profile.
 string_flag(
@@ -30,7 +41,6 @@ _CARGO_WORKSPACE_PACKAGES = [
     "crates/cascades",
     "crates/artifact",
     "crates/compat",
-    "crates/nowledge-contracts",
     "crates/core",
     "crates/cypher",
     "crates/ddl",
@@ -61,6 +71,8 @@ _CARGO_WORKSPACE_PACKAGES = [
     "crates/sql",
     "crates/sql-syntax",
     "crates/storage",
+    "crates/storage-codec",
+    "crates/storage-contracts",
     "crates/system-sql",
     "crates/telemetry",
     "crates/util",
@@ -97,6 +109,26 @@ sh_test(
     size = "small",
     srcs = ["scripts/check-cargo-bazel-package-parity.test.sh"],
     data = ["scripts/check-cargo-bazel-package-parity.sh"],
+)
+
+sh_test(
+    name = "storage_neutral_deps_test",
+    size = "small",
+    srcs = ["scripts/check-storage-neutral-deps.py"],
+    data = [
+        "BUILD.bazel",
+        "Cargo.lock",
+    ] + [
+        "//%s:BUILD.bazel" % package
+        for package in _CARGO_WORKSPACE_PACKAGES
+    ],
+)
+
+sh_test(
+    name = "storage_neutral_deps_script_test",
+    size = "small",
+    srcs = ["scripts/check-storage-neutral-deps.test.py"],
+    data = ["scripts/check-storage-neutral-deps.py"],
 )
 
 sh_test(
@@ -137,10 +169,10 @@ sh_test(
         "docs/query-limit-reports.json",
         "//crates/core:query_limit_inventory_sources",
         "//crates/executor:query_limit_inventory_sources",
+        "//crates/plan-cypher:query_limit_inventory_sources",
         "//crates/search:query_limit_inventory_sources",
         "//crates/relational:query_limit_inventory_sources",
         "//crates/vector-projection:query_limit_inventory_sources",
-        "//crates/nowledge-contracts:query_limit_inventory_sources",
         "//crates/readiness:query_limit_inventory_sources",
     ],
 )
@@ -176,6 +208,67 @@ sh_test(
 )
 
 sh_test(
+    name = "native_os_error_test",
+    size = "small",
+    srcs = ["scripts/check-native-os-error.py"],
+    data = glob(["src/**/*.rs"]) + [
+        "scripts/check-typed-task-stops.py",
+        "//crates/core:query_limit_inventory_sources",
+        "//crates/executor:query_limit_inventory_sources",
+        "//crates/search:query_limit_inventory_sources",
+        "//crates/relational:query_limit_inventory_sources",
+        "//crates/storage:typed_task_stop_sources",
+        "//crates/analytics:typed_task_stop_sources",
+        "//crates/runtime-tokio:typed_task_stop_sources",
+        "//crates/vector-projection:query_limit_inventory_sources",
+    ],
+)
+
+sh_test(
+    name = "native_os_error_script_test",
+    size = "small",
+    srcs = ["scripts/check-native-os-error.test.py"],
+    data = [
+        "scripts/check-native-os-error.py",
+        "scripts/check-typed-task-stops.py",
+    ],
+)
+
+sh_test(
+    name = "typed_format_errors_test",
+    size = "small",
+    srcs = ["scripts/check-typed-format-errors.py"],
+    data = glob(["src/**/*.rs"]) + [
+        "scripts/check-typed-task-stops.py",
+        "//crates/core:query_limit_inventory_sources",
+        "//crates/executor:query_limit_inventory_sources",
+        "//crates/search:query_limit_inventory_sources",
+        "//crates/relational:query_limit_inventory_sources",
+        "//crates/storage:typed_task_stop_sources",
+        "//crates/analytics:typed_task_stop_sources",
+        "//crates/runtime-tokio:typed_task_stop_sources",
+        "//crates/vector-projection:query_limit_inventory_sources",
+    ],
+)
+
+sh_test(
+    name = "typed_format_errors_script_test",
+    size = "small",
+    srcs = ["scripts/check-typed-format-errors.test.py"],
+    data = [
+        "scripts/check-typed-format-errors.py",
+        "scripts/check-typed-task-stops.py",
+    ],
+)
+
+sh_test(
+    name = "pr_body_script_test",
+    size = "small",
+    srcs = ["scripts/check-pr-body.test.py"],
+    data = ["scripts/check-pr-body.py"],
+)
+
+sh_test(
     name = "publish_crates_script_test",
     size = "small",
     srcs = ["scripts/publish-crates.test.sh"],
@@ -201,7 +294,9 @@ _HAWDB_SRCS = glob(
         "src/bin/**",
         "src/main.rs",
     ],
-) + [
+)
+
+_HAWDB_NOWLEDGE_SRCS = [
     "//crates/compat:test_support",
 ]
 
@@ -215,6 +310,8 @@ _HAWDB_COMPILE_DATA = [
     "tests/fixtures/standalone_create_index_wal_v3.bundle.zst",
     "tests/fixtures/partial_index_v4.bundle.zst",
     "tests/fixtures/covering_index_v5.bundle.zst",
+    "tests/fixtures/v9_branch_graph_and_mailbox_checkpointed.bundle.zst",
+    "tests/fixtures/v9_branch_graph_and_mailbox_mixed_wal.bundle.zst",
 ]
 
 _HAWDB_COMMON_BASE_DEPS = [
@@ -222,17 +319,14 @@ _HAWDB_COMMON_BASE_DEPS = [
     "@crate_index//:serde",
     "@crate_index//:serde_json",
     "@crate_index//:unicode-width",
-    "@crate_index//:zstd",
     "//crates/analytics:hawdb_analytics",
     "//crates/artifact:hawdb_artifact",
-    "//crates/compat:hawdb_compat",
     "//crates/core:hawdb_core",
     "//crates/cypher:hawdb_cypher",
     "//crates/ddl:hawdb_ddl",
     "//crates/evidence:hawdb_evidence",
     "//crates/explain:hawdb_explain",
     "//crates/executor:hawdb_executor",
-    "//crates/fuzz-contracts:hawdb_fuzz_contracts",
     "//crates/integrity:hawdb_integrity",
     "//crates/optimizer:hawdb_optimizer",
     "//crates/optimizer-relational:hawdb_optimizer_relational",
@@ -242,7 +336,6 @@ _HAWDB_COMMON_BASE_DEPS = [
     "//crates/query:hawdb_query",
     "//crates/relational:hawdb_relational",
     "//crates/resource-profile:hawdb_resource_profile",
-    "//crates/route-ownership:hawdb_route_ownership",
     "//crates/scheduler:hawdb_scheduler",
     "//crates/sql:hawdb_sql",
     "//crates/storage:hawdb_storage",
@@ -250,24 +343,23 @@ _HAWDB_COMMON_BASE_DEPS = [
     "//crates/telemetry:hawdb_telemetry",
 ]
 
-_HAWDB_FULL_DEPS = _HAWDB_COMMON_BASE_DEPS + [
+_HAWDB_NOWLEDGE_DEPS = [
+    "//crates/compat:hawdb_compat",
+    "//crates/fuzz-contracts:hawdb_fuzz_contracts",
+    "//crates/route-ownership:hawdb_route_ownership",
+]
+
+_HAWDB_FULL_DEPS = _HAWDB_COMMON_BASE_DEPS + _HAWDB_NOWLEDGE_DEPS + [
     "//crates/bootstrap:hawdb_bootstrap",
-    "//crates/nowledge-contracts:hawdb_nowledge_contracts",
     "//crates/readiness:hawdb_readiness",
     "//crates/search:hawdb_search",
 ]
 
 _HAWDB_MINIMAL_DEPS = _HAWDB_COMMON_BASE_DEPS + [
-    "//crates/bootstrap:hawdb_bootstrap_minimal",
-    "//crates/nowledge-contracts:hawdb_nowledge_contracts_minimal",
-    "//crates/readiness:hawdb_readiness_minimal",
     "//crates/search:hawdb_search_minimal",
 ]
 
 _HAWDB_GRAPH_TEXT_DEPS = _HAWDB_COMMON_BASE_DEPS + [
-    "//crates/bootstrap:hawdb_bootstrap_graph_text",
-    "//crates/nowledge-contracts:hawdb_nowledge_contracts_graph_text",
-    "//crates/readiness:hawdb_readiness_graph_text",
     "//crates/search:hawdb_search_graph_text",
 ]
 
@@ -283,6 +375,7 @@ _HAWDB_DEFAULT_FEATURES = windows_native_features(
         "background-maintenance",
         "full-text-search",
         "graph-analytics",
+        "nowledge-integration",
         "tokio-runtime",
         "vector-search",
     ],
@@ -290,10 +383,11 @@ _HAWDB_DEFAULT_FEATURES = windows_native_features(
 
 rust_library(
     name = "hawdb",
+    version = "0.59.0",
     crate_name = "hawdb",
     crate_root = "src/lib.rs",
     crate_features = _HAWDB_DEFAULT_FEATURES,
-    srcs = _HAWDB_SRCS,
+    srcs = _HAWDB_SRCS + _HAWDB_NOWLEDGE_SRCS,
     compile_data = _HAWDB_COMPILE_DATA,
     edition = "2024",
     aliases = aliases(),
@@ -306,6 +400,7 @@ rust_library(
 # Matches `--no-default-features --features full-text-search` for embedded hosts.
 rust_library(
     name = "hawdb_graph_text",
+    version = "0.59.0",
     crate_name = "hawdb",
     crate_root = "src/lib.rs",
     crate_features = ["full-text-search"],
@@ -317,9 +412,10 @@ rust_library(
     proc_macro_deps = all_crate_deps(proc_macro = True),
 )
 
-# Matches `hawdb = { default-features = false }` for dependency-boundary checks.
+# Minimal capability profile. Compression is supplied by the host.
 rust_library(
     name = "hawdb_minimal",
+    version = "0.59.0",
     crate_features = windows_native_features("hawdb", []),
     crate_name = "hawdb",
     crate_root = "src/lib.rs",
@@ -413,7 +509,7 @@ _HAWDB_STORAGE_CRASH_MATRIX_TEST = "api::tests::storage_recovery::subprocess_cra
 
 genquery(
     name = "hawdb_graph_text_incompatible_variants",
-    expression = 'filter("//crates/(search|bootstrap|nowledge-contracts|readiness):hawdb_(search|bootstrap|nowledge_contracts|readiness)(_minimal|_acl)?$", deps(//:hawdb_graph_text))',
+    expression = 'filter("//crates/search:hawdb_search(_minimal|_acl)?$|//crates/(bootstrap|compat|fuzz-contracts|readiness|route-ownership):hawdb_(bootstrap|compat|fuzz_contracts|readiness|route_ownership)(_minimal|_graph_text|_acl)?$", deps(//:hawdb_graph_text))',
     scope = [":hawdb_graph_text"],
 )
 
@@ -487,7 +583,7 @@ rust_test(
         timeout = "eternal" if partition in ["concurrent", "analytics_rss"] else "long",
         # Wall-clock capacity and dense RSS fixtures must not compete with other
         # test executables here. External contention remains possible.
-        tags = ["exclusive"] if partition in ["analytics_rss", "checkpoint_lifecycle", "checkpoint_large_commit", "checkpoint_large_commit_interrupted"] else [],
+        tags = ["exclusive"] if partition in ["analytics_rss", "checkpoint_lifecycle", "checkpoint_lifecycle_sustained", "checkpoint_lifecycle_floor", "checkpoint_large_commit", "checkpoint_large_commit_interrupted"] else [],
         srcs = ["scripts/run-root-unit-partition.sh"],
         args = [
             "$(rootpath :hawdb_unit_test_binary)",
@@ -495,11 +591,11 @@ rust_test(
             "--skip",
             _HAWDB_STORAGE_CRASH_MATRIX_TEST,
         ] + (
-            ["--test-threads=1"] if partition in ["checkpoint_lifecycle", "checkpoint_large_commit", "checkpoint_large_commit_interrupted"] else []
+            ["--test-threads=1"] if partition in ["checkpoint_lifecycle", "checkpoint_lifecycle_sustained", "checkpoint_lifecycle_floor", "checkpoint_large_commit", "checkpoint_large_commit_interrupted"] else []
         ),
         data = [":hawdb_unit_test_binary"],
     )
-    for partition in ["general", "concurrent", "checkpoint_lifecycle", "checkpoint_large_commit", "checkpoint_large_commit_interrupted", "analytics_core_general", "analytics_rss", "recovery"]
+    for partition in ["general", "concurrent", "checkpoint_lifecycle", "checkpoint_lifecycle_sustained", "checkpoint_lifecycle_floor", "checkpoint_large_commit", "checkpoint_large_commit_interrupted", "analytics_core_general", "analytics_rss", "recovery"]
 ]
 
 # The ordinary root binary with `test-support`, as `cargo test -p hawdb
@@ -622,6 +718,29 @@ py_test(
 )
 
 py_test(
+    name = "wasm_playground_package_script_test",
+    size = "small",
+    srcs = [
+        "scripts/package-wasm-playground.py",
+        "scripts/package-wasm-playground.test.py",
+    ],
+    data = [
+        "examples/wasm-playground/app.js",
+        "examples/wasm-playground/client.js",
+        "examples/wasm-playground/index.html",
+        "examples/wasm-playground/opfs-session.js",
+        "examples/wasm-playground/opfs-storage.js",
+        "examples/wasm-playground/smoke.js",
+        "examples/wasm-playground/storage-cleanup-worker.js",
+        "examples/wasm-playground/wasm-loader.js",
+        "examples/wasm-playground/worker.js",
+        "examples/wasm-playground/worker-runtime.js",
+    ],
+    legacy_create_init = False,
+    main = "scripts/package-wasm-playground.test.py",
+)
+
+py_test(
     name = "native_release_mode_script_test",
     size = "small",
     srcs = [
@@ -629,6 +748,8 @@ py_test(
         "scripts/native-release-mode.test.py",
     ],
     data = [
+        "BUILD.bazel",
+        "Cargo.toml",
         ".github/workflows/native-release.yml",
         "scripts/npm/publish-assembled.sh",
     ],
@@ -641,6 +762,18 @@ sh_test(
     size = "small",
     srcs = ["scripts/run-root-unit-partition.test.sh"],
     data = ["scripts/run-root-unit-partition.sh"],
+)
+
+py_test(
+    name = "root_unit_target_index_test",
+    size = "small",
+    srcs = ["scripts/check-root-unit-targets-indexed.test.py"],
+    main = "scripts/check-root-unit-targets-indexed.test.py",
+    args = ["."],
+    data = [
+        "BUILD.bazel",
+        "docs/TEST_INDEX.md",
+    ],
 )
 
 sh_test(
@@ -873,6 +1006,8 @@ test_suite(
         ":hawdb_acl_capability_tests",
         ":hawdb_minimal_native_vector_boundary_test",
         ":hawdb_pgq_create_binder_tests",
+        ":hawdb_projection_allocation_tests",
+        ":hawdb_explain_public_api_compat_tests",
         ":hawdb_fallible_search_contract_tests",
         ":hawdb_fallible_search_contract_minimal_tests",
         ":hawdb_logical_dump_tests",
@@ -890,8 +1025,10 @@ test_suite(
         ":hawdb_unit_fast_tests",
         ":hawdb_unit_test_support_tests",
         ":root_unit_partition_script_test",
+        ":root_unit_target_index_test",
         ":root_test_support_script_test",
         ":native_release_package_script_test",
+        ":wasm_playground_package_script_test",
         ":native_release_mode_script_test",
         ":pypi_publish_script_test",
         ":storage_tla_evidence_script_test",
@@ -939,6 +1076,23 @@ rust_test(
 ]
 
 rust_test(
+    name = "hawdb_projection_allocation_tests",
+    srcs = ["tests/projection_allocation.rs"],
+    crate_root = "tests/projection_allocation.rs",
+    size = "small",
+    edition = "2024",
+    aliases = aliases(normal_dev = True, proc_macro_dev = True),
+    deps = all_crate_deps(normal_dev = True) + [
+        ":hawdb",
+        "//crates/core:hawdb_core",
+        "//crates/executor:hawdb_executor",
+        "//crates/plan-cypher:hawdb_plan_cypher",
+        "//crates/storage:hawdb_storage",
+    ],
+    proc_macro_deps = all_crate_deps(proc_macro_dev = True),
+)
+
+rust_test(
     name = "hawdb_wasm_playground_bridge_tests",
     crate_root = "examples/wasm_playground.rs",
     srcs = ["examples/wasm_playground.rs"],
@@ -975,6 +1129,21 @@ rust_test(
     srcs = ["tests/pgq_create_binder.rs"],
     edition = "2024",
     deps = [":hawdb"],
+)
+
+# Downstream compile-compatibility checks across the root facade and
+# storage-neutral/re-exported contracts.
+rust_test(
+    name = "hawdb_explain_public_api_compat_tests",
+    crate_root = "tests/explain_public_api_compat.rs",
+    srcs = ["tests/explain_public_api_compat.rs"],
+    edition = "2024",
+    deps = [
+        ":hawdb",
+        "//crates/executor:hawdb_executor",
+        "//crates/explain:hawdb_explain",
+        "//crates/storage:hawdb_storage",
+    ],
 )
 
 # External embedded-library consumer for the host-owned RSS policy contract.
@@ -1194,13 +1363,14 @@ rust_test(
     size = "large",
     crate_name = "hawdb",
     crate_root = "src/lib.rs",
-    srcs = _HAWDB_SRCS,
+    srcs = _HAWDB_SRCS + _HAWDB_NOWLEDGE_SRCS,
     compile_data = _HAWDB_COMPILE_DATA,
     crate_features = [
         "acl",
         "background-maintenance",
         "full-text-search",
         "graph-analytics",
+        "nowledge-integration",
         "vector-search",
     ],
     edition = "2024",
@@ -1212,9 +1382,8 @@ rust_test(
         proc_macro_dev = True,
     ),
     # Unlike `crate = ":hawdb"`, this selects the ACL-enabled dependency graph.
-    deps = _HAWDB_COMMON_BASE_DEPS + _HAWDB_VECTOR_DEPS + all_crate_deps(normal_dev = True) + [
+    deps = _HAWDB_COMMON_BASE_DEPS + _HAWDB_NOWLEDGE_DEPS + _HAWDB_VECTOR_DEPS + all_crate_deps(normal_dev = True) + [
         "//crates/bootstrap:hawdb_bootstrap_acl",
-        "//crates/nowledge-contracts:hawdb_nowledge_contracts_acl",
         "//crates/readiness:hawdb_readiness_acl",
         "//crates/search:hawdb_search_acl",
     ],
@@ -1445,9 +1614,14 @@ sh_test(
     name = "hawdb_linux_ci_benchmark_dispatch_tests",
     size = "small",
     srcs = ["scripts/check-linux-ci-smokes.test.sh"],
-    args = ["$(location scripts/check-linux-ci-smokes.sh)"] +
-           _HAWDB_OPTIMIZER_GROUP_2_BENCHMARKS + ["--"] + HAWDB_BENCHMARKS,
-    data = ["scripts/check-linux-ci-smokes.sh"],
+    args = [
+        "$(location scripts/check-linux-ci-smokes.sh)",
+        "$(location //tools/shiro:campaign_protocol_source)",
+    ] + _HAWDB_OPTIMIZER_GROUP_2_BENCHMARKS + ["--"] + HAWDB_BENCHMARKS,
+    data = [
+        "scripts/check-linux-ci-smokes.sh",
+        "//tools/shiro:campaign_protocol_source",
+    ],
     tags = ["manual"],
 )
 
@@ -1502,6 +1676,7 @@ rust_test(
     deps = [
         ":hawdb",
         "//crates/integrity:hawdb_integrity",
+        "//crates/storage:hawdb_storage",
         "@crate_index//:serde_json",
     ],
 )

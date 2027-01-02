@@ -69,6 +69,24 @@ fn quarantine_evidence_uses_an_independent_retryable_budget() {
     let plan = database
         .inspect_pending_branch_abandonment(child, Default::default())
         .unwrap();
+    let mut reader = Database::open_with_config(
+        &project.0,
+        DatabaseConfig {
+            read_only: true,
+            recovery_mode: hawdb::RecoveryMode::Strict,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert!(matches!(
+        reader.inspect_pending_branch_abandonment(child, Default::default()),
+        Err(HawDBError::ReadOnly { .. })
+    ));
+    assert!(matches!(
+        reader.abandon_pending_branch(plan.acknowledge_potential_data_loss()),
+        Err(HawDBError::ReadOnly { .. })
+    ));
+    drop(reader);
     database
         .abandon_pending_branch(plan.acknowledge_potential_data_loss())
         .unwrap();

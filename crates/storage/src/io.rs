@@ -170,6 +170,182 @@ fn read_exact_at_fallback(file: &File, buffer: &mut [u8], offset: u64) -> io::Re
     })
 }
 
+/// Read-only positioned file handle optimized for concurrent physical reads.
+///
+/// On Windows, synchronous `File` handles (`FileExt::seek_read`) acquire the
+/// kernel `FileObject->Lock` mutex for the duration of each `ReadFile`, which
+/// serializes concurrent threads issuing physical NVMe/disk I/O on a shared
+/// handle. `OverlappedReadFile` opens the file with
+/// `FILE_FLAG_OVERLAPPED | FILE_FLAG_RANDOM_ACCESS` and uses a thread-local
+/// reusable Win32 event per thread so concurrent positioned reads execute in
+/// parallel in the kernel.
+///
+/// On Unix, `pread` (`FileExt::read_at`) is already lockless across threads, so
+/// this wraps a managed native `std::fs::File`.
+///
+/// Opens are admitted through `file_io` / `FileOpenContext` before acquiring a
+/// native descriptor, and the [`crate::file_descriptors::DescriptorPermit`] is
+/// retained until after the handle closes on drop.
+#[derive(Debug)]
+pub struct OverlappedReadFile {
+    // Declaration order closes the native handle before returning its capacity.
+    file: File,
+    _permit: crate::file_descriptors::DescriptorPermit,
+}
+
+impl OverlappedReadFile {
+    /// Opens an existing file read-only for concurrent positioned reads under
+    /// the path's configured descriptor budget.
+    pub fn open(path: impl AsRef<std::path::Path>) -> io::Result<Self> {
+        let (file, _permit) = crate::file_io::open_overlapped_read(path.as_ref())?;
+        Ok(Self { file, _permit })
+    }
+
+    pub fn metadata(&self) -> io::Result<std::fs::Metadata> {
+        self.file.metadata()
+    }
+}
+
+impl PositionedReadFile for OverlappedReadFile {
+    fn read_exact_at(&self, buffer: &mut [u8], offset: u64) -> io::Result<()> {
+        #[cfg(windows)]
+        {
+            read_exact_with(buffer, offset, |chunk, chunk_offset| {
+                read_windows_overlapped_once(&self.file, chunk, chunk_offset)
+            })
+        }
+        #[cfg(not(windows))]
+        {
+            read_native_exact_at(&self.file, buffer, offset)
+        }
+    }
+}
+
+#[cfg(windows)]
+fn read_windows_overlapped_once(file: &File, buffer: &mut [u8], offset: u64) -> io::Result<usize> {
+    use std::ffi::c_void;
+    use std::os::windows::io::AsRawHandle;
+
+    const ERROR_HANDLE_EOF: i32 = 38;
+    const ERROR_IO_PENDING: i32 = 997;
+
+    #[repr(C)]
+    struct Overlapped {
+        _internal: usize,
+        _internal_high: usize,
+        _offset: u32,
+        _offset_high: u32,
+        _event: *mut c_void,
+    }
+
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn CreateEventW(
+            security_attributes: *mut c_void,
+            manual_reset: i32,
+            initial_state: i32,
+            name: *const u16,
+        ) -> *mut c_void;
+        fn ResetEvent(event: *mut c_void) -> i32;
+        fn CloseHandle(handle: *mut c_void) -> i32;
+        fn ReadFile(
+            file: *mut c_void,
+            buffer: *mut c_void,
+            bytes_to_read: u32,
+            bytes_read: *mut u32,
+            overlapped: *mut Overlapped,
+        ) -> i32;
+        fn GetOverlappedResult(
+            file: *mut c_void,
+            overlapped: *mut Overlapped,
+            bytes_transferred: *mut u32,
+            wait: i32,
+        ) -> i32;
+    }
+
+    struct ThreadEvent(*mut c_void);
+    impl Drop for ThreadEvent {
+        fn drop(&mut self) {
+            if !self.0.is_null() {
+                // SAFETY: ThreadEvent exclusively owns the manual-reset Win32 Event handle.
+                unsafe {
+                    CloseHandle(self.0);
+                }
+            }
+        }
+    }
+
+    thread_local! {
+        static OVERLAPPED_EVENT: std::cell::RefCell<Option<ThreadEvent>> =
+            const { std::cell::RefCell::new(None) };
+    }
+
+    let event = OVERLAPPED_EVENT.with(|slot| -> io::Result<*mut c_void> {
+        let mut guard = slot.borrow_mut();
+        if let Some(existing) = guard.as_ref() {
+            // SAFETY: existing.0 is a valid thread-local Event handle.
+            if unsafe { ResetEvent(existing.0) } == 0 {
+                return Err(io::Error::last_os_error());
+            }
+            return Ok(existing.0);
+        }
+        // SAFETY: Creates an unnamed manual-reset non-signaled Event handle.
+        let handle = unsafe { CreateEventW(std::ptr::null_mut(), 1, 0, std::ptr::null()) };
+        if handle.is_null() {
+            return Err(io::Error::last_os_error());
+        }
+        *guard = Some(ThreadEvent(handle));
+        Ok(handle)
+    })?;
+
+    let to_read = u32::try_from(buffer.len()).unwrap_or(u32::MAX);
+    let mut overlapped = Overlapped {
+        _internal: 0,
+        _internal_high: 0,
+        _offset: offset as u32,
+        _offset_high: (offset >> 32) as u32,
+        _event: event,
+    };
+    let mut bytes_read: u32 = 0;
+    // SAFETY: `buffer` and `overlapped` live until either `ReadFile` completes
+    // synchronously or `GetOverlappedResult(..., wait=TRUE)` finishes.
+    let ok = unsafe {
+        ReadFile(
+            file.as_raw_handle(),
+            buffer.as_mut_ptr().cast(),
+            to_read,
+            &mut bytes_read,
+            &mut overlapped,
+        )
+    };
+    if ok != 0 {
+        return Ok(bytes_read as usize);
+    }
+    let error = io::Error::last_os_error();
+    match hawdb_core::error::native_os_error(&error) {
+        Some(ERROR_HANDLE_EOF) => Ok(0),
+        Some(ERROR_IO_PENDING) => {
+            let mut transferred: u32 = 0;
+            // SAFETY: Waits synchronously until the pending I/O completes so
+            // `buffer` and `overlapped` remain pinned on this stack frame.
+            let done = unsafe {
+                GetOverlappedResult(file.as_raw_handle(), &mut overlapped, &mut transferred, 1)
+            };
+            if done != 0 {
+                Ok(transferred as usize)
+            } else {
+                let result_error = io::Error::last_os_error();
+                if hawdb_core::error::native_os_error(&result_error) == Some(ERROR_HANDLE_EOF) {
+                    Ok(0)
+                } else {
+                    Err(result_error)
+                }
+            }
+        }
+        _ => Err(error),
+    }
+}
+
 #[cfg(test)]
 #[path = "io/tests.rs"]
 mod tests;

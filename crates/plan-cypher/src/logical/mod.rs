@@ -29,9 +29,10 @@ pub use hawdb_expression::{
     expand_rel_types, CaseColumnSearchRankProjection, CaseEntitySearchRankProjection,
     CoalesceDifferenceProjectionTerm, ComparisonOp, DatePart, GraphBindingImport, GraphEntityKind,
     GraphMatchHashJoin, GraphMatchNode, GraphMatchProgram, GraphMatchShortestPath, GraphMatchStep,
-    ListComprehensionProjection, PathFunction, PatternProjection, PatternSeeds, Predicate,
-    ProjectionExpression, ReduceProjection, ScalarBinaryOp, ShortestPathSelection, SortDirection,
-    SortItem, SortKey, ENDPOINT_VISIBILITY_VARIABLE, MAX_SHORTEST_PATH_HOPS,
+    ListComprehensionProjection, ListQuantifierProjection, PathFunction, PatternProjection,
+    PatternSeeds, Predicate, ProjectionExpression, ReduceProjection, ScalarBinaryOp,
+    ShortestPathProjectionMode, ShortestPathSelection, SortDirection, SortItem, SortKey,
+    ENDPOINT_VISIBILITY_VARIABLE, MAX_SHORTEST_PATH_HOPS,
 };
 pub use hawdb_expression::{membership_conjunct, predicate_cannot_fail, predicate_variables};
 use std::collections::{BTreeMap, BTreeSet};
@@ -86,6 +87,8 @@ pub const THREAD_REPAIR_STATS_COLUMNS: [&str; 7] = [
 /// The attached read domain resolves the index and supplies canonical nodes.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct VectorIndexScan<P> {
+    /// Only the attached read domain knows the metric. Cached templates stay unbound.
+    pub metric: Option<hawdb_core::VectorDistance>,
     pub index: String,
     pub embedding_parameter: String,
     pub candidate_limit: usize,
@@ -102,6 +105,7 @@ pub struct VectorIndexScan<P> {
 impl<P> VectorIndexScan<P> {
     pub fn map_input<Q>(self, lower: impl FnOnce(P) -> Q) -> VectorIndexScan<Q> {
         VectorIndexScan {
+            metric: self.metric,
             index: self.index,
             embedding_parameter: self.embedding_parameter,
             candidate_limit: self.candidate_limit,
@@ -132,6 +136,16 @@ pub enum BatchMutationValue {
     Converted {
         function: hawdb_core::ConversionFunction,
         input: Box<BatchMutationValue>,
+    },
+    /// A map literal whose entries may depend on the row (for temporal
+    /// function arguments such as `datetime({epochMillis: toInteger(row.ts)})`).
+    Map(BTreeMap<String, BatchMutationValue>),
+    /// A temporal function over row-dependent arguments, evaluated during
+    /// staging under the statement clock with the read path's NULL and error
+    /// rules.
+    Temporal {
+        function: hawdb_core::TemporalFunction,
+        arguments: Vec<BatchMutationValue>,
     },
 }
 
@@ -263,6 +277,8 @@ pub struct MatchSetRelationship {
     /// `MERGE` reuses a relationship of this type between the two nodes whose
     /// properties include `properties`; `CREATE` always creates one.
     pub merge: bool,
+    /// The relationship variable bound by the pattern, when present.
+    pub variable: Option<String>,
     pub source: String,
     pub target: String,
     pub rel_type: String,
@@ -270,6 +286,9 @@ pub struct MatchSetRelationship {
     pub properties: Vec<(String, ProjectionExpression)>,
     /// `ON CREATE SET` values of a `MERGE`, evaluated for each row.
     pub on_create: Vec<(String, ProjectionExpression)>,
+    /// `ON MATCH SET` items of a `MERGE`, applied in order to every matching
+    /// relationship for each input row (#1808).
+    pub on_match: Vec<SetAssignment>,
 }
 
 /// `MATCH ... SET ... [RETURN ...]` whose SET items are general expressions.
@@ -320,6 +339,12 @@ pub enum LogicalPlan {
     CreateNodeTable {
         name: String,
     },
+    CreateNodeTableWithSchema {
+        name: String,
+        if_not_exists: bool,
+        columns: Vec<hawdb_cypher::NodeTableColumn>,
+        primary_key: Option<String>,
+    },
     CreateRelationshipTable {
         name: String,
     },
@@ -341,6 +366,12 @@ pub enum LogicalPlan {
         table: String,
         property: String,
         state: SchemaObjectState,
+    },
+    AlterPropertyDefault {
+        table_kind: SchemaTableKind,
+        table: String,
+        property: String,
+        default: hawdb_core::PropertyDefault,
     },
     CreateIndex {
         label: String,
@@ -418,6 +449,7 @@ pub enum LogicalPlan {
         properties: BTreeMap<String, Value>,
     },
     Unwind {
+        position: Option<crate::ListPosition>,
         rows: Vec<Value>,
         variable: String,
     },
@@ -611,6 +643,10 @@ pub enum LogicalPlan {
     NodeScan {
         variable: String,
         label: String,
+    },
+    UnionAll {
+        left: Box<LogicalPlan>,
+        right: Box<LogicalPlan>,
     },
     NodeCartesianProduct {
         left: Box<LogicalPlan>,
@@ -991,6 +1027,7 @@ hawdb_core::impl_retained_heap_for_struct!(GraphAlgorithmOutput {
 impl<P: hawdb_core::RetainedHeapBytes> hawdb_core::RetainedHeapBytes for VectorIndexScan<P> {
     fn retained_heap_bytes(&self) -> Option<usize> {
         let Self {
+            metric,
             index,
             embedding_parameter,
             candidate_limit,
@@ -1004,6 +1041,7 @@ impl<P: hawdb_core::RetainedHeapBytes> hawdb_core::RetainedHeapBytes for VectorI
             input,
         } = self;
         hawdb_core::checked_retained_heap_sum([
+            hawdb_core::RetainedHeapBytes::retained_heap_bytes(metric),
             hawdb_core::RetainedHeapBytes::retained_heap_bytes(index),
             hawdb_core::RetainedHeapBytes::retained_heap_bytes(embedding_parameter),
             hawdb_core::RetainedHeapBytes::retained_heap_bytes(candidate_limit),
@@ -1057,11 +1095,13 @@ hawdb_core::impl_retained_heap_for_struct!(MatchSetReturn {
 // Retained query ownership: MatchSetRelationship.
 hawdb_core::impl_retained_heap_for_struct!(MatchSetRelationship {
     merge,
+    variable,
     source,
     target,
     rel_type,
     properties,
-    on_create
+    on_create,
+    on_match
 });
 
 // Retained query ownership: MatchSet.
@@ -1298,6 +1338,16 @@ impl hawdb_core::RetainedHeapBytes for BatchMutationValue {
             Self::Converted { function, input } => hawdb_core::checked_retained_heap_sum([
                 hawdb_core::RetainedHeapBytes::retained_heap_bytes(function),
                 hawdb_core::RetainedHeapBytes::retained_heap_bytes(input),
+            ]),
+            Self::Map(entries) => hawdb_core::checked_retained_heap_sum([
+                hawdb_core::RetainedHeapBytes::retained_heap_bytes(entries),
+            ]),
+            Self::Temporal {
+                function,
+                arguments,
+            } => hawdb_core::checked_retained_heap_sum([
+                hawdb_core::RetainedHeapBytes::retained_heap_bytes(function),
+                hawdb_core::RetainedHeapBytes::retained_heap_bytes(arguments),
             ]),
         }
     }

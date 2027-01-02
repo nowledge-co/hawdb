@@ -83,6 +83,14 @@ pub fn compile_prepared_append_statement_sql(
                 }],
             }))
         }
+        SqlStatement::InsertOverriding { insert, .. }
+            if state.schema(&insert.table.name).is_some() =>
+        {
+            Err(HawDBError::Semantic(format!(
+                "strict append table {} does not support OVERRIDING clauses",
+                insert.table.name
+            )))
+        }
         SqlStatement::Insert(insert) if state.schema(&insert.table.name).is_some() => {
             reject_non_public_schema(insert.table.schema.as_deref())?;
             if !insert.returning.is_empty() {
@@ -133,7 +141,39 @@ pub fn compile_prepared_append_statement_sql(
         SqlStatement::CreateIndex(create) if state.schema(&create.table.name).is_some() => Err(
             HawDBError::Semantic("strict append tables do not support CREATE INDEX".to_string()),
         ),
+        SqlStatement::DropTable(drop) if state.schema(&drop.name.name).is_some() => Err(
+            HawDBError::Semantic("strict append tables do not support DROP TABLE".to_string()),
+        ),
+        SqlStatement::DropIndex(drop) if state.schema(&drop.name.name).is_some() => {
+            Err(HawDBError::Semantic(format!(
+                "{} is a strict append table; not a relational index",
+                drop.name.name
+            )))
+        }
         SqlStatement::AlterTableAddColumn(alter) if state.schema(&alter.table.name).is_some() => {
+            Err(HawDBError::Semantic(
+                "strict append tables do not support ALTER TABLE".to_string(),
+            ))
+        }
+        SqlStatement::AlterTableRenameTable(alter) if state.schema(&alter.table.name).is_some() => {
+            Err(HawDBError::Semantic(
+                "strict append tables do not support ALTER TABLE".to_string(),
+            ))
+        }
+        SqlStatement::AlterTableRenameTable(alter) if state.schema(&alter.new_name).is_some() => {
+            Err(HawDBError::Semantic(format!(
+                "table {} already exists as a strict append table",
+                alter.new_name
+            )))
+        }
+        SqlStatement::AlterTableRenameColumn(alter)
+            if state.schema(&alter.table.name).is_some() =>
+        {
+            Err(HawDBError::Semantic(
+                "strict append tables do not support ALTER TABLE".to_string(),
+            ))
+        }
+        SqlStatement::AlterTableDropColumn(alter) if state.schema(&alter.table.name).is_some() => {
             Err(HawDBError::Semantic(
                 "strict append tables do not support ALTER TABLE".to_string(),
             ))
@@ -261,6 +301,12 @@ fn compile_insert_values(
                     Some(RelationalColumnDefault::CurrentTimestamp(_)) => {
                         Err(HawDBError::Semantic(format!(
                             "append table column {} does not support clock defaults",
+                            column.name
+                        )))
+                    }
+                    Some(RelationalColumnDefault::Identity(_)) => {
+                        Err(HawDBError::Semantic(format!(
+                            "append table column {} does not support IDENTITY defaults",
                             column.name
                         )))
                     }

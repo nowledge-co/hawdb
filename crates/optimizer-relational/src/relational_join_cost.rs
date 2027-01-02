@@ -155,20 +155,6 @@ impl RelationalAccessCostContext {
             RelationalAccessPathKind::Index => SnapshotRootWork::default(),
         }
     }
-
-    fn locator_fetch_work(self, rows: u64) -> SnapshotRootWork {
-        let Some(snapshot) = self.snapshot_rows else {
-            // Keep the existing descriptor-only join contract for callers
-            // without a pinned canonical row snapshot.
-            return SnapshotRootWork::default();
-        };
-        let root = snapshot.point_work(rows);
-        SnapshotRootWork {
-            cpu: rows.saturating_add(root.cpu),
-            random: rows.saturating_add(root.random),
-            sequential: 0,
-        }
-    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -346,23 +332,20 @@ pub fn estimate_relational_join_cost(
 
 /// Extends join composition with the original row sources of its two inputs.
 ///
-/// The current relational Hash adapter retains locators, even without spill,
-/// and point-fetches both projected rows for every matching candidate. Charge
-/// that resident work in addition to producing the inputs. LEFT also allows
-/// one unmatched locator fetch for every left row, a conservative bound since
-/// equality pair counts do not identify distinct matched outer rows. Merge
-/// retains projected rows; probe/materialized costs already charge their input
-/// invocations. Default contexts preserve the descriptor-only contract.
-/// Spill validation and repartitioning are additional unmodeled work: this is
-/// a resident logical estimate, not a guarantee of execution within a budget.
+/// Since #2248, resident relational Hash Join keeps projected `BoundRow`s
+/// directly in memory (like Merge retains projected rows) and performs no
+/// locator point re-fetches. Probe/materialized costs already charge their
+/// input invocations. Spill validation, repartitioning, and spill-time locator
+/// replay are additional unmodeled work: this is a resident logical estimate,
+/// not a guarantee of execution within a budget.
 pub fn estimate_relational_join_cost_with_contexts(
     left: PlanCostBreakdown,
     right: PlanCostBreakdown,
     cardinality: RelationalJoinCardinality,
     right_input: RelationalJoinRightInput,
     selectivity: RelationalJoinSelectivity,
-    left_context: RelationalAccessCostContext,
-    right_context: RelationalAccessCostContext,
+    _left_context: RelationalAccessCostContext,
+    _right_context: RelationalAccessCostContext,
 ) -> PlanCostBreakdown {
     let candidate_pairs = left.estimated_rows.saturating_mul(right.estimated_rows);
     let joined_rows = match right_input {
@@ -392,29 +375,13 @@ pub fn estimate_relational_join_cost_with_contexts(
                 .saturating_add(joined_rows),
         ),
     };
-    let (left_replay, right_replay) = if right_input == RelationalJoinRightInput::Hash {
-        let left_fetches = joined_rows.saturating_add(match cardinality {
-            RelationalJoinCardinality::Inner => 0,
-            RelationalJoinCardinality::PreserveLeft => left.estimated_rows,
-        });
-        (
-            left_context.locator_fetch_work(left_fetches),
-            right_context.locator_fetch_work(joined_rows),
-        )
-    } else {
-        (SnapshotRootWork::default(), SnapshotRootWork::default())
-    };
     PlanCostBreakdown::new(
         estimated_rows,
         left.cpu
             .saturating_add(right.cpu.saturating_mul(right_multiplier))
-            .saturating_add(join_cpu)
-            .saturating_add(left_replay.cpu)
-            .saturating_add(right_replay.cpu),
+            .saturating_add(join_cpu),
         left.random_io
-            .saturating_add(right.random_io.saturating_mul(right_multiplier))
-            .saturating_add(left_replay.random)
-            .saturating_add(right_replay.random),
+            .saturating_add(right.random_io.saturating_mul(right_multiplier)),
         left.sequential_io
             .saturating_add(right.sequential_io.saturating_mul(right_multiplier)),
         left.output_rows
@@ -428,7 +395,7 @@ mod tests {
     use crate::PlanCost;
 
     #[test]
-    fn snapshot_hash_locator_replay_preserves_mixed_sources_outer_floor_and_saturation() {
+    fn resident_hash_join_charges_no_snapshot_locator_replay_and_preserves_outer_floor() {
         let snapshot = |rows, pages| {
             RelationalAccessCostContext::for_snapshot_rows(
                 NonZeroU64::new(rows).unwrap(),
@@ -441,14 +408,13 @@ mod tests {
         let left = PlanCostBreakdown::new(10, 11, 13, 17, 19);
         let right = PlanCostBreakdown::new(4, 23, 29, 31, 37);
         let selectivity = RelationalJoinSelectivity::equi_join(Some(10), Some(4));
-        // Four estimated pairs. Resident join work is CPU22; each A fetch
-        // costs CPU6/random10, each B fetch CPU4/random4. Input components
-        // are supplied independently, not reconstructed by an access helper.
-        for (left_source, right_source, cpu, random) in [
-            (empty, empty, 56, 42),
-            (left_context, empty, 80, 82),
-            (empty, right_context, 72, 58),
-            (left_context, right_context, 96, 98),
+        // Four estimated pairs. Since #2248 resident Hash Join retains projected
+        // rows in memory (CPU22, no locator point re-fetches).
+        for (left_source, right_source) in [
+            (empty, empty),
+            (left_context, empty),
+            (empty, right_context),
+            (left_context, right_context),
         ] {
             let result = estimate_relational_join_cost_with_contexts(
                 left,
@@ -459,11 +425,10 @@ mod tests {
                 left_source,
                 right_source,
             );
-            assert_eq!(result, PlanCostBreakdown::new(4, cpu, random, 48, 56));
+            assert_eq!(result, PlanCostBreakdown::new(4, 56, 42, 48, 56));
         }
-        // Pair counts do not identify matched distinct probes. LEFT's bound
-        // allows another ten left fetches while preserving output cardinality
-        // and charging the supplied input/output components only once.
+        // LEFT preserves outer cardinality floor while charging the supplied
+        // input/output components only once.
         assert_eq!(
             estimate_relational_join_cost_with_contexts(
                 left,
@@ -474,7 +439,7 @@ mod tests {
                 left_context,
                 right_context,
             ),
-            PlanCostBreakdown::new(10, 156, 198, 48, 56),
+            PlanCostBreakdown::new(10, 56, 42, 48, 56),
         );
         for cardinality in [
             RelationalJoinCardinality::Inner,
@@ -483,6 +448,7 @@ mod tests {
             for input in [
                 RelationalJoinRightInput::Probe,
                 RelationalJoinRightInput::Materialized,
+                RelationalJoinRightInput::Hash,
                 RelationalJoinRightInput::Merge,
             ] {
                 assert_eq!(
@@ -498,24 +464,6 @@ mod tests {
                     estimate_relational_join_cost(left, right, cardinality, input, selectivity),
                 );
             }
-            assert_eq!(
-                estimate_relational_join_cost_with_contexts(
-                    left,
-                    right,
-                    cardinality,
-                    RelationalJoinRightInput::Hash,
-                    selectivity,
-                    empty,
-                    empty
-                ),
-                estimate_relational_join_cost(
-                    left,
-                    right,
-                    cardinality,
-                    RelationalJoinRightInput::Hash,
-                    selectivity
-                ),
-            );
         }
         let max = PlanCostBreakdown::new(u64::MAX, u64::MAX, u64::MAX, u64::MAX, u64::MAX);
         let max_context = snapshot(u64::MAX, u64::MAX);

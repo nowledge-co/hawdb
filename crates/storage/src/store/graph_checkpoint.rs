@@ -63,6 +63,9 @@ struct PreparationPlan {
     // Completed plan buffers can outlive the execution attempt. Keep its
     // memory controller alive; this context is never executed after pause.
     memory_owner: Option<crate::background::CheckpointWorkContext>,
+    // Optional owner slot reporting the exact `.checkpoint.<gen>.prepare`
+    // directory created by this preparation (#2274).
+    staging_slot: Option<Arc<std::sync::Mutex<Option<PathBuf>>>>,
     // Drop the owned writers/readers before cleaning the private generation.
     stage: Option<PreparationStage>,
 }
@@ -73,12 +76,23 @@ struct PreparationStage {
     generation: u64,
     path: PathBuf,
     armed: bool,
+    clear_row_dir_migrate: bool,
+    staged_migrated_dir_gen: Option<u64>,
+    relational_row_dir_chunked: Option<bool>,
     unpublished: Option<crate::branch_root_pins::UnpublishedRootGuard>,
+    // Last: Drop::drop discards `path` before this lease clears the slot.
+    staging_lease: Option<durable::StagedDirectoryLease>,
 }
 
 impl Drop for PreparationStage {
     fn drop(&mut self) {
         if self.armed {
+            if let Some(dir_gen) = self.staged_migrated_dir_gen {
+                let _ =
+                    fs::remove_file(self.durable.root_path().join(
+                        hawdb_storage::relational::relational_row_page_dir_blocks_file(dir_gen),
+                    ));
+            }
             let _ = self
                 .durable
                 .discard_prepared_checkpoint(self.generation, &self.path);
@@ -87,6 +101,14 @@ impl Drop for PreparationStage {
 }
 
 impl CheckpointPreparation {
+    /// Attaches a custody slot that records the exact `.checkpoint.<gen>.prepare`
+    /// directory path once created and clears it only after publication or
+    /// discard removes that directory (#2274).
+    #[doc(hidden)]
+    pub fn attach_staging_slot(&mut self, slot: Arc<std::sync::Mutex<Option<PathBuf>>>) {
+        self.plan.staging_slot = Some(slot);
+    }
+
     /// Identity of the immutable source captured before any preparation work.
     pub fn source_identity(&self) -> CheckpointSourceIdentity {
         self.source
@@ -167,7 +189,7 @@ impl CheckpointPreparation {
         error: &HawDBError,
         work: &crate::background::CheckpointWorkContext,
     ) {
-        if matches!(error, HawDBError::StorageIntegrity(_))
+        if error.requires_storage_reopen()
             && let Some(durable) = &self.source.durable
         {
             // Bootstrap has detached poison flags. Preserve live readers only
@@ -195,19 +217,39 @@ impl CheckpointPreparation {
                 "checkpoint preparation was already consumed".into(),
             ));
         }
-        let result = self.source.prepare_checkpoint_with_maintenance_inner(
-            &self.catalog,
-            DerivedArtifactBuildConfig::default(),
-            None,
-            None,
-            work,
-            &mut self.plan,
-        );
+        let result = self
+            .source
+            .prepare_checkpoint_with_maintenance_inner(
+                &self.catalog,
+                DerivedArtifactBuildConfig::default(),
+                None,
+                None,
+                work,
+                &mut self.plan,
+            )
+            .map_err(downgrade_checkpoint_preparation_disk_capacity_error);
         self.source.poison_on_storage_error(&result);
         if matches!(result, Ok(Some(_))) {
             self.finished = true;
         }
         result
+    }
+}
+
+/// Checkpoint preparation writes only private staging files and unreferenced
+/// candidate objects; it never mutates the live manifest, WAL, or branch head.
+/// A `DiskCapacity` failure (`StorageFull` / `QuotaExceeded`) during
+/// preparation therefore does not invalidate the live handle (#2217).
+fn downgrade_checkpoint_preparation_disk_capacity_error(error: HawDBError) -> HawDBError {
+    if matches!(error, HawDBError::DiskCapacity(_)) {
+        let message = error.to_string();
+        error.with_storage_outcome(
+            "checkpoint_prepare",
+            hawdb_core::error::DiskCapacityRecovery::RetryAfterSpaceAvailable,
+            message,
+        )
+    } else {
+        error
     }
 }
 use crate::relational::decode_relational_checkpoint_file_with_work_context;
@@ -310,23 +352,21 @@ fn push_relationship_property_projection_definitions(
     property: &str,
     work: &crate::background::CheckpointDecodeContext,
 ) -> Result<()> {
-    for kind in [
-        PersistentPropertyProjectionKind::RelationshipEquality,
-        PersistentPropertyProjectionKind::RelationshipRange,
-    ] {
-        push_property_projection_definition(
-            definitions,
-            admission,
-            PersistentPropertyProjectionDefinition {
-                label_id: LabelId(rel_type.0),
-                property: work.string(property)?,
-                kind,
-                complete: false,
-            },
-            work,
-        )?;
-    }
-    Ok(())
+    // Emit only `RelationshipEquality` (kind 5): it stores every value in the
+    // same sorted block layout as `RelationshipRange` (kind 6), so range
+    // reads fall back to kind 5 with `is_range_value` filtering while cutting
+    // relationship property projection disk usage in half.
+    push_property_projection_definition(
+        definitions,
+        admission,
+        PersistentPropertyProjectionDefinition {
+            label_id: LabelId(rel_type.0),
+            property: work.string(property)?,
+            kind: PersistentPropertyProjectionKind::RelationshipEquality,
+            complete: false,
+        },
+        work,
+    )
 }
 
 impl GraphStore {
@@ -365,7 +405,7 @@ impl GraphStore {
             self.append_state = AppendState::default();
             return Ok(());
         };
-        let reader = AppendGenerationReader::open_bound(
+        let (reader, watermarks) = AppendGenerationReader::open_with_watermarks(
             durable.root_path(),
             binding,
             self.append_publication_config,
@@ -373,7 +413,7 @@ impl GraphStore {
         .map_err(HawDBError::from_storage_error)?;
         self.append_state = AppendState::from_checkpoint_with_generated_order_watermarks(
             reader.manifest().schemas.clone(),
-            reader.watermarks(),
+            watermarks,
             reader.generated_order_watermarks().clone(),
         )
         .map_err(HawDBError::from_storage_error)?;
@@ -437,15 +477,19 @@ impl GraphStore {
             task,
             admission,
         );
-        // Integrity poisons the handle; an unconfirmed publication or a
-        // partly replaced sidecar fences its writes (#2217).
+        // Integrity and reopen-required capacity failures poison the handle; an
+        // unconfirmed publication or a partly replaced sidecar fences writes (#2217).
         self.poison_on_storage_error(&result);
         result
     }
 
-    /// The fixed admission of a row-page compaction: its configured
-    /// allowance, the materialized sidecar allowance and the columnar shadow
-    /// allowance. Validates the configuration and the store first.
+    /// The upfront governor admission requirement of a row-page compaction
+    /// (#2099): the same 64 KiB owner charge plus checkpoint working-memory
+    /// floor as ordinary explicit checkpoints. Transient buffers and
+    /// materialized checkpoint sidecars are charged incrementally under the
+    /// owner's memory controller rather than held unused in the owner charge,
+    /// and an enabled columnar shadow acquires its own builder reservation
+    /// after publication. Validates the configuration and the store first.
     #[doc(hidden)]
     pub fn relational_row_page_compaction_admission_bytes(
         &self,
@@ -462,33 +506,11 @@ impl GraphStore {
             )
         })?;
         if durable.read_only {
-            return Err(HawDBError::Storage(
-                "read-only database cannot compact relational row pages".to_string(),
-            ));
+            return Err(HawDBError::ReadOnly {
+                operation: "compact_relational_row_pages",
+            });
         }
-        let materialized_sidecars = !self.canonical_base_out_of_core
-            || !self.relational_state.canonical_row_metadata_only();
-        let materialized_bytes = if materialized_sidecars {
-            config
-                .max_materialized_checkpoint_bytes
-                .get()
-                .checked_mul(2)
-                .ok_or_else(|| {
-                    HawDBError::Storage(
-                        "row-page checkpoint materialization allowance overflow".to_string(),
-                    )
-                })?
-        } else {
-            0
-        };
-        let shadow_bytes = self.columnar_shadow_admission_bytes();
-        config
-            .admission_bytes()?
-            .checked_add(materialized_bytes)
-            .and_then(|bytes| bytes.checked_add(shadow_bytes))
-            .ok_or_else(|| {
-                HawDBError::Storage("row-page compaction admission byte count overflow".to_string())
-            })
+        Ok(crate::background::EXPLICIT_CHECKPOINT_WORKING_MEMORY_FLOOR_BYTES)
     }
 
     fn compact_relational_row_pages_inner(
@@ -506,14 +528,16 @@ impl GraphStore {
         let durable = self.durable.as_ref().expect("validated durable store");
         let materialized_sidecars = !self.canonical_base_out_of_core
             || !self.relational_state.canonical_row_metadata_only();
-        let shadow_bytes = self.columnar_shadow_admission_bytes();
-        // Explicit maintenance admission (#2070): a typed, non-poisoning
-        // refusal; the fixed compaction allowance is the owner charge.
+        // Explicit maintenance admission (#2070, #2099): a typed,
+        // non-poisoning refusal with the shared 64 KiB owner charge; the
+        // checkpoint working-memory floor and incremental allocations carry
+        // the working memory.
+        let caller_admitted = admission.is_some();
         let mut own_admission = None;
         let admission = self.explicit_compaction_admission(
             admission,
             &mut own_admission,
-            admitted_memory_bytes,
+            crate::background::EXPLICIT_CHECKPOINT_OWNER_MEMORY_BYTES,
             task,
         )?;
         let admitted_task = admission.as_ref().map(|admission| admission.task());
@@ -536,10 +560,25 @@ impl GraphStore {
                         "row-page checkpoint materialization estimate overflow".to_string(),
                     )
                 })?;
-            if materialized_estimate > config.max_materialized_checkpoint_bytes.get() {
-                return Err(HawDBError::Storage(
-                    "row-page compaction exceeds its materialized checkpoint allowance".to_string(),
-                ));
+            let limit = config.max_materialized_checkpoint_bytes.get();
+            if materialized_estimate > limit {
+                return Err(hawdb_core::ResourceBudgetError {
+                    resource: hawdb_core::ResourceBudgetKind::MemoryBytes,
+                    scope: hawdb_core::ResourceBudgetScope::Operator,
+                    owner: "relational row-page compaction".to_string(),
+                    memory_class: Some(hawdb_core::MemoryClass::MaterializedCheckpointSidecars),
+                    requested: materialized_estimate,
+                    used: 0,
+                    budget: limit,
+                    budget_option: hawdb_core::ResourceBudgetOption::RelationalRowPageCompactionConfigMaxMaterializedCheckpointBytes,
+                    message: format!(
+                        "row-page compaction exceeds its materialized checkpoint allowance: \
+                         estimated {materialized_estimate} bytes exceeds limit {limit} bytes \
+                         (RelationalRowPageCompactionConfig.max_materialized_checkpoint_bytes)"
+                    ),
+                    retryable: false,
+                }
+                .into());
             }
         }
         row_compaction_checkpoint(task)?;
@@ -568,6 +607,12 @@ impl GraphStore {
                 )
             })?;
         if let Err(error) = row_compaction_checkpoint(task) {
+            if let Some(dir_gen) = prepared.staged_migrated_dir_gen {
+                let _ =
+                    fs::remove_file(durable.root_path().join(
+                        hawdb_storage::relational::relational_row_page_dir_blocks_file(dir_gen),
+                    ));
+            }
             durable.discard_prepared_checkpoint(prepared.generation, &prepared.staging_path)?;
             return Err(error);
         }
@@ -575,15 +620,22 @@ impl GraphStore {
             .relational_row_compaction_report
             .clone()
             .expect("row-page compaction preparation includes its report");
+        // No pre-admitted columnar shadow (#2070, #2099): defer the shadow's
+        // own non-waiting reservation until the maintenance permit's CPU and
+        // I/O slots are released so a 1-slot governor can still publish it.
+        let shadow_deferred =
+            admitted && self.columnar_shadow.enabled && self.runtime_governor.is_some();
         self.publish_prepared_checkpoint_with_shadow_admission(
             prepared,
             oldest_reader_commit_epoch,
-            self.runtime_governor
-                .as_ref()
-                .map(|_| ColumnarShadowAdmission::pre_admitted(shadow_bytes)),
+            shadow_deferred.then(ColumnarShadowAdmission::deferred),
         )?;
-        if let Some(admission) = &admission {
+        if let Some(admission) = admission {
             admission.release_unused_floor();
+        }
+        if shadow_deferred && !caller_admitted {
+            drop(own_admission);
+            self.record_columnar_shadow_checkpoint(report.source_commit_epoch, None);
         }
         Ok(report)
     }
@@ -624,8 +676,8 @@ impl GraphStore {
             task,
             admission,
         );
-        // Integrity poisons the handle; an unconfirmed publication or a
-        // partly replaced sidecar fences its writes (#2217).
+        // Integrity and reopen-required capacity failures poison the handle; an
+        // unconfirmed publication or a partly replaced sidecar fences writes (#2217).
         self.poison_on_storage_error(&result);
         result
     }
@@ -647,9 +699,9 @@ impl GraphStore {
             )
         })?;
         if durable.read_only {
-            return Err(HawDBError::Storage(
-                "read-only database cannot compact relational overflow".to_string(),
-            ));
+            return Err(HawDBError::ReadOnly {
+                operation: "compact_relational_overflow",
+            });
         }
         let admitted_memory_bytes = config.admission_bytes()?;
         // Explicit maintenance admission (#2070): a typed, non-poisoning
@@ -802,7 +854,11 @@ impl GraphStore {
     #[doc(hidden)]
     pub fn checkpoint_source(&self) -> Self {
         let captured_at = std::time::Instant::now();
-        let mut source = self.snapshot();
+        // Checkpoints read data and replay WAL without validating MVCC writes.
+        // Avoid pinning `version_snapshot_pins` so foreground commits keep
+        // taking the constant-size baseline instead of cloning full version
+        // pages for the duration of background preparation (#2163).
+        let mut source = self.snapshot_for_read();
         source.checkpoint_capture_started = Some(captured_at);
         source.durable = self.durable.clone();
         if let Some(durable) = &mut source.durable
@@ -846,7 +902,6 @@ impl GraphStore {
     /// automatic checkpoint suspension: both admissions may wait under
     /// `task`'s policy.
     #[doc(hidden)]
-    #[allow(clippy::too_many_arguments)]
     pub fn admit_explicit_checkpoint(
         &self,
         governor: &hawdb_qos::RuntimeGovernor,
@@ -1008,6 +1063,48 @@ impl GraphStore {
         )
     }
 
+    /// Returns the legacy `SKRPGM02..=05` row-page root reader for writable
+    /// stores that still need background migration to `SKRPGM06`. Always
+    /// returns `Ok(None)` on read-only, non-durable, or already-migrated stores.
+    #[doc(hidden)]
+    pub fn open_row_page_dir_migration_source(
+        &self,
+    ) -> Result<
+        Option<(
+            PathBuf,
+            hawdb_storage::relational::RelationalRowPageRootReader,
+            hawdb_storage::relational::RelationalRowPagePublicationConfig,
+        )>,
+    > {
+        let Some(durable) = self.durable.as_ref() else {
+            return Ok(None);
+        };
+        if durable.read_only
+            || durable.relational_row_generation_artifacts.is_none()
+            || durable.relational_row_dir_chunked == Some(true)
+        {
+            return Ok(None);
+        }
+        // Background migration probes must not consume foreground descriptor
+        // capacity or increment foreground budget rejections under strict limits.
+        let _internal = durable.file_descriptor_context().internal_operation()?;
+        let Some(overflow) = durable
+            .relational_overflow_generation_artifacts
+            .map(|_| durable.open_bound_relational_overflow())
+            .transpose()?
+        else {
+            return Ok(None);
+        };
+        let row_root =
+            durable.open_bound_relational_row_pages_with_work_context(&overflow, None)?;
+        if !hawdb_storage::relational::RowPageDirMigrator::needs_migration(row_root.manifest()) {
+            return Ok(None);
+        }
+        let config =
+            super::relational_row_pages::canonical_row_publication_config(durable.root_path());
+        Ok(Some((durable.root_path().to_path_buf(), row_root, config)))
+    }
+
     #[doc(hidden)]
     pub fn prepare_checkpoint_with_work_context(
         &self,
@@ -1032,14 +1129,16 @@ impl GraphStore {
         work: &crate::background::CheckpointWorkContext,
     ) -> Result<Option<PreparedCheckpoint>> {
         let _descriptor_operation = self.internal_descriptor_operation()?;
-        let result = self.prepare_checkpoint_with_maintenance_inner(
-            catalog,
-            build_config,
-            exact_overflow,
-            row_compaction,
-            work,
-            &mut PreparationPlan::default(),
-        );
+        let result = self
+            .prepare_checkpoint_with_maintenance_inner(
+                catalog,
+                build_config,
+                exact_overflow,
+                row_compaction,
+                work,
+                &mut PreparationPlan::default(),
+            )
+            .map_err(downgrade_checkpoint_preparation_disk_capacity_error);
         self.poison_on_storage_error(&result);
         result
     }
@@ -1061,8 +1160,14 @@ impl GraphStore {
         let charge_stage = crate::background::CheckpointChargeScope::enter(
             crate::background::CheckpointChargeSource::Projection,
         );
-        let reused_graph =
-            durable.reusable_graph_bundle(catalog, self.graph_change_commit_epoch, build_config);
+        let reused_graph = durable.reusable_graph_bundle(
+            catalog,
+            self.property_projection_change_commit_epoch,
+            build_config,
+        );
+        let reused_graph_data = reused_graph.map(|bundle| bundle.data).or_else(|| {
+            durable.reusable_graph_data(catalog, self.graph_data_change_commit_epoch, build_config)
+        });
         let reused_adjacency = reused_graph.map(|bundle| bundle.adjacency).or_else(|| {
             durable.reusable_adjacency(catalog, self.adjacency_change_commit_epoch, build_config)
         });
@@ -1200,7 +1305,7 @@ impl GraphStore {
             let mut relationship_definition_memory =
                 crate::projection::predicate_checkpoint::decode::MapMemory::<RelTypeId>::default();
             for (rel_type, property, _) in self.relationship_property_index.keys() {
-                let key = (*rel_type, property.as_str());
+                let key = (*rel_type, property.as_ref());
                 let unit = work.start_unit().map_err(HawDBError::from_storage_error)?;
                 let new = !relationship_property_definitions.contains(&key);
                 if new {
@@ -1330,13 +1435,24 @@ impl GraphStore {
             } else {
                 None
             };
-            let path = durable.prepare_checkpoint_staging(generation)?;
+            let (path, staging_lease) = if let Some(slot) = plan.staging_slot.as_ref() {
+                let (path, lease) = durable::StagedDirectoryLease::create_with(slot, || {
+                    durable.prepare_checkpoint_staging(generation)
+                })?;
+                (path, Some(lease))
+            } else {
+                (durable.prepare_checkpoint_staging(generation)?, None)
+            };
             plan.stage = Some(PreparationStage {
                 durable: durable.clone(),
                 generation,
                 path,
                 armed: true,
+                clear_row_dir_migrate: false,
+                staged_migrated_dir_gen: None,
+                relational_row_dir_chunked: None,
                 unpublished,
+                staging_lease,
             });
         }
         let stage = plan.stage.as_ref().expect("owned preparation generation");
@@ -1405,19 +1521,20 @@ impl GraphStore {
             #[cfg(test)]
             eprintln!("bounded-preparation-stage canonical-start");
             charge_stage.switch(crate::background::CheckpointChargeSource::CanonicalWriter);
-            let mut checkpoint_block_manifest = reused_graph
-                .and_then(|bundle| bundle.checkpoint_block_manifest);
-            let (canonical_manifest_artifact, property_spill_manifest_artifact) = if let Some(bundle) = reused_graph {
-                (bundle.canonical_manifest, bundle.property_spill_manifest)
-            } else {
-                if plan.canonical.is_none() {
-                    plan.canonical = Some(CanonicalPreparationState::new(self, durable, generation));
-                }
-                let canonical = plan.canonical.as_mut().expect("created canonical preparation");
-                let advance = canonical.advance(durable, work)?;
-                checkpoint_block_manifest = canonical.block_manifest();
-                advance
-            };
+            let mut checkpoint_block_manifest = reused_graph_data
+                .and_then(|data| data.checkpoint_block_manifest);
+            let (canonical_manifest_artifact, property_spill_manifest_artifact) =
+                if let Some(data) = reused_graph_data {
+                    (data.canonical_manifest, data.property_spill_manifest)
+                } else {
+                    if plan.canonical.is_none() {
+                        plan.canonical = Some(CanonicalPreparationState::new(self, durable, generation));
+                    }
+                    let canonical = plan.canonical.as_mut().expect("created canonical preparation");
+                    let advance = canonical.advance(durable, work)?;
+                    checkpoint_block_manifest = canonical.block_manifest();
+                    advance
+                };
             #[cfg(test)]
             eprintln!("bounded-preparation-stage adjacency-start");
             charge_stage.switch(crate::background::CheckpointChargeSource::Artifacts);
@@ -1444,14 +1561,107 @@ impl GraphStore {
             eprintln!("bounded-preparation-stage property-projection-start");
             if plan.property_projection.is_none() {
                 plan.property_projection = Some(if let Some(bundle) = reused_graph { bundle.property_projection_manifest } else { match property_projection_records {
-                Some(records) => durable.write_persistent_property_projection(
-                    property_projection_definitions,
-                    records,
-                    generation,
-                    commit_epoch,
-                    build_config.property_projection,
-                    work,
-                )?,
+                Some(records) => {
+                    let reuse = if let Some(previous) = self
+                        .persistent_property_projection
+                        .as_ref()
+                        .filter(|previous| !previous.is_poisoned())
+                    {
+                        let dirty_node_labels = if self.node_tombstones.is_empty() {
+                            let mut dirty = BTreeSet::new();
+                            for node in self.nodes.values() {
+                                let unit =
+                                    work.start_unit().map_err(HawDBError::from_storage_error)?;
+                                dirty.extend(node.labels.iter().copied());
+                                unit.finish();
+                            }
+                            Some(dirty)
+                        } else {
+                            None
+                        };
+                        let dirty_rel_types = if self.relationship_tombstones.is_empty() {
+                            let mut dirty = BTreeSet::new();
+                            for relationship in self.relationships.values() {
+                                let unit =
+                                    work.start_unit().map_err(HawDBError::from_storage_error)?;
+                                dirty.insert(relationship.rel_type);
+                                unit.finish();
+                            }
+                            Some(dirty)
+                        } else {
+                            None
+                        };
+                        let mut reusable_definitions = BTreeSet::new();
+                        for definition in &property_projection_definitions {
+                            let unit =
+                                work.start_unit().map_err(HawDBError::from_storage_error)?;
+                            let clean = previous.manifest().supports(
+                                definition.label_id,
+                                &definition.property,
+                                definition.kind,
+                            ) && match definition.kind {
+                                PersistentPropertyProjectionKind::Equality
+                                | PersistentPropertyProjectionKind::Range
+                                | PersistentPropertyProjectionKind::FullText
+                                | PersistentPropertyProjectionKind::CompositeEquality => {
+                                    dirty_node_labels
+                                        .as_ref()
+                                        .is_some_and(|dirty| !dirty.contains(&definition.label_id))
+                                }
+                                PersistentPropertyProjectionKind::RelationshipEquality
+                                | PersistentPropertyProjectionKind::RelationshipRange => {
+                                    dirty_rel_types.as_ref().is_some_and(|dirty| {
+                                        !dirty.contains(&RelTypeId(definition.label_id.0))
+                                    })
+                                }
+                            };
+                            if clean {
+                                reusable_definitions.insert((
+                                    definition.kind,
+                                    definition.label_id,
+                                    definition.property.clone(),
+                                ));
+                            }
+                            unit.finish();
+                        }
+                        (!reusable_definitions.is_empty()).then_some(
+                            crate::property_projection::PersistentPropertyProjectionReuse {
+                                previous,
+                                reusable_definitions,
+                            },
+                        )
+                    } else {
+                        None
+                    };
+                    durable.write_persistent_property_projection_with_reuse(
+                        property_projection_definitions,
+                        records,
+                        generation,
+                        commit_epoch,
+                        build_config.property_projection,
+                        work,
+                        reuse.as_ref(),
+                    )?
+                }
+                None if self.node_tombstones.is_empty()
+                    && self.relationship_tombstones.is_empty() =>
+                {
+                    durable.write_persistent_property_projection_from_resident_indexes(
+                        property_projection_definitions,
+                        crate::property_projection::ResidentPropertyProjectionIndexes {
+                            property_index: &self.property_index,
+                            composite_property_index: &self.composite_property_index,
+                            full_text_property_index: &self.full_text_property_index,
+                            relationship_property_index: &self.relationship_property_index,
+                            input_record_count: (self.nodes.len() as u64)
+                                .saturating_add(self.relationships.len() as u64),
+                        },
+                        generation,
+                        commit_epoch,
+                        build_config.property_projection,
+                        work,
+                    )?
+                }
                 None => durable.write_persistent_property_projection(
                     property_projection_definitions,
                     self.nodes
@@ -1706,29 +1916,90 @@ impl GraphStore {
                     .map(|binding| binding.generation),
                 overflow_root: Some(&relational_overflow_root),
             };
-            let row_publisher =
-                RelationalRowPagePublisher::new(row_publication_config).with_work_context(work);
             if plan.row.is_none() {
-            let relational_row_report = match row_compaction.as_ref() {
-                Some(compaction) => {
-                    row_compaction_checkpoint(compaction.task)?;
-                    let result = row_publisher.persist_generation_compacting(
-                        row_request,
-                        row_plan.deltas,
-                        compaction.config.rewrite,
-                        compaction.task,
-                    );
-                    let report = result.map_err(row_compaction_publication_error)?;
-                    plan.row = Some(report.clone());
-                    row_compaction_checkpoint(compaction.task)?;
-                    report
+                let prebuilt_chunked_base = if row_compaction.is_some() {
+                    None
+                } else {
+                    match row_plan.base.as_deref() {
+                        Some(base) => {
+                            hawdb_storage::relational::RowPageDirMigrator::stage_ready_for_publish(
+                                durable.root_path(),
+                                base.manifest(),
+                            )
+                            .map_err(HawDBError::from_storage_error)?
+                        }
+                        None => None,
+                    }
+                };
+                let staged_dir_gen = prebuilt_chunked_base
+                    .as_ref()
+                    .filter(|pb| pb.dir_bytes > 0)
+                    .map(|pb| pb.dir_generation);
+                let published_chunked_row_dir = prebuilt_chunked_base.is_some()
+                    || row_plan.base.as_deref().is_none_or(|base| {
+                        !hawdb_storage::relational::RowPageDirMigrator::needs_migration(
+                            base.manifest(),
+                        )
+                    });
+                if let Some(stage) = plan.stage.as_mut() {
+                    stage.relational_row_dir_chunked = Some(published_chunked_row_dir);
+                    if prebuilt_chunked_base.is_some() {
+                        stage.clear_row_dir_migrate = true;
+                        stage.staged_migrated_dir_gen = staged_dir_gen;
+                    }
                 }
-                None => row_publisher
-                    .persist_generation(row_request, row_plan.deltas)
-                    .map_err(HawDBError::from_storage_error)?,
-            };
+                let row_publisher = RelationalRowPagePublisher::new(row_publication_config)
+                    .with_chunked_directory(row_plan.base.is_none())
+                    .with_prebuilt_chunked_base(prebuilt_chunked_base)
+                    .with_work_context(work);
+                let relational_row_report = match row_compaction.as_ref() {
+                    Some(compaction) => {
+                        row_compaction_checkpoint(compaction.task)?;
+                        let result = row_publisher.persist_generation_compacting(
+                            row_request,
+                            row_plan.deltas,
+                            compaction.config.rewrite,
+                            compaction.task,
+                        );
+                        let report = result.map_err(row_compaction_publication_error)?;
+                        plan.row = Some(report.clone());
+                        row_compaction_checkpoint(compaction.task)?;
+                        report
+                    }
+                    None => row_publisher
+                        .persist_generation(row_request, row_plan.deltas)
+                        .map_err(HawDBError::from_storage_error)?,
+                };
+                if let Some(dir_gen) = staged_dir_gen {
+                    let referenced = hawdb_storage::relational::RelationalRowPageRootReader::open_generation_with_work_context(
+                        durable.root_path(),
+                        generation,
+                        row_publication_config,
+                        Some(work),
+                    )
+                    .map_err(HawDBError::from_storage_error)?
+                    .manifest()
+                    .dir_generations
+                    .iter()
+                    .any(|entry| entry.generation == dir_gen);
+                    if !referenced {
+                        let _ = fs::remove_file(
+                            durable.root_path().join(
+                                hawdb_storage::relational::relational_row_page_dir_blocks_file(
+                                    dir_gen,
+                                ),
+                            ),
+                        );
+                        if let Some(stage) = plan.stage.as_mut() {
+                            stage.staged_migrated_dir_gen = None;
+                        }
+                    }
+                }
                 plan.row = Some(relational_row_report);
             }
+            // Row deltas were consumed and dropped by publication above; release
+            // their planner working-memory reservation before the next stage.
+            drop(row_plan.dirty_memory);
             let relational_row_report = plan.row.as_ref().expect("completed row publication");
             let relational_row_compaction_report = row_compaction
                 .as_ref()
@@ -1761,12 +2032,19 @@ impl GraphStore {
                 .transpose()?;
             charge_stage.switch(crate::background::CheckpointChargeSource::Artifacts);
             let relational_index_candidate =
-                self.prepare_relational_index_candidate(generation, commit_epoch);
+                self.prepare_relational_index_candidate(generation, commit_epoch, Some(work));
             self.require_authoritative_relational_index_candidate(&relational_index_candidate)?;
             let relational_index = relational_index_candidate
                 .as_ref()
                 .and_then(|prepared| prepared.candidate.as_ref())
                 .map(|report| report.generation_artifacts);
+            let relationship_changes: Vec<
+                hawdb_storage::projection::SearchProjectionRelationshipChange,
+            > = self
+                .search_projection_relationship_changes
+                .iter()
+                .map(|change| change.as_ref().clone())
+                .collect();
             let checkpoint_artifact = durable.write_checkpoint(
                 CheckpointImage {
                     catalog,
@@ -1777,6 +2055,10 @@ impl GraphStore {
                         .search_projection_change_log_start_epoch,
                     // The shared log is borrowed by the encoder below.
                     search_projection_graph_changes: &[],
+                    capture_relationship_search_changes: self.capture_relationship_search_changes,
+                    search_projection_relationship_change_log_start_epoch: self
+                        .search_projection_relationship_change_log_start_epoch,
+                    search_projection_relationship_changes: &relationship_changes,
                     statistics: &checkpoint_statistics,
                     projected_graphs: &self.projected_graphs,
                     initial_import_source_fingerprint: self
@@ -1823,8 +2105,16 @@ impl GraphStore {
                 relational_overflow_compaction_report,
                 relational_row_compaction_report,
                 manifest_artifacts: CheckpointManifestArtifacts {
-                    graph_generation: reused_graph.map_or(generation, |_| durable.graph_generation()),
-                    graph_source_commit_epoch: reused_graph.map_or(commit_epoch, |_| durable.graph_artifact_source_commit_epoch),
+                    graph_generation: reused_graph_data
+                        .map_or(generation, |_| durable.graph_generation()),
+                    graph_source_commit_epoch: reused_graph_data
+                        .map_or(commit_epoch, |_| durable.graph_artifact_source_commit_epoch),
+                    property_projection_generation: reused_graph
+                        .map_or(generation, |_| durable.property_projection_generation()),
+                    property_projection_source_commit_epoch: reused_graph.map_or(
+                        commit_epoch,
+                        |_| durable.property_projection_source_commit_epoch(),
+                    ),
                     checkpoint: checkpoint_artifact,
                     relational_checkpoint: relational_checkpoint_artifact,
                     canonical_manifest: canonical_manifest_artifact,
@@ -1838,15 +2128,26 @@ impl GraphStore {
                     append: append_report.generation_artifacts,
                 },
                 staging_path: staging_path.clone(),
+                clear_row_dir_migrate: plan
+                    .stage
+                    .as_ref()
+                    .is_some_and(|stage| stage.clear_row_dir_migrate),
+                staged_migrated_dir_gen: plan
+                    .stage
+                    .as_ref()
+                    .and_then(|stage| stage.staged_migrated_dir_gen),
+                relational_row_dir_chunked: plan
+                    .stage
+                    .as_ref()
+                    .and_then(|stage| stage.relational_row_dir_chunked),
+                staging_lease: None,
             })
         });
         match prepared {
-            Ok(prepared) => {
-                plan.stage
-                    .as_mut()
-                    .expect("owned preparation generation")
-                    .armed = false;
-                plan.stage = None;
+            Ok(mut prepared) => {
+                let mut stage = plan.stage.take().expect("owned preparation generation");
+                stage.armed = false;
+                prepared.staging_lease = stage.staging_lease.take();
                 Ok(Some(prepared))
             }
             Err(crate::background::CheckpointOperationError::Work(error)) => {
@@ -1972,22 +2273,38 @@ impl GraphStore {
             || durable.wal_generation != prepared.source_wal_generation
             || durable.wal_bytes != prepared.source_wal_bytes
         {
+            if let Some(dir_gen) = prepared.staged_migrated_dir_gen {
+                let _ =
+                    fs::remove_file(durable.root_path().join(
+                        hawdb_storage::relational::relational_row_page_dir_blocks_file(dir_gen),
+                    ));
+            }
             durable.discard_prepared_checkpoint(prepared.generation, &prepared.staging_path)?;
-            return Err(HawDBError::Storage(format!(
-                "checkpoint source changed before publication: prepared commit/checkpoint/lsn=({},{},{}), current=({},{},{}); retry checkpoint",
-                prepared.source_commit_epoch,
-                prepared.source_checkpoint_epoch,
-                prepared.source_next_lsn,
-                self.commit_epoch,
-                durable.checkpoint_epoch,
-                durable.next_lsn,
-            )));
+            return Err(HawDBError::TransactionConflict {
+                read_epoch: prepared.source_commit_epoch,
+                committed_epoch: self.commit_epoch,
+                key: format!(
+                    "checkpoint source changed before publication: prepared commit/checkpoint/lsn=({},{},{}), current=({},{},{}); retry checkpoint",
+                    prepared.source_commit_epoch,
+                    prepared.source_checkpoint_epoch,
+                    prepared.source_next_lsn,
+                    self.commit_epoch,
+                    durable.checkpoint_epoch,
+                    durable.next_lsn,
+                ),
+            });
         }
         if let Err(error) = durable.publish_checkpoint_sidecars(
             &prepared.staging_path,
             prepared.publish_projected_graph_artifacts,
             prepared.source_scan_publication,
         ) {
+            if let Some(dir_gen) = prepared.staged_migrated_dir_gen {
+                let _ =
+                    fs::remove_file(durable.root_path().join(
+                        hawdb_storage::relational::relational_row_page_dir_blocks_file(dir_gen),
+                    ));
+            }
             let _ =
                 durable.discard_prepared_checkpoint(prepared.generation, &prepared.staging_path);
             return Err(error);
@@ -2036,6 +2353,10 @@ impl GraphStore {
             oldest_reader_commit_epoch,
             prepared.source_scan_publication,
         )?;
+        durable.relational_row_dir_chunked = prepared.relational_row_dir_chunked;
+        if prepared.clear_row_dir_migrate {
+            let _ = hawdb_storage::relational::RowPageDirMigrator::discard(durable.root_path());
+        }
         let source_scan_manifest = prepared
             .source_scan_publication
             .map(|publication| {
@@ -2136,11 +2457,29 @@ impl GraphStore {
             self.composite_property_index = CowSegmentedMap::default();
             self.full_text_property_index = CowSegmentedMap::default();
             self.relationship_property_index = CowSegmentedMap::default();
+            self.property_name_interner = crate::graph_index::PropertyNameInterner::default();
         }
         self.mount_relational_row_pages_for_recovery()?;
         self.install_prepared_relational_index_candidate(
             prepared.relational_index_candidate.take(),
         );
+        if prepared.checkpoint_out_of_core
+            && self.residency_mode == StorageResidencyMode::OutOfCore
+            && self
+                .relational_index_shadow
+                .mode
+                .requires_authoritative_indexes()
+            && !self.relational_state.canonical_row_metadata_only()
+            && let Some(row_root) = self
+                .relational_row_pages
+                .read_view
+                .as_ref()
+                .map(|view| view.base().manifest().clone())
+        {
+            self.relational_state =
+                crate::relational::RelationalState::from_canonical_row_root(&row_root)
+                    .map_err(HawDBError::from_storage_error)?;
+        }
         self.validate_authoritative_relational_index_open()
     }
 
@@ -2218,6 +2557,22 @@ impl GraphStore {
     }
 
     pub fn segment_cache_snapshot(&self) -> Option<SegmentCacheSnapshot> {
+        self.segment_cache_handle().map(|cache| cache.snapshot())
+    }
+
+    /// Experimental host attachment; existing cache capacity remains unchanged.
+    pub fn attach_elastic_segment_cache(
+        &self,
+        pool: &hawdb_qos::unstable::ElasticMemoryPool,
+        floor: std::num::NonZeroU64,
+        reclaim_batch: std::num::NonZeroU64,
+    ) -> std::result::Result<(), hawdb_qos::unstable::ElasticMemoryError> {
+        self.segment_cache_handle()
+            .ok_or(hawdb_qos::unstable::ElasticMemoryError::InvalidPolicy)?
+            .attach_elastic(pool, floor, reclaim_batch)
+    }
+
+    fn segment_cache_handle(&self) -> Option<&Arc<crate::cache::SegmentCache>> {
         self.durable
             .as_ref()
             .map(|durable| &durable.segment_cache)
@@ -2226,7 +2581,6 @@ impl GraphStore {
                     .as_ref()
                     .map(|observer| &observer.segment_cache)
             })
-            .map(|cache| cache.snapshot())
     }
 
     pub(super) fn residency_observer(&self) -> Option<SnapshotResidencyObserver> {
@@ -2424,6 +2778,7 @@ impl GraphStore {
             segment_cache_admission_rejection_count: cache.admission_rejection_count,
             segment_cache_digest_mismatch_count: cache.digest_mismatch_count,
             graph_index_reads: self.graph_index_read_metrics.snapshot(),
+            wal_sync: self.wal_sync_metrics(),
             relational_rows: self
                 .relational_row_pages
                 .residency_report(self.commit_epoch, &self.relational_state),
@@ -2431,6 +2786,77 @@ impl GraphStore {
                 .relational_index_shadow
                 .residency_report(self.commit_epoch),
         }
+    }
+
+    #[cfg(feature = "test-support")]
+    #[doc(hidden)]
+    pub fn set_checkpoint_available_space_for_test(&mut self, bytes: u64) {
+        self.durable
+            .as_mut()
+            .expect("durable store")
+            .set_wal_available_space_override(bytes);
+    }
+
+    /// Returns a typed, non-poisoning refusal when disk capacity or free-space
+    /// headroom forbids starting a background checkpoint (matching the
+    /// disk-capacity guards in [`StoragePressureSnapshot::recommends_checkpoint`]).
+    #[doc(hidden)]
+    pub fn checkpoint_disk_capacity_refusal(&self) -> Option<HawDBError> {
+        self.checkpoint_capacity_refusal_for(self.estimated_checkpoint_temporary_bytes())
+    }
+
+    /// A retained frame already owns its private files. Recheck the live
+    /// volume without subtracting the fresh-start estimate a second time.
+    #[doc(hidden)]
+    pub fn checkpoint_resume_disk_capacity_refusal(&self) -> Option<HawDBError> {
+        self.checkpoint_capacity_refusal_for(0)
+    }
+
+    fn estimated_checkpoint_temporary_bytes(&self) -> u64 {
+        self.estimated_logical_record_bytes()
+            .saturating_add(self.relational_state.estimated_checkpoint_bytes())
+            .saturating_mul(CHECKPOINT_TEMPORARY_SPACE_MULTIPLIER)
+            .max(MIN_CHECKPOINT_TEMPORARY_SPACE_BYTES)
+    }
+
+    fn checkpoint_capacity_refusal_for(&self, estimated_temp_bytes: u64) -> Option<HawDBError> {
+        let durable = self.durable.as_ref()?;
+        if let Some(capacity) = durable.disk_capacity_snapshot(estimated_temp_bytes)
+            && (!capacity.observation_known
+                || capacity.state != crate::pressure::DiskCapacityState::Healthy)
+        {
+            return Some(HawDBError::DiskCapacity(
+                hawdb_core::error::DiskCapacityError {
+                    kind: if capacity.observation_known {
+                        hawdb_core::error::DiskCapacityErrorKind::Admission
+                    } else {
+                        hawdb_core::error::DiskCapacityErrorKind::ProbeUnavailable
+                    },
+                    recovery: hawdb_core::error::DiskCapacityRecovery::RetryAfterSpaceAvailable,
+                    operation: "checkpoint_disk_capacity_admission".into(),
+                    os_code: None,
+                    message: format!(
+                        "automatic checkpoint refused by disk capacity policy: {capacity:?}"
+                    ),
+                },
+            ));
+        }
+        if let Some(available) = durable.available_storage_space_for_checkpoint()
+            && (available == 0 || available < estimated_temp_bytes)
+        {
+            return Some(HawDBError::DiskCapacity(
+                hawdb_core::error::DiskCapacityError {
+                    kind: hawdb_core::error::DiskCapacityErrorKind::Admission,
+                    recovery: hawdb_core::error::DiskCapacityRecovery::RetryAfterSpaceAvailable,
+                    operation: "checkpoint_temporary_space_admission".into(),
+                    os_code: None,
+                    message: format!(
+                        "automatic checkpoint refused by free space reserve: available_free_space_bytes={available}, estimated_checkpoint_temporary_bytes={estimated_temp_bytes}"
+                    ),
+                },
+            ));
+        }
+        None
     }
 
     pub fn storage_pressure_snapshot(
@@ -2441,9 +2867,13 @@ impl GraphStore {
             .durable
             .as_ref()
             .and_then(|durable| available_storage_space(durable.root_path()));
-        StorageDebtController.evaluate(
-            self.storage_pressure_signals(oldest_reader_commit_epoch, available_free_space_bytes),
-        )
+        let mut signals =
+            self.storage_pressure_signals(oldest_reader_commit_epoch, available_free_space_bytes);
+        signals.disk_capacity = self
+            .durable
+            .as_ref()
+            .and_then(|durable| durable.disk_capacity_snapshot(0));
+        StorageDebtController.evaluate(signals)
     }
 
     pub(super) fn storage_pressure_signals(
@@ -2487,10 +2917,7 @@ impl GraphStore {
         let has_checkpoint_debt =
             self.durable.is_some() && self.commit_epoch > checkpoint_commit_epoch;
         let estimated_checkpoint_temporary_bytes = if has_checkpoint_debt {
-            self.estimated_logical_record_bytes()
-                .saturating_add(self.relational_state.estimated_checkpoint_bytes())
-                .saturating_mul(CHECKPOINT_TEMPORARY_SPACE_MULTIPLIER)
-                .max(MIN_CHECKPOINT_TEMPORARY_SPACE_BYTES)
+            self.estimated_checkpoint_temporary_bytes()
         } else {
             0
         };
@@ -2552,6 +2979,7 @@ impl GraphStore {
             obsolete_generation_bytes,
             estimated_checkpoint_temporary_bytes,
             available_free_space_bytes,
+            disk_capacity: None,
             cache_capacity_bytes: cache.capacity_bytes,
             cache_resident_bytes: cache.resident_bytes,
             cache_pinned_bytes: cache.pinned_bytes,

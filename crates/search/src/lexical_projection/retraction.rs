@@ -67,7 +67,9 @@ impl LexicalProjectionReader {
                     memory: Some(crate::analyzer_memory::Memory::Build(memory)),
                     task: Some(task),
                     workspace,
+                    query: false,
                     checkpoint_throttle: None,
+                    skip_term_bytes_above: config.skip_term_bytes_above(),
                 },
             )?;
             let length = u64::from(analyzed.document_len());

@@ -47,7 +47,9 @@
 
 use super::*;
 use crate::graph_descriptor_page::GraphDescriptorPageLimits;
-use std::cell::{Cell, RefCell};
+#[cfg(any(test, feature = "test-support"))]
+use std::cell::Cell;
+use std::cell::RefCell;
 use std::marker::PhantomData;
 
 /// Leaves retained by one thread's open scope.
@@ -70,6 +72,24 @@ impl RetainedLeaf {
         let first = self.reference.lower_bound.as_slice();
         let last = self.reference.upper_bound.as_slice();
         first < prefix && last > prefix && !last.starts_with(prefix)
+    }
+
+    /// Every key in `[lower_bound, upper_bound]` plus the stopping boundary key
+    /// `> upper_bound` lies inside this leaf (or this leaf is the only leaf in
+    /// the tree and `lower_bound <= last`).
+    fn strictly_contains_range(
+        &self,
+        lower_bound: &[u8],
+        upper_bound: &[u8],
+        is_only_leaf: bool,
+    ) -> bool {
+        let first = self.reference.lower_bound.as_slice();
+        let last = self.reference.upper_bound.as_slice();
+        if is_only_leaf {
+            lower_bound <= last
+        } else {
+            first < lower_bound && last > upper_bound
+        }
     }
 }
 
@@ -102,6 +122,7 @@ thread_local! {
             slots: Vec::new(),
         })
     };
+    #[cfg(any(test, feature = "test-support"))]
     static RETAINED_LEAF_HITS: Cell<u64> = const { Cell::new(0) };
 }
 
@@ -146,8 +167,8 @@ impl Drop for DescriptorLeafScope {
     }
 }
 
-/// Prefix scans on this thread answered from a retained leaf. Diagnostic for
-/// tests; always compiled so dependent crates' test builds still link.
+/// Prefix scans on this thread answered from a retained leaf (#1993).
+#[cfg(any(test, feature = "test-support"))]
 #[doc(hidden)]
 pub fn descriptor_retained_leaf_hits_for_test() -> u64 {
     RETAINED_LEAF_HITS.with(Cell::get)
@@ -159,15 +180,38 @@ pub(super) fn retained_leaf(
     limits: GraphDescriptorPageLimits,
     prefix: &[u8],
 ) -> Option<RetainedLeaf> {
+    retained_leaf_matching(root, limits, |leaf| leaf.strictly_contains_prefix(prefix))
+}
+
+/// The retained leaf of `root` that alone holds every key for a lower-bound
+/// scan stopping on the first key strictly above `upper_bound`.
+pub(super) fn retained_leaf_for_range(
+    root: &Arc<GraphDescriptorTreeRoot>,
+    limits: GraphDescriptorPageLimits,
+    lower_bound: &[u8],
+    upper_bound: &[u8],
+) -> Option<RetainedLeaf> {
+    let is_only_leaf = root.leaf_page_count == 1;
+    retained_leaf_matching(root, limits, |leaf| {
+        leaf.strictly_contains_range(lower_bound, upper_bound, is_only_leaf)
+    })
+}
+
+fn retained_leaf_matching(
+    root: &Arc<GraphDescriptorTreeRoot>,
+    limits: GraphDescriptorPageLimits,
+    predicate: impl Fn(&RetainedLeaf) -> bool,
+) -> Option<RetainedLeaf> {
     let leaf = SCOPE
         .try_with(|scope| {
             let mut scope = scope.borrow_mut();
             if scope.depth == 0 {
                 return None;
             }
-            let index = scope.slots.iter().rposition(|slot| {
-                slot.belongs_to(root, limits) && slot.leaf.strictly_contains_prefix(prefix)
-            })?;
+            let index = scope
+                .slots
+                .iter()
+                .rposition(|slot| slot.belongs_to(root, limits) && predicate(&slot.leaf))?;
             let last = scope.slots.len() - 1;
             if index != last {
                 scope.slots[index..].rotate_left(1);
@@ -176,6 +220,7 @@ pub(super) fn retained_leaf(
         })
         .ok()
         .flatten();
+    #[cfg(any(test, feature = "test-support"))]
     if leaf.is_some() {
         RETAINED_LEAF_HITS.with(|hits| hits.set(hits.get().saturating_add(1)));
     }

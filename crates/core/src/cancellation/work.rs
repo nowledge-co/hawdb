@@ -126,7 +126,7 @@ impl RuntimeWorkBudget {
                     requested: units as u64,
                     used: used as u64,
                     budget: self.limit as u64,
-                    budget_option: "RuntimeTaskContext.work_limit",
+                    budget_option: crate::ResourceBudgetOption::RuntimeTaskContextWorkLimit,
                     message: "query input exceeds its work limit; no partial domain is returned"
                         .into(),
                     retryable: false,

@@ -365,6 +365,7 @@ impl<'a> GraphTableBinder<'a> {
         Ok(())
     }
 
+    #[cfg_attr(not(target_arch = "wasm32"), stacksafe::stacksafe)]
     fn bind_path(&self, path: &GraphPathSyntax) -> Result<BoundPgqPath, PgqBindError> {
         let factors = path
             .factors
@@ -499,6 +500,7 @@ impl<'a> GraphTableBinder<'a> {
         Ok(bound)
     }
 
+    #[cfg_attr(not(target_arch = "wasm32"), stacksafe::stacksafe)]
     fn bind_expression(
         &self,
         expression: &ExpressionSyntax,
@@ -506,6 +508,7 @@ impl<'a> GraphTableBinder<'a> {
         let (kind, data_type) = match &expression.kind {
             ExpressionKindSyntax::Like { .. }
             | ExpressionKindSyntax::Filtered { .. }
+            | ExpressionKindSyntax::Over { .. }
             | ExpressionKindSyntax::Exists { .. }
             | ExpressionKindSyntax::InSubquery { .. } => {
                 return Err(PgqBindError::new(
@@ -928,7 +931,9 @@ fn binary_result_type(
         | BinaryOperatorSyntax::LessOrEqual
         | BinaryOperatorSyntax::Greater
         | BinaryOperatorSyntax::GreaterOrEqual => PgqDataType::Boolean,
-        BinaryOperatorSyntax::Concat => PgqDataType::String,
+        BinaryOperatorSyntax::Concat
+        | BinaryOperatorSyntax::JsonGet
+        | BinaryOperatorSyntax::JsonGetText => PgqDataType::String,
         BinaryOperatorSyntax::Add
         | BinaryOperatorSyntax::Subtract
         | BinaryOperatorSyntax::Multiply
@@ -951,6 +956,13 @@ fn validate_binary_operands(
         BinaryOperatorSyntax::Concat => {
             require_string(left, span)?;
             require_string(right, span)
+        }
+        BinaryOperatorSyntax::JsonGet | BinaryOperatorSyntax::JsonGetText => {
+            Err(PgqBindError::new(
+                PgqBindErrorCode::UnsupportedExpression,
+                span,
+                "JSON extraction operators are not supported in SQL/PGQ expressions",
+            ))
         }
         BinaryOperatorSyntax::Add
         | BinaryOperatorSyntax::Subtract

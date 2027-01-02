@@ -19,20 +19,22 @@ name = "shiro_core"
 query-lab = { path = "../query-lab" }
 query-workloads = { path = "../query-workloads" }
 serde_json = "1"
-hawdb = { path = "../..", version = "0.43.1", default-features = false }
-hawdb-fuzz-contracts = { path = "../../crates/fuzz-contracts", version = "0.43.1" }
+hawdb = { path = "../..", version = "0.59.0", default-features = false, features = ["test-zstd"] }
+hawdb-fuzz-contracts = { path = "../../crates/fuzz-contracts", version = "0.59.0" }
 
 [features]
 default = [
     "background-maintenance",
     "full-text-search",
     "graph-analytics",
+    "nowledge-integration",
     "vector-search",
 ]
 acl = ["hawdb/acl"]
 background-maintenance = ["hawdb/background-maintenance"]
 full-text-search = ["hawdb/full-text-search"]
 graph-analytics = ["hawdb/graph-analytics"]
+nowledge-integration = ["hawdb/nowledge-integration"]
 qualification = ["hawdb/qualification"]
 vector-search = ["hawdb/vector-search"]
 

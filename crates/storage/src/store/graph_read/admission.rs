@@ -18,7 +18,7 @@
 use super::*;
 use crate::read_view::{
     AdmittedKeySet, AdmittedNodeRecord, AdmittedProjectedNode, ControlledGraphReadAllocator,
-    GraphReadAllocation, GraphReadAllocator, GraphReadWork,
+    GraphReadAllocation, GraphReadAllocator, GraphReadWork, ProjectedNodeRef,
 };
 use std::cell::{Cell, RefCell};
 use std::ops::Deref;
@@ -29,6 +29,11 @@ mod indexed;
 pub(super) struct AdmittedProjection {
     pub(super) node: ProjectedNodeRecord,
     _allocation: Box<dyn GraphReadAllocation>,
+}
+
+enum PermitNodeCandidate<'a> {
+    Live(&'a NodeRecord),
+    Decoded(ProjectedNodeRecord),
 }
 
 impl Deref for AdmittedProjection {
@@ -178,43 +183,13 @@ impl<'a> ProjectionAdmission<'a> {
         })
     }
 
-    pub(super) fn canonical(
-        &self,
-        reader: &CanonicalSegmentReader,
-        id: NodeId,
-        properties: &BTreeSet<String>,
-    ) -> std::result::Result<Option<AdmittedProjection>, CanonicalSegmentError> {
-        reader.with_node_input(id, |input| {
-            let (node, allocation) =
-                input.decode_selected(properties, |bytes| self.reserve(bytes))?;
-            Ok(AdmittedProjection {
-                node,
-                _allocation: allocation,
-            })
-        })
-    }
-
     pub(super) fn canonical_selection(
         &self,
         reader: &CanonicalSegmentReader,
         id: NodeId,
         properties: Option<&BTreeSet<String>>,
     ) -> std::result::Result<Option<AdmittedProjection>, CanonicalSegmentError> {
-        if let Some(properties) = properties {
-            return self.canonical(reader, id, properties);
-        }
-        let Some(bytes) = reader.node_allocation_bytes(id, None)? else {
-            return Ok(None);
-        };
-        let allocation = self.reserve(bytes)?;
-        Ok(reader.get_node(id)?.map(|node| AdmittedProjection {
-            node: ProjectedNodeRecord {
-                id: node.id,
-                labels: node.labels,
-                properties: node.properties,
-            },
-            _allocation: allocation,
-        }))
+        reader.with_node_input(id, |input| self.input_selection(input, properties))
     }
 
     pub(super) fn input(
@@ -349,6 +324,231 @@ impl GraphStore {
                 admission.consume_allocated(node, consumer)
             });
         admission.finish(result)
+    }
+
+    /// Like [`Self::visit_projected_nodes_with_allocation`], keeping each
+    /// concrete permit `P` on the stack so callers avoid boxing
+    /// `Box<dyn GraphReadAllocation>` when permits are dropped after each row.
+    pub fn visit_projected_nodes_with_permit<P: GraphReadAllocation>(
+        &self,
+        label_id: Option<LabelId>,
+        properties: &BTreeSet<String>,
+        task_context: Option<&hawdb_core::RuntimeTaskContext>,
+        admit: &mut dyn FnMut(usize) -> Result<Option<P>>,
+        consumer: &mut dyn FnMut(ProjectedNodeRecord, P) -> Result<GraphScanControl>,
+    ) -> Result<GraphScanControl> {
+        self.visit_projected_nodes_with_permit_inner(
+            label_id,
+            properties,
+            task_context,
+            admit,
+            &mut |candidate, permit| match candidate {
+                PermitNodeCandidate::Live(node) => {
+                    consumer(project_node_record_ref(node, properties), permit)
+                }
+                PermitNodeCandidate::Decoded(node) => consumer(node, permit),
+            },
+        )
+    }
+
+    /// Like [`Self::visit_projected_nodes_with_permit`], but lends resident
+    /// labels and properties directly while keeping each concrete permit `P`
+    /// live across the entire consumer callback. Canonical base rows yield
+    /// [`ProjectedNodeRef::Owned`] so matching consumers move them without an
+    /// extra clone.
+    pub fn visit_projected_node_refs_with_permit<P: GraphReadAllocation>(
+        &self,
+        label_id: Option<LabelId>,
+        properties: &BTreeSet<String>,
+        task_context: Option<&hawdb_core::RuntimeTaskContext>,
+        admit: &mut dyn FnMut(usize) -> Result<Option<P>>,
+        consumer: &mut dyn FnMut(ProjectedNodeRef<'_>, P) -> Result<GraphScanControl>,
+    ) -> Result<GraphScanControl> {
+        self.visit_projected_nodes_with_permit_inner(
+            label_id,
+            properties,
+            task_context,
+            admit,
+            &mut |candidate, permit| match candidate {
+                PermitNodeCandidate::Live(node) => consumer(
+                    ProjectedNodeRef::Borrowed {
+                        id: node.id,
+                        labels: &node.labels,
+                        properties: &node.properties,
+                    },
+                    permit,
+                ),
+                PermitNodeCandidate::Decoded(node) => {
+                    consumer(ProjectedNodeRef::Owned(node), permit)
+                }
+            },
+        )
+    }
+
+    fn visit_projected_nodes_with_permit_inner<P: GraphReadAllocation>(
+        &self,
+        label_id: Option<LabelId>,
+        properties: &BTreeSet<String>,
+        task_context: Option<&hawdb_core::RuntimeTaskContext>,
+        admit: &mut dyn FnMut(usize) -> Result<Option<P>>,
+        on_node: &mut dyn FnMut(PermitNodeCandidate<'_>, P) -> Result<GraphScanControl>,
+    ) -> Result<GraphScanControl> {
+        let work_task = task_context.filter(|task| task.has_work_limit());
+        let mut error: Option<HawDBError> = None;
+        let mut stopped = false;
+        let finish = |error: Option<HawDBError>,
+                      stopped: bool,
+                      result: Result<GraphScanControl>| match error {
+            Some(err) => Err(err),
+            None if stopped => Ok(GraphScanControl::Stop),
+            None => result,
+        };
+        let reserve = |admit: &mut dyn FnMut(usize) -> Result<Option<P>>,
+                       error: &mut Option<HawDBError>,
+                       stopped: &mut bool,
+                       bytes: usize|
+         -> std::result::Result<P, CanonicalSegmentError> {
+            match admit(bytes) {
+                Ok(Some(permit)) if permit.bytes() >= bytes => Ok(permit),
+                Ok(Some(_)) => {
+                    *error = Some(HawDBError::Execution(
+                        "graph read admission returned an insufficient allocation permit".into(),
+                    ));
+                    Err(CanonicalSegmentError::Source(
+                        "graph read admission refused".into(),
+                    ))
+                }
+                Ok(None) => {
+                    *stopped = true;
+                    Err(CanonicalSegmentError::Source(
+                        "graph read caller stopped".into(),
+                    ))
+                }
+                Err(err) => {
+                    *error = Some(err);
+                    Err(CanonicalSegmentError::Source(
+                        "graph read admission refused".into(),
+                    ))
+                }
+            }
+        };
+        let visit_live =
+            |node: &NodeRecord,
+             admit: &mut dyn FnMut(usize) -> Result<Option<P>>,
+             error: &mut Option<HawDBError>,
+             stopped: &mut bool,
+             on_node: &mut dyn FnMut(PermitNodeCandidate<'_>, P) -> Result<GraphScanControl>|
+             -> GraphScanControl {
+                let bytes = projected_node_allocation_bytes(node, properties);
+                let permit = match reserve(admit, error, stopped, bytes) {
+                    Ok(permit) => permit,
+                    Err(_) => return GraphScanControl::Stop,
+                };
+                match on_node(PermitNodeCandidate::Live(node), permit) {
+                    Ok(control) => control,
+                    Err(err) => {
+                        *error = Some(err);
+                        GraphScanControl::Stop
+                    }
+                }
+            };
+        let Some(reader) = &self.canonical_base else {
+            for node in self.nodes.values() {
+                if let Some(task) = work_task
+                    && let Err(err) = task.charge_work(1)
+                {
+                    return Err(err);
+                }
+                if self.node_matches_label(node, label_id)
+                    && visit_live(node, admit, &mut error, &mut stopped, on_node)
+                        == GraphScanControl::Stop
+                {
+                    return finish(error, stopped, Ok(GraphScanControl::Stop));
+                }
+            }
+            return finish(error, stopped, Ok(GraphScanControl::Continue));
+        };
+        let mut delta = self.nodes.iter().peekable();
+        let mut graph_control = GraphScanControl::Continue;
+        let scan_result = reader
+            .scan_node_inputs_control(|base| {
+                if let Some(task) = work_task
+                    && let Err(err) = task.charge_work(1)
+                {
+                    error = Some(err);
+                    return Err(CanonicalSegmentError::Source(
+                        "graph read admission refused".into(),
+                    ));
+                }
+                while delta.peek().is_some_and(|(id, _)| **id <= base.id()) {
+                    let (id, node) = delta.next().expect("peeked delta node exists");
+                    if let Some(task) = work_task
+                        && let Err(err) = task.charge_work(1)
+                    {
+                        error = Some(err);
+                        return Err(CanonicalSegmentError::Source(
+                            "graph read admission refused".into(),
+                        ));
+                    }
+                    if !self.node_tombstones.contains(id)
+                        && self.node_matches_label(node, label_id)
+                        && visit_live(node, admit, &mut error, &mut stopped, on_node)
+                            == GraphScanControl::Stop
+                    {
+                        graph_control = GraphScanControl::Stop;
+                        return Ok(CanonicalScanControl::Stop);
+                    }
+                }
+                if self.node_tombstones.contains(&base.id()) || self.nodes.contains_key(&base.id())
+                {
+                    return Ok(CanonicalScanControl::Continue);
+                }
+                if let Some(label) = label_id
+                    && !base.has_label(label)?
+                {
+                    return Ok(CanonicalScanControl::Continue);
+                }
+                let (node, permit) = base.decode_selection(Some(properties), |bytes| {
+                    reserve(admit, &mut error, &mut stopped, bytes)
+                })?;
+                if label_id.is_none_or(|label| node.labels.contains(&label)) {
+                    let control = match on_node(PermitNodeCandidate::Decoded(node), permit) {
+                        Ok(control) => control,
+                        Err(err) => {
+                            error = Some(err);
+                            GraphScanControl::Stop
+                        }
+                    };
+                    if control == GraphScanControl::Stop {
+                        graph_control = GraphScanControl::Stop;
+                        return Ok(CanonicalScanControl::Stop);
+                    }
+                }
+                Ok(CanonicalScanControl::Continue)
+            })
+            .map_err(canonical_segment_error);
+        match scan_result {
+            Ok((_, CanonicalScanControl::Stop)) => {
+                return finish(error, stopped, Ok(graph_control))
+            }
+            Ok((_, CanonicalScanControl::Continue)) => {}
+            Err(err) => return finish(error, stopped, Err(err)),
+        }
+        for (id, node) in delta {
+            if let Some(task) = work_task
+                && let Err(err) = task.charge_work(1)
+            {
+                return Err(err);
+            }
+            if !self.node_tombstones.contains(id)
+                && self.node_matches_label(node, label_id)
+                && visit_live(node, admit, &mut error, &mut stopped, on_node)
+                    == GraphScanControl::Stop
+            {
+                return finish(error, stopped, Ok(GraphScanControl::Stop));
+            }
+        }
+        finish(error, stopped, Ok(GraphScanControl::Continue))
     }
 
     pub fn visit_projected_nodes_admitted(
@@ -640,5 +840,336 @@ mod work_tests {
                 ));
             }
         }
+    }
+
+    #[test]
+    fn visit_projected_nodes_with_permit_matches_allocation_stop_and_errors() {
+        let mut store = GraphStore::default();
+        let mut catalog = Catalog::default();
+        for i in 0..3 {
+            store
+                .create_node(
+                    &mut catalog,
+                    "Person",
+                    BTreeMap::from([
+                        ("pid".into(), Value::Int(i)),
+                        ("name".into(), Value::String(format!("p{i}"))),
+                    ]),
+                )
+                .unwrap();
+        }
+        let label = catalog.label_id("Person").unwrap();
+        let required = BTreeSet::from(["pid".to_string()]);
+
+        // Parity with visit_projected_nodes_with_allocation.
+        let mut expected = Vec::new();
+        let mut alloc = |bytes| {
+            Ok(Some(
+                Box::new(UnaccountedReadAllocation(bytes)) as Box<dyn GraphReadAllocation>
+            ))
+        };
+        let mut allocator = ControlledGraphReadAllocator::new(&mut alloc, None);
+        store
+            .visit_projected_nodes_with_allocation(
+                Some(label),
+                &required,
+                &mut allocator,
+                &mut |input| {
+                    let (node, _alloc) = input.into_parts();
+                    expected.push(node);
+                    Ok(GraphScanControl::Continue)
+                },
+            )
+            .unwrap();
+        let mut actual = Vec::new();
+        let mut permit_admit = |bytes| Ok(Some(UnaccountedReadAllocation(bytes)));
+        let control = store
+            .visit_projected_nodes_with_permit(
+                Some(label),
+                &required,
+                None,
+                &mut permit_admit,
+                &mut |node, _permit| {
+                    actual.push(node);
+                    Ok(GraphScanControl::Continue)
+                },
+            )
+            .unwrap();
+        assert_eq!(control, GraphScanControl::Continue);
+        assert_eq!(actual, expected);
+        assert_eq!(actual.len(), 3);
+
+        // Returning Ok(None) stops cleanly before invoking the consumer.
+        let mut called = 0usize;
+        let mut stop_admit = |_| Ok::<Option<UnaccountedReadAllocation>, HawDBError>(None);
+        let control = store
+            .visit_projected_nodes_with_permit(
+                Some(label),
+                &required,
+                None,
+                &mut stop_admit,
+                &mut |_, _| {
+                    called += 1;
+                    Ok(GraphScanControl::Continue)
+                },
+            )
+            .unwrap();
+        assert_eq!(control, GraphScanControl::Stop);
+        assert_eq!(called, 0);
+
+        // Insufficient permit bytes fail with Execution error.
+        let mut tiny_admit = |_| Ok(Some(UnaccountedReadAllocation(0)));
+        let err = store
+            .visit_projected_nodes_with_permit(
+                Some(label),
+                &required,
+                None,
+                &mut tiny_admit,
+                &mut |_, _| Ok(GraphScanControl::Continue),
+            )
+            .unwrap_err();
+        assert!(matches!(err, HawDBError::Execution(_)));
+
+        // Caller error is preserved verbatim.
+        let mut refuse =
+            |_| Err::<Option<UnaccountedReadAllocation>, _>(HawDBError::Execution("denied".into()));
+        let err = store
+            .visit_projected_nodes_with_permit(
+                Some(label),
+                &required,
+                None,
+                &mut refuse,
+                &mut |_, _| Ok(GraphScanControl::Continue),
+            )
+            .unwrap_err();
+        assert!(matches!(err, HawDBError::Execution(msg) if msg == "denied"));
+
+        // Work limit is enforced without requesting payload admission.
+        let task = hawdb_core::RuntimeTaskContext::default().with_work_limit(1);
+        let mut admit_calls = 0usize;
+        let mut count_admit = |bytes| {
+            admit_calls += 1;
+            Ok(Some(UnaccountedReadAllocation(bytes)))
+        };
+        let err = store
+            .visit_projected_nodes_with_permit(
+                Some(label),
+                &required,
+                Some(&task),
+                &mut count_admit,
+                &mut |_, _| Ok(GraphScanControl::Continue),
+            )
+            .unwrap_err();
+        assert!(matches!(
+            err,
+            HawDBError::ResourceBudgetExceeded(ref e)
+                if e.resource == hawdb_core::ResourceBudgetKind::WorkUnits
+        ));
+        assert_eq!(admit_calls, 1);
+    }
+
+    #[test]
+    fn visit_projected_node_refs_with_permit_borrows_and_preserves_permit_lifecycle() {
+        use std::rc::Rc;
+
+        struct TrackedPermit {
+            bytes: usize,
+            live: Rc<Cell<usize>>,
+        }
+
+        impl GraphReadAllocation for TrackedPermit {
+            fn bytes(&self) -> usize {
+                self.bytes
+            }
+            fn grow(&mut self, bytes: usize) -> Result<()> {
+                self.bytes = self.bytes.saturating_add(bytes);
+                self.live.set(self.live.get().saturating_add(bytes));
+                Ok(())
+            }
+        }
+
+        impl Drop for TrackedPermit {
+            fn drop(&mut self) {
+                self.live.set(self.live.get().saturating_sub(self.bytes));
+            }
+        }
+
+        let mut store = GraphStore::default();
+        let mut catalog = Catalog::default();
+        for i in 0..3 {
+            store
+                .create_node(
+                    &mut catalog,
+                    "Person",
+                    BTreeMap::from([
+                        ("pid".into(), Value::Int(i)),
+                        ("name".into(), Value::String(format!("p{i}"))),
+                    ]),
+                )
+                .unwrap();
+        }
+        let label = catalog.label_id("Person").unwrap();
+        let required = BTreeSet::from(["pid".to_string()]);
+
+        let mut expected = Vec::new();
+        let mut owned_admit = |bytes| Ok(Some(UnaccountedReadAllocation(bytes)));
+        store
+            .visit_projected_nodes_with_permit(
+                Some(label),
+                &required,
+                None,
+                &mut owned_admit,
+                &mut |node, _permit| {
+                    expected.push(node);
+                    Ok(GraphScanControl::Continue)
+                },
+            )
+            .unwrap();
+
+        // Resident hits borrow labels/properties (superset), keep permit live
+        // inside consumer, drop it after return, and match owned projection.
+        let live = Rc::new(Cell::new(0usize));
+        let mut actual = Vec::new();
+        let mut tracked_admit = |bytes| {
+            live.set(live.get().saturating_add(bytes));
+            Ok(Some(TrackedPermit {
+                bytes,
+                live: Rc::clone(&live),
+            }))
+        };
+        let control = store
+            .visit_projected_node_refs_with_permit(
+                Some(label),
+                &required,
+                None,
+                &mut tracked_admit,
+                &mut |node, permit| {
+                    assert!(matches!(node, ProjectedNodeRef::Borrowed { .. }));
+                    assert!(node.properties().contains_key("pid"));
+                    assert!(node.properties().contains_key("name"));
+                    assert_eq!(live.get(), permit.bytes());
+                    assert!(permit.bytes() > 0);
+                    actual.push(node.into_projected(&required));
+                    Ok(GraphScanControl::Continue)
+                },
+            )
+            .unwrap();
+        assert_eq!(control, GraphScanControl::Continue);
+        assert_eq!(live.get(), 0);
+        assert_eq!(actual, expected);
+
+        // Early Stop drops the live permit after consumer returns.
+        let mut seen = 0usize;
+        let control = store
+            .visit_projected_node_refs_with_permit(
+                Some(label),
+                &required,
+                None,
+                &mut tracked_admit,
+                &mut |_node, permit| {
+                    seen += 1;
+                    assert_eq!(live.get(), permit.bytes());
+                    Ok(GraphScanControl::Stop)
+                },
+            )
+            .unwrap();
+        assert_eq!(control, GraphScanControl::Stop);
+        assert_eq!(seen, 1);
+        assert_eq!(live.get(), 0);
+
+        // Consumer error is preserved verbatim and releases the live permit.
+        let err = store
+            .visit_projected_node_refs_with_permit(
+                Some(label),
+                &required,
+                None,
+                &mut tracked_admit,
+                &mut |_node, permit| {
+                    assert_eq!(live.get(), permit.bytes());
+                    Err(HawDBError::Execution("consumer boom".into()))
+                },
+            )
+            .unwrap_err();
+        assert!(matches!(err, HawDBError::Execution(msg) if msg == "consumer boom"));
+        assert_eq!(live.get(), 0);
+
+        // Returning Ok(None) stops cleanly before invoking consumer.
+        let mut stop_calls = 0usize;
+        let mut stop_admit = |_| Ok::<Option<TrackedPermit>, HawDBError>(None);
+        let control = store
+            .visit_projected_node_refs_with_permit(
+                Some(label),
+                &required,
+                None,
+                &mut stop_admit,
+                &mut |_, _| {
+                    stop_calls += 1;
+                    Ok(GraphScanControl::Continue)
+                },
+            )
+            .unwrap();
+        assert_eq!(control, GraphScanControl::Stop);
+        assert_eq!(stop_calls, 0);
+
+        // Insufficient permit bytes fail with Execution error and drop permit.
+        let mut tiny_admit = |_| {
+            Ok(Some(TrackedPermit {
+                bytes: 0,
+                live: Rc::clone(&live),
+            }))
+        };
+        let err = store
+            .visit_projected_node_refs_with_permit(
+                Some(label),
+                &required,
+                None,
+                &mut tiny_admit,
+                &mut |_, _| Ok(GraphScanControl::Continue),
+            )
+            .unwrap_err();
+        assert!(matches!(err, HawDBError::Execution(_)));
+        assert_eq!(live.get(), 0);
+
+        // Caller admit error is preserved verbatim.
+        let mut refuse =
+            |_| Err::<Option<TrackedPermit>, _>(HawDBError::Execution("denied".into()));
+        let err = store
+            .visit_projected_node_refs_with_permit(
+                Some(label),
+                &required,
+                None,
+                &mut refuse,
+                &mut |_, _| Ok(GraphScanControl::Continue),
+            )
+            .unwrap_err();
+        assert!(matches!(err, HawDBError::Execution(msg) if msg == "denied"));
+
+        // Work limit is enforced without extra payload admission.
+        let task = hawdb_core::RuntimeTaskContext::default().with_work_limit(1);
+        let mut admit_calls = 0usize;
+        let mut count_admit = |bytes| {
+            admit_calls += 1;
+            live.set(live.get().saturating_add(bytes));
+            Ok(Some(TrackedPermit {
+                bytes,
+                live: Rc::clone(&live),
+            }))
+        };
+        let err = store
+            .visit_projected_node_refs_with_permit(
+                Some(label),
+                &required,
+                Some(&task),
+                &mut count_admit,
+                &mut |_, _| Ok(GraphScanControl::Continue),
+            )
+            .unwrap_err();
+        assert!(matches!(
+            err,
+            HawDBError::ResourceBudgetExceeded(ref e)
+                if e.resource == hawdb_core::ResourceBudgetKind::WorkUnits
+        ));
+        assert_eq!(admit_calls, 1);
+        assert_eq!(live.get(), 0);
     }
 }

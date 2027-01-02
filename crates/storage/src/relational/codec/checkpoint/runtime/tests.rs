@@ -126,7 +126,7 @@ fn fixture() -> RelationalState {
             })
             .collect();
         state.segments.insert(
-            schema.name.clone(),
+            Arc::from(schema.name.as_str()),
             Arc::new(RelationalTableSegment {
                 last_row_id: 0,
                 rows: RelationalRowPages::from_map(rows),
@@ -146,9 +146,7 @@ fn fixture() -> RelationalState {
 
 fn postings(index: &RelationalIndexPages) -> BTreeMap<RelationalKey, Vec<RelationalKey>> {
     index
-        .pages
-        .iter()
-        .flat_map(|page| page.iter())
+        .iter_entries()
         .map(|(key, values)| (key.clone(), values.iter().cloned().collect()))
         .collect()
 }
@@ -159,8 +157,8 @@ fn assert_complete(expected: &RelationalState, actual: &RelationalState) {
         actual.materialized_index_postings_resident,
         expected.materialized_index_postings_resident
     );
-    for (name, expected) in &expected.segments {
-        let actual = &actual.segments[name];
+    for (name, expected) in expected.segments.iter() {
+        let actual = &actual.segments[name.as_ref()];
         assert_eq!(actual.rows.len(), 1025);
         assert!(
             actual.rows.iter().eq(expected.rows.iter()),

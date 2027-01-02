@@ -49,6 +49,9 @@ Not fenced (nothing published, a plain retry is safe):
 (`CheckpointPersisted`, `WalPrepared`),
 `checkpoint_preparation_permission_refusal_keeps_handle_writable`
 (`StoragePermissionDenied` while preparing),
+`checkpoint_preparation_storage_full_does_not_poison_live_handle`
+(`StorageFull` during explicit or background checkpoint preparation downgrades
+to `RetryAfterSpaceAvailable` without poisoning or fencing the live handle),
 `backup_destination_failure_keeps_source_writable_and_retry_succeeds`,
 `alias_rename_refused_before_rename_keeps_previous_alias_and_retries` (no
 candidate left, previous alias and binding kept, retry binds the new object),

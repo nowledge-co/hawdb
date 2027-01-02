@@ -326,44 +326,55 @@ fn publish_checkpoint_closure_inner(
     let mut published = Vec::with_capacity(inputs.len());
     let mut total_bytes = 0_u64;
 
-    for input in inputs {
-        if !matches!(
-            input.reference.kind,
-            ObjectKind::Checkpoint | ObjectKind::CheckpointArtifact
-        ) {
-            return Err(CheckpointClosureError::InvalidKind(input.reference.kind));
+    store.begin_publication_batch();
+    let result = (|| -> Result<(), CheckpointClosureError> {
+        for input in inputs {
+            if !matches!(
+                input.reference.kind,
+                ObjectKind::Checkpoint | ObjectKind::CheckpointArtifact
+            ) {
+                return Err(CheckpointClosureError::InvalidKind(input.reference.kind));
+            }
+            if !paths.insert(input.path.clone()) {
+                return Err(CheckpointClosureError::DuplicatePath(input.path.clone()));
+            }
+            // The store streams the source and re-derives its identity, so an
+            // artifact that no longer matches its planned reference is rejected
+            // without buffering it.
+            let unique = references.insert(input.reference);
+            if unique || sealed {
+                let result = if sealed {
+                    store.publish_sealed_file_with_work(input.reference, &input.path, work)
+                } else {
+                    store.publish_file_with_work(input.reference, &input.path, work)
+                };
+                result.map_err(|error| match error {
+                    ImmutableObjectError::Io {
+                        operation: "open immutable object source" | "read immutable object source",
+                        source,
+                    } => CheckpointClosureError::Io {
+                        path: input.path.clone(),
+                        source,
+                    },
+                    error => CheckpointClosureError::Publish(error),
+                })?;
+            }
+            if unique {
+                total_bytes = total_bytes.saturating_add(input.reference.byte_length);
+                published.push(input.reference);
+            } else if !retain_duplicate_bindings {
+                return Err(CheckpointClosureError::DuplicateReference(input.reference));
+            }
         }
-        if !paths.insert(input.path.clone()) {
-            return Err(CheckpointClosureError::DuplicatePath(input.path.clone()));
-        }
-        // The store streams the source and re-derives its identity, so an
-        // artifact that no longer matches its planned reference is rejected
-        // without buffering it.
-        let unique = references.insert(input.reference);
-        if unique || sealed {
-            let result = if sealed {
-                store.publish_sealed_file_with_work(input.reference, &input.path, work)
-            } else {
-                store.publish_file_with_work(input.reference, &input.path, work)
-            };
-            result.map_err(|error| match error {
-                ImmutableObjectError::Io {
-                    operation: "open immutable object source" | "read immutable object source",
-                    source,
-                } => CheckpointClosureError::Io {
-                    path: input.path.clone(),
-                    source,
-                },
-                error => CheckpointClosureError::Publish(error),
-            })?;
-        }
-        if unique {
-            total_bytes = total_bytes.saturating_add(input.reference.byte_length);
-            published.push(input.reference);
-        } else if !retain_duplicate_bindings {
-            return Err(CheckpointClosureError::DuplicateReference(input.reference));
-        }
+        Ok(())
+    })();
+    if let Err(error) = result {
+        store.abort_publication_batch();
+        return Err(error);
     }
+    store
+        .finish_publication_batch()
+        .map_err(CheckpointClosureError::Publish)?;
     published.sort_unstable();
     Ok(PublishedCheckpointClosure {
         references: published,

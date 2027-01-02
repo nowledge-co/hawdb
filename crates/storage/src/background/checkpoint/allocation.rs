@@ -89,6 +89,50 @@ impl CheckpointAllocationOwner {
         self.head.is_none()
     }
 
+    /// Wraps a single already-admitted runtime memory permit so it stays alive
+    /// through clones and COW snapshots and releases when the last owner drops.
+    pub(crate) fn from_permit(permit: Box<dyn RuntimeMemoryPermit>) -> Self {
+        Self {
+            head: Some(Arc::new(Allocation {
+                buffer: Mutex::new(Some(permit)),
+                address: AtomicUsize::new(0),
+                next: None,
+                metadata: Mutex::new(None),
+            })),
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn stats(&self) -> (usize, usize, u64, u64) {
+        let mut nodes = 0usize;
+        let mut with_buffer = 0usize;
+        let mut buffer_bytes = 0u64;
+        let mut metadata_bytes = 0u64;
+        let mut current = self.head.as_deref();
+        while let Some(node) = current {
+            nodes += 1;
+            if let Some(permit) = node
+                .buffer
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .as_ref()
+            {
+                with_buffer += 1;
+                buffer_bytes = buffer_bytes.saturating_add(permit.bytes());
+            }
+            if let Some(permit) = node
+                .metadata
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .as_ref()
+            {
+                metadata_bytes = metadata_bytes.saturating_add(permit.bytes());
+            }
+            current = node.next.as_deref();
+        }
+        (nodes, with_buffer, buffer_bytes, metadata_bytes)
+    }
+
     /// Releases the governor charge of every allocation this inventory
     /// reaches and empties it, keeping the allocations themselves (#2124).
     ///

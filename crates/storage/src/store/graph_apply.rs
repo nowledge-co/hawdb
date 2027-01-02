@@ -89,18 +89,14 @@ impl GraphStore {
             self.mark_columnar_node_dirty(&old_node.labels);
             self.remove_node_from_basic_statistics(&old_node);
         }
-        self.nodes.insert(
+        let node = NodeRecord {
             id,
-            NodeRecord {
-                id,
-                labels,
-                properties,
-            },
-        );
-        if let Some(node) = self.nodes.get(&id).cloned() {
-            self.add_node_to_basic_statistics(&node);
-            self.add_node_to_resident_indexes(catalog, &node);
-        }
+            labels,
+            properties,
+        };
+        self.add_node_to_basic_statistics(&node);
+        self.add_node_to_resident_indexes(catalog, &node);
+        self.nodes.insert(id, node);
     }
 
     /// Adds a node that became resident to every resident node property
@@ -108,15 +104,25 @@ impl GraphStore {
     /// materialization of a canonical node share it, so a resident index
     /// always covers every resident node (#2019, #2040).
     fn add_node_to_resident_indexes(&mut self, catalog: &Catalog, node: &NodeRecord) {
-        for label_id in &node.labels {
-            for (property, value) in &node.properties {
-                if !catalog.has_scalar_property_index(*label_id, property) {
-                    continue;
-                }
-                self.property_index
-                    .entry_or_default((*label_id, property.clone(), value.clone()))
-                    .insert(node.id);
+        // Iterate declared scalar indexes directly instead of probing
+        // `catalog.has_scalar_property_index` per property, which allocates a
+        // `String` twice per property even when no index exists (#2161).
+        for index in catalog.property_indexes() {
+            if !matches!(index.kind, IndexKind::Equality | IndexKind::Range)
+                || !node.labels.contains(&index.label_id)
+            {
+                continue;
             }
+            let Some(value) = node.properties.get(&index.property) else {
+                continue;
+            };
+            self.property_index
+                .entry_or_default((
+                    index.label_id,
+                    self.property_name_interner.intern(&index.property),
+                    value.clone(),
+                ))
+                .insert(node.id);
         }
         self.add_node_to_composite_property_indexes(catalog, node);
         self.add_node_to_full_text_property_indexes(catalog, node);
@@ -143,6 +149,30 @@ impl GraphStore {
                     && let Some(id) = catalog.property_descriptor_id(table_id, &property)
                 {
                     catalog.set_property_state(id, state);
+                }
+            }
+            WalOp::AdvancePropertyBackfillCursor {
+                table_kind,
+                table,
+                property,
+                last_record_id,
+            } => {
+                if let Some(table_id) = catalog.table_id(table_kind, &table)
+                    && let Some(id) = catalog.property_descriptor_id(table_id, &property)
+                {
+                    catalog.set_property_backfill_cursor(id, Some(last_record_id));
+                }
+            }
+            WalOp::SetPropertyDefault {
+                table_kind,
+                table,
+                property,
+                default,
+            } => {
+                if let Some(table_id) = catalog.table_id(table_kind, &table)
+                    && let Some(id) = catalog.property_descriptor_id(table_id, &property)
+                {
+                    catalog.set_property_default(id, Some(*default));
                 }
             }
             WalOp::GcPropertyDescriptor {
@@ -184,20 +214,16 @@ impl GraphStore {
             self.remove_relationship_from_property_index(&old_relationship);
             self.remove_relationship_from_adjacency(&old_relationship);
         }
-        self.relationships.insert(
+        let relationship = RelRecord {
             id,
-            RelRecord {
-                id,
-                source,
-                target,
-                rel_type,
-                properties,
-            },
-        );
-        if let Some(relationship) = self.relationships.get(&id).cloned() {
-            self.add_relationship_to_basic_statistics(&relationship);
-            self.add_relationship_to_property_index(&relationship);
-        }
+            source,
+            target,
+            rel_type,
+            properties,
+        };
+        self.add_relationship_to_basic_statistics(&relationship);
+        self.add_relationship_to_property_index(&relationship);
+        self.relationships.insert(id, relationship);
         self.outgoing
             .entry_or_default((source, rel_type))
             .insert(OrderedAdjacencyEntry {
@@ -406,9 +432,12 @@ impl GraphStore {
         self.nodes.rebalance_key(&id);
         // Shadow dirty tracking: a property write dirties the primary table.
         self.mark_columnar_node_dirty(&labels);
+        let property_key = self.property_name_interner.get(&property);
         for label_id in labels {
-            if let Some(old_value) = &old_value {
-                let key = (label_id, property.clone(), old_value.clone());
+            if let Some(old_value) = &old_value
+                && let Some(property_key) = &property_key
+            {
+                let key = (label_id, Arc::clone(property_key), old_value.clone());
                 let empty = self.property_index.get_mut(&key).is_some_and(|mut ids| {
                     ids.remove(&id);
                     ids.is_empty()
@@ -418,8 +447,11 @@ impl GraphStore {
                 }
             }
             if catalog.has_scalar_property_index(label_id, &property) {
+                let key = property_key
+                    .as_ref()
+                    .map_or_else(|| self.property_name_interner.intern(&property), Arc::clone);
                 self.property_index
-                    .entry_or_default((label_id, property.clone(), value.clone()))
+                    .entry_or_default((label_id, key, value.clone()))
                     .insert(id);
             }
         }
@@ -436,15 +468,14 @@ impl GraphStore {
             return;
         };
         let rel_type = relationship.rel_type;
-        let old_value = relationship
-            .properties
-            .insert(property.clone(), value.clone());
+        let property_key = self.property_name_interner.intern(&property);
+        let old_value = relationship.properties.insert(property, value.clone());
         drop(relationship);
         self.relationships.rebalance_key(&id);
         // Shadow dirty tracking: a property write dirties the type's table.
         self.mark_columnar_relationship_dirty(rel_type);
         if let Some(old_value) = old_value {
-            let key = (rel_type, property.clone(), old_value);
+            let key = (rel_type, Arc::clone(&property_key), old_value);
             let empty = self
                 .relationship_property_index
                 .get_mut(&key)
@@ -457,7 +488,7 @@ impl GraphStore {
             }
         }
         self.relationship_property_index
-            .entry_or_default((rel_type, property, value))
+            .entry_or_default((rel_type, property_key, value))
             .insert(id);
     }
 
@@ -508,7 +539,10 @@ impl GraphStore {
         self.remove_node_from_full_text_property_indexes(catalog, &node);
         for label_id in node.labels {
             for (property, value) in &node.properties {
-                let key = (label_id, property.clone(), value.clone());
+                let Some(property_key) = self.property_name_interner.get(property) else {
+                    continue;
+                };
+                let key = (label_id, property_key, value.clone());
                 let empty = self.property_index.get_mut(&key).is_some_and(|mut ids| {
                     ids.remove(&id);
                     ids.is_empty()
@@ -605,10 +639,9 @@ impl GraphStore {
             // view could not follow this commit (#2029).
             self.relational_row_pages.read_only_replay_view = None;
             if batch.transaction.changes_schema() {
-                return Err(HawDBError::Storage(
-                    "read-only sparse relational recovery rejects schema-changing WAL until a new canonical checkpoint is published"
-                        .to_string(),
-                ));
+                return Err(HawDBError::ReadOnly {
+                    operation: "replaying schema-changing relational WAL on a read-only out-of-core handle (needs a writable open or checkpoint to publish a new canonical generation)",
+                });
             }
             if batch.replay_access.is_none() {
                 return Err(HawDBError::Storage(
@@ -705,6 +738,30 @@ impl GraphStore {
                     && let Some(id) = catalog.property_descriptor_id(table_id, &property)
                 {
                     catalog.set_property_state(id, state);
+                }
+            }
+            WalOp::AdvancePropertyBackfillCursor {
+                table_kind,
+                table,
+                property,
+                last_record_id,
+            } => {
+                if let Some(table_id) = catalog.table_id(table_kind, &table)
+                    && let Some(id) = catalog.property_descriptor_id(table_id, &property)
+                {
+                    catalog.set_property_backfill_cursor(id, Some(last_record_id));
+                }
+            }
+            WalOp::SetPropertyDefault {
+                table_kind,
+                table,
+                property,
+                default,
+            } => {
+                if let Some(table_id) = catalog.table_id(table_kind, &table)
+                    && let Some(id) = catalog.property_descriptor_id(table_id, &property)
+                {
+                    catalog.set_property_default(id, Some(*default));
                 }
             }
             WalOp::GcPropertyDescriptor {

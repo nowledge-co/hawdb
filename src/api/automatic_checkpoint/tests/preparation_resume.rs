@@ -230,3 +230,66 @@ fn stopping_owner_releases_parked_preparation_while_control_observers_survive() 
     let recovered = GraphStore::open(&fixture.0, &mut catalog).unwrap();
     assert_eq!(recovered.node_count_for_label(None), 32);
 }
+
+#[cfg(feature = "test-support")]
+#[test]
+fn staged_checkpoint_resumes_below_the_fresh_start_estimate() {
+    let fixture = Fixture::new();
+    let mut catalog = Catalog::default();
+    let mut store = GraphStore::open(&fixture.0, &mut catalog).unwrap();
+    for id in 0..32 {
+        add(&mut store, &mut catalog, id, "Source");
+    }
+    let estimate = store
+        .storage_pressure_snapshot(None)
+        .estimated_checkpoint_temporary_bytes;
+    store.set_checkpoint_available_space_for_test(estimate);
+    let resources = governor(32 * 1024 * 1024);
+    let scheduler = LocalQosScheduler::new(hawdb_qos::LocalQosPolicy {
+        max_background_operations: Some(1),
+        max_total_background_operations: Some(1),
+        ..Default::default()
+    });
+    let mut source = parked_source(&fixture, &store, &catalog, &resources, &scheduler);
+    let path = fixture.0.join("checkpoint.1.hawdb");
+    let staged = std::fs::metadata(&path).unwrap().len();
+    assert!(staged > 0 && staged < estimate);
+    let available = estimate - staged;
+    let task = RuntimeTaskContext::default();
+    let mut fresh = Source::capture(&store, &catalog);
+    fresh
+        .store
+        .set_checkpoint_available_space_for_test(available);
+    let mut report = PreparationReport::default();
+    assert!(matches!(
+        prepare(&mut fresh, &scheduler, &resources, &task, &mut report),
+        Err(HawDBError::DiskCapacity(error)) if error.operation == "checkpoint_temporary_space_admission"
+    ));
+    assert!(report.operation_failed);
+    assert!(fresh.preparing.is_none());
+    assert_eq!(report.planning_scans, 0);
+    drop(fresh);
+
+    source
+        .store
+        .set_checkpoint_available_space_for_test(available);
+    let (mut candidate, admission) =
+        prepare(&mut source, &scheduler, &resources, &task, &mut report)
+            .unwrap()
+            .unwrap();
+    assert!(!report.operation_failed);
+    assert!(!report.discard_cleanup_pending);
+    assert_eq!(report.planning_scans, 0);
+    assert_eq!(report.planning_cache_hits, 1);
+    assert_eq!(std::fs::metadata(path).unwrap().len(), staged);
+    catalog = store
+        .publish_checkpoint_candidate(&mut candidate, None, &Default::default())
+        .unwrap();
+    drop(candidate);
+    drop(admission);
+    drop(source);
+    drop(store);
+    let reopened = GraphStore::open(&fixture.0, &mut catalog).unwrap();
+    assert_eq!(reopened.storage_recovery_report().wal_generation, Some(1));
+    assert_eq!(reopened.node_count_for_label(None), 32);
+}

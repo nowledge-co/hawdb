@@ -42,14 +42,7 @@ impl<'a> DescriptorEncoding<'a> {
     ) -> Result<Self> {
         task.map_or(Ok(()), checkpoint)?;
         let mut length = EncodedLength::default();
-        write_body(
-            &mut CheckedSink {
-                sink: &mut length,
-                task,
-            },
-            descriptor,
-        )
-        .map_err(|_| {
+        write_body(&mut CheckedSink::new(&mut length, task), descriptor).map_err(|_| {
             task.and_then(|task| checkpoint(task).err())
                 .unwrap_or_else(size_overflow)
         })?;
@@ -72,10 +65,20 @@ impl<'a> DescriptorEncoding<'a> {
             .checked_add(encoding.footer_len)
             .ok_or_else(size_overflow)?;
         if encoding.bytes as u64 > max_bytes {
-            return Err(HawDBError::Storage(format!(
-                "search generation descriptor requires {} bytes, exceeding {max_bytes}",
-                encoding.bytes,
-            )));
+            return Err(crate::build_control::ConfiguredBudgetRefusal {
+                resource: hawdb_core::ResourceBudgetKind::MemoryBytes,
+                scope: hawdb_core::ResourceBudgetScope::Operator,
+                owner: "search generation descriptor",
+                requested: encoding.bytes as u64,
+                used: 0,
+                budget: max_bytes,
+                budget_option: hawdb_core::ResourceBudgetOption::MaxDescriptorBytes,
+                message: format!(
+                    "search generation descriptor requires {} bytes, exceeding {max_bytes}",
+                    encoding.bytes,
+                ),
+            }
+            .into_error());
         }
         Ok(encoding)
     }
@@ -91,12 +94,8 @@ impl<'a> DescriptorEncoding<'a> {
 
     fn write_body_to(&self, writer: &mut impl io::Write) -> io::Result<()> {
         let mut output = CheckedWriter::new(writer, self.task);
-        IoSink {
-            writer: &mut output,
-            error: None,
-            remaining: self.body_bytes,
-        }
-        .write_checked(|sink| write_body(sink, self.descriptor))
+        IoSink::new(&mut output, self.body_bytes)
+            .write_checked(|sink| write_body(sink, self.descriptor))
     }
 }
 
@@ -120,7 +119,9 @@ impl io::Write for DigestWriter {
 }
 
 fn write_body(sink: &mut impl DocumentSink, descriptor: &SearchSegmentDescriptor) -> fmt::Result {
-    sink.write_str(if descriptor.omits_value_summaries() {
+    sink.write_str(if descriptor.has_typed_synopses() {
+        "HAWDB_SEARCH_SEGMENTS_V5\n"
+    } else if descriptor.omits_value_summaries() {
         "HAWDB_SEARCH_SEGMENTS_V4\n"
     } else {
         "HAWDB_SEARCH_SEGMENTS_V3\n"
@@ -144,21 +145,10 @@ pub(crate) fn write_segment_to(
 ) -> Result<u64> {
     checkpoint(task)?;
     let mut length = EncodedLength::default();
-    write_segment(
-        &mut CheckedSink {
-            sink: &mut length,
-            task: Some(task),
-        },
-        segment,
-    )
-    .map_err(|_| checkpoint(task).err().unwrap_or_else(size_overflow))?;
+    write_segment(&mut CheckedSink::new(&mut length, Some(task)), segment)
+        .map_err(|_| checkpoint(task).err().unwrap_or_else(size_overflow))?;
     let mut output = CheckedWriter::new(writer, Some(task));
-    IoSink {
-        writer: &mut output,
-        error: None,
-        remaining: length.0,
-    }
-    .write_checked(|sink| write_segment(sink, segment))?;
+    IoSink::new(&mut output, length.0).write_checked(|sink| write_segment(sink, segment))?;
     Ok(length.0 as u64)
 }
 
@@ -211,6 +201,30 @@ fn write_segment(
             sink.write_char('\t')?;
         }
         sink.write_char('\n')?;
+    }
+    if segment.has_typed_synopsis {
+        for (field, syn) in &segment.typed_synopsis {
+            for (kind, range) in [("I", syn.int64), ("T", syn.timestamp_millis)] {
+                let Some(range) = range else {
+                    continue;
+                };
+                sink.write_str("typed\t")?;
+                sink.write_hex(field)?;
+                write!(
+                    sink,
+                    "\t{kind}\t{}\t{}\t{}\t{}\t",
+                    syn.non_null_count,
+                    u8::from(syn.has_null),
+                    u8::from(range.has_malformed),
+                    range.valid_count,
+                )?;
+                if range.valid_count > 0 {
+                    writeln!(sink, "{}\t{}", range.min_val, range.max_val)?;
+                } else {
+                    sink.write_str("\t\n")?;
+                }
+            }
+        }
     }
     Ok(())
 }

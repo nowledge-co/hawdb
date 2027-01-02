@@ -371,6 +371,7 @@ fn public_expression_at(expression: &ProjectionExpression, depth: usize) -> bool
         ProjectionExpression::ListComprehension(comprehension) => {
             public_name(&comprehension.variable)
         }
+        ProjectionExpression::ListQuantifier(quantifier) => public_name(&quantifier.variable),
         ProjectionExpression::Reduce(reduce) => {
             public_name(&reduce.accumulator) && public_name(&reduce.variable)
         }

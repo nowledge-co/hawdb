@@ -30,6 +30,7 @@ pub(super) trait Decoder {
     fn string(&self, bytes: &[u8]) -> Result<String, CanonicalSegmentError>;
     fn key(&self, key: &str) -> Result<String, CanonicalSegmentError>;
     fn bytes(&self, bytes: &[u8]) -> Result<Vec<u8>, CanonicalSegmentError>;
+    fn reserve_bytes(&self, len: usize) -> Result<Vec<u8>, CanonicalSegmentError>;
     fn list(&self, count: usize) -> Result<Vec<Value>, CanonicalSegmentError>;
     fn insert_label(
         &self,
@@ -59,14 +60,14 @@ pub(super) fn node<D: Decoder>(
 ) -> Result<NodeRecord, CanonicalSegmentError> {
     let mut cursor = SliceCursor::new(payload);
     let unit = decoder.start_unit()?;
-    let count = cursor.read_u32()? as usize;
-    decoder.validate_count(&cursor, count, 4)?;
+    let count = cursor.read_varint_u32()? as usize;
+    decoder.validate_count(&cursor, count, 1)?;
     decoder.finish_unit(unit)?;
     let mut labels = BTreeSet::new();
     let mut admitted = 0;
     for _ in 0..count {
         let unit = decoder.start_unit()?;
-        let label = LabelId(cursor.read_u32()?);
+        let label = LabelId(cursor.read_varint_u32()?);
         decoder.insert_label(&mut labels, label, &mut admitted)?;
         decoder.finish_unit(unit)?;
     }
@@ -92,9 +93,9 @@ pub(super) fn relationship<D: Decoder>(
 ) -> Result<RelRecord, CanonicalSegmentError> {
     let mut cursor = SliceCursor::new(payload);
     let unit = decoder.start_unit()?;
-    let source = NodeId(cursor.read_u64()?);
-    let target = NodeId(cursor.read_u64()?);
-    let rel_type = RelTypeId(cursor.read_u32()?);
+    let source = NodeId(cursor.read_varint_u64()?);
+    let target = NodeId(cursor.read_varint_u64()?);
+    let rel_type = RelTypeId(cursor.read_varint_u32()?);
     decoder.finish_unit(unit)?;
     let properties = properties(&mut cursor, 1, 1, spills, keys, decoder)?;
     if !cursor.is_empty() {
@@ -116,7 +117,7 @@ fn string_field<D: Decoder>(
     decoder: &D,
 ) -> Result<String, CanonicalSegmentError> {
     let unit = decoder.start_unit()?;
-    let length = cursor.read_u32()? as usize;
+    let length = cursor.read_varint_u32()? as usize;
     let bytes = cursor.read_exact(length)?;
     decoder.finish_unit(unit)?;
     decoder.string(bytes)
@@ -132,15 +133,15 @@ pub(super) fn properties<D: Decoder>(
 ) -> Result<BTreeMap<String, Value>, CanonicalSegmentError> {
     let unit = decoder.start_unit()?;
     ensure_depth(map_depth)?;
-    let count = cursor.read_u32()? as usize;
-    decoder.validate_count(cursor, count, 5)?;
+    let count = cursor.read_varint_u32()? as usize;
+    decoder.validate_count(cursor, count, 2)?;
     decoder.finish_unit(unit)?;
     let mut output = BTreeMap::new();
     let mut admitted = 0;
     for _ in 0..count {
         let key = if let Some(keys) = keys {
             let unit = decoder.start_unit()?;
-            let key_id = cursor.read_u32()?;
+            let key_id = cursor.read_varint_u32()?;
             let key = keys.get(key_id as usize).ok_or_else(|| {
                 CanonicalSegmentError::Corrupt(format!(
                     "canonical record references unknown property key id {key_id}"
@@ -184,15 +185,16 @@ pub(super) fn value<D: Decoder>(
                 )))
             }
         },
-        2 => Value::Int(cursor.read_i64()?),
+        2 => Value::Int(cursor.read_zigzag_i64()?),
         super::DECIMAL_VALUE_TAG => Value::Decimal(super::read_decimal_value(cursor)?),
+        super::DATETIME_NANO_VALUE_TAG => super::read_datetime_nano_value(cursor)?,
         3 => Value::Float(f64::from_bits(cursor.read_u64()?)),
         4 => {
             decoder.finish_unit(unit)?;
             return string_field(cursor, decoder).map(Value::String);
         }
         5 => {
-            let count = cursor.read_u32()? as usize;
+            let count = cursor.read_varint_u32()? as usize;
             decoder.validate_count(cursor, count, 1)?;
             let mut values = decoder.list(count)?;
             decoder.finish_unit(unit)?;
@@ -235,28 +237,28 @@ pub(super) fn value<D: Decoder>(
             });
         }
         8 => {
-            let length = cursor.read_u32()? as usize;
+            let length = cursor.read_varint_u32()? as usize;
             let bytes = cursor.read_exact(length)?;
             decoder.finish_unit(unit)?;
             return decoder.bytes(bytes).map(Value::Binary);
         }
         10 => {
-            let length = cursor.read_u32()? as usize;
+            let length = cursor.read_varint_u32()? as usize;
             let bytes = cursor.read_exact(length)?;
             decoder.finish_unit(unit)?;
-            hawdb_core::VectorRef::from_encoded_with_work(
+            let validated = hawdb_core::VectorRef::from_encoded_with_work(
                 bytes,
                 || decoder.start_unit(),
                 |unit| decoder.finish_unit(unit),
                 |error| CanonicalSegmentError::Corrupt(error.to_string()),
             )?;
-            return hawdb_core::Vector::from_encoded_with_work(
-                decoder.bytes(bytes)?,
-                || decoder.start_unit(),
-                |unit| decoder.finish_unit(unit),
-                |error| CanonicalSegmentError::Corrupt(error.to_string()),
-            )
-            .map(Value::Vector);
+            return validated
+                .try_to_owned_with_work(
+                    |len| decoder.reserve_bytes(len),
+                    || decoder.start_unit(),
+                    |unit| decoder.finish_unit(unit),
+                )
+                .map(Value::Vector);
         }
         9 => Value::Uuid(hawdb_core::Uuid::from_bytes(
             cursor
@@ -309,6 +311,9 @@ impl Decoder for OrdinaryDecoder {
     }
     fn bytes(&self, bytes: &[u8]) -> Result<Vec<u8>, CanonicalSegmentError> {
         Ok(bytes.to_vec())
+    }
+    fn reserve_bytes(&self, len: usize) -> Result<Vec<u8>, CanonicalSegmentError> {
+        Ok(Vec::with_capacity(len))
     }
     fn list(&self, count: usize) -> Result<Vec<Value>, CanonicalSegmentError> {
         Ok(Vec::with_capacity(count.min(1024)))

@@ -36,18 +36,20 @@ fn graph_algorithm_fixture() -> (Catalog, ReadFixture) {
                 properties: BTreeMap::from([("id".to_string(), Value::Int(id as i64 + 1))]),
             })
             .collect(),
-        relationships: vec![hawdb_storage::RelRecord {
-            id: hawdb_storage::RelId(0),
+        relationships: vec![hawdb_storage_contracts::RelRecord {
+            id: hawdb_storage_contracts::RelId(0),
             source: NodeId(0),
             target: NodeId(1),
             rel_type,
             properties: BTreeMap::new(),
         }],
-        definition: Some(hawdb_storage::projection::ProjectedGraphDefinition {
-            node_labels: vec!["Memory".to_string()],
-            rel_types: vec!["MENTIONS".to_string()],
-            relationship_predicates: BTreeMap::new(),
-        }),
+        definition: Some(
+            hawdb_storage_contracts::projection::ProjectedGraphDefinition {
+                node_labels: vec!["Memory".to_string()],
+                rel_types: vec!["MENTIONS".to_string()],
+                relationship_predicates: BTreeMap::new(),
+            },
+        ),
         ..ReadFixture::default()
     };
     (catalog, store)

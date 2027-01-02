@@ -94,7 +94,7 @@ fn standalone_creation_waits_for_original_wave_before_native_effects() {
     let worker_root = root.clone();
     let worker = std::thread::spawn(move || {
         let mut memory = BuildMemory::new(&task).unwrap();
-        memory.host_admission = Some(permit);
+        memory.host_admission = Some(permit.into());
         let options = context_memory::Options::new(Default::default(), &memory, &task).unwrap();
         let result = SearchOutOfCoreGenerationWriter::create_with_memory(
             &worker_root,
@@ -211,20 +211,38 @@ fn unfinished_spool_drop_does_not_flush_without_admission_and_cleanup_retries() 
         .unwrap();
     drop(writer);
     assert_eq!(fs::metadata(&spool).unwrap().len(), len);
-    let pending = SearchOutOfCoreGenerationWriter::retry_staging_cleanup(&root, 0).unwrap();
-    assert_eq!(pending.pending_stages, 1);
-    assert_eq!(pending.blocked_stages, 0, "{pending:?}");
+    let legacy = SearchOutOfCoreGenerationWriter::retry_staging_cleanup(&root, 0).unwrap();
+    assert_eq!(legacy.blocked_stages, 1);
+    let pending = SearchOutOfCoreGenerationWriter::retry_staging_cleanup_detailed(
+        &root,
+        0,
+        &Default::default(),
+    )
+    .unwrap();
+    assert_eq!(pending.summary.pending_stages, 1);
+    assert_eq!(pending.summary.blocked_stages, 1, "{pending:?}");
     assert_eq!(pending.io_capacity_denials, 1);
     assert_eq!(pending.admission_refusals, 0);
-    assert!(pending.retained_memory_bytes > 0);
-    assert!(pending.reserved_disk_bytes > 0);
-    let refused = SearchOutOfCoreGenerationWriter::retry_staging_cleanup(&root, 1).unwrap();
-    assert_eq!(refused.pending_stages, 1);
+    assert!(pending.summary.retained_memory_bytes > 0);
+    assert!(pending.summary.reserved_disk_bytes > 0);
+    let refused = SearchOutOfCoreGenerationWriter::retry_staging_cleanup_detailed(
+        &root,
+        1,
+        &Default::default(),
+    )
+    .unwrap();
+    assert_eq!(refused.summary.pending_stages, 1);
     assert_eq!(refused.admission_refusals, 1);
     assert_eq!(refused.io_capacity_denials, 1);
-    assert_eq!(refused.blocked_stages, 0);
-    assert_eq!(refused.retained_memory_bytes, pending.retained_memory_bytes);
-    assert_eq!(refused.reserved_disk_bytes, pending.reserved_disk_bytes);
+    assert_eq!(refused.summary.blocked_stages, 1);
+    assert_eq!(
+        refused.summary.retained_memory_bytes,
+        pending.summary.retained_memory_bytes
+    );
+    assert_eq!(
+        refused.summary.reserved_disk_bytes,
+        pending.summary.reserved_disk_bytes
+    );
     assert_eq!(fs::metadata(&spool).unwrap().len(), len);
 
     // Stop an admitted retry while it waits for the same occupied wave. No
@@ -240,11 +258,7 @@ fn unfinished_spool_drop_does_not_flush_without_admission_and_cleanup_retries() 
         .with_io_wave_controller(Arc::new(ObservedIo { task, events }));
     let error = std::thread::scope(|scope| {
         let worker = scope.spawn(|| {
-            SearchOutOfCoreGenerationWriter::retry_staging_cleanup_with_context(
-                &root,
-                1,
-                &retry_task,
-            )
+            SearchOutOfCoreGenerationWriter::retry_staging_cleanup_detailed(&root, 1, &retry_task)
         });
         assert_eq!(
             receiver.recv_timeout(Duration::from_secs(20)).unwrap(),
@@ -259,27 +273,38 @@ fn unfinished_spool_drop_does_not_flush_without_admission_and_cleanup_retries() 
     );
     drop(retry_task);
     drop(retry);
-    let stopped = SearchOutOfCoreGenerationWriter::retry_staging_cleanup(&root, 0).unwrap();
+    let stopped = SearchOutOfCoreGenerationWriter::retry_staging_cleanup_detailed(
+        &root,
+        0,
+        &Default::default(),
+    )
+    .unwrap();
     assert_eq!(stopped.io_capacity_denials, 1);
-    assert_eq!(stopped.blocked_stages, 0);
-    assert_eq!(stopped.retained_memory_bytes, pending.retained_memory_bytes);
-    assert_eq!(stopped.reserved_disk_bytes, pending.reserved_disk_bytes);
+    assert_eq!(stopped.summary.blocked_stages, 1);
+    assert_eq!(
+        stopped.summary.retained_memory_bytes,
+        pending.summary.retained_memory_bytes
+    );
+    assert_eq!(
+        stopped.summary.reserved_disk_bytes,
+        pending.summary.reserved_disk_bytes
+    );
     assert_eq!(fs::metadata(&spool).unwrap().len(), len);
     drop(held);
     let retry = governor
         .try_admit(RuntimeWorkRequest::background_maintenance(64 << 20).with_io_wave_slots(1))
         .unwrap();
-    let report = SearchOutOfCoreGenerationWriter::retry_staging_cleanup_with_context(
+    let report = SearchOutOfCoreGenerationWriter::retry_staging_cleanup_detailed(
         &root,
         1,
         &retry.bind_task_context(Default::default()),
     )
     .unwrap();
-    assert_eq!(report.pending_stages, 0);
+    assert_eq!(report.summary.pending_stages, 0);
     assert_eq!(report.io_capacity_denials, 0);
     assert_eq!(report.admission_refusals, 0);
-    assert_eq!(report.retained_memory_bytes, 0);
-    assert_eq!(report.reserved_disk_bytes, 0);
+    assert_eq!(report.summary.retained_memory_bytes, 0);
+    assert_eq!(report.summary.reserved_disk_bytes, 0);
     assert!(!spool.exists());
     fs::remove_dir_all(root).unwrap();
 }
@@ -324,7 +349,7 @@ fn input_build_and_publish_wait_before_native_changes_and_cancel_cleanly() {
             Some(hawdb_core::time::Instant::now() + Duration::from_secs(20)),
         ));
         let mut memory = BuildMemory::new(&task).unwrap();
-        memory.host_admission = Some(permit.clone());
+        memory.host_admission = Some(permit.clone().into());
         let options = context_memory::Options::new(Default::default(), &memory, &task).unwrap();
         let mut writer = SearchOutOfCoreGenerationWriter::create_with_memory(
             &root,
@@ -436,7 +461,7 @@ fn streamed_input_yields_output_wave_to_a_governed_reader_at_depth_one() {
             Some(hawdb_core::time::Instant::now() + Duration::from_secs(20)),
         ));
         let mut memory = BuildMemory::new(&task).unwrap();
-        memory.host_admission = Some(permit.clone());
+        memory.host_admission = Some(permit.clone().into());
         let options = context_memory::Options::new(Default::default(), &memory, &task).unwrap();
         let mut writer = SearchOutOfCoreGenerationWriter::create_with_memory(
             &root,
@@ -505,7 +530,7 @@ fn post_create_refusal_cleans_the_stage_inside_the_original_wave() {
         let permit = Arc::new(governor.try_admit(request).unwrap());
         let task = permit.bind_task_context(Default::default());
         let mut memory = BuildMemory::new(&task).unwrap();
-        memory.host_admission = Some(permit);
+        memory.host_admission = Some(permit.into());
         let options = context_memory::Options::new(
             SearchOutOfCoreGenerationBuildOptions {
                 max_metadata_fields: NonZeroUsize::MIN,
@@ -601,7 +626,7 @@ fn manual_bulk_input_admission_profile() {
                 (RuntimeTaskContext::default(), None)
             };
             let mut memory = BuildMemory::new(&task).unwrap();
-            memory.host_admission = permit;
+            memory.host_admission = permit.map(Into::into);
             let options = context_memory::Options::new(Default::default(), &memory, &task).unwrap();
             let mut writer = SearchOutOfCoreGenerationWriter::create_with_memory(
                 &root,
@@ -645,6 +670,82 @@ fn manual_bulk_input_admission_profile() {
             fs::remove_dir_all(root).unwrap();
         }
     }
+}
+
+#[test]
+fn one_slot_io_scope_rejects_second_concurrent_borrow_even_with_higher_cpu_parallelism() {
+    let governor = governor();
+    let permit = Arc::new(
+        governor
+            .try_admit(RuntimeWorkRequest::background_maintenance(192 << 20).with_io_wave_slots(1))
+            .unwrap(),
+    );
+    let task = permit.bind_task_context(
+        RuntimeTaskContext::default().with_admitted_parallelism(NonZeroUsize::new(4).unwrap()),
+    );
+    let mut memory = BuildMemory::new(&task).unwrap();
+    memory.host_admission = Some(permit.clone().into());
+
+    // Holding one borrow under a one-slot storage reservation must keep any
+    // second try-acquire pending on both the main and cleanup controllers even
+    // when CPU admitted_parallelism is 4 (#3105 review P1).
+    let scope = super::super::io_phase::Scope::acquire(&task, &memory).unwrap();
+    let scoped_task = scope.task();
+    let cleanup_task = scope
+        .cleanup_task()
+        .expect("governed scope installs cleanup task")
+        .clone();
+
+    let first = match scoped_task.try_acquire_io_wave(NonZeroUsize::MIN).unwrap() {
+        hawdb_core::RuntimeIoWaveTryAcquire::Acquired(Some(permit)) => permit,
+        other => panic!("expected first one-slot borrow to succeed, got {other:?}"),
+    };
+    assert!(matches!(
+        scoped_task.try_acquire_io_wave(NonZeroUsize::MIN).unwrap(),
+        hawdb_core::RuntimeIoWaveTryAcquire::Pending
+    ));
+    assert!(matches!(
+        cleanup_task.try_acquire_io_wave(NonZeroUsize::MIN).unwrap(),
+        hawdb_core::RuntimeIoWaveTryAcquire::Pending
+    ));
+    drop(first);
+    let second = match scoped_task.try_acquire_io_wave(NonZeroUsize::MIN).unwrap() {
+        hawdb_core::RuntimeIoWaveTryAcquire::Acquired(Some(permit)) => permit,
+        other => panic!("expected borrow after release to succeed, got {other:?}"),
+    };
+    drop(second);
+    drop(cleanup_task);
+    drop(scoped_task);
+    drop(scope);
+
+    // Parallel CPU partition builds (admitted_parallelism = 4) must still
+    // complete cleanly under the strict one-slot storage I/O reservation.
+    let root = test_dir("one-slot-parallel-partitions");
+    let options = context_memory::Options::new(
+        SearchOutOfCoreGenerationBuildOptions {
+            max_content_documents: NonZeroUsize::new(4).unwrap(),
+            ..Default::default()
+        },
+        &memory,
+        &task,
+    )
+    .unwrap();
+    let mut writer = SearchOutOfCoreGenerationWriter::create_with_memory(
+        &root,
+        options,
+        task.clone(),
+        memory.clone(),
+    )
+    .unwrap();
+    for i in 0..16 {
+        writer.push(document(i)).unwrap();
+    }
+    let report = writer.finish().unwrap();
+    assert_eq!(report.document_count, 16);
+    assert_eq!(report.published_content_segments, 4);
+    assert_eq!(stage_directories(&root), 0);
+    assert_eq!(memory.ledger.snapshot().used_bytes, 0);
+    fs::remove_dir_all(root).unwrap();
 }
 
 mod mutation_phases;

@@ -82,6 +82,18 @@ impl crate::RetainedHeapBytes for ScoreFeature {
     }
 }
 
+/// Unit used when interpreting an integer property as a Unix epoch timestamp
+/// inside [`super::ScoringProgram`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default)]
+pub enum TimestampIntUnit {
+    #[default]
+    Millis,
+    Seconds,
+    Nanos,
+}
+
+crate::impl_retained_heap_for_copy!(TimestampIntUnit);
+
 /// Feature values the engine can supply for one candidate.
 pub trait ScoringFeatureSource {
     fn search_score(&self) -> Option<f64>;
@@ -89,6 +101,22 @@ pub trait ScoringFeatureSource {
     fn hop_distance(&self) -> Option<usize>;
     fn numeric_property(&self, property: &str) -> Option<f64>;
     fn timestamp_millis(&self, property: &str) -> Option<u64>;
+
+    /// Resolves a timestamp feature to signed UTC epoch milliseconds.
+    ///
+    /// `int_unit` is `Some(unit)` only when the caller explicitly configured an
+    /// integer unit override on [`super::ScoringProgram`]; `None` retains the
+    /// default nonnegative millisecond behavior for integer values while
+    /// permitting native temporal values.
+    fn timestamp_instant_millis(
+        &self,
+        property: &str,
+        int_unit: Option<TimestampIntUnit>,
+    ) -> Option<i64> {
+        let _ = int_unit;
+        self.timestamp_millis(property)
+            .and_then(|millis| i64::try_from(millis).ok())
+    }
 
     /// Borrowed, explicitly returned metadata for a host's cohort policy, such
     /// as an exact reason/tie key. It does not establish retrieval provenance.
@@ -326,23 +354,30 @@ impl ScoringSpec {
         combined_score
     }
 
-    fn term_value(
+    pub(super) fn raw_term_value(
         &self,
         feature: &ScoreFeature,
         source: &impl ScoringFeatureSource,
     ) -> Option<f64> {
         match feature {
-            ScoreFeature::SearchScore => source.search_score().filter(|v| v.is_finite()),
-            ScoreFeature::GraphSeedScore => source.graph_seed_score().filter(|v| v.is_finite()),
+            ScoreFeature::SearchScore => source.search_score(),
+            ScoreFeature::GraphSeedScore => source.graph_seed_score(),
             ScoreFeature::HopDistance => source
                 .hop_distance()
                 .map(|hops| u32::try_from(hops).map_or(f64::from(u32::MAX), f64::from)),
-            ScoreFeature::NodeProperty(property) => {
-                source.numeric_property(property).filter(|v| v.is_finite())
-            }
+            ScoreFeature::NodeProperty(property) => source.numeric_property(property),
             // Decay-only features carry no additive value.
             ScoreFeature::TimestampProperty(_) => None,
         }
+    }
+
+    pub(super) fn term_value(
+        &self,
+        feature: &ScoreFeature,
+        source: &impl ScoringFeatureSource,
+    ) -> Option<f64> {
+        self.raw_term_value(feature, source)
+            .filter(|v| v.is_finite())
     }
 
     fn decay_age(

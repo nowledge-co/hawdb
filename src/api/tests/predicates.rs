@@ -627,6 +627,83 @@ fn in_predicate_rejects_non_list_parameter() {
 }
 
 #[test]
+fn in_null_parameter_follows_three_valued_logic_and_reuses_plan_cache() {
+    let mut db = Database::new();
+    db.query("CREATE (:Memory {id: 'a', title: 'Alpha'})")
+        .unwrap();
+    db.query("CREATE (:Memory {id: 'b', title: 'Beta'})")
+        .unwrap();
+
+    let null_params = BTreeMap::from([("p".to_string(), Value::Null)]);
+    let list_a = BTreeMap::from([(
+        "p".to_string(),
+        Value::List(vec![Value::String("a".into())]),
+    )]);
+    let list_b = BTreeMap::from([(
+        "p".to_string(),
+        Value::List(vec![Value::String("b".into())]),
+    )]);
+
+    // Property, expression (label), pipeline, and node-id IN NULL all yield
+    // Unknown: filtered out under WHERE and NOT, kept under OR true.
+    for query in [
+        "MATCH (m:Memory) WHERE m.id IN $p RETURN m.id AS id",
+        "MATCH (m:Memory) WHERE NOT (m.id IN $p) RETURN m.id AS id",
+        "MATCH (m:Memory) WHERE label(m) IN $p RETURN m.id AS id",
+        "MATCH (m:Memory) WHERE NOT (label(m) IN $p) RETURN m.id AS id",
+        "MATCH (m:Memory) WITH m.id AS k WHERE k IN $p RETURN k AS id",
+        "MATCH (m:Memory) WITH m.id AS k WHERE NOT (k IN $p) RETURN k AS id",
+        "MATCH (m:Memory) WHERE id(m) IN $p RETURN m.id AS id",
+        "MATCH (m:Memory) WHERE NOT (id(m) IN $p) RETURN m.id AS id",
+    ] {
+        assert!(
+            db.query_with_params(query, &null_params)
+                .unwrap()
+                .rows
+                .is_empty(),
+            "{query}"
+        );
+    }
+
+    let kept = db
+        .query_with_params(
+            "MATCH (m:Memory) WHERE (m.id IN $p) OR true RETURN m.id AS id ORDER BY id",
+            &null_params,
+        )
+        .unwrap()
+        .rows;
+    assert_eq!(kept.len(), 2);
+
+    let returned = db
+        .query_with_params(
+            "MATCH (m:Memory) RETURN m.id AS id, m.id IN $p AS flag ORDER BY id",
+            &null_params,
+        )
+        .unwrap()
+        .rows;
+    assert_eq!(returned.len(), 2);
+    assert!(returned
+        .iter()
+        .all(|row| row.get("flag") == Some(&Value::Null)));
+
+    // Plan cache reuse across list -> NULL -> list preserves exact results.
+    let cached_query = "MATCH (m:Memory) WHERE m.id IN $p RETURN m.id AS id ORDER BY id";
+    let first = db.query_with_params(cached_query, &list_a).unwrap().rows;
+    assert_eq!(first.len(), 1);
+    assert_eq!(first[0].get("id"), Some(&Value::String("a".into())));
+
+    let second = db
+        .query_with_params(cached_query, &null_params)
+        .unwrap()
+        .rows;
+    assert!(second.is_empty());
+
+    let third = db.query_with_params(cached_query, &list_b).unwrap().rows;
+    assert_eq!(third.len(), 1);
+    assert_eq!(third[0].get("id"), Some(&Value::String("b".into())));
+}
+
+#[test]
 fn missing_parameter_fails_before_mutation() {
     let mut db = Database::new();
     let error = db
@@ -745,5 +822,417 @@ fn creates_and_filters_escaped_string_literals() {
     assert_eq!(
         output.rows[0].get("title"),
         Some(&Value::String("It's graph\\ready".to_string()))
+    );
+}
+
+#[test]
+fn bare_boolean_predicate_atoms_preserve_three_valued_logic_and_plan_cache() {
+    let mut db = Database::new();
+    for query in [
+        "CREATE (:Entity {id: 'e1', space_id: 's1', rank: 1, active: true})",
+        "CREATE (:Entity {id: 'e2', space_id: 's2', rank: 2, active: false})",
+        "CREATE (:Entity {id: 'e3', space_id: 's3', rank: 3})",
+    ] {
+        db.query(query).unwrap();
+    }
+
+    let ids = |output: QueryOutput| -> Vec<String> {
+        output
+            .rows
+            .iter()
+            .map(|row| match row.get("id").unwrap() {
+                Value::String(id) => id.clone(),
+                value => panic!("unexpected id: {value:?}"),
+            })
+            .collect()
+    };
+
+    // Repeated execution exercises plan-cache reuse across true / false / NULL.
+    let space_query = "MATCH (e:Entity) WHERE ($all_spaces OR e.space_id IN $space_ids) RETURN e.id AS id ORDER BY id";
+    for (all_spaces, expected) in [
+        (Value::Bool(true), vec!["e1", "e2", "e3"]),
+        (Value::Bool(false), vec!["e1"]),
+        (Value::Null, vec!["e1"]),
+    ] {
+        let params = BTreeMap::from([
+            ("all_spaces".into(), all_spaces),
+            (
+                "space_ids".into(),
+                Value::List(vec![Value::String("s1".into())]),
+            ),
+        ]);
+        assert_eq!(
+            ids(db.query_with_params(space_query, &params).unwrap()),
+            expected
+        );
+    }
+
+    let page_query =
+        "MATCH (e:Entity) WHERE $first_page OR e.rank > 1 RETURN e.id AS id ORDER BY id";
+    for (first_page, expected) in [
+        (Value::Bool(true), vec!["e1", "e2", "e3"]),
+        (Value::Bool(false), vec!["e2", "e3"]),
+        (Value::Null, vec!["e2", "e3"]),
+    ] {
+        let params = BTreeMap::from([("first_page".into(), first_page)]);
+        assert_eq!(
+            ids(db.query_with_params(page_query, &params).unwrap()),
+            expected
+        );
+    }
+
+    let not_param_query = "MATCH (e:Entity) WHERE NOT $exact_only RETURN e.id AS id ORDER BY id";
+    for (exact_only, expected) in [
+        (Value::Bool(false), vec!["e1", "e2", "e3"]),
+        (Value::Bool(true), vec![]),
+        (Value::Null, vec![]),
+    ] {
+        let params = BTreeMap::from([("exact_only".into(), exact_only)]);
+        assert_eq!(
+            ids(db.query_with_params(not_param_query, &params).unwrap()),
+            expected
+        );
+    }
+
+    // Bare boolean property and NOT property: NULL is excluded by both.
+    assert_eq!(
+        ids(db
+            .query("MATCH (e:Entity) WHERE e.active RETURN e.id AS id ORDER BY id")
+            .unwrap()),
+        vec!["e1"]
+    );
+    assert_eq!(
+        ids(db
+            .query("MATCH (e:Entity) WHERE NOT e.active RETURN e.id AS id ORDER BY id")
+            .unwrap()),
+        vec!["e2"]
+    );
+
+    // Bare function call toBoolean($flag) preserves 3VL.
+    let conv_query = "MATCH (e:Entity) WHERE toBoolean($flag) RETURN e.id AS id ORDER BY id";
+    for (flag, expected) in [
+        (Value::String("true".into()), vec!["e1", "e2", "e3"]),
+        (Value::String("false".into()), vec![]),
+        (Value::Null, vec![]),
+        (Value::String("invalid".into()), vec![]),
+    ] {
+        let params = BTreeMap::from([("flag".into(), flag)]);
+        assert_eq!(
+            ids(db.query_with_params(conv_query, &params).unwrap()),
+            expected
+        );
+    }
+
+    // Kleene 3VL combinations with NULL parameter.
+    let null_params = BTreeMap::from([("flag".into(), Value::Null)]);
+    assert_eq!(
+        ids(db
+            .query_with_params(
+                "MATCH (e:Entity) WHERE $flag AND true RETURN e.id AS id ORDER BY id",
+                &null_params,
+            )
+            .unwrap()),
+        Vec::<String>::new()
+    );
+    assert_eq!(
+        ids(db
+            .query_with_params(
+                "MATCH (e:Entity) WHERE $flag AND false RETURN e.id AS id ORDER BY id",
+                &null_params,
+            )
+            .unwrap()),
+        Vec::<String>::new()
+    );
+    assert_eq!(
+        ids(db
+            .query_with_params(
+                "MATCH (e:Entity) WHERE $flag OR true RETURN e.id AS id ORDER BY id",
+                &null_params,
+            )
+            .unwrap()),
+        vec!["e1", "e2", "e3"]
+    );
+    assert_eq!(
+        ids(db
+            .query_with_params(
+                "MATCH (e:Entity) WHERE $flag OR false RETURN e.id AS id ORDER BY id",
+                &null_params,
+            )
+            .unwrap()),
+        Vec::<String>::new()
+    );
+}
+
+#[test]
+fn comparison_and_membership_expressions_work_in_return_with_and_case() {
+    let mut db = Database::new();
+    for query in [
+        "CREATE (:Entity {id: 'e1', space_id: 's1', active: true})",
+        "CREATE (:Entity {id: 'e2', space_id: 's2', active: false})",
+        "CREATE (:Entity {id: 'e3', active: true})",
+    ] {
+        db.query(query).unwrap();
+    }
+
+    let params = BTreeMap::from([
+        ("target".into(), Value::String("e1".into())),
+        (
+            "expected".into(),
+            Value::List(vec![Value::String("s1".into()), Value::String("s2".into())]),
+        ),
+    ]);
+
+    let result = db
+        .query_with_params(
+            "MATCH (e:Entity) \
+             RETURN e.id AS id, \
+                    e.id = $target AS is_target, \
+                    e.space_id IN $expected AS in_expected, \
+                    e.id = $target AND e.space_id IN $expected AS both, \
+                    e.id = $target OR e.space_id IN $expected AS either \
+             ORDER BY id",
+            &params,
+        )
+        .unwrap();
+    assert_eq!(result.rows.len(), 3);
+    assert_eq!(result.rows[0].get("is_target"), Some(&Value::Bool(true)));
+    assert_eq!(result.rows[0].get("in_expected"), Some(&Value::Bool(true)));
+    assert_eq!(result.rows[0].get("both"), Some(&Value::Bool(true)));
+    assert_eq!(result.rows[0].get("either"), Some(&Value::Bool(true)));
+
+    assert_eq!(result.rows[1].get("is_target"), Some(&Value::Bool(false)));
+    assert_eq!(result.rows[1].get("in_expected"), Some(&Value::Bool(true)));
+    assert_eq!(result.rows[1].get("both"), Some(&Value::Bool(false)));
+    assert_eq!(result.rows[1].get("either"), Some(&Value::Bool(true)));
+
+    // e3 has NULL space_id: NULL IN ['s1','s2'] is NULL, false AND NULL is false, false OR NULL is NULL.
+    assert_eq!(result.rows[2].get("is_target"), Some(&Value::Bool(false)));
+    assert_eq!(result.rows[2].get("in_expected"), Some(&Value::Null));
+    assert_eq!(result.rows[2].get("both"), Some(&Value::Bool(false)));
+    assert_eq!(result.rows[2].get("either"), Some(&Value::Null));
+
+    // WITH alias + bare boolean WHERE + NOT alias (NULL excluded by both).
+    let matched = db
+        .query_with_params(
+            "MATCH (e:Entity) WITH e, e.space_id IN $expected AS matched WHERE matched RETURN e.id AS id ORDER BY id",
+            &params,
+        )
+        .unwrap();
+    assert_eq!(
+        matched
+            .rows
+            .iter()
+            .map(|r| r.get("id").unwrap())
+            .collect::<Vec<_>>(),
+        vec![&Value::String("e1".into()), &Value::String("e2".into()),]
+    );
+    let not_matched = db
+        .query_with_params(
+            "MATCH (e:Entity) WITH e, e.space_id IN $expected AS matched WHERE NOT matched RETURN e.id AS id ORDER BY id",
+            &params,
+        )
+        .unwrap();
+    assert!(not_matched.rows.is_empty());
+
+    // Searched CASE and simple CASE returning comparison / membership predicates.
+    let searched_case = db
+        .query_with_params(
+            "MATCH (e:Entity) \
+             RETURN e.id AS id, \
+                    CASE WHEN e.active THEN e.id = $target ELSE e.space_id IN $expected END AS flag \
+             ORDER BY id",
+            &params,
+        )
+        .unwrap();
+    assert_eq!(searched_case.rows[0].get("flag"), Some(&Value::Bool(true)));
+    assert_eq!(searched_case.rows[1].get("flag"), Some(&Value::Bool(true)));
+    assert_eq!(searched_case.rows[2].get("flag"), Some(&Value::Bool(false)));
+
+    let simple_case = db
+        .query_with_params(
+            "MATCH (e:Entity) \
+             RETURN e.id AS id, \
+                    CASE e.space_id WHEN 's1' THEN e.id = $target ELSE e.space_id IN $expected END AS flag \
+             ORDER BY id",
+            &params,
+        )
+        .unwrap();
+    assert_eq!(simple_case.rows[0].get("flag"), Some(&Value::Bool(true)));
+    assert_eq!(simple_case.rows[1].get("flag"), Some(&Value::Bool(true)));
+    assert_eq!(simple_case.rows[2].get("flag"), Some(&Value::Null));
+
+    // Direct 3VL membership and equality projections.
+    let three_vl = db
+        .query(
+            "MATCH (e:Entity {id: 'e1'}) \
+             RETURN NULL = 'a' AS null_eq, \
+                    'a' IN ['a', NULL] AS hit_with_null, \
+                    'b' IN ['a', NULL] AS miss_with_null, \
+                    NULL IN ['a', 'b'] AS null_in_list, \
+                    NULL IN [] AS null_in_empty, \
+                    CASE WHEN true THEN NULL = 'a' END AS case_null",
+        )
+        .unwrap();
+    let row = &three_vl.rows[0];
+    assert_eq!(row.get("null_eq"), Some(&Value::Null));
+    assert_eq!(row.get("hit_with_null"), Some(&Value::Bool(true)));
+    assert_eq!(row.get("miss_with_null"), Some(&Value::Null));
+    assert_eq!(row.get("null_in_list"), Some(&Value::Null));
+    assert_eq!(row.get("null_in_empty"), Some(&Value::Bool(false)));
+    assert_eq!(row.get("case_null"), Some(&Value::Null));
+}
+
+#[test]
+fn expression_string_predicates_enforce_three_valued_logic_and_preserve_property_fast_path() {
+    let mut db = Database::new();
+    db.query("CREATE (:Item {id: 'm1', title: 'GraphDB', prefix: 'Gr', tag: 'alpha-v1'})")
+        .unwrap();
+    db.query("CREATE (:Item {id: 'm2', title: 'VectorStore', prefix: 'No', tag: 'beta-v2'})")
+        .unwrap();
+    db.query("CREATE (:Item {id: 'm3', title: NULL, prefix: 'Gr', tag: NULL})")
+        .unwrap();
+
+    let params = BTreeMap::from([
+        ("prefix".to_string(), Value::String("GRAPH".to_string())),
+        ("suffix".to_string(), Value::String("DB".to_string())),
+        ("null_param".to_string(), Value::Null),
+    ]);
+
+    // Function and concatenation expressions on both sides in WHERE.
+    let starts = db
+        .query_with_params(
+            "MATCH (e:Item) WHERE lower(e.title) STARTS WITH lower($prefix) RETURN e.id AS id ORDER BY id",
+            &params,
+        )
+        .unwrap();
+    assert_eq!(
+        starts
+            .rows
+            .iter()
+            .map(|r| r.get("id").unwrap())
+            .collect::<Vec<_>>(),
+        vec![&Value::String("m1".into())]
+    );
+
+    let prop_vs_expr = db
+        .query(
+            "MATCH (e:Item) WHERE e.title STARTS WITH e.prefix + 'a' RETURN e.id AS id ORDER BY id",
+        )
+        .unwrap();
+    assert_eq!(
+        prop_vs_expr
+            .rows
+            .iter()
+            .map(|r| r.get("id").unwrap())
+            .collect::<Vec<_>>(),
+        vec![&Value::String("m1".into())]
+    );
+
+    let ends = db
+        .query_with_params(
+            "MATCH (e:Item) WHERE lower(e.title) ENDS WITH lower($suffix) RETURN e.id AS id ORDER BY id",
+            &params,
+        )
+        .unwrap();
+    assert_eq!(
+        ends.rows
+            .iter()
+            .map(|r| r.get("id").unwrap())
+            .collect::<Vec<_>>(),
+        vec![&Value::String("m1".into())]
+    );
+
+    // Concatenation on LHS and RHS with parameter LHS.
+    let concat_and_param = db
+        .query_with_params(
+            "MATCH (e:Item) \
+             WHERE e.title + '-' + e.tag ENDS WITH 'v1' AND $prefix STARTS WITH 'GR' \
+             RETURN e.id AS id",
+            &params,
+        )
+        .unwrap();
+    assert_eq!(
+        concat_and_param
+            .rows
+            .iter()
+            .map(|r| r.get("id").unwrap())
+            .collect::<Vec<_>>(),
+        vec![&Value::String("m1".into())]
+    );
+
+    // Strict 3VL under WHERE, NOT, and OR true (NULL on LHS and NULL on RHS).
+    let negated = db
+        .query_with_params(
+            "MATCH (e:Item) WHERE NOT lower(e.title) STARTS WITH 'graph' RETURN e.id AS id ORDER BY id",
+            &params,
+        )
+        .unwrap();
+    assert_eq!(
+        negated
+            .rows
+            .iter()
+            .map(|r| r.get("id").unwrap())
+            .collect::<Vec<_>>(),
+        vec![&Value::String("m2".into())]
+    );
+
+    let or_true = db
+        .query("MATCH (e:Item) WHERE lower(e.title) STARTS WITH 'graph' OR true RETURN e.id AS id ORDER BY id")
+        .unwrap();
+    assert_eq!(or_true.rows.len(), 3);
+
+    let null_rhs = db
+        .query_with_params(
+            "MATCH (e:Item) WHERE lower(e.title) STARTS WITH $null_param RETURN e.id AS id",
+            &params,
+        )
+        .unwrap();
+    assert!(null_rhs.rows.is_empty());
+
+    let not_null_rhs = db
+        .query_with_params(
+            "MATCH (e:Item) WHERE NOT lower(e.title) ENDS WITH NULL RETURN e.id AS id",
+            &params,
+        )
+        .unwrap();
+    assert!(not_null_rhs.rows.is_empty());
+
+    // RETURN and WITH projections return true / false / NULL strictly.
+    let projected = db
+        .query_with_params(
+            "MATCH (e:Item) \
+             WITH e, lower(e.title) STARTS WITH 'graph' AS sw, lower(e.title) ENDS WITH lower($suffix) AS ew, \
+                  lower(e.title) STARTS WITH $null_param AS sw_null \
+             RETURN e.id AS id, sw, ew, sw_null \
+             ORDER BY id",
+            &params,
+        )
+        .unwrap();
+    assert_eq!(projected.rows[0].get("sw"), Some(&Value::Bool(true)));
+    assert_eq!(projected.rows[0].get("ew"), Some(&Value::Bool(true)));
+    assert_eq!(projected.rows[0].get("sw_null"), Some(&Value::Null));
+    assert_eq!(projected.rows[1].get("sw"), Some(&Value::Bool(false)));
+    assert_eq!(projected.rows[1].get("ew"), Some(&Value::Bool(false)));
+    assert_eq!(projected.rows[1].get("sw_null"), Some(&Value::Null));
+    assert_eq!(projected.rows[2].get("sw"), Some(&Value::Null));
+    assert_eq!(projected.rows[2].get("ew"), Some(&Value::Null));
+    assert_eq!(projected.rows[2].get("sw_null"), Some(&Value::Null));
+
+    // Plain property STARTS WITH / ENDS WITH preserves its Property* fast path.
+    let explain_sw = db
+        .query("EXPLAIN MATCH (e:Item) WHERE e.title STARTS WITH 'Graph' RETURN e.id")
+        .unwrap();
+    let explain_sw_text = format!("{explain_sw:?}");
+    assert!(
+        explain_sw_text.contains("PropertyStartsWith"),
+        "expected PropertyStartsWith fast path, got {explain_sw_text}"
+    );
+    let explain_ew = db
+        .query("EXPLAIN MATCH (e:Item) WHERE e.title ENDS WITH 'DB' RETURN e.id")
+        .unwrap();
+    let explain_ew_text = format!("{explain_ew:?}");
+    assert!(
+        explain_ew_text.contains("PropertyEndsWith"),
+        "expected PropertyEndsWith fast path, got {explain_ew_text}"
     );
 }

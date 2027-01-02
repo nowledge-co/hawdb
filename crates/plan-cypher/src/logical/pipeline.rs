@@ -18,6 +18,7 @@ use hawdb_cypher::{
     ProjectionClause, QueryPipeline, RelationshipPattern,
 };
 
+mod correlated;
 mod endpoints;
 mod graph_slots;
 mod imports;
@@ -81,16 +82,14 @@ pub(super) fn normalize_ranked_input(plan: LogicalPlan) -> LogicalPlan {
 fn contains_ranked_evidence(expression: &ReturnExpression) -> bool {
     match &expression.kind {
         ReturnExpressionKind::Aggregate(AggregateExpression::CollectTop { .. }) => true,
-        ReturnExpressionKind::Arithmetic { first, rest } => {
-            contains_ranked_evidence(first)
-                || rest
-                    .iter()
-                    .any(|(_, child)| contains_ranked_evidence(child))
+        kind => {
+            let mut found = false;
+            kind.all_children(|child| {
+                found = contains_ranked_evidence(child);
+                !found
+            });
+            found
         }
-        ReturnExpressionKind::ListFunction { arguments, .. } => {
-            arguments.iter().any(contains_ranked_evidence)
-        }
-        _ => false,
     }
 }
 
@@ -101,6 +100,77 @@ pub fn plan_normalized_pipeline_query(
     parameters: &BTreeMap<String, Value>,
 ) -> Result<LogicalPlan> {
     plan_pipeline_query(query, parameters).map(normalize::normalize)
+}
+
+struct GraphScope<'a>(&'a Scope);
+
+impl NameLookup for GraphScope<'_> {
+    fn contains_name(&self, name: &str) -> bool {
+        matches!(self.0 .0.get(name), Some(BindingType::Graph { .. }))
+    }
+
+    fn insert_names_into(&self, out: &mut BTreeSet<String>) {
+        out.extend(self.0 .0.iter().filter_map(|(name, kind)| {
+            matches!(kind, BindingType::Graph { .. }).then_some(name.clone())
+        }));
+    }
+}
+
+struct ColumnScope<'a>(&'a Scope);
+
+impl NameLookup for ColumnScope<'_> {
+    fn contains_name(&self, name: &str) -> bool {
+        matches!(
+            self.0 .0.get(name),
+            Some(
+                BindingType::Scalar
+                    | BindingType::Unwound
+                    | BindingType::Path
+                    | BindingType::RelationshipList
+                    | BindingType::Graph {
+                        column: Some(_),
+                        ..
+                    }
+            )
+        )
+    }
+
+    fn insert_names_into(&self, out: &mut BTreeSet<String>) {
+        out.extend(self.0 .0.iter().filter_map(|(name, kind)| {
+            matches!(
+                kind,
+                BindingType::Scalar
+                    | BindingType::Unwound
+                    | BindingType::Path
+                    | BindingType::RelationshipList
+                    | BindingType::Graph {
+                        column: Some(_),
+                        ..
+                    }
+            )
+            .then_some(name.clone())
+        }));
+    }
+}
+
+struct ProjectedColumns<'a> {
+    names: &'a [String],
+    slots: &'a BTreeMap<String, GraphEntityKind>,
+}
+
+impl NameLookup for ProjectedColumns<'_> {
+    fn contains_name(&self, name: &str) -> bool {
+        !self.slots.contains_key(name) && self.names.iter().any(|candidate| candidate == name)
+    }
+
+    fn insert_names_into(&self, out: &mut BTreeSet<String>) {
+        out.extend(
+            self.names
+                .iter()
+                .filter(|name| !self.slots.contains_key(*name))
+                .cloned(),
+        );
+    }
 }
 
 #[derive(Clone)]
@@ -118,12 +188,22 @@ enum BindingType {
     UnmaterializedPath,
     /// A path value column bound by a shortest-path pattern.
     Path,
+    /// A list of relationship values bound by a bounded variable-length pattern.
+    RelationshipList,
 }
 
 #[derive(Clone, Default)]
 struct Scope(BTreeMap<String, BindingType>);
 
 impl Scope {
+    fn graph_view(&self) -> GraphScope<'_> {
+        GraphScope(self)
+    }
+
+    fn column_view(&self) -> ColumnScope<'_> {
+        ColumnScope(self)
+    }
+
     fn graph_names(&self) -> BTreeSet<String> {
         self.0
             .iter()
@@ -133,23 +213,32 @@ impl Scope {
             .collect()
     }
 
-    fn columns(&self) -> BTreeSet<String> {
+    #[cfg(test)]
+    fn all_names(&self) -> BTreeSet<String> {
         self.0
             .iter()
             .filter_map(|(name, kind)| {
-                matches!(
-                    kind,
-                    BindingType::Scalar
-                        | BindingType::Unwound
-                        | BindingType::Path
-                        | BindingType::Graph {
-                            column: Some(_),
-                            ..
-                        }
-                )
-                .then_some(name.clone())
+                (!matches!(kind, BindingType::UnmaterializedPath)).then_some(name.clone())
             })
             .collect()
+    }
+
+    fn contains_predicate_name(&self, name: &str) -> bool {
+        self.0
+            .get(name)
+            .is_some_and(|kind| !matches!(kind, BindingType::UnmaterializedPath))
+    }
+
+    fn has_graph_imports(&self) -> bool {
+        self.0.values().any(|binding| {
+            matches!(
+                binding,
+                BindingType::Graph {
+                    column: Some(_),
+                    ..
+                }
+            )
+        })
     }
 
     fn imports(&self) -> Vec<GraphBindingImport> {
@@ -286,8 +375,8 @@ fn bind_pipeline_clauses(
     if let Some(plan) = bind_optional_relationship_count_sum(query, parameters) {
         return plan;
     }
-    if let Some(plan) = bind_thread_repair_stats(query) {
-        return Ok(plan);
+    if let Some(plan) = bind_thread_repair_stats(query, parameters) {
+        return plan;
     }
     if let Some(plan) = bind_optional_degree_pipeline(query, parameters) {
         return plan;
@@ -408,6 +497,7 @@ fn bind_optional_count_leg(
         || relationship.max_hops != 1
         || !relationship.properties.is_empty()
         || !relationship.rel_type_disjunction.is_empty()
+        || relationship.predicate.is_some()
     {
         return None;
     }
@@ -582,7 +672,10 @@ fn display_count_variable(variable: &str, distinct: bool) -> String {
 /// Derives the fixed-schema thread repair summary only after validating every
 /// clause that contributes to the specialized executor's output. Similar
 /// optional-match pipelines keep their general logical representation.
-fn bind_thread_repair_stats(query: &QueryPipeline) -> Option<LogicalPlan> {
+fn bind_thread_repair_stats(
+    query: &QueryPipeline,
+    parameters: &BTreeMap<String, Value>,
+) -> Option<Result<LogicalPlan>> {
     let [initial, identity_match, first_with, message_match, second_with, memory_match, final_return] =
         query.clauses.as_slice()
     else {
@@ -609,7 +702,7 @@ fn bind_thread_repair_stats(query: &QueryPipeline) -> Option<LogicalPlan> {
         return None;
     }
     let (memory_rel_type, memory) = thread_repair_optional_expand(memory_match, source)?;
-    thread_repair_return(
+    let (offset_expr, limit_expr) = thread_repair_return(
         final_return,
         source.variable.as_str(),
         "identity_refs",
@@ -617,7 +710,21 @@ fn bind_thread_repair_stats(query: &QueryPipeline) -> Option<LogicalPlan> {
         &memory.variable,
     )?;
 
-    Some(LogicalPlan::ThreadRepairStats {
+    let offset = match offset_expr
+        .map(|value| bind_pagination_value(value, parameters, "offset"))
+        .transpose()
+    {
+        Ok(value) => value.unwrap_or(0),
+        Err(error) => return Some(Err(error)),
+    };
+    let limit = match limit_expr
+        .map(|value| bind_pagination_value(value, parameters, "limit"))
+        .transpose()
+    {
+        Ok(value) => value,
+        Err(error) => return Some(Err(error)),
+    };
+    let plan = LogicalPlan::ThreadRepairStats {
         label: source.label.clone(),
         identity_label: identity.label.clone(),
         identity_ref_property,
@@ -626,7 +733,16 @@ fn bind_thread_repair_stats(query: &QueryPipeline) -> Option<LogicalPlan> {
         message_label: message.label.clone(),
         memory_rel_type,
         memory_label: memory.label.clone(),
-    })
+    };
+    if offset != 0 || limit.is_some() {
+        Some(Ok(LogicalPlan::Limit {
+            offset,
+            limit,
+            input: Box::new(plan),
+        }))
+    } else {
+        Some(Ok(plan))
+    }
 }
 
 fn required_single_node(clause: &Clause) -> Option<&NodePattern> {
@@ -710,6 +826,7 @@ fn thread_repair_optional_expand<'a>(
         || relationship.rel_type.is_empty()
         || !relationship.rel_type_disjunction.is_empty()
         || !relationship.properties.is_empty()
+        || relationship.predicate.is_some()
         || relationship.direction != RelationshipDirection::Outgoing
         || relationship.search != PathSearch::All
         || relationship.min_hops != 1
@@ -774,21 +891,17 @@ fn is_count_alias(item: &ReturnItem, variable: &str, alias: &str) -> bool {
         )
 }
 
-fn thread_repair_return(
-    clause: &Clause,
+fn thread_repair_return<'a>(
+    clause: &'a Clause,
     source: &str,
     identity_refs: &str,
     legacy_messages: &str,
     memory: &str,
-) -> Option<()> {
+) -> Option<(Option<&'a ValueExpression>, Option<&'a ValueExpression>)> {
     let ClauseKind::Return(projection) = &clause.kind else {
         return None;
     };
-    if projection.distinct
-        || projection.predicate.is_some()
-        || projection.offset.is_some()
-        || projection.limit.is_some()
-    {
+    if projection.distinct || projection.predicate.is_some() {
         return None;
     }
     let [id, thread_id, space_id, message_count, identity, messages, memories] =
@@ -814,7 +927,7 @@ fn thread_repair_return(
         (OrderExpression::Property { variable, property }, hawdb_cypher::OrderDirection::Asc)
             if variable == source && property == "id"
     )
-    .then_some(())
+    .then_some((projection.offset.as_ref(), projection.limit.as_ref()))
 }
 
 fn is_unaliased_property(item: &ReturnItem, variable: &str, property: &str) -> bool {
@@ -1121,6 +1234,7 @@ fn optional_degree_match<'a>(
         || relationship.min_hops != 1
         || relationship.max_hops != 1
         || !relationship.rel_type_disjunction.is_empty()
+        || relationship.predicate.is_some()
     {
         return None;
     }
@@ -1205,34 +1319,358 @@ fn reject_mutation_rel_type_disjunction(query: &QueryPipeline) -> Result<()> {
             _ => continue,
         };
         for step in patterns.iter().flat_map(|pattern| &pattern.steps) {
-            reject_rel_type_disjunction(&step.relationship, "queries that write data")?;
+            let relationship = &step.relationship;
+            reject_rel_type_disjunction(relationship, "queries that write data")?;
+            if relationship.predicate.is_some() {
+                return Err(HawDBError::Semantic(
+                    "inline relationship WHERE predicates are not supported in queries that write data"
+                        .to_string(),
+                ));
+            }
+            if (relationship.min_hops != 1 || relationship.max_hops != 1)
+                && (relationship.variable.is_some() || !relationship.properties.is_empty())
+            {
+                return Err(HawDBError::Semantic(
+                    "bounded variable-length relationship variables and property maps are not supported in queries that write data"
+                        .to_string(),
+                ));
+            }
         }
     }
     Ok(())
 }
 
-// GraphMatch's bounded traversal represents endpoints, not a relationship
-// value or per-edge filters. Validate before either GraphMatch execution or
-// normalization to Expand, so empty inputs and lowering cannot bypass it.
+// GraphMatch's bounded traversal represents endpoints and, for finite bounded
+// steps (max_hops <= 256), per-hop filters and relationship lists. Validate
+// before either GraphMatch execution or normalization to Expand, so empty
+// inputs and lowering cannot bypass it.
 pub(super) fn validate_bounded_relationship(relationship: &RelationshipPattern) -> Result<()> {
     if relationship.min_hops == 1 && relationship.max_hops == 1 {
         return Ok(());
     }
-    let unsupported = if !relationship.properties.is_empty() {
-        Some("relationship property patterns")
-    } else if relationship.rel_type.is_empty() {
-        Some("untyped relationship patterns")
-    } else if relationship.variable.is_some() {
-        Some("relationship variables")
-    } else {
-        None
-    };
-    if let Some(shape) = unsupported {
-        return Err(HawDBError::Semantic(format!(
-            "{shape} are supported only for one-hop patterns"
-        )));
+    if relationship.rel_type.is_empty() {
+        return Err(HawDBError::Semantic(
+            "untyped relationship patterns are supported only for one-hop patterns".to_string(),
+        ));
+    }
+    let has_hop_features = relationship.predicate.is_some()
+        || relationship.variable.is_some()
+        || !relationship.properties.is_empty();
+    if has_hop_features {
+        if relationship.max_hops == hawdb_cypher::UNBOUNDED_MAX_HOPS {
+            return Err(HawDBError::Semantic(
+                "bounded variable-length relationship patterns with variables, properties, or inline WHERE require a finite upper bound <= 256"
+                    .to_string(),
+            ));
+        }
+        if relationship.max_hops > MAX_SHORTEST_PATH_HOPS {
+            return Err(HawDBError::Semantic(format!(
+                "bounded variable-length relationship pattern max_hops {} exceeds maximum {MAX_SHORTEST_PATH_HOPS}",
+                relationship.max_hops
+            )));
+        }
     }
     Ok(())
+}
+
+fn collect_referenced_variables(
+    predicate: Option<&PredicateExpression>,
+    tail: &[hawdb_cypher::Clause],
+) -> BTreeSet<String> {
+    let mut vars = BTreeSet::new();
+    if let Some(predicate) = predicate {
+        collect_predicate_variables(&predicate.kind, &mut vars);
+    }
+    for clause in tail {
+        match &clause.kind {
+            ClauseKind::Match {
+                patterns,
+                predicate,
+                ..
+            } => {
+                if let Some(predicate) = predicate {
+                    collect_predicate_variables(&predicate.kind, &mut vars);
+                }
+                for pattern in patterns {
+                    for step in &pattern.steps {
+                        if let Some(hop_pred) = &step.relationship.predicate {
+                            collect_predicate_variables(&hop_pred.kind, &mut vars);
+                        }
+                    }
+                }
+            }
+            ClauseKind::With(proj) | ClauseKind::Return(proj) => {
+                for item in &proj.items {
+                    collect_return_expression_variables(&item.expression.kind, &mut vars);
+                }
+                if let Some(predicate) = &proj.predicate {
+                    collect_predicate_variables(&predicate.kind, &mut vars);
+                }
+                for order in &proj.order_by {
+                    match &order.expression {
+                        hawdb_cypher::OrderExpression::Value(expr) => {
+                            collect_scalar_expression_variables(expr, &mut vars);
+                        }
+                        hawdb_cypher::OrderExpression::Projection(expr) => {
+                            collect_return_expression_variables(expr, &mut vars);
+                        }
+                        hawdb_cypher::OrderExpression::Property { variable, .. }
+                        | hawdb_cypher::OrderExpression::Id { variable }
+                        | hawdb_cypher::OrderExpression::Column(variable) => {
+                            insert_unique_variable(&mut vars, variable);
+                        }
+                    }
+                }
+            }
+            ClauseKind::UnwindExpression { source, .. } => {
+                collect_scalar_expression_variables(source, &mut vars);
+            }
+            ClauseKind::Create(patterns) => {
+                for pattern in patterns {
+                    collect_pattern_value_variables(pattern, &mut vars);
+                }
+            }
+            ClauseKind::Merge {
+                pattern,
+                on_create,
+                on_match,
+            } => {
+                collect_pattern_value_variables(pattern, &mut vars);
+                for assignment in on_create.iter().chain(on_match.iter()) {
+                    collect_set_property_variables(assignment, &mut vars);
+                }
+            }
+            ClauseKind::Set(assignments) => {
+                for assignment in assignments {
+                    collect_set_property_variables(assignment, &mut vars);
+                }
+            }
+            ClauseKind::Delete { variables, .. } => {
+                vars.extend(variables.iter().cloned());
+            }
+            _ => {}
+        }
+    }
+    vars
+}
+
+fn collect_pattern_value_variables(
+    pattern: &hawdb_cypher::MatchPattern,
+    vars: &mut BTreeSet<String>,
+) {
+    for value in pattern.first.properties.values() {
+        collect_value_variables(value, vars);
+    }
+    for step in &pattern.steps {
+        for value in step.relationship.properties.values() {
+            collect_value_variables(value, vars);
+        }
+        for value in step.target.properties.values() {
+            collect_value_variables(value, vars);
+        }
+    }
+}
+
+fn collect_set_property_variables(
+    assignment: &hawdb_cypher::SetProperty,
+    vars: &mut BTreeSet<String>,
+) {
+    use hawdb_cypher::SetValueExpression;
+    match &assignment.value {
+        SetValueExpression::Value(value) => collect_value_variables(value, vars),
+        SetValueExpression::Property { variable, .. } => {
+            vars.insert(variable.clone());
+        }
+        SetValueExpression::CoalesceProperty {
+            variable, default, ..
+        } => {
+            vars.insert(variable.clone());
+            collect_value_variables(default, vars);
+        }
+        SetValueExpression::PropertyAdd {
+            variable, value, ..
+        } => {
+            vars.insert(variable.clone());
+            collect_value_variables(value, vars);
+        }
+        SetValueExpression::DecrementFloorZero { variable, .. } => {
+            vars.insert(variable.clone());
+        }
+        SetValueExpression::PreserveNewerExisting {
+            variable,
+            incoming,
+            preserve,
+            ..
+        }
+        | SetValueExpression::PreserveOlderExisting {
+            variable,
+            incoming,
+            preserve,
+            ..
+        } => {
+            vars.insert(variable.clone());
+            collect_value_variables(incoming, vars);
+            collect_value_variables(preserve, vars);
+        }
+        SetValueExpression::CoalescePropertyAdd {
+            variable,
+            default,
+            value,
+            ..
+        } => {
+            vars.insert(variable.clone());
+            collect_value_variables(default, vars);
+            collect_value_variables(value, vars);
+        }
+        SetValueExpression::Expression(scalar) => {
+            collect_scalar_expression_variables(scalar, vars);
+        }
+    }
+}
+
+fn collect_return_expression_variables(expr: &ReturnExpressionKind, vars: &mut BTreeSet<String>) {
+    match expr {
+        ReturnExpressionKind::Value(scalar) => collect_scalar_expression_variables(scalar, vars),
+        ReturnExpressionKind::Aggregate(aggregate) => match aggregate {
+            hawdb_cypher::AggregateExpression::CountAll => {}
+            hawdb_cypher::AggregateExpression::MaxVariable { variable }
+            | hawdb_cypher::AggregateExpression::CountVariable { variable, .. }
+            | hawdb_cypher::AggregateExpression::CountProperty { variable, .. }
+            | hawdb_cypher::AggregateExpression::CollectProperty { variable, .. }
+            | hawdb_cypher::AggregateExpression::CollectVariable { variable, .. }
+            | hawdb_cypher::AggregateExpression::MinProperty { variable, .. }
+            | hawdb_cypher::AggregateExpression::MaxProperty { variable, .. }
+            | hawdb_cypher::AggregateExpression::AvgProperty { variable, .. } => {
+                vars.insert(variable.clone());
+            }
+            hawdb_cypher::AggregateExpression::CollectTop {
+                document_id,
+                score,
+                limit,
+            } => {
+                vars.insert(document_id.clone());
+                vars.insert(score.clone());
+                collect_value_variables(limit, vars);
+            }
+            hawdb_cypher::AggregateExpression::Expression { argument, .. } => {
+                collect_return_expression_variables(&argument.kind, vars);
+            }
+        },
+        ReturnExpressionKind::Arithmetic { first, rest } => {
+            collect_return_expression_variables(&first.kind, vars);
+            for (_, item) in rest {
+                collect_return_expression_variables(&item.kind, vars);
+            }
+        }
+        ReturnExpressionKind::Path(path) => {
+            vars.insert(path.path_variable().to_string());
+        }
+        other => {
+            other.all_children(|child| {
+                collect_return_expression_variables(&child.kind, vars);
+                true
+            });
+        }
+    }
+}
+
+fn materializable_bounded_path<'a>(
+    pattern: &'a hawdb_cypher::MatchPattern,
+    referenced: &BTreeSet<String>,
+) -> Option<&'a str> {
+    let path_var = pattern.variable.as_deref()?;
+    if !referenced.contains(path_var) {
+        return None;
+    }
+    let [step] = pattern.steps.as_slice() else {
+        return None;
+    };
+    let rel = &step.relationship;
+    let bounded = rel.min_hops != 1 || rel.max_hops != 1;
+    let finite_typed = !rel.rel_type.is_empty()
+        && rel.max_hops != hawdb_cypher::UNBOUNDED_MAX_HOPS
+        && rel.max_hops <= MAX_SHORTEST_PATH_HOPS;
+    (bounded && finite_typed).then_some(path_var)
+}
+
+fn bind_expand_step(
+    source: String,
+    step: &hawdb_cypher::PatternStep,
+    path_variable: Option<String>,
+    scope: &mut Scope,
+    introduced: &mut Vec<String>,
+    parameters: &BTreeMap<String, Value>,
+) -> Result<GraphMatchStep> {
+    let relationship = &step.relationship;
+    validate_bounded_relationship(relationship)?;
+    let bounded = relationship.min_hops != 1 || relationship.max_hops != 1;
+    let (hop_predicate, materialize_relationships) = if bounded {
+        if let Some(variable) = &relationship.variable
+            && scope.0.contains_key(variable)
+        {
+            return Err(HawDBError::Semantic(format!(
+                "variable '{variable}' is already bound"
+            )));
+        }
+        let hop_predicate = if let Some(predicate) = &relationship.predicate {
+            let mut hop_scope = scope.clone();
+            hop_scope.materialized();
+            if let Some(variable) = &relationship.variable {
+                hop_scope.0.insert(
+                    variable.clone(),
+                    BindingType::Graph {
+                        kind: GraphEntityKind::Relationship,
+                        column: None,
+                    },
+                );
+            }
+            Some(Box::new(bind_predicate(
+                &predicate.kind,
+                &hop_scope,
+                parameters,
+            )?))
+        } else {
+            None
+        };
+        if let Some(variable) = &relationship.variable {
+            scope
+                .0
+                .insert(variable.clone(), BindingType::RelationshipList);
+            introduced.push(variable.clone());
+        }
+        (hop_predicate, relationship.variable.is_some())
+    } else {
+        if let Some(variable) = &relationship.variable {
+            scope.bind_graph(variable, GraphEntityKind::Relationship, introduced)?;
+        }
+        let hop_predicate = if let Some(predicate) = &relationship.predicate {
+            let mut hop_scope = scope.clone();
+            hop_scope.materialized();
+            Some(Box::new(bind_predicate(
+                &predicate.kind,
+                &hop_scope,
+                parameters,
+            )?))
+        } else {
+            None
+        };
+        (hop_predicate, false)
+    };
+    scope.bind_graph(&step.target.variable, GraphEntityKind::Node, introduced)?;
+    Ok(GraphMatchStep::Expand {
+        source,
+        relationship: relationship.variable.clone(),
+        rel_type: relationship.rel_type.clone(),
+        rel_types: relationship.rel_type_disjunction.clone(),
+        properties: bind_properties(&relationship.properties, parameters)?,
+        direction: relationship.direction,
+        min_hops: relationship.min_hops,
+        max_hops: relationship.max_hops,
+        target: bind_node(&step.target, parameters)?,
+        hop_predicate,
+        materialize_relationships,
+        path_variable,
+    })
 }
 
 fn bind_read_clauses(
@@ -1251,8 +1689,27 @@ fn bind_read_clauses_scoped(
     mut scope: Scope,
     parameters: &BTreeMap<String, Value>,
 ) -> Result<(LogicalPlan, Scope)> {
-    for clause in clauses {
+    for (clause_index, clause) in clauses.iter().enumerate() {
         match &clause.kind {
+            ClauseKind::CorrelatedCall {
+                import,
+                pattern,
+                projection,
+            } => {
+                let (mut expression, variable) =
+                    correlated::bind(&scope, import, pattern, projection, parameters)?;
+                let needed = imports::for_expression(&mut expression, &scope)?;
+                let incoming = input
+                    .take()
+                    .ok_or_else(|| HawDBError::Semantic("CALL needs an input row".into()))?;
+                let input_plan = imports::restore(incoming, &scope, &needed);
+                scope.0.insert(variable.clone(), BindingType::Scalar);
+                input = Some(LogicalPlan::UnwindRows {
+                    expression,
+                    variable,
+                    input: Box::new(input_plan),
+                });
+            }
             ClauseKind::UnwindExpression { source, variable } => {
                 if scope.0.contains_key(variable) {
                     return Err(HawDBError::Semantic(format!(
@@ -1260,13 +1717,14 @@ fn bind_read_clauses_scoped(
                     )));
                 }
                 let mut expression = plan_scalar_expression_with_columns(
-                    &scope.graph_names(),
-                    &scope.columns(),
+                    &scope.graph_view(),
+                    &scope.column_view(),
                     source,
                     parameters,
                 )?;
                 let needed = imports::for_expression(&mut expression, &scope)?;
                 let input_plan = input.take().unwrap_or_else(|| LogicalPlan::Unwind {
+                    position: None,
                     rows: vec![Value::Null],
                     variable: String::new(),
                 });
@@ -1279,22 +1737,37 @@ fn bind_read_clauses_scoped(
                 });
             }
             ClauseKind::Unwind { source, variable }
-                if input.is_none() && scope.0.is_empty() && !source.reads_row_binding() =>
-            {
+            | ClauseKind::For {
+                source, variable, ..
+            } if input.is_none() && scope.0.is_empty() && !source.reads_row_binding() => {
+                let position = match &clause.kind {
+                    ClauseKind::For { position, .. } => Some(position),
+                    _ => None,
+                };
                 let rows = match bind_value(source, parameters)? {
                     Value::List(rows) => rows,
                     Value::Null => Vec::new(),
                     _ => {
-                        return Err(HawDBError::Semantic(
-                            "UNWIND source must resolve to a list value or NULL".into(),
-                        ))
+                        return Err(HawDBError::Semantic(format!(
+                            "{} source must resolve to a list value or NULL",
+                            if position.is_some() { "FOR" } else { "UNWIND" }
+                        )))
                     }
                 };
                 scope.0.insert(variable.clone(), BindingType::Unwound);
+                if let Some(index) = position {
+                    scope.0.insert(index.variable.clone(), BindingType::Scalar);
+                }
                 input = Some(LogicalPlan::Unwind {
+                    position: position.cloned(),
                     rows,
                     variable: variable.clone(),
                 });
+            }
+            ClauseKind::For { .. } => {
+                return Err(HawDBError::Semantic(
+                    "FOR requires an independent input list".into(),
+                ))
             }
             ClauseKind::Unwind { source, variable } => {
                 if scope.0.contains_key(variable) {
@@ -1303,8 +1776,8 @@ fn bind_read_clauses_scoped(
                     )));
                 }
                 let mut expression = plan_scalar_expression_with_columns(
-                    &scope.graph_names(),
-                    &scope.columns(),
+                    &scope.graph_view(),
+                    &scope.column_view(),
                     &row_value_expression(source.clone())?,
                     parameters,
                 )?;
@@ -1348,11 +1821,14 @@ fn bind_read_clauses_scoped(
                 patterns,
                 predicate,
             } if patterns.iter().any(path::is_shortest_path_pattern) => {
+                let referenced =
+                    collect_referenced_variables(predicate.as_ref(), &clauses[clause_index + 1..]);
                 input = Some(path::bind_shortest_path_match(
                     path::ShortestPathMatch {
                         optional: *optional,
                         patterns,
                         predicate: predicate.as_ref(),
+                        referenced: &referenced,
                     },
                     input.take(),
                     &mut scope,
@@ -1366,20 +1842,29 @@ fn bind_read_clauses_scoped(
             } => {
                 scope.adopt_unwound_nodes(patterns);
                 let imports = scope.imports();
+                let referenced =
+                    collect_referenced_variables(predicate.as_ref(), &clauses[clause_index + 1..]);
                 let mut introduced = Vec::new();
                 let mut steps = Vec::new();
                 for pattern in patterns {
+                    let materialized_path =
+                        materializable_bounded_path(pattern, &referenced).map(str::to_string);
                     if let Some(variable) = &pattern.variable {
                         if scope.0.contains_key(variable) {
                             return Err(HawDBError::Semantic(format!(
                                 "path variable '{variable}' is already bound"
                             )));
                         }
-                        // Bounded expands may have an unused path alias, but it must not
-                        // accidentally become a node binding in a later MATCH.
-                        scope
-                            .0
-                            .insert(variable.clone(), BindingType::UnmaterializedPath);
+                        if materialized_path.is_some() {
+                            scope.0.insert(variable.clone(), BindingType::Path);
+                            introduced.push(variable.clone());
+                        } else {
+                            // Bounded expands may have an unused path alias, but it must not
+                            // accidentally become a node binding in a later MATCH.
+                            scope
+                                .0
+                                .insert(variable.clone(), BindingType::UnmaterializedPath);
+                        }
                     }
                     if pattern
                         .steps
@@ -1398,31 +1883,14 @@ fn bind_read_clauses_scoped(
                     steps.push(GraphMatchStep::Node(bind_node(&pattern.first, parameters)?));
                     let mut source = pattern.first.variable.clone();
                     for step in &pattern.steps {
-                        let relationship = &step.relationship;
-                        validate_bounded_relationship(relationship)?;
-                        if let Some(variable) = &relationship.variable {
-                            scope.bind_graph(
-                                variable,
-                                GraphEntityKind::Relationship,
-                                &mut introduced,
-                            )?;
-                        }
-                        scope.bind_graph(
-                            &step.target.variable,
-                            GraphEntityKind::Node,
-                            &mut introduced,
-                        )?;
-                        steps.push(GraphMatchStep::Expand {
+                        steps.push(bind_expand_step(
                             source,
-                            relationship: relationship.variable.clone(),
-                            rel_type: relationship.rel_type.clone(),
-                            rel_types: relationship.rel_type_disjunction.clone(),
-                            properties: bind_properties(&relationship.properties, parameters)?,
-                            direction: relationship.direction,
-                            min_hops: relationship.min_hops,
-                            max_hops: relationship.max_hops,
-                            target: bind_node(&step.target, parameters)?,
-                        });
+                            step,
+                            materialized_path.clone(),
+                            &mut scope,
+                            &mut introduced,
+                            parameters,
+                        )?);
                         source = step.target.variable.clone();
                     }
                 }
@@ -1455,10 +1923,19 @@ fn bind_read_clauses_scoped(
                 });
             }
             ClauseKind::With(projection) | ClauseKind::Return(projection) => {
-                let current = input
-                    .take()
-                    .unwrap_or_else(|| restore_bindings(None, &mut Scope::default()));
                 let with_clause = matches!(clause.kind, ClauseKind::With(_));
+                let current = input.take().unwrap_or_else(|| {
+                    if !with_clause && scope.0.is_empty() {
+                        // Standalone RETURN produces exactly one row (#2151).
+                        LogicalPlan::Unwind {
+                            position: None,
+                            rows: vec![Value::Null],
+                            variable: String::new(),
+                        }
+                    } else {
+                        restore_bindings(None, &mut Scope::default())
+                    }
+                });
                 let (next, next_scope) =
                     bind_projection(current, &scope, projection, parameters, with_clause)?;
                 input = Some(next);
@@ -1521,8 +1998,8 @@ fn bind_projection(
     parameters: &BTreeMap<String, Value>,
     with_clause: bool,
 ) -> Result<(LogicalPlan, Scope)> {
-    let graph = scope.graph_names();
-    let columns = scope.columns();
+    let graph = scope.graph_view();
+    let columns = scope.column_view();
     let mut planned = if projection
         .items
         .iter()
@@ -1532,6 +2009,9 @@ fn bind_projection(
     } else {
         plan_return_items_with_columns(&graph, &columns, &projection.items, parameters)?
     };
+    planned.try_for_each_expression(|expression| {
+        reject_relationship_list_ops_in_expression(expression, scope)
+    })?;
     let names = unique_projection_names(planned.names());
     let slots = graph_slots::slot_names(&planned, scope, projection, &names, with_clause);
     let mut output_scope = Scope::default();
@@ -1556,6 +2036,7 @@ fn bind_projection(
                     column: Some(name.clone()),
                 },
                 Some(BindingType::Path) => BindingType::Path,
+                Some(BindingType::RelationshipList) => BindingType::RelationshipList,
                 Some(BindingType::Unwound) => BindingType::Unwound,
                 _ => BindingType::Scalar,
             },
@@ -1564,12 +2045,11 @@ fn bind_projection(
         output_scope.0.insert(name.clone(), kind);
     }
     // A slotted name reads as a bound graph variable, not as a column.
-    let projected_names: BTreeSet<String> = names
-        .iter()
-        .filter(|name| !slots.contains_key(*name))
-        .cloned()
-        .collect();
-    let projected_graph = output_scope.graph_names();
+    let projected_names = ProjectedColumns {
+        names: &names,
+        slots: &slots,
+    };
+    let projected_graph = output_scope.graph_view();
     let mut sort_items = Vec::new();
     let mut hidden_order_keys = false;
     let mut hidden_names = Vec::new();
@@ -1580,7 +2060,7 @@ fn bind_projection(
             sort_items.push(plan_aggregate_sort_item(
                 &graph,
                 &columns,
-                (&projection.items, &projected_names),
+                (&projection.items, &names, &projected_names),
                 item,
                 expression,
                 parameters,
@@ -1596,7 +2076,24 @@ fn bind_projection(
             std::slice::from_ref(item),
             parameters,
         ) {
-            Ok(mut items) => sort_items.append(&mut items),
+            Ok(mut items) => {
+                for sort_item in &items {
+                    match &sort_item.key {
+                        SortKey::Expression(expr) => {
+                            reject_relationship_list_ops_in_expression(expr, &output_scope)?;
+                        }
+                        SortKey::Property { variable, property }
+                            if is_relationship_list(&output_scope, variable) =>
+                        {
+                            return Err(HawDBError::Semantic(format!(
+                                "property access '{variable}.{property}' is not supported on relationship list '{variable}'; use an inline WHERE predicate or a list comprehension"
+                            )));
+                        }
+                        _ => {}
+                    }
+                }
+                sort_items.append(&mut items);
+            }
             Err(error) if projection.distinct => return Err(error),
             Err(error) => {
                 let mut items =
@@ -1610,6 +2107,7 @@ fn bind_projection(
                     SortKey::Id { variable } => ProjectionExpression::Id { variable },
                     SortKey::Expression(expression) => expression,
                 };
+                reject_relationship_list_ops_in_expression(&expression, scope)?;
                 // After an aggregating projection only projected names are in
                 // scope. A key that reads anything other than a grouped value
                 // would become a hidden grouping key and silently split the
@@ -1644,13 +2142,19 @@ fn bind_projection(
     }
     let needed = imports::for_returns(&mut planned, scope)?;
     input = imports::restore(input, scope, &needed);
+    let distinct_folded = projection.distinct
+        && !slots.is_empty()
+        && matches!(planned, PlannedReturns::Projections(_));
+    let materialize_slots = !with_clause && !slots.is_empty();
     let mut output = if slots.is_empty() {
         planned.into_logical(input)
     } else {
         graph_slots::into_logical(planned, &slots, input)
     };
-    // A slotted `WITH DISTINCT` is already the grouping that selects it.
-    if projection.distinct && slots.is_empty() {
+    // A non-aggregating slotted `DISTINCT` is already deduplicated by its
+    // `DistinctSlots` grouping; aggregating `DISTINCT` still runs `Distinct`,
+    // which keys graph slots by entity identity.
+    if projection.distinct && !distinct_folded {
         output = LogicalPlan::Distinct {
             input: Box::new(output),
         };
@@ -1659,7 +2163,9 @@ fn bind_projection(
         let mut predicate_scope = output_scope.clone();
         predicate_scope.materialized();
         let predicate = bind_predicate(&predicate.kind, &predicate_scope, parameters)?;
-        output = imports::restore(output, &output_scope, &imports::for_predicate(&predicate));
+        if output_scope.has_graph_imports() {
+            output = imports::restore(output, &output_scope, &imports::for_predicate(&predicate));
+        }
         output = LogicalPlan::Filter {
             predicate,
             input: Box::new(output),
@@ -1681,11 +2187,13 @@ fn bind_projection(
         }
     }
     if !graph_keys.is_empty() {
-        let mut needed = BTreeSet::new();
-        for key in &mut graph_keys {
-            needed.extend(imports::for_expression(&mut key.expression, &output_scope)?);
+        if output_scope.has_graph_imports() {
+            let mut needed = BTreeSet::new();
+            for key in &mut graph_keys {
+                needed.extend(imports::for_expression(&mut key.expression, &output_scope)?);
+            }
+            output = imports::restore(output, &output_scope, &needed);
         }
-        output = imports::restore(output, &output_scope, &needed);
         output = LogicalPlan::Project {
             items: names
                 .iter()
@@ -1727,37 +2235,77 @@ fn bind_projection(
             input: Box::new(output),
         };
     }
-    if hidden_order_keys {
+    if hidden_order_keys || materialize_slots {
         output = LogicalPlan::Project {
             items: names
                 .into_iter()
-                .filter(|name| !slots.contains_key(name))
-                .map(|name| Projection {
-                    expression: ProjectionExpression::Column(name.clone()),
-                    name,
+                .filter_map(|name| {
+                    let expression = if slots.contains_key(&name) {
+                        if !materialize_slots {
+                            return None;
+                        }
+                        ProjectionExpression::Variable {
+                            variable: name.clone(),
+                        }
+                    } else {
+                        ProjectionExpression::Column(name.clone())
+                    };
+                    Some(Projection { expression, name })
                 })
                 .collect(),
             input: Box::new(output),
         };
+        if materialize_slots {
+            for name in slots.keys() {
+                if let Some(BindingType::Graph { column, .. }) = output_scope.0.get_mut(name) {
+                    *column = Some(name.clone());
+                }
+            }
+        }
     }
     Ok((output, output_scope))
 }
 
 /// Apply the projection collision suffixes shared by planning and result schemas.
 pub fn unique_projection_names(names: Vec<String>) -> Vec<String> {
-    let mut used = BTreeSet::new();
-    names
-        .into_iter()
-        .map(|name| {
-            let mut candidate = name.clone();
-            let mut suffix = 2;
-            while !used.insert(candidate.clone()) {
-                candidate = format!("{name}#{suffix}");
+    if names.len() <= 16 {
+        let mut out = Vec::with_capacity(names.len());
+        for name in names {
+            if !out.iter().any(|existing: &String| existing == &name) {
+                out.push(name);
+                continue;
+            }
+            let mut suffix = 2usize;
+            loop {
+                let candidate = format!("{name}#{suffix}");
+                if !out.iter().any(|existing: &String| existing == &candidate) {
+                    out.push(candidate);
+                    break;
+                }
                 suffix += 1;
             }
-            candidate
-        })
-        .collect()
+        }
+        return out;
+    }
+    let mut used = BTreeSet::new();
+    let mut out = Vec::with_capacity(names.len());
+    for name in names {
+        if used.insert(name.clone()) {
+            out.push(name);
+            continue;
+        }
+        let mut suffix = 2usize;
+        loop {
+            let candidate = format!("{name}#{suffix}");
+            if !used.contains(&candidate) {
+                used.insert(candidate.clone());
+                out.push(candidate);
+                break;
+            }
+            suffix += 1;
+        }
+    }
+    out
 }
 
 /// The semantic error for an `ORDER BY` key that reads values an aggregating
@@ -1858,6 +2406,7 @@ fn reads_only_group_keys(expression: &ProjectionExpression, keys: &[Projection])
         | ProjectionExpression::ListFunction { .. }
         | ProjectionExpression::StringFunction { .. }
         | ProjectionExpression::ListComprehension(_)
+        | ProjectionExpression::ListQuantifier(_)
         | ProjectionExpression::NumericFunction { .. }
         | ProjectionExpression::Reduce(_)
         | ProjectionExpression::ListIndex { .. }
@@ -1874,6 +2423,120 @@ fn reads_graph(expression: &ProjectionExpression) -> bool {
         expression,
         ProjectionExpression::Pattern(_) | ProjectionExpression::RelationshipValueEndpoint { .. }
     ) || !expression.all_children(|child| !reads_graph(child))
+}
+
+fn is_relationship_list(scope: &Scope, name: &str) -> bool {
+    matches!(scope.0.get(name), Some(BindingType::RelationshipList))
+}
+
+fn reject_relationship_list_ops_in_expression(
+    expression: &ProjectionExpression,
+    scope: &Scope,
+) -> Result<()> {
+    match expression {
+        ProjectionExpression::RelationshipValueEndpoint {
+            endpoint,
+            relationship,
+            ..
+        } => {
+            if let ProjectionExpression::Column(variable) = relationship.as_ref()
+                && is_relationship_list(scope, variable)
+            {
+                return Err(HawDBError::Semantic(format!(
+                    "{}({variable}) requires '{variable}' to be bound by a one-hop relationship pattern, not a relationship list",
+                    endpoint.function_name()
+                )));
+            }
+        }
+        ProjectionExpression::ColumnProperty { column, property }
+            if is_relationship_list(scope, column) =>
+        {
+            return Err(HawDBError::Semantic(format!(
+                "property access '{column}.{property}' is not supported on relationship list '{column}'; use an inline WHERE predicate or a list comprehension"
+            )));
+        }
+        ProjectionExpression::Property { variable, property }
+            if is_relationship_list(scope, variable) =>
+        {
+            return Err(HawDBError::Semantic(format!(
+                "property access '{variable}.{property}' is not supported on relationship list '{variable}'; use an inline WHERE predicate or a list comprehension"
+            )));
+        }
+        _ => {}
+    }
+    let mut error = None;
+    expression.all_children(|child| {
+        if let Err(err) = reject_relationship_list_ops_in_expression(child, scope) {
+            error = Some(err);
+            false
+        } else {
+            true
+        }
+    });
+    match error {
+        Some(err) => Err(err),
+        None => Ok(()),
+    }
+}
+
+fn reject_relationship_list_ops_in_predicate(predicate: &Predicate, scope: &Scope) -> Result<()> {
+    match predicate {
+        Predicate::And(children) | Predicate::Or(children) => {
+            for child in children {
+                reject_relationship_list_ops_in_predicate(child, scope)?;
+            }
+            Ok(())
+        }
+        Predicate::Not(child) => reject_relationship_list_ops_in_predicate(child, scope),
+        Predicate::PropertyEq {
+            variable, property, ..
+        }
+        | Predicate::PropertyNotEq {
+            variable, property, ..
+        }
+        | Predicate::PropertyCompare {
+            variable, property, ..
+        }
+        | Predicate::PropertyListContains {
+            variable, property, ..
+        }
+        | Predicate::PropertyListContainsLower {
+            variable, property, ..
+        }
+        | Predicate::PropertyContains {
+            variable, property, ..
+        }
+        | Predicate::PropertyStartsWith {
+            variable, property, ..
+        }
+        | Predicate::PropertyEndsWith {
+            variable, property, ..
+        }
+        | Predicate::PropertyRegexMatch {
+            variable, property, ..
+        }
+        | Predicate::PropertyIsNull { variable, property }
+        | Predicate::PropertyIsNotNull { variable, property }
+        | Predicate::PropertyIn {
+            variable, property, ..
+        } if is_relationship_list(scope, variable) => Err(HawDBError::Semantic(format!(
+            "property access '{variable}.{property}' is not supported on relationship list '{variable}'; use an inline WHERE predicate or a list comprehension"
+        ))),
+        Predicate::ExpressionEq { expression, value }
+        | Predicate::ExpressionNotEq { expression, value }
+        | Predicate::ExpressionCompare {
+            expression, value, ..
+        }
+        | Predicate::ExpressionContains { expression, value } => {
+            reject_relationship_list_ops_in_expression(expression, scope)?;
+            reject_relationship_list_ops_in_expression(value, scope)
+        }
+        Predicate::ExpressionRegexMatch { expression, .. }
+        | Predicate::ExpressionIn { expression, .. } => {
+            reject_relationship_list_ops_in_expression(expression, scope)
+        }
+        _ => Ok(()),
+    }
 }
 
 fn append_order_projection(planned: &mut PlannedReturns, projection: Projection) {
@@ -1922,6 +2585,7 @@ fn one_hop_pattern(
                 min_hops: 1,
                 max_hops: 1,
                 search: hawdb_cypher::PathSearch::All,
+                predicate: None,
             }),
             // The planner names anonymous nodes itself.
             target: node("", true, target_label),
@@ -1929,17 +2593,117 @@ fn one_hop_pattern(
     })
 }
 
+fn validate_predicate_in_scope(scope: &Scope, predicate: &PropertyPredicate) -> Result<()> {
+    #[cfg_attr(not(target_arch = "wasm32"), stacksafe::stacksafe)]
+    fn collect_unknown(
+        predicate: &PropertyPredicate,
+        scope: &Scope,
+        min_unknown: &mut Option<String>,
+    ) {
+        let mut record = |name: &str| {
+            if !scope.contains_predicate_name(name)
+                && min_unknown.as_deref().is_none_or(|current| name < current)
+            {
+                *min_unknown = Some(name.to_string());
+            }
+        };
+        match predicate {
+            PropertyPredicate::And(children) | PropertyPredicate::Or(children) => {
+                for child in children {
+                    collect_unknown(child, scope, min_unknown);
+                }
+            }
+            PropertyPredicate::Not(child) => collect_unknown(child, scope, min_unknown),
+            PropertyPredicate::BoundRelationshipExists {
+                source_variable,
+                target_variable,
+                ..
+            } => {
+                record(source_variable);
+                record(target_variable);
+            }
+            PropertyPredicate::ExpressionEq { .. }
+            | PropertyPredicate::ExpressionNotEq { .. }
+            | PropertyPredicate::ExpressionCompare { .. }
+            | PropertyPredicate::ExpressionContains { .. }
+            | PropertyPredicate::ExpressionRegexMatch { .. }
+            | PropertyPredicate::ExpressionIn { .. } => {
+                let mut variables = BTreeSet::new();
+                collect_predicate_variables(predicate, &mut variables);
+                for variable in variables {
+                    record(&variable);
+                }
+            }
+            _ => {
+                if let Some(variable) = predicate_variable(predicate) {
+                    record(variable);
+                }
+            }
+        }
+    }
+
+    let mut min_unknown = None;
+    collect_unknown(predicate, scope, &mut min_unknown);
+    if let Some(variable) = min_unknown {
+        return Err(HawDBError::Semantic(format!(
+            "unknown variable '{variable}' in predicate"
+        )));
+    }
+    Ok(())
+}
+
+fn predicate_has_column_variable(predicate: &PropertyPredicate, columns: &ColumnScope<'_>) -> bool {
+    match predicate {
+        PropertyPredicate::BoundRelationshipExists {
+            source_variable,
+            target_variable,
+            ..
+        } => columns.contains_name(source_variable) || columns.contains_name(target_variable),
+        PropertyPredicate::And(_)
+        | PropertyPredicate::Or(_)
+        | PropertyPredicate::Not(_)
+        | PropertyPredicate::ExpressionEq { .. }
+        | PropertyPredicate::ExpressionNotEq { .. }
+        | PropertyPredicate::ExpressionCompare { .. }
+        | PropertyPredicate::ExpressionContains { .. }
+        | PropertyPredicate::ExpressionRegexMatch { .. }
+        | PropertyPredicate::ExpressionIn { .. } => {
+            debug_assert!(
+                false,
+                "compound and expression predicates are handled before fallback"
+            );
+            let mut variables = BTreeSet::new();
+            collect_predicate_variables(predicate, &mut variables);
+            variables
+                .iter()
+                .any(|variable| columns.contains_name(variable))
+        }
+        _ => predicate_variable(predicate).is_some_and(|variable| columns.contains_name(variable)),
+    }
+}
+
 fn bind_predicate(
     predicate: &PropertyPredicate,
     scope: &Scope,
     parameters: &BTreeMap<String, Value>,
 ) -> Result<Predicate> {
-    let graph = scope.graph_names();
-    let columns = scope.columns();
-    let all = graph.union(&columns).cloned().collect();
-    validate_predicate(&all, predicate)?;
+    validate_predicate_in_scope(scope, predicate)?;
+    let graph = scope.graph_view();
+    let columns = scope.column_view();
+    let bound = bind_predicate_unchecked(predicate, scope, &graph, &columns, parameters)?;
+    reject_relationship_list_ops_in_predicate(&bound, scope)?;
+    Ok(bound)
+}
+
+fn bind_predicate_unchecked(
+    predicate: &PropertyPredicate,
+    scope: &Scope,
+    graph: &GraphScope<'_>,
+    columns: &ColumnScope<'_>,
+    parameters: &BTreeMap<String, Value>,
+) -> Result<Predicate> {
     let bind =
-        |expression| plan_scalar_expression_with_columns(&graph, &columns, expression, parameters);
+        |expression| plan_scalar_expression_with_columns(graph, columns, expression, parameters);
     Ok(match predicate {
         // The one-hop existence predicate reads a native node binding. Over
         // any other binding, such as an UNWIND element carried by WITH, it
@@ -1968,18 +2732,18 @@ fn bind_predicate(
         PropertyPredicate::And(children) => Predicate::And(
             children
                 .iter()
-                .map(|child| bind_predicate(child, scope, parameters))
+                .map(|child| bind_predicate_unchecked(child, scope, graph, columns, parameters))
                 .collect::<Result<_>>()?,
         ),
         PropertyPredicate::Or(children) => Predicate::Or(
             children
                 .iter()
-                .map(|child| bind_predicate(child, scope, parameters))
+                .map(|child| bind_predicate_unchecked(child, scope, graph, columns, parameters))
                 .collect::<Result<_>>()?,
         ),
-        PropertyPredicate::Not(child) => {
-            Predicate::Not(Box::new(bind_predicate(child, scope, parameters)?))
-        }
+        PropertyPredicate::Not(child) => Predicate::Not(Box::new(bind_predicate_unchecked(
+            child, scope, graph, columns, parameters,
+        )?)),
         PropertyPredicate::ExpressionEq { expression, value } => {
             super::temporal::eq_predicate(bind(expression)?, bind(value)?)
         }
@@ -2022,6 +2786,10 @@ fn bind_predicate(
                     expression: bind(expression)?,
                     values,
                 },
+                Value::Null => {
+                    let _ = bind(expression)?;
+                    super::binding::null_in_predicate()
+                }
                 value => {
                     return Err(HawDBError::Semantic(format!(
                         "IN predicate requires a list value, got {value:?}"
@@ -2033,7 +2801,7 @@ fn bind_predicate(
             variable,
             property,
             value,
-        } if columns.contains(variable) => Predicate::ExpressionEq {
+        } if columns.contains_name(variable) => Predicate::ExpressionEq {
             expression: column_property(variable, property),
             value: ProjectionExpression::Literal(bind_value(value, parameters)?),
         },
@@ -2041,7 +2809,7 @@ fn bind_predicate(
             variable,
             property,
             value,
-        } if columns.contains(variable) => Predicate::ExpressionNotEq {
+        } if columns.contains_name(variable) => Predicate::ExpressionNotEq {
             expression: column_property(variable, property),
             value: ProjectionExpression::Literal(bind_value(value, parameters)?),
         },
@@ -2050,7 +2818,7 @@ fn bind_predicate(
             property,
             op,
             value,
-        } if columns.contains(variable) => Predicate::ExpressionCompare {
+        } if columns.contains_name(variable) => Predicate::ExpressionCompare {
             expression: column_property(variable, property),
             op: plan_comparison_op(*op),
             value: ProjectionExpression::Literal(bind_value(value, parameters)?),
@@ -2059,13 +2827,13 @@ fn bind_predicate(
             variable,
             property,
             value,
-        } if columns.contains(variable) => Predicate::ExpressionContains {
+        } if columns.contains_name(variable) => Predicate::ExpressionContains {
             expression: column_property(variable, property),
             value: ProjectionExpression::Literal(bind_value(value, parameters)?),
         },
         PropertyPredicate::IsNull { variable, property }
         | PropertyPredicate::IsNotNull { variable, property }
-            if columns.contains(variable) =>
+            if columns.contains_name(variable) =>
         {
             Predicate::ExpressionEq {
                 expression: ProjectionExpression::IsNull {
@@ -2076,14 +2844,16 @@ fn bind_predicate(
             }
         }
         _ => {
-            let mut variables = BTreeSet::new();
-            collect_predicate_variables(predicate, &mut variables);
-            if variables.iter().any(|variable| columns.contains(variable)) {
+            if predicate_has_column_variable(predicate, columns) {
                 return Err(HawDBError::Semantic(
                     "predicate requires a graph binding for this operation".to_string(),
                 ));
             }
-            plan_predicate(predicate, &graph, parameters)?
+            // All compound (`And`/`Or`/`Not`) and `Expression*` variants are
+            // handled above; `plan_predicate` never reads `scope` for the
+            // remaining leaf variants.
+            let empty_scope = BTreeSet::new();
+            plan_predicate(predicate, &empty_scope, parameters)?
         }
     })
 }
@@ -2092,5 +2862,233 @@ fn column_property(column: &str, property: &str) -> ProjectionExpression {
     ProjectionExpression::ColumnProperty {
         column: column.to_string(),
         property: property.to_string(),
+    }
+}
+
+#[cfg(test)]
+mod unique_projection_names_tests {
+    use super::unique_projection_names;
+
+    #[test]
+    fn unique_projection_names_handles_empty_inline_heap_and_suffix_collisions() {
+        assert!(unique_projection_names(Vec::new()).is_empty());
+
+        // Inline (<= 16) path preserves exact #2/#3 collision resolution.
+        assert_eq!(
+            unique_projection_names(vec!["a".into(), "a#2".into(), "a".into(), "a".into()]),
+            vec!["a", "a#2", "a#3", "a#4"]
+        );
+        assert_eq!(
+            unique_projection_names(vec!["a".into(), "a".into(), "a#2".into()]),
+            vec!["a", "a#2", "a#2#2"]
+        );
+
+        let sixteen: Vec<String> = (0..16).map(|i| format!("c{i}")).collect();
+        assert_eq!(unique_projection_names(sixteen.clone()), sixteen);
+
+        // Heap (> 16) path matches the same collision semantics.
+        let mut seventeen: Vec<String> = (0..17).map(|i| format!("c{i}")).collect();
+        seventeen[15] = "c1".into();
+        seventeen[16] = "c1#2".into();
+        seventeen.push("c1".into());
+        let resolved = unique_projection_names(seventeen);
+        assert_eq!(resolved[15], "c1#2");
+        assert_eq!(resolved[16], "c1#2#2");
+        assert_eq!(resolved[17], "c1#3");
+    }
+
+    #[test]
+    fn scope_and_projected_views_match_btreeset_equivalence() {
+        use super::*;
+
+        let mut scope = Scope::default();
+        scope.0.insert(
+            "n".to_string(),
+            BindingType::Graph {
+                kind: GraphEntityKind::Node,
+                column: None,
+            },
+        );
+        scope.0.insert(
+            "g_col".to_string(),
+            BindingType::Graph {
+                kind: GraphEntityKind::Relationship,
+                column: Some("g_col".to_string()),
+            },
+        );
+        scope.0.insert("s".to_string(), BindingType::Scalar);
+        scope.0.insert("u".to_string(), BindingType::Unwound);
+        scope.0.insert("p".to_string(), BindingType::Path);
+        scope
+            .0
+            .insert("rs".to_string(), BindingType::RelationshipList);
+        scope
+            .0
+            .insert("up".to_string(), BindingType::UnmaterializedPath);
+
+        let graph_view = scope.graph_view();
+        let column_view = scope.column_view();
+        let expected_graph = scope.graph_names();
+        let expected_columns = BTreeSet::from([
+            "g_col".to_string(),
+            "s".to_string(),
+            "u".to_string(),
+            "p".to_string(),
+            "rs".to_string(),
+        ]);
+        let expected_all: BTreeSet<String> =
+            expected_graph.union(&expected_columns).cloned().collect();
+
+        assert_eq!(graph_view.to_name_set(), expected_graph);
+        assert_eq!(column_view.to_name_set(), expected_columns);
+        assert_eq!(scope.all_names(), expected_all);
+        for probe in ["n", "g_col", "s", "u", "p", "rs", "up", "missing"] {
+            assert_eq!(
+                graph_view.contains_name(probe),
+                expected_graph.contains(probe)
+            );
+            assert_eq!(
+                column_view.contains_name(probe),
+                expected_columns.contains(probe)
+            );
+        }
+
+        let names = vec!["n".to_string(), "s".to_string(), "x".to_string()];
+        let slots = BTreeMap::from([("n".to_string(), GraphEntityKind::Node)]);
+        let projected = ProjectedColumns {
+            names: &names,
+            slots: &slots,
+        };
+        let expected_projected = BTreeSet::from(["s".to_string(), "x".to_string()]);
+        assert_eq!(projected.to_name_set(), expected_projected);
+        for probe in ["n", "s", "x", "missing"] {
+            assert_eq!(
+                projected.contains_name(probe),
+                expected_projected.contains(probe)
+            );
+        }
+    }
+
+    #[test]
+    fn bind_predicate_hoist_preserves_nested_semantics_and_error_ordering() {
+        use super::*;
+
+        let mut scope = Scope::default();
+        scope.0.insert(
+            "n".to_string(),
+            BindingType::Graph {
+                kind: GraphEntityKind::Node,
+                column: None,
+            },
+        );
+        scope.0.insert(
+            "m".to_string(),
+            BindingType::Graph {
+                kind: GraphEntityKind::Node,
+                column: None,
+            },
+        );
+        scope.0.insert("c".to_string(), BindingType::Unwound);
+        scope
+            .0
+            .insert("up".to_string(), BindingType::UnmaterializedPath);
+        let all = scope.all_names();
+        for probe in ["n", "m", "c", "up", "missing"] {
+            assert_eq!(scope.contains_predicate_name(probe), all.contains(probe));
+        }
+
+        let params = BTreeMap::new();
+        let eq = |var: &str, prop: &str, v: i64| PropertyPredicate::Eq {
+            variable: var.to_string(),
+            property: prop.to_string(),
+            value: AstNode::synthetic(ValueExpressionKind::Literal(Value::Int(v))),
+        };
+
+        // 1. Nested And / Or / Not over mixed graph nodes and column bindings succeeds.
+        let nested_ok = PropertyPredicate::And(vec![
+            eq("n", "a", 1),
+            PropertyPredicate::Or(vec![
+                PropertyPredicate::Not(Box::new(eq("m", "b", 2))),
+                eq("c", "x", 3),
+            ]),
+        ]);
+        let bound = bind_predicate(&nested_ok, &scope, &params).unwrap();
+        assert!(matches!(bound, Predicate::And(_)));
+
+        // 2. Error ordering matches validate_predicate(&scope.all_names(), ...):
+        //    lexicographically smallest unknown variable across the whole tree.
+        let nested_unknown = PropertyPredicate::And(vec![
+            eq("z", "a", 1),
+            PropertyPredicate::Or(vec![
+                PropertyPredicate::Not(Box::new(eq("a", "b", 2))),
+                eq("k", "c", 3),
+            ]),
+        ]);
+        let expected_err = validate_predicate(&all, &nested_unknown).unwrap_err();
+        let actual_err = bind_predicate(&nested_unknown, &scope, &params).unwrap_err();
+        assert_eq!(actual_err.to_string(), expected_err.to_string());
+        assert_eq!(
+            actual_err.to_string(),
+            "semantic error: unknown variable 'a' in predicate"
+        );
+
+        // 3. Expression* unknown variable participates in lexicographic min selection.
+        let expr_unknown = PropertyPredicate::And(vec![
+            eq("z", "a", 1),
+            PropertyPredicate::ExpressionEq {
+                expression: AstNode::synthetic(ScalarExpressionKind::Property {
+                    variable: "b".to_string(),
+                    property: "p".to_string(),
+                }),
+                value: AstNode::synthetic(ScalarExpressionKind::Value(AstNode::synthetic(
+                    ValueExpressionKind::Literal(Value::Int(1)),
+                ))),
+            },
+        ]);
+        let expected_expr_err = validate_predicate(&all, &expr_unknown).unwrap_err();
+        let actual_expr_err = bind_predicate(&expr_unknown, &scope, &params).unwrap_err();
+        assert_eq!(actual_expr_err.to_string(), expected_expr_err.to_string());
+        assert_eq!(
+            actual_expr_err.to_string(),
+            "semantic error: unknown variable 'b' in predicate"
+        );
+
+        // 4. UnmaterializedPath is rejected identically to all_names().
+        let unmat_err = bind_predicate(&eq("up", "p", 1), &scope, &params).unwrap_err();
+        assert_eq!(
+            unmat_err.to_string(),
+            "semantic error: unknown variable 'up' in predicate"
+        );
+
+        // 5. Column variables on graph-only leaves (IdEq and BoundRelationshipExists)
+        //    keep the exact graph-binding error message.
+        let id_col_err = bind_predicate(
+            &PropertyPredicate::IdEq {
+                variable: "c".to_string(),
+                value: AstNode::synthetic(ValueExpressionKind::Literal(Value::Int(1))),
+            },
+            &scope,
+            &params,
+        )
+        .unwrap_err();
+        assert_eq!(
+            id_col_err.to_string(),
+            "semantic error: predicate requires a graph binding for this operation"
+        );
+        let rel_col_err = bind_predicate(
+            &PropertyPredicate::BoundRelationshipExists {
+                source_variable: "n".to_string(),
+                rel_type: "KNOWS".to_string(),
+                direction: RelationshipDirection::Outgoing,
+                target_variable: "c".to_string(),
+            },
+            &scope,
+            &params,
+        )
+        .unwrap_err();
+        assert_eq!(
+            rel_col_err.to_string(),
+            "semantic error: predicate requires a graph binding for this operation"
+        );
     }
 }

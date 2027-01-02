@@ -4,6 +4,7 @@
 //! Parameter-free numeric mutation expressions. Resolve columns once and run a
 //! bounded instruction stream against each original row before publishing writes.
 
+use super::RelationalValueRefCheckpointExt;
 use super::{
     RelationalError, RelationalRow, RelationalScalarType, RelationalTableSchema, RelationalValue,
     RelationalValueRef,
@@ -134,16 +135,195 @@ impl RelationalNumericExpression {
         allocations: Option<&CheckpointDecodeContext>,
     ) -> Result<CompiledNumericExpression<'a>, RelationalError> {
         let nodes = self.node_count()?;
+        // Keep controlled checkpoint decoding on the exact vector_capacity
+        // admission path even for small expressions.
+        if allocations.is_none()
+            && let Some(compiled) = compile_inline(self, schema)?
+        {
+            return Ok(compiled);
+        }
         let mut instructions = match allocations {
             Some(context) => context.vector_capacity(nodes).map_err(admission)?,
             None => Vec::with_capacity(nodes),
         };
         let result_type = compile(self, schema, &mut instructions)?;
         Ok(CompiledNumericExpression {
-            instructions,
+            instructions: Instructions::Heap(instructions.into_boxed_slice()),
             result_type,
         })
     }
+}
+
+pub(super) fn compile_bound<'a>(
+    expression: &'a super::bound_write::BoundNumericExpr,
+    params: &'a super::bound_write::BoundParams,
+    schema: &RelationalTableSchema,
+) -> Result<CompiledNumericExpression<'a>, RelationalError> {
+    let nodes = expression.node_count()?;
+    if let Some(compiled) = compile_bound_inline(expression, params, schema)? {
+        return Ok(compiled);
+    }
+    let mut instructions = Vec::with_capacity(nodes);
+    let result_type = compile_bound_node(expression, params, schema, &mut instructions)?;
+    Ok(CompiledNumericExpression {
+        instructions: Instructions::Heap(instructions.into_boxed_slice()),
+        result_type,
+    })
+}
+
+fn compile_bound_inline<'a>(
+    expression: &'a super::bound_write::BoundNumericExpr,
+    params: &'a super::bound_write::BoundParams,
+    schema: &RelationalTableSchema,
+) -> Result<Option<CompiledNumericExpression<'a>>, RelationalError> {
+    use super::bound_write::BoundNumericExpr as B;
+    let compiled = match expression {
+        B::Column(name) => {
+            let (column, kind) = resolve_column(name.as_ref(), schema)?;
+            Some((Instructions::Column(column), Some(kind)))
+        }
+        B::Value(RelationalValue::BigInt(value)) => {
+            Some((Instructions::Int(*value), Some(LogicalType::Int64)))
+        }
+        B::Param(slot) => match params.get(*slot) {
+            RelationalValue::BigInt(value) => {
+                Some((Instructions::Int(*value), Some(LogicalType::Int64)))
+            }
+            _ => None,
+        },
+        B::Binary { left, op, right } => match (left.as_ref(), right.as_ref()) {
+            (B::Column(name), B::Value(RelationalValue::BigInt(value))) => {
+                let (column, kind) = resolve_column(name.as_ref(), schema)?;
+                let result_type = common_numeric_type(Some(kind), Some(LogicalType::Int64))?;
+                Some((
+                    Instructions::BinaryColumnInt {
+                        column,
+                        value: *value,
+                        op: *op,
+                    },
+                    result_type,
+                ))
+            }
+            (B::Column(name), B::Param(slot)) => match params.get(*slot) {
+                RelationalValue::BigInt(value) => {
+                    let (column, kind) = resolve_column(name.as_ref(), schema)?;
+                    let result_type = common_numeric_type(Some(kind), Some(LogicalType::Int64))?;
+                    Some((
+                        Instructions::BinaryColumnInt {
+                            column,
+                            value: *value,
+                            op: *op,
+                        },
+                        result_type,
+                    ))
+                }
+                _ => None,
+            },
+            (B::Value(RelationalValue::BigInt(value)), B::Column(name)) => {
+                let (column, kind) = resolve_column(name.as_ref(), schema)?;
+                let result_type = common_numeric_type(Some(LogicalType::Int64), Some(kind))?;
+                Some((
+                    Instructions::BinaryIntColumn {
+                        value: *value,
+                        column,
+                        op: *op,
+                    },
+                    result_type,
+                ))
+            }
+            (B::Param(slot), B::Column(name)) => match params.get(*slot) {
+                RelationalValue::BigInt(value) => {
+                    let (column, kind) = resolve_column(name.as_ref(), schema)?;
+                    let result_type = common_numeric_type(Some(LogicalType::Int64), Some(kind))?;
+                    Some((
+                        Instructions::BinaryIntColumn {
+                            value: *value,
+                            column,
+                            op: *op,
+                        },
+                        result_type,
+                    ))
+                }
+                _ => None,
+            },
+            (B::Column(left_name), B::Column(right_name)) => {
+                let (left, left_kind) = resolve_column(left_name.as_ref(), schema)?;
+                let (right, right_kind) = resolve_column(right_name.as_ref(), schema)?;
+                let result_type = common_numeric_type(Some(left_kind), Some(right_kind))?;
+                Some((
+                    Instructions::BinaryColumnColumn {
+                        left,
+                        right,
+                        op: *op,
+                    },
+                    result_type,
+                ))
+            }
+            _ => None,
+        },
+        _ => None,
+    };
+    Ok(
+        compiled.map(|(instructions, result_type)| CompiledNumericExpression {
+            instructions,
+            result_type,
+        }),
+    )
+}
+
+fn compile_bound_node<'a>(
+    expression: &'a super::bound_write::BoundNumericExpr,
+    params: &'a super::bound_write::BoundParams,
+    schema: &RelationalTableSchema,
+    out: &mut Vec<Instruction<'a>>,
+) -> Result<Option<LogicalType>, RelationalError> {
+    use super::bound_write::BoundNumericExpr as B;
+    Ok(match expression {
+        B::Value(value) => {
+            let value = numeric_ref(value.as_ref())?;
+            let kind = (!value.is_null()).then(|| value.logical_type()).flatten();
+            out.push(Instruction::Value(value));
+            kind
+        }
+        B::Param(slot) => {
+            let value = numeric_ref(params.get(*slot).as_ref())?;
+            let kind = (!value.is_null()).then(|| value.logical_type()).flatten();
+            out.push(Instruction::Value(value));
+            kind
+        }
+        B::Column(name) => {
+            let (column, kind) = resolve_column(name.as_ref(), schema)?;
+            out.push(Instruction::Column(column));
+            Some(kind)
+        }
+        B::Binary { left, op, right } => {
+            let left = compile_bound_node(left, params, schema, out)?;
+            let right = compile_bound_node(right, params, schema, out)?;
+            let kind = common_numeric_type(left, right)?;
+            out.push(Instruction::Binary(*op));
+            return Ok(kind);
+        }
+        B::Negate(inner) => {
+            let kind = compile_bound_node(inner, params, schema, out)?;
+            if kind.is_some_and(|kind| !kind.is_numeric()) {
+                return Err(RelationalError::Schema(
+                    "numeric negation requires a numeric operand".into(),
+                ));
+            }
+            out.push(Instruction::Negate);
+            return Ok(kind);
+        }
+        B::Cast { expression, target } => {
+            let kind = compile_bound_node(expression, params, schema, out)?;
+            if kind.is_some_and(|kind| !kind.is_numeric() && !kind.is_utf8()) {
+                return Err(RelationalError::Schema(
+                    "numeric CAST requires a numeric or text operand".into(),
+                ));
+            }
+            out.push(Instruction::Cast(*target));
+            Some(target.logical_type())
+        }
+    })
 }
 
 fn admission(error: hawdb_core::HawDBError) -> RelationalError {
@@ -153,8 +333,120 @@ fn execution(error: hawdb_core::HawDBError) -> RelationalError {
     RelationalError::Constraint(error.to_string())
 }
 
+// Each inline variant stays within 24 bytes (size_of::<Vec<_>>()) so
+// ResolvedUpdateValue does not grow and non-numeric updates never pay extra
+// bytes in apply_update's assignment buffer.
+enum Instructions<'a> {
+    Column(usize),
+    Int(i64),
+    BinaryColumnInt {
+        column: usize,
+        value: i64,
+        op: NumericBinaryOp,
+    },
+    BinaryIntColumn {
+        value: i64,
+        column: usize,
+        op: NumericBinaryOp,
+    },
+    BinaryColumnColumn {
+        left: usize,
+        right: usize,
+        op: NumericBinaryOp,
+    },
+    // Box<[Instruction]> is 16 bytes, keeping Instructions at 24 bytes
+    // (size_of::<Vec<_>>()) without an extra heap header or growing
+    // ResolvedUpdateValue across non-numeric updates.
+    Heap(Box<[Instruction<'a>]>),
+}
+
+#[cfg(target_pointer_width = "64")]
+const _: () =
+    assert!(std::mem::size_of::<Instructions<'_>>() == std::mem::size_of::<Vec<Instruction<'_>>>());
+
+fn resolve_column(
+    name: &str,
+    schema: &RelationalTableSchema,
+) -> Result<(usize, LogicalType), RelationalError> {
+    let index = schema.column_position(name).ok_or_else(|| {
+        RelationalError::Schema(format!(
+            "numeric expression references unknown column {name}"
+        ))
+    })?;
+    let kind = schema.columns[index].scalar_type.logical_type();
+    if !kind.is_numeric() && !kind.is_utf8() {
+        return Err(RelationalError::Schema(
+            "numeric expression requires numeric or CAST text operands".into(),
+        ));
+    }
+    Ok((index, kind))
+}
+
+fn compile_inline<'a>(
+    expression: &'a RelationalNumericExpression,
+    schema: &RelationalTableSchema,
+) -> Result<Option<CompiledNumericExpression<'a>>, RelationalError> {
+    use RelationalNumericExpression as N;
+    let compiled = match expression {
+        N::Column(name) => {
+            let (column, kind) = resolve_column(name, schema)?;
+            Some((Instructions::Column(column), Some(kind)))
+        }
+        N::Value(RelationalValue::BigInt(value)) => {
+            Some((Instructions::Int(*value), Some(LogicalType::Int64)))
+        }
+        N::Binary { left, op, right } => match (left.as_ref(), right.as_ref()) {
+            (N::Column(name), N::Value(RelationalValue::BigInt(value))) => {
+                let (column, kind) = resolve_column(name, schema)?;
+                let result_type = common_numeric_type(Some(kind), Some(LogicalType::Int64))?;
+                Some((
+                    Instructions::BinaryColumnInt {
+                        column,
+                        value: *value,
+                        op: *op,
+                    },
+                    result_type,
+                ))
+            }
+            (N::Value(RelationalValue::BigInt(value)), N::Column(name)) => {
+                let (column, kind) = resolve_column(name, schema)?;
+                let result_type = common_numeric_type(Some(LogicalType::Int64), Some(kind))?;
+                Some((
+                    Instructions::BinaryIntColumn {
+                        value: *value,
+                        column,
+                        op: *op,
+                    },
+                    result_type,
+                ))
+            }
+            (N::Column(left_name), N::Column(right_name)) => {
+                let (left, left_kind) = resolve_column(left_name, schema)?;
+                let (right, right_kind) = resolve_column(right_name, schema)?;
+                let result_type = common_numeric_type(Some(left_kind), Some(right_kind))?;
+                Some((
+                    Instructions::BinaryColumnColumn {
+                        left,
+                        right,
+                        op: *op,
+                    },
+                    result_type,
+                ))
+            }
+            _ => None,
+        },
+        _ => None,
+    };
+    Ok(
+        compiled.map(|(instructions, result_type)| CompiledNumericExpression {
+            instructions,
+            result_type,
+        }),
+    )
+}
+
 pub(super) struct CompiledNumericExpression<'a> {
-    instructions: Vec<Instruction<'a>>,
+    instructions: Instructions<'a>,
     pub(super) result_type: Option<LogicalType>,
 }
 
@@ -177,17 +469,7 @@ fn compile<'a>(
             (Instruction::Value(value), value.logical_type())
         }
         RelationalNumericExpression::Column(name) => {
-            let index = schema.column_position(name).ok_or_else(|| {
-                RelationalError::Schema(format!(
-                    "numeric expression references unknown column {name}"
-                ))
-            })?;
-            let kind = schema.columns[index].scalar_type.logical_type();
-            if !kind.is_numeric() && !kind.is_utf8() {
-                return Err(RelationalError::Schema(
-                    "numeric expression requires numeric or CAST text operands".into(),
-                ));
-            }
+            let (index, kind) = resolve_column(name, schema)?;
             (Instruction::Column(index), Some(kind))
         }
         RelationalNumericExpression::Binary { left, op, right } => {
@@ -249,10 +531,36 @@ impl CompiledNumericExpression<'_> {
         &'a self,
         row: &'a RelationalRow,
     ) -> Result<ValueRef<'a>, RelationalError> {
+        let instructions = match &self.instructions {
+            Instructions::Column(index) => {
+                return numeric_ref(row.values()[*index].as_ref());
+            }
+            Instructions::Int(value) => {
+                return Ok(ValueRef::Int(*value));
+            }
+            Instructions::BinaryColumnInt { column, value, op } => {
+                let left = numeric_ref(row.values()[*column].as_ref())?;
+                return result_ref(
+                    evaluate_numeric(left, *op, ValueRef::Int(*value)).map_err(execution)?,
+                );
+            }
+            Instructions::BinaryIntColumn { value, column, op } => {
+                let right = numeric_ref(row.values()[*column].as_ref())?;
+                return result_ref(
+                    evaluate_numeric(ValueRef::Int(*value), *op, right).map_err(execution)?,
+                );
+            }
+            Instructions::BinaryColumnColumn { left, right, op } => {
+                let left = numeric_ref(row.values()[*left].as_ref())?;
+                let right = numeric_ref(row.values()[*right].as_ref())?;
+                return result_ref(evaluate_numeric(left, *op, right).map_err(execution)?);
+            }
+            Instructions::Heap(instructions) => instructions.as_ref(),
+        };
         // A binary expression of depth 64 requires at most 65 live operands.
         let mut stack = [ValueRef::Null; MAX_NUMERIC_EXPRESSION_DEPTH + 2];
         let mut len = 0;
-        for instruction in &self.instructions {
+        for instruction in instructions {
             match instruction {
                 Instruction::Value(value) => {
                     stack[len] = *value;
@@ -322,4 +630,125 @@ pub(super) fn validate_numeric_comparison(
     right: Option<LogicalType>,
 ) -> Result<(), RelationalError> {
     common_numeric_type(left, right).map(|_| ())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::relational::RelationalColumnSchema;
+
+    fn test_schema() -> RelationalTableSchema {
+        RelationalTableSchema {
+            name: "t".to_string(),
+            columns: vec![RelationalColumnSchema {
+                name: "v".to_string(),
+                scalar_type: RelationalScalarType::BigInt,
+                nullable: true,
+                default: None,
+            }],
+            primary_key: vec![],
+            foreign_keys: vec![],
+            unique_constraints: vec![],
+            indexes: vec![],
+            materialized_view: None,
+        }
+    }
+
+    #[test]
+    fn compiled_numeric_inlines_up_to_four_nodes_and_spills_past_four() {
+        let schema = test_schema();
+        let row = RelationalRow::new(vec![RelationalValue::BigInt(10)]);
+        let col = || Box::new(RelationalNumericExpression::Column("v".to_string()));
+        let lit = |v| {
+            Box::new(RelationalNumericExpression::Value(RelationalValue::BigInt(
+                v,
+            )))
+        };
+
+        // Single column and single int literal stay inline.
+        let col_expr = col();
+        let compiled_col = col_expr.compile(&schema, None).unwrap();
+        assert!(matches!(compiled_col.instructions, Instructions::Column(0)));
+        assert_eq!(compiled_col.evaluate(&row).unwrap(), ValueRef::Int(10));
+
+        let int_expr = lit(7);
+        let compiled_int = int_expr.compile(&schema, None).unwrap();
+        assert!(matches!(compiled_int.instructions, Instructions::Int(7)));
+        assert_eq!(compiled_int.evaluate(&row).unwrap(), ValueRef::Int(7));
+
+        // 3-node binary forms stay inline without growing CompiledNumericExpression.
+        let expr3 = RelationalNumericExpression::Binary {
+            left: col(),
+            op: NumericBinaryOp::Add,
+            right: lit(1),
+        };
+        let compiled3 = expr3.compile(&schema, None).unwrap();
+        assert!(matches!(
+            compiled3.instructions,
+            Instructions::BinaryColumnInt {
+                column: 0,
+                value: 1,
+                op: NumericBinaryOp::Add
+            }
+        ));
+        assert_eq!(compiled3.evaluate(&row).unwrap(), ValueRef::Int(11));
+
+        let expr_rev = RelationalNumericExpression::Binary {
+            left: lit(20),
+            op: NumericBinaryOp::Subtract,
+            right: col(),
+        };
+        let compiled_rev = expr_rev.compile(&schema, None).unwrap();
+        assert!(matches!(
+            compiled_rev.instructions,
+            Instructions::BinaryIntColumn {
+                value: 20,
+                column: 0,
+                op: NumericBinaryOp::Subtract
+            }
+        ));
+        assert_eq!(compiled_rev.evaluate(&row).unwrap(), ValueRef::Int(10));
+
+        let expr_cols = RelationalNumericExpression::Binary {
+            left: col(),
+            op: NumericBinaryOp::Add,
+            right: col(),
+        };
+        let compiled_cols = expr_cols.compile(&schema, None).unwrap();
+        assert!(matches!(
+            compiled_cols.instructions,
+            Instructions::BinaryColumnColumn {
+                left: 0,
+                right: 0,
+                op: NumericBinaryOp::Add
+            }
+        ));
+        assert_eq!(compiled_cols.evaluate(&row).unwrap(), ValueRef::Int(20));
+
+        // Non-inlineable forms (negate, float literal, deeper trees) use Heap.
+        let expr4 = RelationalNumericExpression::Negate(Box::new(expr3.clone()));
+        let compiled4 = expr4.compile(&schema, None).unwrap();
+        assert!(matches!(compiled4.instructions, Instructions::Heap(ref v) if v.len() == 4));
+        assert_eq!(compiled4.evaluate(&row).unwrap(), ValueRef::Int(-11));
+
+        let expr5 = RelationalNumericExpression::Binary {
+            left: Box::new(expr3.clone()),
+            op: NumericBinaryOp::Add,
+            right: lit(2),
+        };
+        let compiled5 = expr5.compile(&schema, None).unwrap();
+        assert!(matches!(compiled5.instructions, Instructions::Heap(ref v) if v.len() == 5));
+        assert_eq!(compiled5.evaluate(&row).unwrap(), ValueRef::Int(13));
+
+        // Controlled checkpoint path keeps Heap + exact admission accounting.
+        let controlled_ctx = CheckpointDecodeContext {
+            work: crate::background::CheckpointWorkContext::new(
+                hawdb_core::RuntimeTaskContext::default(),
+            ),
+            memory: Default::default(),
+        };
+        let controlled = expr3.compile(&schema, Some(&controlled_ctx)).unwrap();
+        assert!(matches!(controlled.instructions, Instructions::Heap(ref v) if v.len() == 3));
+        assert_eq!(controlled.evaluate(&row).unwrap(), ValueRef::Int(11));
+    }
 }

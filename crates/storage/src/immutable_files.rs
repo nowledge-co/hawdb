@@ -147,6 +147,10 @@ pub(crate) struct ImmutableFileHandles {
     /// that object consumes the entry; see [`Self::mount`]. Bounded by
     /// [`MOUNT_VERIFICATION_RECORDS_PER_PROJECT`].
     mount_verified: Mutex<MountVerificationRecords>,
+    /// Page-checksummed `CheckpointArtifact` objects mounted lazily in
+    /// `OutOfCore` mode (verified on length + stamp only; demand reads verify
+    /// per-page CRC32C/SHA-256 and `scrub_storage` verifies full-file SHA-256).
+    deferred_verification: Mutex<MountVerificationRecords>,
     /// Serializes every cold open with retirement. Order: `opening`, then
     /// `checkpoint_validation` (only ever tried), then `handles`.
     opening: OpeningGate,
@@ -215,6 +219,7 @@ impl ImmutableFileHandles {
             access_tick: AtomicU64::new(0),
             bindings: Mutex::new(BTreeMap::new()),
             mount_verified: Mutex::new(MountVerificationRecords::default()),
+            deferred_verification: Mutex::new(MountVerificationRecords::default()),
             opening: OpeningGate::default(),
             checkpoint_validation: RwLock::new(()),
         }
@@ -296,6 +301,10 @@ impl ImmutableFileHandles {
             .lock()
             .unwrap_or_else(|error| error.into_inner())
             .remove(&reference);
+        self.deferred_verification
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .remove(&reference);
         self.bindings
             .lock()
             .unwrap_or_else(|error| error.into_inner())
@@ -330,6 +339,22 @@ impl ImmutableFileHandles {
         self.mount_controlled(path, binding, context, &mut ValidationAdmission(|_| Ok(())))
     }
 
+    pub(crate) fn mount_lazy(
+        &self,
+        path: &Path,
+        binding: ImmutableFileBinding,
+        context: &FileOpenContext,
+    ) -> io::Result<()> {
+        self.mount_controlled_with_alias_mode(
+            path,
+            binding,
+            context,
+            &mut ValidationAdmission(|_| Ok(())),
+            true,
+            true,
+        )
+    }
+
     /// Like [`Self::mount`] for a read-only admission: verifies the object and
     /// binds `path` to it in memory, but never links an alias into place.
     /// Read-only opens of a bound path read the object directly (#2029).
@@ -339,12 +364,29 @@ impl ImmutableFileHandles {
         binding: ImmutableFileBinding,
         context: &FileOpenContext,
     ) -> io::Result<()> {
-        self.mount_controlled_with_alias(
+        self.mount_controlled_with_alias_mode(
             path,
             binding,
             context,
             &mut ValidationAdmission(|_| Ok(())),
             false,
+            false,
+        )
+    }
+
+    pub(crate) fn mount_lazy_read_only(
+        &self,
+        path: &Path,
+        binding: ImmutableFileBinding,
+        context: &FileOpenContext,
+    ) -> io::Result<()> {
+        self.mount_controlled_with_alias_mode(
+            path,
+            binding,
+            context,
+            &mut ValidationAdmission(|_| Ok(())),
+            false,
+            true,
         )
     }
 
@@ -355,16 +397,17 @@ impl ImmutableFileHandles {
         context: &FileOpenContext,
         control: &mut impl crate::file_io::ReadAdmissionControl,
     ) -> io::Result<()> {
-        self.mount_controlled_with_alias(path, binding, context, control, true)
+        self.mount_controlled_with_alias_mode(path, binding, context, control, true, false)
     }
 
-    fn mount_controlled_with_alias(
+    fn mount_controlled_with_alias_mode(
         &self,
         path: &Path,
         binding: ImmutableFileBinding,
         context: &FileOpenContext,
         control: &mut impl crate::file_io::ReadAdmissionControl,
         install_alias: bool,
+        lazy_verify: bool,
     ) -> io::Result<()> {
         // Mount validation uses a transient handle and a fixed-size buffer;
         // mounting an unopened artifact must not warm the descriptor cache.
@@ -374,6 +417,40 @@ impl ImmutableFileHandles {
             .lock()
             .unwrap_or_else(|error| error.into_inner())
             .remove(&binding.reference);
+        self.deferred_verification
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .remove(&binding.reference);
+        if lazy_verify {
+            control.checkpoint()?;
+            let file = OpenOptions::new()
+                .read(true)
+                .descriptor_kind(DescriptorKind::Transient)
+                .open_with_context(&binding.object_path, context)?;
+            let metadata = file.metadata()?;
+            if !metadata.is_file() || metadata.len() != binding.reference.byte_length {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "immutable handle identity length mismatch",
+                ));
+            }
+            let stamp = file.with_native(ObjectStamp::of_native).ok();
+            let reference = binding.reference;
+            let mounted = if install_alias {
+                self.mount_alias(path, binding, &file)
+            } else {
+                self.bind(path, binding)
+            };
+            if mounted.is_ok()
+                && let Some(stamp) = stamp
+            {
+                self.deferred_verification
+                    .lock()
+                    .unwrap_or_else(|error| error.into_inner())
+                    .insert(reference, stamp, MOUNT_VERIFICATION_RECORDS_PER_PROJECT);
+            }
+            return mounted;
+        }
         let (verified, hashed, check) = Self::open_verified_object_controlled_from(
             Some(&binding),
             None,
@@ -607,12 +684,22 @@ impl ImmutableFileHandles {
         }
         self.state.record_cache_miss();
         // Consume the mount's one-shot record whether or not it still matches.
+        // For lazy-mounted page-checksummed OutOfCore objects, peek the stamp
+        // so re-opens after descriptor eviction also keep per-page verification.
         let mount_verified = match (source, binding) {
             (None, Some(binding)) => self
                 .mount_verified
                 .lock()
                 .unwrap_or_else(|error| error.into_inner())
-                .remove(&binding.reference),
+                .remove(&binding.reference)
+                .or_else(|| {
+                    self.deferred_verification
+                        .lock()
+                        .unwrap_or_else(|error| error.into_inner())
+                        .records
+                        .get(&binding.reference)
+                        .map(|&(_, stamp)| stamp)
+                }),
             _ => None,
         };
         let (file, validated, check) = Self::open_verified_object_controlled_from(

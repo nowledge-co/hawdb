@@ -14,6 +14,8 @@
 
 //! Storage-neutral relational statement compilation and execution contracts.
 
+#![cfg_attr(not(test), warn(clippy::print_stdout, clippy::print_stderr))]
+
 #[doc(hidden)]
 pub mod aggregate;
 mod append;
@@ -25,6 +27,7 @@ pub mod field_plan;
 pub mod index_access;
 #[doc(hidden)]
 pub mod index_runtime;
+mod json_extract;
 mod literal_coercion;
 mod materialized_view;
 mod read_profile;
@@ -71,9 +74,11 @@ pub use read_profile::{
 // These are internal ownership seams. Hosts continue to use the embedded facade.
 #[doc(hidden)]
 pub use statement::{
-    compile_prepared_data_modifying_cte_query, compile_prepared_relational_statement_with_result,
-    compile_relational_statement_sql, compile_relational_statement_sql_with_result,
-    materialize_data_modifying_ctes, CompiledDataModifyingCteQuery, CompiledRelationalStatement,
+    compile_prepared_data_modifying_cte_query, compile_prepared_relational_statement_bound,
+    compile_prepared_relational_statement_cached,
+    compile_prepared_relational_statement_with_result, compile_relational_statement_sql,
+    compile_relational_statement_sql_with_result, materialize_data_modifying_ctes,
+    CompiledBoundRelationalStatement, CompiledDataModifyingCteQuery, CompiledRelationalStatement,
     RelationalDataModifyingCte, RelationalReturningProjection,
 };
 
@@ -197,22 +202,60 @@ pub fn bind_relational_value(value: SqlValue, parameters: &[Value]) -> Result<Re
 #[doc(hidden)]
 pub fn compile_column(column: SqlColumnDefinition) -> Result<RelationalColumnSchema> {
     let scalar_type = compile_data_type(column.data_type);
+    let default = column
+        .default
+        .map(|default| match default {
+            SqlColumnDefault::Literal(value) => {
+                compile_schema_value(value, scalar_type).map(RelationalColumnDefault::Literal)
+            }
+            SqlColumnDefault::UuidV7 => Ok(RelationalColumnDefault::UuidV7),
+            SqlColumnDefault::CurrentTimestamp(kind) => {
+                Ok(RelationalColumnDefault::CurrentTimestamp(kind))
+            }
+            SqlColumnDefault::Identity(spec) => {
+                if scalar_type != RelationalScalarType::BigInt {
+                    return Err(HawDBError::Semantic(format!(
+                        "identity column {} must be BIGINT",
+                        column.name
+                    )));
+                }
+                if column.nullable {
+                    return Err(HawDBError::Semantic(format!(
+                        "identity column {} must be NOT NULL",
+                        column.name
+                    )));
+                }
+                if spec.increment == 0 {
+                    return Err(HawDBError::Semantic("INCREMENT must not be zero".into()));
+                }
+                if spec.increment > 0 && spec.start < 1 {
+                    return Err(HawDBError::Semantic(format!(
+                        "START value ({}) cannot be less than minimum value (1)",
+                        spec.start
+                    )));
+                }
+                if spec.increment < 0 && spec.start > -1 {
+                    return Err(HawDBError::Semantic(format!(
+                        "START value ({}) cannot be greater than maximum value (-1)",
+                        spec.start
+                    )));
+                }
+                Ok(RelationalColumnDefault::Identity(
+                    hawdb_storage::relational::RelationalIdentitySpec {
+                        always: spec.always,
+                        start: spec.start,
+                        increment: spec.increment,
+                        next_value: Some(spec.start),
+                    },
+                ))
+            }
+        })
+        .transpose()?;
     Ok(RelationalColumnSchema {
         name: column.name,
         scalar_type,
         nullable: column.nullable,
-        default: column
-            .default
-            .map(|default| match default {
-                SqlColumnDefault::Literal(value) => {
-                    compile_schema_value(value, scalar_type).map(RelationalColumnDefault::Literal)
-                }
-                SqlColumnDefault::UuidV7 => Ok(RelationalColumnDefault::UuidV7),
-                SqlColumnDefault::CurrentTimestamp(kind) => {
-                    Ok(RelationalColumnDefault::CurrentTimestamp(kind))
-                }
-            })
-            .transpose()?,
+        default,
     })
 }
 
@@ -303,24 +346,30 @@ fn insert_column_positions(
     if names.is_empty() {
         return Ok((0..arity).collect());
     }
-    let mut seen = std::collections::BTreeSet::new();
-    names
-        .iter()
-        .map(|name| {
-            let position = columns
-                .iter()
-                .position(|column| column.name == *name)
-                .ok_or_else(|| {
-                    HawDBError::Semantic(format!("table {table} has no column {name}"))
-                })?;
-            if !seen.insert(position) {
-                return Err(HawDBError::Semantic(format!(
-                    "INSERT column {name} is specified more than once"
-                )));
-            }
-            Ok(position)
-        })
-        .collect()
+    let mut seen_mask = 0u64;
+    let mut seen = (columns.len() > 64).then(std::collections::BTreeSet::new);
+    let mut positions = Vec::with_capacity(names.len());
+    for name in names {
+        let position = columns
+            .iter()
+            .position(|column| column.name == *name)
+            .ok_or_else(|| HawDBError::Semantic(format!("table {table} has no column {name}")))?;
+        let duplicate = if let Some(seen) = &mut seen {
+            !seen.insert(position)
+        } else {
+            let bit = 1u64 << position;
+            let exists = (seen_mask & bit) != 0;
+            seen_mask |= bit;
+            exists
+        };
+        if duplicate {
+            return Err(HawDBError::Semantic(format!(
+                "INSERT column {name} is specified more than once"
+            )));
+        }
+        positions.push(position);
+    }
+    Ok(positions)
 }
 
 #[doc(hidden)]

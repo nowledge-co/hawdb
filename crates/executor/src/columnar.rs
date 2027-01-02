@@ -16,8 +16,12 @@
 
 use hawdb_core::{HawDBError, LogicalType, Result, Value, ValueRef};
 use hawdb_plan_cypher::ComparisonOp;
-use hawdb_storage::relational::{RelationalKey, RelationalValue};
+use hawdb_storage_contracts::relational::{RelationalKey, RelationalValue};
 use std::sync::Arc;
+
+mod simd;
+use simd::SimdCmpOp;
+pub use simd::{sum_i64_bitmap, sum_i64_slice, Int64SumOverflow};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct SlotId(pub u32);
@@ -642,6 +646,38 @@ impl SelectionBuilder {
         }
     }
 
+    #[inline]
+    fn select_word(&mut self, word_idx: usize, mut word: u64) {
+        if word == 0 {
+            return;
+        }
+        let count = word.count_ones() as usize;
+        let next_selected = self.selected.saturating_add(count);
+        if let Some(words) = &mut self.bitmap_words {
+            words[word_idx] |= word;
+            self.selected = next_selected;
+            return;
+        }
+        if next_selected.saturating_mul(8) > self.len {
+            let rows = std::mem::take(&mut self.sparse_rows);
+            let mut words = vec![0u64; self.len.div_ceil(u64::BITS as usize)];
+            for row in rows {
+                let row = row as usize;
+                words[row / u64::BITS as usize] |= 1u64 << (row % u64::BITS as usize);
+            }
+            words[word_idx] |= word;
+            self.bitmap_words = Some(words);
+            self.selected = next_selected;
+            return;
+        }
+        let base = (word_idx * u64::BITS as usize) as u32;
+        while word != 0 {
+            self.sparse_rows.push(base + word.trailing_zeros());
+            word &= word - 1;
+        }
+        self.selected = next_selected;
+    }
+
     fn finish(self) -> Selection {
         if self.selected == self.len {
             return Selection::all(self.len);
@@ -687,14 +723,29 @@ impl Iterator for SelectionIter<'_> {
                 Some(row)
             }
             Selection::Bitmap { len, words, .. } => {
-                while self.cursor < *len {
-                    let row = self.cursor;
-                    self.cursor = self.cursor.saturating_add(1);
-                    if words[row / u64::BITS as usize] & (1u64 << (row % u64::BITS as usize)) != 0 {
-                        return Some(row);
-                    }
+                if self.cursor >= *len {
+                    return None;
                 }
-                None
+                let mut word_idx = self.cursor / u64::BITS as usize;
+                let bit_offset = self.cursor % u64::BITS as usize;
+                let mut word = words[word_idx] & (!0u64 << bit_offset);
+                loop {
+                    if word != 0 {
+                        let row = word_idx * u64::BITS as usize + word.trailing_zeros() as usize;
+                        if row < *len {
+                            self.cursor = row + 1;
+                            return Some(row);
+                        }
+                        self.cursor = *len;
+                        return None;
+                    }
+                    word_idx += 1;
+                    if word_idx * u64::BITS as usize >= *len {
+                        self.cursor = *len;
+                        return None;
+                    }
+                    word = words[word_idx];
+                }
             }
         }
     }
@@ -877,6 +928,37 @@ impl ColumnarBatch {
         let column = self.column(slot).ok_or_else(|| {
             HawDBError::Execution(format!("unknown columnar aggregate slot {}", slot.0))
         })?;
+        let validity = match column.as_ref() {
+            ColumnVector::Bool { validity, .. }
+            | ColumnVector::Int64 { validity, .. }
+            | ColumnVector::Float64 { validity, .. }
+            | ColumnVector::Utf8 { validity, .. } => Some(validity),
+            ColumnVector::NodeId(_) | ColumnVector::RelationalRowLocator(_) => {
+                return Ok(self.selection.selected_count());
+            }
+            ColumnVector::Dynamic(_) => None,
+        };
+        if let Some(validity) = validity {
+            return Ok(match (&self.selection, validity) {
+                (_, Validity::All { .. }) => self.selection.selected_count(),
+                (Selection::All { .. }, Validity::Bitmap { .. }) => validity.valid_count(),
+                (
+                    Selection::Bitmap {
+                        len: sel_len,
+                        words: sel_words,
+                        ..
+                    },
+                    Validity::Bitmap {
+                        len: val_len,
+                        words: val_words,
+                    },
+                ) => simd::count_bitmap_and(sel_words, val_words, (*sel_len).min(*val_len)),
+                (Selection::Indices { rows, .. }, Validity::Bitmap { .. }) => rows
+                    .iter()
+                    .filter(|&&row| validity.is_valid(row as usize))
+                    .count(),
+            });
+        }
         Ok(self
             .selection
             .iter()
@@ -894,16 +976,62 @@ impl ColumnarBatch {
                 column.column_type()
             )));
         };
-        let mut sum = None::<i64>;
-        for row in self.selection.iter() {
-            if validity.is_valid(row) {
-                sum =
-                    Some(sum.unwrap_or(0).checked_add(values[row]).ok_or_else(|| {
-                        HawDBError::Execution("columnar Int64 SUM overflow".into())
-                    })?);
+        let overflow = || HawDBError::Execution("columnar Int64 SUM overflow".into());
+        match (&self.selection, validity) {
+            (Selection::All { len }, Validity::All { .. }) => {
+                let slice = &values[..(*len).min(values.len())];
+                simd::sum_i64_slice(slice).map_err(|_| overflow())
+            }
+            (Selection::All { len }, Validity::Bitmap { words, len: vlen }) => {
+                simd::sum_i64_bitmap(values, words, (*len).min(*vlen)).map_err(|_| overflow())
+            }
+            (
+                Selection::Bitmap {
+                    len: sel_len,
+                    words: sel_words,
+                    ..
+                },
+                Validity::All { len: vlen },
+            ) => simd::sum_i64_bitmap(values, sel_words, (*sel_len).min(*vlen))
+                .map_err(|_| overflow()),
+            (
+                Selection::Bitmap {
+                    len: sel_len,
+                    words: sel_words,
+                    ..
+                },
+                Validity::Bitmap {
+                    len: vlen,
+                    words: val_words,
+                },
+            ) => simd::sum_i64_bitmap_and(values, sel_words, val_words, (*sel_len).min(*vlen))
+                .map_err(|_| overflow()),
+            (Selection::Indices { rows, .. }, Validity::All { .. }) => {
+                let mut sum = None::<i64>;
+                for &row in rows.iter() {
+                    sum = Some(
+                        sum.unwrap_or(0)
+                            .checked_add(values[row as usize])
+                            .ok_or_else(overflow)?,
+                    );
+                }
+                Ok(sum)
+            }
+            (Selection::Indices { rows, .. }, Validity::Bitmap { .. }) => {
+                let mut sum = None::<i64>;
+                for &row in rows.iter() {
+                    let row = row as usize;
+                    if validity.is_valid(row) {
+                        sum = Some(
+                            sum.unwrap_or(0)
+                                .checked_add(values[row])
+                                .ok_or_else(overflow)?,
+                        );
+                    }
+                }
+                Ok(sum)
             }
         }
-        Ok(sum)
     }
 
     pub fn estimated_memory_bytes(&self) -> usize {
@@ -992,13 +1120,18 @@ pub fn filter_boolean_column(
         )));
     };
     let expected = u8::from(expected);
-    let mut output = SelectionBuilder::new(input.len());
-    for row in input.iter() {
-        if validity.is_valid(row) && values[row] == expected {
-            output.select(row);
+    if matches!(input, Selection::Indices { .. }) {
+        let mut output = SelectionBuilder::new(input.len());
+        for row in input.iter() {
+            if validity.is_valid(row) && values[row] == expected {
+                output.select(row);
+            }
         }
+        return Ok(output.finish());
     }
-    Ok(output.finish())
+    filter_by_word_mask(values, validity.view(), input, |chunk| {
+        simd::compare_bool_chunk(chunk, expected)
+    })
 }
 
 pub fn filter_int64_values(
@@ -1018,26 +1151,43 @@ pub fn filter_int64_values_view(
     predicate: NumericPredicate,
     expected: NumericLiteral,
 ) -> Result<Selection> {
-    match predicate {
-        NumericPredicate::Eq => match expected {
-            NumericLiteral::Int(expected) => {
+    if values.len() != validity.len() || values.len() != input.len() {
+        return Err(HawDBError::Execution(format!(
+            "numeric filter has {} values, {} validity entries, and {} selected input rows",
+            values.len(),
+            validity.len(),
+            input.len()
+        )));
+    }
+    match (predicate, expected) {
+        (NumericPredicate::Eq, NumericLiteral::Int(expected)) => {
+            if matches!(input, Selection::Indices { .. }) {
                 filter_numeric_values(values, validity, input, |actual| actual == expected)
+            } else {
+                filter_by_word_mask(values, validity, input, |chunk| {
+                    simd::compare_i64_chunk(chunk, expected, SimdCmpOp::Eq)
+                })
             }
-            NumericLiteral::Float(_) => filter_numeric_values(values, validity, input, |_| false),
-        },
-        NumericPredicate::Compare(op) => match expected {
-            NumericLiteral::Int(expected) => {
+        }
+        (NumericPredicate::Eq, NumericLiteral::Float(_)) => Ok(Selection::none(input.len())),
+        (NumericPredicate::Compare(op), NumericLiteral::Int(expected)) => {
+            if matches!(input, Selection::Indices { .. }) {
                 filter_ordered_values(values, validity, input, op, expected, |actual| actual)
+            } else {
+                let simd_op = simd_cmp_op(op);
+                filter_by_word_mask(values, validity, input, |chunk| {
+                    simd::compare_i64_chunk(chunk, expected, simd_op)
+                })
             }
-            NumericLiteral::Float(expected) => filter_ordered_values(
-                values,
-                validity,
-                input,
-                op,
-                float_total_order_key(expected),
-                |actual| float_total_order_key(actual as f64),
-            ),
-        },
+        }
+        (NumericPredicate::Compare(op), NumericLiteral::Float(expected)) => filter_ordered_values(
+            values,
+            validity,
+            input,
+            op,
+            float_total_order_key(expected),
+            |actual| float_total_order_key(actual as f64),
+        ),
     }
 }
 
@@ -1058,28 +1208,49 @@ pub fn filter_float64_values_view(
     predicate: NumericPredicate,
     expected: NumericLiteral,
 ) -> Result<Selection> {
-    match predicate {
-        NumericPredicate::Eq => match expected {
-            NumericLiteral::Int(_) => filter_numeric_values(values, validity, input, |_| false),
-            NumericLiteral::Float(expected) => {
+    if values.len() != validity.len() || values.len() != input.len() {
+        return Err(HawDBError::Execution(format!(
+            "numeric filter has {} values, {} validity entries, and {} selected input rows",
+            values.len(),
+            validity.len(),
+            input.len()
+        )));
+    }
+    match (predicate, expected) {
+        (NumericPredicate::Eq, NumericLiteral::Int(_)) => Ok(Selection::none(input.len())),
+        (NumericPredicate::Eq, NumericLiteral::Float(expected)) => {
+            let expected_key = float_total_order_key(expected);
+            if matches!(input, Selection::Indices { .. }) {
                 filter_numeric_values(values, validity, input, |actual| {
-                    actual.total_cmp(&expected).is_eq()
+                    float_total_order_key(actual) == expected_key
+                })
+            } else {
+                filter_by_word_mask(values, validity, input, |chunk| {
+                    simd::compare_f64_total_chunk(chunk, expected_key, SimdCmpOp::Eq)
                 })
             }
-        },
-        NumericPredicate::Compare(op) => {
+        }
+        (NumericPredicate::Compare(op), expected) => {
             let expected = match expected {
                 NumericLiteral::Int(expected) => expected as f64,
                 NumericLiteral::Float(expected) => expected,
             };
-            filter_ordered_values(
-                values,
-                validity,
-                input,
-                op,
-                float_total_order_key(expected),
-                float_total_order_key,
-            )
+            let expected_key = float_total_order_key(expected);
+            if matches!(input, Selection::Indices { .. }) {
+                filter_ordered_values(
+                    values,
+                    validity,
+                    input,
+                    op,
+                    expected_key,
+                    float_total_order_key,
+                )
+            } else {
+                let simd_op = simd_cmp_op(op);
+                filter_by_word_mask(values, validity, input, |chunk| {
+                    simd::compare_f64_total_chunk(chunk, expected_key, simd_op)
+                })
+            }
         }
     }
 }
@@ -1091,30 +1262,31 @@ pub fn select_int64_values_view(
     expected: NumericLiteral,
     selected_rows: &mut Vec<u32>,
 ) -> Result<()> {
-    match predicate {
-        NumericPredicate::Eq => match expected {
-            NumericLiteral::Int(expected) => {
-                select_numeric_values(values, validity, selected_rows, |actual| actual == expected)
-            }
-            NumericLiteral::Float(_) => {
-                select_numeric_values(values, validity, selected_rows, |_| false)
-            }
-        },
-        NumericPredicate::Compare(op) => match expected {
-            NumericLiteral::Int(expected) => {
-                select_ordered_values(values, validity, selected_rows, op, expected, |actual| {
-                    actual
-                })
-            }
-            NumericLiteral::Float(expected) => select_ordered_values(
-                values,
-                validity,
-                selected_rows,
-                op,
-                float_total_order_key(expected),
-                |actual| float_total_order_key(actual as f64),
-            ),
-        },
+    match (predicate, expected) {
+        (NumericPredicate::Eq, NumericLiteral::Int(expected)) => {
+            select_by_word_mask(values, validity, selected_rows, |chunk| {
+                simd::compare_i64_chunk(chunk, expected, SimdCmpOp::Eq)
+            })
+        }
+        (NumericPredicate::Eq, NumericLiteral::Float(_)) => {
+            validate_select_inputs(values.len(), validity.len())?;
+            selected_rows.clear();
+            Ok(())
+        }
+        (NumericPredicate::Compare(op), NumericLiteral::Int(expected)) => {
+            let simd_op = simd_cmp_op(op);
+            select_by_word_mask(values, validity, selected_rows, |chunk| {
+                simd::compare_i64_chunk(chunk, expected, simd_op)
+            })
+        }
+        (NumericPredicate::Compare(op), NumericLiteral::Float(expected)) => select_ordered_values(
+            values,
+            validity,
+            selected_rows,
+            op,
+            float_total_order_key(expected),
+            |actual| float_total_order_key(actual as f64),
+        ),
     }
 }
 
@@ -1125,32 +1297,121 @@ pub fn select_float64_values_view(
     expected: NumericLiteral,
     selected_rows: &mut Vec<u32>,
 ) -> Result<()> {
-    match predicate {
-        NumericPredicate::Eq => match expected {
-            NumericLiteral::Int(_) => {
-                select_numeric_values(values, validity, selected_rows, |_| false)
-            }
-            NumericLiteral::Float(expected) => {
-                select_numeric_values(values, validity, selected_rows, |actual| {
-                    actual.total_cmp(&expected).is_eq()
-                })
-            }
-        },
-        NumericPredicate::Compare(op) => {
+    match (predicate, expected) {
+        (NumericPredicate::Eq, NumericLiteral::Int(_)) => {
+            validate_select_inputs(values.len(), validity.len())?;
+            selected_rows.clear();
+            Ok(())
+        }
+        (NumericPredicate::Eq, NumericLiteral::Float(expected)) => {
+            let expected_key = float_total_order_key(expected);
+            select_by_word_mask(values, validity, selected_rows, |chunk| {
+                simd::compare_f64_total_chunk(chunk, expected_key, SimdCmpOp::Eq)
+            })
+        }
+        (NumericPredicate::Compare(op), expected) => {
             let expected = match expected {
                 NumericLiteral::Int(expected) => expected as f64,
                 NumericLiteral::Float(expected) => expected,
             };
-            select_ordered_values(
-                values,
-                validity,
-                selected_rows,
-                op,
-                float_total_order_key(expected),
-                float_total_order_key,
-            )
+            let expected_key = float_total_order_key(expected);
+            let simd_op = simd_cmp_op(op);
+            select_by_word_mask(values, validity, selected_rows, |chunk| {
+                simd::compare_f64_total_chunk(chunk, expected_key, simd_op)
+            })
         }
     }
+}
+
+#[inline]
+const fn simd_cmp_op(op: ComparisonOp) -> SimdCmpOp {
+    match op {
+        ComparisonOp::Lt => SimdCmpOp::Lt,
+        ComparisonOp::Lte => SimdCmpOp::Lte,
+        ComparisonOp::Gt => SimdCmpOp::Gt,
+        ComparisonOp::Gte => SimdCmpOp::Gte,
+    }
+}
+
+fn validate_select_inputs(values_len: usize, validity_len: usize) -> Result<()> {
+    if values_len != validity_len {
+        return Err(HawDBError::Execution(format!(
+            "numeric selection has {values_len} values and {validity_len} validity entries"
+        )));
+    }
+    if values_len > u32::MAX as usize {
+        return Err(HawDBError::Execution(format!(
+            "numeric selection batch has {values_len} rows, exceeding the u32 row index limit"
+        )));
+    }
+    Ok(())
+}
+
+fn filter_by_word_mask<T>(
+    values: &[T],
+    validity: ValidityView<'_>,
+    input: &Selection,
+    mut compare_chunk: impl FnMut(&[T]) -> u64,
+) -> Result<Selection> {
+    let len = values.len();
+    let mut output = SelectionBuilder::new(len);
+    for (word_idx, chunk) in values.chunks(u64::BITS as usize).enumerate() {
+        let valid_word = match validity {
+            ValidityView::All { .. } => !0u64,
+            ValidityView::Bitmap { words, .. } => words[word_idx],
+        };
+        let input_word = match input {
+            Selection::All { .. } => !0u64,
+            Selection::Bitmap { words, .. } => words[word_idx],
+            Selection::Indices { .. } => unreachable!("caller handles sparse Indices"),
+        };
+        let tail_mask = if chunk.len() == u64::BITS as usize {
+            !0u64
+        } else {
+            (1u64 << chunk.len()) - 1
+        };
+        let active = valid_word & input_word & tail_mask;
+        if active != 0 {
+            let word = compare_chunk(chunk) & active;
+            output.select_word(word_idx, word);
+        }
+    }
+    Ok(output.finish())
+}
+
+fn select_by_word_mask<T>(
+    values: &[T],
+    validity: ValidityView<'_>,
+    selected_rows: &mut Vec<u32>,
+    mut compare_chunk: impl FnMut(&[T]) -> u64,
+) -> Result<()> {
+    validate_select_inputs(values.len(), validity.len())?;
+    selected_rows.clear();
+    if selected_rows.capacity() < values.len() {
+        selected_rows.reserve(values.len());
+    }
+    for (word_idx, chunk) in values.chunks(u64::BITS as usize).enumerate() {
+        let valid_word = match validity {
+            ValidityView::All { .. } => !0u64,
+            ValidityView::Bitmap { words, .. } => words[word_idx],
+        };
+        let tail_mask = if chunk.len() == u64::BITS as usize {
+            !0u64
+        } else {
+            (1u64 << chunk.len()) - 1
+        };
+        let active = valid_word & tail_mask;
+        if active == 0 {
+            continue;
+        }
+        let mut mask = compare_chunk(chunk) & active;
+        let base = (word_idx * u64::BITS as usize) as u32;
+        while mask != 0 {
+            selected_rows.push(base + mask.trailing_zeros());
+            mask &= mask - 1;
+        }
+    }
+    Ok(())
 }
 
 fn filter_ordered_values<T, K>(
@@ -1885,5 +2146,327 @@ mod tests {
 
         let error = batch.sum_int64(SlotId(0)).unwrap_err();
         assert!(error.to_string().contains("SUM overflow"));
+    }
+
+    #[test]
+    fn simd_columnar_filters_match_scalar_across_lengths_extremes_and_nulls() {
+        for len in [0usize, 1, 7, 63, 64, 65, 127, 128, 129, 517] {
+            let ints: Vec<i64> = (0..len)
+                .map(|i| match i % 7 {
+                    0 => i64::MIN,
+                    1 => i64::MAX,
+                    2 => -1,
+                    3 => 0,
+                    4 => 42,
+                    5 => 100,
+                    _ => (i as i64) * 3 - 200,
+                })
+                .collect();
+            let floats: Vec<f64> = (0..len)
+                .map(|i| match i % 8 {
+                    0 => f64::NEG_INFINITY,
+                    1 => -0.0,
+                    2 => 0.0,
+                    3 => f64::INFINITY,
+                    4 => f64::NAN,
+                    5 => -f64::NAN,
+                    6 => 42.5,
+                    _ => (i as f64) * 0.25 - 10.0,
+                })
+                .collect();
+            let bools: Vec<u8> = (0..len).map(|i| u8::from(i % 3 == 0)).collect();
+            let validity_words: Vec<u64> = (0..len.div_ceil(64))
+                .map(|w| 0xaaaa_5555_f0f0_0f0fu64.rotate_left((w as u32) * 7))
+                .collect();
+            let validity = Validity::Bitmap {
+                len,
+                words: validity_words.into(),
+            };
+            let bitmap_sel = Selection::Bitmap {
+                len,
+                words: (0..len.div_ceil(64))
+                    .map(|w| 0x5555_aaaa_0f0f_f0f0u64.rotate_left((w as u32) * 5))
+                    .collect::<Vec<_>>()
+                    .into(),
+                selected: len / 2,
+            };
+
+            for pred in [
+                NumericPredicate::Eq,
+                NumericPredicate::Compare(ComparisonOp::Lt),
+                NumericPredicate::Compare(ComparisonOp::Lte),
+                NumericPredicate::Compare(ComparisonOp::Gt),
+                NumericPredicate::Compare(ComparisonOp::Gte),
+            ] {
+                for expected in [i64::MIN, -1, 0, 42, i64::MAX] {
+                    for input in [Selection::all(len), bitmap_sel.clone()] {
+                        let actual = filter_int64_values(
+                            &ints,
+                            &validity,
+                            &input,
+                            pred,
+                            NumericLiteral::Int(expected),
+                        )
+                        .unwrap();
+                        let expected_rows: Vec<usize> = input
+                            .iter()
+                            .filter(|&row| {
+                                validity.is_valid(row)
+                                    && int64_value_matches(
+                                        ints[row],
+                                        pred,
+                                        NumericLiteral::Int(expected),
+                                    )
+                            })
+                            .collect();
+                        assert_eq!(actual.iter().collect::<Vec<_>>(), expected_rows);
+                    }
+                    let mut selected = Vec::new();
+                    select_int64_values_view(
+                        &ints,
+                        validity.view(),
+                        pred,
+                        NumericLiteral::Int(expected),
+                        &mut selected,
+                    )
+                    .unwrap();
+                    let expected_rows: Vec<u32> = (0..len)
+                        .filter(|&row| {
+                            validity.is_valid(row)
+                                && int64_value_matches(
+                                    ints[row],
+                                    pred,
+                                    NumericLiteral::Int(expected),
+                                )
+                        })
+                        .map(|r| r as u32)
+                        .collect();
+                    assert_eq!(selected, expected_rows);
+                }
+
+                for expected in [
+                    f64::NEG_INFINITY,
+                    -0.0,
+                    0.0,
+                    42.5,
+                    f64::INFINITY,
+                    f64::NAN,
+                    -f64::NAN,
+                ] {
+                    let actual = filter_float64_values(
+                        &floats,
+                        &validity,
+                        &Selection::all(len),
+                        pred,
+                        NumericLiteral::Float(expected),
+                    )
+                    .unwrap();
+                    let expected_rows: Vec<usize> = (0..len)
+                        .filter(|&row| {
+                            validity.is_valid(row)
+                                && float64_value_matches(
+                                    floats[row],
+                                    pred,
+                                    NumericLiteral::Float(expected),
+                                )
+                        })
+                        .collect();
+                    assert_eq!(actual.iter().collect::<Vec<_>>(), expected_rows);
+                }
+            }
+
+            let bool_col = ColumnVector::boolean_bytes(bools.clone(), validity.clone()).unwrap();
+            for expected in [false, true] {
+                let actual =
+                    filter_boolean_column(&bool_col, &Selection::all(len), expected).unwrap();
+                let expected_rows: Vec<usize> = (0..len)
+                    .filter(|&row| validity.is_valid(row) && bools[row] == u8::from(expected))
+                    .collect();
+                assert_eq!(actual.iter().collect::<Vec<_>>(), expected_rows);
+            }
+        }
+    }
+
+    #[test]
+    #[ignore = "manual release SIMD columnar filter benchmark"]
+    fn simd_columnar_filter_benchmark() {
+        use std::hint::black_box;
+        use std::time::Instant;
+
+        let len = 65_536usize;
+        let ints: Vec<i64> = (0..len as i64).map(|i| (i * 37) % 1000).collect();
+        let floats: Vec<f64> = ints.iter().map(|&v| v as f64 * 0.5).collect();
+        let bools: Vec<u8> = ints.iter().map(|&v| u8::from(v % 10 == 0)).collect();
+        let bool_col = ColumnVector::boolean_bytes(bools, Validity::all(len)).unwrap();
+        let all = Selection::all(len);
+        let mut selected = Vec::with_capacity(len);
+
+        let t0 = Instant::now();
+        for _ in 0..200 {
+            let s = filter_int64_values(
+                black_box(&ints),
+                &Validity::all(len),
+                &all,
+                NumericPredicate::Compare(ComparisonOp::Lt),
+                NumericLiteral::Int(100),
+            )
+            .unwrap();
+            black_box(s);
+        }
+        let int_filter_us = t0.elapsed().as_micros() / 200;
+
+        let t1 = Instant::now();
+        for _ in 0..200 {
+            select_int64_values_view(
+                black_box(&ints),
+                ValidityView::All { len },
+                NumericPredicate::Compare(ComparisonOp::Lt),
+                NumericLiteral::Int(100),
+                &mut selected,
+            )
+            .unwrap();
+            black_box(&selected);
+        }
+        let int_select_us = t1.elapsed().as_micros() / 200;
+
+        let t2 = Instant::now();
+        for _ in 0..200 {
+            let s = filter_float64_values(
+                black_box(&floats),
+                &Validity::all(len),
+                &all,
+                NumericPredicate::Compare(ComparisonOp::Gte),
+                NumericLiteral::Float(450.0),
+            )
+            .unwrap();
+            black_box(s);
+        }
+        let float_filter_us = t2.elapsed().as_micros() / 200;
+
+        let t3 = Instant::now();
+        for _ in 0..200 {
+            let s = filter_boolean_column(black_box(&bool_col), &all, true).unwrap();
+            black_box(s);
+        }
+        let bool_filter_us = t3.elapsed().as_micros() / 200;
+
+        println!(
+            "COLUMNAR_65K int_filter_us={int_filter_us} int_select_us={int_select_us} float_filter_us={float_filter_us} bool_filter_us={bool_filter_us}"
+        );
+    }
+
+    #[test]
+    fn simd_sum_i64_and_popcnt_count_valid_match_scalar_across_edge_cases() {
+        // 1. Empty, odd, 64-aligned, and multi-block slices match exact left-to-right checked_add.
+        for len in [0usize, 1, 7, 63, 64, 65, 128, 257, 1024] {
+            let values: Vec<i64> = (0..len)
+                .map(|i| ((i as i64) * 37 - 500) * if i % 3 == 0 { -1 } else { 1 })
+                .collect();
+            let expected: std::result::Result<Option<i64>, Int64SumOverflow> = if values.is_empty()
+            {
+                Ok(None)
+            } else {
+                values
+                    .iter()
+                    .try_fold(0i64, |acc, &v| acc.checked_add(v).ok_or(Int64SumOverflow))
+                    .map(Some)
+            };
+            assert_eq!(sum_i64_slice(&values), expected, "len={len}");
+        }
+
+        // 2. Overflow / underflow and i64::MIN / i64::MAX strict left-to-right parity.
+        let mut overflow_mid = vec![0i64; 128];
+        overflow_mid[0] = i64::MAX;
+        overflow_mid[1] = 1;
+        overflow_mid[4] = -1;
+        assert_eq!(sum_i64_slice(&overflow_mid), Err(Int64SumOverflow));
+
+        let mut safe_extreme = vec![0i64; 128];
+        safe_extreme[0] = i64::MAX;
+        safe_extreme[1] = -1;
+        safe_extreme[2] = 1;
+        assert_eq!(sum_i64_slice(&safe_extreme), Ok(Some(i64::MAX)));
+
+        let mut min_underflow = vec![0i64; 128];
+        min_underflow[0] = i64::MIN;
+        min_underflow[63] = -1;
+        assert_eq!(sum_i64_slice(&min_underflow), Err(Int64SumOverflow));
+
+        let mut min_exact = vec![0i64; 128];
+        min_exact[0] = i64::MIN;
+        min_exact[64] = 42;
+        assert_eq!(sum_i64_slice(&min_exact), Ok(Some(i64::MIN + 42)));
+
+        // 3. Bitmap count_valid and sum_int64 with all Selection x Validity combinations.
+        let len = 195usize;
+        let values: Vec<i64> = (0..len).map(|i| (i as i64) * 3 - 100).collect();
+        let mut val_builder = ValidityBuilder::with_capacity(len);
+        for i in 0..len {
+            val_builder.push(i % 5 != 0);
+        }
+        let validity = val_builder.finish();
+
+        let schema = Arc::new(
+            BindingSchema::try_new(vec![SlotDescriptor {
+                id: SlotId(0),
+                name: "x".into(),
+                slot_type: SlotType::logical(LogicalType::Int64),
+            }])
+            .unwrap(),
+        );
+        let col = Arc::new(ColumnVector::Int64 {
+            values: values.clone().into(),
+            validity: validity.clone(),
+        });
+        let all_batch =
+            ColumnarBatch::try_new(Arc::clone(&schema), vec![Arc::clone(&col)]).unwrap();
+
+        let expected_all_count = (0..len).filter(|&i| i % 5 != 0).count();
+        let expected_all_sum: i64 = (0..len).filter(|&i| i % 5 != 0).map(|i| values[i]).sum();
+        assert_eq!(
+            all_batch.count_valid(SlotId(0)).unwrap(),
+            expected_all_count
+        );
+        assert_eq!(
+            all_batch.sum_int64(SlotId(0)).unwrap(),
+            Some(expected_all_sum)
+        );
+
+        // Bitmap selection + Bitmap validity (triggers count_bitmap_and and sum_i64_bitmap_and).
+        let mut sel_builder = SelectionBuilder::new(len);
+        for i in 0..len {
+            if i % 2 == 0 {
+                sel_builder.select(i);
+            }
+        }
+        let bitmap_sel = sel_builder.finish();
+        assert!(matches!(bitmap_sel, Selection::Bitmap { .. }));
+        let bitmap_batch = all_batch.clone().with_selection(bitmap_sel).unwrap();
+        let expected_bm_count = (0..len).filter(|&i| i % 2 == 0 && i % 5 != 0).count();
+        let expected_bm_sum: i64 = (0..len)
+            .filter(|&i| i % 2 == 0 && i % 5 != 0)
+            .map(|i| values[i])
+            .sum();
+        assert_eq!(
+            bitmap_batch.count_valid(SlotId(0)).unwrap(),
+            expected_bm_count
+        );
+        assert_eq!(
+            bitmap_batch.sum_int64(SlotId(0)).unwrap(),
+            Some(expected_bm_sum)
+        );
+
+        // Sparse Indices selection + Bitmap validity.
+        let indices_batch = all_batch
+            .with_selection(Selection::Indices {
+                len,
+                rows: Arc::from([0u32, 1, 5, 6, 194]),
+            })
+            .unwrap();
+        assert_eq!(indices_batch.count_valid(SlotId(0)).unwrap(), 3);
+        assert_eq!(
+            indices_batch.sum_int64(SlotId(0)).unwrap(),
+            Some(values[1] + values[6] + values[194])
+        );
     }
 }

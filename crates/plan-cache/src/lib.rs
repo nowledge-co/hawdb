@@ -12,10 +12,18 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use std::collections::HashMap;
+#![cfg_attr(not(test), warn(clippy::print_stdout, clippy::print_stderr))]
+
+use std::borrow::Borrow;
+use std::cmp::Reverse;
+use std::collections::{BinaryHeap, HashMap};
 use std::hash::Hash;
 
 mod binding_cache;
+#[doc(hidden)]
+pub mod determinism;
+#[doc(hidden)]
+pub mod output_schema;
 mod schema;
 mod template;
 
@@ -107,6 +115,8 @@ struct LfuCacheEntry<V> {
     heap_charge: usize,
 }
 
+type VictimHeap<K> = BinaryHeap<Reverse<(u64, u64, K)>>;
+
 #[derive(Debug, Clone)]
 pub struct LfuCache<K, V> {
     max_entries: Option<usize>,
@@ -115,6 +125,7 @@ pub struct LfuCache<K, V> {
     entry_heap_charge: usize,
     table_capacity_high_water: usize,
     entries: HashMap<K, LfuCacheEntry<V>>,
+    victims: Option<Box<VictimHeap<K>>>,
     access_tick: u64,
     hits: u64,
     misses: u64,
@@ -124,6 +135,18 @@ pub struct LfuCache<K, V> {
     evictions: u64,
     memory_pressure_events: u64,
     rejected_admissions: u64,
+}
+
+impl<V: Clone> LfuCache<std::sync::Arc<str>, V> {
+    /// Count-only cache for shared query text. Build an eviction index only
+    /// on overflow. Heap keys share the allocation holding the SQL text.
+    pub fn with_shared_text_keys(max_entries: Option<usize>) -> Self {
+        let mut cache = Self::new(max_entries);
+        if max_entries.is_some_and(|n| n >= 64) {
+            cache.victims = Some(Box::default());
+        }
+        cache
+    }
 }
 
 impl<K, V> LfuCache<K, V>
@@ -156,6 +179,7 @@ where
             entry_heap_charge: 0,
             table_capacity_high_water: 0,
             entries: HashMap::new(),
+            victims: None,
             access_tick: 0,
             hits: 0,
             misses: 0,
@@ -168,7 +192,28 @@ where
         }
     }
 
-    pub fn get(&mut self, key: &K) -> Option<V> {
+    /// Look up an entry without mutating LFU frequency, access recency, or
+    /// hit/miss statistics (for auxiliary metadata such as observability
+    /// identity slots).
+    pub fn peek<Q>(&self, key: &Q) -> Option<&V>
+    where
+        K: Borrow<Q>,
+        Q: Hash + Eq + ?Sized,
+    {
+        if self.max_entries == Some(0)
+            || self.max_bytes == Some(0)
+            || self.max_entry_bytes == Some(0)
+        {
+            return None;
+        }
+        self.entries.get(key).map(|entry| &entry.value)
+    }
+
+    pub fn get<Q>(&mut self, key: &Q) -> Option<V>
+    where
+        K: Borrow<Q>,
+        Q: Hash + Eq + ?Sized,
+    {
         if self.max_entries == Some(0)
             || self.max_bytes == Some(0)
             || self.max_entry_bytes == Some(0)
@@ -243,10 +288,31 @@ where
         self.access_tick = self.access_tick.saturating_add(1);
         // Replace the key too: an equal old key may retain more spare heap
         // capacity than the incoming key whose charge the caller supplied.
-        let frequency = self
-            .entries
-            .remove(&key)
-            .map_or(1, |entry| entry.frequency.saturating_add(1));
+        if self.access_tick == u64::MAX {
+            // The scan also handles ties with the protected insertion tick.
+            self.victims = None;
+        }
+        let (key, frequency) = match self.entries.remove_entry(&key) {
+            Some((old, entry)) => {
+                // Shared text has no spare capacity. Keep the same allocation
+                // as the index when concurrent misses publish equal SQL.
+                let retained = if self.victims.is_some() { old } else { key };
+                (retained, entry.frequency.saturating_add(1))
+            }
+            None => (key, 1),
+        };
+        // On count pressure the new key is protected. Select from the old
+        // residents before adding it to the index. A replacement only raises
+        // its rank and is repaired lazily like a hit.
+        let mut indexed_victim = if frequency == 1 && self.max_entries == Some(self.entries.len()) {
+            self.victims.as_mut().map(|heap| {
+                let victim = Self::pop_victim(heap, &self.entries);
+                heap.push(Reverse((1, self.access_tick, key.clone())));
+                victim
+            })
+        } else {
+            None
+        };
         self.entries.insert(
             key,
             LfuCacheEntry {
@@ -264,13 +330,14 @@ where
         }
         // `shrink_to_fit` does not necessarily free buckets: tombstones can
         // lower `capacity()` while the original allocation remains. Rebuild a
-        // compact table before using its capacity as the new high-water bound.
-        if self.over_byte_limit() {
+        // compact table only when dead/tombstoned capacity actually exceeds
+        // the live table so steady-state evictions avoid rehashing the map.
+        if self.over_byte_limit() && self.should_compact_for_byte_pressure() {
             self.rebuild_compact_table();
         }
         let mut evicted = false;
         while self.over_entry_limit() || self.over_byte_limit() {
-            let Some(victim) = self.lfu_victim_key() else {
+            let Some(victim) = indexed_victim.take().or_else(|| self.lfu_victim_key()) else {
                 // An empty map must not retain an over-budget bucket buffer.
                 self.entries = HashMap::new();
                 self.table_capacity_high_water = 0;
@@ -286,15 +353,29 @@ where
             if self.entries.is_empty() {
                 self.entries = HashMap::new();
                 self.table_capacity_high_water = 0;
+            } else if self.over_byte_limit() && self.has_excess_table_capacity() {
+                // Compact mid-eviction once dead capacity crosses the 2x
+                // threshold so retained table charge does not force evicting
+                // unrelated live entries.
+                self.rebuild_compact_table();
             }
         }
-        // Eviction leaves the table sized for the pre-eviction set. Rebuild
-        // once more so retained table memory and the byte charge track the
-        // entries that actually remain.
-        if evicted && !self.entries.is_empty() {
+        // Compact after eviction only when dead capacity exceeds the threshold
+        // (`high_water > 2 * len`, floored at the minimum 3-slot table). This
+        // keeps retained memory bounded while avoiding a full HashMap rebuild
+        // on every single steady-state eviction.
+        if evicted && !self.entries.is_empty() && self.has_excess_table_capacity() {
             self.rebuild_compact_table();
         }
         true
+    }
+
+    fn has_excess_table_capacity(&self) -> bool {
+        self.table_capacity_high_water > self.entries.len().saturating_mul(2).max(3)
+    }
+
+    fn should_compact_for_byte_pressure(&self) -> bool {
+        self.has_excess_table_capacity() || self.table_capacity_high_water > self.entries.capacity()
     }
 
     fn rebuild_compact_table(&mut self) {
@@ -319,8 +400,16 @@ where
     /// allocation. This excludes allocator rounding,
     /// the fixed cache object and heap owned by callers after cloning a value.
     pub fn charged_bytes(&self) -> Option<usize> {
+        let index = match &self.victims {
+            Some(heap) => heap
+                .capacity()
+                .checked_mul(std::mem::size_of::<(u64, u64, K)>())?
+                .checked_add(std::mem::size_of::<VictimHeap<K>>())?,
+            None => 0,
+        };
         self.entry_heap_charge
-            .checked_add(Self::table_heap_charge(self.table_capacity_high_water)?)
+            .checked_add(Self::table_heap_charge(self.table_capacity_high_water)?)?
+            .checked_add(index)
     }
 
     fn table_heap_charge(capacity: usize) -> Option<usize> {
@@ -345,15 +434,54 @@ where
             .is_some_and(|limit| self.charged_bytes().is_none_or(|bytes| bytes > limit))
     }
 
+    // Each rank is a lower bound: hits can only increase frequency and
+    // recency. Once the minimum is current it is the exact LFU/LRU victim.
+    // Rebuild after a broad promotion wave to bound repair work.
+    fn pop_victim(heap: &mut VictimHeap<K>, entries: &HashMap<K, LfuCacheEntry<V>>) -> K {
+        let rebuild = || {
+            BinaryHeap::from(
+                entries
+                    .iter()
+                    .map(|(key, entry)| {
+                        Reverse((entry.frequency, entry.last_access_tick, key.clone()))
+                    })
+                    .collect::<Vec<_>>(),
+            )
+        };
+        if heap.is_empty() {
+            *heap = rebuild();
+        }
+        for _ in 0..entries.len().div_ceil(entries.len().ilog2() as usize) {
+            let mut top = heap.peek_mut().expect("full shared text cache");
+            let Reverse((frequency, tick, key)) = &mut *top;
+            let current = &entries[key];
+            if (*frequency, *tick) == (current.frequency, current.last_access_tick) {
+                let Reverse((_, _, victim)) = std::collections::binary_heap::PeekMut::pop(top);
+                return victim;
+            }
+            *frequency = current.frequency;
+            *tick = current.last_access_tick;
+        }
+        *heap = rebuild();
+        let Reverse((_, _, victim)) = heap.pop().expect("rebuilt full shared text cache");
+        victim
+    }
+
     fn lfu_victim_key(&self) -> Option<K> {
+        // On count pressure choose among residents. Otherwise every new
+        // template can evict itself forever once all residents have hits.
+        // Byte pressure still considers the incoming entry, so a large
+        // candidate cannot displace many small hot plans just to fit.
+        let protect_new = self.over_entry_limit() && !self.over_byte_limit();
         self.entries
             .iter()
-            .min_by(|(left_key, left), (right_key, right)| {
-                (left.frequency, left.last_access_tick, *left_key).cmp(&(
-                    right.frequency,
-                    right.last_access_tick,
-                    *right_key,
-                ))
+            .min_by_key(|(key, entry)| {
+                (
+                    protect_new && entry.last_access_tick == self.access_tick,
+                    entry.frequency,
+                    entry.last_access_tick,
+                    *key,
+                )
             })
             .map(|(key, _)| key.clone())
     }
@@ -538,6 +666,60 @@ mod tests {
     }
 
     #[test]
+    fn shared_text_index_matches_scan_through_hits_replacements_and_churn() {
+        let keys: Vec<Arc<str>> = (0..137).map(|i| Arc::from(format!("key-{i}"))).collect();
+        let mut indexed = LfuCache::with_shared_text_keys(Some(64));
+        let mut scan = LfuCache::new(Some(64));
+        for (i, key) in keys[..64].iter().enumerate() {
+            indexed.insert(Arc::clone(key), i);
+            scan.insert(Arc::clone(key), i);
+        }
+        assert_eq!(indexed.victims.as_ref().unwrap().capacity(), 0);
+        for i in 0..1500 {
+            if i % 71 == 1 {
+                for key in &keys {
+                    assert_eq!(indexed.get(key.as_ref()), scan.get(key.as_ref()));
+                }
+            }
+            let key = &keys[(64 + i * 37) % keys.len()];
+            indexed.insert(Arc::clone(key), i);
+            scan.insert(Arc::clone(key), i);
+            if i % 5 == 0 {
+                indexed.insert(Arc::from(key.as_ref()), i + 1);
+                scan.insert(Arc::from(key.as_ref()), i + 1);
+            }
+            let touched = &keys[(i * 31) % keys.len()];
+            assert_eq!(indexed.get(touched.as_ref()), scan.get(touched.as_ref()));
+            assert_eq!(indexed.entries, scan.entries);
+            assert_eq!(indexed.stats(), scan.stats());
+            assert_eq!(indexed.victims.as_ref().unwrap().len(), 64);
+        }
+        indexed.access_tick = u64::MAX;
+        scan.access_tick = u64::MAX;
+        indexed.insert(Arc::from("late"), 42);
+        scan.insert(Arc::from("late"), 42);
+        assert_eq!(indexed.entries, scan.entries);
+        assert!(indexed.victims.is_none());
+    }
+
+    #[test]
+    fn full_hot_cache_gives_new_keys_a_second_access() {
+        let mut cache = LfuCache::new(Some(2));
+        cache.insert("hot", 1);
+        cache.insert("warm", 2);
+        assert_eq!(cache.get(&"warm"), Some(2));
+        for _ in 0..3 {
+            assert_eq!(cache.get(&"hot"), Some(1));
+        }
+        cache.insert("new", 3);
+        assert_eq!(cache.get(&"new"), Some(3));
+        assert_eq!(cache.get(&"hot"), Some(1));
+        assert_eq!(cache.get(&"warm"), None);
+        assert_eq!(cache.stats().entries, 2);
+        assert_eq!(cache.stats().evictions, 1);
+    }
+
+    #[test]
     fn lfu_cache_uses_oldest_access_as_tie_breaker() {
         let mut cache = LfuCache::new(Some(2));
         cache.insert("older", 1);
@@ -694,6 +876,83 @@ mod tests {
         assert!(stats.hits > 0);
         assert!(stats.evictions > 0);
         assert!(stats.memory_pressure_events > 0);
+    }
+
+    #[test]
+    fn lfu_cache_peek_preserves_frequency_recency_eviction_order_and_stats() {
+        let mut cache: LfuCache<String, usize> = LfuCache::new(Some(2));
+        cache.insert("older".to_owned(), 1);
+        cache.insert("newer".to_owned(), 2);
+        let stats_before = cache.stats();
+
+        // Peeking "older" must not bump its frequency, recency, or stats, so
+        // inserting a third entry still evicts "older" rather than "newer".
+        assert_eq!(cache.peek("older"), Some(&1));
+        assert_eq!(cache.peek("missing"), None);
+        assert_eq!(cache.stats(), stats_before);
+
+        cache.insert("third".to_owned(), 3);
+        assert_eq!(cache.peek("older"), None);
+        assert_eq!(cache.peek("newer"), Some(&2));
+        assert_eq!(cache.peek("third"), Some(&3));
+
+        // Disabled cache returns None from peek.
+        let mut disabled: LfuCache<String, usize> = LfuCache::new(Some(0));
+        disabled.insert("ignored".to_owned(), 1);
+        assert_eq!(disabled.peek("ignored"), None);
+    }
+
+    #[test]
+    fn lfu_cache_borrowed_lookup_updates_frequency_without_owning_key() {
+        let mut cache: LfuCache<String, usize> = LfuCache::new(Some(2));
+        cache.insert("hot".to_owned(), 1);
+        cache.insert("cold".to_owned(), 2);
+
+        // Borrowed `&str` lookup hits, updates frequency, and protects "hot" from eviction.
+        assert_eq!(cache.get("hot"), Some(1));
+        assert_eq!(cache.get("missing"), None);
+        cache.insert("new".to_owned(), 3);
+
+        assert_eq!(cache.get("hot"), Some(1));
+        assert_eq!(cache.get("new"), Some(3));
+        assert_eq!(cache.get("cold"), None);
+        assert_eq!(cache.stats().hits, 3);
+        assert_eq!(cache.stats().misses, 2);
+    }
+
+    #[test]
+    fn lfu_cache_thresholded_compaction_skips_steady_state_rebuilds_and_reclaims_bursts() {
+        // Steady-state churn at capacity 16 keeps table_capacity_high_water bounded
+        // without rebuilding the HashMap on every single eviction.
+        let mut steady = LfuCache::with_byte_limit(Some(16), Some(1 << 20));
+        for key in 0u64..16 {
+            assert!(steady.insert_weighted(key, key, 64));
+        }
+        // Trigger one eviction so the table reaches steady-state high-water capacity.
+        assert!(steady.insert_weighted(16, 16, 64));
+        let steady_high_water = steady.table_capacity_high_water;
+        assert!(steady_high_water <= 32);
+        for key in 17u64..200 {
+            assert!(steady.insert_weighted(key, key, 64));
+            assert_eq!(steady.stats().entries, 16);
+            assert_eq!(steady.table_capacity_high_water, steady_high_water);
+            assert!(steady.entries.capacity() <= steady_high_water);
+        }
+        assert_eq!(steady.stats().evictions, 184);
+
+        // Sharp entry-count collapse under byte pressure crosses the 2x threshold
+        // and compacts the table back down to track remaining entries.
+        let mut burst = LfuCache::with_byte_limit(Some(64), Some(16_384));
+        for key in 0u64..48 {
+            assert!(burst.insert_weighted(key, vec![key as u8; 64], 64));
+        }
+        let peak_high_water = burst.table_capacity_high_water;
+        assert!(peak_high_water >= 48);
+        assert!(burst.insert_weighted(999, vec![9u8; 15_000], 15_000));
+        assert!(burst.stats().entries < 10);
+        assert!(burst.table_capacity_high_water < peak_high_water);
+        assert!(burst.table_capacity_high_water <= burst.entries.len().saturating_mul(2).max(3));
+        assert!(burst.charged_bytes().unwrap() <= 16_384);
     }
 }
 

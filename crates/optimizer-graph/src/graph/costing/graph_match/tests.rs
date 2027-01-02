@@ -31,6 +31,9 @@ fn program() -> GraphMatchProgram {
                 min_hops: 1,
                 max_hops: 1,
                 target: node("b", "B"),
+                hop_predicate: None,
+                materialize_relationships: false,
+                path_variable: None,
             },
         ],
         predicate: None,
@@ -450,4 +453,42 @@ fn positive_completions_charge_deeper_prefixes_with_other_labels() {
             "reverse={reverse}: {estimate:?}"
         );
     }
+}
+
+#[test]
+fn repeated_label_pattern_uses_summed_label_count_instead_of_one_row() {
+    let mut program = program();
+    program.steps[0] = GraphMatchStep::Node(node("a", "Post:Comment"));
+    let GraphMatchStep::Expand { target, .. } = &mut program.steps[1] else {
+        unreachable!()
+    };
+    target.label = "Post:Comment".into();
+
+    let catalog = OptimizerCatalog::new(
+        OptimizerCatalogIndexes::default(),
+        OptimizerCatalogStatistics {
+            label_counts: BTreeMap::from([("Post".into(), 200), ("Comment".into(), 800)]),
+            ..OptimizerCatalogStatistics::default()
+        },
+    );
+
+    let single_step = GraphMatchProgram {
+        introduced: vec!["a".into()],
+        steps: vec![GraphMatchStep::Node(node("a", "Post:Comment"))],
+        ..program.clone()
+    };
+    let est = cost(&single_step, &catalog);
+    assert_eq!(est.estimated_rows, 1_000);
+    assert_eq!(est.random_io, 1_001);
+
+    let structural_est = structural(
+        &single_step,
+        &catalog,
+        PlanCostBreakdown::new(1, 0, 0, 0, 0),
+    );
+    assert_eq!(structural_est.estimated_rows, 1_000);
+
+    // Expanding into a repeated-label target must not collapse to 1 row.
+    let expand_est = cost(&program, &catalog);
+    assert_eq!(expand_est.estimated_rows, 1_000_000);
 }

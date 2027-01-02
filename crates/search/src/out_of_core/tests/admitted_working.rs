@@ -146,7 +146,8 @@ fn assert_refused(measured: &Measured, budget: usize) {
             assert_eq!(error.resource, ResourceBudgetKind::MemoryBytes, "{error}");
             assert_eq!(error.budget, budget as u64, "{error}");
             assert_eq!(
-                error.budget_option, "VectorSearchExecutionOptions.max_working_bytes",
+                error.budget_option,
+                hawdb_core::ResourceBudgetOption::VectorSearchExecutionOptionsMaxWorkingBytes,
                 "{error}"
             );
         }

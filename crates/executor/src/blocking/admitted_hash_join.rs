@@ -18,6 +18,7 @@
 //! their key semantics, row hydration, residual predicates, and output shape in
 //! an adapter, while both graph and relational joins use one bounded lifecycle.
 
+use super::hash_key::InsertAttempt;
 use super::{HashGroups, HashedKey};
 use crate::binding::{binding_memory_bytes, Binding};
 use crate::kernel::{OperatorMemoryTracker, SpillBudgetTracker};
@@ -122,12 +123,14 @@ struct JoinWriter {
     writer: SpillWriter,
     run: JoinRun,
     _buffer: QueryMemoryLease,
+    _phase: Option<Box<dyn hawdb_core::RuntimeMemoryPhase>>,
 }
 
 struct JoinReader {
     side: AdmittedHashJoinSide,
     reader: SpillReader,
     _buffer: QueryMemoryLease,
+    _phase: Option<Box<dyn hawdb_core::RuntimeMemoryPhase>>,
 }
 
 struct AdmittedHashJoinMemoryLayout {
@@ -216,7 +219,136 @@ impl<'a> AdmittedHashJoin<'a> {
         }
     }
 
+    fn writer_metadata_bytes(memory: &ExecutionMemoryConfig) -> usize {
+        memory
+            .spill_directory
+            .as_os_str()
+            .len()
+            .saturating_mul(2)
+            .saturating_add(1024)
+    }
+
+    /// Maximum memory an in-memory hash join build may occupy while leaving
+    /// headroom inside `blocking_operator_bytes` to open a spill writer (its
+    /// IO buffer, run metadata, and staging allowance) and stream rows
+    /// incrementally to disk without exceeding the operator budget.
+    pub fn in_memory_build_budget(memory: &ExecutionMemoryConfig) -> NonZeroUsize {
+        let layout = AdmittedHashJoinMemoryLayout::new(memory.blocking_operator_bytes);
+        NonZeroUsize::new(
+            memory
+                .blocking_operator_bytes
+                .get()
+                .saturating_sub(layout.staging_budget.get())
+                .saturating_sub(layout.spill_io_buffer_bytes.get())
+                .saturating_sub(Self::writer_metadata_bytes(memory))
+                .max(1),
+        )
+        .expect("in-memory hash join build budget is non-zero")
+    }
+
+    /// Opens the build spill writer immediately so an external in-memory build
+    /// can drain rows directly to disk while releasing its own admitted charges
+    /// incrementally.
+    pub fn begin_build_spill(&mut self) -> Result<()> {
+        if self.build_finished {
+            return Err(HawDBError::Execution(
+                "cannot spill a hash-join build after finishing the build".to_string(),
+            ));
+        }
+        if self.build_writer.is_none() {
+            let mut writer = self.writer(AdmittedHashJoinSide::Build)?;
+            self.spill_table(&mut writer)?;
+            self.build_writer = Some(writer);
+        }
+        Ok(())
+    }
+
+    /// Use one debit for a bounded prefix of a graph batch. Only exact row
+    /// charges survive the call. Array growth and replay keep scalar admission.
+    pub(super) fn push_build_batch(
+        &mut self,
+        batch: Vec<Binding>,
+        hash_key: impl Fn(&Binding) -> Option<u64>,
+    ) -> Result<usize> {
+        if !self.account.is_elastic() || self.build_writer.is_some() || self.build_finished {
+            for binding in batch {
+                if let Some(hash) = hash_key(&binding) {
+                    self.push_build(AdmittedHashJoinRecord { hash, binding })?;
+                }
+            }
+            return Ok(0);
+        }
+        const WIDTH: usize = 16;
+        let mut rows = batch.into_iter();
+        let mut grouped = 0;
+        while !rows.as_slice().is_empty() {
+            if self.build_writer.is_some() {
+                for binding in rows {
+                    if let Some(hash) = hash_key(&binding) {
+                        self.push_build(AdmittedHashJoinRecord { hash, binding })?;
+                    }
+                }
+                break;
+            }
+            let remaining_checks = self.tracker.cached_checks_remaining();
+            let count = rows
+                .len()
+                .min(self.table.spare_slots())
+                .min(remaining_checks)
+                .min(WIDTH);
+            if count >= 2 {
+                runtime_checkpoint(self.task_context)?;
+                let mut hashes = [0; WIDTH];
+                let mut bytes = 0usize;
+                let mut first_row_bytes = 0usize;
+                let mut n = 0;
+                for row in &rows.as_slice()[..count] {
+                    let Some(hash) = hash_key(row) else { break };
+                    let row_bytes = binding_memory_bytes(row);
+                    if n == 0 {
+                        first_row_bytes = row_bytes;
+                    }
+                    hashes[n] = hash;
+                    bytes = bytes.saturating_add(row_bytes);
+                    n += 1;
+                }
+                if n >= 2 {
+                    if self.tracker.try_charge_cached_rows(n, bytes) {
+                        self.work.input_rows = self.work.input_rows.saturating_add(n);
+                        for (hash, row) in hashes.into_iter().zip(rows.by_ref().take(n)) {
+                            self.table
+                                .insert_charged(HashedKey::with_hash(self.table.len(), hash), row);
+                        }
+                        grouped += n;
+                    } else {
+                        // Fall back for only the first row so its single refill
+                        // or spill transition lets the remaining rows batch.
+                        let binding = rows.next().expect("nonempty fallback prefix");
+                        self.push_build_sized(
+                            AdmittedHashJoinRecord {
+                                hash: hashes[0],
+                                binding,
+                            },
+                            first_row_bytes,
+                        )?;
+                    }
+                    continue;
+                }
+            }
+            let binding = rows.next().expect("nonempty build batch");
+            if let Some(hash) = hash_key(&binding) {
+                self.push_build(AdmittedHashJoinRecord { hash, binding })?;
+            }
+        }
+        Ok(grouped)
+    }
+
     pub fn push_build(&mut self, record: AdmittedHashJoinRecord) -> Result<()> {
+        let row_bytes = binding_memory_bytes(&record.binding);
+        self.push_build_sized(record, row_bytes)
+    }
+
+    fn push_build_sized(&mut self, record: AdmittedHashJoinRecord, row_bytes: usize) -> Result<()> {
         if self.build_finished {
             return Err(HawDBError::Execution(
                 "cannot add a hash-join build record after finishing the build".to_string(),
@@ -224,7 +356,7 @@ impl<'a> AdmittedHashJoin<'a> {
         }
         runtime_checkpoint(self.task_context)?;
         self.work.input_rows = self.work.input_rows.saturating_add(1);
-        if self.build_writer.is_none() && !self.can_insert(&record.binding) {
+        if self.build_writer.is_none() && !self.can_insert_sized(row_bytes) {
             let mut writer = self.writer(AdmittedHashJoinSide::Build)?;
             self.spill_table(&mut writer)?;
             self.build_writer = Some(writer);
@@ -234,7 +366,23 @@ impl<'a> AdmittedHashJoin<'a> {
             self.build_writer = Some(writer);
             result?;
         } else {
-            self.insert(record.hash, record.binding)?;
+            let AdmittedHashJoinRecord { hash, binding } = record;
+            if let InsertAttempt::Rejected(error, binding) =
+                self.try_insert_sized(hash, binding, row_bytes)
+            {
+                if self.account.is_elastic()
+                    && !self.table.is_empty()
+                    && matches!(error, HawDBError::ResourceBudgetExceeded(_))
+                {
+                    let mut writer = self.writer(AdmittedHashJoinSide::Build)?;
+                    self.spill_table(&mut writer)?;
+                    let write_res = writer.write(hash, &binding, self);
+                    self.build_writer = Some(writer);
+                    write_res?;
+                } else {
+                    return Err(error);
+                }
+            }
         }
         Ok(())
     }
@@ -312,6 +460,55 @@ impl<'a> AdmittedHashJoin<'a> {
         self.work
     }
 
+    /// Whether the build side has spilled to disk.
+    pub fn is_spilled(&self) -> bool {
+        self.build_run.is_some()
+    }
+
+    /// Checks whether an in-memory build partition contains a row with `hash`
+    /// matching `predicate`. Always returns `false` once the build has spilled.
+    pub fn contains_in_memory_match(
+        &self,
+        hash: u64,
+        predicate: impl Fn(&Binding) -> bool,
+    ) -> bool {
+        self.build_run.is_none() && self.table.hashed_values(hash).any(predicate)
+    }
+
+    /// Whether the build side is still in memory and has hit the spill trigger.
+    pub(crate) fn should_spill_in_memory(&mut self) -> bool {
+        self.build_run.is_none() && self.tracker.should_spill(0, self.task_context)
+    }
+
+    /// Probes an in-memory build partition directly by key hash without
+    /// constructing a probe `Binding` or spilling (#2341).
+    pub(crate) fn probe_in_memory_matches(
+        &mut self,
+        hash: u64,
+        mut visit: impl FnMut(&Binding) -> Result<AdmittedHashJoinCandidate>,
+    ) -> Result<AdmittedHashJoinControl> {
+        debug_assert!(self.build_finished && self.build_run.is_none());
+        runtime_checkpoint(self.task_context)?;
+        self.work.input_rows = self.work.input_rows.saturating_add(1);
+        for build in self.table.hashed_values(hash) {
+            runtime_checkpoint(self.task_context)?;
+            self.work.candidate_rows = self.work.candidate_rows.saturating_add(1);
+            let candidate = visit(build)?;
+            if candidate.control == AdmittedHashJoinControl::Stop {
+                return Ok(candidate.control);
+            }
+        }
+        Ok(AdmittedHashJoinControl::Continue)
+    }
+
+    /// Current live tracked bytes held by this hash join's operator account and
+    /// spill staging buffer.
+    pub fn current_tracked_bytes(&self) -> usize {
+        self.account
+            .used_bytes()
+            .saturating_add(self.spill.staging_used_bytes())
+    }
+
     pub fn report(&self) -> BlockingOperatorMemoryReport {
         BlockingOperatorMemoryReport {
             operator: self.operator.to_string(),
@@ -342,6 +539,14 @@ impl<'a> AdmittedHashJoin<'a> {
 
     fn writer(&mut self, side: AdmittedHashJoinSide) -> Result<JoinWriter> {
         runtime_checkpoint(self.task_context)?;
+        let phase = self.account.enter_phase(
+            NonZeroUsize::new(
+                self.spill_io_buffer_bytes
+                    .get()
+                    .saturating_add(Self::writer_metadata_bytes(self.memory)),
+            )
+            .unwrap(),
+        )?;
         let buffer = self
             .account
             .reserve(self.spill_io_buffer_bytes.get())
@@ -354,14 +559,9 @@ impl<'a> AdmittedHashJoin<'a> {
                     ))
                 })
             })?;
-        let metadata = self.account.reserve(
-            self.memory
-                .spill_directory
-                .as_os_str()
-                .len()
-                .saturating_mul(2)
-                .saturating_add(1024),
-        )?;
+        let metadata = self
+            .account
+            .reserve(Self::writer_metadata_bytes(self.memory))?;
         let (run, writer) = self
             .spill
             .create_run_with_buffer_bytes("hash-join", self.spill_io_buffer_bytes)?;
@@ -376,11 +576,24 @@ impl<'a> AdmittedHashJoin<'a> {
             },
             writer,
             _buffer: buffer,
+            _phase: phase,
         })
     }
 
     fn reader(&self, run: &JoinRun) -> Result<JoinReader> {
         runtime_checkpoint(self.task_context)?;
+        // The next replay record may need both its encoded staging and decoded
+        // binding alive beside the existing table/other reader. Protect that
+        // minimum without charging either allocation twice.
+        let phase = self.account.enter_phase(
+            NonZeroUsize::new(
+                self.spill_io_buffer_bytes
+                    .get()
+                    .saturating_add(run.run.merge_record_bytes())
+                    .saturating_add(run.run.staging_bytes()),
+            )
+            .unwrap(),
+        )?;
         let buffer = self
             .account
             .reserve(self.spill_io_buffer_bytes.get())
@@ -399,6 +612,7 @@ impl<'a> AdmittedHashJoin<'a> {
                 .run
                 .reader_with_buffer_bytes(self.spill_io_buffer_bytes)?,
             _buffer: buffer,
+            _phase: phase,
         })
     }
 
@@ -431,7 +645,11 @@ impl<'a> AdmittedHashJoin<'a> {
     }
 
     fn can_insert(&mut self, binding: &Binding) -> bool {
-        let insertion_bytes = self.table.insertion_bytes(binding_memory_bytes(binding));
+        self.can_insert_sized(binding_memory_bytes(binding))
+    }
+
+    fn can_insert_sized(&mut self, row_bytes: usize) -> bool {
+        let insertion_bytes = self.table.insertion_bytes(row_bytes);
         !self
             .tracker
             .should_spill(insertion_bytes, self.task_context)
@@ -440,21 +658,43 @@ impl<'a> AdmittedHashJoin<'a> {
 
     fn insert(&mut self, hash: u64, binding: Binding) -> Result<()> {
         let bytes = binding_memory_bytes(&binding);
-        self.table
-            .insert(
-                HashedKey::with_hash(self.table.len(), hash),
-                binding,
-                bytes,
-                &mut self.tracker,
-            )
-            .map_err(|error| {
-                HawDBError::or_stop(&error, || {
-                    HawDBError::Execution(format!(
-                        "{} cannot admit a hash table entry: {error}",
-                        self.operator,
-                    ))
-                })
-            })
+        match self.try_insert_sized(hash, binding, bytes) {
+            InsertAttempt::Inserted => Ok(()),
+            InsertAttempt::Rejected(error, _) => Err(error),
+        }
+    }
+
+    fn try_insert_sized(
+        &mut self,
+        hash: u64,
+        binding: Binding,
+        bytes: usize,
+    ) -> InsertAttempt<Binding> {
+        match self.table.try_insert(
+            HashedKey::with_hash(self.table.len(), hash),
+            binding,
+            bytes,
+            &mut self.tracker,
+        ) {
+            InsertAttempt::Inserted => InsertAttempt::Inserted,
+            InsertAttempt::Rejected(error, binding) => {
+                // Capacity can change after can_insert. Preserve the elastic
+                // refusal so callers can distinguish contention from a hard cap.
+                let error = if self.account.is_elastic()
+                    && matches!(error, HawDBError::ResourceBudgetExceeded(_))
+                {
+                    error
+                } else {
+                    HawDBError::or_stop(&error, || {
+                        HawDBError::Execution(format!(
+                            "{} cannot admit a hash table entry: {error}",
+                            self.operator,
+                        ))
+                    })
+                };
+                InsertAttempt::Rejected(error, binding)
+            }
+        }
     }
 
     fn clear(&mut self) {
@@ -955,5 +1195,205 @@ mod tests {
         assert_eq!(ledger.snapshot().used_bytes, 0);
         std::fs::remove_dir_all(&memory.spill_directory)
             .expect("remove constrained hot-partition fixture");
+    }
+    #[test]
+    fn elastic_join_insert_preserves_shared_pool_refusal_after_capacity_race() {
+        use hawdb_qos::unstable::{ElasticMemoryPolicy, ElasticMemoryPool};
+        let nz = |bytes| std::num::NonZeroU64::new(bytes).unwrap();
+        let pool = ElasticMemoryPool::new(nz(65536), nz(1), NonZeroUsize::new(2).unwrap()).unwrap();
+        let admit = |floor, hard| {
+            pool.request(ElasticMemoryPolicy::new(nz(floor), nz(floor), nz(hard)).unwrap())
+                .unwrap()
+                .try_admit()
+                .unwrap()
+                .unwrap()
+        };
+        let owner = admit(1, 65536);
+        let task = owner
+            .bind_task_context(RuntimeTaskContext::default())
+            .unwrap();
+        let memory = ExecutionMemoryConfig::default();
+        let ledger = QueryMemoryLedger::for_query(&memory, Some(&task)).unwrap();
+        let mut join = AdmittedHashJoin::new("competing", &memory, &ledger, Some(&task));
+        let row = || EqualityAdapter::binding(7, 128);
+        assert!(join.can_insert(&row()));
+        // Another query takes the remaining capacity after the advisory check.
+        let other = admit(65535, 65535);
+        let error = join.insert(7, row()).unwrap_err();
+        let HawDBError::ResourceBudgetExceeded(refusal) = error else {
+            panic!("lost structured refusal: {error}");
+        };
+        assert_eq!(refusal.scope, hawdb_core::ResourceBudgetScope::SharedPool);
+        assert!(refusal.retryable);
+        assert!(refusal.requested > refusal.budget - refusal.used);
+        assert_eq!(join.table.len(), 0);
+        drop(other);
+        join.insert(7, row()).unwrap();
+        assert_eq!(join.table.len(), 1);
+        drop((join, owner));
+        assert_eq!(pool.snapshot().granted_bytes, 0);
+    }
+
+    #[test]
+    fn elastic_build_groups_only_prepaid_rows_and_preserves_scalar_accounting() {
+        use hawdb_qos::unstable::{ElasticMemoryPolicy, ElasticMemoryPool};
+        let nz = |bytes| std::num::NonZeroU64::new(bytes).unwrap();
+        let mut reference = None;
+        for quantum in [1, 65536] {
+            let pool = ElasticMemoryPool::new(nz(1 << 20), nz(quantum), NonZeroUsize::MIN).unwrap();
+            let owner = pool
+                .request(ElasticMemoryPolicy::new(nz(1), nz(1), nz(1 << 20)).unwrap())
+                .unwrap()
+                .try_admit()
+                .unwrap()
+                .unwrap();
+            let task = owner
+                .bind_task_context(RuntimeTaskContext::default())
+                .unwrap();
+            let memory = ExecutionMemoryConfig::default();
+            let ledger = QueryMemoryLedger::for_query(&memory, Some(&task)).unwrap();
+            let mut join = AdmittedHashJoin::new("grouped", &memory, &ledger, Some(&task));
+            let rows = (0..130)
+                .map(|i| EqualityAdapter::binding(i % 5, i as usize % 19))
+                .collect();
+            let grouped = join
+                .push_build_batch(rows, |row| {
+                    let value = EqualityAdapter::value(row).unwrap();
+                    (value != 3).then_some(0)
+                })
+                .unwrap();
+            if quantum == 1 {
+                assert_eq!(grouped, 0);
+            } else {
+                assert!(grouped > 64, "only {grouped} grouped rows");
+            }
+            let snapshot = ledger.snapshot();
+            let charges = (
+                snapshot.used_bytes,
+                snapshot.peak_bytes,
+                join.tracker.used_bytes,
+            );
+            assert_eq!(charges, *reference.get_or_insert(charges));
+            assert_eq!(join.table.len(), 104);
+            join.finish_build().unwrap();
+            let mut adapter = EqualityAdapter {
+                matches: Vec::new(),
+            };
+            for value in 0..5 {
+                join.push_probe(
+                    AdmittedHashJoinRecord {
+                        hash: 0,
+                        binding: EqualityAdapter::binding(value, 0),
+                    },
+                    &mut adapter,
+                )
+                .unwrap();
+            }
+            join.finish(&mut adapter).unwrap();
+            assert_eq!(
+                adapter.matches,
+                [0, 1, 2, 4]
+                    .into_iter()
+                    .flat_map(|value| std::iter::repeat_n(value, 26))
+                    .collect::<Vec<_>>()
+            );
+            drop(join);
+            assert_eq!(ledger.snapshot().used_bytes, 0);
+            assert_eq!(owner.snapshot().used_bytes, 0);
+            drop(owner);
+            assert_eq!(pool.snapshot().granted_bytes, 0);
+        }
+    }
+
+    #[test]
+    fn elastic_join_replay_preserves_hot_and_partitioned_results_under_contention() {
+        use hawdb_qos::unstable::{ElasticMemoryPolicy, ElasticMemoryPool};
+        let n = |bytes| std::num::NonZeroU64::new(bytes).unwrap();
+        for hot in [false, true] {
+            for (elastic, grouped) in [(false, false), (true, false), (true, true)] {
+                let quantum = if grouped { 16 * 1024 } else { 64 };
+                let pool = ElasticMemoryPool::new(
+                    n(256 * 1024),
+                    n(quantum),
+                    NonZeroUsize::new(4).unwrap(),
+                )
+                .unwrap();
+                let owner = pool
+                    .request(ElasticMemoryPolicy::new(n(64), n(64), n(128 * 1024)).unwrap())
+                    .unwrap()
+                    .try_admit()
+                    .unwrap()
+                    .unwrap();
+                let other = pool
+                    .request(
+                        ElasticMemoryPolicy::new(n(128 * 1024), n(128 * 1024), n(128 * 1024))
+                            .unwrap(),
+                    )
+                    .unwrap()
+                    .try_admit()
+                    .unwrap()
+                    .unwrap();
+                let task = owner
+                    .bind_task_context(RuntimeTaskContext::default())
+                    .unwrap();
+                let mut memory = spill_memory_with_blocking_budget("elastic-replay", 40 * 1024);
+                memory.max_spill_runs = NonZeroUsize::new(128).unwrap();
+                let context = elastic.then_some(&task);
+                let ledger = QueryMemoryLedger::for_query(&memory, context).unwrap();
+                let mut join = AdmittedHashJoin::new("elastic join", &memory, &ledger, context);
+                let mut adapter = EqualityAdapter {
+                    matches: Vec::new(),
+                };
+                let rows = (0..64)
+                    .map(|index| EqualityAdapter::binding(if hot { 0 } else { index }, 1024));
+                let hash_key = |row: &Binding| EqualityAdapter::value(row).unwrap() as u64;
+                if grouped {
+                    assert!(
+                        join.push_build_batch(rows.collect(), |row| Some(hash_key(row)))
+                            .unwrap()
+                            > 0
+                    );
+                } else {
+                    for binding in rows {
+                        join.push_build(AdmittedHashJoinRecord {
+                            hash: hash_key(&binding),
+                            binding,
+                        })
+                        .unwrap();
+                    }
+                }
+                join.finish_build().unwrap();
+                for index in 0..64 {
+                    let value = if hot { 0 } else { index };
+                    join.push_probe(
+                        AdmittedHashJoinRecord {
+                            hash: value as u64,
+                            binding: EqualityAdapter::binding(value, 0),
+                        },
+                        &mut adapter,
+                    )
+                    .unwrap();
+                }
+                join.finish(&mut adapter).unwrap();
+                adapter.matches.sort_unstable();
+                assert_eq!(
+                    adapter.matches,
+                    if hot {
+                        vec![0; 64 * 64]
+                    } else {
+                        (0..64).collect::<Vec<_>>()
+                    }
+                );
+                assert!(join.report().spilled_rows > 0);
+                assert!(owner.snapshot().peak_bytes <= 128 * 1024);
+                drop(join);
+                assert_eq!(ledger.snapshot().used_bytes, 0);
+                assert_eq!(owner.snapshot().used_bytes, 0);
+                assert_eq!(memory.spill_pool_snapshot().unwrap().active_runs, 0);
+                drop((owner, other));
+                assert_eq!(pool.snapshot().granted_bytes, 0);
+                std::fs::remove_dir_all(&memory.spill_directory).unwrap();
+            }
+        }
     }
 }

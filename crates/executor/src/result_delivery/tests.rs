@@ -83,9 +83,12 @@ fn result_refusals_preserve_the_effective_budget_origin() {
             };
             assert_eq!(cause.scope, ResourceBudgetScope::Account);
             assert_eq!(cause.owner, "query result");
-            assert_eq!(cause.memory_class, Some("result_materialization"));
+            assert_eq!(
+                cause.memory_class,
+                Some(hawdb_core::MemoryClass::ResultMaterialization)
+            );
             assert_eq!(cause.budget, expected);
-            assert_eq!(cause.budget_option, origin);
+            assert_eq!(cause.budget_option.as_str(), origin);
         }
         assert_eq!(calls, 0);
         assert_eq!(ledger.snapshot().used_bytes, 0);

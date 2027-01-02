@@ -1,0 +1,6 @@
+# Copyright 2026 Nowledge
+# SPDX-License-Identifier: Apache-2.0
+
+stack-size-threshold = 512000
+future-size-threshold = 16384
+avoid-breaking-exported-api = true

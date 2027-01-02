@@ -119,12 +119,52 @@ impl std::error::Error for AppendTableError {
             Self::PublishOutcomeUnknown(error) => Some(error.as_ref()),
             Self::FileDescriptors(error) => Some(error),
             Self::UnsupportedFormat(error) => Some(error),
+            Self::Constraint(_) => Some(&hawdb_core::RelationalErrorKind::Constraint),
+            Self::Schema(_) => Some(&hawdb_core::RelationalErrorKind::Schema),
             _ => None,
         }
     }
 }
 
 impl AppendTableError {
+    /// The typed kind of a constraint or schema refusal, mirroring
+    /// `RelationalError::kind`.
+    pub const fn kind(&self) -> Option<hawdb_core::RelationalErrorKind> {
+        match self {
+            Self::Constraint(_) => Some(hawdb_core::RelationalErrorKind::Constraint),
+            Self::Schema(_) => Some(hawdb_core::RelationalErrorKind::Schema),
+            _ => None,
+        }
+    }
+
+    /// Maps an [`Self::Admission`] refusal onto a non-retryable typed
+    /// [`hawdb_core::ResourceBudgetError`] while preserving the exact message.
+    pub fn admission_budget_error(&self) -> Option<hawdb_core::ResourceBudgetError> {
+        let Self::Admission(message) = self else {
+            return None;
+        };
+        let resource = if message.contains("rows")
+            || message.contains("count")
+            || message.contains("values")
+        {
+            hawdb_core::ResourceBudgetKind::WorkUnits
+        } else {
+            hawdb_core::ResourceBudgetKind::MemoryBytes
+        };
+        Some(hawdb_core::ResourceBudgetError {
+            resource,
+            scope: hawdb_core::ResourceBudgetScope::Operator,
+            owner: "append table".to_string(),
+            memory_class: None,
+            requested: 0,
+            used: 0,
+            budget: 0,
+            budget_option: hawdb_core::ResourceBudgetOption::AppendMutationLimits,
+            message: self.to_string(),
+            retryable: false,
+        })
+    }
+
     pub(crate) fn from_io(context: &str, error: std::io::Error) -> Self {
         match hawdb_core::error::file_descriptor_error(&error) {
             Some(error) => Self::FileDescriptors(error),
@@ -404,6 +444,20 @@ impl AppendState {
 
     pub fn live_payload_bytes(&self) -> usize {
         self.live_payload_bytes
+    }
+
+    /// Estimates the live bytes held by uncommitted append rows for checkpoint
+    /// memory admission planning. Returns `0` when there are no live append
+    /// rows so graph- and relational-only stores keep their exact legacy plan.
+    #[doc(hidden)]
+    pub fn estimated_checkpoint_admission_bytes(&self) -> u64 {
+        if self.live_rows == 0 {
+            return 0;
+        }
+        let rows = u64::try_from(self.live_rows).unwrap_or(u64::MAX);
+        let row_bytes = rows.saturating_mul(std::mem::size_of::<AppendTableRow>() as u64);
+        let payload_bytes = u64::try_from(self.live_payload_bytes).unwrap_or(u64::MAX);
+        row_bytes.saturating_add(payload_bytes)
     }
 
     pub fn checkpoint_rows(
@@ -1010,6 +1064,12 @@ fn validate_table_schema_visiting(
                 RelationalColumnDefault::CurrentTimestamp(_) => {
                     return Err(AppendTableError::Schema(format!(
                         "append table column {} does not support clock defaults",
+                        column.name
+                    )));
+                }
+                RelationalColumnDefault::Identity(_) => {
+                    return Err(AppendTableError::Schema(format!(
+                        "append table column {} does not support IDENTITY defaults",
                         column.name
                     )));
                 }

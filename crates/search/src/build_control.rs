@@ -28,6 +28,44 @@ pub(crate) fn checkpoint(context: &RuntimeTaskContext) -> Result<()> {
     context.checkpoint().map_err(HawDBError::RuntimeTaskStopped)
 }
 
+/// Constructs a typed, non-retryable [`HawDBError::ResourceBudgetExceeded`]
+/// for a configured static build/compaction budget refusal while preserving
+/// the original diagnostic message (#1936).
+pub(crate) struct ConfiguredBudgetRefusal<'a> {
+    pub resource: hawdb_core::ResourceBudgetKind,
+    pub scope: hawdb_core::ResourceBudgetScope,
+    pub owner: &'a str,
+    pub requested: u64,
+    pub used: u64,
+    pub budget: u64,
+    pub budget_option: hawdb_core::ResourceBudgetOption,
+    pub message: String,
+}
+
+impl ConfiguredBudgetRefusal<'_> {
+    pub(crate) fn into_error(self) -> HawDBError {
+        hawdb_core::ResourceBudgetError {
+            resource: self.resource,
+            scope: self.scope,
+            owner: self.owner.into(),
+            memory_class: None,
+            requested: self.requested,
+            used: self.used,
+            budget: self.budget,
+            budget_option: self.budget_option,
+            message: self.message,
+            retryable: false,
+        }
+        .into()
+    }
+}
+
+pub(crate) fn yield_checkpoint(context: &RuntimeTaskContext) -> Result<()> {
+    #[cfg(test)]
+    observation::record();
+    context.yield_checkpoint()
+}
+
 pub(crate) fn write_checksummed(
     writer: &mut impl Write,
     bytes: &[u8],

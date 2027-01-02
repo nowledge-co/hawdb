@@ -144,8 +144,8 @@ impl Transformer<'_> {
                         let value = self.source(
                             param,
                             ValueExpressionKind::Parameter(
-                                self.text(self.tree.required(param, rule_id!("v_identifier")))
-                                    .to_owned(),
+                                self.ident(self.tree.required(param, rule_id!("v_identifier")))
+                                    .into_owned(),
                             ),
                         );
                         self.source(param, ScalarExpressionKind::Value(value))
@@ -210,12 +210,13 @@ impl Transformer<'_> {
                         }
                     });
                 }
-                self.where_comparisons(
-                    left,
-                    self.tree.required(selected, rule_id!("w_comparisons")),
-                    depth,
-                    columns,
-                )
+                let Some(comparisons) = self.tree.child(selected, rule_id!("w_comparisons")) else {
+                    return Ok(PropertyPredicate::ExpressionEq {
+                        expression: left,
+                        value: true_scalar(),
+                    });
+                };
+                self.where_comparisons(left, comparisons, depth, columns)
             }
             "w_word" | "w_scalar" | "w_parenthesized_expression" => {
                 let left = if let Some(sum) = self.tree.child(selected, rule_id!("r_sum")) {
@@ -241,8 +242,8 @@ impl Transformer<'_> {
                     self.source(
                         self.tree.required(selected, rule_id!("v_identifier")),
                         ScalarExpressionKind::Variable(
-                            self.text(self.tree.required(selected, rule_id!("v_identifier")))
-                                .to_owned(),
+                            self.ident(self.tree.required(selected, rule_id!("v_identifier")))
+                                .into_owned(),
                         ),
                     )
                 };
@@ -250,9 +251,37 @@ impl Transformer<'_> {
                     return if matches!(
                         left.kind,
                         ScalarExpressionKind::Value(AstNode {
-                            kind: ValueExpressionKind::Literal(Value::Bool(_) | Value::Null),
+                            kind: ValueExpressionKind::Literal(Value::Bool(_) | Value::Null)
+                                | ValueExpressionKind::Parameter(_),
                             ..
-                        })
+                        }) | ScalarExpressionKind::Variable(_)
+                            | ScalarExpressionKind::Property { .. }
+                            | ScalarExpressionKind::PropertyAccess { .. }
+                            | ScalarExpressionKind::ListQuantifier { .. }
+                            | ScalarExpressionKind::Conversion { .. }
+                            | ScalarExpressionKind::Coalesce(_)
+                            | ScalarExpressionKind::Case { .. }
+                            | ScalarExpressionKind::ListFunction { .. }
+                            | ScalarExpressionKind::ListIndex { .. }
+                            | ScalarExpressionKind::Binary {
+                                op: ScalarBinaryOp::Eq
+                                    | ScalarBinaryOp::NotEq
+                                    | ScalarBinaryOp::Lt
+                                    | ScalarBinaryOp::Lte
+                                    | ScalarBinaryOp::Gt
+                                    | ScalarBinaryOp::Gte
+                                    | ScalarBinaryOp::Contains
+                                    | ScalarBinaryOp::StartsWith
+                                    | ScalarBinaryOp::EndsWith
+                                    | ScalarBinaryOp::ListContains
+                                    | ScalarBinaryOp::In
+                                    | ScalarBinaryOp::And
+                                    | ScalarBinaryOp::Or,
+                                ..
+                            }
+                            | ScalarExpressionKind::Not(_)
+                            | ScalarExpressionKind::IsNull { .. }
+                            | ScalarExpressionKind::PatternPredicate(_)
                     ) {
                         Ok(PropertyPredicate::ExpressionEq {
                             expression: left,
@@ -290,10 +319,23 @@ impl Transformer<'_> {
                 {
                     return self.where_comparisons(left, comparisons, depth, true);
                 }
-                Ok(PropertyPredicate::ExpressionContains {
-                    expression: left,
-                    value: self.scalar(self.tree.required(tail, rule_id!("x_scalar")), depth)?,
-                })
+                let op =
+                    self.contains_binary_op(self.tree.required(tail, rule_id!("x_contains_op")));
+                let value =
+                    self.case_scalar(self.tree.required(tail, rule_id!("x_case_scalar")), depth)?;
+                match op {
+                    ScalarBinaryOp::Contains => Ok(PropertyPredicate::ExpressionContains {
+                        expression: left,
+                        value,
+                    }),
+                    ScalarBinaryOp::StartsWith | ScalarBinaryOp::EndsWith => {
+                        Ok(PropertyPredicate::ExpressionEq {
+                            expression: super::expressions::scalar_binary(left, op, value),
+                            value: true_scalar(),
+                        })
+                    }
+                    _ => unreachable!("handled before string predicates"),
+                }
             }
             _ => unreachable!("predicate atom"),
         }
@@ -317,9 +359,20 @@ impl Transformer<'_> {
                 let result =
                     self.case_scalar(self.tree.required(rhs, rule_id!("x_case_scalar")), depth)?;
                 if !columns && !matches!(result.kind, ScalarExpressionKind::Value(_)) {
-                    return Err(self.error(rhs, "expected value"));
+                    if let Some(literal) = fold_constant_temporal_literal(&result.kind)? {
+                        ScalarExpression {
+                            kind: ScalarExpressionKind::Value(ValueExpression {
+                                kind: ValueExpressionKind::Literal(literal),
+                                span: result.span,
+                            }),
+                            span: result.span,
+                        }
+                    } else {
+                        return Err(self.error(rhs, "expected value"));
+                    }
+                } else {
+                    result
                 }
-                result
             }
         } else {
             self.case_scalar(self.tree.required(node, rule_id!("x_case_scalar")), depth)?
@@ -406,8 +459,8 @@ impl Transformer<'_> {
     fn id_predicate(&mut self, node: NodeId, depth: usize) -> Result<PropertyPredicate> {
         let call = self.tree.required(node, rule_id!("w_id_call"));
         let variable = self
-            .text(self.tree.required(call, rule_id!("v_identifier")))
-            .to_owned();
+            .ident(self.tree.required(call, rule_id!("v_identifier")))
+            .into_owned();
         if let Some(in_node) = self.tree.child(node, rule_id!("w_in")) {
             let expression = self.source(call, ScalarExpressionKind::Id(variable.clone()));
             return self.in_predicate(node, expression, in_node, depth, Some(variable));
@@ -481,6 +534,7 @@ impl Transformer<'_> {
             || step.relationship.min_hops != 1
             || step.relationship.max_hops != 1
             || !step.relationship.properties.is_empty()
+            || step.relationship.predicate.is_some()
         {
             return Err(self.error(
                 node,
@@ -522,6 +576,7 @@ fn one_hop_existence(pattern: &MatchPattern) -> Option<PropertyPredicate> {
         && relationship.variable.is_none()
         && relationship.rel_type_disjunction.is_empty()
         && relationship.properties.is_empty()
+        && relationship.predicate.is_none()
         && relationship.search == PathSearch::All
         && (relationship.min_hops, relationship.max_hops) == (1, 1)
         && step.target.anonymous
@@ -629,5 +684,45 @@ fn ordering(op: ScalarBinaryOp) -> ComparisonOp {
         ScalarBinaryOp::Gt => ComparisonOp::Gt,
         ScalarBinaryOp::Gte => ComparisonOp::Gte,
         _ => unreachable!("ordering comparison"),
+    }
+}
+
+fn fold_constant_temporal_literal(kind: &ScalarExpressionKind) -> Result<Option<Value>> {
+    let ScalarExpressionKind::TemporalFunction {
+        function,
+        arguments,
+    } = kind
+    else {
+        return Ok(None);
+    };
+    let hawdb_core::TemporalFunction::Construct(temporal_kind) = function else {
+        return Ok(None);
+    };
+    let Some(argument) = arguments.first() else {
+        return Err(hawdb_core::HawDBError::Semantic(
+            "projected relationship predicates do not allow clock-reading temporal constructors"
+                .to_string(),
+        ));
+    };
+    if arguments.len() != 1 {
+        return Ok(None);
+    }
+    let ScalarExpressionKind::Value(ValueExpression {
+        kind: ValueExpressionKind::Literal(Value::String(raw)),
+        ..
+    }) = &argument.kind
+    else {
+        return Ok(None);
+    };
+    match temporal_kind {
+        hawdb_core::TemporalKind::Date => hawdb_core::temporal::parse_date(raw)
+            .map(Value::Date)
+            .map(Some)
+            .map_err(|error| hawdb_core::HawDBError::Semantic(error.to_string())),
+        hawdb_core::TemporalKind::DateTime => hawdb_core::temporal::parse_datetime(raw)
+            .map(Value::DateTime)
+            .map(Some)
+            .map_err(|error| hawdb_core::HawDBError::Semantic(error.to_string())),
+        _ => Ok(None),
     }
 }

@@ -372,8 +372,105 @@ fn a_read_only_handle_cannot_commit_writes() {
         )
         .and_then(|_| commit(db))
     });
-    assert!(refused.is_err(), "read-only transaction wrote: {refused:?}");
+    assert_eq!(refused.unwrap_err()["kind"], "read_only");
     let _ = rollback(db);
     assert_eq!(rows(sql(db, "SELECT COUNT(*) FROM events")), json!([[0]]));
     unsafe { hawdb_close(db) };
+}
+
+#[test]
+fn authoritative_out_of_core_transaction_reads_beyond_4096_cumulative_rows_and_reports_budget_refusal(
+) {
+    let directory = TestDirectory::new("authoritative-4096");
+    std::fs::create_dir_all(&directory.0).unwrap();
+    let dump_dir = directory.0.join("dump");
+    let db_dir = directory.database();
+
+    // Seed and export 2,000 indexed rows matching the #3074 schema.
+    {
+        let mut src = hawdb::Database::new();
+        src.query_sql("CREATE TABLE events (seq BIGINT PRIMARY KEY, stream TEXT NOT NULL)")
+            .unwrap();
+        src.query_sql("CREATE INDEX events_stream ON events (stream, seq)")
+            .unwrap();
+        for start in (0..2_000usize).step_by(200) {
+            let values: Vec<String> = (0..200)
+                .map(|j| format!("({},'s0')", start + j + 1))
+                .collect();
+            src.query_sql(&format!("INSERT INTO events VALUES {}", values.join(",")))
+                .unwrap();
+        }
+        src.export_logical_dump(&dump_dir).unwrap();
+    }
+    hawdb::Database::import_logical_dump(&dump_dir, &db_dir).unwrap();
+    {
+        let shadow_cfg = hawdb::DatabaseConfig {
+            relational_index_mode: hawdb::RelationalIndexMode::Shadow,
+            ..hawdb::DatabaseConfig::default()
+        };
+        let mut shadow = hawdb::Database::open_with_durability_and_config(
+            &db_dir,
+            hawdb::DurabilityPolicy::SyncOnCheckpoint,
+            shadow_cfg,
+        )
+        .unwrap();
+        shadow.checkpoint().unwrap();
+    }
+
+    // 1. Open through HawDBEmbedded with Authoritative + OutOfCore and wrap in
+    //    the C ABI handle: three complete 2,000-row queries (6,000 cumulative
+    //    visits) succeed in one explicit C ABI transaction.
+    let mut open_opts = hawdb::HawDBEmbeddedOpenOptions::new(&db_dir);
+    open_opts.config.relational_index_mode = hawdb::RelationalIndexMode::Authoritative;
+    open_opts.config.storage_residency_mode = hawdb::StorageResidencyMode::OutOfCore;
+    let embedded = hawdb::HawDBEmbedded::open_with_options(open_opts).unwrap();
+    let db = Box::into_raw(Box::new(HawdbDatabase::new(embedded)));
+
+    begin(db).unwrap();
+    for _ in 0..3 {
+        let out = tx_sql(
+            db,
+            "SELECT seq FROM events WHERE stream = $1 ORDER BY seq",
+            json!(["s0"]),
+        );
+        assert_eq!(rows(out).as_array().unwrap().len(), 2_000);
+    }
+    commit(db).unwrap();
+    unsafe { hawdb_close(db) };
+
+    // 2. Tight statement intermediate row cap surfaces an actionable error
+    //    naming table.index, scope, and dimension, with rollback & clean retry.
+    let mut tight_opts = hawdb::HawDBEmbeddedOpenOptions::new(&db_dir);
+    tight_opts.config.relational_index_mode = hawdb::RelationalIndexMode::Authoritative;
+    tight_opts.config.storage_residency_mode = hawdb::StorageResidencyMode::OutOfCore;
+    tight_opts.config.max_read_intermediate_rows = Some(500);
+    let tight_embedded = hawdb::HawDBEmbedded::open_with_options(tight_opts).unwrap();
+    let tight_db = Box::into_raw(Box::new(HawdbDatabase::new(tight_embedded)));
+
+    begin(tight_db).unwrap();
+    let err = tx_sql(
+        tight_db,
+        "SELECT seq FROM events WHERE stream = $1 ORDER BY seq",
+        json!(["s0"]),
+    )
+    .unwrap_err();
+    let message = err["message"].as_str().unwrap_or("");
+    assert!(
+        message.contains("events.events_stream")
+            && message.contains("statement")
+            && message.contains("rows")
+            && message.contains("limit=500"),
+        "expected actionable C ABI budget refusal, got: {err}"
+    );
+    rollback(tight_db).unwrap();
+
+    begin(tight_db).unwrap();
+    let bounded = tx_sql(
+        tight_db,
+        "SELECT seq FROM events WHERE stream = $1 ORDER BY seq LIMIT 100",
+        json!(["s0"]),
+    );
+    assert_eq!(rows(bounded).as_array().unwrap().len(), 100);
+    commit(tight_db).unwrap();
+    unsafe { hawdb_close(tight_db) };
 }

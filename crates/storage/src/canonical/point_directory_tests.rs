@@ -25,7 +25,7 @@ const NODES: u64 = 600;
 const FIRST_ID: u64 = 10_000;
 const TARGET_SEGMENT_BYTES: u64 = 64 * 1024;
 /// Records of minimum frames fill several segments of this size.
-const SMALL_TARGET_SEGMENT_BYTES: u64 = 4 * 1024;
+const SMALL_TARGET_SEGMENT_BYTES: u64 = 768;
 
 /// A record of about `content_bytes` of payload.
 fn node(id: u64, content_bytes: usize) -> NodeRecord {
@@ -295,12 +295,12 @@ fn dense_seek_fails_closed_when_the_directory_disagrees() {
     let mut wrong_id = directory.clone();
     wrong_id[start..start + 8].copy_from_slice(&(id + 1).to_le_bytes());
     let mut wrong_offset = directory.clone();
-    let next = u64::from_le_bytes(
-        directory[start + ENTRY_BYTES + 8..start + 2 * ENTRY_BYTES]
+    let next = u32::from_le_bytes(
+        directory[start + ENTRY_BYTES + 16..start + ENTRY_BYTES + 20]
             .try_into()
             .unwrap(),
     );
-    wrong_offset[start + 8..start + ENTRY_BYTES].copy_from_slice(&next.to_le_bytes());
+    wrong_offset[start + 16..start + 20].copy_from_slice(&next.to_le_bytes());
     let short = &directory[..directory.len() - ENTRY_BYTES];
     for directory in [&wrong_id[..], &wrong_offset[..], short] {
         let result = locate_point_frame(generation, segment, &bytes, Some(directory), id);

@@ -20,10 +20,13 @@ pub enum OptionalOptimizerRule {
     /// Runs a first MATCH whose WHERE disjuncts each pin a different node by
     /// an indexed equality as a union of seeded branches (#1625).
     DisjunctiveSeedUnion,
+    /// Pushes `WHERE all(r IN relationships(p) WHERE P(r))` into a bounded
+    /// expand step's inline `hop_predicate` so traversal prunes per hop.
+    PushPathQuantifierIntoExpand,
 }
 
 impl OptionalOptimizerRule {
-    pub const ALL: [Self; 7] = [
+    pub const ALL: [Self; 8] = [
         Self::RedundantOrdering,
         Self::RedundantDistinct,
         Self::SingletonGroup,
@@ -31,6 +34,7 @@ impl OptionalOptimizerRule {
         Self::GraphMatchHashJoin,
         Self::GraphMatchIdSetSemiJoin,
         Self::DisjunctiveSeedUnion,
+        Self::PushPathQuantifierIntoExpand,
     ];
 
     pub const fn as_str(self) -> &'static str {
@@ -42,6 +46,7 @@ impl OptionalOptimizerRule {
             Self::GraphMatchHashJoin => "transformation:graph_match_hash_join",
             Self::GraphMatchIdSetSemiJoin => "transformation:graph_match_id_set_semi_join",
             Self::DisjunctiveSeedUnion => "transformation:disjunctive_seed_union",
+            Self::PushPathQuantifierIntoExpand => "transformation:push_path_quantifier_into_expand",
         }
     }
 

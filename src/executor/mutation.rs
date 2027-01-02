@@ -41,6 +41,7 @@ pub(crate) fn resolve_match_set<S: ExecutionStore>(
     parameters: &BTreeMap<String, Value>,
     catalog: &Catalog,
     store: &S,
+    creation_clock: Option<hawdb_core::temporal::PlainDateTime>,
     limits: MutationLimits,
     output_limits: hawdb_executor::result_delivery::OutputLimits,
     memory: &ExecutionMemoryConfig,
@@ -62,7 +63,8 @@ pub(crate) fn resolve_match_set<S: ExecutionStore>(
     let mut external = NoExternalReadOperator;
     execute_with_request_consumer(
         ExecutionRequest::new(&set.input, parameters, memory)
-            .with_optional_task_context(task_context),
+            .with_optional_task_context(task_context)
+            .with_process_memory_sampling(false),
         ExecutionResources::read_only(catalog, store, &mut external),
         &mut |row| {
             if rows.len() == max_rows {
@@ -73,13 +75,39 @@ pub(crate) fn resolve_match_set<S: ExecutionStore>(
             Ok(())
         },
     )?;
-    hawdb_executor::mutation::resolve_match_set(
+    let read_store = store.as_execution_read();
+    let mut find_outgoing =
+        |source: hawdb_storage::NodeId, target: hawdb_storage::NodeId, rel_type: &str| {
+            let Some(rel_type_id) = catalog.rel_type_id(rel_type) else {
+                return Ok(Vec::new());
+            };
+            let mut found = Vec::new();
+            crate::store::InternalGraphEngine::visit_adjacent_relationships_owned(
+                store,
+                source,
+                Some(rel_type_id),
+                hawdb_storage::adjacency::AdjacencyDirection::Outgoing,
+                |relationship| {
+                    if relationship.target == target {
+                        found.push(relationship);
+                    }
+                    hawdb_storage::store::GraphScanControl::Continue
+                },
+            )?;
+            Ok(found)
+        };
+    let relationship_merge = Some(hawdb_executor::mutation::RelationshipMergeReturnContext {
+        next_rel_id: crate::store::InternalGraphEngine::next_rel_id(store),
+        creation_clock,
+        find_outgoing: &mut find_outgoing,
+    });
+    hawdb_executor::mutation::resolve_match_set_with_relationship_merge(
         set,
         rows,
         catalog,
         &mut |entity| match entity {
             MutationEntity::Node(id) => {
-                hawdb_executor::store::GraphExecutionRead::node_owned(store, id)
+                hawdb_executor::store::GraphExecutionRead::node_owned(&read_store, id)
                     .map(|node| node.map(MatchSetRecord::Node))
             }
             MutationEntity::Relationship(id) => {
@@ -87,6 +115,7 @@ pub(crate) fn resolve_match_set<S: ExecutionStore>(
                     .map(|relationship| relationship.map(MatchSetRecord::Relationship))
             }
         },
+        relationship_merge,
         &mut charge,
         limits,
         output_limits,
@@ -108,11 +137,13 @@ pub(crate) fn execute_match_set<S: ExecutionStore>(
     memory: &ExecutionMemoryConfig,
     task_context: Option<&RuntimeTaskContext>,
 ) -> Result<hawdb_executor::mutation::MutationExecution> {
+    let creation_clock = hawdb_core::PropertyDefault::creation_clock();
     let mut outcome = resolve_match_set(
         set,
         parameters,
         catalog,
         store,
+        Some(creation_clock),
         limits,
         output_limits,
         memory,
@@ -121,15 +152,16 @@ pub(crate) fn execute_match_set<S: ExecutionStore>(
     runtime_checkpoint(task_context)?;
     let mutations = std::mem::take(&mut outcome.mutations);
     let committed = if mutations.is_empty() {
-        hawdb_storage::mutation::MutationSummary::default()
+        hawdb_executor::store::GraphMutationOutcome::default()
     } else {
         let staging_limits = if set.returns.is_some() {
             hawdb_executor::mutation::mutation_return_staging_limits(limits)
         } else {
             limits
         };
+        let mut write_store = store.as_execution_write();
         hawdb_executor::store::GraphExecutionWrite::commit_mutations_with_limits(
-            store,
+            &mut write_store,
             catalog,
             mutations,
             staging_limits,

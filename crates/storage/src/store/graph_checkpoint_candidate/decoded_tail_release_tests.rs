@@ -305,3 +305,158 @@ fn over_limit_delta_refuses_direct_publication_typed_then_caught_up_candidate_pu
     Tail::assert_rows(&tail.store, ALL_ROWS + 1);
     tail.finish();
 }
+
+/// Verifies #2131 across three tail shapes (`64 × 4 KiB`, `64 × tiny`, and
+/// `4,096 × tiny`): decode inventory cells coalesce to one live cell (zero
+/// zombies), single-leaf property maps (`<= 11` entries) are charged at
+/// `leaf_node_bytes()` rather than `2 × InternalNode`, and adoption releases
+/// the entire catch-up charge back to `OWNER`.
+#[test]
+fn catch_up_charge_tracks_single_leaf_property_maps_across_tail_shapes() {
+    fn tiny_row(id: i64) -> BTreeMap<String, Value> {
+        BTreeMap::from([("id".into(), Value::Int(id))])
+    }
+
+    // `MapMemory::leaf_node_bytes()` = 656 B vs `2 × node_bytes()` = 1,560 B
+    // (on Rust 1.99.1, B=6: a single `LeafNode<String, Value>` is 632 B).
+    let leaf_bytes = {
+        let mut m = BTreeMap::<String, Value>::new();
+        let obs = crate::test_allocator::AllocationObservation::start_all();
+        m.insert(String::new(), Value::Int(1));
+        let s1 = obs.finish_stats();
+        let alignment = std::mem::align_of::<String>()
+            .max(std::mem::align_of::<Value>())
+            .max(std::mem::align_of::<std::ptr::NonNull<u8>>())
+            .max(std::mem::align_of::<u16>());
+        let leaf_bound = std::mem::size_of::<Option<std::ptr::NonNull<u8>>>()
+            + 2 * std::mem::size_of::<u16>()
+            + 11 * (std::mem::size_of::<String>() + std::mem::size_of::<Value>())
+            + 4 * (alignment - 1);
+        assert!(
+            leaf_bound >= s1.allocated_bytes,
+            "leaf bound {leaf_bound} < actual LeafNode {}",
+            s1.allocated_bytes
+        );
+        leaf_bound as u64
+    };
+
+    for (name, tail_rows, body_bytes, max_charged) in [
+        ("64x4KiB", 64_i64, Some(4096_usize), 600_000_u64),
+        ("64xtiny", 64_i64, None, 300_000_u64),
+        ("4096xtiny", 4096_i64, None, 4_200_000_u64),
+    ] {
+        let make_row = |id: i64| match body_bytes {
+            Some(bytes) => BTreeMap::from([
+                ("id".into(), Value::Int(id)),
+                ("body".into(), Value::String("t".repeat(bytes))),
+            ]),
+            None => tiny_row(id),
+        };
+        let root = std::env::temp_dir().join(format!(
+            "hawdb-2131-tail-{name}-{}",
+            hawdb_core::generate_uuidv7().unwrap()
+        ));
+        let mut catalog = Catalog::default();
+        let mut store = GraphStore::open_with_durability_and_replay_config(
+            &root,
+            &mut catalog,
+            DurabilityPolicy::default(),
+            WalReplayConfig {
+                residency_mode: StorageResidencyMode::OutOfCore,
+                max_out_of_core_delta_bytes: Some(DELTA_LIMIT),
+                ..WalReplayConfig::default()
+            },
+        )
+        .unwrap();
+        assert!(store.begin_wal_sync_group().unwrap());
+        for id in 0..BASE_ROWS {
+            store
+                .create_node(&mut catalog, "Memory", make_row(id))
+                .unwrap();
+        }
+        store.finish_wal_sync_group().unwrap();
+        store.checkpoint(&catalog).unwrap();
+        assert!(store.begin_wal_sync_group().unwrap());
+        for id in BASE_ROWS..2 * BASE_ROWS {
+            store
+                .create_node(&mut catalog, "Memory", make_row(id))
+                .unwrap();
+        }
+        store.finish_wal_sync_group().unwrap();
+        let source = store.checkpoint_source();
+        let governor = RuntimeGovernor::new(
+            RuntimeGovernorConfig {
+                memory_budget_bytes: Some(BUDGET),
+                background_task_limit: Some(NonZeroUsize::MIN),
+                ..RuntimeGovernorConfig::shared_host()
+            },
+            RuntimeResourceSnapshot::from_parts(
+                RuntimeResourceBudget::from_limits(NonZeroUsize::MIN, None, None),
+                RuntimeMemorySnapshot::from_limits(Some(1 << 30), Some(1 << 30), None, None, None),
+            ),
+            IoConcurrencyBudget::new(2, 1),
+        );
+        let mut admission = governor
+            .try_admit_incremental_maintenance(OWNER, BUDGET, 1, RuntimeTaskContext::default())
+            .unwrap();
+        let context = crate::background::CheckpointWorkContext::new(
+            admission.task_context().unwrap().clone(),
+        );
+        let mut candidate = source
+            .prepare_checkpoint_candidate_with_work_context(&catalog, &context)
+            .unwrap()
+            .unwrap();
+        drop(context);
+        drop(source);
+        admission.pause();
+
+        let tail_start = 2 * BASE_ROWS;
+        assert!(store.begin_wal_sync_group().unwrap());
+        for id in tail_start..tail_start + tail_rows {
+            store
+                .create_node(&mut catalog, "Memory", make_row(id))
+                .unwrap();
+        }
+        store.finish_wal_sync_group().unwrap();
+        let captured = store.checkpoint_source();
+
+        admission.try_resume(RuntimeTaskContext::default()).unwrap();
+        candidate
+            .catch_up_with_task_context(&captured, admission.task_context().unwrap())
+            .unwrap();
+        candidate.finish_catch_up().unwrap();
+        admission.pause();
+
+        let cand_store = candidate.store.as_ref().unwrap();
+        let (alloc_nodes, with_buf, buf_bytes, _meta_bytes) =
+            cand_store.checkpoint_allocations.stats();
+        let charged = governor.snapshot().admitted_memory_bytes - OWNER;
+        assert_eq!(alloc_nodes, 1, "{name}: expected 1 coalesced cell");
+        assert_eq!(with_buf, 1, "{name}: expected no zombie metadata cells");
+        // Each node decodes `"Memory"` (6 B) + `"id"` (2 B) + optional
+        // `"body"` (4 B + body_bytes) + 1 single `LeafNode` (`leaf_bytes`).
+        let per_node_strings = 6 + 2 + body_bytes.map_or(0, |b| 4 + b as u64);
+        assert_eq!(
+            buf_bytes,
+            tail_rows as u64 * (per_node_strings + leaf_bytes),
+            "{name}: unexpected decoded buffer charge"
+        );
+        assert!(
+            charged <= max_charged,
+            "{name}: catch-up charge {charged} exceeded bound {max_charged}"
+        );
+
+        let expected = captured.checkpoint_source_identity().unwrap();
+        let mut published = captured;
+        published
+            .publish_checkpoint_candidate_deferred_reclamation(&mut candidate, None)
+            .unwrap();
+        let old = store
+            .adopt_selected_checkpoint(published, expected)
+            .unwrap();
+        assert_eq!(governor.snapshot().admitted_memory_bytes, OWNER);
+        drop((old, store, candidate, admission));
+        assert_eq!(governor.snapshot().admitted_memory_bytes, 0);
+        fs::remove_dir_all(root).unwrap();
+    }
+}

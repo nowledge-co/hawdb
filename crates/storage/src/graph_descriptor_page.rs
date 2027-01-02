@@ -28,6 +28,7 @@ pub(crate) use view::{encode_verified_view, GraphDescriptorPageView};
 mod checkpoint;
 pub(crate) use checkpoint::CheckpointDescriptorPage;
 
+const PAGE_MAGIC_PREFIX: &[u8; 6] = b"SKGDPG";
 const PAGE_MAGIC: &[u8; 8] = b"SKGDPG01";
 const PAGE_VERSION: u16 = 1;
 pub(crate) const GRAPH_DESCRIPTOR_PAGE_HEADER_BYTES: usize = 84;
@@ -133,7 +134,57 @@ pub struct GraphDescriptorPageRef {
     pub upper_bound: Vec<u8>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct GraphDescriptorPageRefView<'a> {
+    pub artifact_id: u64,
+    pub physical_generation: u64,
+    pub page_id: GraphDescriptorPageId,
+    pub offset: u64,
+    pub length: NonZeroU64,
+    pub content_crc32c: Crc32c,
+    pub content_sha256: Sha256Digest,
+    pub lower_bound: &'a [u8],
+    pub upper_bound: &'a [u8],
+}
+
+impl GraphDescriptorPageRefView<'_> {
+    pub(crate) fn to_owned_ref(self) -> GraphDescriptorPageRef {
+        GraphDescriptorPageRef {
+            artifact_id: self.artifact_id,
+            physical_generation: self.physical_generation,
+            page_id: self.page_id,
+            offset: self.offset,
+            length: self.length,
+            content_crc32c: self.content_crc32c,
+            content_sha256: self.content_sha256,
+            lower_bound: self.lower_bound.to_vec(),
+            upper_bound: self.upper_bound.to_vec(),
+        }
+    }
+
+    pub(crate) fn validate(
+        &self,
+        limits: GraphDescriptorPageLimits,
+    ) -> Result<(), GraphDescriptorPageError> {
+        validate_page_ref_view(self, limits, ErrorClass::Admission)
+    }
+}
+
 impl GraphDescriptorPageRef {
+    pub(crate) fn as_view(&self) -> GraphDescriptorPageRefView<'_> {
+        GraphDescriptorPageRefView {
+            artifact_id: self.artifact_id,
+            physical_generation: self.physical_generation,
+            page_id: self.page_id,
+            offset: self.offset,
+            length: self.length,
+            content_crc32c: self.content_crc32c,
+            content_sha256: self.content_sha256,
+            lower_bound: &self.lower_bound,
+            upper_bound: &self.upper_bound,
+        }
+    }
+
     pub fn validate(
         &self,
         limits: GraphDescriptorPageLimits,
@@ -171,6 +222,7 @@ pub struct ImmutableGraphDescriptorPage {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum GraphDescriptorPageError {
     Admission(String),
+    UnsupportedFormat(hawdb_core::StorageFormatError),
     Corrupt(String),
 }
 
@@ -183,12 +235,20 @@ impl Display for GraphDescriptorPageError {
                     "graph descriptor page admission failed: {message}"
                 )
             }
+            Self::UnsupportedFormat(error) => Display::fmt(error, formatter),
             Self::Corrupt(message) => write!(formatter, "corrupt graph descriptor page: {message}"),
         }
     }
 }
 
-impl std::error::Error for GraphDescriptorPageError {}
+impl std::error::Error for GraphDescriptorPageError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::UnsupportedFormat(error) => Some(error),
+            Self::Admission(_) | Self::Corrupt(_) => None,
+        }
+    }
+}
 
 impl ImmutableGraphDescriptorPage {
     pub fn encode(
@@ -287,6 +347,17 @@ impl ImmutableGraphDescriptorPage {
         encoded: &[u8],
         limits: GraphDescriptorPageLimits,
     ) -> Result<Self, GraphDescriptorPageError> {
+        if let hawdb_core::VersionedMagic::Newer(found) =
+            hawdb_core::parse_versioned_magic(PAGE_MAGIC_PREFIX, 2, encoded, PAGE_VERSION)
+        {
+            return Err(GraphDescriptorPageError::UnsupportedFormat(
+                hawdb_core::StorageFormatError::unsupported_version(
+                    hawdb_core::GRAPH_DESCRIPTOR_PAGE_FORMAT,
+                    found,
+                    PAGE_VERSION,
+                ),
+            ));
+        }
         if encoded.len() > limits.max_page_bytes.get() {
             return Err(GraphDescriptorPageError::Admission(format!(
                 "encoded page contains {} bytes, exceeding limit {}",
@@ -300,6 +371,15 @@ impl ImmutableGraphDescriptorPage {
             ));
         }
         let version = read_u16(&encoded[8..10]);
+        if version > PAGE_VERSION {
+            return Err(GraphDescriptorPageError::UnsupportedFormat(
+                hawdb_core::StorageFormatError::unsupported_version(
+                    hawdb_core::GRAPH_DESCRIPTOR_PAGE_FORMAT,
+                    version,
+                    PAGE_VERSION,
+                ),
+            ));
+        }
         if version != PAGE_VERSION {
             return Err(GraphDescriptorPageError::Corrupt(format!(
                 "unsupported page version {version}"
@@ -548,6 +628,14 @@ fn validate_page_ref(
     limits: GraphDescriptorPageLimits,
     error_class: ErrorClass,
 ) -> Result<(), GraphDescriptorPageError> {
+    validate_page_ref_view(&reference.as_view(), limits, error_class)
+}
+
+fn validate_page_ref_view(
+    reference: &GraphDescriptorPageRefView<'_>,
+    limits: GraphDescriptorPageLimits,
+    error_class: ErrorClass,
+) -> Result<(), GraphDescriptorPageError> {
     if reference.artifact_id == 0 {
         return Err(invalid(
             error_class,
@@ -589,13 +677,13 @@ fn validate_page_ref(
         .checked_add(reference.length.get())
         .ok_or_else(|| invalid(error_class, "referenced page range overflows u64"))?;
     validate_key(
-        &reference.lower_bound,
+        reference.lower_bound,
         limits,
         error_class,
         "reference lower bound",
     )?;
     validate_key(
-        &reference.upper_bound,
+        reference.upper_bound,
         limits,
         error_class,
         "reference upper bound",
@@ -675,10 +763,10 @@ fn decode_body(
                 if tag != INTERIOR_ENTRY_FIELD {
                     continue;
                 }
+                ensure_not_overdeclared(entry_count, entries.len() + 1)?;
                 entries.push(GraphDescriptorInteriorEntry {
                     child: decode_page_ref(bytes, limits)?,
                 });
-                ensure_not_overdeclared(entry_count, entries.len())?;
             }
             ensure_entry_count(entry_count, entries.len())?;
             Ok(ImmutableGraphDescriptorPageBody::Interior(entries))
@@ -690,6 +778,7 @@ fn decode_body(
                 if tag != LEAF_ENTRY_FIELD {
                     continue;
                 }
+                ensure_not_overdeclared(entry_count, entries.len() + 1)?;
                 let (key, offset) = decode_bytes(bytes, 0, limits.max_key_bytes.get(), "leaf key")?;
                 let (value, offset) = decode_bytes(
                     bytes,
@@ -706,7 +795,6 @@ fn decode_body(
                     key: key.to_vec(),
                     value: value.to_vec(),
                 });
-                ensure_not_overdeclared(entry_count, entries.len())?;
             }
             ensure_entry_count(entry_count, entries.len())?;
             Ok(ImmutableGraphDescriptorPageBody::Leaf(entries))
@@ -734,6 +822,13 @@ pub(crate) fn decode_page_ref(
     encoded: &[u8],
     limits: GraphDescriptorPageLimits,
 ) -> Result<GraphDescriptorPageRef, GraphDescriptorPageError> {
+    decode_page_ref_view(encoded, limits).map(GraphDescriptorPageRefView::to_owned_ref)
+}
+
+pub(crate) fn decode_page_ref_view(
+    encoded: &[u8],
+    limits: GraphDescriptorPageLimits,
+) -> Result<GraphDescriptorPageRefView<'_>, GraphDescriptorPageError> {
     const FIXED_BYTES: usize = 76;
     if encoded.len() < FIXED_BYTES {
         return Err(GraphDescriptorPageError::Corrupt(
@@ -770,7 +865,7 @@ pub(crate) fn decode_page_ref(
             "page reference contains trailing bytes".to_string(),
         ));
     }
-    let reference = GraphDescriptorPageRef {
+    let reference = GraphDescriptorPageRefView {
         artifact_id,
         physical_generation,
         page_id,
@@ -778,10 +873,10 @@ pub(crate) fn decode_page_ref(
         length,
         content_crc32c,
         content_sha256,
-        lower_bound: lower_bound.to_vec(),
-        upper_bound: upper_bound.to_vec(),
+        lower_bound,
+        upper_bound,
     };
-    validate_page_ref(&reference, limits, ErrorClass::Corrupt)?;
+    validate_page_ref_view(&reference, limits, ErrorClass::Corrupt)?;
     Ok(reference)
 }
 
@@ -1174,6 +1269,23 @@ mod tests {
         assert_eq!(
             ImmutableGraphDescriptorPage::decode(&encoded, limits).unwrap(),
             page
+        );
+    }
+
+    #[test]
+    fn newer_graph_descriptor_page_magic_returns_typed_unsupported_format() {
+        let error =
+            ImmutableGraphDescriptorPage::decode(b"SKGDPG02", GraphDescriptorPageLimits::default())
+                .expect_err("newer descriptor page magic must refuse");
+        assert_eq!(
+            error,
+            GraphDescriptorPageError::UnsupportedFormat(
+                hawdb_core::StorageFormatError::UnsupportedVersion {
+                    format: hawdb_core::GRAPH_DESCRIPTOR_PAGE_FORMAT,
+                    found: 2,
+                    supported: 1,
+                }
+            )
         );
     }
 }

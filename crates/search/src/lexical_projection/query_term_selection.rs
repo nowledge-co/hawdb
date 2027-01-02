@@ -140,25 +140,26 @@ pub(crate) fn retain_most_selective_terms<T: Borrow<str> + Ord>(
 
 impl LexicalProjectionReader {
     /// Scored-term cap for one query; analyzed terms beyond it are reduced.
-    pub(crate) const fn max_query_terms(&self) -> NonZeroUsize {
-        self.config.max_query_terms
+    pub(crate) fn max_query_terms(&self) -> NonZeroUsize {
+        self.effective_max_query_terms()
     }
 
-    pub(crate) const fn query_term_policy(&self) -> LexicalQueryTermPolicy {
-        self.config.query_term_policy
+    pub(crate) fn query_term_policy(&self) -> LexicalQueryTermPolicy {
+        self.effective_query_term_policy()
     }
 
-    /// Fits a single-generation query to the scored-term cap using the
+    /// Fits a single-generation query to `max_query_terms` using the
     /// generation's document frequencies projected through `delta`.
     pub(crate) fn fit_query_terms<T: Borrow<str> + Ord>(
         &self,
         terms: &mut BTreeSet<T>,
         delta: &LexicalMiniDelta,
         max_term_bytes: NonZeroU64,
+        max_query_terms: NonZeroUsize,
         policy: LexicalQueryTermPolicy,
         context: Option<QueryContext<'_>>,
     ) -> Result<QueryTermSelection> {
-        let limit = self.config.max_query_terms;
+        let limit = max_query_terms;
         if terms.len() <= limit.get() {
             return Ok(QueryTermSelection::unchanged(terms.len(), limit));
         }

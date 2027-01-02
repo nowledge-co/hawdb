@@ -46,6 +46,7 @@ pub enum PhysicalPlanKind {
     CreateProperty,
     AlterTableState,
     AlterPropertyState,
+    AlterPropertyDefault,
     CreateIndex,
     CreateCompositeIndex,
     CreateRangeIndex,
@@ -91,6 +92,7 @@ pub enum PhysicalPlanKind {
     RelationshipSeededNodeScan,
     NodeProjectionScanExec,
     SourceSegmentScan,
+    UnionAllExec,
     NodeCartesianProductExec,
     HashJoinExec,
     NodeColumnLookupExec,
@@ -160,6 +162,7 @@ impl PhysicalPlanKind {
             PhysicalPlanKind::CreateProperty,
             PhysicalPlanKind::AlterTableState,
             PhysicalPlanKind::AlterPropertyState,
+            PhysicalPlanKind::AlterPropertyDefault,
             PhysicalPlanKind::CreateIndex,
             PhysicalPlanKind::CreateCompositeIndex,
             PhysicalPlanKind::CreateRangeIndex,
@@ -205,6 +208,7 @@ impl PhysicalPlanKind {
             PhysicalPlanKind::RelationshipSeededNodeScan,
             PhysicalPlanKind::NodeProjectionScanExec,
             PhysicalPlanKind::SourceSegmentScan,
+            PhysicalPlanKind::UnionAllExec,
             PhysicalPlanKind::NodeCartesianProductExec,
             PhysicalPlanKind::HashJoinExec,
             PhysicalPlanKind::NodeColumnLookupExec,
@@ -246,6 +250,7 @@ impl PhysicalPlanKind {
             PhysicalPlanKind::CreateProperty => "CreateProperty",
             PhysicalPlanKind::AlterTableState => "AlterTableState",
             PhysicalPlanKind::AlterPropertyState => "AlterPropertyState",
+            PhysicalPlanKind::AlterPropertyDefault => "AlterPropertyDefault",
             PhysicalPlanKind::CreateIndex => "CreateIndex",
             PhysicalPlanKind::CreateCompositeIndex => "CreateCompositeIndex",
             PhysicalPlanKind::CreateRangeIndex => "CreateRangeIndex",
@@ -304,6 +309,7 @@ impl PhysicalPlanKind {
             PhysicalPlanKind::NodeProjectionScanExec => "NodeProjectionScanExec",
             PhysicalPlanKind::SourceSegmentScan => "SourceSegmentScan",
             PhysicalPlanKind::HashJoinExec => "HashJoinExec",
+            PhysicalPlanKind::UnionAllExec => "UnionAllExec",
             PhysicalPlanKind::NodeCartesianProductExec => "NodeCartesianProductExec",
             PhysicalPlanKind::NodeColumnLookupExec => "NodeColumnLookupExec",
             PhysicalPlanKind::IndexNodeSeek => "IndexNodeSeek",
@@ -345,6 +351,7 @@ impl PhysicalPlanKind {
             | PhysicalPlanKind::CreateProperty
             | PhysicalPlanKind::AlterTableState
             | PhysicalPlanKind::AlterPropertyState
+            | PhysicalPlanKind::AlterPropertyDefault
             | PhysicalPlanKind::CreateIndex
             | PhysicalPlanKind::CreateCompositeIndex
             | PhysicalPlanKind::CreateRangeIndex
@@ -400,6 +407,7 @@ impl PhysicalPlanKind {
             | PhysicalPlanKind::UnwindExec
             | PhysicalPlanKind::UnwindRowsExec
             | PhysicalPlanKind::EmptyExec
+            | PhysicalPlanKind::UnionAllExec
             | PhysicalPlanKind::NodeCartesianProductExec
             | PhysicalPlanKind::HashJoinExec
             | PhysicalPlanKind::FilterExec
@@ -509,6 +517,7 @@ where
     counts
 }
 
+#[cfg_attr(not(target_arch = "wasm32"), stacksafe::stacksafe)]
 pub fn visit_plan<P>(plan: &P, visitor: &mut impl FnMut(&P))
 where
     P: PhysicalPlanNode,
@@ -525,6 +534,7 @@ where
 }
 
 /// Visits a physical plan in pre-order and assigns each operator its plan-local identity.
+#[cfg_attr(not(target_arch = "wasm32"), stacksafe::stacksafe)]
 pub fn visit_plan_with_ids<P>(plan: &P, visitor: &mut impl FnMut(PhysicalOperatorId, &P))
 where
     P: PhysicalPlanNode,

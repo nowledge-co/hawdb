@@ -13,15 +13,21 @@
 // limitations under the License.
 
 use std::ops::Range;
+use std::panic::{catch_unwind, resume_unwind, AssertUnwindSafe};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Mutex, MutexGuard, PoisonError, TryLockError};
+use std::thread::{self, ThreadId};
 
 use hawdb::{
-    DatabaseConfig, DatabaseReadTransaction, DurabilityPolicy, EmbeddedDeploymentProfile,
+    DatabaseConfig, DurabilityPolicy, EmbeddedDeploymentProfile, EmbeddedReadTransaction,
     HawDBEmbedded, HawDBEmbeddedOpenOptions, QueryCounters as EngineQueryCounters, QueryOutput,
-    QueryRowRef, QueryRows, RuntimeGovernorConfig, SqlQueryRequest, SqlStatementResult, Value,
+    QueryRowRef, QueryRows, RuntimeGovernorConfig, SqlQueryRequest, SqlStatementResult,
+    StorageUpgradePolicy, Value,
 };
 use pyo3::exceptions::{PyIndexError, PyRuntimeError, PyValueError};
 use pyo3::prelude::*;
+use pyo3::sync::PyOnceLock;
 use pyo3::types::{PyDict, PyList, PySequenceMethods, PyString, PyTuple};
 
 use crate::arrow_table;
@@ -34,10 +40,11 @@ use crate::value::{
 ///
 /// Follows the embedded-database idiom (`sqlite3`, `duckdb`): each
 /// `execute` call runs one statement and commits on success. `execute`,
-/// `execute_sql` and SQL in a transaction pass the embedded facade's query
-/// admission and result budgets, so statements keep HawDB's bounded-resource
-/// behavior; a saturated runtime raises `AdmissionError` before the statement
-/// runs.
+/// `execute_sql`, `explain`, `executemany`, `executemany_sql`, and statements
+/// inside `transaction()` and `read_transaction()` pass the embedded facade's
+/// query admission and result budgets, so statements keep HawDB's
+/// bounded-resource behavior; a saturated runtime raises `AdmissionError`
+/// before the statement runs.
 ///
 /// `Database()` opens an empty in-memory database; `Database(path)` opens
 /// a durable project directory.
@@ -47,14 +54,105 @@ use crate::value::{
 /// `read_transaction()`, checkpoints and `close`. Other Python threads keep
 /// running while one thread waits, for example at an automatic checkpoint's
 /// capacity fence (#2163). A handle stays bound to the thread that opened it;
-/// other threads are refused as before.
-#[pyclass(module = "hawdb", name = "Database", unsendable)]
+/// calling it from another thread raises `RuntimeError` instead of panicking.
+#[pyclass(module = "hawdb", name = "Database")]
 pub struct Database {
-    inner: Option<HawDBEmbedded>,
+    owner: ThreadId,
+    open: AtomicBool,
+    inner: Mutex<Option<HawDBEmbedded>>,
     path: Option<PathBuf>,
 }
 
+pub(crate) const DATABASE_CLOSED: &str = "database is closed";
+const DATABASE_BUSY: &str = "database is already in use";
+pub(crate) const TRANSACTION_CLOSED: &str = "transaction is closed";
+pub(crate) const READ_TRANSACTION_CLOSED: &str = "read transaction is closed";
+pub(crate) const READ_TRANSACTION_BUSY: &str = "read transaction is already in use";
+
+pub(crate) fn check_thread_owner(owner: ThreadId, kind: &str) -> PyResult<()> {
+    if thread::current().id() == owner {
+        Ok(())
+    } else {
+        Err(PyRuntimeError::new_err(format!(
+            "{kind} must be used from the thread that created it"
+        )))
+    }
+}
+
+pub(crate) fn lock_slot<T>(slot: &Mutex<Option<T>>) -> MutexGuard<'_, Option<T>> {
+    slot.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+fn try_lock_slot<'a, T>(
+    slot: &'a Mutex<Option<T>>,
+    busy_message: &'static str,
+) -> PyResult<MutexGuard<'a, Option<T>>> {
+    match slot.try_lock() {
+        Ok(guard) => Ok(guard),
+        Err(TryLockError::Poisoned(error)) => Ok(error.into_inner()),
+        Err(TryLockError::WouldBlock) => Err(PyRuntimeError::new_err(busy_message)),
+    }
+}
+
+pub(crate) fn take_open_slot<T>(
+    open: &AtomicBool,
+    slot: &Mutex<Option<T>>,
+    closed_message: &'static str,
+    busy_message: &'static str,
+) -> PyResult<T> {
+    let mut guard = try_lock_slot(slot, busy_message)?;
+    if !open.load(Ordering::Acquire) {
+        return Err(PyRuntimeError::new_err(closed_message));
+    }
+    guard
+        .take()
+        .ok_or_else(|| PyRuntimeError::new_err(busy_message))
+}
+
+pub(crate) fn with_open_slot_detached<T: Send, R: Send>(
+    py: Python<'_>,
+    open: &AtomicBool,
+    slot: &Mutex<Option<T>>,
+    closed_message: &'static str,
+    busy_message: &'static str,
+    f: impl FnOnce(&mut T) -> R + Send,
+) -> PyResult<R> {
+    let mut inner = take_open_slot(open, slot, closed_message, busy_message)?;
+    let (result, inner) = py.detach(move || {
+        let result = catch_unwind(AssertUnwindSafe(|| f(&mut inner)));
+        (result, inner)
+    });
+    // Restore `inner` even if `f` panicked so `close()` and `Drop` still release it.
+    *lock_slot(slot) = Some(inner);
+    match result {
+        Ok(value) => Ok(value),
+        Err(payload) => resume_unwind(payload),
+    }
+}
+
+pub(crate) fn close_slot<T: Send>(
+    py: Python<'_>,
+    open: &AtomicBool,
+    slot: &Mutex<Option<T>>,
+    busy_message: &'static str,
+) -> PyResult<()> {
+    let inner = {
+        let mut guard = try_lock_slot(slot, busy_message)?;
+        if !open.load(Ordering::Acquire) {
+            return Ok(());
+        }
+        let inner = guard
+            .take()
+            .ok_or_else(|| PyRuntimeError::new_err(busy_message))?;
+        open.store(false, Ordering::Release);
+        inner
+    };
+    py.detach(move || drop(inner));
+    Ok(())
+}
+
 impl Database {
+    #[allow(clippy::too_many_arguments)]
     fn open_impl(
         py: Python<'_>,
         path: Option<PathBuf>,
@@ -62,9 +160,17 @@ impl Database {
         max_read_result_rows: Option<usize>,
         max_read_result_payload_bytes: Option<usize>,
         namespace_durability_anchor: Option<PathBuf>,
+        release_mapped_pages_after_search: bool,
+        storage_upgrade_policy: Option<String>,
+        upgrade_backup_dir: Option<PathBuf>,
     ) -> PyResult<Self> {
+        hawdb_binding_zstd::install();
+        let upgrade_policy =
+            parse_storage_upgrade_policy(storage_upgrade_policy.as_deref(), upgrade_backup_dir)?;
         let with_open_options = |mut config: DatabaseConfig| {
             config.namespace_durability_anchor = namespace_durability_anchor.clone();
+            config.release_mapped_pages_after_search = release_mapped_pages_after_search;
+            config.storage_upgrade_policy = upgrade_policy.clone();
             if let Some(rows) = max_read_result_rows {
                 config.max_read_result_rows = Some(rows);
             }
@@ -82,15 +188,22 @@ impl Database {
                     "namespace_durability_anchor requires a database path",
                 ));
             }
+            if !matches!(upgrade_policy, StorageUpgradePolicy::Upgrade) {
+                return Err(PyValueError::new_err(
+                    "storage_upgrade_policy requires a database path",
+                ));
+            }
             let config = with_open_options(DatabaseConfig::default());
             let governor = runtime_governor_config(&config);
             return Ok(Self {
-                inner: Some(py.detach(|| {
+                owner: thread::current().id(),
+                open: AtomicBool::new(true),
+                inner: Mutex::new(Some(py.detach(|| {
                     HawDBEmbedded::open_in_memory_with_runtime_governor_config(
                         config,
                         Some(governor),
                     )
-                })),
+                }))),
                 path: None,
             });
         };
@@ -126,37 +239,72 @@ impl Database {
         let inner = py.detach(move || HawDBEmbedded::open_with_options(options));
         match inner {
             Ok(inner) => Ok(Self {
-                inner: Some(inner),
+                owner: thread::current().id(),
+                open: AtomicBool::new(true),
+                inner: Mutex::new(Some(inner)),
                 path: Some(path),
             }),
             Err(error) => Err(format_hawdb_error(&error)),
         }
     }
 
-    fn required(&mut self) -> PyResult<&mut HawDBEmbedded> {
-        self.inner
-            .as_mut()
-            .ok_or_else(|| PyRuntimeError::new_err("database is closed"))
+    pub(crate) fn check_owner(&self) -> PyResult<()> {
+        check_thread_owner(self.owner, "Database")
+    }
+
+    pub(crate) fn ensure_open(&self) -> PyResult<()> {
+        if self.open.load(Ordering::Acquire) {
+            Ok(())
+        } else {
+            Err(PyRuntimeError::new_err(DATABASE_CLOSED))
+        }
+    }
+
+    pub(crate) fn take_embedded(&self) -> PyResult<HawDBEmbedded> {
+        take_open_slot(&self.open, &self.inner, DATABASE_CLOSED, DATABASE_BUSY)
+    }
+
+    pub(crate) fn restore_embedded(&self, embedded: HawDBEmbedded) {
+        *lock_slot(&self.inner) = Some(embedded);
+    }
+
+    pub(crate) fn with_embedded_detached<R: Send>(
+        &self,
+        py: Python<'_>,
+        f: impl FnOnce(&mut HawDBEmbedded) -> R + Send,
+    ) -> PyResult<R> {
+        with_open_slot_detached(
+            py,
+            &self.open,
+            &self.inner,
+            DATABASE_CLOSED,
+            DATABASE_BUSY,
+            f,
+        )
     }
 
     fn execute_batch(
         slf: Py<Self>,
         py: Python<'_>,
         rows: &Bound<'_, PyAny>,
-        execute: impl FnOnce(&mut Transaction) -> PyResult<()>,
+        execute: impl FnOnce(&Transaction) -> PyResult<()>,
     ) -> PyResult<()> {
-        slf.borrow_mut(py).required()?;
+        {
+            let database = slf.borrow(py);
+            database.check_owner()?;
+            database.ensure_open()?;
+        }
         if parameter_sequence(rows)?.is_empty()? {
             return Ok(());
         }
-        let mut transaction = Self::transaction(slf, py)?;
-        execute(&mut transaction)?;
+        let transaction = Self::transaction(slf, py)?;
+        execute(&transaction)?;
         transaction.commit(py)?;
         Ok(())
     }
 }
 
-fn prepare_database_path(path: &Path, read_only: bool) -> PyResult<PathBuf> {
+pub(crate) fn prepare_database_path(path: &Path, read_only: bool) -> PyResult<PathBuf> {
     if path.as_os_str().is_empty() {
         return Err(PyValueError::new_err(
             "database path is empty; pass no path for an in-memory database",
@@ -239,10 +387,49 @@ fn runtime_governor_config(config: &DatabaseConfig) -> RuntimeGovernorConfig {
     governor
 }
 
+pub(crate) fn parse_storage_upgrade_policy(
+    policy: Option<&str>,
+    backup_dir: Option<PathBuf>,
+) -> PyResult<StorageUpgradePolicy> {
+    match policy.unwrap_or("upgrade") {
+        "upgrade" => {
+            if backup_dir.is_some() {
+                return Err(PyValueError::new_err(
+                    "upgrade_backup_dir is only valid when storage_upgrade_policy='backup_then_upgrade'",
+                ));
+            }
+            Ok(StorageUpgradePolicy::Upgrade)
+        }
+        "refuse" => {
+            if backup_dir.is_some() {
+                return Err(PyValueError::new_err(
+                    "upgrade_backup_dir is only valid when storage_upgrade_policy='backup_then_upgrade'",
+                ));
+            }
+            Ok(StorageUpgradePolicy::Refuse)
+        }
+        "backup_then_upgrade" => {
+            let Some(backup_dir) = backup_dir else {
+                return Err(PyValueError::new_err(
+                    "storage_upgrade_policy='backup_then_upgrade' requires upgrade_backup_dir",
+                ));
+            };
+            if backup_dir.as_os_str().is_empty() {
+                return Err(PyValueError::new_err("upgrade_backup_dir must not be empty"));
+            }
+            Ok(StorageUpgradePolicy::BackupThenUpgrade { backup_dir })
+        }
+        other => Err(PyValueError::new_err(format!(
+            "unknown storage_upgrade_policy {other:?}; expected 'upgrade', 'refuse', or 'backup_then_upgrade'"
+        ))),
+    }
+}
+
 #[pymethods]
 impl Database {
     #[new]
-    #[pyo3(signature = (path = None, read_only = false, *, max_read_result_rows = None, max_read_result_payload_bytes = None, namespace_durability_anchor = None))]
+    #[pyo3(signature = (path = None, read_only = false, *, max_read_result_rows = None, max_read_result_payload_bytes = None, namespace_durability_anchor = None, release_mapped_pages_after_search = false, storage_upgrade_policy = None, upgrade_backup_dir = None))]
+    #[allow(clippy::too_many_arguments)]
     fn new(
         py: Python<'_>,
         path: Option<PathBuf>,
@@ -250,6 +437,9 @@ impl Database {
         max_read_result_rows: Option<usize>,
         max_read_result_payload_bytes: Option<usize>,
         namespace_durability_anchor: Option<PathBuf>,
+        release_mapped_pages_after_search: bool,
+        storage_upgrade_policy: Option<String>,
+        upgrade_backup_dir: Option<PathBuf>,
     ) -> PyResult<Self> {
         Self::open_impl(
             py,
@@ -258,20 +448,25 @@ impl Database {
             max_read_result_rows,
             max_read_result_payload_bytes,
             namespace_durability_anchor,
+            release_mapped_pages_after_search,
+            storage_upgrade_policy,
+            upgrade_backup_dir,
         )
     }
 
     /// Absolute project path this database is bound to, without resolving
     /// symlinks, or None for an in-memory database.
     #[getter]
-    fn path(&self) -> Option<String> {
-        self.path.as_ref().map(|path| path.display().to_string())
+    fn path(&self) -> PyResult<Option<String>> {
+        self.check_owner()?;
+        Ok(self.path.as_ref().map(|path| path.display().to_string()))
     }
 
     /// Whether the database still has a live handle.
     #[getter]
-    fn is_open(&self) -> bool {
-        self.inner.is_some()
+    fn is_open(&self) -> PyResult<bool> {
+        self.check_owner()?;
+        Ok(self.open.load(Ordering::Acquire))
     }
 
     /// Runs one Cypher statement and returns the materialized result.
@@ -279,12 +474,13 @@ impl Database {
     /// `params` is an optional dict of `$name` parameters; values may be
     /// None/bool/int/float/str/bytes/uuid.UUID/list/tuple/dict.
     #[pyo3(signature = (cypher, params = None))]
-    fn execute(
-        &mut self,
+    pub(crate) fn execute(
+        &self,
         py: Python<'_>,
         cypher: &str,
         params: Option<&Bound<'_, PyDict>>,
     ) -> PyResult<QueryResult> {
+        self.check_owner()?;
         #[cfg(feature = "boundary-profiling")]
         let conversion =
             crate::boundary_profile::PhaseTimer::start(crate::boundary_profile::Phase::Parameters);
@@ -294,12 +490,13 @@ impl Database {
         };
         #[cfg(feature = "boundary-profiling")]
         drop(conversion);
-        let database = self.required()?;
         #[cfg(feature = "boundary-profiling")]
         let engine =
             crate::boundary_profile::PhaseTimer::start(crate::boundary_profile::Phase::Engine);
-        let output = py
-            .detach(|| database.query_with_params_admitted(cypher, &params))
+        let output = self
+            .with_embedded_detached(py, |database| {
+                database.query_with_params_admitted(cypher, &params)
+            })?
             .map_err(|error| format_embedded_error(&error))?;
         #[cfg(feature = "boundary-profiling")]
         drop(engine);
@@ -307,42 +504,48 @@ impl Database {
     }
 
     /// Returns the physical Cypher plan without executing the statement.
+    /// Admitted like `execute`: a saturated runtime raises `AdmissionError`.
     #[pyo3(signature = (cypher, params = None))]
     fn explain(
-        &mut self,
+        &self,
         py: Python<'_>,
         cypher: &str,
         params: Option<&Bound<'_, PyDict>>,
     ) -> PyResult<String> {
+        self.check_owner()?;
         let params = params
             .map(py_dict_to_params)
             .transpose()?
             .unwrap_or_default();
-        let database = self.required()?;
-        if database.transaction_active() {
+        let result = self.with_embedded_detached(py, |database| {
+            if database.transaction_active() {
+                return None;
+            }
+            Some(
+                database
+                    .explain_query_with_params_admitted(cypher, &params)
+                    .map(|output| output.physical_plan.explain(0)),
+            )
+        })?;
+        let Some(result) = result else {
             return Err(PyRuntimeError::new_err(
                 "a transaction is open on this database",
             ));
-        }
-        py.detach(move || {
-            database
-                .database()
-                .explain_query_with_params(cypher, &params)
-                .map(|output| output.physical_plan.explain(0))
-        })
-        .map_err(|error| format_hawdb_error(&error))
+        };
+        result.map_err(|error| format_embedded_error(&error))
     }
 
     /// Experimental retained numeric query; unsupported shapes refuse without
     /// an owned-result fallback. Parameter conversion remains input work.
     #[pyo3(signature = (cypher, params = None, *, options = None))]
     fn execute_retained(
-        &mut self,
+        &self,
         py: Python<'_>,
         cypher: &str,
         params: Option<&Bound<'_, PyDict>>,
         options: Option<PyRef<'_, crate::retained::RetainedOptions>>,
     ) -> PyResult<crate::retained::RetainedCursor> {
+        self.check_owner()?;
         let options = match options {
             Some(options) => options.inner,
             None => crate::retained::options(py, None, None, None, false, false)?,
@@ -352,9 +555,10 @@ impl Database {
             .transpose()?
             .unwrap_or_default();
         let module = py.import("hawdb._hawdb")?.into_any().unbind();
-        let database = self.required()?;
-        let cursor = py
-            .detach(move || database.query_with_params_retained(cypher, &params, options))
+        let cursor = self
+            .with_embedded_detached(py, |database| {
+                database.query_with_params_retained(cypher, &params, options)
+            })?
             .map_err(|error| crate::retained::error(py, &error))?;
         Ok(crate::retained::RetainedCursor::new(cursor, module))
     }
@@ -362,12 +566,13 @@ impl Database {
     /// Indexed complete-node views; recursive payload stays in native owners.
     #[pyo3(signature = (cypher, params = None, *, options = None))]
     fn execute_retained_node(
-        &mut self,
+        &self,
         py: Python<'_>,
         cypher: &str,
         params: Option<&Bound<'_, PyDict>>,
         options: Option<PyRef<'_, crate::retained::RetainedOptions>>,
     ) -> PyResult<crate::retained::node::RetainedNodeCursor> {
+        self.check_owner()?;
         let options = options.map_or_else(
             || crate::retained::options(py, None, None, None, true, false),
             |options| Ok(options.inner),
@@ -378,9 +583,10 @@ impl Database {
             .transpose()?
             .unwrap_or_default();
         let module = py.import("hawdb._hawdb")?.into_any().unbind();
-        let database = self.required()?;
-        let cursor = py
-            .detach(move || database.query_with_params_retained_node(cypher, &params, options))
+        let cursor = self
+            .with_embedded_detached(py, |database| {
+                database.query_with_params_retained_node(cypher, &params, options)
+            })?
             .map_err(|source| crate::retained::error(py, &source))?;
         Ok(crate::retained::node::RetainedNodeCursor::new(
             cursor, module,
@@ -389,11 +595,18 @@ impl Database {
 
     /// Explicit resource observation; interpreter/application RSS is separate.
     fn retained_snapshot_copy<'py>(&self, py: Python<'py>) -> PyResult<Option<Bound<'py, PyDict>>> {
-        let database = self
-            .inner
-            .as_ref()
-            .ok_or_else(|| PyRuntimeError::new_err("database is closed"))?;
-        let Some(snapshot) = database.database().retained_result_snapshot() else {
+        self.check_owner()?;
+        let snapshot = {
+            let guard = try_lock_slot(&self.inner, DATABASE_BUSY)?;
+            if !self.open.load(Ordering::Acquire) {
+                return Err(PyRuntimeError::new_err(DATABASE_CLOSED));
+            }
+            let database = guard
+                .as_ref()
+                .ok_or_else(|| PyRuntimeError::new_err(DATABASE_BUSY))?;
+            database.database().retained_result_snapshot()
+        };
+        let Some(snapshot) = snapshot else {
             return Ok(None);
         };
         let result = PyDict::new(py);
@@ -417,12 +630,13 @@ impl Database {
     /// `AdmissionError` (`retryable` for a transient shortage) and runs
     /// nothing.
     #[pyo3(signature = (sql, params = None))]
-    fn execute_sql(
-        &mut self,
+    pub(crate) fn execute_sql(
+        &self,
         py: Python<'_>,
         sql: &str,
         params: Option<&Bound<'_, PyList>>,
     ) -> PyResult<QueryResult> {
+        self.check_owner()?;
         #[cfg(feature = "boundary-profiling")]
         let conversion =
             crate::boundary_profile::PhaseTimer::start(crate::boundary_profile::Phase::Parameters);
@@ -432,22 +646,23 @@ impl Database {
         };
         #[cfg(feature = "boundary-profiling")]
         drop(conversion);
-        let database = self.required()?;
-        if database.transaction_active() {
-            return Err(PyRuntimeError::new_err(
-                "a transaction is open on this database",
-            ));
-        }
         #[cfg(feature = "boundary-profiling")]
         let engine =
             crate::boundary_profile::PhaseTimer::start(crate::boundary_profile::Phase::Engine);
-        let result = py
-            .detach(|| {
-                database.query_sql_request_admitted_with_result(
-                    SqlQueryRequest::new(sql).with_params(&values),
-                )
-            })
-            .map_err(|error| format_embedded_error(&error))?;
+        let result = self.with_embedded_detached(py, |database| {
+            if database.transaction_active() {
+                return None;
+            }
+            Some(database.query_sql_request_admitted_with_result(
+                SqlQueryRequest::new(sql).with_params(&values),
+            ))
+        })?;
+        let Some(result) = result else {
+            return Err(PyRuntimeError::new_err(
+                "a transaction is open on this database",
+            ));
+        };
+        let result = result.map_err(|error| format_embedded_error(&error))?;
         #[cfg(feature = "boundary-profiling")]
         drop(engine);
         Ok(QueryResult::from_sql_result(result))
@@ -486,15 +701,18 @@ impl Database {
     /// commits, an exception rolls back and re-raises. Nested calls on the
     /// same database fail while a transaction is open.
     fn transaction(slf: Py<Self>, py: Python<'_>) -> PyResult<Transaction> {
-        {
-            let mut database = slf.borrow_mut(py);
-            let embedded = database.required()?;
-            py.detach(|| embedded.begin_transaction())
+        let owner = {
+            let database = slf.borrow(py);
+            database.check_owner()?;
+            database
+                .with_embedded_detached(py, |embedded| embedded.begin_transaction())?
                 .map_err(|error| format_hawdb_error(&error))?;
-        }
+            database.owner
+        };
         Ok(Transaction {
             db: slf,
-            active: true,
+            owner,
+            active: AtomicBool::new(true),
         })
     }
 
@@ -503,12 +721,16 @@ impl Database {
     /// `with db.read_transaction() as tx:` runs `tx.execute`/`tx.execute_sql`
     /// against one snapshot; write statements raise the engine's
     /// read-transaction error.
-    fn read_transaction(&mut self, py: Python<'_>) -> PyResult<ReadTransaction> {
-        let database = self.required()?;
-        let inner = py
-            .detach(move || database.begin_read_transaction())
+    fn read_transaction(&self, py: Python<'_>) -> PyResult<ReadTransaction> {
+        self.check_owner()?;
+        let inner = self
+            .with_embedded_detached(py, |database| database.begin_read_transaction_admitted())?
             .map_err(|error| format_hawdb_error(&error))?;
-        Ok(ReadTransaction { inner: Some(inner) })
+        Ok(ReadTransaction {
+            owner: self.owner,
+            open: AtomicBool::new(true),
+            inner: Mutex::new(Some(inner)),
+        })
     }
 
     /// Publishes a checkpoint of the committed state and blocks until it is
@@ -516,15 +738,20 @@ impl Database {
     ///
     /// Fails while a transaction is open on this database, and on a read-only
     /// database. Like the engine call, it passes no query admission.
-    fn checkpoint(&mut self, py: Python<'_>) -> PyResult<()> {
-        let database = self.required()?;
-        if database.transaction_active() {
+    fn checkpoint(&self, py: Python<'_>) -> PyResult<()> {
+        self.check_owner()?;
+        let result = self.with_embedded_detached(py, |database| {
+            if database.transaction_active() {
+                return None;
+            }
+            Some(database.database_mut().checkpoint())
+        })?;
+        let Some(result) = result else {
             return Err(PyRuntimeError::new_err(
                 "a transaction is open on this database",
             ));
-        }
-        py.detach(move || database.database_mut().checkpoint())
-            .map_err(|error| format_hawdb_error(&error))
+        };
+        result.map_err(|error| format_hawdb_error(&error))
     }
 
     /// Publishes a pending relational schema checkpoint now and returns
@@ -534,43 +761,378 @@ impl Database {
     ///
     /// Fails like `checkpoint` while a transaction is open and on a read-only
     /// database with a pending schema checkpoint.
-    fn settle_pending_schema_checkpoints(&mut self, py: Python<'_>) -> PyResult<bool> {
-        let database = self.required()?;
-        if database.transaction_active() {
+    fn settle_pending_schema_checkpoints(&self, py: Python<'_>) -> PyResult<bool> {
+        self.check_owner()?;
+        let result = self.with_embedded_detached(py, |database| {
+            if database.transaction_active() {
+                return None;
+            }
+            Some(database.database_mut().settle_pending_schema_checkpoints())
+        })?;
+        let Some(result) = result else {
             return Err(PyRuntimeError::new_err(
                 "a transaction is open on this database",
             ));
-        }
-        py.detach(move || database.database_mut().settle_pending_schema_checkpoints())
-            .map_err(|error| format_hawdb_error(&error))
+        };
+        result.map_err(|error| format_hawdb_error(&error))
+    }
+
+    /// Creates and registers a persistent vector index over a SQL `VECTOR(n)`
+    /// column (`column=...`) or a graph node property (`property=...`).
+    #[pyo3(signature = (name, directory, *, table, column = None, property = None, distance = "cosine", backend = "diskann", max_idle_commits = 100, memory_bytes = None, max_documents = None, max_generation_bytes = None, max_degree = 32, build_beam = 128, alpha_milli = 1200, bit_width = 4, segment_rows = 1024, transform_seed = 0))]
+    #[allow(clippy::too_many_arguments)]
+    fn create_vector_index(
+        &self,
+        py: Python<'_>,
+        name: &str,
+        directory: PathBuf,
+        table: &str,
+        column: Option<String>,
+        property: Option<String>,
+        distance: &str,
+        backend: &str,
+        max_idle_commits: u64,
+        memory_bytes: Option<usize>,
+        max_documents: Option<usize>,
+        max_generation_bytes: Option<u64>,
+        max_degree: u32,
+        build_beam: u32,
+        alpha_milli: u32,
+        bit_width: u8,
+        segment_rows: u32,
+        transform_seed: u64,
+    ) -> PyResult<crate::retrieval::VectorIndex> {
+        crate::retrieval::create_vector_index(
+            self,
+            py,
+            name,
+            directory,
+            table,
+            column,
+            property,
+            distance,
+            backend,
+            max_idle_commits,
+            memory_bytes,
+            max_documents,
+            max_generation_bytes,
+            max_degree,
+            build_beam,
+            alpha_milli,
+            bit_width,
+            segment_rows,
+            transform_seed,
+        )
+    }
+
+    /// Reopens a previously registered persistent vector index.
+    #[pyo3(signature = (name, directory, *, memory_bytes = None))]
+    fn open_vector_index(
+        &self,
+        py: Python<'_>,
+        name: &str,
+        directory: PathBuf,
+        memory_bytes: Option<u64>,
+    ) -> PyResult<crate::retrieval::VectorIndex> {
+        crate::retrieval::open_vector_index(self, py, name, directory, memory_bytes)
+    }
+
+    /// Returns registry status for a registered vector index consumer.
+    #[pyo3(signature = (name))]
+    fn vector_index_status<'py>(
+        &self,
+        py: Python<'py>,
+        name: &str,
+    ) -> PyResult<Bound<'py, PyDict>> {
+        crate::retrieval::vector_index_status(self, py, name)
+    }
+
+    /// Unregisters a vector index consumer from the database registry.
+    #[pyo3(signature = (name))]
+    fn unregister_vector_index(&self, py: Python<'_>, name: &str) -> PyResult<()> {
+        crate::retrieval::unregister_vector_index(self, py, name)
+    }
+
+    /// Incrementally catches up a vector index to the current commit epoch.
+    #[pyo3(signature = (index, *, distance = None, backend = None, memory_bytes = None, max_documents = None, max_generation_bytes = None, max_degree = None, build_beam = None, alpha_milli = None, bit_width = None, segment_rows = None, transform_seed = None))]
+    #[allow(clippy::too_many_arguments)]
+    fn catch_up_vector_index<'py>(
+        &self,
+        py: Python<'py>,
+        index: &crate::retrieval::VectorIndex,
+        distance: Option<&str>,
+        backend: Option<&str>,
+        memory_bytes: Option<usize>,
+        max_documents: Option<usize>,
+        max_generation_bytes: Option<u64>,
+        max_degree: Option<u32>,
+        build_beam: Option<u32>,
+        alpha_milli: Option<u32>,
+        bit_width: Option<u8>,
+        segment_rows: Option<u32>,
+        transform_seed: Option<u64>,
+    ) -> PyResult<Bound<'py, PyDict>> {
+        crate::retrieval::catch_up_vector_index(
+            self,
+            py,
+            index,
+            distance,
+            backend,
+            memory_bytes,
+            max_documents,
+            max_generation_bytes,
+            max_degree,
+            build_beam,
+            alpha_milli,
+            bit_width,
+            segment_rows,
+            transform_seed,
+        )
+    }
+
+    /// Rebuilds a vector index from the current canonical snapshot.
+    #[pyo3(signature = (index, *, distance = None, backend = None, memory_bytes = None, max_documents = None, max_generation_bytes = None, max_degree = None, build_beam = None, alpha_milli = None, bit_width = None, segment_rows = None, transform_seed = None))]
+    #[allow(clippy::too_many_arguments)]
+    fn rebuild_vector_index(
+        &self,
+        py: Python<'_>,
+        index: &crate::retrieval::VectorIndex,
+        distance: Option<&str>,
+        backend: Option<&str>,
+        memory_bytes: Option<usize>,
+        max_documents: Option<usize>,
+        max_generation_bytes: Option<u64>,
+        max_degree: Option<u32>,
+        build_beam: Option<u32>,
+        alpha_milli: Option<u32>,
+        bit_width: Option<u8>,
+        segment_rows: Option<u32>,
+        transform_seed: Option<u64>,
+    ) -> PyResult<()> {
+        crate::retrieval::rebuild_vector_index(
+            self,
+            py,
+            index,
+            distance,
+            backend,
+            memory_bytes,
+            max_documents,
+            max_generation_bytes,
+            max_degree,
+            build_beam,
+            alpha_milli,
+            bit_width,
+            segment_rows,
+            transform_seed,
+        )
+    }
+
+    /// Searches a bound vector index for approximate nearest neighbors.
+    #[pyo3(signature = (index, embedding, *, top_k = 10, candidates = 64, permit_memory_bytes = 67_108_864, permit_result_bytes = 1_048_576))]
+    #[allow(clippy::too_many_arguments)]
+    fn vector_search<'py>(
+        &self,
+        py: Python<'py>,
+        index: &crate::retrieval::VectorIndex,
+        embedding: Vec<f32>,
+        top_k: usize,
+        candidates: usize,
+        permit_memory_bytes: u64,
+        permit_result_bytes: u64,
+    ) -> PyResult<Bound<'py, PyList>> {
+        crate::retrieval::vector_search(
+            self,
+            py,
+            index,
+            embedding,
+            top_k,
+            candidates,
+            permit_memory_bytes,
+            permit_result_bytes,
+        )
+    }
+
+    /// Runs a Cypher query containing `CALL vector_index_search(...)` against
+    /// a bound node-property vector index.
+    #[pyo3(signature = (index, cypher, params = None, *, permit_memory_bytes = 67_108_864, permit_result_bytes = 1_048_576, index_working_bytes = 16_777_216, index_result_bytes = 262_144))]
+    #[allow(clippy::too_many_arguments)]
+    fn query_vector_index<'py>(
+        &self,
+        py: Python<'py>,
+        index: &crate::retrieval::VectorIndex,
+        cypher: &str,
+        params: Option<&Bound<'py, PyDict>>,
+        permit_memory_bytes: u64,
+        permit_result_bytes: u64,
+        index_working_bytes: usize,
+        index_result_bytes: usize,
+    ) -> PyResult<Bound<'py, PyList>> {
+        crate::retrieval::query_vector_index(
+            self,
+            py,
+            index,
+            cypher,
+            params,
+            permit_memory_bytes,
+            permit_result_bytes,
+            index_working_bytes,
+            index_result_bytes,
+        )
+    }
+
+    /// Runs a SQL query containing `vector_index_search(...)` against a bound
+    /// SQL-column vector index.
+    #[pyo3(signature = (index, sql, params = None, *, permit_memory_bytes = 67_108_864, permit_result_bytes = 1_048_576, index_working_bytes = 16_777_216, index_result_bytes = 262_144))]
+    #[allow(clippy::too_many_arguments)]
+    fn query_vector_index_sql<'py>(
+        &self,
+        py: Python<'py>,
+        index: &crate::retrieval::VectorIndex,
+        sql: &str,
+        params: Option<&Bound<'py, PyList>>,
+        permit_memory_bytes: u64,
+        permit_result_bytes: u64,
+        index_working_bytes: usize,
+        index_result_bytes: usize,
+    ) -> PyResult<Bound<'py, PyList>> {
+        crate::retrieval::query_vector_index_sql(
+            self,
+            py,
+            index,
+            sql,
+            params,
+            permit_memory_bytes,
+            permit_result_bytes,
+            index_working_bytes,
+            index_result_bytes,
+        )
+    }
+
+    /// Builds an in-memory `SearchProjection` over canonical graph nodes.
+    #[pyo3(signature = (*, max_rows = None))]
+    fn build_search_projection(
+        &self,
+        py: Python<'_>,
+        max_rows: Option<usize>,
+    ) -> PyResult<crate::retrieval::SearchProjection> {
+        crate::retrieval::build_search_projection(self, py, max_rows)
+    }
+
+    /// Rebuilds an existing `SearchProjection` from the current graph state.
+    #[pyo3(signature = (projection, *, max_rows = None))]
+    fn rebuild_search_projection<'py>(
+        &self,
+        py: Python<'py>,
+        projection: &crate::retrieval::SearchProjection,
+        max_rows: Option<usize>,
+    ) -> PyResult<Bound<'py, PyDict>> {
+        crate::retrieval::rebuild_search_projection(self, py, projection, max_rows)
+    }
+
+    /// Runs a BM25 full-text search over the database's canonical nodes.
+    #[pyo3(signature = (query_text, *, limit = 10, offset = 0, metadata_filters = None))]
+    fn fulltext_search<'py>(
+        &self,
+        py: Python<'py>,
+        query_text: &str,
+        limit: usize,
+        offset: usize,
+        metadata_filters: Option<&Bound<'py, PyDict>>,
+    ) -> PyResult<Bound<'py, PyList>> {
+        crate::retrieval::fulltext_search(self, py, query_text, limit, offset, metadata_filters)
+    }
+
+    /// Runs a full-text, vector, or hybrid RRF search over canonical nodes.
+    #[pyo3(signature = (query_text = "", query_embedding = None, *, mode = "hybrid", limit = 10, offset = 0, rank_window = None, vector_weight = 1.0, text_weight = 1.0, metadata_filters = None))]
+    #[allow(clippy::too_many_arguments)]
+    fn hybrid_search<'py>(
+        &self,
+        py: Python<'py>,
+        query_text: &str,
+        query_embedding: Option<Vec<f32>>,
+        mode: &str,
+        limit: usize,
+        offset: usize,
+        rank_window: Option<usize>,
+        vector_weight: f64,
+        text_weight: f64,
+        metadata_filters: Option<&Bound<'py, PyDict>>,
+    ) -> PyResult<Bound<'py, PyDict>> {
+        crate::retrieval::hybrid_search(
+            self,
+            py,
+            query_text,
+            query_embedding,
+            mode,
+            limit,
+            offset,
+            rank_window,
+            vector_weight,
+            text_weight,
+            metadata_filters,
+        )
+    }
+
+    /// Convenience wrapper over `SearchIndex` BM25 + vector RRF hybrid search.
+    ///
+    /// Note: Rust `hawdb` does not define a separate `Database::retrieve_knowledge`
+    /// method; this delegates to `SearchIndex::try_search_with_options`, selecting
+    /// `"hybrid"` when both text and embedding are provided, `"text"` when only
+    /// text is provided, and `"vector"` when only an embedding is provided.
+    #[pyo3(signature = (query_text = "", query_embedding = None, *, limit = 10, offset = 0, rank_window = None, vector_weight = 1.0, text_weight = 1.0, metadata_filters = None))]
+    #[allow(clippy::too_many_arguments)]
+    fn retrieve_knowledge<'py>(
+        &self,
+        py: Python<'py>,
+        query_text: &str,
+        query_embedding: Option<Vec<f32>>,
+        limit: usize,
+        offset: usize,
+        rank_window: Option<usize>,
+        vector_weight: f64,
+        text_weight: f64,
+        metadata_filters: Option<&Bound<'py, PyDict>>,
+    ) -> PyResult<Bound<'py, PyDict>> {
+        crate::retrieval::retrieve_knowledge(
+            self,
+            py,
+            query_text,
+            query_embedding,
+            limit,
+            offset,
+            rank_window,
+            vector_weight,
+            text_weight,
+            metadata_filters,
+        )
     }
 
     /// Closes the database handle. Safe to call more than once.
-    fn close(&mut self, py: Python<'_>) {
+    fn close(&self, py: Python<'_>) -> PyResult<()> {
+        self.check_owner()?;
         // Closing stops the background checkpoint owner, which can wait for
         // its current unit of work.
-        if let Some(inner) = self.inner.take() {
-            py.detach(move || drop(inner));
-        }
+        close_slot(py, &self.open, &self.inner, DATABASE_BUSY)
     }
 
-    fn __enter__(slf: Py<Self>) -> Py<Self> {
-        slf
+    fn __enter__(slf: Py<Self>, py: Python<'_>) -> PyResult<Py<Self>> {
+        slf.borrow(py).check_owner()?;
+        Ok(slf)
     }
 
     fn __exit__(
-        &mut self,
+        &self,
         py: Python<'_>,
         _exc_type: &Bound<'_, pyo3::types::PyAny>,
         _exc_value: &Bound<'_, pyo3::types::PyAny>,
         _traceback: &Bound<'_, pyo3::types::PyAny>,
-    ) -> bool {
-        self.close(py);
-        false
+    ) -> PyResult<bool> {
+        self.close(py)?;
+        Ok(false)
     }
 
     fn __repr__(&self) -> String {
-        let state = if self.inner.is_some() {
+        let state = if self.open.load(Ordering::Acquire) {
             "open"
         } else {
             "closed"
@@ -599,51 +1161,51 @@ pub struct QueryResult {
     cursor: usize,
     affected_rows: Option<usize>,
     counters: EngineQueryCounters,
+    /// Lazily interned Python column keys shared across every dict fetch and
+    /// `fetchone()`/`__next__()` call on this result.
+    column_keys: PyOnceLock<Vec<Py<PyString>>>,
 }
 
 impl QueryResult {
-    fn from_output(output: QueryOutput) -> Self {
+    pub(crate) fn from_output(output: QueryOutput) -> Self {
         Self {
             rows: output.rows,
             cursor: 0,
             affected_rows: None,
             counters: output.counters,
+            column_keys: PyOnceLock::new(),
         }
     }
 
     /// Converts a SQL statement result, keeping its RowPage mutation count.
-    fn from_sql_result(result: SqlStatementResult) -> Self {
+    pub(crate) fn from_sql_result(result: SqlStatementResult) -> Self {
         Self {
             affected_rows: result.mutation.map(|mutation| mutation.affected_rows),
             ..Self::from_output(result.output)
         }
     }
 
-    /// Converts rows `range` with `convert`, which receives the row's values
-    /// in column order and the interned column names.
-    fn convert_rows<'py, T>(
-        &self,
+    fn column_keys(&self, py: Python<'_>) -> &[Py<PyString>] {
+        self.column_keys.get_or_init(py, || {
+            self.rows
+                .schema()
+                .columns()
+                .iter()
+                .map(|name| PyString::intern(py, name).unbind())
+                .collect()
+        })
+    }
+
+    fn row_to_dict<'py>(
         py: Python<'py>,
-        range: Range<usize>,
-        mut convert: impl FnMut(&[Bound<'py, PyString>], QueryRowRef<'_>) -> PyResult<T>,
-    ) -> PyResult<Vec<T>> {
-        #[cfg(feature = "boundary-profiling")]
-        let _conversion =
-            crate::boundary_profile::PhaseTimer::start(crate::boundary_profile::Phase::Results);
-        // One key object per column, shared by every dict of this fetch.
-        let names = self
-            .rows
-            .schema()
-            .columns()
-            .iter()
-            .map(|name| PyString::new(py, name))
-            .collect::<Vec<_>>();
-        range
-            .map(|index| {
-                let row = self.rows.row(index).expect("row ordinal is in range");
-                convert(&names, row)
-            })
-            .collect()
+        keys: &[Py<PyString>],
+        row: QueryRowRef<'_>,
+    ) -> PyResult<Bound<'py, PyDict>> {
+        let dict = PyDict::new(py);
+        for (name, value) in keys.iter().zip(row.values()) {
+            dict.set_item(name.bind(py), value_to_py(py, value)?)?;
+        }
+        Ok(dict)
     }
 
     fn dicts<'py>(
@@ -651,13 +1213,19 @@ impl QueryResult {
         py: Python<'py>,
         range: Range<usize>,
     ) -> PyResult<Vec<Bound<'py, PyDict>>> {
-        self.convert_rows(py, range, |names, row| {
-            let dict = PyDict::new(py);
-            for (name, value) in names.iter().zip(row.values()) {
-                dict.set_item(name, value_to_py(py, value)?)?;
-            }
-            Ok(dict)
-        })
+        #[cfg(feature = "boundary-profiling")]
+        let _conversion =
+            crate::boundary_profile::PhaseTimer::start(crate::boundary_profile::Phase::Results);
+        if range.is_empty() {
+            return Ok(Vec::new());
+        }
+        let keys = self.column_keys(py);
+        let mut out = Vec::with_capacity(range.len());
+        for index in range {
+            let row = self.rows.row(index).expect("row ordinal is in range");
+            out.push(Self::row_to_dict(py, keys, row)?);
+        }
+        Ok(out)
     }
 
     fn tuples<'py>(
@@ -665,14 +1233,20 @@ impl QueryResult {
         py: Python<'py>,
         range: Range<usize>,
     ) -> PyResult<Vec<Bound<'py, PyTuple>>> {
-        self.convert_rows(py, range, |_, row| {
-            PyTuple::new(
+        #[cfg(feature = "boundary-profiling")]
+        let _conversion =
+            crate::boundary_profile::PhaseTimer::start(crate::boundary_profile::Phase::Results);
+        let mut out = Vec::with_capacity(range.len());
+        for index in range {
+            let row = self.rows.row(index).expect("row ordinal is in range");
+            out.push(PyTuple::new(
                 py,
                 row.values()
                     .map(|value| value_to_py(py, value))
                     .collect::<PyResult<Vec<_>>>()?,
-            )
-        })
+            )?);
+        }
+        Ok(out)
     }
 
     /// The next `size` rows from the cursor, clamped to the row count.
@@ -691,7 +1265,7 @@ impl QueryResult {
 
     /// Number of rows in the result, fetched or not.
     #[getter]
-    fn row_count(&self) -> usize {
+    pub(crate) fn row_count(&self) -> usize {
         self.rows.len()
     }
 
@@ -717,7 +1291,17 @@ impl QueryResult {
 
     /// Returns the next row as a new dict, or None when exhausted.
     fn fetchone<'py>(&mut self, py: Python<'py>) -> PyResult<Option<Bound<'py, PyDict>>> {
-        Ok(self.fetchmany(py, 1)?.pop())
+        #[cfg(feature = "boundary-profiling")]
+        let _conversion =
+            crate::boundary_profile::PhaseTimer::start(crate::boundary_profile::Phase::Results);
+        if self.cursor >= self.rows.len() {
+            return Ok(None);
+        }
+        let keys = self.column_keys(py);
+        let row = self.rows.row(self.cursor).expect("row ordinal is in range");
+        let dict = Self::row_to_dict(py, keys, row)?;
+        self.cursor += 1;
+        Ok(Some(dict))
     }
 
     /// Returns up to `size` rows starting at the cursor, as new dicts.
@@ -748,7 +1332,7 @@ impl QueryResult {
     }
 
     /// Returns every remaining row from the cursor, as new dicts.
-    fn fetchall<'py>(&mut self, py: Python<'py>) -> PyResult<Vec<Bound<'py, PyDict>>> {
+    pub(crate) fn fetchall<'py>(&mut self, py: Python<'py>) -> PyResult<Vec<Bound<'py, PyDict>>> {
         self.fetchmany(py, usize::MAX)
     }
 
@@ -971,45 +1555,69 @@ impl QueryCounters {
 /// `Database` while a transaction is open raises `RuntimeError`. The
 /// transaction pins the snapshot it began with until it ends, even if it
 /// only reads, which holds back checkpoint reclamation.
-#[pyclass(module = "hawdb", name = "Transaction", unsendable)]
+#[pyclass(module = "hawdb", name = "Transaction")]
 pub struct Transaction {
     db: Py<Database>,
-    active: bool,
+    owner: ThreadId,
+    active: AtomicBool,
 }
 
 impl Transaction {
-    fn required(&mut self) -> PyResult<()> {
-        if self.active {
+    fn check_owner(&self) -> PyResult<()> {
+        check_thread_owner(self.owner, "Transaction")
+    }
+
+    fn required(&self) -> PyResult<()> {
+        if self.active.load(Ordering::Acquire) {
             Ok(())
         } else {
-            Err(PyRuntimeError::new_err("transaction is closed"))
+            Err(PyRuntimeError::new_err(TRANSACTION_CLOSED))
         }
     }
 
     /// Rolls the transaction back if it is still open; used by `__exit__`
     /// on the exception path and by `rollback`.
-    fn abandon(&mut self, py: Python<'_>) -> PyResult<()> {
-        if !self.active {
+    fn abandon(&self, py: Python<'_>) -> PyResult<()> {
+        self.check_owner()?;
+        if !self.active.swap(false, Ordering::AcqRel) {
             return Ok(());
         }
-        self.active = false;
-        let mut db = self.db.borrow_mut(py);
-        let embedded = db.required()?;
         // Dropping a large staged write set is not free.
-        py.detach(|| embedded.rollback_transaction())
+        self.db
+            .borrow(py)
+            .with_embedded_detached(py, |embedded| embedded.rollback_transaction())?
             .map_err(|error| format_hawdb_error(&error))
     }
 
-    fn execute_batch(
-        &mut self,
+    fn execute_chunked_batch<P: Send + Sync>(
+        &self,
         py: Python<'_>,
         rows: &Bound<'_, PyAny>,
-        mut execute: impl FnMut(&mut Self, &Bound<'_, PyAny>) -> PyResult<()>,
+        mut convert_row: impl FnMut(&Bound<'_, PyAny>) -> PyResult<P>,
+        mut execute_chunk: impl FnMut(&mut HawDBEmbedded, &[P]) -> Result<(), hawdb::EmbeddedQueryError>
+            + Send,
     ) -> PyResult<()> {
+        const EXECUTEMANY_CHUNK_ROWS: usize = 256;
+        self.check_owner()?;
         self.required()?;
-        let result = (|| {
-            for row in parameter_sequence(rows)?.try_iter()? {
-                execute(self, &row?)?;
+        let result = (|| -> PyResult<()> {
+            let mut iter = parameter_sequence(rows)?.try_iter()?;
+            let mut chunk = Vec::with_capacity(EXECUTEMANY_CHUNK_ROWS);
+            loop {
+                chunk.clear();
+                for _ in 0..EXECUTEMANY_CHUNK_ROWS {
+                    let Some(row) = iter.next() else {
+                        break;
+                    };
+                    chunk.push(convert_row(&row?)?);
+                }
+                if chunk.is_empty() {
+                    break;
+                }
+                self.db
+                    .borrow(py)
+                    .with_embedded_detached(py, |embedded| execute_chunk(embedded, &chunk))?
+                    .map_err(|error| format_embedded_error(&error))?;
             }
             Ok(())
         })();
@@ -1029,24 +1637,28 @@ impl Transaction {
 #[pymethods]
 impl Transaction {
     /// Runs one Cypher statement inside the transaction. Same signature and
-    /// parameter types as `Database.execute`.
+    /// parameter types as `Database.execute`. Admitted like `Database.execute`;
+    /// an `AdmissionError` stages nothing and leaves the transaction open.
     #[pyo3(signature = (cypher, params = None))]
-    fn execute(
-        &mut self,
+    pub(crate) fn execute(
+        &self,
         py: Python<'_>,
         cypher: &str,
         params: Option<&Bound<'_, PyDict>>,
     ) -> PyResult<QueryResult> {
+        self.check_owner()?;
         let params = match params {
             Some(dict) => py_dict_to_params(dict)?,
             None => Default::default(),
         };
         self.required()?;
-        let mut db = self.db.borrow_mut(py);
-        let embedded = db.required()?;
-        let output = py
-            .detach(|| embedded.transaction_query_with_params(cypher, &params))
-            .map_err(|error| format_hawdb_error(&error))?;
+        let output = self
+            .db
+            .borrow(py)
+            .with_embedded_detached(py, |embedded| {
+                embedded.transaction_query_with_params_admitted(cypher, &params)
+            })?
+            .map_err(|error| format_embedded_error(&error))?;
         Ok(QueryResult::from_output(output))
     }
 
@@ -1058,101 +1670,100 @@ impl Transaction {
     /// The statement is recorded in the slow-query log and statement
     /// summary, and refused once the handle is poisoned.
     #[pyo3(signature = (sql, params = None))]
-    fn execute_sql(
-        &mut self,
+    pub(crate) fn execute_sql(
+        &self,
         py: Python<'_>,
         sql: &str,
         params: Option<&Bound<'_, PyList>>,
     ) -> PyResult<QueryResult> {
+        self.check_owner()?;
         let values = match params {
             Some(list) => py_list_to_params(list)?,
             None => Vec::new(),
         };
         self.required()?;
-        let mut db = self.db.borrow_mut(py);
-        let embedded = db.required()?;
-        let result = py
-            .detach(|| {
+        let result = self
+            .db
+            .borrow(py)
+            .with_embedded_detached(py, |embedded| {
                 embedded.transaction_query_sql_request_admitted_with_result(
                     SqlQueryRequest::new(sql).with_params(&values),
                 )
-            })
+            })?
             .map_err(|error| format_embedded_error(&error))?;
         Ok(QueryResult::from_sql_result(result))
     }
 
     /// Runs a batch of Cypher bindings without committing the outer transaction.
-    /// Returns None; any batch failure rolls back and closes the transaction.
-    fn executemany(
-        &mut self,
-        py: Python<'_>,
-        cypher: &str,
-        rows: &Bound<'_, PyAny>,
-    ) -> PyResult<()> {
-        self.execute_batch(py, rows, |transaction, row| {
-            let params = py_dict_to_params(row.cast::<PyDict>()?)?;
-            let mut db = transaction.db.borrow_mut(py);
-            let embedded = db.required()?;
-            py.detach(|| embedded.transaction_query_with_params(cypher, &params))
-                .map(|_| ())
-                .map_err(|error| format_hawdb_error(&error))
-        })
+    /// Returns None; any batch failure (including `AdmissionError`) rolls back
+    /// and closes the transaction.
+    fn executemany(&self, py: Python<'_>, cypher: &str, rows: &Bound<'_, PyAny>) -> PyResult<()> {
+        self.execute_chunked_batch(
+            py,
+            rows,
+            |row| py_dict_to_params(row.cast::<PyDict>()?),
+            |embedded, chunk| {
+                for params in chunk {
+                    embedded.transaction_query_with_params_admitted(cypher, params)?;
+                }
+                Ok(())
+            },
+        )
     }
 
     /// Runs a batch of SQL bindings without committing the outer transaction.
     /// Returns None; any batch failure rolls back and closes the transaction.
-    fn executemany_sql(
-        &mut self,
-        py: Python<'_>,
-        sql: &str,
-        rows: &Bound<'_, PyAny>,
-    ) -> PyResult<()> {
-        self.execute_batch(py, rows, |transaction, row| {
-            let params = py_sequence_to_params(parameter_sequence(row)?)?;
-            let mut db = transaction.db.borrow_mut(py);
-            let embedded = db.required()?;
-            py.detach(|| {
-                embedded.transaction_query_sql_request_admitted(
-                    SqlQueryRequest::new(sql).with_params(&params),
-                )
-            })
-            .map(|_| ())
-            .map_err(|error| format_embedded_error(&error))
-        })
+    fn executemany_sql(&self, py: Python<'_>, sql: &str, rows: &Bound<'_, PyAny>) -> PyResult<()> {
+        self.execute_chunked_batch(
+            py,
+            rows,
+            |row| py_sequence_to_params(parameter_sequence(row)?),
+            |embedded, chunk| {
+                for params in chunk {
+                    embedded.transaction_query_sql_request_admitted(
+                        SqlQueryRequest::new(sql).with_params(params),
+                    )?;
+                }
+                Ok(())
+            },
+        )
     }
 
     /// Publishes every staged statement as one durable commit and closes
     /// the transaction.
-    fn commit(&mut self, py: Python<'_>) -> PyResult<QueryResult> {
+    fn commit(&self, py: Python<'_>) -> PyResult<QueryResult> {
+        self.check_owner()?;
         self.required()?;
         // A failed commit abandons the transaction like
         // `DatabaseTransaction::commit`; the transaction is over either way.
-        self.active = false;
-        let mut db = self.db.borrow_mut(py);
-        let embedded = db.required()?;
-        let output = py
-            .detach(|| embedded.commit_transaction())
+        self.active.store(false, Ordering::Release);
+        let output = self
+            .db
+            .borrow(py)
+            .with_embedded_detached(py, |embedded| embedded.commit_transaction())?
             .map_err(|error| format_hawdb_error(&error))?;
         Ok(QueryResult::from_output(output))
     }
 
     /// Abandons the transaction without committing. Safe to call once.
-    fn rollback(&mut self, py: Python<'_>) -> PyResult<()> {
+    fn rollback(&self, py: Python<'_>) -> PyResult<()> {
         self.abandon(py)
     }
 
-    fn __enter__(slf: Py<Self>) -> Py<Self> {
-        slf
+    fn __enter__(slf: Py<Self>, py: Python<'_>) -> PyResult<Py<Self>> {
+        slf.borrow(py).check_owner()?;
+        Ok(slf)
     }
 
     fn __exit__(
-        &mut self,
+        &self,
         py: Python<'_>,
         exc_type: &Bound<'_, pyo3::types::PyAny>,
         _exc_value: &Bound<'_, pyo3::types::PyAny>,
         _traceback: &Bound<'_, pyo3::types::PyAny>,
     ) -> PyResult<bool> {
-        if !self.active {
+        self.check_owner()?;
+        if !self.active.load(Ordering::Acquire) {
             return Ok(false);
         }
         if exc_type.is_none() {
@@ -1164,7 +1775,11 @@ impl Transaction {
     }
 
     fn __repr__(&self) -> String {
-        let state = if self.active { "open" } else { "closed" };
+        let state = if self.active.load(Ordering::Acquire) {
+            "open"
+        } else {
+            "closed"
+        };
         format!("hawdb.Transaction({state})")
     }
 }
@@ -1174,13 +1789,13 @@ impl Drop for Transaction {
     /// parent database does not stay locked out. Skipped when the
     /// interpreter has already finalized.
     fn drop(&mut self) {
-        if !self.active {
+        if !self.active.swap(false, Ordering::AcqRel) {
             return;
         }
-        self.active = false;
         let _ = Python::try_attach(|py| {
-            if let Ok(mut db) = self.db.try_borrow_mut(py)
-                && let Some(inner) = db.inner.as_mut()
+            if let Ok(db) = self.db.try_borrow(py)
+                && let Ok(mut guard) = db.inner.try_lock()
+                && let Some(inner) = guard.as_mut()
             {
                 let _ = inner.rollback_transaction();
             }
@@ -1194,82 +1809,106 @@ impl Drop for Transaction {
 /// committed state pinned at `begin_read_transaction`; write statements
 /// raise the engine's read-transaction error. Leaving the `with` block (or
 /// `close()`) releases the snapshot.
-#[pyclass(module = "hawdb", name = "ReadTransaction", unsendable)]
+#[pyclass(module = "hawdb", name = "ReadTransaction")]
 pub struct ReadTransaction {
-    inner: Option<DatabaseReadTransaction>,
+    owner: ThreadId,
+    open: AtomicBool,
+    inner: Mutex<Option<EmbeddedReadTransaction>>,
 }
 
 impl ReadTransaction {
-    fn required(&mut self) -> PyResult<&mut DatabaseReadTransaction> {
-        self.inner
-            .as_mut()
-            .ok_or_else(|| PyRuntimeError::new_err("read transaction is closed"))
+    fn check_owner(&self) -> PyResult<()> {
+        check_thread_owner(self.owner, "ReadTransaction")
+    }
+
+    fn with_inner_detached<R: Send>(
+        &self,
+        py: Python<'_>,
+        f: impl FnOnce(&mut EmbeddedReadTransaction) -> R + Send,
+    ) -> PyResult<R> {
+        with_open_slot_detached(
+            py,
+            &self.open,
+            &self.inner,
+            READ_TRANSACTION_CLOSED,
+            READ_TRANSACTION_BUSY,
+            f,
+        )
     }
 }
 
 #[pymethods]
 impl ReadTransaction {
     /// Runs one Cypher statement against the pinned snapshot. Same
-    /// signature and parameter types as `Database.execute`.
+    /// signature and parameter types as `Database.execute`. Admitted like
+    /// `Database.execute`; a saturated runtime raises `AdmissionError`.
     #[pyo3(signature = (cypher, params = None))]
-    fn execute(
-        &mut self,
+    pub(crate) fn execute(
+        &self,
         py: Python<'_>,
         cypher: &str,
         params: Option<&Bound<'_, PyDict>>,
     ) -> PyResult<QueryResult> {
+        self.check_owner()?;
         let params = match params {
             Some(dict) => py_dict_to_params(dict)?,
             None => Default::default(),
         };
-        let transaction = self.required()?;
-        let output = py
-            .detach(|| transaction.query_with_params(cypher, &params))
-            .map_err(|error| format_hawdb_error(&error))?;
+        let output = self
+            .with_inner_detached(py, |transaction| {
+                transaction.query_with_params_admitted(cypher, &params)
+            })?
+            .map_err(|error| format_embedded_error(&error))?;
         Ok(QueryResult::from_output(output))
     }
 
     /// Runs one SQL statement against the pinned snapshot. Same signature
-    /// and parameter types as `Database.execute_sql`.
+    /// and parameter types as `Database.execute_sql`. Admitted like
+    /// `Database.execute_sql`; a saturated runtime raises `AdmissionError`.
     #[pyo3(signature = (sql, params = None))]
-    fn execute_sql(
-        &mut self,
+    pub(crate) fn execute_sql(
+        &self,
         py: Python<'_>,
         sql: &str,
         params: Option<&Bound<'_, PyList>>,
     ) -> PyResult<QueryResult> {
+        self.check_owner()?;
         let values = match params {
             Some(list) => py_list_to_params(list)?,
             None => Vec::new(),
         };
-        let transaction = self.required()?;
-        let output = py
-            .detach(|| transaction.query_sql_with_params(sql, &values))
-            .map_err(|error| format_hawdb_error(&error))?;
+        let output = self
+            .with_inner_detached(py, |transaction| {
+                transaction.query_sql_with_params_admitted(sql, &values)
+            })?
+            .map_err(|error| format_embedded_error(&error))?;
         Ok(QueryResult::from_output(output))
     }
 
     /// Releases the pinned snapshot. Safe to call more than once.
-    fn close(&mut self) {
-        self.inner = None;
+    fn close(&self, py: Python<'_>) -> PyResult<()> {
+        self.check_owner()?;
+        close_slot(py, &self.open, &self.inner, READ_TRANSACTION_BUSY)
     }
 
-    fn __enter__(slf: Py<Self>) -> Py<Self> {
-        slf
+    fn __enter__(slf: Py<Self>, py: Python<'_>) -> PyResult<Py<Self>> {
+        slf.borrow(py).check_owner()?;
+        Ok(slf)
     }
 
     fn __exit__(
-        &mut self,
+        &self,
+        py: Python<'_>,
         _exc_type: &Bound<'_, pyo3::types::PyAny>,
         _exc_value: &Bound<'_, pyo3::types::PyAny>,
         _traceback: &Bound<'_, pyo3::types::PyAny>,
-    ) -> bool {
-        self.close();
-        false
+    ) -> PyResult<bool> {
+        self.close(py)?;
+        Ok(false)
     }
 
     fn __repr__(&self) -> String {
-        let state = if self.inner.is_some() {
+        let state = if self.open.load(Ordering::Acquire) {
             "open"
         } else {
             "closed"
@@ -1292,7 +1931,8 @@ impl ReadTransaction {
 /// the host guarantees durable and stable for the handle's lifetime. Namespace
 /// synchronization includes that boundary. None keeps the engine's mount walk.
 #[pyfunction]
-#[pyo3(signature = (path = None, read_only = false, *, max_read_result_rows = None, max_read_result_payload_bytes = None, namespace_durability_anchor = None))]
+#[pyo3(signature = (path = None, read_only = false, *, max_read_result_rows = None, max_read_result_payload_bytes = None, namespace_durability_anchor = None, release_mapped_pages_after_search = false, storage_upgrade_policy = None, upgrade_backup_dir = None))]
+#[allow(clippy::too_many_arguments)]
 pub fn open(
     py: Python<'_>,
     path: Option<PathBuf>,
@@ -1300,6 +1940,9 @@ pub fn open(
     max_read_result_rows: Option<usize>,
     max_read_result_payload_bytes: Option<usize>,
     namespace_durability_anchor: Option<PathBuf>,
+    release_mapped_pages_after_search: bool,
+    storage_upgrade_policy: Option<String>,
+    upgrade_backup_dir: Option<PathBuf>,
 ) -> PyResult<Database> {
     Database::open_impl(
         py,
@@ -1308,6 +1951,9 @@ pub fn open(
         max_read_result_rows,
         max_read_result_payload_bytes,
         namespace_durability_anchor,
+        release_mapped_pages_after_search,
+        storage_upgrade_policy,
+        upgrade_backup_dir,
     )
 }
 
@@ -1322,7 +1968,8 @@ mod tests {
     /// Holds every CPU slot of the handle's governor until the permit drops.
     fn saturate(py: Python<'_>, db: &Py<Database>) -> RuntimePermit {
         let database = db.borrow(py);
-        let governor = database.inner.as_ref().unwrap().runtime_governor();
+        let guard = lock_slot(&database.inner);
+        let governor = guard.as_ref().unwrap().runtime_governor();
         governor
             .try_admit(
                 RuntimeWorkRequest::new(RuntimeWorkPriority::Foreground, RuntimeWorkKind::Control)
@@ -1346,17 +1993,24 @@ mod tests {
     }
 
     fn execute_sql(py: Python<'_>, db: &Py<Database>, sql: &str) -> PyResult<QueryResult> {
-        db.borrow_mut(py).execute_sql(py, sql, None)
+        db.borrow(py).execute_sql(py, sql, None)
     }
 
     fn open(py: Python<'_>) -> Py<Database> {
         let db = Py::new(
             py,
-            Database::open_impl(py, None, false, None, None, None).unwrap(),
+            Database::open_impl(py, None, false, None, None, None, false, None, None).unwrap(),
         )
         .unwrap();
         execute_sql(py, &db, CREATE).unwrap();
         db
+    }
+
+    fn tx_active(py: Python<'_>, db: &Py<Database>) -> bool {
+        lock_slot(&db.borrow(py).inner)
+            .as_ref()
+            .unwrap()
+            .transaction_active()
     }
 
     #[test]
@@ -1384,7 +2038,7 @@ mod tests {
         Python::initialize();
         Python::attach(|py| {
             let db = open(py);
-            let mut transaction = Database::transaction(db.clone_ref(py), py).unwrap();
+            let transaction = Database::transaction(db.clone_ref(py), py).unwrap();
             let busy = saturate(py, &db);
             let refused = transaction
                 .execute_sql(py, "INSERT INTO items (id, qty) VALUES (1, 1)", None)
@@ -1428,13 +2082,428 @@ mod tests {
             assert_retryable_admission(py, &refused);
             drop(busy);
             // The batch's transaction is over and staged nothing.
-            assert!(!db.borrow(py).inner.as_ref().unwrap().transaction_active());
+            assert!(!tx_active(py, &db));
             assert_eq!(
                 execute_sql(py, &db, "SELECT id FROM items")
                     .unwrap()
                     .row_count(),
                 0
             );
+        });
+    }
+
+    #[test]
+    fn transaction_cypher_is_admitted_and_keeps_the_transaction_open() {
+        Python::initialize();
+        Python::attach(|py| {
+            let db = open(py);
+            let transaction = Database::transaction(db.clone_ref(py), py).unwrap();
+            transaction
+                .execute(py, "CREATE (:Item {id: 1})", None)
+                .unwrap();
+            let busy = saturate(py, &db);
+            let refused = transaction
+                .execute(py, "CREATE (:Item {id: 2})", None)
+                .err()
+                .expect("a saturated governor refuses transaction Cypher");
+            assert_retryable_admission(py, &refused);
+            drop(busy);
+            // The earlier staged write is intact and the transaction is still open.
+            transaction
+                .execute(py, "CREATE (:Item {id: 3})", None)
+                .unwrap();
+            transaction.commit(py).unwrap();
+            let rows = db
+                .borrow(py)
+                .execute(py, "MATCH (n:Item) RETURN n.id AS id ORDER BY id", None)
+                .unwrap();
+            assert_eq!(rows.row_count(), 2);
+            let ids: Vec<i64> = (0..rows.row_count())
+                .map(|i| {
+                    rows.dicts(py, i..i + 1).unwrap()[0]
+                        .get_item("id")
+                        .unwrap()
+                        .unwrap()
+                        .extract()
+                        .unwrap()
+                })
+                .collect();
+            assert_eq!(ids, vec![1, 3]);
+        });
+    }
+
+    #[test]
+    fn executemany_cypher_is_admitted_and_rolls_the_batch_back() {
+        Python::initialize();
+        Python::attach(|py| {
+            let db = open(py);
+            let row = PyDict::new(py);
+            row.set_item("id", 1).unwrap();
+            let rows = PyList::new(py, [row]).unwrap();
+            let busy = saturate(py, &db);
+            let refused = Database::executemany(
+                db.clone_ref(py),
+                py,
+                "CREATE (:Item {id: $id})",
+                rows.as_any(),
+            )
+            .expect_err("a saturated governor refuses the Cypher batch");
+            assert_retryable_admission(py, &refused);
+            drop(busy);
+            assert!(!tx_active(py, &db));
+            assert_eq!(
+                db.borrow(py)
+                    .execute(py, "MATCH (n:Item) RETURN n.id", None)
+                    .unwrap()
+                    .row_count(),
+                0
+            );
+            // A saturated tx.executemany also rolls back earlier staged writes.
+            let transaction = Database::transaction(db.clone_ref(py), py).unwrap();
+            transaction
+                .execute(py, "CREATE (:Item {id: 10})", None)
+                .unwrap();
+            let busy = saturate(py, &db);
+            let refused = transaction
+                .executemany(py, "CREATE (:Item {id: $id})", rows.as_any())
+                .expect_err("a saturated governor refuses tx.executemany");
+            assert_retryable_admission(py, &refused);
+            drop(busy);
+            assert!(!tx_active(py, &db));
+            assert_eq!(
+                db.borrow(py)
+                    .execute(py, "MATCH (n:Item) RETURN n.id", None)
+                    .unwrap()
+                    .row_count(),
+                0
+            );
+        });
+    }
+
+    #[test]
+    fn explain_and_read_transaction_are_admitted() {
+        Python::initialize();
+        Python::attach(|py| {
+            let db = open(py);
+            execute_sql(py, &db, "INSERT INTO items (id, qty) VALUES (1, 10)").unwrap();
+            db.borrow(py)
+                .execute(py, "CREATE (:Item {id: 1})", None)
+                .unwrap();
+            let read_tx = db.borrow(py).read_transaction(py).unwrap();
+            let busy = saturate(py, &db);
+            let explain_refused = db
+                .borrow(py)
+                .explain(py, "MATCH (n:Item) RETURN n.id", None)
+                .expect_err("a saturated governor refuses explain");
+            assert_retryable_admission(py, &explain_refused);
+            let cypher_refused = read_tx
+                .execute(py, "MATCH (n:Item) RETURN n.id", None)
+                .err()
+                .expect("a saturated governor refuses read-transaction Cypher");
+            assert_retryable_admission(py, &cypher_refused);
+            let sql_refused = read_tx
+                .execute_sql(py, "SELECT id FROM items", None)
+                .err()
+                .expect("a saturated governor refuses read-transaction SQL");
+            assert_retryable_admission(py, &sql_refused);
+            drop(busy);
+            assert!(!db
+                .borrow(py)
+                .explain(py, "MATCH (n:Item) RETURN n.id", None)
+                .unwrap()
+                .is_empty());
+            assert_eq!(
+                read_tx
+                    .execute(py, "MATCH (n:Item) RETURN n.id", None)
+                    .unwrap()
+                    .row_count(),
+                1
+            );
+            assert_eq!(
+                read_tx
+                    .execute_sql(py, "SELECT id FROM items", None)
+                    .unwrap()
+                    .row_count(),
+                1
+            );
+            read_tx.close(py).unwrap();
+        });
+    }
+
+    #[test]
+    fn result_budget_is_enforced_for_transaction_and_read_transaction() {
+        Python::initialize();
+        Python::attach(|py| {
+            let db = Py::new(
+                py,
+                Database::open_impl(py, None, false, None, Some(16), None, false, None, None)
+                    .unwrap(),
+            )
+            .unwrap();
+            execute_sql(
+                py,
+                &db,
+                "CREATE TABLE notes (id BIGINT PRIMARY KEY, body TEXT)",
+            )
+            .unwrap();
+            execute_sql(
+                py,
+                &db,
+                "INSERT INTO notes (id, body) VALUES (1, 'this payload exceeds sixteen bytes')",
+            )
+            .unwrap();
+            db.borrow(py)
+                .execute(
+                    py,
+                    "CREATE (:Note {body: 'this payload exceeds sixteen bytes'})",
+                    None,
+                )
+                .unwrap();
+
+            let transaction = Database::transaction(db.clone_ref(py), py).unwrap();
+            let tx_err = transaction
+                .execute(py, "MATCH (n:Note) RETURN n.body", None)
+                .err()
+                .expect("oversized tx.execute result should fail");
+            assert!(
+                tx_err.to_string().contains("byte")
+                    || tx_err.to_string().contains("budget")
+                    || tx_err.to_string().contains("limit")
+                    || tx_err.to_string().contains("payload"),
+                "unexpected tx.execute error: {tx_err}"
+            );
+            transaction.rollback(py).unwrap();
+
+            let read_tx = db.borrow(py).read_transaction(py).unwrap();
+            let rtx_cypher_err = read_tx
+                .execute(py, "MATCH (n:Note) RETURN n.body", None)
+                .err()
+                .expect("oversized read_tx.execute result should fail");
+            assert!(
+                rtx_cypher_err.to_string().contains("byte")
+                    || rtx_cypher_err.to_string().contains("budget")
+                    || rtx_cypher_err.to_string().contains("limit")
+                    || rtx_cypher_err.to_string().contains("payload"),
+                "unexpected read_tx.execute error: {rtx_cypher_err}"
+            );
+            let rtx_sql_err = read_tx
+                .execute_sql(py, "SELECT body FROM notes", None)
+                .err()
+                .expect("oversized read_tx.execute_sql result should fail");
+            assert!(
+                rtx_sql_err.to_string().contains("byte")
+                    || rtx_sql_err.to_string().contains("budget")
+                    || rtx_sql_err.to_string().contains("limit")
+                    || rtx_sql_err.to_string().contains("payload"),
+                "unexpected read_tx.execute_sql error: {rtx_sql_err}"
+            );
+            read_tx.close(py).unwrap();
+        });
+    }
+
+    fn assert_owner_thread_error<T>(py: Python<'_>, result: PyResult<T>, kind: &str) {
+        let err = result
+            .err()
+            .unwrap_or_else(|| panic!("expected {kind} owner-thread RuntimeError"));
+        assert!(err.is_instance_of::<PyRuntimeError>(py), "{err}");
+        let expected = format!("{kind} must be used from the thread that created it");
+        assert!(
+            err.to_string().contains(&expected),
+            "expected {expected:?} in {err}"
+        );
+    }
+
+    #[test]
+    fn cross_thread_handle_use_raises_runtime_error_without_panicking() {
+        Python::initialize();
+        let (db_for_other, tx_for_other, rtx_for_other, owner_db, owner_rtx) =
+            Python::attach(|py| {
+                let db = open(py);
+                let rtx = Py::new(py, db.borrow(py).read_transaction(py).unwrap()).unwrap();
+                let tx_db = open(py);
+                let tx = Py::new(py, Database::transaction(tx_db, py).unwrap()).unwrap();
+                (db.clone_ref(py), tx, rtx.clone_ref(py), db, rtx)
+            });
+
+        thread::spawn(move || {
+            Python::attach(|py| {
+                let none = py.None();
+                let none_bound = none.bind(py);
+                let rows = PyList::empty(py);
+                let db = db_for_other.borrow(py);
+                assert_owner_thread_error(py, db.path(), "Database");
+                assert_owner_thread_error(py, db.is_open(), "Database");
+                assert_owner_thread_error(py, db.execute(py, "RETURN 1", None), "Database");
+                assert_owner_thread_error(py, db.explain(py, "RETURN 1", None), "Database");
+                assert_owner_thread_error(py, db.execute_sql(py, "SELECT 1", None), "Database");
+                assert_owner_thread_error(py, db.read_transaction(py), "Database");
+                assert_owner_thread_error(py, db.checkpoint(py), "Database");
+                assert_owner_thread_error(py, db.settle_pending_schema_checkpoints(py), "Database");
+                assert_owner_thread_error(py, db.retained_snapshot_copy(py), "Database");
+                assert_owner_thread_error(py, db.close(py), "Database");
+                assert_owner_thread_error(
+                    py,
+                    db.__exit__(py, none_bound, none_bound, none_bound),
+                    "Database",
+                );
+                assert!(db.__repr__().contains("open"));
+                drop(db);
+                assert_owner_thread_error(
+                    py,
+                    Database::transaction(db_for_other.clone_ref(py), py),
+                    "Database",
+                );
+                assert_owner_thread_error(
+                    py,
+                    Database::executemany(
+                        db_for_other.clone_ref(py),
+                        py,
+                        "RETURN 1",
+                        rows.as_any(),
+                    ),
+                    "Database",
+                );
+                assert_owner_thread_error(
+                    py,
+                    Database::executemany_sql(
+                        db_for_other.clone_ref(py),
+                        py,
+                        "SELECT 1",
+                        rows.as_any(),
+                    ),
+                    "Database",
+                );
+                assert_owner_thread_error(
+                    py,
+                    Database::__enter__(db_for_other.clone_ref(py), py),
+                    "Database",
+                );
+
+                let tx = tx_for_other.borrow(py);
+                assert_owner_thread_error(py, tx.execute(py, "RETURN 1", None), "Transaction");
+                assert_owner_thread_error(py, tx.execute_sql(py, "SELECT 1", None), "Transaction");
+                assert_owner_thread_error(
+                    py,
+                    tx.executemany(py, "RETURN 1", rows.as_any()),
+                    "Transaction",
+                );
+                assert_owner_thread_error(
+                    py,
+                    tx.executemany_sql(py, "SELECT 1", rows.as_any()),
+                    "Transaction",
+                );
+                assert_owner_thread_error(py, tx.commit(py), "Transaction");
+                assert_owner_thread_error(py, tx.rollback(py), "Transaction");
+                assert_owner_thread_error(
+                    py,
+                    tx.__exit__(py, none_bound, none_bound, none_bound),
+                    "Transaction",
+                );
+                assert!(tx.__repr__().contains("open"));
+                drop(tx);
+                assert_owner_thread_error(
+                    py,
+                    Transaction::__enter__(tx_for_other.clone_ref(py), py),
+                    "Transaction",
+                );
+
+                let rtx = rtx_for_other.borrow(py);
+                assert_owner_thread_error(py, rtx.execute(py, "RETURN 1", None), "ReadTransaction");
+                assert_owner_thread_error(
+                    py,
+                    rtx.execute_sql(py, "SELECT 1", None),
+                    "ReadTransaction",
+                );
+                assert_owner_thread_error(py, rtx.close(py), "ReadTransaction");
+                assert_owner_thread_error(
+                    py,
+                    rtx.__exit__(py, none_bound, none_bound, none_bound),
+                    "ReadTransaction",
+                );
+                assert!(rtx.__repr__().contains("open"));
+                drop(rtx);
+                assert_owner_thread_error(
+                    py,
+                    ReadTransaction::__enter__(rtx_for_other.clone_ref(py), py),
+                    "ReadTransaction",
+                );
+                // Dropping handles on the non-owning thread must not panic.
+                drop(tx_for_other);
+                drop(rtx_for_other);
+                drop(db_for_other);
+            });
+        })
+        .join()
+        .expect("cross-thread handle checks must not panic");
+
+        // Owning thread handles remain completely usable.
+        Python::attach(|py| {
+            assert!(owner_db.borrow(py).is_open().unwrap());
+            assert_eq!(
+                owner_rtx
+                    .borrow(py)
+                    .execute(py, "RETURN 1 AS ok", None)
+                    .unwrap()
+                    .row_count(),
+                1
+            );
+            owner_rtx.borrow(py).close(py).unwrap();
+            owner_db.borrow(py).close(py).unwrap();
+        });
+    }
+
+    #[test]
+    fn cross_thread_use_while_detached_and_after_owner_exit_raises_owner_error() {
+        Python::initialize();
+        // Simulate an owner thread currently detached inside the engine:
+        // checking out `inner` leaves `open == true` and `inner == None`.
+        let (db, checked_out) = Python::attach(|py| {
+            let db = open(py);
+            let inner = lock_slot(&db.borrow(py).inner).take().unwrap();
+            (db, inner)
+        });
+        let db_for_other = Python::attach(|py| db.clone_ref(py));
+        thread::spawn(move || {
+            Python::attach(|py| {
+                let handle = db_for_other.borrow(py);
+                assert_owner_thread_error(py, handle.is_open(), "Database");
+                assert_owner_thread_error(py, handle.execute(py, "RETURN 1", None), "Database");
+                assert_owner_thread_error(py, handle.close(py), "Database");
+                assert!(handle.__repr__().contains("open"));
+            });
+        })
+        .join()
+        .expect("cross-thread access during detached call must not panic");
+
+        Python::attach(|py| {
+            *lock_slot(&db.borrow(py).inner) = Some(checked_out);
+            db.borrow(py).close(py).unwrap();
+        });
+
+        // Create handles on a short-lived thread and drop/use them after it exits.
+        let (dead_owner_db, dead_owner_tx) = thread::spawn(|| {
+            Python::attach(|py| {
+                let db = open(py);
+                let tx = Py::new(py, Database::transaction(db.clone_ref(py), py).unwrap()).unwrap();
+                (db, tx)
+            })
+        })
+        .join()
+        .unwrap();
+
+        Python::attach(|py| {
+            assert_owner_thread_error(
+                py,
+                dead_owner_db.borrow(py).execute(py, "RETURN 1", None),
+                "Database",
+            );
+            assert_owner_thread_error(
+                py,
+                dead_owner_tx.borrow(py).execute(py, "RETURN 1", None),
+                "Transaction",
+            );
+            drop(dead_owner_tx);
+            drop(dead_owner_db);
         });
     }
 }

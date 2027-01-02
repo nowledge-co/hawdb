@@ -1,5 +1,13 @@
 # Storage Design
 
+## Backward compatibility
+
+From v0.56.0 onward, stable releases must open supported databases directly
+or supply a tested, lossless migration. An incompatible format must be refused
+before mutation. A one-way upgrade requires explicit host authorization.
+See the [compatibility policy](COMPATIBILITY.md) and [upgrade procedure](LOGICAL_DUMP.md).
+Earlier format transitions described below are historical.
+
 ## Current V1 Storage
 
 The current storage implementation is a small durable graph store slice. It is
@@ -100,12 +108,26 @@ before its body is interpreted; it is not reported as `StorageIntegrity`, and
 the open does not quarantine or rewrite database files. Only a header outside
 that family, a non-digit version or version 0 is corrupt.
 
-Row-page formats are not backward compatible. HawDB 0.37 writes row-page
+Historical downgrade limit: HawDB 0.37 writes row-page
 format v5 on its next row-page publication, which 0.36.x (row-page v2 only)
 cannot read. Releases before this classification report a newer manifest
 magic as corruption; 0.36.x therefore reports a database checkpointed by 0.37
 as corrupt rather than unsupported. Do not downgrade to 0.36.x after a 0.37
 checkpoint; carry data across with a logical dump instead.
+
+Chunked row-page directory (`SKRPGM06` + `SKRPDB01`): new databases write
+`SKRPGM06` with chunked copy-on-write directory blocks (`relational-row-dir-<gen>.blocks.hawdb`)
+by default. Existing writable `SKRPGM02..=05` databases remain immediately usable
+and are migrated automatically in the background without prompts, host opt-in,
+or manual steps: bounded cooperative steps stage `SKRPDB01` blocks under
+`.row-dir-migrate/`, yield to foreground work, defer under pressure, pin the
+source generation against reclamation, resume safely after interruption, and
+atomically publish `SKRPGM06` on a subsequent checkpoint (never migrating on
+read-only opens and never running a synchronous full rebuild on open, first
+query, first write, or first checkpoint). Older binaries that support only up
+to `SKRPGM05` cannot read a database after cutover to `SKRPGM06`; they reject
+it with typed `UnsupportedVersion { format: RELATIONAL_ROW_PAGE_FORMAT, found: 6, supported: 5 }`
+before performing any mutation.
 
 `RELATIONAL_CHECKPOINT_LAYOUT_FORMAT` refuses intact checkpoints a reader
 cannot serve in the requested configuration, with `UnsupportedFeature` whose
@@ -177,8 +199,8 @@ for invariants, recovery boundaries and qualification limits.
 Upgrade the reader to a release that supports the writer's codecs and features;
 do not downgrade a database containing features that the older reader lacks.
 Older binaries cannot acquire this classification retroactively and may still
-report corruption. Development-only databases may be explicitly recreated when
-their baseline changes, but an open or doctor refusal must not do that implicitly.
+report corruption. Only explicitly disposable test fixtures may be recreated.
+Never recreate user data after an open or doctor refusal.
 No compatibility migration, stable Mem inclusion, or production activation is
 authorized by this error-classification change. Retain the original database and
 recovery evidence when a reader refuses it.
@@ -340,8 +362,8 @@ values. `CREATE INDEX ... INCLUDE` rejects atomically when an existing included
 value has already been externalized; rewrite that value inline before creating
 the index. This avoids turning an overflow reference into an implicit second
 fetch behind an index-only plan.
-Covering columns can precede a partial-index `WHERE` clause. HawDB still makes no production on-disk compatibility promise;
-logical dump format 1 carries `included_columns` while old dumps omit it and
+Covering columns can precede a partial-index `WHERE` clause.
+Logical dump format 1 carries `included_columns` while old dumps omit it and
 continue to import as an empty list.
 
 Recovery:
@@ -866,15 +888,26 @@ Bootstrapping a database whose root already holds a legacy root-layout
 generation adopts those files into `main`'s bootstrap root by hard link. They
 are not a recovery fallback once the project selector replaced the legacy
 manifest (open, admission and doctor use the branch layout; an older
-single-root binary rejects the selector), so every writable open of a
+single-root binary rejects the selector), so successful writable main data admission in a
 published project unlinks the adopted files named by the bootstrap root's
 checkpoint bindings, after synchronizing the project directory so the selector
 is durable first. Only single-component, generation-numbered artifact names
 whose file length matches the bound object are removed; earlier legacy
 generations the bootstrap did not adopt, legacy WAL files and other root files
-are left alone. The removal is idempotent: a crash or failure part way leaves
-the rest for the next open, and reclamation keeps the bootstrap root (and its
-list of names) until none remains. A
+are left alone. Each file is unlinked through the held project directory
+handle (`unlinkat` on Unix, a delete-by-handle opened relative to it on
+Windows), never by pathname. The removal is idempotent: a crash or failure part
+way leaves the rest for the next successful writable main admission, and reclamation keeps the bootstrap root
+(and its list of names) until none remains. A failure never fails the open
+([#2170](https://github.com/nowledge-co/hawdb/issues/2170)): the pass keeps
+trying the other files and records removed, pending and failed counts plus the
+last error's stable code (for example `storage_permission_denied`, or
+`storage_file_in_use` for a Windows sharing violation) and native OS code in
+`Database::legacy_bootstrap_retirement_report()` (`None` before successful main
+admission and for read-only opens);
+every reclamation report carries `legacy_bootstrap_files_pending`, the number
+of such files still keeping the bootstrap root, a full copy of the adopted
+generation, on disk. A
 writer's own pre-publication revalidation of its `Ready` record waits for the
 lock, so another owner's publication or sweep cannot fail its checkpoint as
 busy (branch admission still reports a held lock as busy).
@@ -966,10 +999,10 @@ Strict Append mutation: the commit sequencer may safely restage it so
 concurrent idempotent writers converge to one inserted result and deterministic
 conflict no-ops. Pessimistic
 transactions acquire locks on first use rather than at `BEGIN`. The lock table
-supports compatible shared
-locks, conflicting exclusive locks, inclusive point locks, bounded ranges with
-inclusive or exclusive endpoints, and an unbounded database target that
-overlaps every finer-grained resource.
+supports compatible shared locks, conflicting exclusive locks, inclusive point
+locks, bounded ranges with inclusive or exclusive endpoints, relational table
+locks, graph entity and constraint targets, and an unbounded database target
+that overlaps every finer-grained resource.
 
 Hosts that govern writer concurrency can acquire a mutation `RuntimePermit`
 from their existing governor and call
@@ -983,14 +1016,47 @@ mutation staging still uses `MutationLimits`; this is not complete allocation
 accounting. Plain transactions remain caller-managed. See the
 [ownership proof](tla/TRANSACTION_ADMISSION_LEASE_PROOF.md).
 
-Simple PostgreSQL reads over a primary key acquire shared point or range locks.
-Full-table reads acquire the full primary-key range. `INSERT` and `ON CONFLICT
-DO NOTHING` acquire exclusive points for the primary key and every declared
-unique key, plus shared points for referenced foreign keys. This permits
-disjoint primary-key inserts prepared from the same COW epoch to publish in
-separate WAL epochs. SQL updates, deletes, schema changes, joins, non-primary-key
-predicates, graph mutations, and query shapes whose complete access set cannot
-be proven acquire the database target conservatively. The fallback is part of
+Plain PostgreSQL `SELECT`, CTE/set-operation queries, and non-`ANALYZE`
+`EXPLAIN` over ordinary relational tables execute as pinned snapshot reads and
+acquire no logical lock (`EXPLAIN ANALYZE` delegates to its inner `SELECT`, and
+locking clauses on system/virtual catalog reads or CTE/set-operation queries are
+rejected). `SELECT ... FOR SHARE` (shared) and `SELECT ... FOR UPDATE`
+(exclusive) over a single public keyed table acquire point or range lock(s) on
+the primary key, a unique constraint, or a non-partial secondary index (no lock
+when the derived range is empty), or the unbounded primary-key range when
+`WHERE` is omitted; when a secondary-index guard is chosen, a bounded
+key-discovery probe locks the matching primary keys and escalates to a
+relational table lock if its bounds are exceeded. Locking reads with
+unindexed/non-key predicates, on keyless tables, or with joins acquire
+relational table lock(s) on the referenced table(s); non-public or unknown
+tables acquire the database target.
+
+`INSERT`, `ON CONFLICT DO NOTHING`, and `ON CONFLICT DO UPDATE` (when every
+conflict key is proved absent in an authoritative resident map with no
+intra-batch duplicate) acquire exclusive point locks for the primary key (or an
+exclusive relational table lock on keyless tables) and every declared unique
+constraint and secondary index, plus shared point locks for non-NULL referenced
+foreign keys; other `ON CONFLICT DO UPDATE` shapes fall back to the exclusive
+database target. This permits disjoint primary-key inserts prepared from the
+same COW epoch to publish in separate WAL epochs. Single-table `UPDATE` and
+`DELETE` over a public keyed table acquire exclusive point or range lock(s) on
+the primary key, a unique constraint, or a non-partial secondary index (plus
+bounded key-discovery point locks across all key/index namespaces when secondary
+keys exist or a secondary-index guard is used, including both old and new keys
+for literal/parameter updates to non-unique indexed columns); non-key/unindexed
+predicates, missing `WHERE`, keyless tables, non-literal/non-parameter
+assignments to non-unique indexed columns, and discovery-budget escalations
+acquire an exclusive relational table lock. `UPDATE` assignments modifying a
+primary-key, unique, or foreign-key column, `DELETE` on tables referenced by
+another table's foreign key, and unknown or non-public tables acquire the
+exclusive database target. Strict Append reads acquire a shared database lock
+and Strict Append writes or DDL acquire an exclusive database lock; schema
+changes and context/catalog-changing `BRANCH` statements acquire the exclusive
+database target, while read-only `BRANCH` inspection acquires a shared database
+lock. Graph mutations acquire fine-grained staged graph locks and fall back to
+the database target for schema changes or unsupported access shapes. Any
+remaining query shape whose complete access set cannot be proven falls back
+conservatively to the table or database target; the fallback is part of
 correctness, not a silent unlocked path.
 
 A pessimistic transaction that waits before its first successful statement
@@ -1111,12 +1177,37 @@ the real database path, separate from in-memory compatibility fixtures. The
 `wal_replay_bounded` readiness flag is true only when the open used an explicit
 WAL replay entry bound.
 
+## Opening a published branch project
+
+`Database::open` and `Database::open_with_config` open project metadata
+before admitting data. A handle can inspect the catalog or run
+`USE BRANCH child` while another process owns `main`. The first handle to
+access data on `main` acquires its exclusive lease. Even a later read-only
+opener can win this race by querying first. Its lease keeps the head and
+sealed root stable without writing a persistent root pin. The earlier
+writer then gets `HawDBError::BranchBusy` on its first data access and can
+retry after the competing handle releases the branch.
+
+Hosts that need writable `main` before serving requests can follow
+`EmbeddedStore` and explicitly admit it during startup:
+
+```rust,ignore
+let db = Database::open(path)?;
+db.commit_epoch()?;
+```
+
+Only report readiness after both calls succeed. Another process may acquire
+the lease between the calls. Once admitted, the handle holds the lease
+while it retains that branch runtime. A competing metadata open can still
+succeed, but its attempt to access the same branch's data returns
+`BranchBusy`.
+
 ## Out-of-Core Residency
 
 `DatabaseConfig::storage_residency_mode` selects materialized, out-of-core, or
 automatic checkpoint loading. Automatic mode materializes small canonical
 artifacts and retains larger artifacts behind a bounded `SegmentCache`.
-Hosts can set `auto_materialize_checkpoint_bytes` (default 64 MiB) to
+Hosts can set `auto_materialize_checkpoint_bytes` (default 32 MiB) to
 adjust the automatic crossover, or select `OutOfCore` explicitly. The
 `segment_cache_capacity_bytes` field (default 256 MiB) bounds retained
 storage pages. Smaller caches save memory and can increase I/O, especially
@@ -2071,7 +2162,7 @@ After the read itself is admitted, the read funds the retained search generation
 it pins from the same governor memory. Concurrent readers of one generation
 share that charge. This step is refused with the same typed error. The reads
 that pin the resident projection are:
-- typed search: `search_candidates*`, `retrieve_knowledge*`,
+- typed search: `search_candidates*`,
   `search_projection_documents*` and `search_candidate_shadow_evidence_json`;
 - `with_bounded_read_snapshot*`;
 - Cypher reads seeded by `text_search` or `vector_search`.
@@ -2450,3 +2541,83 @@ Production Search activation is governed by
 `specs/PRODUCTION_READINESS_SPEC.md`. Routes may move to
 `OutOfCoreSearchProjection` only after generation-bound differential
 parity and representative resource qualification pass.
+
+## Opt-in disk capacity admission
+
+`DatabaseConfig::disk_capacity_policy` accepts a validated `DiskCapacityPolicy`.
+The default is `None`: existing WAL/checkpoint temporary-space estimates still
+apply, without adding a percentage reserve. No placeholder file, preallocation,
+background polling thread or process exit is introduced.
+
+```rust
+use hawdb::{DatabaseConfig, DiskCapacityPolicy};
+
+let config = DatabaseConfig {
+    disk_capacity_policy: Some(DiskCapacityPolicy::new(
+        1, 2, 3, Some(512 * 1024 * 1024),
+    ).expect("ordered percentages and a nonzero cap")),
+    ..DatabaseConfig::default()
+};
+```
+
+The arguments are stop, warning and recovery **free-space** percentages, then
+an optional byte cap. Require `0 < stop < warning < recovery <= 100`. Capacity
+uses bytes available to the caller, rather than privileged filesystem reserve.
+With a cap, scale the whole band proportionally: the recovery threshold is
+`min(total * recovery_percent / 100, cap)` and the other thresholds are that
+value times their percentage divided by the recovery percentage. Integer bytes
+round down; zero available bytes always stops admission, even when a tiny cap
+rounds the stop threshold to zero. In the example the three thresholds on a large volume are roughly
+171, 341 and 512 MiB, not three independent 512 MiB reserves.
+
+WAL admission measures the volume and subtracts the pending WAL bytes before
+evaluating the policy. Low capacity is advisory; stopped capacity refuses the
+append before opening/writing the WAL. Both low and stopped states persist until
+the recovery threshold is reached. A failed probe is explicitly unknown,
+retains the last state, and refuses admission. A pressure snapshot refreshes the
+observation; no timer is required. The opt-in policy performs a filesystem
+capacity probe per WAL admission; it has no measured throughput qualification.
+It does not govern every filesystem user or prevent other processes filling the
+volume. Checkpoint/recovery work keeps its own space requirements and is not
+blanket-blocked by this foreground policy. Percentages are not a substitute for
+its temporary-space estimates. No space is reserved from other processes.
+
+`HawDBError::DiskCapacity` (stable code `disk_capacity`) preserves native full/quota classification and the
+recovery requirement, without matching diagnostics. Admission refusal and a
+verified WAL append rollback permit retry after space is available. An uncertain
+write/sync or failed rollback requires reopening; a missing acknowledgement is
+not evidence of rollback. Existing poison gates are retained, including for old
+snapshots, and a later healthy capacity sample never clears them. Other I/O
+errors retain their existing categories. Publication-unknown and WAL-recovery
+errors keep their stronger existing outcome/evidence contracts.
+
+Hosts inspect `StoragePressureSnapshot::disk_capacity` and typed errors through
+the `hawdb` facade. They decide notifications and process lifecycle. Reopening
+uses the existing recovery mode and retains incomplete-tail evidence before any
+permitted repair. Do not replay application writes automatically or delete WALs
+in response to a capacity error. Default synchronous commit and explicit relaxed
+mode semantics are unchanged; this policy adds no new power-loss guarantee.
+
+### SQLSTATE resource classification
+
+`HawDBError::sqlstate()` exposes a deliberately partial mapping using
+[PostgreSQL resource error codes](https://www.postgresql.org/docs/18/errcodes-appendix.html).
+`code()` remains HawDB's stable variant code; `sqlstate()` is an additional
+cause classification, not a wire-protocol compatibility promise.
+
+| Condition | SQLSTATE | Meaning |
+| --- | --- | --- |
+| Capacity admission refusal before effects | `53000` | Insufficient resources |
+| Native storage full or quota exhausted | `53100` | Disk full |
+| Configured WAL, WAL-record, live-overlay, checkpoint-capture or out-of-core delta limit | `53400` | Configuration limit exceeded |
+| Capacity probe unavailable | `58030` | I/O observation unavailable, not evidence of a full disk |
+
+Unmapped errors return `None`; diagnostic text is never classified. `53200`
+(out of memory) and `53300` (too many connections) are not substituted for disk
+pressure or file-descriptor limits. This PR does not add a connection service.
+Hosts may reject affected requests using the code, while consulting the typed
+recovery requirement separately. A verified rollback and an uncertain write
+can both have `53100`, but only the first permits retry after space recovery.
+Reads remain available after a pre-effect capacity refusal; uncertain effects
+retain the existing fail-closed handle behavior. No process exit is imposed by
+the embedded library.

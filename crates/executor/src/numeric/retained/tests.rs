@@ -8,7 +8,7 @@ use hawdb_qos::{
     IoConcurrencyBudget, RuntimeGovernor, RuntimeGovernorConfig, RuntimeMemorySnapshot,
     RuntimeResourceBudget, RuntimeResourceSnapshot, RuntimeWorkRequest,
 };
-use hawdb_storage::NodeId;
+use hawdb_storage_contracts::NodeId;
 use std::collections::{BTreeMap, BTreeSet};
 
 fn nz(value: usize) -> NonZeroUsize {

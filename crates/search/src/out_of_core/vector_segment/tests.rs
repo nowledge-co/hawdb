@@ -197,10 +197,29 @@ fn every_corrupt_head_byte_fails_closed_and_rows_fail_only_when_read() {
         let mut corrupt = bytes.clone();
         corrupt[position] ^= 0x01;
         let error = visit(&corrupt, expected(&segment, &corrupt, 5, 3), |_| false).unwrap_err();
-        assert!(
-            matches!(&error, HawDBError::Storage(message) if message.contains("vector sidecar")),
-            "byte {position}: {error:?}"
-        );
+        if position == 6 {
+            // Flipping ASCII '0' -> '1' in "HDVSEG02" produces "HDVSEG12", a
+            // newer versioned magic that must fail closed as UnsupportedStorageFormat
+            // rather than generic corruption (#1904).
+            assert!(
+                matches!(
+                    &error,
+                    HawDBError::UnsupportedStorageFormat(
+                        hawdb_core::StorageFormatError::UnsupportedVersion {
+                            format,
+                            found: 12,
+                            supported: 3,
+                        }
+                    ) if *format == hawdb_core::SEARCH_VECTOR_SEGMENT_FORMAT
+                ),
+                "byte {position}: {error:?}"
+            );
+        } else {
+            assert!(
+                matches!(&error, HawDBError::SearchProjectionIntegrity { detail: message, .. } if message.contains("vector sidecar")),
+                "byte {position}: {error:?}"
+            );
+        }
     }
     for row in 0..5 {
         for column in [0, 11] {
@@ -258,7 +277,7 @@ fn layout_disagreements_and_superseded_text_payloads_fail_closed() {
         assert!(
             matches!(
                 visit(truncated, case, |_| true),
-                Err(HawDBError::Storage(_))
+                Err(HawDBError::SearchProjectionIntegrity { .. })
             ),
             "{:?}",
             case.count
@@ -330,5 +349,68 @@ fn ids_are_visited_without_reading_rows() {
             .enumerate()
             .map(|(index, (id, _))| (40 + index as u64, id.clone()))
             .collect::<Vec<_>>()
+    );
+}
+
+#[cfg(feature = "vector-search")]
+#[test]
+fn selected_ids_are_visited_in_direct_ordinal_order_with_multibyte_utf8() {
+    let rows = vec![
+        ("doc:α-000".to_string(), vec![1.0, 0.0]),
+        ("doc:β-001".to_string(), vec![0.0, 1.0]),
+        ("doc:γ-002".to_string(), vec![0.5, 0.5]),
+        ("doc:δ-003".to_string(), vec![0.25, 0.75]),
+    ];
+    let bytes = encode(&rows);
+    let segment = segment(&rows[0].0, &rows[3].0, rows.len());
+    let mut visited = Vec::new();
+    let stats = visit_selected_ids(
+        &mut SliceSource(&bytes),
+        expected(&segment, &bytes, rows.len(), 2),
+        [39, 40, 42, 44],
+        |ordinal, id| {
+            visited.push((ordinal, id.to_owned()));
+            Ok(())
+        },
+    )
+    .unwrap();
+    assert_eq!(stats.reads, 1);
+    assert_eq!(
+        visited,
+        vec![(40, "doc:α-000".to_string()), (42, "doc:γ-002".to_string()),]
+    );
+}
+
+#[test]
+fn visit_selected_by_id_skips_unselected_vector_rows_before_reading_payload() {
+    let rows = rows(128, 32);
+    let bytes = encode(&rows);
+    let segment = segment(&rows[0].0, &rows[127].0, rows.len());
+    let target_ids = [rows[5].0.as_str(), rows[120].0.as_str()];
+    let mut visited = Vec::new();
+    let stats = visit_selected_by_id(
+        &mut SliceSource(&bytes),
+        expected(&segment, &bytes, rows.len(), 32),
+        |_, id| Ok(target_ids.contains(&id)),
+        |document| {
+            visited.push((document.id.clone(), document.embedding.clone()));
+            Ok(())
+        },
+    )
+    .unwrap();
+    assert_eq!(
+        visited,
+        vec![
+            (rows[5].0.clone(), rows[5].1.clone()),
+            (rows[120].0.clone(), rows[120].1.clone()),
+        ]
+    );
+    // Only the head prefix plus the two selected 128-byte rows should be read
+    // (skipping the other 126 vector rows = 16,128 bytes).
+    assert!(
+        stats.bytes < bytes.len() as u64 / 2,
+        "expected head-filtered read bytes {} to skip unselected rows of {}-byte segment",
+        stats.bytes,
+        bytes.len()
     );
 }

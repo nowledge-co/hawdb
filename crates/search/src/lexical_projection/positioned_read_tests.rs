@@ -274,7 +274,19 @@ fn public_concurrent_queries_preserve_results_while_a_new_generation_publishes()
                                 options.clone(),
                             )
                             .unwrap();
-                        assert_eq!(actual.result, expected[index]);
+                        let mut actual_result = actual.result;
+                        let mut expected_result = expected[index].clone();
+                        for (actual_r, expected_r) in actual_result
+                            .retrievers
+                            .iter_mut()
+                            .zip(&mut expected_result.retrievers)
+                        {
+                            // Shared posting block cache may turn repeat reads into 0-byte hits.
+                            assert!(actual_r.posting_bytes_read <= expected_r.posting_bytes_read);
+                            actual_r.posting_bytes_read = 0;
+                            expected_r.posting_bytes_read = 0;
+                        }
+                        assert_eq!(actual_result, expected_result);
                     }
                 })
             })

@@ -188,12 +188,84 @@ fn algorithm_validation_rejects_changed_roles_keys_and_join_kinds() {
 }
 
 #[test]
+fn hash_join_validation_allows_base_index_for_inner_build_and_rejects_for_left_build() {
+    let keys = RelationalEquiJoinKeys {
+        columns: vec![(
+            "k".to_string(),
+            SqlColumnRef {
+                qualifier: Some("l".to_string()),
+                name: "k".to_string(),
+            },
+        )],
+    };
+    let left = RelationalPhysicalJoinNode::relation(
+        BindingId::new(0),
+        "l".to_string(),
+        "l".to_string(),
+        RelationalPhysicalAccess::Base(base(3, false)),
+    );
+    let indexed_right = RelationalPhysicalJoinNode::relation(
+        BindingId::new(1),
+        "r".to_string(),
+        "r".to_string(),
+        RelationalPhysicalAccess::Base(base(2, true)),
+    );
+    let inner_root = RelationalPhysicalJoinNode::hash_join(
+        RelationalOperatorId::from_plan_index(1),
+        SqlJoinKind::Inner,
+        vec![statement().joins[0].on.clone()],
+        keys.clone(),
+        RelationalJoinSelectivity::Unknown,
+        left.clone(),
+        indexed_right.clone(),
+    )
+    .unwrap();
+    let inner_cost = inner_root
+        .visit_costs(&RelationalJoinCostContexts::default(), &mut |_, _| Ok(()))
+        .unwrap();
+    RelationalPhysicalJoinPlan::new(inner_root, inner_cost)
+        .validate()
+        .unwrap();
+
+    let left_root = RelationalPhysicalJoinNode::hash_join(
+        RelationalOperatorId::from_plan_index(1),
+        SqlJoinKind::Left,
+        vec![statement().joins[0].on.clone()],
+        keys,
+        RelationalJoinSelectivity::Unknown,
+        left,
+        indexed_right,
+    )
+    .unwrap();
+    let left_cost = left_root
+        .visit_costs(&RelationalJoinCostContexts::default(), &mut |_, _| Ok(()))
+        .unwrap();
+    assert!(
+        error(RelationalPhysicalJoinPlan::new(left_root, left_cost).validate())
+            .contains("hash join has incompatible build input")
+    );
+}
+
+#[test]
 fn profiles_reject_invalid_ids_duplicates_and_cost_drift() {
+    let default_contexts = RelationalJoinCostContexts::default();
     let valid = sample(4);
     planned_tree_operator_cardinality_profiles(&valid).unwrap();
+    validate_planned_tree_operator_cardinality_profiles_with_cost_contexts(
+        &valid,
+        &default_contexts,
+    )
+    .unwrap();
     let mut cost = valid.clone();
     cost.cost_breakdown.cpu ^= 1;
     assert!(error(planned_tree_operator_cardinality_profiles(&cost)).contains("estimates diverge"));
+    assert!(error(
+        validate_planned_tree_operator_cardinality_profiles_with_cost_contexts(
+            &cost,
+            &default_contexts,
+        )
+    )
+    .contains("estimates diverge"));
     let mut outside = valid.clone();
     let RelationalPhysicalJoinNode::Join { operator_id, .. } = &mut outside.root else {
         unreachable!()
@@ -201,6 +273,13 @@ fn profiles_reject_invalid_ids_duplicates_and_cost_drift() {
     *operator_id = RelationalOperatorId::from_plan_index(usize::MAX);
     assert!(error(planned_tree_operator_cardinality_profiles(&outside))
         .contains("outside the plan profile"));
+    assert!(error(
+        validate_planned_tree_operator_cardinality_profiles_with_cost_contexts(
+            &outside,
+            &default_contexts,
+        )
+    )
+    .contains("outside the plan profile"));
     let mut duplicate = valid.clone();
     let RelationalPhysicalJoinNode::Join { operator_id, .. } = &mut duplicate.root else {
         unreachable!()
@@ -210,6 +289,13 @@ fn profiles_reject_invalid_ids_duplicates_and_cost_drift() {
         error(planned_tree_operator_cardinality_profiles(&duplicate))
             .contains("repeats operator 1")
     );
+    assert!(error(
+        validate_planned_tree_operator_cardinality_profiles_with_cost_contexts(
+            &duplicate,
+            &default_contexts,
+        )
+    )
+    .contains("repeats operator 1"));
 }
 
 #[test]
@@ -702,4 +788,89 @@ fn physical_plan_differential_campaign() {
     let checks = campaign(128, 64);
     assert_eq!(checks, 40_960);
     println!("hawdb-relational-physical-plan-fuzz-v1: 128 seeds, 8192 cases, {checks} complete plan outcomes");
+}
+
+#[test]
+fn single_table_finalize_moves_base_access_and_keeps_validation_intact() {
+    let state = state();
+    let mut single_stmt = statement();
+    single_stmt.joins.clear();
+    single_stmt.selection = None;
+    let key = hawdb_storage::relational::RelationalKey(vec![
+        hawdb_storage::relational::RelationalValue::BigInt(1),
+    ]);
+    let pk_descriptor = RelationalAccessPathDescriptor {
+        kind: RelationalAccessPathKind::PrimaryKey,
+        name: "__primary_key".to_string(),
+        index_columns: vec!["id".to_string()],
+        access_columns: ["id".to_string()].into_iter().collect(),
+        equality_prefix_len: 1,
+        order_prefix_len: 0,
+        exclusive_range: false,
+        range: None,
+        reverse_order: false,
+        unique_point: true,
+        covering: false,
+        requires_row_fetch: false,
+        estimated_rows: 1,
+    };
+    let mut single_plan = PreparedRelationalAccessPlan {
+        base_access: RelationalAccessCandidate {
+            descriptor: pk_descriptor,
+            access: RelationalBaseAccess::PrimaryKey(key.clone()),
+        },
+        join_accesses: Vec::new(),
+        join_selection: None,
+        physical_join_plan: None,
+    };
+    single_plan
+        .finalize_physical_join_plan(&single_stmt, &state, Mode::Materialized)
+        .unwrap();
+    // Ownership moved to the single-table physical plan root; descriptor remains intact.
+    assert!(matches!(
+        single_plan.base_access.access,
+        RelationalBaseAccess::FullScan
+    ));
+    assert_eq!(
+        single_plan.base_access.descriptor.kind,
+        RelationalAccessPathKind::PrimaryKey
+    );
+    match single_plan.effective_base_access() {
+        RelationalBaseAccess::PrimaryKey(moved) => assert_eq!(moved, &key),
+        other => panic!("expected moved PrimaryKey access, got {other:?}"),
+    }
+    let mut bad = prepared(single_stmt, single_plan);
+    bad.validate().unwrap();
+
+    // Mutating base_access.descriptor is still caught by validation.
+    bad.access_plan.base_access.descriptor.equality_prefix_len = 2;
+    assert!(error(bad.validate()).contains("inconsistent base access path"));
+
+    // Multi-join plans keep base_access.access in place.
+    let mut join_plan = access_plan(false);
+    join_plan.base_access = RelationalAccessCandidate {
+        descriptor: RelationalAccessPathDescriptor {
+            kind: RelationalAccessPathKind::PrimaryKey,
+            name: "__primary_key".to_string(),
+            index_columns: vec!["id".to_string()],
+            access_columns: ["id".to_string()].into_iter().collect(),
+            equality_prefix_len: 1,
+            order_prefix_len: 0,
+            exclusive_range: false,
+            range: None,
+            reverse_order: false,
+            unique_point: true,
+            covering: false,
+            requires_row_fetch: false,
+            estimated_rows: 1,
+        },
+        access: RelationalBaseAccess::PrimaryKey(key.clone()),
+    };
+    join_plan
+        .finalize_physical_join_plan(&statement(), &state, Mode::Materialized)
+        .unwrap();
+    assert!(matches!(
+        join_plan.base_access.access,
+        RelationalBaseAccess::PrimaryKey(ref retained) if retained == &key
+    ));
 }

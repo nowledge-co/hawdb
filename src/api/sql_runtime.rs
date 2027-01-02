@@ -64,18 +64,7 @@ impl PreparedRuntimeSql {
         )
     }
     pub(crate) fn work_request(&self, result_bytes: u64) -> RuntimeWorkRequest {
-        // SQL binds access paths to the execution snapshot. Admit the configured
-        // working ceiling until relational physical preparation exposes a shared
-        // estimator; never inspect a source snapshot while queued for capacity.
-        let memory = u64::try_from(self.config.execution_memory.query_memory_bytes.get())
-            .unwrap_or(u64::MAX);
-        RuntimeWorkRequest::foreground_query(memory, result_bytes)
-            .with_kind(if self.uses_snapshot() {
-                RuntimeWorkKind::Query
-            } else {
-                RuntimeWorkKind::Mutation
-            })
-            .with_io_wave_slots(1)
+        sql_work_request(&self.config, self.uses_snapshot(), result_bytes)
     }
     pub(crate) fn into_statement(
         self,
@@ -96,6 +85,25 @@ impl PreparedRuntimeSql {
         }
         Ok((self.statement, self.planning_memory))
     }
+}
+
+pub(crate) fn sql_work_request(
+    config: &DatabaseConfig,
+    uses_snapshot: bool,
+    result_bytes: u64,
+) -> RuntimeWorkRequest {
+    // SQL binds access paths to the execution snapshot. Admit the configured
+    // working ceiling until relational physical preparation exposes a shared
+    // estimator; never inspect a source snapshot while queued for capacity.
+    let memory =
+        u64::try_from(config.execution_memory.query_memory_bytes.get()).unwrap_or(u64::MAX);
+    RuntimeWorkRequest::foreground_query(memory, result_bytes)
+        .with_kind(if uses_snapshot {
+            RuntimeWorkKind::Query
+        } else {
+            RuntimeWorkKind::Mutation
+        })
+        .with_io_wave_slots(1)
 }
 
 impl Database {

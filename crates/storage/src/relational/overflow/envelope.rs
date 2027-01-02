@@ -28,7 +28,9 @@ pub(crate) use checkpoint::{
     encode_overflow_envelope_with_work_context, CheckpointRelationalOverflow,
 };
 
+const OVERFLOW_MAGIC_PREFIX: &[u8; 6] = b"SKOVFL";
 const OVERFLOW_MAGIC: &[u8; 8] = b"SKOVFL01";
+const OVERFLOW_VERSION: u16 = 1;
 const OVERFLOW_CODEC_RAW: u8 = 0;
 const OVERFLOW_CODEC_ZSTD: u8 = 1;
 pub(super) const OVERFLOW_HEADER_BYTES: usize = 32;
@@ -81,15 +83,20 @@ pub(crate) fn encode_overflow_envelope(
         )));
     }
 
-    let sample = &raw[..raw.len().min(COMPRESSION_SAMPLE_BYTES)];
-    let compressed_sample = compress(sample, config.compression_level)?;
-    let should_compress = compression_is_worthwhile(sample.len(), compressed_sample.len());
-    let compressed = if should_compress && sample.len() != raw.len() {
-        Some(compress(raw, config.compression_level)?)
-    } else if should_compress {
-        Some(compressed_sample)
-    } else {
+    let compressed = if crate::compression::uncompressed() {
         None
+    } else {
+        let sample = &raw[..raw.len().min(COMPRESSION_SAMPLE_BYTES)];
+        let compressed_sample = compress(sample, config.compression_level)?;
+        let should_compress = compression_is_worthwhile(sample.len(), compressed_sample.len());
+        if should_compress && sample.len() != raw.len() {
+            let full = compress(raw, config.compression_level)?;
+            (full.len() < raw.len()).then_some(full)
+        } else if should_compress && compressed_sample.len() < raw.len() {
+            Some(compressed_sample)
+        } else {
+            None
+        }
     };
     let (codec, payload) = compressed
         .as_ref()
@@ -128,6 +135,103 @@ pub(crate) fn encode_overflow_envelope(
     })
 }
 
+/// Encodes one overflow envelope into caller-owned scratch buffers using a
+/// reusable Zstd [`crate::compression::FrameEncoder`], returning both the
+/// logical overflow reference and the envelope CRC32C from a single pass.
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+pub(in crate::relational::overflow) fn encode_overflow_envelope_into(
+    scalar_type: RelationalScalarType,
+    raw: &[u8],
+    config: RelationalOverflowConfig,
+    encoder: &mut crate::compression::FrameEncoder,
+    compress_scratch: &mut Vec<u8>,
+    encoded_out: &mut Vec<u8>,
+) -> Result<(RelationalOverflowRef, u32), RelationalError> {
+    use std::io::Write;
+    let scalar_tag = encode_scalar_type(scalar_type)?;
+    if raw.is_empty() {
+        return Err(RelationalError::Admission(
+            "overflow value must not be empty".to_string(),
+        ));
+    }
+    if raw.len() > config.max_value_bytes {
+        return Err(RelationalError::Admission(format!(
+            "overflow value contains {} bytes, exceeding max_value_bytes {}",
+            raw.len(),
+            config.max_value_bytes
+        )));
+    }
+
+    let sample = &raw[..raw.len().min(COMPRESSION_SAMPLE_BYTES)];
+    compress_scratch.clear();
+    {
+        let mut frame = encoder
+            .frame(Some(sample.len() as u64), &mut *compress_scratch)
+            .map_err(|error| {
+                RelationalError::Admission(format!("overflow zstd sample init: {error}"))
+            })?;
+        frame.write_all(sample).map_err(|error| {
+            RelationalError::Admission(format!("overflow zstd sample write: {error}"))
+        })?;
+        frame.finish().map_err(|error| {
+            RelationalError::Admission(format!("overflow zstd sample finish: {error}"))
+        })?;
+    }
+    let should_compress = compression_is_worthwhile(sample.len(), compress_scratch.len());
+    let use_compressed = if should_compress && sample.len() != raw.len() {
+        compress_scratch.clear();
+        let mut frame = encoder
+            .frame(Some(raw.len() as u64), &mut *compress_scratch)
+            .map_err(|error| RelationalError::Admission(format!("overflow zstd init: {error}")))?;
+        frame
+            .write_all(raw)
+            .map_err(|error| RelationalError::Admission(format!("overflow zstd write: {error}")))?;
+        frame.finish().map_err(|error| {
+            RelationalError::Admission(format!("overflow zstd finish: {error}"))
+        })?;
+        compress_scratch.len() < raw.len()
+    } else {
+        should_compress && compress_scratch.len() < raw.len()
+    };
+
+    let (codec, payload) = if use_compressed {
+        (OVERFLOW_CODEC_ZSTD, compress_scratch.as_slice())
+    } else {
+        (OVERFLOW_CODEC_RAW, raw)
+    };
+    let encoded_len = OVERFLOW_HEADER_BYTES
+        .checked_add(payload.len())
+        .ok_or_else(|| RelationalError::Admission("overflow envelope size overflow".to_string()))?;
+    let uncompressed_bytes = u64::try_from(raw.len()).map_err(|_| {
+        RelationalError::Admission("overflow value length does not fit u64".to_string())
+    })?;
+    let compressed_bytes = u64::try_from(payload.len()).map_err(|_| {
+        RelationalError::Admission("overflow payload length does not fit u64".to_string())
+    })?;
+    encoded_out.clear();
+    encoded_out.reserve(encoded_len);
+    encoded_out.extend_from_slice(&encode_header(
+        codec,
+        scalar_tag,
+        uncompressed_bytes,
+        compressed_bytes,
+        crc32c(raw).get(),
+    ));
+    encoded_out.extend_from_slice(payload);
+    debug_assert_eq!(encoded_out.len(), encoded_len);
+
+    let envelope_digest = integrity_digest(encoded_out);
+    Ok((
+        RelationalOverflowRef {
+            digest: envelope_digest.sha256,
+            scalar_type,
+            compressed_bytes,
+            uncompressed_bytes,
+        },
+        envelope_digest.crc32c.get(),
+    ))
+}
+
 pub(crate) fn decode_overflow_envelope(
     reference: &RelationalOverflowRef,
     encoded: &[u8],
@@ -144,8 +248,28 @@ pub(in crate::relational) fn decode_overflow_envelope_with_allocations(
     task_context: Option<&hawdb_core::RuntimeTaskContext>,
     allocations: Option<&crate::background::CheckpointDecodeContext>,
 ) -> Result<RelationalValue, RelationalError> {
+    decode_for_read(
+        reference,
+        encoded,
+        budget,
+        task_context,
+        allocations,
+        None,
+        &mut None,
+    )
+}
+
+pub(super) fn decode_for_read(
+    reference: &RelationalOverflowRef,
+    encoded: &[u8],
+    budget: &mut RelationalHydrationBudget,
+    task_context: Option<&hawdb_core::RuntimeTaskContext>,
+    allocations: Option<&crate::background::CheckpointDecodeContext>,
+    extent_crc: Option<u32>,
+    reusable: &mut Option<crate::compression::DecompressionContext>,
+) -> Result<RelationalValue, RelationalError> {
     runtime_checkpoint(task_context)?;
-    let header = decode_header(reference, encoded, allocations)?;
+    let header = decode_header(reference, encoded, allocations, extent_crc)?;
     let next_budget = admitted_hydration_budget(reference, budget)?;
     let payload = &encoded[OVERFLOW_HEADER_BYTES..];
     let decoded = match header.codec {
@@ -175,6 +299,7 @@ pub(in crate::relational) fn decode_overflow_envelope_with_allocations(
             header.uncompressed_bytes,
             task_context,
             allocations,
+            reusable,
         )?,
         _ => unreachable!("validated overflow codec"),
     };
@@ -223,15 +348,29 @@ fn decode_header(
     reference: &RelationalOverflowRef,
     encoded: &[u8],
     allocations: Option<&crate::background::CheckpointDecodeContext>,
+    extent_crc: Option<u32>,
 ) -> Result<DecodedHeader, RelationalError> {
-    validate_header_prefix(encoded)?;
+    if extent_crc.is_none() {
+        validate_header_prefix(encoded)?;
+    }
     let digest = match allocations {
         Some(context) => context
             .integrity(encoded)
             .map_err(RelationalError::from_work)?,
         None => integrity_digest(encoded),
     };
-    if digest.sha256 != reference.digest {
+    if let Some(expected) = extent_crc {
+        // A demand window may contain unverified neighbors. Verify exactly
+        // the requested slice against both descriptor checksums before
+        // interpreting its version or lengths, just as for direct reads.
+        if digest.crc32c.get() != expected || digest.sha256 != reference.digest {
+            return Err(RelationalError::Corruption(format!(
+                "overflow extent {} checksum mismatch",
+                reference.digest
+            )));
+        }
+        validate_header_prefix(encoded)?;
+    } else if digest.sha256 != reference.digest {
         return Err(RelationalError::Corruption(
             "overflow envelope digest mismatch".to_string(),
         ));
@@ -240,6 +379,17 @@ fn decode_header(
 }
 
 fn validate_header_prefix(encoded: &[u8]) -> Result<(), RelationalError> {
+    if let hawdb_core::VersionedMagic::Newer(found) =
+        hawdb_core::parse_versioned_magic(OVERFLOW_MAGIC_PREFIX, 2, encoded, OVERFLOW_VERSION)
+    {
+        return Err(RelationalError::UnsupportedFormat(
+            hawdb_core::StorageFormatError::unsupported_version(
+                hawdb_core::RELATIONAL_OVERFLOW_FORMAT,
+                found,
+                OVERFLOW_VERSION,
+            ),
+        ));
+    }
     if encoded.len() < OVERFLOW_HEADER_BYTES || &encoded[..8] != OVERFLOW_MAGIC {
         return Err(RelationalError::Corruption(
             "invalid overflow envelope header".to_string(),
@@ -302,6 +452,7 @@ fn decode_zstd(
     uncompressed_bytes: usize,
     task_context: Option<&hawdb_core::RuntimeTaskContext>,
     allocations: Option<&crate::background::CheckpointDecodeContext>,
+    reusable: &mut Option<crate::compression::DecompressionContext>,
 ) -> Result<Vec<u8>, RelationalError> {
     let mut decoded = match allocations {
         Some(context) => context
@@ -314,7 +465,10 @@ fn decode_zstd(
         Some(context) => {
             crate::compression::Decoder::with_buffer_and_work_context(Cursor::new(payload), context)
         }
-        None => crate::compression::Decoder::with_buffer(Cursor::new(payload)),
+        None => match reusable.take() {
+            Some(context) => crate::compression::Decoder::resume(Cursor::new(payload), context),
+            None => crate::compression::Decoder::with_buffer(Cursor::new(payload)),
+        },
     }
     .map_err(|error| {
         RelationalError::Corruption(format!("failed to initialize overflow decoder: {error}"))
@@ -346,10 +500,17 @@ fn decode_zstd(
         }
         decoded.extend_from_slice(&chunk[..read]);
     }
+    // Never retain checkpoint permits or unbounded windows across fields.
+    if allocations.is_none() {
+        *reusable = decoder
+            .into_inner()
+            .completed_context()
+            .filter(|ctx| ctx.sizeof() <= 512 * 1024);
+    }
     Ok(decoded)
 }
 
-fn admitted_hydration_budget(
+pub(super) fn admitted_hydration_budget(
     reference: &RelationalOverflowRef,
     budget: &RelationalHydrationBudget,
 ) -> Result<RelationalHydrationBudget, RelationalError> {
@@ -720,5 +881,21 @@ mod tests {
         assert!(compression_is_worthwhile(4096, 3072));
         assert!(!compression_is_worthwhile(4096, 3073));
         assert!(!compression_is_worthwhile(100, 50));
+    }
+
+    #[test]
+    fn newer_overflow_envelope_magic_returns_typed_unsupported_format() {
+        let error = validate_header_prefix(b"SKOVFL02")
+            .expect_err("newer overflow envelope magic must refuse");
+        assert_eq!(
+            error,
+            RelationalError::UnsupportedFormat(
+                hawdb_core::StorageFormatError::UnsupportedVersion {
+                    format: hawdb_core::RELATIONAL_OVERFLOW_FORMAT,
+                    found: 2,
+                    supported: 1,
+                }
+            )
+        );
     }
 }

@@ -344,3 +344,25 @@ fn duplicate_aliases_and_proof_depth_limits_fall_back_without_partial_keys() {
         1
     );
 }
+
+#[test]
+fn union_all_keeps_uniqueness_proofs_local() {
+    let branch = distinct(project(
+        vec![projection("key", property("n", "external"))],
+        scan("n", "Item"),
+    ));
+    let union = LogicalPlan::UnionAll {
+        left: Box::new(branch.clone()),
+        right: Box::new(branch),
+    };
+    let (plan, _) = run(distinct(union), &catalog(false, PropertyType::String), None);
+    let LogicalPlan::Distinct { input, .. } = plan else {
+        panic!("lost global distinct")
+    };
+    let LogicalPlan::UnionAll { left, right } = *input else {
+        panic!("expected union")
+    };
+    for child in [left, right] {
+        assert!(matches!(*child, LogicalPlan::Project { .. }));
+    }
+}

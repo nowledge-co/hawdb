@@ -289,6 +289,13 @@ void hawdb_boundary_profile_snapshot(struct BoundaryProfileSnapshot *out);
  * Rust configuration field it sets; an absent key keeps the embedded
  * default. Unknown keys and ill-typed values fail with `invalid_argument`.
  *
+ * - `"deployment_profile": "shared_host" | "mobile_embedded"` (default
+ *   `"shared_host"`). Selects the embedded resource profile defaults; explicit
+ *   sibling options override the profile defaults regardless of key order.
+ * - `"namespace_durability_anchor": string | null` (default null). Existing
+ *   ancestor directory where namespace durability synchronization stops. Use
+ *   the app sandbox directory (for example Android `noBackupFilesDir`) when
+ *   parent directories cannot be opened.
  * - `"read_only": bool` (default false). A read-only open uses strict
  *   recovery and never repairs a torn WAL tail.
  * - `"durability": "sync_on_every_write" | "sync_on_checkpoint"` (default
@@ -305,9 +312,19 @@ void hawdb_boundary_profile_snapshot(struct BoundaryProfileSnapshot *out);
  *   `max_read_result_rows`; 0 means no intermediate row ceiling.
  * - `"max_read_result_payload_bytes": integer > 0` (default 67108864).
  *   Host-wide read result payload budget; it can be tuned but not removed.
+ * - `"relational_index_mode": "materialized" | "shadow" | "demand_paged" | "authoritative"`
+ *   (default "materialized"). Writable authoritative recovery can upgrade
+ *   unindexed checkpoints. Read-only recovery can use resident indexes.
+ * - `"storage_residency_mode": "auto" | "materialized" | "out_of_core"` (default "auto").
  * - `"relational_monotonic_append_fast_path": bool` (default false). Opt-in
  *   metadata-only INSERT path for RowPage tables whose primary keys arrive
  *   in increasing order; other inserts fall back to the ordinary path.
+ * - `"release_mapped_pages_after_search": bool` (default false). Opt-in
+ *   advisory release (`MADV_DONTNEED` on Unix) of clean resident pages mapped
+ *   from immutable read-only vector artifacts after each vector search.
+ * - `"disk_capacity_policy": {"stop_percent", "warning_percent", "recovery_percent", "max_bytes"?} | null`
+ *   (default null). Opt-in volume free-space admission thresholds (`0 < stop <
+ *   warning < recovery <= 100` and optional nonzero `max_bytes` cap).
  *
  * A read that exceeds a budget fails (`read_budget_exceeded`, or
  * `resource_budget_exceeded` with a `resource_budget` object) rather than
@@ -513,6 +530,25 @@ bool hawdb_import(const char *src_path,
                   struct HawdbBuffer *err_out);
 
 /**
+ * Like [`hawdb_import`] with optional UTF-8 JSON options. Only
+ * `relational_index_mode` is accepted (same values as `hawdb_open`).
+ * Persistent modes build and verify index roots before publication.
+ * Select the serving mode again when opening the destination.
+ *
+ * # Safety
+ * Same as [`hawdb_import`]. `options_json` must be NULL or readable for
+ * `options_len` bytes.
+ */
+bool hawdb_import_with_options(const char *src_path,
+                               uintptr_t src_len,
+                               const char *dest_path,
+                               uintptr_t dest_len,
+                               const char *options_json,
+                               uintptr_t options_len,
+                               struct HawdbBuffer *report_out,
+                               struct HawdbBuffer *err_out);
+
+/**
  * Verify the logical dump at `path` (`path_len` UTF-8 bytes) without
  * writing anything: every file must match its manifest length, SHA-256 and
  * record count. On success returns true and `report_out` receives
@@ -549,6 +585,18 @@ bool hawdb_verify_dump(const char *path,
 bool hawdb_confirm_dump_publication(const char *dest_path,
                                     uintptr_t dest_len,
                                     struct HawdbBuffer *err_out);
+
+/**
+ * Publish the committed state of an open persistent database and fold the
+ * WAL into a new checkpoint generation. No-op returning `true` for an
+ * in-memory handle. Read-only handles fail with `read_only`; an open
+ * transaction fails with `transaction_open`.
+ *
+ * # Safety
+ * `db` must be a live [`super::hawdb_open`] handle; `err_out` must be NULL
+ * or writable [`HawdbBuffer`] storage.
+ */
+bool hawdb_checkpoint(struct HawdbDatabase *db, struct HawdbBuffer *err_out);
 
 /**
  * Write a consistent, self-verifying backup of an open database to
@@ -624,6 +672,74 @@ bool hawdb_restore(const char *src_path,
 bool hawdb_scrub(struct HawdbDatabase *db,
                  struct HawdbBuffer *report_out,
                  struct HawdbBuffer *err_out);
+
+/**
+ * Inspect the on-disk storage layout and reachable durable-manifest revision
+ * of the database directory at `path` using read-only file access only.
+ *
+ * Never creates directories, opens files for writing, acquires branch or
+ * catalog leases, replays WAL records or mutates any file on disk. Safe to
+ * call while another handle or process holds the writer lease on `path`.
+ *
+ * On success returns true and `report_out` receives a JSON object with
+ * `layout` (`"missing"`, `"legacy"`, or `"branch_project"`),
+ * `manifest_revision` (highest reachable integer revision or `null`),
+ * `compatibility` (`{"status": "current"}`,
+ * `{"status": "would_upgrade", "from": <n>, "to": <n>}`, or
+ * `{"status": "unsupported", "found": <n>, "supported": <n>}`), and
+ * `branches` (one entry per ready branch in a branch project, each with
+ * `id`, `name`, `is_main`, `manifest_revision`, and `compatibility`).
+ *
+ * On failure (for example NULL/empty path, or a torn, corrupt or missing
+ * reachable object) returns false and fills `err_out`, still writing nothing.
+ * When concurrent checkpoints or branch updates prevent a consistent
+ * observation within the bounded retry limit without taking leases, returns
+ * false with retryable error kind `"branch_busy"` rather than
+ * `"storage_integrity"`.
+ *
+ * # Safety
+ * `path` must be readable for `path_len` bytes or NULL; `report_out` and
+ * `err_out` must be NULL or writable [`HawdbBuffer`] storage.
+ */
+bool hawdb_probe_storage(const char *path,
+                         uintptr_t path_len,
+                         struct HawdbBuffer *report_out,
+                         struct HawdbBuffer *err_out);
+
+/**
+ * Pure read-only pre-upgrade inspection built on [`hawdb_probe_storage`] (#2008).
+ *
+ * Never creates directories, acquires leases, replays WAL, or mutates any file.
+ * When `backup_dir` is non-NULL (and `backup_dir_len > 0`), also discovers and
+ * validates the latest completed pre-upgrade backup under `backup_dir`.
+ *
+ * # Safety
+ * `path` and `backup_dir` must be readable for their respective lengths or
+ * NULL; `report_out` and `err_out` must be NULL or writable [`HawdbBuffer`]
+ * storage.
+ */
+bool hawdb_upgrade_status(const char *path,
+                          uintptr_t path_len,
+                          const char *backup_dir,
+                          uintptr_t backup_dir_len,
+                          struct HawdbBuffer *report_out,
+                          struct HawdbBuffer *err_out);
+
+/**
+ * Restore a verified pre-upgrade backup at `backup_path` into `dest_path` and
+ * run a read-only scrub integrity verification on the restored directory (#2008).
+ *
+ * # Safety
+ * `backup_path` and `dest_path` must be readable for their respective lengths
+ * or NULL; `report_out` and `err_out` must be NULL or writable [`HawdbBuffer`]
+ * storage.
+ */
+bool hawdb_restore_upgrade_backup(const char *backup_path,
+                                  uintptr_t backup_len,
+                                  const char *dest_path,
+                                  uintptr_t dest_len,
+                                  struct HawdbBuffer *report_out,
+                                  struct HawdbBuffer *err_out);
 
 /**
  * Return the additive experimental retained descriptor ABI version.

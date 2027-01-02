@@ -13,7 +13,7 @@
 // limitations under the License.
 
 use super::super::physical::{
-    hash_join_inputs, materialized_equi_join_selectivity, materialized_join_index_access,
+    hash_join_equi_keys, materialized_equi_join_selectivity, materialized_join_index_access,
     merge_join_inputs, RelationalEquiJoinKeys,
 };
 use super::*;
@@ -180,13 +180,19 @@ pub(super) fn prepare_join_implementations(
                 implementations.push(candidate);
                 Ok(())
             };
-            for (_, right) in &right_prepared.join_accesses {
-                if let Some((right, keys)) = hash_join_inputs(
-                    &predicate,
-                    right,
-                    &right_relation.table.name,
-                    &right_relation.qualifier,
-                ) {
+            if let Some(keys) = hash_join_equi_keys(
+                &predicate,
+                &right_relation.table.name,
+                &right_relation.qualifier,
+            ) {
+                for (_, right) in &right_prepared.base_accesses {
+                    // For LEFT OUTER JOIN, never push a WHERE-filtered base
+                    // access below the nullable right side; keep FullScan only.
+                    if operator.operator.kind == RelationalJoinOperatorKind::LeftOuter
+                        && !matches!(right.access, RelationalBaseAccess::FullScan)
+                    {
+                        continue;
+                    }
                     for (_, left) in &left_prepared.base_accesses {
                         add(
                             RelationalEquiJoinAlgorithm::Hash,
@@ -196,6 +202,8 @@ pub(super) fn prepare_join_implementations(
                         )?;
                     }
                 }
+            }
+            for (_, right) in &right_prepared.join_accesses {
                 if operator.operator.kind == RelationalJoinOperatorKind::Inner
                     && matches!(
                         read_modes.index,

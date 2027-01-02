@@ -23,6 +23,9 @@ use hawdb_core::Value;
 pub use hawdb_ddl::{SchemaObjectState, SchemaPropertyType, SchemaTableKind};
 use std::collections::BTreeMap;
 
+/// Bound compound planning work independently of the query byte limit.
+pub const MAX_UNION_BRANCHES: usize = 64;
+
 #[derive(Debug, Clone, PartialEq)]
 pub enum Statement {
     BeginTransaction,
@@ -37,10 +40,12 @@ pub enum Statement {
     CreateNodeLabel(String),
     CreateRelationshipType(String),
     CreateNodeTable(String),
+    CreateNodeTableWithSchema(CreateNodeTable),
     CreateRelationshipTable(String),
     CreateProperty(CreateProperty),
     AlterTableState(AlterTableState),
     AlterPropertyState(AlterPropertyState),
+    AlterPropertyDefault(AlterPropertyDefault),
     CreateIndex(CreateIndex),
     CreateCompositeIndex(CreateCompositeIndex),
     CreateRangeIndex(CreateIndex),
@@ -58,6 +63,7 @@ pub enum Statement {
     MergeRelationship(CreateRelationship),
     /// Ordered MATCH, WITH, RETURN and mutation clauses with their source spans.
     Pipeline(Box<QueryPipeline>),
+    UnionAll(Vec<QueryPipeline>),
     SetSystemVariable(SetSystemVariable),
     Rollback,
 }
@@ -93,6 +99,22 @@ pub struct CreateCompositeIndex {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NodeTableColumn {
+    pub name: String,
+    pub value_type: SchemaPropertyType,
+    pub nullable: bool,
+    pub default: Option<hawdb_core::PropertyDefault>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CreateNodeTable {
+    pub name: String,
+    pub if_not_exists: bool,
+    pub columns: Vec<NodeTableColumn>,
+    pub primary_key: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CreateProperty {
     pub table_kind: SchemaTableKind,
     pub table: String,
@@ -116,6 +138,14 @@ pub struct AlterPropertyState {
     pub table: String,
     pub property: String,
     pub state: SchemaObjectState,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AlterPropertyDefault {
+    pub table_kind: SchemaTableKind,
+    pub table: String,
+    pub property: String,
+    pub default: hawdb_core::PropertyDefault,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -540,11 +570,13 @@ pub enum ScalarExpressionKind {
     JsonString {
         expression: Box<ScalarExpression>,
         path: ValueExpression,
+        null_on_error: bool,
     },
     JsonValue {
         expression: Box<ScalarExpression>,
         path: ValueExpression,
         null_on_non_scalar: bool,
+        null_on_error: bool,
     },
     Left {
         expression: Box<ScalarExpression>,
@@ -627,6 +659,13 @@ pub enum ScalarExpressionKind {
         list: Box<ScalarExpression>,
         predicate: Option<Box<ScalarExpression>>,
         projection: Option<Box<ScalarExpression>>,
+    },
+    /// `all|any|none|single(variable IN list WHERE predicate)`.
+    ListQuantifier {
+        quantifier: hawdb_core::ListQuantifier,
+        variable: String,
+        list: Box<ScalarExpression>,
+        predicate: Box<ScalarExpression>,
     },
     /// `list[index]`; negative indexes count from the end.
     ListIndex {
@@ -719,6 +758,131 @@ pub enum ReturnExpressionKind {
         function: hawdb_core::ListFunction,
         arguments: Vec<ReturnExpression>,
     },
+    /// Scalar-shaped expressions that contain at least one nested aggregate.
+    /// Aggregate-free expressions continue to use [`ReturnExpressionKind::Value`].
+    Coalesce(Vec<ReturnExpression>),
+    Lower(Box<ReturnExpression>),
+    IsNull {
+        expression: Box<ReturnExpression>,
+        negated: bool,
+    },
+    Not(Box<ReturnExpression>),
+    Binary {
+        left: Box<ReturnExpression>,
+        op: ScalarBinaryOp,
+        right: Box<ReturnExpression>,
+    },
+    Case {
+        operand: Option<Box<ReturnExpression>>,
+        branches: Vec<(ReturnExpression, ReturnExpression)>,
+        otherwise: Option<Box<ReturnExpression>>,
+    },
+    Conversion {
+        function: hawdb_core::ConversionFunction,
+        argument: Box<ReturnExpression>,
+    },
+    StringFunction {
+        function: hawdb_core::StringFunction,
+        arguments: Vec<ReturnExpression>,
+    },
+    NumericFunction {
+        function: hawdb_core::NumericFunction,
+        argument: Box<ReturnExpression>,
+    },
+    List(Vec<ReturnExpression>),
+}
+
+impl ReturnExpressionKind {
+    /// Returns whether this expression contains an aggregate call anywhere
+    /// inside it (excluding arguments inside another aggregate call, which
+    /// callers check separately when validating nested aggregates).
+    pub fn contains_aggregate(&self) -> bool {
+        match self {
+            Self::Aggregate(_) => true,
+            Self::Arithmetic { first, rest } => {
+                first.kind.contains_aggregate()
+                    || rest
+                        .iter()
+                        .any(|(_, child)| child.kind.contains_aggregate())
+            }
+            Self::ListFunction { arguments, .. }
+            | Self::StringFunction { arguments, .. }
+            | Self::Coalesce(arguments)
+            | Self::List(arguments) => arguments
+                .iter()
+                .any(|child| child.kind.contains_aggregate()),
+            Self::Lower(child)
+            | Self::IsNull {
+                expression: child, ..
+            }
+            | Self::Not(child)
+            | Self::Conversion {
+                argument: child, ..
+            }
+            | Self::NumericFunction {
+                argument: child, ..
+            } => child.kind.contains_aggregate(),
+            Self::Binary { left, right, .. } => {
+                left.kind.contains_aggregate() || right.kind.contains_aggregate()
+            }
+            Self::Case {
+                operand,
+                branches,
+                otherwise,
+            } => {
+                operand
+                    .as_deref()
+                    .is_some_and(|child| child.kind.contains_aggregate())
+                    || branches.iter().any(|(condition, result)| {
+                        condition.kind.contains_aggregate() || result.kind.contains_aggregate()
+                    })
+                    || otherwise
+                        .as_deref()
+                        .is_some_and(|child| child.kind.contains_aggregate())
+            }
+            Self::Value(_) | Self::Path(_) => false,
+        }
+    }
+
+    /// Visits every immediate child return expression, stopping on `false`.
+    pub fn all_children(&self, mut visit: impl FnMut(&ReturnExpression) -> bool) -> bool {
+        match self {
+            Self::Arithmetic { first, rest } => {
+                visit(first) && rest.iter().all(|(_, child)| visit(child))
+            }
+            Self::ListFunction { arguments, .. }
+            | Self::StringFunction { arguments, .. }
+            | Self::Coalesce(arguments)
+            | Self::List(arguments) => arguments.iter().all(visit),
+            Self::Lower(child)
+            | Self::IsNull {
+                expression: child, ..
+            }
+            | Self::Not(child)
+            | Self::Conversion {
+                argument: child, ..
+            }
+            | Self::NumericFunction {
+                argument: child, ..
+            } => visit(child),
+            Self::Binary { left, right, .. } => visit(left) && visit(right),
+            Self::Case {
+                operand,
+                branches,
+                otherwise,
+            } => operand
+                .iter()
+                .map(Box::as_ref)
+                .chain(
+                    branches
+                        .iter()
+                        .flat_map(|(condition, result)| [condition, result]),
+                )
+                .chain(otherwise.iter().map(Box::as_ref))
+                .all(visit),
+            Self::Value(_) | Self::Aggregate(_) | Self::Path(_) => true,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -815,6 +979,8 @@ pub enum ScalarBinaryOp {
     Gt,
     Gte,
     Contains,
+    StartsWith,
+    EndsWith,
     ListContains,
     /// `element IN list` with openCypher three-valued semantics.
     In,
@@ -940,6 +1106,9 @@ impl ScalarExpressionKind {
                 .flatten()
                 .map(Box::as_ref)
                 .all(visit),
+            Self::ListQuantifier {
+                list, predicate, ..
+            } => visit(list) && visit(predicate),
             Self::ListIndex { list, index } => visit(list) && visit(index),
             Self::ListSlice { list, start, end } => [Some(list), start.as_ref(), end.as_ref()]
                 .into_iter()

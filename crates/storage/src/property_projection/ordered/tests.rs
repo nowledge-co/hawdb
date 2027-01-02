@@ -289,6 +289,49 @@ fn ordered_composite_warm_block_seek_reuses_full_validation_without_prefix_decod
 }
 
 #[test]
+fn elastic_ordered_view_transfers_only_view_bytes_out_of_query_workspace() {
+    use hawdb_qos::unstable::ElasticMemoryPool;
+    use std::num::NonZeroUsize;
+    let fixture = Fixture::with_block_bytes(1024 * 1024, 1024 * 1024);
+    let block = first_block(&fixture);
+    let (fixed, fixed_workspace) = fixture
+        .reader
+        .ordered_block_view(
+            &block,
+            fixture.properties.len(),
+            &mut PersistentPropertyProjectionReadReport::default(),
+            &mut Ok,
+        )
+        .unwrap();
+    let expected = fixed.to_vec();
+    drop(fixed);
+    let pool = ElasticMemoryPool::new(
+        NonZeroU64::new(8 * 1024 * 1024).unwrap(),
+        NonZeroU64::MIN,
+        NonZeroUsize::new(4).unwrap(),
+    )
+    .unwrap();
+    fixture
+        .reader
+        .ordered_cache
+        .attach_elastic(&pool, NonZeroU64::MIN, NonZeroU64::new(4096).unwrap())
+        .unwrap();
+    for warm in [false, true] {
+        let mut report = PersistentPropertyProjectionReadReport::default();
+        let (view, workspace) = fixture
+            .reader
+            .ordered_block_view(&block, fixture.properties.len(), &mut report, &mut Ok)
+            .unwrap();
+        assert_eq!(view.as_ref(), expected);
+        assert_eq!(workspace + view.len(), fixed_workspace);
+        assert_eq!(report.cache_hits, u64::from(warm));
+        assert!(pool.snapshot().granted_bytes >= view.len() as u64);
+    }
+    drop(fixture);
+    assert_eq!(pool.snapshot().granted_bytes, 0);
+}
+
+#[test]
 fn ordered_composite_verified_view_cache_refusal_remains_complete_and_healthy() {
     let fixture = Fixture::with_block_bytes(1024 * 1024, 1);
     let after = [Value::Int(100), Value::String("item-0400".into())];

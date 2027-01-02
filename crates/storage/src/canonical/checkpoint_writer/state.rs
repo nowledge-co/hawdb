@@ -60,10 +60,10 @@ impl State {
         let _wave = work.io_wave()?;
         let mut file = File::create(path)?;
         let mut artifact_digest = IntegrityHasher::new();
-        write_hashed(&mut file, &mut artifact_digest, ARTIFACT_HEADER)?;
+        write_hashed(&mut file, &mut artifact_digest, ARTIFACT_MAGIC)?;
         write_hashed(&mut file, &mut artifact_digest, &generation.0.to_le_bytes())?;
         drop(_wave);
-        let artifact_len = ARTIFACT_HEADER.len() as u64 + 8;
+        let artifact_len = ARTIFACT_MAGIC.len() as u64 + 8;
         let segment_id = 1u64;
         let node_segment_count = 0u64;
         let relationship_segment_count = 0u64;
@@ -259,8 +259,13 @@ impl State {
             self.payload.as_ref().expect("encoded record"),
             endpoints,
         )?;
-        self.payload = None;
-        self.record_plan = None;
+        let payload = self.payload.take();
+        if let Some(plan) = self.record_plan.as_mut() {
+            if let Some(Record::Checkpoint(bytes)) = payload {
+                plan.recycle_output(bytes);
+            }
+            plan.reset_for_next_record();
+        }
         self.record_id = None;
         self.record_phase = 0;
         Ok(())
@@ -408,6 +413,9 @@ impl State {
             .expect("completed canonical descriptor tree");
         descriptor_tree.bind_checkpoint_attempt(work);
         let artifact_integrity = self.artifact_digest.clone().finish();
+        if let Some(plan) = self.record_plan.as_mut() {
+            plan.release_reused_output();
+        }
         self.finished = true;
         Ok(PreparedCanonicalSegmentArtifact {
             work: work.clone(),

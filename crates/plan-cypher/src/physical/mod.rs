@@ -75,6 +75,20 @@ pub use hawdb_core::access::{
     CompositeOrderedSeek, CompositeRangeSeek, ExactPropertySeekBranch, NodeProjectionAccess,
 };
 
+/// Storage side effects are separate from execution/report classification.
+/// `ProjectGraph` is a procedure, but registering its definition appends WAL.
+pub fn requires_write_access(plan: &PhysicalPlan) -> bool {
+    let mut writes = false;
+    visit_plan(plan, &mut |node| {
+        writes |= matches!(node, PhysicalPlan::ProjectGraph { .. })
+            || matches!(
+                node.class(),
+                PhysicalPlanClass::Schema | PhysicalPlanClass::Mutation
+            );
+    });
+    writes
+}
+
 /// Compatibility plan exchanged by the public planner and executor facades.
 ///
 /// New storage-independent analysis should target the decomposed internal plan
@@ -89,6 +103,12 @@ pub enum PhysicalPlan {
     },
     CreateNodeTable {
         name: String,
+    },
+    CreateNodeTableWithSchema {
+        name: String,
+        if_not_exists: bool,
+        columns: Vec<hawdb_cypher::NodeTableColumn>,
+        primary_key: Option<String>,
     },
     CreateRelationshipTable {
         name: String,
@@ -111,6 +131,12 @@ pub enum PhysicalPlan {
         table: String,
         property: String,
         state: SchemaObjectState,
+    },
+    AlterPropertyDefault {
+        table_kind: SchemaTableKind,
+        table: String,
+        property: String,
+        default: hawdb_core::PropertyDefault,
     },
     CreateIndex {
         label: String,
@@ -191,6 +217,12 @@ pub enum PhysicalPlan {
         properties: BTreeMap<String, Value>,
     },
     UnwindExec {
+        rows: Vec<Value>,
+        variable: String,
+    },
+    /// The same list source and admission rules with a second output binding.
+    PositionedUnwindExec {
+        position: crate::ListPosition,
         rows: Vec<Value>,
         variable: String,
     },
@@ -426,6 +458,10 @@ pub enum PhysicalPlan {
     SourceSegmentScan {
         variable: String,
         predicate: Predicate,
+    },
+    UnionAllExec {
+        left: Box<PhysicalPlan>,
+        right: Box<PhysicalPlan>,
     },
     NodeCartesianProductExec {
         left: Box<PhysicalPlan>,

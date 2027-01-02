@@ -409,22 +409,10 @@ fn probe_and_readiness_report_ambiguous_and_unmaintained_projections_as_semantic
             "{error:?}"
         );
     };
-    handle.write_store().unwrap().search_projection =
-        Some(SearchProjection::from_index(SearchIndex::in_memory()));
-    for error in [
-        handle.search_projection_change_batch_probe(8).unwrap_err(),
-        handle
-            .search_projection_changefeed_readiness(false, Some(8))
-            .unwrap_err(),
-    ] {
-        semantic(error, "search projection ownership is ambiguous");
-    }
     {
         let mut store = handle.write_store().unwrap();
-        store.search_projection = None;
         store
-            .out_of_core_search_projection
-            .as_mut()
+            .out_of_core_search_projection_mut()
             .unwrap()
             .maintenance = None;
     }

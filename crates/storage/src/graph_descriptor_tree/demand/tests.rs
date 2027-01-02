@@ -371,6 +371,39 @@ fn verified_warm_pages_still_enforce_codec_limits_and_source_binding() {
 }
 
 #[test]
+fn elastic_descriptor_views_retain_uncached_bytes_and_retry_after_refusal() {
+    use hawdb_qos::unstable::ElasticMemoryPool;
+    use std::num::NonZeroUsize;
+    let directory = TestDirectory::new("elastic-view");
+    build(directory.path());
+    let pool = ElasticMemoryPool::new(
+        NonZeroU64::new(256 * 1024).unwrap(),
+        NonZeroU64::MIN,
+        NonZeroUsize::new(4).unwrap(),
+    )
+    .unwrap();
+    // Every page is larger than this cache, but scratch may use domain space.
+    let cache = SegmentCache::new_elastic(&pool, NonZeroU64::MIN, NonZeroU64::MIN, NonZeroU64::MIN)
+        .unwrap();
+    let root_reader =
+        GraphDescriptorTreeRootReader::open(paths(directory.path()), config()).unwrap();
+    let reader =
+        GraphDescriptorTreeDemandReader::open(root_reader, config(), cache.clone(), StoreId(17))
+            .unwrap();
+    pool.set_growth_paused(true);
+    assert!(scan_group(&reader, 7, limits()).is_err());
+    assert!(!reader.is_poisoned());
+    pool.set_growth_paused(false);
+    let (values, report) = scan_group(&reader, 7, limits()).unwrap();
+    assert_eq!(values, (0..100).collect::<Vec<_>>());
+    assert_eq!(report.cache_admission_rejections, report.pages_visited);
+    assert_eq!(cache.snapshot().resident_bytes, 0);
+    assert!(pool.snapshot().granted_bytes <= 256 * 1024);
+    drop((reader, cache));
+    assert_eq!(pool.snapshot().granted_bytes, 0);
+}
+
+#[test]
 fn indexed_view_rejection_preserves_uncached_reads_and_full_verification() {
     let directory = TestDirectory::new("view-rejection");
     build(directory.path());
@@ -560,4 +593,146 @@ fn nested_resource_and_cancellation_refusals_preserve_the_demand_reader() {
         std::io::Error::from(std::io::ErrorKind::UnexpectedEof),
     )));
     assert!(reader.is_poisoned());
+}
+
+#[test]
+fn warm_demand_scans_are_zero_alloc_and_promote_past_inline_visited_cap() {
+    let dir = TestDirectory::new("zero-alloc-deep");
+    build(dir.path());
+    let reader = open_reader(dir.path(), 4 * 1024 * 1024);
+    let lim = limits();
+    let mut pt = Vec::with_capacity(16);
+    pt.extend_from_slice(&5u64.to_be_bytes());
+    pt.extend_from_slice(&42u64.to_be_bytes());
+    // Warm cache for deep point lookup (height 6, 7 pages <= inline cap 8).
+    let mut hits = 0usize;
+    let _ = reader
+        .scan_prefix(&pt, lim, |_, _| {
+            hits += 1;
+            Ok(GraphDescriptorTreeScanControl::Continue)
+        })
+        .unwrap();
+    assert_eq!(hits, 1);
+
+    let obs = crate::test_allocator::AllocationObservation::start_all();
+    for _ in 0..50 {
+        let mut inner_hits = 0usize;
+        let _ = reader
+            .scan_prefix(&pt, lim, |_, value| {
+                assert_eq!(value, 42u64.to_le_bytes());
+                inner_hits += 1;
+                Ok(GraphDescriptorTreeScanControl::Continue)
+            })
+            .unwrap();
+        assert_eq!(inner_hits, 1);
+    }
+    let stats = obs.finish_stats();
+    assert_eq!(
+        (stats.allocations, stats.allocated_bytes),
+        (0, 0),
+        "warm deep point scan must perform zero heap allocations, got {stats:?}"
+    );
+
+    // Group scan visiting > INLINE_VISITED_PAGES promotes cleanly and preserves results.
+    let (group_rows, _) = scan_group(&reader, 5, lim).unwrap();
+    assert_eq!(group_rows.len(), 100);
+    for (expected_item, &value) in group_rows.iter().enumerate() {
+        assert_eq!(value, expected_item as u64);
+    }
+
+    // Inline -> Sparse promotion preserves exact duplicate detection across the boundary.
+    let mut visited = VisitedPages::inline();
+    let mk_ref = |page_id: u64| GraphDescriptorPageRef {
+        artifact_id: 1,
+        physical_generation: 1,
+        page_id: crate::graph_descriptor_page::GraphDescriptorPageId::new(
+            NonZeroU64::new(page_id).unwrap(),
+        ),
+        offset: 0,
+        length: NonZeroU64::new(128).unwrap(),
+        content_crc32c: hawdb_integrity::Crc32c::new(0),
+        content_sha256: hawdb_integrity::Sha256Digest::from_bytes([0u8; 32]),
+        lower_bound: vec![0],
+        upper_bound: vec![1],
+    };
+    for id in 1..=INLINE_VISITED_PAGES as u64 {
+        let r = mk_ref(id);
+        assert!(visited.insert(&r.as_view()).unwrap());
+        assert!(!visited.insert(&r.as_view()).unwrap());
+    }
+    assert!(matches!(visited, VisitedPages::Inline { .. }));
+    let ninth = mk_ref(INLINE_VISITED_PAGES as u64 + 1);
+    assert!(visited.insert(&ninth.as_view()).unwrap());
+    assert!(matches!(visited, VisitedPages::Sparse(_)));
+    assert!(!visited.insert(&mk_ref(1).as_view()).unwrap());
+    assert!(!visited.insert(&ninth.as_view()).unwrap());
+
+    // Realistic wide tree (2,000 nodes x 10 edges, max_entries=64): zero alloc when warm.
+    let dir2 = TestDirectory::new("zero-alloc-wide");
+    let cfg2 = GraphDescriptorTreeBuildConfig {
+        page_limits: GraphDescriptorPageLimits {
+            max_page_bytes: NonZeroUsize::new(16 * 1024).unwrap(),
+            max_entries: NonZeroUsize::new(64).unwrap(),
+            max_key_bytes: NonZeroUsize::new(64).unwrap(),
+            max_value_bytes: NonZeroUsize::new(128).unwrap(),
+        },
+        max_root_bytes: NonZeroUsize::new(8_192).unwrap(),
+        max_page_count: NonZeroU64::new(16_384).unwrap(),
+        max_page_artifact_bytes: NonZeroU64::new(64 * 1024 * 1024).unwrap(),
+        max_intermediate_bytes: NonZeroU64::new(64 * 1024 * 1024).unwrap(),
+    };
+    let mut b2 = GraphDescriptorTreeBuilder::create(
+        paths(dir2.path()),
+        GraphDescriptorKind::CanonicalAdjacency,
+        7,
+        19,
+        0x534b_4744_4144_4a31,
+        cfg2,
+    )
+    .unwrap();
+    for node in 0u64..200 {
+        for edge in 0u64..10 {
+            let mut key = Vec::with_capacity(16);
+            key.extend_from_slice(&node.to_be_bytes());
+            key.extend_from_slice(&edge.to_be_bytes());
+            b2.push(key, edge.to_le_bytes().to_vec()).unwrap();
+        }
+    }
+    b2.finish().unwrap().publish().unwrap();
+    let r2 = GraphDescriptorTreeDemandReader::open(
+        GraphDescriptorTreeRootReader::open(paths(dir2.path()), cfg2).unwrap(),
+        cfg2,
+        Arc::new(SegmentCache::new(16 * 1024 * 1024)),
+        StoreId(17),
+    )
+    .unwrap();
+    for node in 0u64..200 {
+        let p = node.to_be_bytes();
+        let mut inner_hits = 0usize;
+        let _ = r2
+            .scan_prefix(&p, lim, |_, _| {
+                inner_hits += 1;
+                Ok(GraphDescriptorTreeScanControl::Continue)
+            })
+            .unwrap();
+        assert_eq!(inner_hits, 10);
+    }
+    let obs = crate::test_allocator::AllocationObservation::start_all();
+    for node in 0u64..200 {
+        let p = node.to_be_bytes();
+        let mut inner_hits = 0usize;
+        let _ = r2
+            .scan_prefix(&p, lim, |_, _| {
+                inner_hits += 1;
+                Ok(GraphDescriptorTreeScanControl::Continue)
+            })
+            .unwrap();
+        assert_eq!(inner_hits, 10);
+    }
+    let stats = obs.finish_stats();
+    assert_eq!(
+        (stats.allocations, stats.allocated_bytes),
+        (0, 0),
+        "warm wide adjacency scan must perform zero heap allocations, got {stats:?}"
+    );
 }

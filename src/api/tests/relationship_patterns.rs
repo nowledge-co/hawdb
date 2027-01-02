@@ -302,12 +302,15 @@ fn relationship_variable_rejects_bounded_multi_hop_return() {
     db.query("CREATE (:Memory {id: 1})-[:LINKS {weight: 1}]->(:Entity {id: 10})")
         .unwrap();
 
+    // `r` on a bounded variable-length pattern binds a list of relationships,
+    // so direct property access `r.weight` fails with a semantic error.
     let error = db
         .query("MATCH (m:Memory)-[r:LINKS*1..2]->(e:Entity) RETURN r.weight AS weight")
         .unwrap_err();
-    assert!(error
-        .to_string()
-        .contains("relationship variables are supported only for one-hop patterns"));
+    assert!(
+        matches!(error, crate::error::HawDBError::Semantic(_)),
+        "expected semantic error for property access on relationship list, got: {error}"
+    );
 }
 
 #[test]
@@ -344,20 +347,27 @@ fn pipeline_bounded_match_validation_is_independent_of_graph_contents() {
             )
             .unwrap();
         }
-        for pattern in [
-            "(a:Node)-[r:LINK*1..2]->(b:Node)",
-            "(a:Node)-[:LINK*1..2 {weight: 10}]->(b:Node)",
-            "(a:Node)-[*1..2]->(b:Node)",
-            "(a:Node)-[r:ABSENT*0..1]->(b:Node)",
-            "(a:Node)-[:ABSENT*0..1 {weight: 10}]->(b:Node)",
-            "(a:Node)-[*0..1]->(b:Node)",
-        ] {
+        for pattern in ["(a:Node)-[*1..2]->(b:Node)", "(a:Node)-[*0..1]->(b:Node)"] {
             let query = format!("MATCH {pattern} WITH a, b WITH a, b RETURN b.id AS id");
             let error = db.query(&query).unwrap_err();
             assert!(
                 matches!(error, crate::error::HawDBError::Semantic(ref message)
                 if message.contains("supported only for one-hop patterns")),
                 "populated={populated}: {query}: {error}"
+            );
+        }
+        // Typed bounded patterns with relationship variables or property maps
+        // are now supported in pipelines across both empty and populated graphs.
+        for pattern in [
+            "(a:Node)-[r:LINK*1..2]->(b:Node)",
+            "(a:Node)-[:LINK*1..2 {weight: 10}]->(b:Node)",
+            "(a:Node)-[r:ABSENT*0..1]->(b:Node)",
+            "(a:Node)-[:ABSENT*0..1 {weight: 10}]->(b:Node)",
+        ] {
+            let query = format!("MATCH {pattern} WITH a, b WITH a, b RETURN b.id AS id");
+            assert!(
+                db.query(&query).is_ok(),
+                "populated={populated}: expected supported pattern {query}"
             );
         }
         let output = db.query("MATCH (a:Node {id: 1})-[:LINK*1..2]->(b:Node) WITH b WITH b RETURN b.id AS id ORDER BY id").unwrap();

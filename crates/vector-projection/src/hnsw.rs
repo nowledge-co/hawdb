@@ -181,6 +181,7 @@ impl HnswIndex {
             entry_point: None,
             config,
         };
+        let mut scratch = HnswSearchScratch::for_build(entries.len(), config.ef_construction);
         let mut seen_ids = HashSet::with_capacity(entries.len());
         let mut rng = SplitMix64::new(config.seed);
         for (id, vector) in entries {
@@ -190,7 +191,7 @@ impl HnswIndex {
             if !seen_ids.insert(*id) {
                 return Err(ProjectionError::DuplicateId(*id));
             }
-            index.insert(*id, vector, &mut rng, task_context)?;
+            index.insert(*id, vector, &mut rng, &mut scratch, task_context)?;
         }
         Ok(index)
     }
@@ -226,6 +227,7 @@ impl HnswIndex {
         id: u64,
         vector: &[f32],
         rng: &mut SplitMix64,
+        scratch: &mut HnswSearchScratch,
         task_context: Option<&RuntimeTaskContext>,
     ) -> Result<()> {
         if vector.len() != self.dimension {
@@ -258,35 +260,55 @@ impl HnswIndex {
 
         let mut ep = entry_point;
         for level in ((node_level + 1)..=top_level).rev() {
-            let found = self.search_layer(vector, norm, &[ep], 1, level, None, task_context)?;
-            if let Some(&(_, nearest)) = found.first() {
+            self.search_layer_into(vector, norm, &[ep], 1, level, None, scratch, task_context)?;
+            if let Some(&(_, nearest)) = scratch.results.first() {
                 ep = nearest;
             }
         }
 
-        let mut entry_points = vec![ep];
+        scratch.entry_points.clear();
+        scratch.entry_points.push(ep);
         for level in (0..=node_level.min(top_level)).rev() {
-            let candidates = self.search_layer(
+            let entry_points = std::mem::take(&mut scratch.entry_points);
+            let search_res = self.search_layer_into(
                 vector,
                 norm,
                 &entry_points,
                 self.config.ef_construction,
                 level,
                 None,
+                scratch,
                 task_context,
-            )?;
+            );
+            scratch.entry_points = entry_points;
+            search_res?;
             let m_at_level = if level == 0 {
                 self.config.m_max0
             } else {
                 self.config.m
             };
-            let selected = select_nearest(&candidates, m_at_level);
-            self.nodes[ordinal as usize].neighbors[level] = selected.clone();
-            for &neighbor in &selected {
-                self.connect(neighbor, ordinal, level);
-                self.prune_if_needed(neighbor, level, m_at_level);
+            let select_len = scratch.results.len().min(m_at_level);
+            {
+                let dst = &mut self.nodes[ordinal as usize].neighbors[level];
+                dst.clear();
+                dst.reserve_exact(select_len);
+                dst.extend(
+                    scratch
+                        .results
+                        .iter()
+                        .take(select_len)
+                        .map(|&(_, neighbor)| neighbor),
+                );
             }
-            entry_points = candidates.into_iter().map(|(_, ordinal)| ordinal).collect();
+            for idx in 0..select_len {
+                let neighbor = self.nodes[ordinal as usize].neighbors[level][idx];
+                self.connect(neighbor, ordinal, level);
+                self.prune_if_needed(neighbor, level, m_at_level, &mut scratch.prune_scored);
+            }
+            scratch.entry_points.clear();
+            scratch
+                .entry_points
+                .extend(scratch.results.iter().map(|&(_, candidate)| candidate));
         }
 
         if node_level > top_level {
@@ -299,39 +321,55 @@ impl HnswIndex {
         self.nodes[owner as usize].neighbors[level].push(neighbor);
     }
 
-    fn prune_if_needed(&mut self, owner: u32, level: usize, m_at_level: usize) {
+    fn prune_if_needed(
+        &mut self,
+        owner: u32,
+        level: usize,
+        m_at_level: usize,
+        prune_scored: &mut Vec<(f32, u32)>,
+    ) {
         if self.nodes[owner as usize].neighbors[level].len() <= m_at_level {
             return;
         }
-        let (vector, norm) = {
-            let node = &self.nodes[owner as usize];
-            (node.vector.clone(), node.norm)
-        };
-        let scored: Vec<(f32, u32)> = self.nodes[owner as usize].neighbors[level]
-            .iter()
-            .map(|&candidate| (self.similarity(candidate, &vector, norm), candidate))
-            .collect();
-        self.nodes[owner as usize].neighbors[level] = select_nearest(&scored, m_at_level);
+        prune_scored.clear();
+        {
+            let owner_node = &self.nodes[owner as usize];
+            let owner_vector = owner_node.vector.as_slice();
+            let owner_norm = owner_node.norm;
+            let owner_neighbors = &owner_node.neighbors[level];
+            prune_scored.reserve(owner_neighbors.len());
+            for &candidate in owner_neighbors {
+                let candidate_node = &self.nodes[candidate as usize];
+                let score = cosine_similarity(
+                    owner_vector,
+                    owner_norm,
+                    candidate_node.vector.as_slice(),
+                    candidate_node.norm,
+                );
+                prune_scored.push((score, candidate));
+            }
+        }
+        prune_scored.sort_by(|left, right| right.0.total_cmp(&left.0));
+        let dst = &mut self.nodes[owner as usize].neighbors[level];
+        dst.clear();
+        dst.extend(
+            prune_scored
+                .iter()
+                .take(m_at_level)
+                .map(|&(_, ordinal)| ordinal),
+        );
     }
 
     fn similarity(&self, ordinal: u32, query: &[f32], query_norm: f32) -> f32 {
         let node = &self.nodes[ordinal as usize];
-        if query_norm <= f32::EPSILON || node.norm <= f32::EPSILON {
-            return 0.0;
-        }
-        let dot: f32 = query
-            .iter()
-            .zip(node.vector.iter())
-            .map(|(left, right)| left * right)
-            .sum();
-        dot / (query_norm * node.norm)
+        cosine_similarity(query, query_norm, node.vector.as_slice(), node.norm)
     }
 
-    /// Bounded beam search over one layer, returning up to `ef` best
-    /// (similarity, ordinal) pairs reachable from `entry_points`, sorted
-    /// by descending similarity. `excluded`, when set, is skipped
-    /// entirely (used to keep the node being inserted out of its own
-    /// candidate list, which cannot otherwise happen since it is not
+    /// Bounded beam search over one layer, storing up to `ef` best
+    /// `(similarity, ordinal)` pairs reachable from `entry_points` in
+    /// `scratch.results`, sorted by descending similarity. `excluded`, when
+    /// set, is skipped entirely (used to keep the node being inserted out of
+    /// its own candidate list, which cannot otherwise happen since it is not
     /// connected to anything yet).
     ///
     /// Checkpoints once per call rather than once per node visited: `ef`
@@ -340,7 +378,7 @@ impl HnswIndex {
     /// a host governor a bounded cancellation window without adding an
     /// atomic load to this function's hot inner loop.
     #[allow(clippy::too_many_arguments)]
-    fn search_layer(
+    fn search_layer_into(
         &self,
         query: &[f32],
         query_norm: f32,
@@ -348,29 +386,34 @@ impl HnswIndex {
         ef: usize,
         level: usize,
         excluded: Option<u32>,
+        scratch: &mut HnswSearchScratch,
         task_context: Option<&RuntimeTaskContext>,
-    ) -> Result<Vec<(f32, u32)>> {
+    ) -> Result<()> {
         if let Some(context) = task_context {
             context.checkpoint()?;
         }
-        let mut visited: HashSet<u32> = entry_points.iter().copied().collect();
-        if let Some(excluded) = excluded {
-            visited.insert(excluded);
+        scratch.visited.reset();
+        for &entry in entry_points {
+            scratch.visited.insert(entry);
         }
-        let mut to_explore: BinaryHeap<ScoredOrdinal> = BinaryHeap::new();
-        let mut found: BinaryHeap<std::cmp::Reverse<ScoredOrdinal>> = BinaryHeap::new();
+        if let Some(excluded) = excluded {
+            scratch.visited.insert(excluded);
+        }
+        scratch.to_explore.clear();
+        scratch.found.clear();
         for &entry in entry_points {
             if Some(entry) == excluded || entry as usize >= self.nodes.len() {
                 continue;
             }
             let similarity = self.similarity(entry, query, query_norm);
             let scored = ScoredOrdinal(similarity, entry);
-            to_explore.push(scored);
-            found.push(std::cmp::Reverse(scored));
+            scratch.to_explore.push(scored);
+            scratch.found.push(std::cmp::Reverse(scored));
         }
-        while let Some(ScoredOrdinal(best_similarity, best)) = to_explore.pop() {
-            if found.len() >= ef {
-                let std::cmp::Reverse(ScoredOrdinal(worst_found, _)) = *found
+        while let Some(ScoredOrdinal(best_similarity, best)) = scratch.to_explore.pop() {
+            if scratch.found.len() >= ef {
+                let std::cmp::Reverse(ScoredOrdinal(worst_found, _)) = *scratch
+                    .found
                     .peek()
                     .expect("found is non-empty once ef nodes are admitted");
                 if best_similarity < worst_found {
@@ -381,29 +424,35 @@ impl HnswIndex {
                 continue;
             };
             for &neighbor in layer_neighbors {
-                if !visited.insert(neighbor) {
+                if !scratch.visited.insert(neighbor) {
                     continue;
                 }
                 let similarity = self.similarity(neighbor, query, query_norm);
-                let worst_found = found
+                let worst_found = scratch
+                    .found
                     .peek()
                     .map(|std::cmp::Reverse(ScoredOrdinal(score, _))| *score);
-                if found.len() < ef || worst_found.is_none_or(|worst| similarity > worst) {
+                if scratch.found.len() < ef || worst_found.is_none_or(|worst| similarity > worst) {
                     let scored = ScoredOrdinal(similarity, neighbor);
-                    to_explore.push(scored);
-                    found.push(std::cmp::Reverse(scored));
-                    if found.len() > ef {
-                        found.pop();
+                    scratch.to_explore.push(scored);
+                    scratch.found.push(std::cmp::Reverse(scored));
+                    if scratch.found.len() > ef {
+                        scratch.found.pop();
                     }
                 }
             }
         }
-        let mut result: Vec<(f32, u32)> = found
-            .into_iter()
-            .map(|std::cmp::Reverse(ScoredOrdinal(score, ordinal))| (score, ordinal))
-            .collect();
-        result.sort_by(|left, right| right.0.total_cmp(&left.0));
-        Ok(result)
+        scratch.results.clear();
+        scratch.results.extend(
+            scratch
+                .found
+                .drain()
+                .map(|std::cmp::Reverse(ScoredOrdinal(score, ordinal))| (score, ordinal)),
+        );
+        scratch
+            .results
+            .sort_by(|left, right| right.0.total_cmp(&left.0));
+        Ok(())
     }
 
     /// Approximate top-`top_k` search. `ef_search` bounds the layer-0
@@ -439,20 +488,39 @@ impl HnswIndex {
         }
         let query_norm = l2_norm(query);
         let top_level = self.nodes[entry_point as usize].neighbors.len() - 1;
+        let ef = ef_search.max(top_k);
+        let mut scratch = HnswSearchScratch::for_search(ef, self.nodes.len());
         let mut ep = entry_point;
         for level in (1..=top_level).rev() {
-            let found =
-                self.search_layer(query, query_norm, &[ep], 1, level, None, task_context)?;
-            if let Some(&(_, nearest)) = found.first() {
+            self.search_layer_into(
+                query,
+                query_norm,
+                &[ep],
+                1,
+                level,
+                None,
+                &mut scratch,
+                task_context,
+            )?;
+            if let Some(&(_, nearest)) = scratch.results.first() {
                 ep = nearest;
             }
         }
-        let ef = ef_search.max(top_k);
-        let mut found = self.search_layer(query, query_norm, &[ep], ef, 0, None, task_context)?;
-        found.truncate(top_k);
-        Ok(found
-            .into_iter()
-            .map(|(score, ordinal)| ProjectionHit {
+        self.search_layer_into(
+            query,
+            query_norm,
+            &[ep],
+            ef,
+            0,
+            None,
+            &mut scratch,
+            task_context,
+        )?;
+        Ok(scratch
+            .results
+            .iter()
+            .take(top_k)
+            .map(|&(score, ordinal)| ProjectionHit {
                 id: self.nodes[ordinal as usize].id,
                 score: f64::from(score),
             })
@@ -460,11 +528,177 @@ impl HnswIndex {
     }
 }
 
-fn select_nearest(candidates: &[(f32, u32)], m: usize) -> Vec<u32> {
-    let mut sorted = candidates.to_vec();
-    sorted.sort_by(|left, right| right.0.total_cmp(&left.0));
-    sorted.truncate(m);
-    sorted.into_iter().map(|(_, ordinal)| ordinal).collect()
+enum VisitedSet {
+    Dense {
+        marks: Vec<u32>,
+        stamp: u32,
+    },
+    Sparse {
+        /// Open-addressed `u32` table storing `ordinal + 1` with `0` as empty
+        /// sentinel (`4 B/slot`, strictly `O(visited)` memory regardless of `N`).
+        table: Vec<u32>,
+        len: usize,
+        has_max: bool,
+    },
+}
+
+impl VisitedSet {
+    fn dense(node_count: usize) -> Self {
+        Self::Dense {
+            marks: vec![0u32; node_count],
+            stamp: 1,
+        }
+    }
+
+    fn sparse(expected_visited: usize) -> Self {
+        let cap = expected_visited
+            .max(32)
+            .checked_next_power_of_two()
+            .unwrap_or(1 << 20);
+        Self::Sparse {
+            table: vec![0u32; cap],
+            len: 0,
+            has_max: false,
+        }
+    }
+
+    #[inline]
+    fn sparse_index(ordinal: u32, mask: usize) -> usize {
+        ((ordinal.wrapping_mul(0x9e37_79b9)) ^ (ordinal >> 16)) as usize & mask
+    }
+
+    fn reset(&mut self) {
+        match self {
+            Self::Dense { marks, stamp } => {
+                if *stamp == u32::MAX {
+                    marks.fill(0);
+                    *stamp = 1;
+                } else {
+                    *stamp += 1;
+                }
+            }
+            Self::Sparse {
+                table,
+                len,
+                has_max,
+            } => {
+                if *len > 0 {
+                    table.fill(0);
+                    *len = 0;
+                }
+                *has_max = false;
+            }
+        }
+    }
+
+    fn insert(&mut self, ordinal: u32) -> bool {
+        match self {
+            Self::Dense { marks, stamp } => {
+                let slot = &mut marks[ordinal as usize];
+                if *slot == *stamp {
+                    return false;
+                }
+                *slot = *stamp;
+                true
+            }
+            Self::Sparse {
+                table,
+                len,
+                has_max,
+            } => {
+                if ordinal == u32::MAX {
+                    if *has_max {
+                        return false;
+                    }
+                    *has_max = true;
+                    return true;
+                }
+                let cap = table.len();
+                // Grow at 7/8 load (matches hashbrown) using shift-subtract to avoid overflow.
+                if *len >= cap - (cap >> 3) {
+                    let new_cap = cap
+                        .checked_mul(2)
+                        .expect("HNSW visited table capacity overflow");
+                    let mut new_table = vec![0u32; new_cap];
+                    let new_mask = new_cap - 1;
+                    for &encoded in table.iter() {
+                        if encoded != 0 {
+                            let key = encoded - 1;
+                            let mut idx = Self::sparse_index(key, new_mask);
+                            while new_table[idx] != 0 {
+                                idx = (idx + 1) & new_mask;
+                            }
+                            new_table[idx] = encoded;
+                        }
+                    }
+                    *table = new_table;
+                }
+                let encoded = ordinal + 1;
+                let mask = table.len() - 1;
+                let mut idx = Self::sparse_index(ordinal, mask);
+                loop {
+                    let slot = table[idx];
+                    if slot == 0 {
+                        table[idx] = encoded;
+                        *len += 1;
+                        return true;
+                    }
+                    if slot == encoded {
+                        return false;
+                    }
+                    idx = (idx + 1) & mask;
+                }
+            }
+        }
+    }
+}
+
+struct HnswSearchScratch {
+    visited: VisitedSet,
+    to_explore: BinaryHeap<ScoredOrdinal>,
+    found: BinaryHeap<std::cmp::Reverse<ScoredOrdinal>>,
+    results: Vec<(f32, u32)>,
+    entry_points: Vec<u32>,
+    prune_scored: Vec<(f32, u32)>,
+}
+
+impl HnswSearchScratch {
+    fn for_build(node_count: usize, ef_construction: usize) -> Self {
+        let bounded_ef = ef_construction.min(node_count);
+        let cap = bounded_ef.saturating_add(1);
+        Self {
+            visited: VisitedSet::dense(node_count),
+            to_explore: BinaryHeap::with_capacity(cap),
+            found: BinaryHeap::with_capacity(cap),
+            results: Vec::with_capacity(bounded_ef),
+            entry_points: Vec::with_capacity(bounded_ef),
+            prune_scored: Vec::new(),
+        }
+    }
+
+    fn for_search(ef: usize, node_count: usize) -> Self {
+        let bounded_ef = ef.min(node_count);
+        let cap = bounded_ef.saturating_add(1);
+        let max_needed = node_count.saturating_add(node_count >> 3).saturating_add(1);
+        let expected_visited = bounded_ef.saturating_mul(16).min(max_needed);
+        Self {
+            visited: VisitedSet::sparse(expected_visited),
+            to_explore: BinaryHeap::with_capacity(cap),
+            found: BinaryHeap::with_capacity(cap),
+            results: Vec::with_capacity(bounded_ef),
+            entry_points: Vec::new(),
+            prune_scored: Vec::new(),
+        }
+    }
+}
+
+#[inline]
+fn cosine_similarity(left: &[f32], left_norm: f32, right: &[f32], right_norm: f32) -> f32 {
+    if left_norm <= f32::EPSILON || right_norm <= f32::EPSILON {
+        return 0.0;
+    }
+    let dot: f32 = left.iter().zip(right.iter()).map(|(a, b)| a * b).sum();
+    dot / (left_norm * right_norm)
 }
 
 fn l2_norm(vector: &[f32]) -> f32 {
@@ -717,6 +951,73 @@ mod tests {
             recall >= 0.9,
             "expected recall@{top_k} >= 0.9 over {query_count} queries, got {recall}"
         );
+    }
+
+    #[test]
+    fn visited_set_handles_stamp_wraparound_growth_and_extreme_ordinals() {
+        let mut dense = VisitedSet::dense(8);
+        assert!(dense.insert(0));
+        assert!(!dense.insert(0));
+        assert!(dense.insert(7));
+        if let VisitedSet::Dense { stamp, .. } = &mut dense {
+            *stamp = u32::MAX;
+        }
+        dense.reset();
+        assert!(dense.insert(0));
+        assert!(!dense.insert(0));
+        assert!(dense.insert(7));
+
+        let mut sparse = VisitedSet::sparse(1);
+        for ordinal in [0u32, 1, 2, 100, u32::MAX - 1, u32::MAX] {
+            assert!(sparse.insert(ordinal), "first insert of {ordinal}");
+            assert!(!sparse.insert(ordinal), "duplicate insert of {ordinal}");
+        }
+        // Trigger growth and verify active keys survive rehash.
+        for ordinal in 10..200u32 {
+            if ordinal != 100 {
+                assert!(sparse.insert(ordinal));
+            }
+        }
+        for ordinal in [0u32, 100, u32::MAX, 199] {
+            assert!(!sparse.insert(ordinal), "lost {ordinal} after rehash");
+        }
+        sparse.reset();
+        assert!(sparse.insert(0));
+        assert!(sparse.insert(u32::MAX));
+        assert!(!sparse.insert(u32::MAX));
+    }
+
+    #[test]
+    fn build_and_search_preserve_exact_results_and_neighbor_bounds() {
+        let dimension = 16;
+        let count = 200u64;
+        let entries: Vec<(u64, Vec<f32>)> = (0..count)
+            .map(|id| (id, mixed_vector(id, dimension)))
+            .collect();
+        let config = HnswBuildConfig::new();
+        let index = HnswIndex::build(&entries, dimension, config, None).unwrap();
+        for node in &index.nodes {
+            for (level, neighbors) in node.neighbors.iter().enumerate() {
+                let limit = if level == 0 { config.m_max0 } else { config.m };
+                assert!(
+                    neighbors.len() <= limit,
+                    "node {} level {level} exceeded limit {limit}: {}",
+                    node.id,
+                    neighbors.len()
+                );
+            }
+        }
+        let query = mixed_vector(999, dimension);
+        let hits_a = index.search(&query, 10, 64, None).unwrap();
+        let hits_b = index.search(&query, 10, 64, None).unwrap();
+        assert_eq!(hits_a.len(), hits_b.len());
+        for (a, b) in hits_a.iter().zip(&hits_b) {
+            assert_eq!(a.id, b.id);
+            assert_eq!(a.score.to_bits(), b.score.to_bits());
+        }
+        // Huge caller-supplied top_k / ef_search must clamp scratch capacity to node_count.
+        let huge_ef = index.search(&query, usize::MAX, usize::MAX, None).unwrap();
+        assert!(!huge_ef.is_empty() && huge_ef.len() <= count as usize);
     }
 
     fn exact_cosine(query: &[f32], vector: &[f32]) -> f32 {

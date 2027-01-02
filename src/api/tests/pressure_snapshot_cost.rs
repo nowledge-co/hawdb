@@ -39,9 +39,13 @@ fn params<const N: usize>(entries: [(&str, Value); N]) -> BTreeMap<String, Value
 /// Each relationship gets two nodes of its own: one outgoing and one incoming
 /// adjacency group per relationship, the worst case for a walk.
 fn load_relationships(db: &mut Database, count: i64) {
+    db.query("CREATE INDEX ON :A(id)").unwrap();
+    db.query("CREATE INDEX ON :B(id)").unwrap();
+    append_relationships(db, count);
+}
+
+fn append_relationships(db: &mut Database, count: i64) {
     const BATCH: i64 = 10_000;
-    db.query("CREATE INDEX ON :A(id)").ok();
-    db.query("CREATE INDEX ON :B(id)").ok();
     let first = match db.query("MATCH (a:A) RETURN count(a) AS c").unwrap().rows[0]["c"] {
         Value::Int(existing) => existing,
         ref other => panic!("count is an integer: {other:?}"),
@@ -178,6 +182,10 @@ fn maintained_adjacency_debt_matches_walk_through_commits_checkpoint_reopen_and_
     ] {
         let path = unique_test_dir("adjacency_debt_matches_walk");
         let mut db = Database::open_with_config(&path, config(mode)).unwrap();
+        // Adopting an automatic checkpoint can clear out-of-core adjacency
+        // debt between the two rollback samples. Only the explicit checkpoint
+        // below should consolidate it, and the following WAL tail must survive.
+        let suspension = db.runtime.suspend_automatic_checkpoint().unwrap();
         db.query("CREATE INDEX ON :H(id)").unwrap();
         assert_eq!(verified_debt(&db, "empty"), 0);
         load_relationships(&mut db, 500);
@@ -243,6 +251,7 @@ fn maintained_adjacency_debt_matches_walk_through_commits_checkpoint_reopen_and_
         let before_reopen = verified_debt(&db, "uncheckpointed tail");
         assert!(before_reopen > 0, "{mode:?}");
         drop(db);
+        drop(suspension);
         let mut db = Database::open_with_config(&path, config(mode)).unwrap();
         verified_debt(&db, "reopen with WAL replay");
         hub_with_debt(&mut db, 5);
@@ -291,7 +300,7 @@ fn median_snapshot_time(relationships: i64) -> Duration {
         .collect();
     let checkpointed = median(samples);
     // An uncheckpointed delta on top, as in the issue's measurement.
-    load_relationships(&mut db, 2_000);
+    append_relationships(&mut db, 2_000);
     let samples = (0..400)
         .map(|_| {
             let started = Instant::now();

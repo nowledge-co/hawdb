@@ -14,13 +14,15 @@
 
 //! Query-result admission, consumer delivery, and memory-lease lifetime.
 
-use crate::binding::{map_memory_bytes, map_payload_bytes, value_ref_payload_bytes, Binding};
+use crate::binding::{
+    map_memory_bytes, map_payload_bytes, value_memory_bytes, value_ref_payload_bytes, Binding,
+};
 use crate::pipeline::runtime_checkpoint;
 use crate::{
     QueryMemoryAccount, QueryMemoryClass, QueryMemoryLease, QueryMemoryLedger, QueryRows,
     QueryRowsBuilder, Row, RowRef,
 };
-use hawdb_core::{HawDBError, ReadBudgetResource, Result, RuntimeTaskContext};
+use hawdb_core::{HawDBError, ReadBudgetResource, Result, RuntimeTaskContext, Value};
 use std::num::NonZeroUsize;
 
 #[derive(Clone, Copy)]
@@ -125,7 +127,7 @@ impl<'a> QueryOutputAccumulator<'a> {
             limits,
             result_memory_budget,
             memory_ledger,
-            "QueryMemoryLedger::account(budget_bytes)",
+            hawdb_core::ResourceBudgetOption::QueryMemoryLedgerAccountBudgetBytes,
             memory_mode,
             consumer,
         )
@@ -135,11 +137,11 @@ impl<'a> QueryOutputAccumulator<'a> {
         limits: OutputLimits,
         result_memory_budget: NonZeroUsize,
         memory_ledger: &QueryMemoryLedger,
-        budget_option: &'static str,
+        budget_option: hawdb_core::ResourceBudgetOption,
         memory_mode: ConsumerMemoryMode,
         consumer: &'a mut dyn FnMut(Row) -> Result<()>,
     ) -> Result<Self> {
-        let result_account = memory_ledger.account_with_budget_option(
+        let result_account = memory_ledger.account_static_with_budget_option(
             QueryMemoryClass::ResultMaterialization,
             "query result",
             result_memory_budget,
@@ -168,7 +170,7 @@ impl<'a> QueryOutputAccumulator<'a> {
             limits,
             result_memory_budget,
             memory_ledger,
-            "QueryMemoryLedger::account(budget_bytes)",
+            hawdb_core::ResourceBudgetOption::QueryMemoryLedgerAccountBudgetBytes,
         )
     }
 
@@ -176,9 +178,9 @@ impl<'a> QueryOutputAccumulator<'a> {
         limits: OutputLimits,
         result_memory_budget: NonZeroUsize,
         memory_ledger: &QueryMemoryLedger,
-        budget_option: &'static str,
+        budget_option: hawdb_core::ResourceBudgetOption,
     ) -> Result<Self> {
-        let result_account = memory_ledger.account_with_budget_option(
+        let result_account = memory_ledger.account_static_with_budget_option(
             QueryMemoryClass::ResultMaterialization,
             "query result",
             result_memory_budget,
@@ -203,14 +205,14 @@ impl<'a> QueryOutputAccumulator<'a> {
         limits: OutputLimits,
         result_memory_budget: NonZeroUsize,
         memory_ledger: &QueryMemoryLedger,
-        budget_option: &'static str,
+        budget_option: hawdb_core::ResourceBudgetOption,
         delivery: StreamDelivery,
         consumer: &'a mut BorrowedRowConsumer<'a>,
     ) -> Result<Self> {
         let memory_mode = delivery
             .consumer_memory_mode(limits.max_rows.is_some() || limits.max_payload_bytes.is_some());
         let deferred = matches!(memory_mode, ConsumerMemoryMode::DeferredUntilValidated);
-        let result_account = memory_ledger.account_with_budget_option(
+        let result_account = memory_ledger.account_static_with_budget_option(
             QueryMemoryClass::ResultMaterialization,
             "query result",
             result_memory_budget,
@@ -345,6 +347,85 @@ impl<'a> QueryOutputAccumulator<'a> {
                 }
             }
             drop(transient);
+        }
+        self.metrics.rows = self.metrics.rows.saturating_add(1);
+        self.metrics.payload_bytes = next_payload_bytes;
+        Ok(())
+    }
+
+    /// Delivers an owned column-major row whose column names are distinct,
+    /// sorted ascending (matching `ProjectedRowRef::columns`), and aligned
+    /// with `values` (`columns[i].1 == i`). Retained output moves `values`
+    /// directly into segmented storage without cloning nested values.
+    pub fn emit_owned_projected(
+        &mut self,
+        columns: &[(String, usize)],
+        values: Vec<Value>,
+    ) -> Result<()> {
+        debug_assert_eq!(columns.len(), values.len());
+        debug_assert!(columns.windows(2).all(|pair| pair[0].0 < pair[1].0));
+        debug_assert!(columns
+            .iter()
+            .enumerate()
+            .all(|(index, (_, slot))| *slot == index));
+        let payload_bytes =
+            columns
+                .iter()
+                .zip(&values)
+                .fold(0usize, |total, ((name, _), value)| {
+                    total
+                        .saturating_add(name.len())
+                        .saturating_add(value_ref_payload_bytes(value.as_ref()))
+                });
+        let next_payload_bytes = self.validate_next_row(payload_bytes)?;
+        if let Some(rows) = &mut self.owned_rows {
+            rows.push_budgeted_compact_row(
+                columns,
+                values,
+                &self.result_account,
+                &mut self.retained_result_lease,
+            )?;
+        } else if let Some(RowConsumer::Borrowed(consumer)) = &mut self.consumer {
+            let getter = |index: usize| values[index].as_ref();
+            consumer(RowRef::Projected(crate::profile::ProjectedRowRef {
+                columns,
+                value: &getter,
+            }))?;
+        } else {
+            let row_memory_bytes =
+                std::mem::size_of::<Row>().saturating_add(columns.iter().zip(&values).fold(
+                    0usize,
+                    |total, ((name, _), value)| {
+                        total
+                            .saturating_add(std::mem::size_of::<(String, Value)>() * 3)
+                            .saturating_add(name.len())
+                            .saturating_add(value_memory_bytes(value))
+                    },
+                ));
+            let transient_result_lease = match self.memory_mode {
+                ConsumerMemoryMode::Retained | ConsumerMemoryMode::DeferredUntilValidated => {
+                    self.retained_result_lease.grow(row_memory_bytes)?;
+                    None
+                }
+                ConsumerMemoryMode::ReleasedAfterCall => {
+                    Some(self.result_account.reserve(row_memory_bytes)?)
+                }
+            };
+            let owned: Row = columns
+                .iter()
+                .map(|(name, _)| name.clone())
+                .zip(values)
+                .collect();
+            match self.memory_mode {
+                ConsumerMemoryMode::Retained | ConsumerMemoryMode::ReleasedAfterCall => {
+                    self.consumer
+                        .as_mut()
+                        .expect("row consumer is present")
+                        .consume_owned(owned)?;
+                }
+                ConsumerMemoryMode::DeferredUntilValidated => self.deferred_rows.push(owned),
+            }
+            drop(transient_result_lease);
         }
         self.metrics.rows = self.metrics.rows.saturating_add(1);
         self.metrics.payload_bytes = next_payload_bytes;

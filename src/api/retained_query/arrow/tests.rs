@@ -39,6 +39,7 @@ fn contiguous_export_shares_values_with_nonzero_child_offsets_and_survives_close
     );
     assert_eq!(selected_provenance.byte_length, 2 * 8);
     assert_eq!(selected_provenance, export.column_provenance(2).unwrap());
+    // SAFETY: `export` owns live Arrow C schema/array descriptors matching the 3-column fixture.
     unsafe {
         assert_eq!(CStr::from_ptr(export.schema().format), c"+s");
         let fields = std::slice::from_raw_parts(export.schema().children, 3);
@@ -64,6 +65,7 @@ fn contiguous_export_shares_values_with_nonzero_child_offsets_and_survives_close
     drop(batch);
     drop(cursor);
     drop(db);
+    // SAFETY: `export` retains buffer ownership after `batch`, `cursor`, and `db` are dropped.
     unsafe {
         let column = *export.array().children;
         let values = *(*column).buffers.add(1);
@@ -103,6 +105,7 @@ fn earlier_arrow_export_observes_late_failure_and_keeps_payload_readable() {
     drop(batch);
     drop(cursor);
     drop(db);
+    // SAFETY: `export` retains its buffer ownership after `batch`, `cursor`, and `db` are dropped.
     unsafe {
         let column = *export.array().children;
         assert_eq!(
@@ -124,6 +127,7 @@ fn moved_child_remains_valid_after_record_batch_release() {
         .unwrap();
     let batch = cursor.next_batch().unwrap().unwrap();
     let (mut schema, mut array) = batch.export_arrow(0).unwrap().into_raw();
+    // SAFETY: `array` is a valid exported parent with at least one child; clearing `source.release` transfers ownership.
     let mut child = unsafe {
         let source = *array.children;
         let moved = std::ptr::read(source);
@@ -133,6 +137,7 @@ fn moved_child_remains_valid_after_record_batch_release() {
     drop(batch);
     drop(cursor);
     drop(db);
+    // SAFETY: `array`, `schema`, and the moved `child` are each released exactly once here while reading `child`'s owned buffer.
     unsafe {
         array.release.unwrap()(&mut array);
         schema.release.unwrap()(&mut schema);
@@ -166,6 +171,7 @@ fn schema_ownership_does_not_keep_a_result_slot() {
     drop(cursor);
     drop(db);
     assert_eq!(governor.retained_result_snapshot().buffer_owners, 1);
+    // SAFETY: `schema` owns its live Arrow C schema descriptor after `batch`, `cursor`, and `db` are dropped.
     unsafe {
         assert_eq!(CStr::from_ptr(schema.descriptor().format), c"+s");
     }
@@ -286,6 +292,7 @@ fn nullable_float_bits_and_all_null_empty_selection_survive_arrow_layout() {
         .unwrap();
     let batch = cursor.next_batch().unwrap().unwrap();
     let export = batch.export_arrow(0).unwrap();
+    // SAFETY: `export` owns valid Arrow C schema/array descriptors for the 4-row float fixture column.
     unsafe {
         let field = *export.schema().children;
         assert_eq!(CStr::from_ptr((*field).format), c"g");
@@ -318,6 +325,7 @@ fn nullable_float_bits_and_all_null_empty_selection_survive_arrow_layout() {
     assert!(batch.selected_rows().is_empty());
     let export = batch.export_arrow(0).unwrap();
     assert_eq!(export.array().length, 0);
+    // SAFETY: `export` owns valid Arrow C schema/array descriptors for the empty selection batch.
     unsafe {
         let column = *export.array().children;
         assert_eq!((*column).offset, 0);
@@ -562,7 +570,7 @@ fn float_and_identity_arrow_payload_snapshot_for_cross_revision_compatibility() 
     drop(db);
     let mut columns = Vec::new();
     for index in 0..3 {
-        // The descriptor owns the buffers after database/cursor closure. Bounds
+        // SAFETY: the descriptor owns the buffers after database/cursor closure. Bounds
         // come from the retained batch and the verified contiguous selection.
         let (name, format, flags, offset, length, null_count, metadata, values, validity) = unsafe {
             let field = &**export.schema().children.add(index);

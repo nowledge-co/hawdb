@@ -24,7 +24,7 @@ impl Control {
         permit: Option<std::sync::Arc<hawdb_qos::RuntimePermit>>,
     ) {
         self.task = task.clone();
-        self.memory.host_admission = permit;
+        self.memory.host_admission = permit.map(Into::into);
     }
 
     pub(super) fn new(
@@ -172,7 +172,7 @@ impl Control {
         let scratch = writer.stage.scratch_directory();
         let wave = crate::out_of_core::scratch_directory::io_scope(
             &self.task,
-            self.memory.host_admission.is_some()
+            self.memory.is_host_governed()
                 || scratch.as_ref().is_some_and(|scratch| scratch.governed()),
         )?;
         let file = match &scratch {
@@ -276,8 +276,23 @@ impl Output {
                     .as_ref()
                     .map(|task| crate::out_of_core::scratch_directory::io_scope(task, true))
                     .transpose()?;
-                let encoding = DocumentEncoding::new_with_context(&document, Some(&control.task))?;
-                let bytes = encoding.len() as u64;
+                let binary_spool = writer.options.storage_format()
+                    != crate::out_of_core::SearchOutOfCoreStorageFormat::Compatible;
+                let encoding = if binary_spool {
+                    None
+                } else {
+                    Some(DocumentEncoding::new_with_context(
+                        &document,
+                        Some(&control.task),
+                    )?)
+                };
+                let bytes = match &encoding {
+                    Some(encoding) => encoding.len() as u64,
+                    None => crate::document_encoding::streamed::binary_record_len(
+                        document.header(),
+                        document.content.len() as u64,
+                    )?,
+                };
                 if bytes > writer.options.max_record_bytes.get() {
                     return Err(invalid("record exceeds encoded admission"));
                 }
@@ -288,13 +303,24 @@ impl Output {
                 self.reserve(extent, control, writer)?;
                 self.file.write_all(&[1, u8::from(chinese)])?;
                 let mut record = DocumentsDigest::default();
-                spool::write_frame_with_context(
-                    &mut self.file,
-                    &encoding,
-                    &mut record,
-                    &control.memory,
-                    &control.task,
-                )?;
+                match &encoding {
+                    Some(encoding) => spool::write_frame_with_context(
+                        &mut self.file,
+                        encoding,
+                        &mut record,
+                        &control.memory,
+                        &control.task,
+                    )?,
+                    None => spool::write_binary_frame_with_quantization(
+                        &mut self.file,
+                        document.header(),
+                        &document.content,
+                        writer.options.vector_quantization,
+                        &mut record,
+                        &control.memory,
+                        &control.task,
+                    )?,
+                }
                 evidence(
                     &mut self.digest,
                     record.finish(),
@@ -446,7 +472,7 @@ impl Reader {
             None => {
                 let wave = crate::out_of_core::scratch_directory::io_scope(
                     &control.task,
-                    control.memory.host_admission.is_some(),
+                    control.memory.is_host_governed(),
                 )?;
                 let file = io::GenerationIo::new(&control.memory, &control.task)
                     .native(&[&run.path], || File::open(&*run.path))??;
@@ -663,7 +689,7 @@ impl Reader {
         drop(self.run.held);
         let _wave = crate::out_of_core::scratch_directory::io_scope(
             &self.task,
-            control.memory.host_admission.is_some()
+            control.memory.is_host_governed()
                 || self
                     .run
                     .scratch

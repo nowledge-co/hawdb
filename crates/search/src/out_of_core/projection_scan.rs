@@ -28,33 +28,36 @@ impl SearchOutOfCoreReader {
     /// Order is unspecified. A prefix is not completion evidence. A validation
     /// and full logical-budget pass completes before any visitor callback.
     /// Both passes read all physical payloads; only preflight probes visible ID
-    /// routes. Runtime depends on physical bytes, visible IDs and mapping-block
-    /// reads. A host holding a store read guard blocks publication for that time.
-    /// A callback can precede the emit pass's final checksum validation; an error
-    /// after callbacks still refuses completion evidence.
+    /// routes (reusing one `DocumentIdProber` per artifact across ascending IDs
+    /// so each mapping block is read and checksummed at most once per artifact)
+    /// and only emit hydrates external deduplicated vector payloads. Runtime
+    /// depends on physical bytes, visible IDs and mapping-block reads. A host
+    /// holding a store read guard blocks publication for that time. A callback
+    /// can precede the emit pass's final checksum validation; an error after
+    /// callbacks still refuses completion evidence.
     pub fn visit_projection_documents(
         &self,
         budget: SearchProjectionScanBudget,
         task: &RuntimeTaskContext,
         visitor: &mut dyn FnMut(&SearchDocument) -> Result<()>,
     ) -> Result<SearchProjectionScanReport> {
+        self.visit_projection_documents_with_overlay(None, budget, task, visitor)
+    }
+
+    #[doc(hidden)]
+    pub fn visit_projection_documents_with_overlay(
+        &self,
+        overlay: Option<&SearchOutOfCoreDeltaOverlay>,
+        budget: SearchProjectionScanBudget,
+        task: &RuntimeTaskContext,
+        visitor: &mut dyn FnMut(&SearchDocument) -> Result<()>,
+    ) -> Result<SearchProjectionScanReport> {
         budget.validate()?;
         checkpoint(task)?;
-        budget.check(self.document_count(), 0)?;
+        budget.check(self.effective_document_count(overlay), 0)?;
         let memory = BuildMemory::new(task)?;
-        let probe_bytes = self.segments.iter().try_fold(0, |maximum, artifact| {
-            artifact
-                .lexical_projection
-                .document_id_probe_memory_bytes()
-                .map(|bytes| maximum.max(bytes))
-        })?;
-        // Route validation owns one mapping block and its transient IDs. Admit
-        // that capacity before any probe, not merely the payload decoder below.
-        let preflight = {
-            let _probe_memory = memory.input.reserve(probe_bytes)?;
-            self.scan_projection_pass(budget, task, &memory, None)?
-        };
-        let emitted = self.scan_projection_pass(budget, task, &memory, Some(visitor))?;
+        let preflight = self.scan_projection_pass(overlay, budget, task, &memory, None)?;
+        let emitted = self.scan_projection_pass(overlay, budget, task, &memory, Some(visitor))?;
         if emitted != preflight {
             return Err(invalid("held projection changed between scan passes"));
         }
@@ -68,6 +71,7 @@ impl SearchOutOfCoreReader {
 
     fn scan_projection_pass(
         &self,
+        overlay: Option<&SearchOutOfCoreDeltaOverlay>,
         budget: SearchProjectionScanBudget,
         task: &RuntimeTaskContext,
         memory: &BuildMemory,
@@ -75,9 +79,38 @@ impl SearchOutOfCoreReader {
     ) -> Result<(usize, usize)> {
         let mut rows = 0;
         let mut bytes = 0;
+        let probe_context = crate::lexical_projection::QueryContext {
+            memory: &memory.input,
+            task,
+            execution: None,
+            io_scope: None,
+        };
         for artifact in &self.segments {
+            // Reuse one DocumentIdProber per artifact across ascending IDs
+            // during preflight so each mapping block is read and checksummed
+            // at most once (#2607). Each held block is admitted against
+            // `memory.input` by `probe_context` and released when this
+            // artifact finishes.
+            let mut probers: Vec<Option<crate::lexical_projection::DocumentIdProber<'_>>> =
+                if visitor.is_none() {
+                    (0..self.segments.len()).map(|_| None).collect()
+                } else {
+                    Vec::new()
+                };
             for segment in &artifact.descriptor.segments {
                 checkpoint(task)?;
+                let external_vectors = if artifact.vector_storage.is_deduplicated()
+                    && !artifact.vector_quantization.drops_raw_vectors()
+                {
+                    Some(artifact.open_external_vector_index(
+                        segment,
+                        self.manifest.embedding_dimension,
+                        memory,
+                        task,
+                    )?)
+                } else {
+                    None
+                };
                 let range = segment
                     .payload_range
                     .ok_or_else(|| invalid("missing payload range"))?;
@@ -147,7 +180,8 @@ impl SearchOutOfCoreReader {
                                 return Err(invalid("first ID differs from descriptor"));
                             }
                             let visible =
-                                self.visibility.is_visible(artifact.content_segment_id, &id);
+                                self.visibility.is_visible(artifact.content_segment_id, &id)
+                                    && !overlay.is_some_and(|overlay| overlay.is_superseded(&id));
                             if visible {
                                 rows = add(rows, 1)?;
                                 bytes = add(bytes, logical_bytes)?;
@@ -155,8 +189,13 @@ impl SearchOutOfCoreReader {
                                 // The immutable pin and preflight establish routes for
                                 // both passes. Avoid repeating mapping-block I/O during emit.
                                 if visitor.is_none() {
-                                    let route =
-                                        self.segment_for_document(&id)?.ok_or_else(|| {
+                                    let route = self
+                                        .segment_for_document_with_probers(
+                                            &id,
+                                            Some(probe_context),
+                                            &mut probers,
+                                        )?
+                                        .ok_or_else(|| {
                                             invalid("visible document has no indexed route")
                                         })?;
                                     if self.segments[route.artifact_index].content_segment_id
@@ -167,11 +206,44 @@ impl SearchOutOfCoreReader {
                                 }
                             }
                             let _decode_memory = memory.input.reserve(decode_bytes)?;
-                            let document = crate::decode_search_document_line(record)?;
+                            let mut document = crate::decode_search_document_line(record)?;
                             if payload_bytes(&document)? != logical_bytes {
                                 return Err(invalid("decoded record size differs"));
                             }
-                            if visible && let Some(visitor) = visitor.as_mut() {
+                            let mut _embedding_lease = None;
+                            if visible
+                                && document.embedding.is_none()
+                                && let Some((ref vector_index, payload_offset)) = external_vectors
+                            {
+                                if let Some(visitor) = visitor.as_mut() {
+                                    if let Some((embedding, lease)) = artifact
+                                        .lookup_external_embedding(
+                                            vector_index,
+                                            payload_offset,
+                                            &document.id,
+                                            memory,
+                                            task,
+                                        )?
+                                    {
+                                        let vector_bytes = embedding
+                                            .len()
+                                            .checked_mul(size_of::<f32>())
+                                            .ok_or_else(|| invalid("embedding size overflow"))?;
+                                        bytes = add(bytes, vector_bytes)?;
+                                        budget.check(rows, bytes)?;
+                                        document.embedding = Some(embedding);
+                                        _embedding_lease = Some(lease);
+                                    }
+                                    visitor(&document)?;
+                                } else if let Some(vector_bytes) =
+                                    vector_index.embedding_bytes_for_id(&document.id)?
+                                {
+                                    // Preflight accounts exact vector bytes from the ID directory
+                                    // without reading or decoding external vector payloads (#2607).
+                                    bytes = add(bytes, vector_bytes)?;
+                                    budget.check(rows, bytes)?;
+                                }
+                            } else if visible && let Some(visitor) = visitor.as_mut() {
                                 visitor(&document)?;
                             }
                         }
@@ -185,7 +257,19 @@ impl SearchOutOfCoreReader {
                 )?;
             }
         }
-        if rows != self.document_count() {
+        if let Some(overlay) = overlay {
+            for document in overlay.live_documents() {
+                checkpoint(task)?;
+                let logical_bytes = payload_bytes(document)?;
+                rows = add(rows, 1)?;
+                bytes = add(bytes, logical_bytes)?;
+                budget.check(rows, bytes)?;
+                if let Some(visitor) = visitor.as_mut() {
+                    visitor(document)?;
+                }
+            }
+        }
+        if rows != self.effective_document_count(overlay) {
             return Err(invalid("live inventory differs from manifest"));
         }
         checkpoint(task)?;

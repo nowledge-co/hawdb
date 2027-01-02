@@ -16,7 +16,9 @@
 //! of materializing a variable-width key/value buffer. Controlled hashing owns
 //! each bounded CPU unit; it does not perform physical I/O.
 
-use super::{u32_len, write_value_streaming, CanonicalSegmentError, CheckpointWorkContext};
+use super::{
+    u32_len, write_value_streaming, write_varint_u32, CanonicalSegmentError, CheckpointWorkContext,
+};
 use crate::background::CheckpointWorkError;
 use hawdb_core::{LabelId, Value};
 use hawdb_integrity::Crc32cHasher;
@@ -35,7 +37,7 @@ pub(super) fn key(
     };
     let result = (|| {
         output.write_all(&label.0.to_le_bytes())?;
-        output.write_all(&u32_len(property.len(), "string")?.to_le_bytes())?;
+        write_varint_u32(&mut output, u32_len(property.len(), "string")?)?;
         output.write_all(property.as_bytes())?;
         write_value_streaming(&mut output, value, 0)
     })();

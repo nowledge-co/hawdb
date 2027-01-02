@@ -748,6 +748,7 @@ fn explain_aggregate_projections(projections: &[SelectProjection]) -> String {
         .join(", ")
 }
 
+#[cfg_attr(not(target_arch = "wasm32"), stacksafe::stacksafe)]
 fn explain_aggregate_expression(expression: &SqlExpression) -> Option<String> {
     let Expr {
         kind:
@@ -794,10 +795,77 @@ fn explain_aggregate_expression(expression: &SqlExpression) -> Option<String> {
     Some(explanation)
 }
 
+#[cfg_attr(not(target_arch = "wasm32"), stacksafe::stacksafe)]
 fn explain_expression(expression: &SqlExpression) -> String {
     match &expression.kind {
         ExprKind::Column(column) => explain_column(column),
         ExprKind::Value(value) => explain_sql_value(value),
+        ExprKind::Arithmetic { left, op, right } => format!(
+            "({} {} {})",
+            explain_expression(left),
+            explain_numeric_operator(*op),
+            explain_expression(right)
+        ),
+        ExprKind::Negate(expression) => format!("-({})", explain_expression(expression)),
+        ExprKind::Cast { expression, target } => format!(
+            "CAST({} AS {})",
+            explain_expression(expression),
+            explain_numeric_type(*target)
+        ),
+        ExprKind::Default => "DEFAULT".to_string(),
+        ExprKind::CurrentTimestamp(kind) => format!(
+            "{}({})",
+            if kind.zoned {
+                "CURRENT_TIMESTAMP"
+            } else {
+                "LOCALTIMESTAMP"
+            },
+            kind.precision.get()
+        ),
+        ExprKind::TimestampCast { expression, target } => format!(
+            "CAST({} AS {})",
+            explain_expression(expression),
+            explain_timestamp_cast(*target)
+        ),
+        ExprKind::JsonExtract {
+            left,
+            right,
+            as_text,
+        } => format!(
+            "({} {} {})",
+            explain_expression(left),
+            if *as_text { "->>" } else { "->" },
+            explain_expression(right)
+        ),
+        ExprKind::Window {
+            function,
+            arguments,
+            window,
+        } => {
+            let args = arguments
+                .iter()
+                .map(explain_expression)
+                .collect::<Vec<_>>()
+                .join(", ");
+            let mut clauses = Vec::new();
+            if !window.partition_by.is_empty() {
+                let parts = window
+                    .partition_by
+                    .iter()
+                    .map(explain_expression)
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                clauses.push(format!("PARTITION BY {parts}"));
+            }
+            if !window.order_by.is_empty() {
+                clauses.push(format!("ORDER BY {}", explain_order_by(&window.order_by)));
+            }
+            format!(
+                "{}({args}) OVER ({})",
+                function.as_str().to_ascii_uppercase(),
+                clauses.join(" ")
+            )
+        }
         ExprKind::Function {
             name,
             arguments,
@@ -821,26 +889,16 @@ fn explain_expression(expression: &SqlExpression) -> String {
             }
             explanation
         }
-        _ => explain_predicate(expression),
-    }
-}
-
-pub(crate) fn explain_predicate(predicate: &SqlPredicate) -> String {
-    match &predicate.kind {
-        ExprKind::And(left, right) => {
-            format!(
-                "({} AND {})",
-                explain_predicate(left),
-                explain_predicate(right)
-            )
-        }
-        ExprKind::Or(left, right) => {
-            format!(
-                "({} OR {})",
-                explain_predicate(left),
-                explain_predicate(right)
-            )
-        }
+        ExprKind::And(left, right) => format!(
+            "({} AND {})",
+            explain_predicate(left),
+            explain_predicate(right)
+        ),
+        ExprKind::Or(left, right) => format!(
+            "({} OR {})",
+            explain_predicate(left),
+            explain_predicate(right)
+        ),
         ExprKind::Not(predicate) => format!("NOT ({})", explain_predicate(predicate)),
         ExprKind::Compare { left, op, right } => format!(
             "{} {} {}",
@@ -906,7 +964,39 @@ pub(crate) fn explain_predicate(predicate: &SqlPredicate) -> String {
             explain_expression(column),
             if *negated { "NOT " } else { "" }
         ),
-        _ => explain_expression(predicate),
+    }
+}
+
+pub(crate) fn explain_predicate(predicate: &SqlPredicate) -> String {
+    explain_expression(predicate)
+}
+
+fn explain_numeric_operator(operator: hawdb_core::numeric::NumericBinaryOp) -> &'static str {
+    match operator {
+        hawdb_core::numeric::NumericBinaryOp::Add => "+",
+        hawdb_core::numeric::NumericBinaryOp::Subtract => "-",
+        hawdb_core::numeric::NumericBinaryOp::Multiply => "*",
+        hawdb_core::numeric::NumericBinaryOp::Divide => "/",
+        hawdb_core::numeric::NumericBinaryOp::Remainder => "%",
+    }
+}
+
+fn explain_numeric_type(target: hawdb_core::numeric::NumericType) -> String {
+    match target {
+        hawdb_core::numeric::NumericType::BigInt => "BIGINT".to_string(),
+        hawdb_core::numeric::NumericType::DoublePrecision => "DOUBLE PRECISION".to_string(),
+        hawdb_core::numeric::NumericType::Decimal(decimal) => {
+            format!("DECIMAL({}, {})", decimal.precision(), decimal.scale())
+        }
+    }
+}
+
+fn explain_timestamp_cast(target: hawdb_core::sql_timestamp::TimestampCast) -> String {
+    match target {
+        hawdb_core::sql_timestamp::TimestampCast::Text => "TEXT".to_string(),
+        hawdb_core::sql_timestamp::TimestampCast::Timestamp(kind) => {
+            format!("{}({})", kind.name(), kind.precision.get())
+        }
     }
 }
 

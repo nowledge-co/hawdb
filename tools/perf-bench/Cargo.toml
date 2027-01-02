@@ -1,0 +1,22 @@
+[package]
+name = "hawdb-perf-bench"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.97.1"
+license = "Apache-2.0"
+publish = false
+
+[workspace]
+
+[dependencies]
+hawdb = { path = "../.." }
+hawdb-binding-zstd = { path = "../../bindings/compression-zstd" }
+libc = "0.2"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+debug-assertions = false
+codegen-units = 8

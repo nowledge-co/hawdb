@@ -35,6 +35,9 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};
 use std::sync::{Arc, Mutex, OnceLock, Weak};
 
+const FILE_MAGIC_PREFIX: &[u8; 7] = b"SKSIDMP";
+const PAGE_MAGIC_PREFIX: &[u8; 7] = b"SKSIDPG";
+const SELECTOR_MAGIC_PREFIX: &[u8; 7] = b"SKSIDSL";
 const FILE_MAGIC: &[u8; 8] = b"SKSIDMP1";
 const PAGE_MAGIC: &[u8; 8] = b"SKSIDPG1";
 const SELECTOR_MAGIC: &[u8; 8] = b"SKSIDSL1";
@@ -231,6 +234,7 @@ fn generation_pins() -> &'static Mutex<BTreeMap<PathBuf, Weak<StableIdentityGene
 #[derive(Debug)]
 pub enum StableIdentityMappingError {
     Admission(String),
+    UnsupportedFormat(hawdb_core::StorageFormatError),
     Corrupt(String),
     Durability(String),
 }
@@ -244,6 +248,7 @@ impl fmt::Display for StableIdentityMappingError {
                     "stable identity mapping admission failed: {message}"
                 )
             }
+            Self::UnsupportedFormat(error) => fmt::Display::fmt(error, formatter),
             Self::Corrupt(message) => {
                 write!(formatter, "corrupt stable identity mapping: {message}")
             }
@@ -257,7 +262,14 @@ impl fmt::Display for StableIdentityMappingError {
     }
 }
 
-impl std::error::Error for StableIdentityMappingError {}
+impl std::error::Error for StableIdentityMappingError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::UnsupportedFormat(error) => Some(error),
+            Self::Admission(_) | Self::Corrupt(_) | Self::Durability(_) => None,
+        }
+    }
+}
 
 pub struct StableIdentityMappingWriter;
 
@@ -370,6 +382,250 @@ impl StableIdentityMappingWriter {
             header,
             encoded_len,
         })
+    }
+}
+
+/// Streaming generation-1 stable-ID writer for offline physical bulk import.
+///
+/// Writes sorted `(StableIdentityKey, Value)` pages directly to disk in O(1)
+/// memory without buffering a full `StoreStableIdMapping` in RAM.
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+pub(crate) struct StableIdentityBulkStreamWriter {
+    directory: PathBuf,
+    stage: Arc<crate::physical_bulk_import::PhysicalBulkImportStage>,
+    captured_dir: Arc<crate::file_io::SourceDirectory>,
+    selector_name: String,
+    artifact_name: String,
+    temporary_name: String,
+    temporary_id: Option<crate::native_file_identity::NativeIdentity>,
+    selector_tmp_name: String,
+    selector_tmp_id: Option<crate::native_file_identity::NativeIdentity>,
+    covered_commit_epoch: u64,
+    config: StableIdentityMappingConfig,
+    pages: Option<StableIdentityPageWriter<File>>,
+    published: bool,
+}
+
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+impl StableIdentityBulkStreamWriter {
+    pub(crate) fn new(
+        directory: PathBuf,
+        stage: Arc<crate::physical_bulk_import::PhysicalBulkImportStage>,
+        selector_path: PathBuf,
+        covered_commit_epoch: u64,
+        config: StableIdentityMappingConfig,
+    ) -> Result<Self, StableIdentityMappingError> {
+        validate_config(config)?;
+        let generation = 1;
+        let artifact_path = stable_identity_generation_artifact_path(&selector_path, generation)?;
+        let artifact_tmp_path = temporary_path(&artifact_path, ".tmp")?;
+        let selector_tmp_path = temporary_path(&selector_path, ".selector.tmp")?;
+        let selector_name = selector_path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .ok_or_else(|| {
+                StableIdentityMappingError::Durability(
+                    "invalid stable identity selector filename".to_string(),
+                )
+            })?
+            .to_string();
+        let artifact_name = artifact_path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .ok_or_else(|| {
+                StableIdentityMappingError::Durability(
+                    "invalid stable identity artifact filename".to_string(),
+                )
+            })?
+            .to_string();
+        let temporary_name = artifact_tmp_path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .ok_or_else(|| {
+                StableIdentityMappingError::Durability(
+                    "invalid stable identity candidate filename".to_string(),
+                )
+            })?
+            .to_string();
+        let selector_tmp_name = selector_tmp_path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .ok_or_else(|| {
+                StableIdentityMappingError::Durability(
+                    "invalid stable identity selector candidate filename".to_string(),
+                )
+            })?
+            .to_string();
+        let captured_dir = stage.captured_dir_arc();
+        Ok(Self {
+            directory,
+            stage,
+            captured_dir,
+            selector_name,
+            artifact_name,
+            temporary_name,
+            temporary_id: None,
+            selector_tmp_name,
+            selector_tmp_id: None,
+            covered_commit_epoch,
+            config,
+            pages: None,
+            published: false,
+        })
+    }
+
+    pub(crate) fn push(
+        &mut self,
+        key: StableIdentityKey,
+        value: &Value,
+    ) -> Result<(), StableIdentityMappingError> {
+        if self.pages.is_none() {
+            let context = self.captured_dir.operation_context();
+            let mut file = self
+                .captured_dir
+                .create_child_new(&context, &self.temporary_name)
+                .map_err(durability("create stable identity bulk candidate"))?;
+            self.temporary_id = Some(
+                file.with_native(crate::native_file_identity::of_file)
+                    .map_err(durability(
+                        "capture stable identity bulk candidate identity",
+                    ))?,
+            );
+            file.write_all(&[0; FILE_HEADER_BYTES])
+                .map_err(durability("reserve stable identity bulk header"))?;
+            self.pages = Some(StableIdentityPageWriter::new(file, 1, self.config));
+        }
+        self.pages
+            .as_mut()
+            .expect("stable identity bulk writer initialized")
+            .push(key, value)
+    }
+
+    pub(crate) fn finish(
+        mut self,
+    ) -> Result<Option<StableIdentityMappingWriteOutput>, StableIdentityMappingError> {
+        let Some(pages) = self.pages.take() else {
+            self.published = true;
+            return Ok(None);
+        };
+        let (mut file, summary) = pages.finish_into_inner()?;
+        let header = StableIdentityMappingHeader {
+            generation: 1,
+            covered_commit_epoch: self.covered_commit_epoch,
+            page_bytes: self.config.page_bytes.get() as u64,
+            page_count: summary.page_count,
+            node_count: summary.node_count,
+            relationship_count: summary.relationship_count,
+        };
+        file.seek(SeekFrom::Start(0))
+            .map_err(durability("seek stable identity bulk header"))?;
+        file.write_all(&encode_header(header))
+            .map_err(durability("write stable identity bulk header"))?;
+        file.sync_all()
+            .map_err(durability("sync stable identity bulk candidate"))?;
+        let encoded_len = expected_file_len(header)?;
+        let actual_len = file
+            .metadata()
+            .map_err(durability("inspect stable identity bulk candidate"))?
+            .len();
+        if actual_len != encoded_len {
+            return Err(StableIdentityMappingError::Corrupt(format!(
+                "candidate length mismatch: expected {encoded_len}, got {actual_len}"
+            )));
+        }
+        drop(file);
+
+        let temporary_id = self.temporary_id.ok_or_else(|| {
+            StableIdentityMappingError::Durability(
+                "stable identity candidate identity missing".to_string(),
+            )
+        })?;
+        self.stage
+            .publish_verified_candidate(
+                &self.temporary_name,
+                temporary_id,
+                &self.artifact_name,
+                false,
+            )
+            .map_err(|error| {
+                StableIdentityMappingError::Durability(format!(
+                    "publish stable identity generation artifact: {error}"
+                ))
+            })?;
+        self.temporary_id = None;
+        let selector = StableIdentitySelector {
+            header,
+            encoded_len,
+        };
+        {
+            let context = self.captured_dir.operation_context();
+            let mut selector_file = self
+                .captured_dir
+                .create_child_new(&context, &self.selector_tmp_name)
+                .map_err(durability("create stable identity selector candidate"))?;
+            self.selector_tmp_id = Some(
+                selector_file
+                    .with_native(crate::native_file_identity::of_file)
+                    .map_err(durability(
+                        "capture stable identity selector candidate identity",
+                    ))?,
+            );
+            selector_file
+                .write_all(&encode_selector(selector))
+                .map_err(durability("write stable identity selector candidate"))?;
+            selector_file
+                .sync_all()
+                .map_err(durability("sync stable identity selector candidate"))?;
+        }
+        let selector_tmp_id = self.selector_tmp_id.ok_or_else(|| {
+            StableIdentityMappingError::Durability(
+                "stable identity selector candidate identity missing".to_string(),
+            )
+        })?;
+        self.stage
+            .publish_verified_candidate(
+                &self.selector_tmp_name,
+                selector_tmp_id,
+                &self.selector_name,
+                false,
+            )
+            .map_err(|error| {
+                StableIdentityMappingError::Durability(format!(
+                    "publish stable identity selector: {error}"
+                ))
+            })?;
+        self.selector_tmp_id = None;
+        self.published = true;
+        Ok(Some(StableIdentityMappingWriteOutput {
+            header,
+            encoded_len,
+        }))
+    }
+}
+
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+impl Drop for StableIdentityBulkStreamWriter {
+    fn drop(&mut self) {
+        if !self.published {
+            self.pages.take();
+            if let Some(id) = self.temporary_id.take() {
+                let _ = crate::physical_bulk_import::remove_verified_child_at(
+                    &self.captured_dir,
+                    &self.directory,
+                    &self.temporary_name,
+                    id,
+                );
+            }
+            if let Some(id) = self.selector_tmp_id.take() {
+                let _ = crate::physical_bulk_import::remove_verified_child_at(
+                    &self.captured_dir,
+                    &self.directory,
+                    &self.selector_tmp_name,
+                    id,
+                );
+            }
+        }
     }
 }
 
@@ -755,6 +1011,13 @@ impl StableIdentityMappingReader {
         }
         report.storage_bytes_read = next_storage_bytes;
         let offset = page_offset(page_id, self.header)?;
+        let mut read_memory = self
+            .page_cache
+            .as_ref()
+            .map(|cache| cache.reserve_read_buffer(page_bytes))
+            .transpose()
+            .map_err(|error| StableIdentityMappingError::Admission(error.to_string()))?
+            .flatten();
         let mut bytes = vec![0; page_bytes];
         read_exact_at(self.file()?, &mut bytes, offset)
             .map_err(read_error("read stable identity page"))?;
@@ -773,7 +1036,7 @@ impl StableIdentityMappingReader {
                 content_digest: content_digest(&bytes),
                 representation: identity.representation,
             };
-            match cache.insert_page_verified_prehashed(key, bytes) {
+            match cache.insert_page_admitted(key, bytes, &mut read_memory) {
                 Ok(_) => {}
                 Err(error)
                     if matches!(
@@ -857,8 +1120,8 @@ enum PageLookup {
     Found(Option<Value>),
 }
 
-struct StableIdentityPageWriter<'a> {
-    file: &'a mut File,
+struct StableIdentityPageWriter<W: Write> {
+    file: W,
     generation: u64,
     config: StableIdentityMappingConfig,
     payload: Vec<u8>,
@@ -877,8 +1140,8 @@ struct StableIdentityPageSummary {
     relationship_count: u64,
 }
 
-impl<'a> StableIdentityPageWriter<'a> {
-    fn new(file: &'a mut File, generation: u64, config: StableIdentityMappingConfig) -> Self {
+impl<W: Write> StableIdentityPageWriter<W> {
+    fn new(file: W, generation: u64, config: StableIdentityMappingConfig) -> Self {
         Self {
             file,
             generation,
@@ -973,15 +1236,24 @@ impl<'a> StableIdentityPageWriter<'a> {
         Ok(())
     }
 
-    fn finish(mut self) -> Result<StableIdentityPageSummary, StableIdentityMappingError> {
+    fn finish(self) -> Result<StableIdentityPageSummary, StableIdentityMappingError> {
+        self.finish_into_inner().map(|(_, summary)| summary)
+    }
+
+    fn finish_into_inner(
+        mut self,
+    ) -> Result<(W, StableIdentityPageSummary), StableIdentityMappingError> {
         if self.entry_count > 0 {
             self.flush()?;
         }
-        Ok(StableIdentityPageSummary {
-            page_count: self.page_count,
-            node_count: self.node_count,
-            relationship_count: self.relationship_count,
-        })
+        Ok((
+            self.file,
+            StableIdentityPageSummary {
+                page_count: self.page_count,
+                node_count: self.node_count,
+                relationship_count: self.relationship_count,
+            },
+        ))
     }
 
     fn flush(&mut self) -> Result<(), StableIdentityMappingError> {
@@ -1176,6 +1448,17 @@ fn decode_selector(
     encoded: &[u8],
     config: StableIdentityMappingConfig,
 ) -> Result<StableIdentitySelector, StableIdentityMappingError> {
+    if let hawdb_core::VersionedMagic::Newer(found) =
+        hawdb_core::parse_versioned_magic(SELECTOR_MAGIC_PREFIX, 1, encoded, FORMAT_VERSION)
+    {
+        return Err(StableIdentityMappingError::UnsupportedFormat(
+            hawdb_core::StorageFormatError::unsupported_version(
+                hawdb_core::STABLE_IDENTITY_FORMAT,
+                found,
+                FORMAT_VERSION,
+            ),
+        ));
+    }
     if encoded.len() != SELECTOR_BYTES || &encoded[..8] != SELECTOR_MAGIC {
         return Err(StableIdentityMappingError::Corrupt(
             "invalid stable identity selector".to_string(),
@@ -1183,6 +1466,15 @@ fn decode_selector(
     }
     let version = read_u16(&encoded[8..10]);
     let flags = read_u16(&encoded[10..12]);
+    if version > FORMAT_VERSION {
+        return Err(StableIdentityMappingError::UnsupportedFormat(
+            hawdb_core::StorageFormatError::unsupported_version(
+                hawdb_core::STABLE_IDENTITY_FORMAT,
+                version,
+                FORMAT_VERSION,
+            ),
+        ));
+    }
     if version != FORMAT_VERSION || flags != 0 {
         return Err(StableIdentityMappingError::Corrupt(format!(
             "unsupported stable identity selector version {version} or flags {flags}"
@@ -1224,6 +1516,17 @@ fn decode_header(
     encoded: &[u8],
     config: StableIdentityMappingConfig,
 ) -> Result<StableIdentityMappingHeader, StableIdentityMappingError> {
+    if let hawdb_core::VersionedMagic::Newer(found) =
+        hawdb_core::parse_versioned_magic(FILE_MAGIC_PREFIX, 1, encoded, FORMAT_VERSION)
+    {
+        return Err(StableIdentityMappingError::UnsupportedFormat(
+            hawdb_core::StorageFormatError::unsupported_version(
+                hawdb_core::STABLE_IDENTITY_FORMAT,
+                found,
+                FORMAT_VERSION,
+            ),
+        ));
+    }
     if encoded.len() != FILE_HEADER_BYTES || &encoded[..8] != FILE_MAGIC {
         return Err(StableIdentityMappingError::Corrupt(
             "invalid stable identity file header".to_string(),
@@ -1231,6 +1534,15 @@ fn decode_header(
     }
     let version = read_u16(&encoded[8..10]);
     let flags = read_u16(&encoded[10..12]);
+    if version > FORMAT_VERSION {
+        return Err(StableIdentityMappingError::UnsupportedFormat(
+            hawdb_core::StorageFormatError::unsupported_version(
+                hawdb_core::STABLE_IDENTITY_FORMAT,
+                version,
+                FORMAT_VERSION,
+            ),
+        ));
+    }
     if version != FORMAT_VERSION || flags != 0 {
         return Err(StableIdentityMappingError::Corrupt(format!(
             "unsupported stable identity version {version} or flags {flags}"
@@ -1589,6 +1901,17 @@ fn decode_page_slot_inner(
     config: StableIdentityMappingConfig,
     page_integrity_verified: bool,
 ) -> Result<StableIdentityPageView<'_>, StableIdentityMappingError> {
+    if let hawdb_core::VersionedMagic::Newer(found) =
+        hawdb_core::parse_versioned_magic(PAGE_MAGIC_PREFIX, 1, slot, FORMAT_VERSION)
+    {
+        return Err(StableIdentityMappingError::UnsupportedFormat(
+            hawdb_core::StorageFormatError::unsupported_version(
+                hawdb_core::STABLE_IDENTITY_FORMAT,
+                found,
+                FORMAT_VERSION,
+            ),
+        ));
+    }
     if slot.len() != config.page_bytes.get() || &slot[..8] != PAGE_MAGIC {
         return Err(StableIdentityMappingError::Corrupt(
             "invalid stable identity page header".to_string(),
@@ -1596,6 +1919,15 @@ fn decode_page_slot_inner(
     }
     let version = read_u16(&slot[8..10]);
     let flags = read_u16(&slot[10..12]);
+    if version > FORMAT_VERSION {
+        return Err(StableIdentityMappingError::UnsupportedFormat(
+            hawdb_core::StorageFormatError::unsupported_version(
+                hawdb_core::STABLE_IDENTITY_FORMAT,
+                version,
+                FORMAT_VERSION,
+            ),
+        ));
+    }
     if version != FORMAT_VERSION || flags != 0 || slot[54..56] != [0, 0] || slot[92..96] != [0; 4] {
         return Err(StableIdentityMappingError::Corrupt(format!(
             "unsupported stable identity page version {version}, flags {flags}, or reserved bytes"
@@ -2559,5 +2891,40 @@ mod tests {
         assert_eq!(fs::read(&path).unwrap(), original_bytes);
 
         remove_mapping_fixture(&path, &[1, 2]);
+    }
+
+    #[test]
+    fn newer_stable_identity_magics_return_typed_unsupported_format() {
+        let config = StableIdentityMappingConfig::default();
+        assert!(matches!(
+            decode_selector(b"SKSIDSL2", config),
+            Err(StableIdentityMappingError::UnsupportedFormat(
+                hawdb_core::StorageFormatError::UnsupportedVersion {
+                    format: hawdb_core::STABLE_IDENTITY_FORMAT,
+                    found: 2,
+                    supported: 1,
+                }
+            ))
+        ));
+        assert!(matches!(
+            decode_header(b"SKSIDMP2", config),
+            Err(StableIdentityMappingError::UnsupportedFormat(
+                hawdb_core::StorageFormatError::UnsupportedVersion {
+                    format: hawdb_core::STABLE_IDENTITY_FORMAT,
+                    found: 2,
+                    supported: 1,
+                }
+            ))
+        ));
+        assert!(matches!(
+            decode_page_slot_inner(b"SKSIDPG2", 1, 1, config, false),
+            Err(StableIdentityMappingError::UnsupportedFormat(
+                hawdb_core::StorageFormatError::UnsupportedVersion {
+                    format: hawdb_core::STABLE_IDENTITY_FORMAT,
+                    found: 2,
+                    supported: 1,
+                }
+            ))
+        ));
     }
 }

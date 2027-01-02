@@ -12,9 +12,10 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use crate::background::{CheckpointWorkContext, CheckpointWorkError};
+use crate::background::{CheckpointMemoryCharge, CheckpointWorkContext, CheckpointWorkError};
 use crate::canonical::{
-    decode_standalone_value, encode_standalone_value, CanonicalScanControl, CanonicalSegmentError,
+    decode_standalone_value, encode_standalone_value, encode_standalone_value_into,
+    encoded_standalone_value_len, CanonicalScanControl, CanonicalSegmentError,
 };
 use crate::file_io::{self as fs, File};
 use crate::graph_descriptor_tree::demand::{
@@ -23,7 +24,10 @@ use crate::graph_descriptor_tree::demand::{
 };
 use crate::predicate::{comparable_value_ordering, range_bounds_match};
 use crate::{
-    cache::{content_digest, ContentDigest, ManifestGeneration, SegmentCache, StoreId},
+    cache::{
+        content_digest, ContentDigest, ManifestGeneration, RepresentationKind, SegmentCache,
+        SegmentCacheKey, StoreId,
+    },
     durability::durable_replace_file,
     graph_descriptor_page::{GraphDescriptorKind, GraphDescriptorPageError},
     graph_descriptor_tree::{
@@ -50,14 +54,19 @@ use std::sync::Arc;
 mod ordered;
 pub(crate) use ordered::CompositeOrder;
 
+const ARTIFACT_HEADER_PREFIX: &[u8; 14] = b"HAWDBPROPINDEX";
 const ARTIFACT_HEADER: &[u8; 16] = b"HAWDBPROPINDEX01";
+const BLOCK_HEADER_PREFIX: &[u8; 6] = b"SKNIDX";
 const BLOCK_HEADER: &[u8; 8] = b"SKNIDX01";
+const RUN_HEADER_PREFIX: &[u8; 7] = b"SKNIDXR";
 const RUN_HEADER: &[u8; 8] = b"SKNIDXR1";
+const HEADER_MAGIC_VERSION: u16 = 1;
 const MANIFEST_HEADER: &str = "HAWDB_PROPERTY_PROJECTION_MANIFEST_V1";
 const ARTIFACT_ID: u64 = 0x534b_5052_4944_5831;
 const DESCRIPTOR_ARTIFACT_ID: u64 = 0x534b_5052_4453_4331;
 const BLOCK_ID_BASE: u64 = 3 << 60;
 const COMPOSITE_PROPERTY_IDENTITY_PREFIX: &str = "hawdb-composite-property-v1";
+const DESCRIPTOR_VALUE_MAGIC_PREFIX: &[u8; 7] = b"SKPPDSC";
 const DESCRIPTOR_VALUE_MAGIC: &[u8; 8] = b"SKPPDSC1";
 const DESCRIPTOR_VALUE_VERSION: u16 = 1;
 const DESCRIPTOR_VALUE_HEADER_BYTES: usize = 68;
@@ -261,6 +270,7 @@ pub enum PersistentPropertyProjectionError {
     Canonical(CanonicalSegmentError),
     DescriptorTree(GraphDescriptorTreeError),
     Work(CheckpointWorkError),
+    UnsupportedFormat(hawdb_core::StorageFormatError),
     Source(String),
     Corrupt(String),
     MemoryBudgetExceeded {
@@ -301,6 +311,7 @@ impl Display for PersistentPropertyProjectionError {
             Self::Canonical(error) => Display::fmt(error, formatter),
             Self::DescriptorTree(error) => Display::fmt(error, formatter),
             Self::Work(error) => Display::fmt(error, formatter),
+            Self::UnsupportedFormat(error) => Display::fmt(error, formatter),
             Self::Source(message) | Self::Corrupt(message) => formatter.write_str(message),
             Self::MemoryBudgetExceeded {
                 required_bytes,
@@ -363,6 +374,7 @@ impl Error for PersistentPropertyProjectionError {
             Self::Canonical(error) => Some(error),
             Self::DescriptorTree(error) => Some(error),
             Self::Work(error) => Some(error),
+            Self::UnsupportedFormat(error) => Some(error),
             _ => None,
         }
     }
@@ -532,6 +544,20 @@ impl PersistentPropertyProjectionBlockDescriptor {
         key: &[u8],
         encoded: &[u8],
     ) -> Result<Self, PersistentPropertyProjectionError> {
+        if let hawdb_core::VersionedMagic::Newer(found) = hawdb_core::parse_versioned_magic(
+            DESCRIPTOR_VALUE_MAGIC_PREFIX,
+            1,
+            encoded,
+            DESCRIPTOR_VALUE_VERSION,
+        ) {
+            return Err(PersistentPropertyProjectionError::UnsupportedFormat(
+                hawdb_core::StorageFormatError::unsupported_version(
+                    hawdb_core::PROPERTY_PROJECTION_FORMAT,
+                    found,
+                    DESCRIPTOR_VALUE_VERSION,
+                ),
+            ));
+        }
         if encoded.len() < DESCRIPTOR_VALUE_HEADER_BYTES || &encoded[..8] != DESCRIPTOR_VALUE_MAGIC
         {
             return Err(PersistentPropertyProjectionError::Corrupt(
@@ -540,6 +566,15 @@ impl PersistentPropertyProjectionBlockDescriptor {
         }
         let version = u16::from_le_bytes(encoded[8..10].try_into().expect("fixed version"));
         let flags = u16::from_le_bytes(encoded[10..12].try_into().expect("fixed flags"));
+        if version > DESCRIPTOR_VALUE_VERSION {
+            return Err(PersistentPropertyProjectionError::UnsupportedFormat(
+                hawdb_core::StorageFormatError::unsupported_version(
+                    hawdb_core::PROPERTY_PROJECTION_FORMAT,
+                    version,
+                    DESCRIPTOR_VALUE_VERSION,
+                ),
+            ));
+        }
         if version != DESCRIPTOR_VALUE_VERSION || flags != 0 || encoded[21..24] != [0u8; 3] {
             return Err(PersistentPropertyProjectionError::Corrupt(format!(
                 "property projection descriptor has unsupported version {version}, flags {flags}, or reserved fields"
@@ -720,11 +755,21 @@ impl PersistentPropertyProjectionManifest {
         property: &str,
         kind: PersistentPropertyProjectionKind,
     ) -> bool {
-        matches!(
-            kind,
-            PersistentPropertyProjectionKind::RelationshipEquality
-                | PersistentPropertyProjectionKind::RelationshipRange
-        ) && self.supports(LabelId(rel_type.0), property, kind)
+        let label_id = LabelId(rel_type.0);
+        match kind {
+            PersistentPropertyProjectionKind::RelationshipEquality => {
+                self.supports(label_id, property, kind)
+            }
+            PersistentPropertyProjectionKind::RelationshipRange => {
+                self.supports(label_id, property, kind)
+                    || self.supports(
+                        label_id,
+                        property,
+                        PersistentPropertyProjectionKind::RelationshipEquality,
+                    )
+            }
+            _ => false,
+        }
     }
 
     pub fn encode(&self) -> Result<String, PersistentPropertyProjectionError> {
@@ -930,7 +975,7 @@ impl EntryKey {
             .saturating_add(4)
             .saturating_add(self.property.len() as u64)
             .saturating_add(4)
-            .saturating_add(encode_standalone_value(&self.value)?.len() as u64)
+            .saturating_add(encoded_standalone_value_len(&self.value)?)
             .saturating_add(8))
     }
 
@@ -947,6 +992,26 @@ mod definition_plan;
 mod definition_writer_memory_tests;
 #[cfg(all(test, not(target_arch = "wasm32")))]
 mod memory_test_support;
+
+pub(crate) struct PersistentPropertyProjectionReuse<'a> {
+    pub(crate) previous: &'a PersistentPropertyProjectionReader,
+    pub(crate) reusable_definitions: BTreeSet<(PersistentPropertyProjectionKind, LabelId, String)>,
+}
+
+pub(crate) struct ResidentPropertyProjectionIndexes<'a> {
+    pub(crate) property_index: &'a crate::graph_index::NodePropertyIndex,
+    pub(crate) composite_property_index: &'a crate::graph_index::CompositePropertyIndex,
+    pub(crate) full_text_property_index: &'a crate::graph_index::FullTextPropertyIndex,
+    pub(crate) relationship_property_index: &'a crate::graph_index::RelationshipPropertyIndex,
+    pub(crate) input_record_count: u64,
+}
+
+struct PreparedReuseDefinitions<'a> {
+    previous: &'a PersistentPropertyProjectionReader,
+    reusable_indices: BTreeSet<usize>,
+    has_non_empty_blocks: bool,
+    total_entries: u64,
+}
 
 pub struct PersistentPropertyProjectionWriter {
     source_admits: bool,
@@ -998,6 +1063,7 @@ impl PersistentPropertyProjectionWriter {
             definitions,
             nodes.into_iter().map(|record| record.map(Some)),
             descriptor_tree,
+            None,
         )
     }
 
@@ -1026,10 +1092,12 @@ impl PersistentPropertyProjectionWriter {
             definitions,
             nodes,
             descriptor_tree,
+            None,
         )
     }
 
-    pub(crate) fn write_checkpoint_steps<N, T>(
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn write_checkpoint_steps_with_reuse<N, T>(
         &self,
         path: &Path,
         generation: ManifestGeneration,
@@ -1037,6 +1105,7 @@ impl PersistentPropertyProjectionWriter {
         definitions: Vec<PersistentPropertyProjectionDefinition>,
         nodes: N,
         descriptor_tree: PersistentPropertyProjectionDescriptorTree,
+        reuse: Option<&PersistentPropertyProjectionReuse<'_>>,
     ) -> Result<PersistentPropertyProjectionWriteOutput, PersistentPropertyProjectionError>
     where
         N: IntoIterator<Item = Result<Option<T>, PersistentPropertyProjectionError>>,
@@ -1054,9 +1123,234 @@ impl PersistentPropertyProjectionWriter {
             definitions,
             nodes,
             descriptor_tree,
+            reuse,
         )
     }
 
+    /// Streams V1 projection blocks directly from already-sorted resident
+    /// in-memory graph property indexes, avoiding full node/relationship scans,
+    /// in-memory chunk sorts, and external spill runs.
+    pub(crate) fn write_from_resident_indexes(
+        &self,
+        path: &Path,
+        generation: ManifestGeneration,
+        source_commit_epoch: u64,
+        mut definitions: Vec<PersistentPropertyProjectionDefinition>,
+        indexes: ResidentPropertyProjectionIndexes<'_>,
+        descriptor_tree: PersistentPropertyProjectionDescriptorTree,
+    ) -> Result<PersistentPropertyProjectionWriteOutput, PersistentPropertyProjectionError> {
+        use std::ops::Bound;
+
+        let (descriptor_paths, descriptor_config) = descriptor_tree.into_parts();
+        let work = self.work.clone().unwrap_or_default();
+        self.check_artifacts_absent(path, &descriptor_paths, &work)?;
+        let (definition_count, definition_bytes) =
+            self.normalize_and_admit_definitions(&mut definitions, &work)?;
+        for definition in &mut definitions {
+            let unit = work.start_unit()?;
+            definition.complete = true;
+            unit.finish();
+        }
+        let tmp_path = path.with_extension("hawdb.tmp");
+        let _temporary_artifact = TemporaryProjectionArtifact(tmp_path.clone());
+        let inputs = ProjectionBuildInputs {
+            generation,
+            source_commit_epoch,
+            definitions: definitions.clone(),
+            definition_count,
+            definition_bytes,
+            input_records: indexes.input_record_count,
+            generated_entries: 0,
+            peak_resident_bytes: 0,
+            descriptor_paths,
+            descriptor_config,
+        };
+        let (mut artifact, mut metrics) = self.create_artifact_builder(&tmp_path, inputs, &work)?;
+        let mut generated_entries = 0u64;
+        let max_key_bytes = self.config.max_index_key_bytes.get();
+        let max_entries = self.config.max_generated_entries.get();
+
+        let mut push_entry = |artifact: &mut ProjectionArtifactBuilder,
+                              kind: PersistentPropertyProjectionKind,
+                              label_id: LabelId,
+                              property: &str,
+                              value: &Value,
+                              node_id: NodeId|
+         -> Result<(), PersistentPropertyProjectionError> {
+            let unit = work.start_unit()?;
+            let required_entries = generated_entries.saturating_add(1);
+            if required_entries > max_entries {
+                return Err(
+                    PersistentPropertyProjectionError::GeneratedEntryBudgetExceeded {
+                        required_entries,
+                        max_entries,
+                    },
+                );
+            }
+            generated_entries = required_entries;
+            artifact.push_borrowed(kind, label_id, property, value, node_id)?;
+            unit.finish();
+            Ok(())
+        };
+
+        for (def_idx, definition) in definitions.iter().enumerate() {
+            work.checkpoint()?;
+            match definition.kind {
+                PersistentPropertyProjectionKind::Equality
+                | PersistentPropertyProjectionKind::Range => {
+                    let is_range = definition.kind == PersistentPropertyProjectionKind::Range;
+                    let mut upper_prop = String::with_capacity(definition.property.len() + 1);
+                    upper_prop.push_str(&definition.property);
+                    upper_prop.push('\0');
+                    let first = (
+                        definition.label_id,
+                        Arc::<str>::from(definition.property.as_str()),
+                        Value::Null,
+                    );
+                    let last = (
+                        definition.label_id,
+                        Arc::<str>::from(upper_prop),
+                        Value::Null,
+                    );
+                    for ((_, _, value), posting) in indexes
+                        .property_index
+                        .range_bounds(Bound::Included(&first), Bound::Excluded(&last))
+                    {
+                        if is_range && !is_range_value(value) {
+                            continue;
+                        }
+                        if encoded_standalone_value_len(value)? > max_key_bytes {
+                            artifact.mark_definition_incomplete(def_idx);
+                            continue;
+                        }
+                        for node_id in posting.iter_copied() {
+                            push_entry(
+                                &mut artifact,
+                                definition.kind,
+                                definition.label_id,
+                                &definition.property,
+                                value,
+                                node_id,
+                            )?;
+                        }
+                    }
+                }
+                PersistentPropertyProjectionKind::FullText => {
+                    let mut upper_prop = String::with_capacity(definition.property.len() + 1);
+                    upper_prop.push_str(&definition.property);
+                    upper_prop.push('\0');
+                    let first = (
+                        definition.label_id,
+                        Arc::<str>::from(definition.property.as_str()),
+                        String::new(),
+                    );
+                    let last = (
+                        definition.label_id,
+                        Arc::<str>::from(upper_prop),
+                        String::new(),
+                    );
+                    for ((_, _, token), posting) in indexes
+                        .full_text_property_index
+                        .range_bounds(Bound::Included(&first), Bound::Excluded(&last))
+                    {
+                        let value = Value::String(token.clone());
+                        for node_id in posting.iter_copied() {
+                            push_entry(
+                                &mut artifact,
+                                definition.kind,
+                                definition.label_id,
+                                &definition.property,
+                                &value,
+                                node_id,
+                            )?;
+                        }
+                    }
+                }
+                PersistentPropertyProjectionKind::CompositeEquality => {
+                    let composite_properties =
+                        decode_composite_property_identity_inner(&definition.property, None)?;
+                    if composite_properties.is_empty() {
+                        continue;
+                    }
+                    let (first, last) = crate::statistics::composite_property_index_schema_bounds(
+                        definition.label_id,
+                        Arc::from(composite_properties),
+                    );
+                    for ((_, key), posting) in indexes
+                        .composite_property_index
+                        .range_bounds(Bound::Included(&first), Bound::Excluded(&last))
+                    {
+                        let value = Value::List(key.values.clone());
+                        if encoded_standalone_value_len(&value)? > max_key_bytes {
+                            artifact.mark_definition_incomplete(def_idx);
+                            continue;
+                        }
+                        for node_id in posting.iter_copied() {
+                            push_entry(
+                                &mut artifact,
+                                definition.kind,
+                                definition.label_id,
+                                &definition.property,
+                                &value,
+                                node_id,
+                            )?;
+                        }
+                    }
+                }
+                PersistentPropertyProjectionKind::RelationshipEquality
+                | PersistentPropertyProjectionKind::RelationshipRange => {
+                    let is_range =
+                        definition.kind == PersistentPropertyProjectionKind::RelationshipRange;
+                    let rel_type = RelTypeId(definition.label_id.0);
+                    let mut upper_prop = String::with_capacity(definition.property.len() + 1);
+                    upper_prop.push_str(&definition.property);
+                    upper_prop.push('\0');
+                    let first = (
+                        rel_type,
+                        Arc::<str>::from(definition.property.as_str()),
+                        Value::Null,
+                    );
+                    let last = (rel_type, Arc::<str>::from(upper_prop), Value::Null);
+                    for ((_, _, value), posting) in indexes
+                        .relationship_property_index
+                        .range_bounds(Bound::Included(&first), Bound::Excluded(&last))
+                    {
+                        if is_range && !is_range_value(value) {
+                            continue;
+                        }
+                        if encoded_standalone_value_len(value)? > max_key_bytes {
+                            artifact.mark_definition_incomplete(def_idx);
+                            continue;
+                        }
+                        for rel_id in posting.iter_copied() {
+                            push_entry(
+                                &mut artifact,
+                                definition.kind,
+                                definition.label_id,
+                                &definition.property,
+                                value,
+                                NodeId(rel_id.0),
+                            )?;
+                        }
+                    }
+                }
+            }
+        }
+        metrics.generated_entries = generated_entries;
+        let runs = ProjectionSpillRuns::new(path, generation, self.config, work.clone());
+        let mut prepared = artifact.finish()?;
+        prepared.report = metrics.into_report(&prepared, &runs);
+        self.publish_prepared_artifact(
+            path,
+            &tmp_path,
+            generation,
+            source_commit_epoch,
+            prepared,
+            &work,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
     fn write_borrowed_steps<N, T>(
         &self,
         path: &Path,
@@ -1065,6 +1359,7 @@ impl PersistentPropertyProjectionWriter {
         definitions: Vec<PersistentPropertyProjectionDefinition>,
         nodes: N,
         descriptor_tree: PersistentPropertyProjectionDescriptorTree,
+        reuse: Option<&PersistentPropertyProjectionReuse<'_>>,
     ) -> Result<PersistentPropertyProjectionWriteOutput, PersistentPropertyProjectionError>
     where
         N: IntoIterator<Item = Result<Option<T>, PersistentPropertyProjectionError>>,
@@ -1077,50 +1372,48 @@ impl PersistentPropertyProjectionWriter {
             definitions,
             nodes,
             descriptor_tree,
+            reuse,
         )
     }
 
-    fn write_fallible_inner<N, T>(
+    fn check_artifacts_absent(
         &self,
         path: &Path,
-        generation: ManifestGeneration,
-        source_commit_epoch: u64,
-        mut definitions: Vec<PersistentPropertyProjectionDefinition>,
-        nodes: N,
-        descriptor_tree: PersistentPropertyProjectionDescriptorTree,
-    ) -> Result<PersistentPropertyProjectionWriteOutput, PersistentPropertyProjectionError>
-    where
-        N: IntoIterator<Item = Result<Option<T>, PersistentPropertyProjectionError>>,
-        T: PropertyProjectionRecord,
-    {
-        let (descriptor_paths, descriptor_config) = descriptor_tree.into_parts();
-        let work = self.work.clone().unwrap_or_default();
-        {
-            let unit = work.start_unit()?;
-            let _wave = work.io_wave()?;
-            for artifact in [
-                path,
-                &descriptor_paths.page_artifact,
-                &descriptor_paths.root_manifest,
-            ] {
-                if artifact.exists() {
-                    return Err(PersistentPropertyProjectionError::Io(std::io::Error::new(
-                        std::io::ErrorKind::AlreadyExists,
-                        format!(
-                            "immutable property projection artifact {} already exists",
-                            artifact.display()
-                        ),
-                    )));
-                }
+        descriptor_paths: &GraphDescriptorTreePaths,
+        work: &CheckpointWorkContext,
+    ) -> Result<(), PersistentPropertyProjectionError> {
+        let unit = work.start_unit()?;
+        let _wave = work.io_wave()?;
+        for artifact in [
+            path,
+            &descriptor_paths.page_artifact,
+            &descriptor_paths.root_manifest,
+        ] {
+            if artifact.exists() {
+                return Err(PersistentPropertyProjectionError::Io(std::io::Error::new(
+                    std::io::ErrorKind::AlreadyExists,
+                    format!(
+                        "immutable property projection artifact {} already exists",
+                        artifact.display()
+                    ),
+                )));
             }
-            unit.finish();
         }
+        unit.finish();
+        Ok(())
+    }
+
+    fn normalize_and_admit_definitions(
+        &self,
+        definitions: &mut Vec<PersistentPropertyProjectionDefinition>,
+        work: &CheckpointWorkContext,
+    ) -> Result<(usize, u64), PersistentPropertyProjectionError> {
         if self.work.is_some() {
             // Bound the controlled sort before starting it. Automatic callers
             // already validate these definitions while collecting them.
             let mut input_admission =
                 PersistentPropertyProjectionDefinitionAdmission::new(self.config);
-            for definition in &definitions {
+            for definition in definitions.iter() {
                 let unit = work.start_unit()?;
                 input_admission.admit(definition)?;
                 unit.finish();
@@ -1142,233 +1435,30 @@ impl PersistentPropertyProjectionWriter {
         }
         let mut definition_admission =
             PersistentPropertyProjectionDefinitionAdmission::new(self.config);
-        for definition in &definitions {
+        for definition in definitions.iter() {
             let unit = work.start_unit()?;
             definition_admission.admit(definition)?;
             unit.finish();
         }
-        let definition_count = definition_admission.definition_count();
-        let definition_bytes = definition_admission.resident_bytes();
-        let by_subject = definition_plan::prepare(&definitions, &work)?;
-        for definition in &mut definitions {
-            let unit = work.start_unit()?;
-            definition.complete = true;
-            unit.finish();
-        }
-        let mut runs = ProjectionSpillRuns::new(path, generation, self.config, work.clone());
-        let mut chunk = Vec::new();
-        let mut chunk_bytes = 0u64;
-        let mut generated_entries = 0u64;
-        let mut input_records = 0u64;
-        let mut peak_resident_bytes = 0u64;
-        let mut records = nodes.into_iter();
-        loop {
-            let (record, unit) = work.next_input(&mut records, self.source_admits)?;
-            let Some(record) = record else {
-                unit.finish();
-                break;
-            };
-            let Some(record) = record? else {
-                unit.finish();
-                continue;
-            };
-            work.checkpoint()?;
-            input_records = input_records.saturating_add(1);
-            let (labels, rel_type, properties, entity_id) = if let Some(node) = record.node() {
-                (
-                    Some(&node.labels),
-                    None,
-                    &node.properties,
-                    NodeId(node.id.0),
-                )
-            } else {
-                let relationship = record
-                    .relationship()
-                    .expect("projection record has one kind");
-                (
-                    None,
-                    Some(relationship.rel_type),
-                    &relationship.properties,
-                    NodeId(relationship.id.0),
-                )
-            };
-            let subjects = labels
-                .into_iter()
-                .flatten()
-                .copied()
-                .map(ProjectionSubject::Node)
-                .chain(rel_type.into_iter().map(ProjectionSubject::Relationship));
-            unit.finish();
-            for subject in subjects {
-                work.checkpoint()?;
-                let Some(indexes) = by_subject.get(&subject) else {
-                    continue;
-                };
-                for prepared in indexes {
-                    let unit = work.start_unit()?;
-                    let definition_index = prepared.definition_index;
-                    let definition = &definitions[definition_index];
-                    unit.finish();
-                    match definition.kind {
-                        PersistentPropertyProjectionKind::Equality
-                        | PersistentPropertyProjectionKind::RelationshipEquality => {
-                            let Some(value) = properties.get(&definition.property) else {
-                                continue;
-                            };
-                            let unit = work.start_unit()?;
-                            let encoded = encode_standalone_value(value)?;
-                            if encoded.len() as u64 > self.config.max_index_key_bytes.get() {
-                                definitions[definition_index].complete = false;
-                                unit.finish();
-                                continue;
-                            }
-                            self.emit(
-                                EntryKey {
-                                    kind: definition.kind,
-                                    label_id: definition.label_id,
-                                    property: definition.property.clone(),
-                                    value: value.clone(),
-                                    node_id: entity_id,
-                                },
-                                &mut runs,
-                                &mut chunk,
-                                &mut chunk_bytes,
-                                &mut generated_entries,
-                                &mut peak_resident_bytes,
-                            )?;
-                            unit.finish();
-                        }
-                        PersistentPropertyProjectionKind::Range
-                        | PersistentPropertyProjectionKind::RelationshipRange => {
-                            let Some(value) = properties.get(&definition.property) else {
-                                continue;
-                            };
-                            if !is_range_value(value) {
-                                continue;
-                            }
-                            let unit = work.start_unit()?;
-                            let encoded = encode_standalone_value(value)?;
-                            if encoded.len() as u64 > self.config.max_index_key_bytes.get() {
-                                definitions[definition_index].complete = false;
-                                unit.finish();
-                                continue;
-                            }
-                            self.emit(
-                                EntryKey {
-                                    kind: definition.kind,
-                                    label_id: definition.label_id,
-                                    property: definition.property.clone(),
-                                    value: value.clone(),
-                                    node_id: entity_id,
-                                },
-                                &mut runs,
-                                &mut chunk,
-                                &mut chunk_bytes,
-                                &mut generated_entries,
-                                &mut peak_resident_bytes,
-                            )?;
-                            unit.finish();
-                        }
-                        PersistentPropertyProjectionKind::FullText => {
-                            let Some(value) = properties.get(&definition.property) else {
-                                continue;
-                            };
-                            let Value::String(value) = value else {
-                                continue;
-                            };
-                            let mut tokens = full_text_tokens_streaming(value);
-                            loop {
-                                let unit = work.start_unit()?;
-                                let Some(token) = tokens.next() else {
-                                    unit.finish();
-                                    break;
-                                };
-                                self.emit(
-                                    EntryKey {
-                                        kind: definition.kind,
-                                        label_id: definition.label_id,
-                                        property: definition.property.clone(),
-                                        value: Value::String(token),
-                                        node_id: entity_id,
-                                    },
-                                    &mut runs,
-                                    &mut chunk,
-                                    &mut chunk_bytes,
-                                    &mut generated_entries,
-                                    &mut peak_resident_bytes,
-                                )?;
-                                unit.finish();
-                            }
-                        }
-                        PersistentPropertyProjectionKind::CompositeEquality => {
-                            let unit = work.start_unit()?;
-                            let ProjectionValueSource::Composite(composite_properties) =
-                                &prepared.value_source
-                            else {
-                                return Err(PersistentPropertyProjectionError::Corrupt(
-                                    "composite property projection has a scalar value source"
-                                        .to_string(),
-                                ));
-                            };
-                            let Some(values) = composite_properties
-                                .iter()
-                                .map(|property| properties.get(property).cloned())
-                                .collect::<Option<Vec<_>>>()
-                            else {
-                                unit.finish();
-                                continue;
-                            };
-                            let value = Value::List(values);
-                            let encoded = encode_standalone_value(&value)?;
-                            if encoded.len() as u64 > self.config.max_index_key_bytes.get() {
-                                definitions[definition_index].complete = false;
-                                unit.finish();
-                                continue;
-                            }
-                            self.emit(
-                                EntryKey {
-                                    kind: definition.kind,
-                                    label_id: definition.label_id,
-                                    property: definition.property.clone(),
-                                    value,
-                                    node_id: entity_id,
-                                },
-                                &mut runs,
-                                &mut chunk,
-                                &mut chunk_bytes,
-                                &mut generated_entries,
-                                &mut peak_resident_bytes,
-                            )?;
-                            unit.finish();
-                        }
-                    }
-                }
-            }
-        }
-        if !chunk.is_empty() {
-            runs.spill(&mut chunk)?;
-        }
-        runs.compact()?;
-        let tmp_path = path.with_extension("hawdb.tmp");
-        let _temporary_artifact = TemporaryProjectionArtifact(tmp_path.clone());
-        let prepared = self.merge_runs(
-            &tmp_path,
-            generation,
-            source_commit_epoch,
-            definitions,
-            definition_count,
-            definition_bytes,
-            input_records,
-            generated_entries,
-            peak_resident_bytes,
-            &runs,
-            descriptor_paths,
-            descriptor_config,
-        )?;
+        Ok((
+            definition_admission.definition_count(),
+            definition_admission.resident_bytes(),
+        ))
+    }
+
+    fn publish_prepared_artifact(
+        &self,
+        path: &Path,
+        tmp_path: &Path,
+        generation: ManifestGeneration,
+        source_commit_epoch: u64,
+        prepared: PreparedPropertyProjectionArtifact,
+        work: &CheckpointWorkContext,
+    ) -> Result<PersistentPropertyProjectionWriteOutput, PersistentPropertyProjectionError> {
         {
             let unit = work.start_unit()?;
             let _wave = work.io_wave()?;
-            durable_replace_file(&tmp_path, path)?;
+            durable_replace_file(tmp_path, path)?;
             unit.finish();
         }
         let descriptor_tree = prepared.descriptor_tree.publish()?;
@@ -1403,13 +1493,490 @@ impl PersistentPropertyProjectionWriter {
         })
     }
 
+    fn prepare_reuse_definitions<'a>(
+        &self,
+        definitions: &[PersistentPropertyProjectionDefinition],
+        reuse: &'a PersistentPropertyProjectionReuse<'a>,
+        work: &CheckpointWorkContext,
+    ) -> Result<Option<PreparedReuseDefinitions<'a>>, PersistentPropertyProjectionError> {
+        if reuse.reusable_definitions.is_empty() || reuse.previous.is_poisoned() {
+            return Ok(None);
+        }
+        let max_entries = self.config.max_generated_entries.get();
+        let max_key_bytes = self.config.max_index_key_bytes.get();
+        let mut reusable_indices = BTreeSet::new();
+        let mut has_non_empty_blocks = false;
+        let mut total_entries = 0u64;
+        let mut prev_file: Option<File> = None;
+        for (def_idx, definition) in definitions.iter().enumerate() {
+            let unit = work.start_unit()?;
+            let key = (
+                definition.kind,
+                definition.label_id,
+                definition.property.clone(),
+            );
+            let eligible = reuse.reusable_definitions.contains(&key)
+                && reuse.previous.manifest().supports(
+                    definition.label_id,
+                    &definition.property,
+                    definition.kind,
+                );
+            unit.finish();
+            if !eligible {
+                continue;
+            }
+            let header_bytes = 8u64
+                .saturating_add(8)
+                .saturating_add(8)
+                .saturating_add(1)
+                .saturating_add(4)
+                .saturating_add(4)
+                .saturating_add(definition.property.len() as u64)
+                .saturating_add(4);
+            let hard_max = self.config.target_block_bytes.get().max(
+                max_key_bytes
+                    .saturating_add(header_bytes)
+                    .saturating_add(16),
+            );
+            let prefix = property_projection_descriptor_prefix(
+                definition.kind,
+                definition.label_id,
+                &definition.property,
+            );
+            let mut compatible = true;
+            let mut def_has_blocks = false;
+            let mut running_entries = total_entries;
+            let mut scan_error = None;
+            let scan_result = reuse.previous.descriptor_reader.scan_prefix(
+                &prefix,
+                GraphDescriptorTreeReadLimits::default(),
+                |entry_key, entry_value| {
+                    let step = (|| -> Result<
+                        GraphDescriptorTreeScanControl,
+                        PersistentPropertyProjectionError,
+                    > {
+                        let unit = work.start_unit()?;
+                        let block =
+                            PersistentPropertyProjectionBlockDescriptor::decode_descriptor_tree_entry(
+                                entry_key,
+                                entry_value,
+                            )?;
+                        if block.length.get() < 24
+                            || block.length.get() > hard_max
+                            || encoded_standalone_value_len(&block.min_key)? > max_key_bytes
+                            || encoded_standalone_value_len(&block.max_key)? > max_key_bytes
+                        {
+                            compatible = false;
+                            unit.finish();
+                            return Ok(GraphDescriptorTreeScanControl::Stop);
+                        }
+                        let max_possible_key_len = block
+                            .length
+                            .get()
+                            .saturating_sub(header_bytes)
+                            .saturating_sub(u64::from(block.entry_count).saturating_mul(12));
+                        if block.entry_count > 2
+                            && max_possible_key_len > max_key_bytes
+                            && !reuse_block_keys_within_limit(
+                                &mut prev_file,
+                                reuse.previous,
+                                &block,
+                                header_bytes,
+                                max_key_bytes,
+                                work,
+                            )?
+                        {
+                            compatible = false;
+                            unit.finish();
+                            return Ok(GraphDescriptorTreeScanControl::Stop);
+                        }
+                        let required_entries =
+                            running_entries.saturating_add(u64::from(block.entry_count));
+                        if required_entries > max_entries {
+                            unit.finish();
+                            return Err(
+                                PersistentPropertyProjectionError::GeneratedEntryBudgetExceeded {
+                                    required_entries,
+                                    max_entries,
+                                },
+                            );
+                        }
+                        running_entries = required_entries;
+                        def_has_blocks = true;
+                        unit.finish();
+                        Ok(GraphDescriptorTreeScanControl::Continue)
+                    })();
+                    match step {
+                        Ok(control) => Ok(control),
+                        Err(error) => {
+                            scan_error = Some(error);
+                            Ok(GraphDescriptorTreeScanControl::Stop)
+                        }
+                    }
+                },
+            );
+            if let Some(error) = scan_error {
+                return Err(error);
+            }
+            match scan_result {
+                Ok(_) => {}
+                Err(GraphDescriptorTreeError::Admission(_)) => {
+                    compatible = false;
+                }
+                Err(error) => return Err(error.into()),
+            }
+            if compatible {
+                total_entries = running_entries;
+                has_non_empty_blocks |= def_has_blocks;
+                reusable_indices.insert(def_idx);
+            }
+        }
+        if reusable_indices.is_empty() {
+            Ok(None)
+        } else {
+            Ok(Some(PreparedReuseDefinitions {
+                previous: reuse.previous,
+                reusable_indices,
+                has_non_empty_blocks,
+                total_entries,
+            }))
+        }
+    }
+}
+
+fn reuse_block_keys_within_limit(
+    prev_file: &mut Option<File>,
+    previous: &PersistentPropertyProjectionReader,
+    block: &PersistentPropertyProjectionBlockDescriptor,
+    header_bytes: u64,
+    max_key_bytes: u64,
+    work: &CheckpointWorkContext,
+) -> Result<bool, PersistentPropertyProjectionError> {
+    if prev_file.is_none() {
+        *prev_file = Some(File::open(&previous.path)?);
+    }
+    let file = prev_file.as_mut().expect("previous projection file opened");
+    let encoded = {
+        let _wave = work.io_wave()?;
+        read_projection_block_uncached(file, block, previous.max_block_bytes)?
+    };
+    let mut cursor = usize::try_from(header_bytes).map_err(|_| {
+        PersistentPropertyProjectionError::Corrupt(
+            "property projection block header size overflows usize".to_string(),
+        )
+    })?;
+    if cursor > encoded.len() {
+        return Ok(false);
+    }
+    for _ in 0..block.entry_count {
+        let Some(len_end) = cursor.checked_add(4) else {
+            return Ok(false);
+        };
+        if len_end > encoded.len() {
+            return Ok(false);
+        }
+        let value_len = u64::from(u32::from_le_bytes(
+            encoded[cursor..len_end].try_into().expect("u32"),
+        ));
+        if value_len > max_key_bytes {
+            return Ok(false);
+        }
+        let Some(next) = usize::try_from(value_len)
+            .ok()
+            .and_then(|len| len_end.checked_add(len))
+            .and_then(|end| end.checked_add(8))
+        else {
+            return Ok(false);
+        };
+        if next > encoded.len() {
+            return Ok(false);
+        }
+        cursor = next;
+    }
+    Ok(cursor == encoded.len())
+}
+
+impl PersistentPropertyProjectionWriter {
     #[allow(clippy::too_many_arguments)]
+    fn write_fallible_inner<N, T>(
+        &self,
+        path: &Path,
+        generation: ManifestGeneration,
+        source_commit_epoch: u64,
+        mut definitions: Vec<PersistentPropertyProjectionDefinition>,
+        nodes: N,
+        descriptor_tree: PersistentPropertyProjectionDescriptorTree,
+        reuse: Option<&PersistentPropertyProjectionReuse<'_>>,
+    ) -> Result<PersistentPropertyProjectionWriteOutput, PersistentPropertyProjectionError>
+    where
+        N: IntoIterator<Item = Result<Option<T>, PersistentPropertyProjectionError>>,
+        T: PropertyProjectionRecord,
+    {
+        let (descriptor_paths, descriptor_config) = descriptor_tree.into_parts();
+        let work = self.work.clone().unwrap_or_default();
+        self.check_artifacts_absent(path, &descriptor_paths, &work)?;
+        let (definition_count, definition_bytes) =
+            self.normalize_and_admit_definitions(&mut definitions, &work)?;
+        let prepared_reuse = match reuse {
+            Some(reuse) => self.prepare_reuse_definitions(&definitions, reuse, &work)?,
+            None => None,
+        };
+        let skip_indices: BTreeSet<usize> = prepared_reuse
+            .as_ref()
+            .map(|prepared| prepared.reusable_indices.clone())
+            .unwrap_or_default();
+        let all_definitions_reused =
+            !definitions.is_empty() && skip_indices.len() == definitions.len();
+        let by_subject = definition_plan::prepare_filtered(&definitions, &skip_indices, &work)?;
+        for definition in &mut definitions {
+            let unit = work.start_unit()?;
+            definition.complete = true;
+            unit.finish();
+        }
+        let mut runs = ProjectionSpillRuns::new(path, generation, self.config, work.clone());
+        let mut chunk = ProjectionChunk::new(
+            &work,
+            usize::try_from(self.config.memory_budget_bytes.get()).unwrap_or(usize::MAX),
+        );
+        let mut generated_entries = prepared_reuse
+            .as_ref()
+            .map_or(0u64, |prepared| prepared.total_entries);
+        let mut input_records = 0u64;
+        let mut peak_resident_bytes = 0u64;
+        if !all_definitions_reused {
+            let mut records = nodes.into_iter();
+            loop {
+                let (record, unit) = work.next_input(&mut records, self.source_admits)?;
+                let Some(record) = record else {
+                    unit.finish();
+                    break;
+                };
+                let Some(record) = record? else {
+                    unit.finish();
+                    continue;
+                };
+                work.checkpoint()?;
+                input_records = input_records.saturating_add(1);
+                let (labels, rel_type, properties, entity_id) = if let Some(node) = record.node() {
+                    (
+                        Some(&node.labels),
+                        None,
+                        &node.properties,
+                        NodeId(node.id.0),
+                    )
+                } else {
+                    let relationship = record
+                        .relationship()
+                        .expect("projection record has one kind");
+                    (
+                        None,
+                        Some(relationship.rel_type),
+                        &relationship.properties,
+                        NodeId(relationship.id.0),
+                    )
+                };
+                let subjects = labels
+                    .into_iter()
+                    .flatten()
+                    .copied()
+                    .map(ProjectionSubject::Node)
+                    .chain(rel_type.into_iter().map(ProjectionSubject::Relationship));
+                unit.finish();
+                for subject in subjects {
+                    work.checkpoint()?;
+                    let Some(indexes) = by_subject.get(&subject) else {
+                        continue;
+                    };
+                    for prepared in indexes {
+                        let unit = work.start_unit()?;
+                        let definition_index = prepared.definition_index;
+                        let definition = &definitions[definition_index];
+                        unit.finish();
+                        match definition.kind {
+                            PersistentPropertyProjectionKind::Equality
+                            | PersistentPropertyProjectionKind::RelationshipEquality => {
+                                let Some(value) = properties.get(&definition.property) else {
+                                    continue;
+                                };
+                                let unit = work.start_unit()?;
+                                if encoded_standalone_value_len(value)?
+                                    > self.config.max_index_key_bytes.get()
+                                {
+                                    definitions[definition_index].complete = false;
+                                    unit.finish();
+                                    continue;
+                                }
+                                self.emit(
+                                    EntryKey {
+                                        kind: definition.kind,
+                                        label_id: definition.label_id,
+                                        property: definition.property.clone(),
+                                        value: value.clone(),
+                                        node_id: entity_id,
+                                    },
+                                    &mut runs,
+                                    &mut chunk,
+                                    &mut generated_entries,
+                                    &mut peak_resident_bytes,
+                                )?;
+                                unit.finish();
+                            }
+                            PersistentPropertyProjectionKind::Range
+                            | PersistentPropertyProjectionKind::RelationshipRange => {
+                                let Some(value) = properties.get(&definition.property) else {
+                                    continue;
+                                };
+                                if !is_range_value(value) {
+                                    continue;
+                                }
+                                let unit = work.start_unit()?;
+                                if encoded_standalone_value_len(value)?
+                                    > self.config.max_index_key_bytes.get()
+                                {
+                                    definitions[definition_index].complete = false;
+                                    unit.finish();
+                                    continue;
+                                }
+                                self.emit(
+                                    EntryKey {
+                                        kind: definition.kind,
+                                        label_id: definition.label_id,
+                                        property: definition.property.clone(),
+                                        value: value.clone(),
+                                        node_id: entity_id,
+                                    },
+                                    &mut runs,
+                                    &mut chunk,
+                                    &mut generated_entries,
+                                    &mut peak_resident_bytes,
+                                )?;
+                                unit.finish();
+                            }
+                            PersistentPropertyProjectionKind::FullText => {
+                                let Some(value) = properties.get(&definition.property) else {
+                                    continue;
+                                };
+                                let Value::String(value) = value else {
+                                    continue;
+                                };
+                                let mut tokens = full_text_tokens_streaming(value);
+                                loop {
+                                    let unit = work.start_unit()?;
+                                    let Some(token) = tokens.next() else {
+                                        unit.finish();
+                                        break;
+                                    };
+                                    self.emit(
+                                        EntryKey {
+                                            kind: definition.kind,
+                                            label_id: definition.label_id,
+                                            property: definition.property.clone(),
+                                            value: Value::String(token),
+                                            node_id: entity_id,
+                                        },
+                                        &mut runs,
+                                        &mut chunk,
+                                        &mut generated_entries,
+                                        &mut peak_resident_bytes,
+                                    )?;
+                                    unit.finish();
+                                }
+                            }
+                            PersistentPropertyProjectionKind::CompositeEquality => {
+                                let unit = work.start_unit()?;
+                                let ProjectionValueSource::Composite(composite_properties) =
+                                    &prepared.value_source
+                                else {
+                                    return Err(PersistentPropertyProjectionError::Corrupt(
+                                        "composite property projection has a scalar value source"
+                                            .to_string(),
+                                    ));
+                                };
+                                let Some(values) = composite_properties
+                                    .iter()
+                                    .map(|property| properties.get(property).cloned())
+                                    .collect::<Option<Vec<_>>>()
+                                else {
+                                    unit.finish();
+                                    continue;
+                                };
+                                let value = Value::List(values);
+                                if encoded_standalone_value_len(&value)?
+                                    > self.config.max_index_key_bytes.get()
+                                {
+                                    definitions[definition_index].complete = false;
+                                    unit.finish();
+                                    continue;
+                                }
+                                self.emit(
+                                    EntryKey {
+                                        kind: definition.kind,
+                                        label_id: definition.label_id,
+                                        property: definition.property.clone(),
+                                        value,
+                                        node_id: entity_id,
+                                    },
+                                    &mut runs,
+                                    &mut chunk,
+                                    &mut generated_entries,
+                                    &mut peak_resident_bytes,
+                                )?;
+                                unit.finish();
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        let tmp_path = path.with_extension("hawdb.tmp");
+        let _temporary_artifact = TemporaryProjectionArtifact(tmp_path.clone());
+        let inputs = ProjectionBuildInputs {
+            generation,
+            source_commit_epoch,
+            definitions,
+            definition_count,
+            definition_bytes,
+            input_records,
+            generated_entries,
+            peak_resident_bytes,
+            descriptor_paths,
+            descriptor_config,
+        };
+        let prepared = if runs.paths.is_empty() {
+            // Everything fit in memory without spilling: sort and deduplicate
+            // in-place and write blocks directly without temp run I/O (#2204).
+            let prepared = self.write_in_memory_chunk(
+                &tmp_path,
+                inputs,
+                &mut chunk.entries,
+                &runs,
+                prepared_reuse.as_ref(),
+            )?;
+            drop(chunk);
+            prepared
+        } else {
+            if !chunk.entries.is_empty() {
+                runs.spill(&mut chunk.entries)?;
+            }
+            drop(chunk);
+            runs.compact()?;
+            self.merge_runs(&tmp_path, inputs, &runs, prepared_reuse.as_ref())?
+        };
+        self.publish_prepared_artifact(
+            path,
+            &tmp_path,
+            generation,
+            source_commit_epoch,
+            prepared,
+            &work,
+        )
+    }
+
     fn emit(
         &self,
         entry: EntryKey,
         runs: &mut ProjectionSpillRuns,
-        chunk: &mut Vec<EntryKey>,
-        chunk_bytes: &mut u64,
+        chunk: &mut ProjectionChunk,
         generated_entries: &mut u64,
         peak_resident_bytes: &mut u64,
     ) -> Result<(), PersistentPropertyProjectionError> {
@@ -1430,60 +1997,56 @@ impl PersistentPropertyProjectionWriter {
                 max_bytes: self.config.memory_budget_bytes.get(),
             });
         }
-        if !chunk.is_empty()
-            && chunk_bytes.saturating_add(entry_bytes) > self.config.memory_budget_bytes.get()
+        if !chunk.entries.is_empty()
+            && chunk.bytes.saturating_add(entry_bytes) > self.config.memory_budget_bytes.get()
         {
-            runs.spill(chunk)?;
-            *chunk_bytes = 0;
+            runs.spill(&mut chunk.entries)?;
+            chunk.bytes = 0;
         }
-        *chunk_bytes = chunk_bytes.saturating_add(entry_bytes);
-        *peak_resident_bytes = (*peak_resident_bytes).max(*chunk_bytes);
+        let next_chunk_bytes = chunk.bytes.saturating_add(entry_bytes);
+        let next_len = chunk.entries.len().saturating_add(1);
+        let next_cap = if next_len <= chunk.entries.capacity() {
+            chunk.entries.capacity()
+        } else {
+            next_len.max(chunk.entries.capacity().saturating_mul(2))
+        };
+        let extra_cap_bytes = next_cap
+            .saturating_sub(next_len)
+            .saturating_mul(std::mem::size_of::<EntryKey>());
+        chunk.memory.charge_to(
+            usize::try_from(next_chunk_bytes)
+                .unwrap_or(usize::MAX)
+                .saturating_add(extra_cap_bytes),
+        )?;
+        chunk.bytes = next_chunk_bytes;
+        *peak_resident_bytes = (*peak_resident_bytes).max(chunk.bytes);
         *generated_entries = required_entries;
-        chunk.push(entry);
+        chunk.entries.push(entry);
         unit.finish();
         Ok(())
     }
 
-    #[allow(clippy::too_many_arguments)]
-    fn merge_runs(
+    fn create_artifact_builder(
         &self,
         path: &Path,
-        generation: ManifestGeneration,
-        source_commit_epoch: u64,
-        definitions: Vec<PersistentPropertyProjectionDefinition>,
-        definition_count: usize,
-        definition_bytes: u64,
-        input_records: u64,
-        generated_entries: u64,
-        peak_resident_bytes: u64,
-        runs: &ProjectionSpillRuns,
-        descriptor_paths: GraphDescriptorTreePaths,
-        descriptor_config: GraphDescriptorTreeBuildConfig,
-    ) -> Result<PreparedPropertyProjectionArtifact, PersistentPropertyProjectionError> {
-        let work = &runs.work;
-        let mut readers = runs
-            .paths
-            .iter()
-            .map(|path| {
-                let unit = work.start_unit()?;
-                let _wave = work.io_wave()?;
-                let reader = ProjectionRunReader::open(path, self.config.max_index_key_bytes)?;
-                unit.finish();
-                Ok::<_, PersistentPropertyProjectionError>(reader)
-            })
-            .collect::<Result<Vec<_>, _>>()?;
-        let mut current = Vec::with_capacity(readers.len());
-        let mut heap = BinaryHeap::new();
-        for (index, reader) in readers.iter_mut().enumerate() {
-            let unit = work.start_unit()?;
-            let _wave = work.io_wave()?;
-            let key = reader.next_key()?;
-            if let Some(key) = &key {
-                heap.push(Reverse((key.clone(), index)));
-            }
-            current.push(key);
-            unit.finish();
-        }
+        inputs: ProjectionBuildInputs,
+        work: &CheckpointWorkContext,
+    ) -> Result<
+        (ProjectionArtifactBuilder, ProjectionBuildMetrics),
+        PersistentPropertyProjectionError,
+    > {
+        let ProjectionBuildInputs {
+            generation,
+            source_commit_epoch,
+            definitions,
+            definition_count,
+            definition_bytes,
+            input_records,
+            generated_entries,
+            peak_resident_bytes,
+            descriptor_paths,
+            descriptor_config,
+        } = inputs;
         let file = {
             let unit = work.start_unit()?;
             let _wave = work.io_wave()?;
@@ -1500,7 +2063,7 @@ impl PersistentPropertyProjectionWriter {
             descriptor_config,
             work.clone(),
         )?;
-        let mut artifact = ProjectionArtifactBuilder::new(
+        let builder = ProjectionArtifactBuilder::new(
             file,
             generation,
             definitions,
@@ -1508,41 +2071,277 @@ impl PersistentPropertyProjectionWriter {
             descriptor_tree,
             work.clone(),
         )?;
-        let mut previous = None;
-        while let Some(Reverse((key, run_index))) = heap.pop() {
+        Ok((
+            builder,
+            ProjectionBuildMetrics {
+                definition_count,
+                definition_bytes,
+                input_records,
+                generated_entries,
+                peak_resident_bytes,
+            },
+        ))
+    }
+
+    fn write_in_memory_chunk(
+        &self,
+        path: &Path,
+        inputs: ProjectionBuildInputs,
+        chunk: &mut Vec<EntryKey>,
+        runs: &ProjectionSpillRuns,
+        reuse: Option<&PreparedReuseDefinitions<'_>>,
+    ) -> Result<PreparedPropertyProjectionArtifact, PersistentPropertyProjectionError> {
+        let work = &runs.work;
+        if !chunk.is_empty() {
             let unit = work.start_unit()?;
-            if current[run_index].as_ref() != Some(&key) {
-                return Err(PersistentPropertyProjectionError::Corrupt(
-                    "property projection spill heap does not match its reader".to_string(),
-                ));
-            }
-            if previous.as_ref() != Some(&key) {
-                artifact.push(key.clone())?;
-                previous = Some(key);
-            }
-            current[run_index] = {
+            chunk.sort_unstable();
+            chunk.dedup();
+            unit.finish();
+        }
+        let definitions = inputs.definitions.clone();
+        let (mut artifact, metrics) = self.create_artifact_builder(path, inputs, work)?;
+        emit_sorted_entries_with_reuse(
+            &mut artifact,
+            &definitions,
+            chunk.drain(..).map(Ok),
+            reuse,
+            work,
+        )?;
+        let mut prepared = artifact.finish()?;
+        prepared.report = metrics.into_report(&prepared, runs);
+        Ok(prepared)
+    }
+
+    fn merge_runs(
+        &self,
+        path: &Path,
+        inputs: ProjectionBuildInputs,
+        runs: &ProjectionSpillRuns,
+        reuse: Option<&PreparedReuseDefinitions<'_>>,
+    ) -> Result<PreparedPropertyProjectionArtifact, PersistentPropertyProjectionError> {
+        let work = &runs.work;
+        let mut merge_memory = CheckpointMemoryCharge::new(
+            work,
+            usize::try_from(self.config.memory_budget_bytes.get()).unwrap_or(usize::MAX),
+        );
+        let merge_bytes = runs
+            .paths
+            .len()
+            .saturating_mul(8 * 1024 + std::mem::size_of::<Reverse<(EntryKey, usize)>>());
+        merge_memory.charge_to(merge_bytes)?;
+        let mut readers = runs
+            .paths
+            .iter()
+            .map(|path| {
+                let unit = work.start_unit()?;
                 let _wave = work.io_wave()?;
-                readers[run_index].next_key()?
-            };
-            if let Some(next) = &current[run_index] {
-                heap.push(Reverse((next.clone(), run_index)));
+                let reader = ProjectionRunReader::open(path, self.config.max_index_key_bytes)?;
+                unit.finish();
+                Ok::<_, PersistentPropertyProjectionError>(reader)
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        let mut heap = BinaryHeap::with_capacity(readers.len());
+        for (index, reader) in readers.iter_mut().enumerate() {
+            let unit = work.start_unit()?;
+            let _wave = work.io_wave()?;
+            if let Some(key) = reader.next_key()? {
+                heap.push(Reverse((key, index)));
             }
             unit.finish();
         }
+        let definitions = inputs.definitions.clone();
+        let (mut artifact, metrics) = self.create_artifact_builder(path, inputs, work)?;
+        let mut previous: Option<EntryKey> = None;
+        let merged_iter = std::iter::from_fn(|| {
+            while let Some(Reverse((key, run_index))) = heap.pop() {
+                let next = {
+                    let _wave = match work.io_wave() {
+                        Ok(wave) => wave,
+                        Err(error) => {
+                            return Some(Err(PersistentPropertyProjectionError::Work(error)))
+                        }
+                    };
+                    match readers[run_index].next_key() {
+                        Ok(next) => next,
+                        Err(error) => return Some(Err(error)),
+                    }
+                };
+                if let Some(next) = next {
+                    heap.push(Reverse((next, run_index)));
+                }
+                if record_unique_entry_key(&mut previous, &key) {
+                    return Some(Ok(key));
+                }
+            }
+            None
+        });
+        emit_sorted_entries_with_reuse(&mut artifact, &definitions, merged_iter, reuse, work)?;
         let mut prepared = artifact.finish()?;
-        prepared.report = PersistentPropertyProjectionBuildReport {
-            definition_count,
-            definition_bytes,
-            input_record_count: input_records,
-            generated_entry_count: generated_entries,
+        prepared.report = metrics.into_report(&prepared, runs);
+        Ok(prepared)
+    }
+}
+
+fn clone_value_into(dst: &mut Value, src: &Value) {
+    match (dst, src) {
+        (Value::String(dst), Value::String(src)) => dst.clone_from(src),
+        (Value::Binary(dst), Value::Binary(src)) => dst.clone_from(src),
+        (Value::List(dst), Value::List(src)) => {
+            let shared = dst.len().min(src.len());
+            for (d, s) in dst[..shared].iter_mut().zip(&src[..shared]) {
+                clone_value_into(d, s);
+            }
+            if src.len() > shared {
+                dst.extend(src[shared..].iter().cloned());
+            } else {
+                dst.truncate(shared);
+            }
+        }
+        (dst, src) => *dst = src.clone(),
+    }
+}
+
+fn clone_entry_key_into(dst: &mut EntryKey, src: &EntryKey) {
+    dst.kind = src.kind;
+    dst.label_id = src.label_id;
+    dst.property.clone_from(&src.property);
+    clone_value_into(&mut dst.value, &src.value);
+    dst.node_id = src.node_id;
+}
+
+fn record_unique_entry_key(previous: &mut Option<EntryKey>, key: &EntryKey) -> bool {
+    if previous.as_ref() == Some(key) {
+        return false;
+    }
+    if let Some(prev) = previous.as_mut() {
+        clone_entry_key_into(prev, key);
+    } else {
+        *previous = Some(key.clone());
+    }
+    true
+}
+
+fn emit_sorted_entries_with_reuse<I>(
+    artifact: &mut ProjectionArtifactBuilder,
+    definitions: &[PersistentPropertyProjectionDefinition],
+    mut sorted_entries: I,
+    reuse: Option<&PreparedReuseDefinitions<'_>>,
+    work: &CheckpointWorkContext,
+) -> Result<(), PersistentPropertyProjectionError>
+where
+    I: Iterator<Item = Result<EntryKey, PersistentPropertyProjectionError>>,
+{
+    let mut prev_file = match reuse {
+        Some(reuse) if reuse.has_non_empty_blocks => {
+            let unit = work.start_unit()?;
+            let _wave = work.io_wave()?;
+            let file = File::open(reuse.previous.path())?;
+            unit.finish();
+            Some(file)
+        }
+        _ => None,
+    };
+    let mut peeked = sorted_entries.next().transpose()?;
+    for (def_idx, definition) in definitions.iter().enumerate() {
+        work.checkpoint()?;
+        if let Some(reuse) = reuse
+            && reuse.reusable_indices.contains(&def_idx)
+        {
+            if let Some(file) = prev_file.as_mut() {
+                let prev_generation = reuse.previous.manifest().generation;
+                let max_block_bytes = reuse.previous.max_block_bytes;
+                let prefix = property_projection_descriptor_prefix(
+                    definition.kind,
+                    definition.label_id,
+                    &definition.property,
+                );
+                let mut stream_error = None;
+                let scan_result = reuse.previous.descriptor_reader.scan_prefix(
+                    &prefix,
+                    GraphDescriptorTreeReadLimits::default(),
+                    |entry_key, entry_value| {
+                        let step = PersistentPropertyProjectionBlockDescriptor::decode_descriptor_tree_entry(
+                            entry_key,
+                            entry_value,
+                        )
+                        .and_then(|block| {
+                            artifact.push_reused_block(file, prev_generation, &block, max_block_bytes)
+                        });
+                        match step {
+                            Ok(()) => Ok(GraphDescriptorTreeScanControl::Continue),
+                            Err(error) => {
+                                stream_error = Some(error);
+                                Ok(GraphDescriptorTreeScanControl::Stop)
+                            }
+                        }
+                    },
+                );
+                if let Some(error) = stream_error {
+                    return Err(error);
+                }
+                scan_result?;
+            }
+            continue;
+        }
+        let target = definition_key(definition);
+        while let Some(entry) = peeked.as_ref() {
+            let entry_group = (entry.kind, entry.label_id, entry.property.as_str());
+            if entry_group != target {
+                break;
+            }
+            let entry = peeked.take().expect("peeked entry must exist");
+            let unit = work.start_unit()?;
+            artifact.push(entry)?;
+            unit.finish();
+            peeked = sorted_entries.next().transpose()?;
+        }
+    }
+    debug_assert!(
+        peeked.is_none(),
+        "all emitted property projection entries must match a non-reused definition"
+    );
+    Ok(())
+}
+
+struct ProjectionBuildMetrics {
+    definition_count: usize,
+    definition_bytes: u64,
+    input_records: u64,
+    generated_entries: u64,
+    peak_resident_bytes: u64,
+}
+
+impl ProjectionBuildMetrics {
+    fn into_report(
+        self,
+        prepared: &PreparedPropertyProjectionArtifact,
+        runs: &ProjectionSpillRuns,
+    ) -> PersistentPropertyProjectionBuildReport {
+        PersistentPropertyProjectionBuildReport {
+            definition_count: self.definition_count,
+            definition_bytes: self.definition_bytes,
+            input_record_count: self.input_records,
+            generated_entry_count: self.generated_entries,
             persisted_entry_count: prepared.entry_count,
             block_count: prepared.block_count,
             spill_run_count: runs.next_run_sequence,
             spill_bytes: runs.spill_bytes,
-            peak_resident_bytes,
-        };
-        Ok(prepared)
+            peak_resident_bytes: self.peak_resident_bytes,
+        }
     }
+}
+
+struct ProjectionBuildInputs {
+    generation: ManifestGeneration,
+    source_commit_epoch: u64,
+    definitions: Vec<PersistentPropertyProjectionDefinition>,
+    definition_count: usize,
+    definition_bytes: u64,
+    input_records: u64,
+    generated_entries: u64,
+    peak_resident_bytes: u64,
+    descriptor_paths: GraphDescriptorTreePaths,
+    descriptor_config: GraphDescriptorTreeBuildConfig,
 }
 
 struct PreparedProjectionDefinition {
@@ -1559,6 +2358,22 @@ enum ProjectionSubject {
 enum ProjectionValueSource {
     Scalar,
     Composite(Vec<String>),
+}
+
+struct ProjectionChunk {
+    entries: Vec<EntryKey>,
+    memory: CheckpointMemoryCharge,
+    bytes: u64,
+}
+
+impl ProjectionChunk {
+    fn new(work: &CheckpointWorkContext, cap: usize) -> Self {
+        Self {
+            entries: Vec::new(),
+            memory: CheckpointMemoryCharge::new(work, cap),
+            bytes: 0,
+        }
+    }
 }
 
 struct ProjectionSpillRuns {
@@ -1629,10 +2444,17 @@ impl ProjectionSpillRuns {
             unit.finish();
             writer
         };
+        let mut encode_scratch = Vec::new();
+        let mut scratch_memory = CheckpointMemoryCharge::new(
+            &self.work,
+            usize::try_from(self.config.max_index_key_bytes.get()).unwrap_or(usize::MAX),
+        );
         for entry in entries.iter() {
             let unit = self.work.start_unit()?;
             let _wave = self.work.io_wave()?;
-            write_entry_key(&mut writer, entry)?;
+            let encoded_len = entry.encoded_len()?;
+            scratch_memory.charge_to(usize::try_from(encoded_len).unwrap_or(usize::MAX))?;
+            write_entry_key(&mut writer, entry, &mut encode_scratch)?;
             unit.finish();
         }
         let unit = self.work.start_unit()?;
@@ -1737,6 +2559,17 @@ impl ProjectionRunReader {
         let mut reader = BufReader::new(File::open(path)?);
         let mut header = [0u8; 8];
         reader.read_exact(&mut header)?;
+        if let hawdb_core::VersionedMagic::Newer(found) =
+            hawdb_core::parse_versioned_magic(RUN_HEADER_PREFIX, 1, &header, HEADER_MAGIC_VERSION)
+        {
+            return Err(PersistentPropertyProjectionError::UnsupportedFormat(
+                hawdb_core::StorageFormatError::unsupported_version(
+                    hawdb_core::PROPERTY_PROJECTION_FORMAT,
+                    found,
+                    HEADER_MAGIC_VERSION,
+                ),
+            ));
+        }
         if &header != RUN_HEADER {
             return Err(PersistentPropertyProjectionError::Corrupt(
                 "property projection spill run has an invalid header".to_string(),
@@ -1792,16 +2625,13 @@ fn merge_projection_run_group(
             Ok::<_, PersistentPropertyProjectionError>(reader)
         })
         .collect::<Result<Vec<_>, _>>()?;
-    let mut current = Vec::with_capacity(readers.len());
-    let mut heap = BinaryHeap::new();
+    let mut heap = BinaryHeap::with_capacity(readers.len());
     for (index, reader) in readers.iter_mut().enumerate() {
         let unit = work.start_unit()?;
         let _wave = work.io_wave()?;
-        let key = reader.next_key()?;
-        if let Some(key) = &key {
-            heap.push(Reverse((key.clone(), index)));
+        if let Some(key) = reader.next_key()? {
+            heap.push(Reverse((key, index)));
         }
-        current.push(key);
         unit.finish();
     }
     let mut writer = {
@@ -1813,23 +2643,18 @@ fn merge_projection_run_group(
         writer
     };
     let mut bytes = RUN_HEADER.len() as u64;
-    let mut previous = None;
+    let mut previous: Option<EntryKey> = None;
+    let mut encode_scratch = Vec::new();
     while let Some(Reverse((key, run_index))) = heap.pop() {
         let unit = work.start_unit()?;
         let _wave = work.io_wave()?;
-        if current[run_index].as_ref() != Some(&key) {
-            return Err(PersistentPropertyProjectionError::Corrupt(
-                "property projection spill compaction heap mismatch".to_string(),
-            ));
-        }
         if previous.as_ref() != Some(&key) {
-            write_entry_key(&mut writer, &key)?;
-            bytes = bytes.saturating_add(key.encoded_len()?);
+            let written = write_entry_key(&mut writer, &key, &mut encode_scratch)?;
+            bytes = bytes.saturating_add(written);
             previous = Some(key);
         }
-        current[run_index] = readers[run_index].next_key()?;
-        if let Some(next) = &current[run_index] {
-            heap.push(Reverse((next.clone(), run_index)));
+        if let Some(next) = readers[run_index].next_key()? {
+            heap.push(Reverse((next, run_index)));
         }
         unit.finish();
     }
@@ -1840,6 +2665,15 @@ fn merge_projection_run_group(
         unit.finish();
     }
     Ok(bytes)
+}
+
+struct PendingProjectionBlock {
+    kind: PersistentPropertyProjectionKind,
+    label_id: LabelId,
+    property: String,
+    min_key: Value,
+    max_key: Value,
+    entry_count: u32,
 }
 
 struct ProjectionArtifactBuilder {
@@ -1853,9 +2687,13 @@ struct ProjectionArtifactBuilder {
     next_block_id: u64,
     entry_count: u64,
     block_count: u64,
-    pending: Vec<EntryKey>,
+    pending_block: Option<PendingProjectionBlock>,
+    pending_encoded: Vec<u8>,
+    last_encoded_value: std::ops::Range<usize>,
+    pending_memory: CheckpointMemoryCharge,
     pending_bytes: u64,
     pending_resident_bytes: u64,
+    encode_scratch: Vec<u8>,
     descriptor_tree: GraphDescriptorTreeBuilder,
 }
 
@@ -1890,22 +2728,149 @@ impl ProjectionArtifactBuilder {
             next_block_id: BLOCK_ID_BASE,
             entry_count: 0,
             block_count: 0,
-            pending: Vec::new(),
+            pending_block: None,
+            pending_encoded: Vec::new(),
+            last_encoded_value: 0..0,
+            pending_memory: CheckpointMemoryCharge::new(
+                &work,
+                usize::try_from(config.memory_budget_bytes.get()).unwrap_or(usize::MAX),
+            ),
             pending_bytes: 0,
             pending_resident_bytes: 0,
+            encode_scratch: Vec::new(),
             descriptor_tree,
         })
     }
 
+    fn mark_definition_incomplete(&mut self, definition_index: usize) {
+        if let Some(definition) = self.definitions.get_mut(definition_index) {
+            definition.complete = false;
+        }
+    }
+
+    fn push_reused_block(
+        &mut self,
+        source_file: &mut File,
+        previous_generation: ManifestGeneration,
+        block: &PersistentPropertyProjectionBlockDescriptor,
+        max_block_bytes: NonZeroU64,
+    ) -> Result<(), PersistentPropertyProjectionError> {
+        self.flush_block()?;
+        let unit = self.work.start_unit()?;
+        let mut encoded = {
+            let _wave = self.work.io_wave()?;
+            read_projection_block_uncached(source_file, block, max_block_bytes)?
+        };
+        if let hawdb_core::VersionedMagic::Newer(found) = hawdb_core::parse_versioned_magic(
+            BLOCK_HEADER_PREFIX,
+            2,
+            &encoded,
+            HEADER_MAGIC_VERSION,
+        ) {
+            return Err(PersistentPropertyProjectionError::UnsupportedFormat(
+                hawdb_core::StorageFormatError::unsupported_version(
+                    hawdb_core::PROPERTY_PROJECTION_FORMAT,
+                    found,
+                    HEADER_MAGIC_VERSION,
+                ),
+            ));
+        }
+        if encoded.len() < 24 || &encoded[..8] != BLOCK_HEADER {
+            return Err(PersistentPropertyProjectionError::Corrupt(format!(
+                "reused property projection block {} has an invalid header",
+                block.block_id
+            )));
+        }
+        let stored_generation = u64::from_le_bytes(encoded[8..16].try_into().expect("u64"));
+        let stored_block_id = u64::from_le_bytes(encoded[16..24].try_into().expect("u64"));
+        if stored_generation != previous_generation.0 || stored_block_id != block.block_id {
+            return Err(PersistentPropertyProjectionError::Corrupt(format!(
+                "reused property projection block {} header identity mismatch",
+                block.block_id
+            )));
+        }
+        encoded[8..16].copy_from_slice(&self.generation.0.to_le_bytes());
+        encoded[16..24].copy_from_slice(&self.next_block_id.to_le_bytes());
+        let new_digest = content_digest(&encoded);
+        {
+            let _wave = self.work.io_wave()?;
+            write_hashed(&mut self.writer, &mut self.artifact_digest, &encoded)?;
+        }
+        let descriptor = PersistentPropertyProjectionBlockDescriptor {
+            block_id: self.next_block_id,
+            label_id: block.label_id,
+            property: block.property.clone(),
+            kind: block.kind,
+            min_key: block.min_key.clone(),
+            max_key: block.max_key.clone(),
+            offset: self.artifact_len,
+            length: block.length,
+            content_digest: new_digest,
+            entry_count: block.entry_count,
+        };
+        self.descriptor_tree.push(
+            descriptor.descriptor_tree_key(),
+            descriptor.encode_descriptor_tree_value()?,
+        )?;
+        self.artifact_len = self
+            .artifact_len
+            .checked_add(block.length.get())
+            .ok_or_else(|| {
+                PersistentPropertyProjectionError::Corrupt(
+                    "property projection artifact length overflows u64".to_string(),
+                )
+            })?;
+        self.next_block_id = self.next_block_id.checked_add(1).ok_or_else(|| {
+            PersistentPropertyProjectionError::Corrupt(
+                "property projection block id overflows u64".to_string(),
+            )
+        })?;
+        self.entry_count = self
+            .entry_count
+            .checked_add(u64::from(block.entry_count))
+            .ok_or_else(|| {
+                PersistentPropertyProjectionError::Corrupt(
+                    "property projection entry count overflows u64".to_string(),
+                )
+            })?;
+        self.block_count = self.block_count.checked_add(1).ok_or_else(|| {
+            PersistentPropertyProjectionError::Corrupt(
+                "property projection block count overflows u64".to_string(),
+            )
+        })?;
+        unit.finish();
+        Ok(())
+    }
+
     fn push(&mut self, entry: EntryKey) -> Result<(), PersistentPropertyProjectionError> {
+        self.push_borrowed(
+            entry.kind,
+            entry.label_id,
+            &entry.property,
+            &entry.value,
+            entry.node_id,
+        )
+    }
+
+    fn push_borrowed(
+        &mut self,
+        kind: PersistentPropertyProjectionKind,
+        label_id: LabelId,
+        property: &str,
+        value: &Value,
+        node_id: NodeId,
+    ) -> Result<(), PersistentPropertyProjectionError> {
         self.work.checkpoint()?;
-        let entry_bytes = 4u64
-            .saturating_add(encode_standalone_value(&entry.value)?.len() as u64)
-            .saturating_add(8);
-        let group_changed = self.pending.first().is_some_and(|first| {
-            first.kind != entry.kind
-                || first.label_id != entry.label_id
-                || first.property != entry.property
+        encode_standalone_value_into(value, &mut self.encode_scratch)?;
+        let value_len = self.encode_scratch.len() as u64;
+        let value_len_u32 = u32::try_from(value_len).map_err(|_| {
+            PersistentPropertyProjectionError::Corrupt(
+                "property projection encoded value exceeds u32".to_string(),
+            )
+        })?;
+        let entry_bytes = 4u64.saturating_add(value_len).saturating_add(8);
+        let group_changed = self.pending_block.as_ref().is_some_and(|block| {
+            block.kind != kind || block.label_id != label_id || block.property != property
         });
         let projected_header = 8u64
             .saturating_add(8)
@@ -1913,16 +2878,23 @@ impl ProjectionArtifactBuilder {
             .saturating_add(1)
             .saturating_add(4)
             .saturating_add(4)
-            .saturating_add(entry.property.len() as u64)
+            .saturating_add(property.len() as u64)
             .saturating_add(4);
-        let entry_resident_bytes = entry.resident_bytes()?;
+        let entry_resident_bytes = 1u64
+            .saturating_add(4)
+            .saturating_add(4)
+            .saturating_add(property.len() as u64)
+            .saturating_add(4)
+            .saturating_add(value_len)
+            .saturating_add(8)
+            .saturating_add(std::mem::size_of::<EntryKey>() as u64);
         if entry_resident_bytes > self.config.memory_budget_bytes.get() {
             return Err(PersistentPropertyProjectionError::MemoryBudgetExceeded {
                 required_bytes: entry_resident_bytes,
                 max_bytes: self.config.memory_budget_bytes.get(),
             });
         }
-        if !self.pending.is_empty()
+        if self.pending_block.is_some()
             && (group_changed
                 || projected_header
                     .saturating_add(self.pending_bytes)
@@ -1935,37 +2907,74 @@ impl ProjectionArtifactBuilder {
         {
             self.flush_block()?;
         }
-        self.pending_bytes = self.pending_bytes.saturating_add(entry_bytes);
-        self.pending_resident_bytes = self
+        let next_pending_resident = self
             .pending_resident_bytes
             .saturating_add(entry_resident_bytes);
-        self.pending.push(entry);
+        let entry_bytes_usize = usize::try_from(entry_bytes).unwrap_or(usize::MAX);
+        let next_encoded_len = self.pending_encoded.len().saturating_add(entry_bytes_usize);
+        let next_encoded_cap = if next_encoded_len <= self.pending_encoded.capacity() {
+            self.pending_encoded.capacity()
+        } else {
+            next_encoded_len.max(self.pending_encoded.capacity().saturating_mul(2))
+        };
+        let extra_cap_bytes = next_encoded_cap.saturating_sub(next_encoded_len);
+        self.pending_memory.charge_to(
+            usize::try_from(next_pending_resident)
+                .unwrap_or(usize::MAX)
+                .saturating_add(extra_cap_bytes),
+        )?;
+        if let Some(block) = self.pending_block.as_mut() {
+            block.entry_count = block.entry_count.checked_add(1).ok_or_else(|| {
+                PersistentPropertyProjectionError::Corrupt(
+                    "property projection block count exceeds u32".to_string(),
+                )
+            })?;
+            // Compare canonical encoded bytes so -0.0/+0.0, NaN, and Int/Float
+            // retain exact last-entry min_key/max_key semantics.
+            if self.pending_encoded[self.last_encoded_value.clone()] != self.encode_scratch[..] {
+                clone_value_into(&mut block.max_key, value);
+            }
+        } else {
+            self.pending_block = Some(PendingProjectionBlock {
+                kind,
+                label_id,
+                property: property.to_owned(),
+                min_key: value.clone(),
+                max_key: value.clone(),
+                entry_count: 1,
+            });
+        }
+        let value_start = self.pending_encoded.len().saturating_add(4);
+        let value_end = value_start.saturating_add(self.encode_scratch.len());
+        self.pending_encoded
+            .extend_from_slice(&value_len_u32.to_le_bytes());
+        self.pending_encoded.extend_from_slice(&self.encode_scratch);
+        self.pending_encoded
+            .extend_from_slice(&node_id.0.to_le_bytes());
+        self.last_encoded_value = value_start..value_end;
+        self.pending_bytes = self.pending_bytes.saturating_add(entry_bytes);
+        self.pending_resident_bytes = next_pending_resident;
         Ok(())
     }
 
     fn flush_block(&mut self) -> Result<(), PersistentPropertyProjectionError> {
-        if self.pending.is_empty() {
+        let Some(block) = self.pending_block.take() else {
             return Ok(());
-        }
+        };
         let unit = self.work.start_unit()?;
-        let first = self.pending.first().expect("projection block is non-empty");
-        let property_len = u32::try_from(first.property.len()).map_err(|_| {
+        let property_len = u32::try_from(block.property.len()).map_err(|_| {
             PersistentPropertyProjectionError::Corrupt(
                 "property projection property name exceeds u32".to_string(),
             )
         })?;
-        let entry_count = u32::try_from(self.pending.len()).map_err(|_| {
-            PersistentPropertyProjectionError::Corrupt(
-                "property projection block count exceeds u32".to_string(),
-            )
-        })?;
+        let entry_count = block.entry_count;
         let header_bytes = 8u64
             .saturating_add(8)
             .saturating_add(8)
             .saturating_add(1)
             .saturating_add(4)
             .saturating_add(4)
-            .saturating_add(first.property.len() as u64)
+            .saturating_add(block.property.len() as u64)
             .saturating_add(4);
         let block_bytes = header_bytes.saturating_add(self.pending_bytes);
         let hard_max = self.config.target_block_bytes.get().max(
@@ -1981,24 +2990,18 @@ impl ProjectionArtifactBuilder {
                 max_bytes: hard_max,
             });
         }
-        let min_key = first.value.clone();
-        let max_key = self
-            .pending
-            .last()
-            .expect("projection block is non-empty")
-            .value
-            .clone();
         let mut block_digest = Crc32cHasher::new();
         let wave = self.work.io_wave()?;
         for bytes in [
             BLOCK_HEADER.as_slice(),
             &self.generation.0.to_le_bytes(),
             &self.next_block_id.to_le_bytes(),
-            &[kind_tag(first.kind)],
-            &first.label_id.0.to_le_bytes(),
+            &[kind_tag(block.kind)],
+            &block.label_id.0.to_le_bytes(),
             &property_len.to_le_bytes(),
-            first.property.as_bytes(),
+            block.property.as_bytes(),
             &entry_count.to_le_bytes(),
+            self.pending_encoded.as_slice(),
         ] {
             write_double_hashed(
                 &mut self.writer,
@@ -2007,35 +3010,14 @@ impl ProjectionArtifactBuilder {
                 bytes,
             )?;
         }
-        for entry in &self.pending {
-            let value = encode_standalone_value(&entry.value)?;
-            write_double_hashed(
-                &mut self.writer,
-                &mut self.artifact_digest,
-                &mut block_digest,
-                &(value.len() as u32).to_le_bytes(),
-            )?;
-            write_double_hashed(
-                &mut self.writer,
-                &mut self.artifact_digest,
-                &mut block_digest,
-                &value,
-            )?;
-            write_double_hashed(
-                &mut self.writer,
-                &mut self.artifact_digest,
-                &mut block_digest,
-                &entry.node_id.0.to_le_bytes(),
-            )?;
-        }
         let length = NonZeroU64::new(block_bytes).expect("projection block is non-empty");
         let descriptor = PersistentPropertyProjectionBlockDescriptor {
             block_id: self.next_block_id,
-            label_id: first.label_id,
-            property: first.property.clone(),
-            kind: first.kind,
-            min_key,
-            max_key,
+            label_id: block.label_id,
+            property: block.property,
+            kind: block.kind,
+            min_key: block.min_key,
+            max_key: block.max_key,
             offset: self.artifact_len,
             length,
             content_digest: ContentDigest(block_digest.finish()),
@@ -2069,7 +3051,18 @@ impl ProjectionArtifactBuilder {
                 "property projection block count overflows u64".to_string(),
             )
         })?;
-        self.pending.clear();
+        self.pending_encoded.clear();
+        self.last_encoded_value = 0..0;
+        let max_retained_encoded = usize::try_from(
+            self.config
+                .target_block_bytes
+                .get()
+                .min(self.config.memory_budget_bytes.get()),
+        )
+        .unwrap_or(usize::MAX);
+        if self.pending_encoded.capacity() > max_retained_encoded {
+            self.pending_encoded = Vec::new();
+        }
         self.pending_bytes = 0;
         self.pending_resident_bytes = 0;
         unit.finish();
@@ -2131,6 +3124,11 @@ pub struct PersistentPropertyProjectionScrubReport {
     pub projection_bytes_hashed: u64,
 }
 
+// Stamps 0 and 1 are reserved by GraphStore for no canonical base and canonical
+// base without a property projection.
+static NEXT_PROJECTION_CAPABILITY_STAMP: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(2);
+
 #[derive(Debug, Clone)]
 pub struct PersistentPropertyProjectionReader {
     path: PathBuf,
@@ -2141,6 +3139,7 @@ pub struct PersistentPropertyProjectionReader {
     store_id: StoreId,
     max_block_bytes: NonZeroU64,
     poisoned: Arc<AtomicBool>,
+    capability_stamp: u64,
 }
 
 impl PersistentPropertyProjectionReader {
@@ -2165,6 +3164,20 @@ impl PersistentPropertyProjectionReader {
         }
         let mut header = [0u8; 24];
         File::open(&path)?.read_exact(&mut header)?;
+        if let hawdb_core::VersionedMagic::Newer(found) = hawdb_core::parse_versioned_magic(
+            ARTIFACT_HEADER_PREFIX,
+            2,
+            &header,
+            HEADER_MAGIC_VERSION,
+        ) {
+            return Err(PersistentPropertyProjectionError::UnsupportedFormat(
+                hawdb_core::StorageFormatError::unsupported_version(
+                    hawdb_core::PROPERTY_PROJECTION_FORMAT,
+                    found,
+                    HEADER_MAGIC_VERSION,
+                ),
+            ));
+        }
         if &header[..16] != ARTIFACT_HEADER {
             return Err(PersistentPropertyProjectionError::Corrupt(
                 "property projection artifact has an invalid header".to_string(),
@@ -2216,7 +3229,12 @@ impl PersistentPropertyProjectionReader {
             store_id,
             max_block_bytes,
             poisoned: Arc::new(AtomicBool::new(false)),
+            capability_stamp: NEXT_PROJECTION_CAPABILITY_STAMP.fetch_add(1, Ordering::Relaxed),
         })
+    }
+
+    pub fn capability_stamp(&self) -> u64 {
+        self.capability_stamp
     }
 
     pub fn path(&self) -> &Path {
@@ -2250,7 +3268,7 @@ impl PersistentPropertyProjectionReader {
             property,
             PersistentPropertyProjectionKind::Range,
             |value| range_bounds_match(value, lower, upper),
-            |block| range_block_might_match(block, lower, upper),
+            |block| range_block_match(block, lower, upper),
             &mut consumer,
         )
     }
@@ -2268,13 +3286,13 @@ impl PersistentPropertyProjectionReader {
         (PersistentPropertyProjectionReadReport, CanonicalScanControl),
         PersistentPropertyProjectionError,
     > {
-        self.scan_candidates(
+        self.scan_entries_controlled(
             label_id,
             property,
             PersistentPropertyProjectionKind::Equality,
-            |candidate| candidate == value,
-            |block| block.min_key <= *value && *value <= block.max_key,
-            &mut consumer,
+            |block| equality_block_match(block, value),
+            EntryPredicate::<fn(&Value) -> bool>::Equality(value),
+            (&mut |_, id| consumer(id), &mut || Ok(())),
         )
     }
 
@@ -2304,11 +3322,7 @@ impl PersistentPropertyProjectionReader {
             |candidate| {
                 composite_key_ordering(candidate, values).is_some_and(|order| order.is_eq())
             },
-            |block| {
-                composite_key_ordering(&block.min_key, values).is_some_and(|order| order.is_le())
-                    && composite_key_ordering(&block.max_key, values)
-                        .is_some_and(|order| order.is_ge())
-            },
+            |block| composite_equality_block_match(block, values),
             &mut consumer,
         )
     }
@@ -2346,7 +3360,7 @@ impl PersistentPropertyProjectionReader {
             PersistentPropertyProjectionKind::CompositeEquality,
             |candidate| composite_range_key_matches(candidate, equality_values, lower, upper),
             |block| {
-                composite_range_block_might_match(
+                composite_range_block_match(
                     &block.min_key,
                     &block.max_key,
                     equality_values,
@@ -2371,14 +3385,30 @@ impl PersistentPropertyProjectionReader {
         (PersistentPropertyProjectionReadReport, CanonicalScanControl),
         PersistentPropertyProjectionError,
     > {
-        self.scan_candidates(
+        self.scan_entries_controlled(
             LabelId(rel_type.0),
             property,
             PersistentPropertyProjectionKind::RelationshipEquality,
-            |candidate| candidate == value,
-            |block| block.min_key <= *value && *value <= block.max_key,
-            &mut |id| consumer(RelId(id.0)),
+            |block| equality_block_match(block, value),
+            EntryPredicate::<fn(&Value) -> bool>::Equality(value),
+            (&mut |_, id| consumer(RelId(id.0)), &mut || Ok(())),
         )
+    }
+
+    fn resolve_relationship_range_kind(
+        &self,
+        rel_type: RelTypeId,
+        property: &str,
+    ) -> PersistentPropertyProjectionKind {
+        if self.manifest.supports(
+            LabelId(rel_type.0),
+            property,
+            PersistentPropertyProjectionKind::RelationshipRange,
+        ) {
+            PersistentPropertyProjectionKind::RelationshipRange
+        } else {
+            PersistentPropertyProjectionKind::RelationshipEquality
+        }
     }
 
     pub fn scan_relationship_range_candidates(
@@ -2395,12 +3425,13 @@ impl PersistentPropertyProjectionReader {
         (PersistentPropertyProjectionReadReport, CanonicalScanControl),
         PersistentPropertyProjectionError,
     > {
+        let kind = self.resolve_relationship_range_kind(rel_type, property);
         self.scan_candidates(
             LabelId(rel_type.0),
             property,
-            PersistentPropertyProjectionKind::RelationshipRange,
-            |value| range_bounds_match(value, lower, upper),
-            |block| range_block_might_match(block, lower, upper),
+            kind,
+            |value| is_range_value(value) && range_bounds_match(value, lower, upper),
+            |block| range_block_match(block, lower, upper),
             &mut |id| consumer(RelId(id.0)),
         )
     }
@@ -2416,7 +3447,7 @@ impl PersistentPropertyProjectionReader {
             PersistentPropertyProjectionKind::RelationshipEquality,
             LabelId(rel_type.0),
             property,
-            |block| block.min_key <= *value && *value <= block.max_key,
+            |block| equality_block_match(block, value),
         )
     }
 
@@ -2428,12 +3459,10 @@ impl PersistentPropertyProjectionReader {
         upper: Option<&(Value, bool)>,
     ) -> Result<(u64, PersistentPropertyProjectionReadReport), PersistentPropertyProjectionError>
     {
-        self.estimate_matching_entries(
-            PersistentPropertyProjectionKind::RelationshipRange,
-            LabelId(rel_type.0),
-            property,
-            |block| range_block_might_match(block, lower, upper),
-        )
+        let kind = self.resolve_relationship_range_kind(rel_type, property);
+        self.estimate_matching_entries(kind, LabelId(rel_type.0), property, |block| {
+            range_block_match(block, lower, upper)
+        })
     }
 
     pub fn scan_full_text_token_candidates(
@@ -2455,7 +3484,7 @@ impl PersistentPropertyProjectionReader {
             property,
             PersistentPropertyProjectionKind::FullText,
             |value| value == &token,
-            |block| block.min_key <= token && token <= block.max_key,
+            |block| equality_block_match(block, &token),
             &mut consumer,
         )
     }
@@ -2472,7 +3501,7 @@ impl PersistentPropertyProjectionReader {
             PersistentPropertyProjectionKind::FullText,
             label_id,
             property,
-            |block| block.min_key <= token && token <= block.max_key,
+            |block| equality_block_match(block, &token),
         )
     }
 
@@ -2482,7 +3511,7 @@ impl PersistentPropertyProjectionReader {
         property: &str,
         kind: PersistentPropertyProjectionKind,
         value_matches: impl FnMut(&Value) -> bool,
-        block_matches: impl FnMut(&PersistentPropertyProjectionBlockDescriptor) -> bool,
+        block_matches: impl FnMut(&PersistentPropertyProjectionBlockDescriptor) -> BlockMatch,
         consumer: &mut impl FnMut(
             NodeId,
         )
@@ -2522,8 +3551,8 @@ impl PersistentPropertyProjectionReader {
             label_id,
             property,
             PersistentPropertyProjectionKind::Range,
-            |value| range_bounds_match(value, lower, upper),
-            |block| range_block_might_match(block, lower, upper),
+            |block| range_block_match(block, lower, upper),
+            EntryPredicate::Filter(|value: &Value| range_bounds_match(value, lower, upper)),
             (consumer, control),
         )
     }
@@ -2534,7 +3563,7 @@ impl PersistentPropertyProjectionReader {
         property: &str,
         kind: PersistentPropertyProjectionKind,
         value_matches: impl FnMut(&Value) -> bool,
-        block_matches: impl FnMut(&PersistentPropertyProjectionBlockDescriptor) -> bool,
+        block_matches: impl FnMut(&PersistentPropertyProjectionBlockDescriptor) -> BlockMatch,
         consumer: &mut impl FnMut(
             &Value,
             NodeId,
@@ -2548,25 +3577,21 @@ impl PersistentPropertyProjectionReader {
             label_id,
             property,
             kind,
-            value_matches,
             block_matches,
+            EntryPredicate::Filter(value_matches),
             (consumer, &mut || Ok(())),
         )
     }
 
-    fn scan_entries_controlled(
+    fn scan_entries_controlled<F: FnMut(&Value) -> bool>(
         &self,
         label_id: LabelId,
         property: &str,
         kind: PersistentPropertyProjectionKind,
-        mut value_matches: impl FnMut(&Value) -> bool,
-        mut block_matches: impl FnMut(&PersistentPropertyProjectionBlockDescriptor) -> bool,
+        mut block_matches: impl FnMut(&PersistentPropertyProjectionBlockDescriptor) -> BlockMatch,
+        mut predicate: EntryPredicate<'_, F>,
         (consumer, control): (
-            &mut impl FnMut(
-                &Value,
-                NodeId,
-            )
-                -> Result<CanonicalScanControl, PersistentPropertyProjectionError>,
+            &mut ProjectionConsumer<'_>,
             &mut impl FnMut() -> Result<(), PersistentPropertyProjectionError>,
         ),
     ) -> Result<
@@ -2604,31 +3629,63 @@ impl PersistentPropertyProjectionReader {
                                     "property projection block accounting overflow".to_string(),
                                 )
                             })?;
-                        if !block_matches(&block) {
-                            report.blocks_pruned =
-                                report.blocks_pruned.checked_add(1).ok_or_else(|| {
-                                    PersistentPropertyProjectionError::Corrupt(
-                                        "property projection prune accounting overflow".to_string(),
-                                    )
-                                })?;
-                            return Ok(CanonicalScanControl::Continue);
+                        match block_matches(&block) {
+                            BlockMatch::Before => {
+                                report.blocks_pruned =
+                                    report.blocks_pruned.checked_add(1).ok_or_else(|| {
+                                        PersistentPropertyProjectionError::Corrupt(
+                                            "property projection prune accounting overflow"
+                                                .to_string(),
+                                        )
+                                    })?;
+                                Ok((
+                                    CanonicalScanControl::Continue,
+                                    GraphDescriptorTreeScanControl::Continue,
+                                ))
+                            }
+                            BlockMatch::PastUpperBound => {
+                                report.blocks_pruned =
+                                    report.blocks_pruned.checked_add(1).ok_or_else(|| {
+                                        PersistentPropertyProjectionError::Corrupt(
+                                            "property projection prune accounting overflow"
+                                                .to_string(),
+                                        )
+                                    })?;
+                                Ok((
+                                    CanonicalScanControl::Continue,
+                                    GraphDescriptorTreeScanControl::Stop,
+                                ))
+                            }
+                            BlockMatch::Match => {
+                                let next = match &mut predicate {
+                                    EntryPredicate::Equality(target) => self.scan_equality_block(
+                                        &block,
+                                        target,
+                                        &mut report,
+                                        consumer,
+                                        control,
+                                    )?,
+                                    EntryPredicate::Filter(value_matches) => self.scan_one_block(
+                                        &block,
+                                        &mut report,
+                                        value_matches,
+                                        consumer,
+                                        control,
+                                    )?,
+                                };
+                                let tree_control = if next == CanonicalScanControl::Stop {
+                                    GraphDescriptorTreeScanControl::Stop
+                                } else {
+                                    GraphDescriptorTreeScanControl::Continue
+                                };
+                                Ok((next, tree_control))
+                            }
                         }
-                        self.scan_one_block(
-                            &block,
-                            &mut report,
-                            &mut value_matches,
-                            consumer,
-                            control,
-                        )
                     });
                 match step {
-                    Ok(control) => {
-                        scan_control = control;
-                        Ok(if control == CanonicalScanControl::Stop {
-                            GraphDescriptorTreeScanControl::Stop
-                        } else {
-                            GraphDescriptorTreeScanControl::Continue
-                        })
+                    Ok((next_scan, tree_control)) => {
+                        scan_control = next_scan;
+                        Ok(tree_control)
                     }
                     Err(error) => {
                         scan_error = Some(error);
@@ -2654,7 +3711,7 @@ impl PersistentPropertyProjectionReader {
         kind: PersistentPropertyProjectionKind,
         label_id: LabelId,
         property: &str,
-        mut block_matches: impl FnMut(&PersistentPropertyProjectionBlockDescriptor) -> bool,
+        mut block_matches: impl FnMut(&PersistentPropertyProjectionBlockDescriptor) -> BlockMatch,
     ) -> Result<(u64, PersistentPropertyProjectionReadReport), PersistentPropertyProjectionError>
     {
         self.ensure_healthy()?;
@@ -2684,27 +3741,42 @@ impl PersistentPropertyProjectionReader {
                                         .to_string(),
                                 )
                             })?;
-                        if block_matches(&block) {
-                            estimate = estimate
-                                .checked_add(u64::from(block.entry_count))
-                                .ok_or_else(|| {
-                                    PersistentPropertyProjectionError::Corrupt(
-                                        "property projection estimate overflows u64".to_string(),
-                                    )
-                                })?;
-                        } else {
-                            report.blocks_pruned =
-                                report.blocks_pruned.checked_add(1).ok_or_else(|| {
-                                    PersistentPropertyProjectionError::Corrupt(
-                                        "property projection estimate prune accounting overflow"
-                                            .to_string(),
-                                    )
-                                })?;
+                        match block_matches(&block) {
+                            BlockMatch::Match => {
+                                estimate = estimate
+                                    .checked_add(u64::from(block.entry_count))
+                                    .ok_or_else(|| {
+                                        PersistentPropertyProjectionError::Corrupt(
+                                            "property projection estimate overflows u64"
+                                                .to_string(),
+                                        )
+                                    })?;
+                                Ok(GraphDescriptorTreeScanControl::Continue)
+                            }
+                            BlockMatch::Before => {
+                                report.blocks_pruned =
+                                    report.blocks_pruned.checked_add(1).ok_or_else(|| {
+                                        PersistentPropertyProjectionError::Corrupt(
+                                            "property projection estimate prune accounting overflow"
+                                                .to_string(),
+                                        )
+                                    })?;
+                                Ok(GraphDescriptorTreeScanControl::Continue)
+                            }
+                            BlockMatch::PastUpperBound => {
+                                report.blocks_pruned =
+                                    report.blocks_pruned.checked_add(1).ok_or_else(|| {
+                                        PersistentPropertyProjectionError::Corrupt(
+                                            "property projection estimate prune accounting overflow"
+                                                .to_string(),
+                                        )
+                                    })?;
+                                Ok(GraphDescriptorTreeScanControl::Stop)
+                            }
                         }
-                        Ok(())
                     });
                 match step {
-                    Ok(()) => Ok(GraphDescriptorTreeScanControl::Continue),
+                    Ok(control) => Ok(control),
                     Err(error) => {
                         scan_error = Some(error);
                         Ok(GraphDescriptorTreeScanControl::Stop)
@@ -2729,11 +3801,7 @@ impl PersistentPropertyProjectionReader {
         block: &PersistentPropertyProjectionBlockDescriptor,
         report: &mut PersistentPropertyProjectionReadReport,
         value_matches: &mut impl FnMut(&Value) -> bool,
-        consumer: &mut impl FnMut(
-            &Value,
-            NodeId,
-        )
-            -> Result<CanonicalScanControl, PersistentPropertyProjectionError>,
+        consumer: &mut ProjectionConsumer<'_>,
         checkpoint: &mut impl FnMut() -> Result<(), PersistentPropertyProjectionError>,
     ) -> Result<CanonicalScanControl, PersistentPropertyProjectionError> {
         checkpoint()?;
@@ -2780,18 +3848,165 @@ impl PersistentPropertyProjectionReader {
                             "property projection decoded entry accounting overflow".to_string(),
                         )
                     })?;
-                if control == CanonicalScanControl::Continue && value_matches(&value) {
+                if control == CanonicalScanControl::Continue && value_matches(value) {
                     report.candidates_returned =
                         report.candidates_returned.checked_add(1).ok_or_else(|| {
                             PersistentPropertyProjectionError::Corrupt(
                                 "property projection candidate accounting overflow".to_string(),
                             )
                         })?;
-                    control = consumer(&value, node_id)?;
+                    control = consumer(value, node_id)?;
                 }
                 Ok(())
             },
         )?;
+        Ok(control)
+    }
+
+    /// Equality scan over one block using a cached sparse offset directory
+    /// for blocks with more than `PROJECTION_BLOCK_DIRECTORY_STRIDE` entries
+    /// (#2041). Cold reads perform the full structural validation pass and
+    /// populate the directory cache; warm reads binary-search the directory
+    /// and walk only the covering stride until `value > target`.
+    fn scan_equality_block(
+        &self,
+        block: &PersistentPropertyProjectionBlockDescriptor,
+        target: &Value,
+        report: &mut PersistentPropertyProjectionReadReport,
+        consumer: &mut ProjectionConsumer<'_>,
+        checkpoint: &mut impl FnMut() -> Result<(), PersistentPropertyProjectionError>,
+    ) -> Result<CanonicalScanControl, PersistentPropertyProjectionError> {
+        checkpoint()?;
+        let read = self.read_block(block)?;
+        report.blocks_read = report.blocks_read.checked_add(1).ok_or_else(|| {
+            PersistentPropertyProjectionError::Corrupt(
+                "property projection read block accounting overflow".to_string(),
+            )
+        })?;
+        report.bytes_read = report
+            .bytes_read
+            .checked_add(read.payload.len() as u64)
+            .ok_or_else(|| {
+                PersistentPropertyProjectionError::Corrupt(
+                    "property projection read byte accounting overflow".to_string(),
+                )
+            })?;
+        report.cache_hits = report
+            .cache_hits
+            .checked_add(u64::from(read.cache_hit))
+            .ok_or_else(|| {
+                PersistentPropertyProjectionError::Corrupt(
+                    "property projection cache hit accounting overflow".to_string(),
+                )
+            })?;
+        report.cache_misses = report
+            .cache_misses
+            .checked_add(u64::from(read.cache_miss))
+            .ok_or_else(|| {
+                PersistentPropertyProjectionError::Corrupt(
+                    "property projection cache miss accounting overflow".to_string(),
+                )
+            })?;
+
+        if block.entry_count <= PROJECTION_BLOCK_DIRECTORY_STRIDE
+            || read.payload.len() > u32::MAX as usize
+        {
+            let mut control = CanonicalScanControl::Continue;
+            decode_projection_block_controlled(
+                &read.payload,
+                self.manifest.generation,
+                block,
+                checkpoint,
+                |value, node_id| {
+                    report.entries_decoded =
+                        report.entries_decoded.checked_add(1).ok_or_else(|| {
+                            PersistentPropertyProjectionError::Corrupt(
+                                "property projection decoded entry accounting overflow".to_string(),
+                            )
+                        })?;
+                    if control == CanonicalScanControl::Continue && value == target {
+                        report.candidates_returned =
+                            report.candidates_returned.checked_add(1).ok_or_else(|| {
+                                PersistentPropertyProjectionError::Corrupt(
+                                    "property projection candidate accounting overflow".to_string(),
+                                )
+                            })?;
+                        control = consumer(value, node_id)?;
+                    }
+                    Ok(())
+                },
+            )?;
+            return Ok(control);
+        }
+
+        let cache_key = SegmentCacheKey {
+            store_id: self.store_id,
+            manifest_generation: self.manifest.generation,
+            segment_id: block.block_id,
+            content_digest: block.content_digest,
+            representation: RepresentationKind::PropertyProjectionBlockDirectory,
+        };
+        let tag = projection_block_directory_tag(self.manifest.generation, block);
+        if let Some(lease) = self.ordered_cache.get_verified(&cache_key, tag) {
+            let directory = lease.into_bytes();
+            return scan_block_with_directory(
+                DirectoryScan {
+                    bytes: &read.payload,
+                    directory: &directory,
+                    generation: self.manifest.generation,
+                    descriptor: block,
+                },
+                target,
+                report,
+                consumer,
+                checkpoint,
+            );
+        }
+
+        // Cold read: validate the entire block once, build the sparse offset
+        // directory, cache it if it fits, and emit matching candidates.
+        let expected_strides =
+            (block.entry_count as usize).div_ceil(PROJECTION_BLOCK_DIRECTORY_STRIDE as usize);
+        let mut offsets = Vec::with_capacity(expected_strides);
+        let mut control = CanonicalScanControl::Continue;
+        decode_projection_block_controlled_with_offsets(
+            &read.payload,
+            self.manifest.generation,
+            block,
+            checkpoint,
+            |index, offset| {
+                if index % PROJECTION_BLOCK_DIRECTORY_STRIDE == 0 {
+                    offsets.push(offset as u32);
+                }
+            },
+            |value, node_id| {
+                report.entries_decoded =
+                    report.entries_decoded.checked_add(1).ok_or_else(|| {
+                        PersistentPropertyProjectionError::Corrupt(
+                            "property projection decoded entry accounting overflow".to_string(),
+                        )
+                    })?;
+                if control == CanonicalScanControl::Continue && value == target {
+                    report.candidates_returned =
+                        report.candidates_returned.checked_add(1).ok_or_else(|| {
+                            PersistentPropertyProjectionError::Corrupt(
+                                "property projection candidate accounting overflow".to_string(),
+                            )
+                        })?;
+                    control = consumer(value, node_id)?;
+                }
+                Ok(())
+            },
+        )?;
+        let encoded_dir = encode_projection_block_directory(&offsets);
+        if let Ok(mut memory) = self.ordered_cache.reserve_read_buffer(encoded_dir.len()) {
+            let _ = self.ordered_cache.insert_verified_admitted(
+                cache_key,
+                tag,
+                encoded_dir,
+                &mut memory,
+            );
+        }
         Ok(control)
     }
 
@@ -3079,6 +4294,7 @@ fn property_projection_error_requires_poison(error: &PersistentPropertyProjectio
                 | GraphDescriptorTreeError::Corrupt(_)
         ),
         PersistentPropertyProjectionError::Canonical(_)
+        | PersistentPropertyProjectionError::UnsupportedFormat(_)
         | PersistentPropertyProjectionError::Work(_)
         | PersistentPropertyProjectionError::Source(_)
         | PersistentPropertyProjectionError::MemoryBudgetExceeded { .. }
@@ -3095,19 +4311,87 @@ fn decode_projection_block(
     bytes: &[u8],
     generation: ManifestGeneration,
     descriptor: &PersistentPropertyProjectionBlockDescriptor,
-    consumer: impl FnMut(Value, NodeId) -> Result<(), PersistentPropertyProjectionError>,
+    mut consumer: impl FnMut(&Value, NodeId) -> Result<(), PersistentPropertyProjectionError>,
 ) -> Result<(), PersistentPropertyProjectionError> {
-    decode_projection_block_controlled(bytes, generation, descriptor, &mut || Ok(()), consumer)
+    decode_projection_block_controlled(
+        bytes,
+        generation,
+        descriptor,
+        &mut || Ok(()),
+        |value, node_id| consumer(value, node_id),
+    )
 }
 
-fn decode_projection_block_controlled(
+const PROJECTION_BLOCK_DIRECTORY_STRIDE: u32 = 64;
+
+fn projection_block_directory_tag(
+    generation: ManifestGeneration,
+    block: &PersistentPropertyProjectionBlockDescriptor,
+) -> [u8; 32] {
+    let mut hasher = IntegrityHasher::new();
+    hasher.update(b"hawdb-proj-block-dir-v1");
+    hasher.update(&generation.0.to_le_bytes());
+    hasher.update(&block.block_id.to_le_bytes());
+    hasher.update(&[kind_tag(block.kind)]);
+    hasher.update(&block.label_id.0.to_le_bytes());
+    hasher.update(&block.entry_count.to_le_bytes());
+    hasher.update(&block.offset.to_le_bytes());
+    hasher.update(&block.length.get().to_le_bytes());
+    hasher.update(&block.content_digest.0.to_le_bytes());
+    hasher.update(&PROJECTION_BLOCK_DIRECTORY_STRIDE.to_le_bytes());
+    hasher.update(&(block.property.len() as u32).to_le_bytes());
+    hasher.update(block.property.as_bytes());
+    *hasher.finish().sha256.as_bytes()
+}
+
+fn encode_projection_block_directory(offsets: &[u32]) -> Vec<u8> {
+    let mut encoded = Vec::with_capacity(4 + offsets.len() * 4);
+    encoded.extend_from_slice(&(offsets.len() as u32).to_le_bytes());
+    for &offset in offsets {
+        encoded.extend_from_slice(&offset.to_le_bytes());
+    }
+    encoded
+}
+
+fn read_directory_offset(
+    directory: &[u8],
+    stride_index: usize,
+) -> Result<usize, PersistentPropertyProjectionError> {
+    let pos = 4usize
+        .checked_add(stride_index.checked_mul(4).ok_or_else(|| {
+            PersistentPropertyProjectionError::Corrupt(
+                "property projection directory offset overflow".to_string(),
+            )
+        })?)
+        .ok_or_else(|| {
+            PersistentPropertyProjectionError::Corrupt(
+                "property projection directory offset overflow".to_string(),
+            )
+        })?;
+    let bytes = directory.get(pos..pos + 4).ok_or_else(|| {
+        PersistentPropertyProjectionError::Corrupt(
+            "property projection directory entry out of bounds".to_string(),
+        )
+    })?;
+    Ok(u32::from_le_bytes(bytes.try_into().expect("fixed u32")) as usize)
+}
+
+fn validate_projection_block_header(
     bytes: &[u8],
     generation: ManifestGeneration,
     descriptor: &PersistentPropertyProjectionBlockDescriptor,
-    control: &mut impl FnMut() -> Result<(), PersistentPropertyProjectionError>,
-    mut consumer: impl FnMut(Value, NodeId) -> Result<(), PersistentPropertyProjectionError>,
-) -> Result<(), PersistentPropertyProjectionError> {
-    control()?;
+) -> Result<(usize, Option<usize>), PersistentPropertyProjectionError> {
+    if let hawdb_core::VersionedMagic::Newer(found) =
+        hawdb_core::parse_versioned_magic(BLOCK_HEADER_PREFIX, 2, bytes, HEADER_MAGIC_VERSION)
+    {
+        return Err(PersistentPropertyProjectionError::UnsupportedFormat(
+            hawdb_core::StorageFormatError::unsupported_version(
+                hawdb_core::PROPERTY_PROJECTION_FORMAT,
+                found,
+                HEADER_MAGIC_VERSION,
+            ),
+        ));
+    }
     let mut cursor = Cursor::new(bytes);
     if cursor.read_exact(8)? != BLOCK_HEADER {
         return Err(PersistentPropertyProjectionError::Corrupt(format!(
@@ -3138,10 +4422,156 @@ fn decode_projection_block_controlled(
     } else {
         None
     };
-    let mut first = None;
-    let mut previous = None;
-    for _ in 0..entry_count {
+    Ok((cursor.offset, composite_arity))
+}
+
+struct DirectoryScan<'a> {
+    bytes: &'a [u8],
+    directory: &'a [u8],
+    generation: ManifestGeneration,
+    descriptor: &'a PersistentPropertyProjectionBlockDescriptor,
+}
+
+fn scan_block_with_directory(
+    scan: DirectoryScan<'_>,
+    target: &Value,
+    report: &mut PersistentPropertyProjectionReadReport,
+    consumer: &mut ProjectionConsumer<'_>,
+    checkpoint: &mut impl FnMut() -> Result<(), PersistentPropertyProjectionError>,
+) -> Result<CanonicalScanControl, PersistentPropertyProjectionError> {
+    let DirectoryScan {
+        bytes,
+        directory,
+        generation,
+        descriptor,
+    } = scan;
+    let (data_start, _) = validate_projection_block_header(bytes, generation, descriptor)?;
+    if directory.len() < 4 {
+        return Err(PersistentPropertyProjectionError::Corrupt(
+            "property projection directory is truncated".to_string(),
+        ));
+    }
+    let stride_count = u32::from_le_bytes(directory[..4].try_into().expect("fixed u32")) as usize;
+    let expected_strides =
+        (descriptor.entry_count as usize).div_ceil(PROJECTION_BLOCK_DIRECTORY_STRIDE as usize);
+    if stride_count != expected_strides || directory.len() != 4 + stride_count * 4 {
+        return Err(PersistentPropertyProjectionError::Corrupt(
+            "property projection directory size disagrees with block descriptor".to_string(),
+        ));
+    }
+
+    let read_at = |byte_offset: usize,
+                   report: &mut PersistentPropertyProjectionReadReport|
+     -> Result<(Value, NodeId, usize), PersistentPropertyProjectionError> {
+        let slice = bytes.get(byte_offset..).ok_or_else(|| {
+            PersistentPropertyProjectionError::Corrupt(
+                "property projection directory offset out of bounds".to_string(),
+            )
+        })?;
+        let mut cursor = Cursor::new(slice);
+        let value_len = cursor.read_u32()? as usize;
+        let value = decode_standalone_value(cursor.read_exact(value_len)?)?;
+        let node_id = NodeId(cursor.read_u64()?);
+        report.entries_decoded = report.entries_decoded.checked_add(1).ok_or_else(|| {
+            PersistentPropertyProjectionError::Corrupt(
+                "property projection decoded entry accounting overflow".to_string(),
+            )
+        })?;
+        Ok((value, node_id, byte_offset + cursor.offset))
+    };
+
+    // Selection metadata remains authoritative on warm directory hits.
+    let first_offset = read_directory_offset(directory, 0)?;
+    if first_offset != data_start {
+        return Err(PersistentPropertyProjectionError::Corrupt(
+            "property projection directory start disagrees with block header".to_string(),
+        ));
+    }
+    let (first_value, _, _) = read_at(first_offset, report)?;
+    if first_value != descriptor.min_key {
+        return Err(PersistentPropertyProjectionError::Corrupt(
+            "property projection warm block bounds disagree with descriptor".to_string(),
+        ));
+    }
+
+    // Binary search for the first stride whose value is >= target, then start
+    // walking from the preceding stride so duplicate keys spanning a stride
+    // boundary are never skipped.
+    let mut low = 0usize;
+    let mut high = stride_count;
+    while low < high {
+        checkpoint()?;
+        let mid = low + (high - low) / 2;
+        let offset = read_directory_offset(directory, mid)?;
+        let (value, _, _) = read_at(offset, report)?;
+        if value < *target {
+            low = mid + 1;
+        } else {
+            high = mid;
+        }
+    }
+    let start_stride = low.saturating_sub(1);
+    let mut offset = read_directory_offset(directory, start_stride)?;
+    let start_index = start_stride.saturating_mul(PROJECTION_BLOCK_DIRECTORY_STRIDE as usize);
+    let total_entries = descriptor.entry_count as usize;
+    let mut control = CanonicalScanControl::Continue;
+    for _ in start_index..total_entries {
+        checkpoint()?;
+        let (value, node_id, next_offset) = read_at(offset, report)?;
+        offset = next_offset;
+        match value.cmp(target) {
+            std::cmp::Ordering::Less => continue,
+            std::cmp::Ordering::Greater => break,
+            std::cmp::Ordering::Equal => {
+                report.candidates_returned =
+                    report.candidates_returned.checked_add(1).ok_or_else(|| {
+                        PersistentPropertyProjectionError::Corrupt(
+                            "property projection candidate accounting overflow".to_string(),
+                        )
+                    })?;
+                control = consumer(&value, node_id)?;
+                if control == CanonicalScanControl::Stop {
+                    return Ok(CanonicalScanControl::Stop);
+                }
+            }
+        }
+    }
+    Ok(control)
+}
+
+fn decode_projection_block_controlled(
+    bytes: &[u8],
+    generation: ManifestGeneration,
+    descriptor: &PersistentPropertyProjectionBlockDescriptor,
+    control: &mut impl FnMut() -> Result<(), PersistentPropertyProjectionError>,
+    consumer: impl FnMut(&Value, NodeId) -> Result<(), PersistentPropertyProjectionError>,
+) -> Result<(), PersistentPropertyProjectionError> {
+    decode_projection_block_controlled_with_offsets(
+        bytes,
+        generation,
+        descriptor,
+        control,
+        |_, _| {},
+        consumer,
+    )
+}
+
+fn decode_projection_block_controlled_with_offsets(
+    bytes: &[u8],
+    generation: ManifestGeneration,
+    descriptor: &PersistentPropertyProjectionBlockDescriptor,
+    control: &mut impl FnMut() -> Result<(), PersistentPropertyProjectionError>,
+    mut on_entry_offset: impl FnMut(u32, usize),
+    mut consumer: impl FnMut(&Value, NodeId) -> Result<(), PersistentPropertyProjectionError>,
+) -> Result<(), PersistentPropertyProjectionError> {
+    control()?;
+    let (data_start, composite_arity) =
+        validate_projection_block_header(bytes, generation, descriptor)?;
+    let mut cursor = Cursor::new(&bytes[data_start..]);
+    let mut previous: Option<(Value, NodeId)> = None;
+    for index in 0..descriptor.entry_count {
         control()?;
+        on_entry_offset(index, data_start + cursor.offset);
         let value_len = cursor.read_u32()? as usize;
         let value = decode_standalone_value(cursor.read_exact(value_len)?)?;
         if composite_arity.is_some_and(|arity| !composite_key_has_arity(&value, arity)) {
@@ -3151,22 +4581,25 @@ fn decode_projection_block_controlled(
             )));
         }
         let node_id = NodeId(cursor.read_u64()?);
-        let key = (value.clone(), node_id);
-        if previous.as_ref().is_some_and(|previous| previous >= &key) {
+        if index == 0 && value != descriptor.min_key {
+            return Err(PersistentPropertyProjectionError::Corrupt(format!(
+                "property projection block {} payload bounds are inconsistent",
+                descriptor.block_id
+            )));
+        }
+        if previous
+            .as_ref()
+            .is_some_and(|(prev_val, prev_id)| (prev_val, *prev_id) >= (&value, node_id))
+        {
             return Err(PersistentPropertyProjectionError::Corrupt(format!(
                 "property projection block {} entries are not strictly ordered",
                 descriptor.block_id
             )));
         }
-        consumer(value, node_id)?;
-        if first.is_none() {
-            first = Some(key.clone());
-        }
-        previous = Some(key);
+        consumer(&value, node_id)?;
+        previous = Some((value, node_id));
     }
-    if !cursor.is_empty()
-        || first.as_ref().map(|value| &value.0) != Some(&descriptor.min_key)
-        || previous.as_ref().map(|value| &value.0) != Some(&descriptor.max_key)
+    if !cursor.is_empty() || previous.as_ref().map(|(value, _)| value) != Some(&descriptor.max_key)
     {
         return Err(PersistentPropertyProjectionError::Corrupt(format!(
             "property projection block {} payload bounds are inconsistent",
@@ -3179,15 +4612,22 @@ fn decode_projection_block_controlled(
 fn write_entry_key(
     writer: &mut impl Write,
     entry: &EntryKey,
-) -> Result<(), PersistentPropertyProjectionError> {
+    encode_scratch: &mut Vec<u8>,
+) -> Result<u64, PersistentPropertyProjectionError> {
     writer.write_all(&[kind_tag(entry.kind)])?;
     writer.write_all(&entry.label_id.0.to_le_bytes())?;
     write_string(writer, &entry.property)?;
-    let value = encode_standalone_value(&entry.value)?;
-    writer.write_all(&(value.len() as u32).to_le_bytes())?;
-    writer.write_all(&value)?;
+    encode_standalone_value_into(&entry.value, encode_scratch)?;
+    writer.write_all(&(encode_scratch.len() as u32).to_le_bytes())?;
+    writer.write_all(encode_scratch)?;
     writer.write_all(&entry.node_id.0.to_le_bytes())?;
-    Ok(())
+    Ok(1u64
+        .saturating_add(4)
+        .saturating_add(4)
+        .saturating_add(entry.property.len() as u64)
+        .saturating_add(4)
+        .saturating_add(encode_scratch.len() as u64)
+        .saturating_add(8))
 }
 
 fn full_text_tokens_streaming(value: &str) -> impl Iterator<Item = String> + '_ {
@@ -3265,6 +4705,111 @@ fn composite_range_key_matches(
     range_bounds_match(&values[equality_values.len()], lower, upper)
 }
 
+// Specialize the value predicate, but share the scan loop across result consumers.
+type ProjectionConsumer<'a> = dyn FnMut(&Value, NodeId) -> Result<CanonicalScanControl, PersistentPropertyProjectionError>
+    + 'a;
+
+enum EntryPredicate<'a, F> {
+    Filter(F),
+    Equality(&'a Value),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum BlockMatch {
+    Before,
+    Match,
+    PastUpperBound,
+}
+
+fn equality_block_match(
+    block: &PersistentPropertyProjectionBlockDescriptor,
+    target: &Value,
+) -> BlockMatch {
+    if block.min_key > *target {
+        BlockMatch::PastUpperBound
+    } else if block.max_key < *target {
+        BlockMatch::Before
+    } else {
+        BlockMatch::Match
+    }
+}
+
+fn composite_equality_block_match(
+    block: &PersistentPropertyProjectionBlockDescriptor,
+    values: &[&Value],
+) -> BlockMatch {
+    if composite_key_ordering(&block.min_key, values).is_some_and(|order| order.is_gt()) {
+        BlockMatch::PastUpperBound
+    } else if composite_key_ordering(&block.max_key, values).is_some_and(|order| order.is_lt()) {
+        BlockMatch::Before
+    } else if composite_key_ordering(&block.min_key, values).is_some_and(|order| order.is_le())
+        && composite_key_ordering(&block.max_key, values).is_some_and(|order| order.is_ge())
+    {
+        BlockMatch::Match
+    } else {
+        BlockMatch::Before
+    }
+}
+
+fn composite_range_block_match(
+    min_key: &Value,
+    max_key: &Value,
+    equality_values: &[&Value],
+    lower: Option<&(Value, bool)>,
+    upper: Option<&(Value, bool)>,
+) -> BlockMatch {
+    let (Value::List(min_values), Value::List(max_values)) = (min_key, max_key) else {
+        return BlockMatch::Before;
+    };
+    let prefix_len = equality_values.len();
+    if min_values.len() <= prefix_len || max_values.len() <= prefix_len {
+        return BlockMatch::Before;
+    }
+    let Some(min_order) = composite_prefix_ordering(min_values, equality_values) else {
+        return BlockMatch::Before;
+    };
+    let Some(max_order) = composite_prefix_ordering(max_values, equality_values) else {
+        return BlockMatch::Before;
+    };
+    if min_order.is_gt() {
+        return BlockMatch::PastUpperBound;
+    }
+    if max_order.is_lt() {
+        return BlockMatch::Before;
+    }
+    if min_order.is_eq() {
+        let min_tail = &min_values[prefix_len];
+        if let Some((upper_val, inclusive)) = upper {
+            let upper_is_numeric = upper_val
+                .logical_type()
+                .is_some_and(|kind| kind.is_numeric());
+            if !upper_is_numeric {
+                match min_tail.cmp(upper_val) {
+                    std::cmp::Ordering::Greater => return BlockMatch::PastUpperBound,
+                    std::cmp::Ordering::Equal if !inclusive => return BlockMatch::PastUpperBound,
+                    _ => {}
+                }
+            } else if matches!(min_tail, Value::Decimal(_))
+                && let Some(ordering) = comparable_value_ordering(min_tail, upper_val)
+                && (ordering.is_gt() || (ordering.is_eq() && !inclusive))
+            {
+                return BlockMatch::PastUpperBound;
+            }
+        }
+    }
+    if range_key_bounds_might_match(
+        min_order.is_eq().then_some(&min_values[prefix_len]),
+        max_order.is_eq().then_some(&max_values[prefix_len]),
+        lower,
+        upper,
+    ) {
+        BlockMatch::Match
+    } else {
+        BlockMatch::Before
+    }
+}
+
+#[cfg(test)]
 fn composite_range_block_might_match(
     min_key: &Value,
     max_key: &Value,
@@ -3272,28 +4817,8 @@ fn composite_range_block_might_match(
     lower: Option<&(Value, bool)>,
     upper: Option<&(Value, bool)>,
 ) -> bool {
-    let (Value::List(min_values), Value::List(max_values)) = (min_key, max_key) else {
-        return false;
-    };
-    let prefix_len = equality_values.len();
-    if min_values.len() <= prefix_len || max_values.len() <= prefix_len {
-        return false;
-    }
-    let Some(min_order) = composite_prefix_ordering(min_values, equality_values) else {
-        return false;
-    };
-    let Some(max_order) = composite_prefix_ordering(max_values, equality_values) else {
-        return false;
-    };
-    if max_order.is_lt() || min_order.is_gt() {
-        return false;
-    }
-    range_key_bounds_might_match(
-        min_order.is_eq().then_some(&min_values[prefix_len]),
-        max_order.is_eq().then_some(&max_values[prefix_len]),
-        lower,
-        upper,
-    )
+    composite_range_block_match(min_key, max_key, equality_values, lower, upper)
+        == BlockMatch::Match
 }
 
 fn composite_prefix_ordering(values: &[Value], expected: &[&Value]) -> Option<std::cmp::Ordering> {
@@ -3309,12 +4834,47 @@ fn composite_prefix_ordering(values: &[Value], expected: &[&Value]) -> Option<st
     Some(std::cmp::Ordering::Equal)
 }
 
-fn range_block_might_match(
+fn range_block_match(
     block: &PersistentPropertyProjectionBlockDescriptor,
     lower: Option<&(Value, bool)>,
     upper: Option<&(Value, bool)>,
-) -> bool {
-    range_key_bounds_might_match(Some(&block.min_key), Some(&block.max_key), lower, upper)
+) -> BlockMatch {
+    // Numeric predicates can compare across Int/Float/Decimal, where Decimal
+    // sits at the highest Value::Ord rank (15). For non-numeric bounds,
+    // comparable_value_ordering never crosses Value variants, so any block
+    // whose min_key is strictly beyond the bound proves no later block matches.
+    if let Some((upper_val, inclusive)) = upper {
+        let upper_is_numeric = upper_val
+            .logical_type()
+            .is_some_and(|kind| kind.is_numeric());
+        if !upper_is_numeric {
+            match block.min_key.cmp(upper_val) {
+                std::cmp::Ordering::Greater => return BlockMatch::PastUpperBound,
+                std::cmp::Ordering::Equal if !inclusive => return BlockMatch::PastUpperBound,
+                _ => {}
+            }
+        } else if matches!(block.min_key, Value::Decimal(_))
+            && let Some(ordering) = comparable_value_ordering(&block.min_key, upper_val)
+            && (ordering.is_gt() || (ordering.is_eq() && !inclusive))
+        {
+            return BlockMatch::PastUpperBound;
+        }
+    } else if let Some((lower_val, _)) = lower {
+        let lower_is_numeric = lower_val
+            .logical_type()
+            .is_some_and(|kind| kind.is_numeric());
+        if !lower_is_numeric
+            && block.min_key > *lower_val
+            && comparable_value_ordering(&block.min_key, lower_val).is_none()
+        {
+            return BlockMatch::PastUpperBound;
+        }
+    }
+    if range_key_bounds_might_match(Some(&block.min_key), Some(&block.max_key), lower, upper) {
+        BlockMatch::Match
+    } else {
+        BlockMatch::Before
+    }
 }
 
 fn range_key_bounds_might_match(
@@ -5146,5 +6706,1724 @@ mod tests {
         ));
         assert!(!bytes_path.exists());
         fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn early_stop_scan_fails_closed_on_corrupt_later_entry_and_max_bound() {
+        use std::io::{Seek, SeekFrom};
+
+        let root = checkpoint_unit_directory();
+        let path = root.join("projection.hawdb");
+        let descriptor_paths = test_descriptor_paths(&root, "early-stop-corrupt");
+        let definitions = vec![PersistentPropertyProjectionDefinition {
+            label_id: LabelId(1),
+            property: "rank".to_string(),
+            kind: PersistentPropertyProjectionKind::Range,
+            complete: true,
+        }];
+        let entries = vec![
+            Ok(PersistentPropertyProjectionRecord::Node(node(1, 10, "a"))),
+            Ok(PersistentPropertyProjectionRecord::Node(node(2, 20, "b"))),
+            Ok(PersistentPropertyProjectionRecord::Node(node(3, 30, "c"))),
+        ];
+        let output =
+            PersistentPropertyProjectionWriter::new(PersistentPropertyProjectionConfig::default())
+                .write_fallible(
+                    &path,
+                    ManifestGeneration(1),
+                    1,
+                    definitions,
+                    entries,
+                    PersistentPropertyProjectionDescriptorTree::new(
+                        descriptor_paths.clone(),
+                        GraphDescriptorTreeBuildConfig::default(),
+                    ),
+                )
+                .unwrap();
+
+        let open_fresh_reader = |manifest: &PersistentPropertyProjectionManifest| {
+            PersistentPropertyProjectionReader::open(
+                &path,
+                manifest.clone(),
+                PersistentPropertyProjectionDescriptorTree::new(
+                    descriptor_paths.clone(),
+                    GraphDescriptorTreeBuildConfig::default(),
+                ),
+                Arc::new(SegmentCache::new(1024 * 1024)),
+                StoreId(1),
+                NonZeroU64::new(1024 * 1024).unwrap(),
+            )
+            .unwrap()
+        };
+        let reader = open_fresh_reader(&output.manifest);
+        let mut blocks = Vec::new();
+        let descriptor_prefix = property_projection_descriptor_prefix(
+            PersistentPropertyProjectionKind::Range,
+            LabelId(1),
+            "rank",
+        );
+        reader
+            .descriptor_reader
+            .scan_prefix(
+                &descriptor_prefix,
+                GraphDescriptorTreeReadLimits::default(),
+                |key, value| {
+                    blocks.push(
+                        PersistentPropertyProjectionBlockDescriptor::decode_descriptor_tree_entry(
+                            key, value,
+                        )
+                        .unwrap(),
+                    );
+                    Ok(GraphDescriptorTreeScanControl::Continue)
+                },
+            )
+            .unwrap();
+        assert_eq!(blocks.len(), 1);
+        let original_block = blocks[0].clone();
+        let original_bytes = reader.read_block(&original_block).unwrap().payload;
+
+        // Sanity check: clean block stops delivery after first match while still
+        // decoding/validating all 3 entries in the selected block.
+        let mut clean_hits = Vec::new();
+        let mut clean_report = PersistentPropertyProjectionReadReport::default();
+        let control = reader
+            .scan_one_block(
+                &original_block,
+                &mut clean_report,
+                &mut |_| true,
+                &mut |_, node_id| {
+                    clean_hits.push(node_id);
+                    Ok(CanonicalScanControl::Stop)
+                },
+                &mut || Ok(()),
+            )
+            .unwrap();
+        assert_eq!(control, CanonicalScanControl::Stop);
+        assert_eq!(clean_hits, vec![NodeId(1)]);
+        assert_eq!(clean_report.entries_decoded, 3);
+        assert_eq!(clean_report.candidates_returned, 1);
+        drop(reader);
+
+        // Helper to write mutated block bytes into the artifact and return a
+        // descriptor with matching recomputed outer content digest.
+        let write_mutated_block = |payload: &[u8], max_key: Value| {
+            let mut file = fs::OpenOptions::new().write(true).open(&path).unwrap();
+            file.seek(SeekFrom::Start(original_block.offset)).unwrap();
+            file.write_all(payload).unwrap();
+            file.sync_data().unwrap();
+            PersistentPropertyProjectionBlockDescriptor {
+                content_digest: crate::cache::content_digest(payload),
+                max_key,
+                ..original_block.clone()
+            }
+        };
+
+        // Case 1: valid outer checksum, valid first entry (triggers consumer Stop),
+        // but final entry is out of order (value=5 < 20).
+        let mut out_of_order = original_bytes.to_vec();
+        {
+            let mut cur = Cursor::new(&original_bytes);
+            let _ = cur.read_exact(8).unwrap();
+            let _ = cur.read_u64().unwrap();
+            let _ = cur.read_u64().unwrap();
+            let _ = cur.read_u8().unwrap();
+            let _ = cur.read_u32().unwrap();
+            let _ = cur.read_string().unwrap();
+            let _ = cur.read_u32().unwrap();
+            // Skip entry 0 and entry 1 to locate entry 2's value payload.
+            for _ in 0..2 {
+                let len = cur.read_u32().unwrap() as usize;
+                let _ = cur.read_exact(len).unwrap();
+                let _ = cur.read_u64().unwrap();
+            }
+            let entry2_len = cur.read_u32().unwrap() as usize;
+            let entry2_val_start = cur.offset;
+            let replacement = encode_standalone_value(&Value::Int(5)).unwrap();
+            assert_eq!(replacement.len(), entry2_len);
+            out_of_order[entry2_val_start..entry2_val_start + entry2_len]
+                .copy_from_slice(&replacement);
+        }
+        let corrupt_order_desc = write_mutated_block(&out_of_order, Value::Int(5));
+        let reader1 = open_fresh_reader(&output.manifest);
+        let mut report = PersistentPropertyProjectionReadReport::default();
+        let err = reader1
+            .scan_one_block(
+                &corrupt_order_desc,
+                &mut report,
+                &mut |_| true,
+                &mut |_, _| Ok(CanonicalScanControl::Stop),
+                &mut || Ok(()),
+            )
+            .unwrap_err();
+        assert!(
+            matches!(err, PersistentPropertyProjectionError::Corrupt(ref msg) if msg.contains("strictly ordered")),
+            "expected strict-ordering corruption error after early Stop, got {err:?}"
+        );
+        drop(reader1);
+
+        // Case 2: valid outer checksum and valid entries, early match triggers
+        // consumer Stop, but descriptor.max_key disagrees with the final entry.
+        let corrupt_bound_desc = write_mutated_block(&original_bytes, Value::Int(999));
+        let reader2 = open_fresh_reader(&output.manifest);
+        let mut report = PersistentPropertyProjectionReadReport::default();
+        let err = reader2
+            .scan_one_block(
+                &corrupt_bound_desc,
+                &mut report,
+                &mut |_| true,
+                &mut |_, _| Ok(CanonicalScanControl::Stop),
+                &mut || Ok(()),
+            )
+            .unwrap_err();
+        assert!(
+            matches!(err, PersistentPropertyProjectionError::Corrupt(ref msg) if msg.contains("payload bounds are inconsistent")),
+            "expected max_key bound corruption error after early Stop, got {err:?}"
+        );
+
+        drop(reader2);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn resident_sorted_index_streaming_matches_record_build_with_zero_spill_and_passes_scrub() {
+        let root = checkpoint_unit_directory();
+        let composite_props = vec!["space".to_string(), "rank".to_string()];
+        let composite_identity = persistent_composite_property_identity(&composite_props).unwrap();
+        let definitions = vec![
+            PersistentPropertyProjectionDefinition {
+                label_id: LabelId(1),
+                property: "space".to_string(),
+                kind: PersistentPropertyProjectionKind::Equality,
+                complete: false,
+            },
+            PersistentPropertyProjectionDefinition {
+                label_id: LabelId(1),
+                property: "rank".to_string(),
+                kind: PersistentPropertyProjectionKind::Range,
+                complete: false,
+            },
+            PersistentPropertyProjectionDefinition {
+                label_id: LabelId(1),
+                property: "body".to_string(),
+                kind: PersistentPropertyProjectionKind::FullText,
+                complete: false,
+            },
+            PersistentPropertyProjectionDefinition {
+                label_id: LabelId(1),
+                property: composite_identity.clone(),
+                kind: PersistentPropertyProjectionKind::CompositeEquality,
+                complete: false,
+            },
+            PersistentPropertyProjectionDefinition {
+                label_id: LabelId(2),
+                property: "weight".to_string(),
+                kind: PersistentPropertyProjectionKind::RelationshipEquality,
+                complete: false,
+            },
+            PersistentPropertyProjectionDefinition {
+                label_id: LabelId(2),
+                property: "weight".to_string(),
+                kind: PersistentPropertyProjectionKind::RelationshipRange,
+                complete: false,
+            },
+        ];
+
+        let mut property_index = crate::graph_index::NodePropertyIndex::default();
+        let mut composite_property_index = crate::graph_index::CompositePropertyIndex::default();
+        let composite_schema: Arc<[String]> = Arc::from(["space".to_string(), "rank".to_string()]);
+        let mut full_text_property_index = crate::graph_index::FullTextPropertyIndex::default();
+        let mut relationship_property_index =
+            crate::graph_index::RelationshipPropertyIndex::default();
+        let mut records = Vec::new();
+        for idx in 1..=40u64 {
+            let space = if idx % 2 == 0 { "default" } else { "team" };
+            let rank = if idx == 40 {
+                Value::Null
+            } else {
+                Value::Int((idx % 10) as i64)
+            };
+            let body = format!("doc{idx} alpha");
+            let mut props = BTreeMap::new();
+            props.insert("space".to_string(), Value::String(space.to_string()));
+            props.insert("rank".to_string(), rank.clone());
+            props.insert("body".to_string(), Value::String(body.clone()));
+            let node_id = NodeId(idx);
+            property_index
+                .entry_or_default((
+                    LabelId(1),
+                    Arc::<str>::from("space"),
+                    Value::String(space.to_string()),
+                ))
+                .insert(node_id);
+            property_index
+                .entry_or_default((LabelId(1), Arc::<str>::from("rank"), rank.clone()))
+                .insert(node_id);
+            for token in crate::statistics::full_text_index_tokens(&body) {
+                full_text_property_index
+                    .entry_or_default((LabelId(1), Arc::<str>::from("body"), token))
+                    .insert(node_id);
+            }
+            composite_property_index
+                .entry_or_default((
+                    LabelId(1),
+                    crate::graph_index::CompositePropertyKey::new(
+                        Arc::clone(&composite_schema),
+                        vec![Value::String(space.to_string()), rank.clone()],
+                    ),
+                ))
+                .insert(node_id);
+            records.push(PersistentPropertyProjectionRecord::Node(NodeRecord {
+                id: node_id,
+                labels: BTreeSet::from([LabelId(1)]),
+                properties: props,
+            }));
+
+            let rel_id = RelId(idx);
+            let weight = Value::Int((idx % 5) as i64);
+            relationship_property_index
+                .entry_or_default((RelTypeId(2), Arc::<str>::from("weight"), weight.clone()))
+                .insert(rel_id);
+            records.push(PersistentPropertyProjectionRecord::Relationship(
+                RelRecord {
+                    id: rel_id,
+                    source: node_id,
+                    target: node_id,
+                    rel_type: RelTypeId(2),
+                    properties: BTreeMap::from([("weight".to_string(), weight)]),
+                },
+            ));
+        }
+
+        // Small memory budget forces the record-based path to spill, whereas
+        // direct resident-index streaming writes directly with zero spill runs.
+        let config = PersistentPropertyProjectionConfig {
+            target_block_bytes: NonZeroU64::new(1024).unwrap(),
+            memory_budget_bytes: NonZeroU64::new(4 * 1024).unwrap(),
+            ..PersistentPropertyProjectionConfig::default()
+        };
+        let writer = PersistentPropertyProjectionWriter::new(config);
+        let ref_path = root.join("ref-1.hawdb");
+        let ref_tree = PersistentPropertyProjectionDescriptorTree::new(
+            GraphDescriptorTreePaths::new(
+                root.join("ref-desc-1.pages.hawdb"),
+                root.join("ref-desc-1.root.hawdb"),
+            ),
+            GraphDescriptorTreeBuildConfig::default(),
+        );
+        let reference = writer
+            .write_fallible(
+                &ref_path,
+                ManifestGeneration(1),
+                10,
+                definitions.clone(),
+                records.into_iter().map(Ok),
+                ref_tree,
+            )
+            .unwrap();
+        assert!(reference.report.spill_run_count > 0);
+
+        let stream_path = root.join("stream-1.hawdb");
+        let stream_tree = PersistentPropertyProjectionDescriptorTree::new(
+            GraphDescriptorTreePaths::new(
+                root.join("stream-desc-1.pages.hawdb"),
+                root.join("stream-desc-1.root.hawdb"),
+            ),
+            GraphDescriptorTreeBuildConfig::default(),
+        );
+        let streamed = writer
+            .write_from_resident_indexes(
+                &stream_path,
+                ManifestGeneration(1),
+                10,
+                definitions,
+                ResidentPropertyProjectionIndexes {
+                    property_index: &property_index,
+                    composite_property_index: &composite_property_index,
+                    full_text_property_index: &full_text_property_index,
+                    relationship_property_index: &relationship_property_index,
+                    input_record_count: 80,
+                },
+                stream_tree.clone(),
+            )
+            .unwrap();
+        assert_eq!(streamed.report.spill_run_count, 0);
+        assert_eq!(
+            streamed.manifest.entry_count,
+            reference.manifest.entry_count
+        );
+        assert_eq!(
+            streamed.manifest.block_count,
+            reference.manifest.block_count
+        );
+        assert_eq!(
+            streamed.manifest.definitions,
+            reference.manifest.definitions
+        );
+        assert_eq!(
+            streamed.manifest.artifact_sha256,
+            reference.manifest.artifact_sha256
+        );
+
+        let cache = Arc::new(SegmentCache::new(1024 * 1024));
+        let reader = PersistentPropertyProjectionReader::open(
+            &stream_path,
+            streamed.manifest,
+            stream_tree,
+            cache,
+            StoreId(1),
+            NonZeroU64::new(64 * 1024).unwrap(),
+        )
+        .unwrap();
+        let scrub = reader.deep_scrub().unwrap();
+        assert_eq!(
+            scrub.projection_entries_checked,
+            reference.manifest.entry_count
+        );
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn incremental_reuse_copies_clean_blocks_skips_all_clean_scan_and_fails_closed_on_corruption() {
+        let root = checkpoint_unit_directory();
+        let definitions = vec![
+            PersistentPropertyProjectionDefinition {
+                label_id: LabelId(1),
+                property: "k".to_string(),
+                kind: PersistentPropertyProjectionKind::Equality,
+                complete: false,
+            },
+            PersistentPropertyProjectionDefinition {
+                label_id: LabelId(2),
+                property: "doc_k".to_string(),
+                kind: PersistentPropertyProjectionKind::Equality,
+                complete: false,
+            },
+            PersistentPropertyProjectionDefinition {
+                label_id: LabelId(3),
+                property: "w".to_string(),
+                kind: PersistentPropertyProjectionKind::RelationshipRange,
+                complete: false,
+            },
+        ];
+        let mut gen1_records = Vec::new();
+        for idx in 1..=20u64 {
+            gen1_records.push(PersistentPropertyProjectionRecord::Node(NodeRecord {
+                id: NodeId(idx),
+                labels: BTreeSet::from([LabelId(1)]),
+                properties: BTreeMap::from([("k".to_string(), Value::Int(idx as i64))]),
+            }));
+            gen1_records.push(PersistentPropertyProjectionRecord::Node(NodeRecord {
+                id: NodeId(100 + idx),
+                labels: BTreeSet::from([LabelId(2)]),
+                properties: BTreeMap::from([("doc_k".to_string(), Value::Int(idx as i64))]),
+            }));
+            gen1_records.push(PersistentPropertyProjectionRecord::Relationship(
+                RelRecord {
+                    id: RelId(idx),
+                    source: NodeId(idx),
+                    target: NodeId(100 + idx),
+                    rel_type: RelTypeId(3),
+                    properties: BTreeMap::from([("w".to_string(), Value::Int((idx * 10) as i64))]),
+                },
+            ));
+        }
+
+        let config = PersistentPropertyProjectionConfig {
+            target_block_bytes: NonZeroU64::new(512).unwrap(),
+            ..PersistentPropertyProjectionConfig::default()
+        };
+        let writer = PersistentPropertyProjectionWriter::new(config);
+        let gen1_path = root.join("gen-1.hawdb");
+        let gen1_tree = PersistentPropertyProjectionDescriptorTree::new(
+            GraphDescriptorTreePaths::new(
+                root.join("desc-1.pages.hawdb"),
+                root.join("desc-1.root.hawdb"),
+            ),
+            GraphDescriptorTreeBuildConfig::default(),
+        );
+        let gen1 = writer
+            .write_fallible(
+                &gen1_path,
+                ManifestGeneration(1),
+                1,
+                definitions.clone(),
+                gen1_records.clone().into_iter().map(Ok),
+                gen1_tree.clone(),
+            )
+            .unwrap();
+        let cache = Arc::new(SegmentCache::new(1024 * 1024));
+        let gen1_reader = PersistentPropertyProjectionReader::open(
+            &gen1_path,
+            gen1.manifest.clone(),
+            gen1_tree,
+            Arc::clone(&cache),
+            StoreId(1),
+            NonZeroU64::new(64 * 1024).unwrap(),
+        )
+        .unwrap();
+
+        // Gen 2: mutate LabelId(1), reuse LabelId(2) and RelTypeId(3).
+        let mut gen2_records = gen1_records;
+        gen2_records.push(PersistentPropertyProjectionRecord::Node(NodeRecord {
+            id: NodeId(999),
+            labels: BTreeSet::from([LabelId(1)]),
+            properties: BTreeMap::from([("k".to_string(), Value::Int(999))]),
+        }));
+        let reuse_partial = PersistentPropertyProjectionReuse {
+            previous: &gen1_reader,
+            reusable_definitions: BTreeSet::from([
+                (
+                    PersistentPropertyProjectionKind::Equality,
+                    LabelId(2),
+                    "doc_k".to_string(),
+                ),
+                (
+                    PersistentPropertyProjectionKind::RelationshipRange,
+                    LabelId(3),
+                    "w".to_string(),
+                ),
+            ]),
+        };
+        let gen2_path = root.join("gen-2.hawdb");
+        let gen2_tree = PersistentPropertyProjectionDescriptorTree::new(
+            GraphDescriptorTreePaths::new(
+                root.join("desc-2.pages.hawdb"),
+                root.join("desc-2.root.hawdb"),
+            ),
+            GraphDescriptorTreeBuildConfig::default(),
+        );
+        let gen2 = writer
+            .write_checkpoint_steps_with_reuse(
+                &gen2_path,
+                ManifestGeneration(2),
+                2,
+                definitions.clone(),
+                gen2_records.into_iter().map(|r| Ok(Some(r))),
+                gen2_tree.clone(),
+                Some(&reuse_partial),
+            )
+            .unwrap();
+        assert_eq!(gen2.manifest.entry_count, 61);
+        let gen2_reader = PersistentPropertyProjectionReader::open(
+            &gen2_path,
+            gen2.manifest.clone(),
+            gen2_tree,
+            Arc::clone(&cache),
+            StoreId(2),
+            NonZeroU64::new(64 * 1024).unwrap(),
+        )
+        .unwrap();
+        gen2_reader.deep_scrub().unwrap();
+        let mut hits = Vec::new();
+        gen2_reader
+            .scan_equality_candidates(LabelId(1), "k", &Value::Int(999), |id| {
+                hits.push(id);
+                Ok(CanonicalScanControl::Continue)
+            })
+            .unwrap();
+        assert_eq!(hits, vec![NodeId(999)]);
+        let mut doc_hits = Vec::new();
+        gen2_reader
+            .scan_equality_candidates(LabelId(2), "doc_k", &Value::Int(7), |id| {
+                doc_hits.push(id);
+                Ok(CanonicalScanControl::Continue)
+            })
+            .unwrap();
+        assert_eq!(doc_hits, vec![NodeId(107)]);
+
+        // Gen 3: all definitions reusable -> input iterator is never polled.
+        let reuse_all = PersistentPropertyProjectionReuse {
+            previous: &gen2_reader,
+            reusable_definitions: BTreeSet::from([
+                (
+                    PersistentPropertyProjectionKind::Equality,
+                    LabelId(1),
+                    "k".to_string(),
+                ),
+                (
+                    PersistentPropertyProjectionKind::Equality,
+                    LabelId(2),
+                    "doc_k".to_string(),
+                ),
+                (
+                    PersistentPropertyProjectionKind::RelationshipRange,
+                    LabelId(3),
+                    "w".to_string(),
+                ),
+            ]),
+        };
+        let gen3_path = root.join("gen-3.hawdb");
+        let gen3_tree = PersistentPropertyProjectionDescriptorTree::new(
+            GraphDescriptorTreePaths::new(
+                root.join("desc-3.pages.hawdb"),
+                root.join("desc-3.root.hawdb"),
+            ),
+            GraphDescriptorTreeBuildConfig::default(),
+        );
+        let panicked_iter = std::iter::from_fn(
+            || -> Option<Result<Option<PersistentPropertyProjectionRecord>, PersistentPropertyProjectionError>> {
+                panic!("all-clean reuse must not scan source records")
+            },
+        );
+        let gen3 = writer
+            .write_checkpoint_steps_with_reuse(
+                &gen3_path,
+                ManifestGeneration(3),
+                3,
+                definitions.clone(),
+                panicked_iter,
+                gen3_tree.clone(),
+                Some(&reuse_all),
+            )
+            .unwrap();
+        assert_eq!(gen3.report.input_record_count, 0);
+        assert_eq!(gen3.manifest.entry_count, 61);
+        let gen3_reader = PersistentPropertyProjectionReader::open(
+            &gen3_path,
+            gen3.manifest,
+            gen3_tree,
+            Arc::clone(&cache),
+            StoreId(3),
+            NonZeroU64::new(64 * 1024).unwrap(),
+        )
+        .unwrap();
+        gen3_reader.deep_scrub().unwrap();
+
+        // Corrupt a reused block in gen 1 and verify reuse fails closed.
+        let mut corrupt_file = fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&gen1_path)
+            .unwrap();
+        let file_len = corrupt_file.metadata().unwrap().len();
+        let corrupt_pos = file_len - 1;
+        corrupt_file.seek(SeekFrom::Start(corrupt_pos)).unwrap();
+        let mut byte = [0u8; 1];
+        corrupt_file.read_exact(&mut byte).unwrap();
+        byte[0] ^= 0xff;
+        corrupt_file.seek(SeekFrom::Start(corrupt_pos)).unwrap();
+        corrupt_file.write_all(&byte).unwrap();
+        corrupt_file.sync_all().unwrap();
+
+        let gen4_path = root.join("gen-4.hawdb");
+        let gen4_tree = PersistentPropertyProjectionDescriptorTree::new(
+            GraphDescriptorTreePaths::new(
+                root.join("desc-4.pages.hawdb"),
+                root.join("desc-4.root.hawdb"),
+            ),
+            GraphDescriptorTreeBuildConfig::default(),
+        );
+        let err = writer
+            .write_checkpoint_steps_with_reuse(
+                &gen4_path,
+                ManifestGeneration(4),
+                4,
+                definitions,
+                std::iter::empty::<
+                    Result<
+                        Option<PersistentPropertyProjectionRecord>,
+                        PersistentPropertyProjectionError,
+                    >,
+                >(),
+                gen4_tree,
+                Some(&reuse_partial),
+            )
+            .unwrap_err();
+        assert!(
+            matches!(err, PersistentPropertyProjectionError::Corrupt(_)),
+            "expected Corrupt when reused block fails checksum, got {err:?}"
+        );
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn incremental_reuse_streams_many_small_blocks_under_tiny_budget_and_cancels_cleanly() {
+        use crate::background::CheckpointWorkProbe;
+        use hawdb_qos::{LocalQosPolicy, LocalQosScheduler};
+
+        let root = checkpoint_unit_directory();
+        let definitions = vec![
+            PersistentPropertyProjectionDefinition {
+                label_id: LabelId(1),
+                property: "dirty_k".to_string(),
+                kind: PersistentPropertyProjectionKind::Equality,
+                complete: false,
+            },
+            PersistentPropertyProjectionDefinition {
+                label_id: LabelId(2),
+                property: "clean_k".to_string(),
+                kind: PersistentPropertyProjectionKind::Equality,
+                complete: false,
+            },
+        ];
+
+        // Generate 160 clean records with tiny target_block_bytes (128B) -> dozens of small blocks.
+        let mut gen1_records = Vec::new();
+        for idx in 1..=160u64 {
+            gen1_records.push(PersistentPropertyProjectionRecord::Node(NodeRecord {
+                id: NodeId(1000 + idx),
+                labels: BTreeSet::from([LabelId(2)]),
+                properties: BTreeMap::from([(
+                    "clean_k".to_string(),
+                    Value::String(format!("clean-value-{idx:04}")),
+                )]),
+            }));
+        }
+        gen1_records.push(PersistentPropertyProjectionRecord::Node(NodeRecord {
+            id: NodeId(1),
+            labels: BTreeSet::from([LabelId(1)]),
+            properties: BTreeMap::from([("dirty_k".to_string(), Value::Int(1))]),
+        }));
+
+        let tiny_config = PersistentPropertyProjectionConfig {
+            target_block_bytes: NonZeroU64::new(128).unwrap(),
+            memory_budget_bytes: NonZeroU64::new(1024).unwrap(),
+            ..PersistentPropertyProjectionConfig::default()
+        };
+        let writer = PersistentPropertyProjectionWriter::new(tiny_config);
+        let gen1_path = root.join("tiny-gen-1.hawdb");
+        let gen1_tree = PersistentPropertyProjectionDescriptorTree::new(
+            GraphDescriptorTreePaths::new(
+                root.join("tiny-desc-1.pages.hawdb"),
+                root.join("tiny-desc-1.root.hawdb"),
+            ),
+            GraphDescriptorTreeBuildConfig::default(),
+        );
+        let gen1 = writer
+            .write_fallible(
+                &gen1_path,
+                ManifestGeneration(1),
+                1,
+                definitions.clone(),
+                gen1_records.clone().into_iter().map(Ok),
+                gen1_tree.clone(),
+            )
+            .unwrap();
+        assert!(
+            gen1.manifest.block_count >= 40,
+            "expected many small blocks (>= 40), got {}",
+            gen1.manifest.block_count
+        );
+
+        let cache = Arc::new(SegmentCache::new(1024 * 1024));
+        let gen1_reader = PersistentPropertyProjectionReader::open(
+            &gen1_path,
+            gen1.manifest.clone(),
+            gen1_tree,
+            Arc::clone(&cache),
+            StoreId(1),
+            NonZeroU64::new(64 * 1024).unwrap(),
+        )
+        .unwrap();
+
+        // Gen 2: add one dirty node on LabelId(1), reuse all >=40 clean blocks on LabelId(2).
+        let mut gen2_records = gen1_records;
+        gen2_records.push(PersistentPropertyProjectionRecord::Node(NodeRecord {
+            id: NodeId(2),
+            labels: BTreeSet::from([LabelId(1)]),
+            properties: BTreeMap::from([("dirty_k".to_string(), Value::Int(2))]),
+        }));
+        let reuse = PersistentPropertyProjectionReuse {
+            previous: &gen1_reader,
+            reusable_definitions: BTreeSet::from([(
+                PersistentPropertyProjectionKind::Equality,
+                LabelId(2),
+                "clean_k".to_string(),
+            )]),
+        };
+
+        // Reference full rebuild for gen 2.
+        let ref_path = root.join("tiny-ref-2.hawdb");
+        let ref_tree = PersistentPropertyProjectionDescriptorTree::new(
+            GraphDescriptorTreePaths::new(
+                root.join("tiny-ref-desc-2.pages.hawdb"),
+                root.join("tiny-ref-desc-2.root.hawdb"),
+            ),
+            GraphDescriptorTreeBuildConfig::default(),
+        );
+        let reference = writer
+            .write_fallible(
+                &ref_path,
+                ManifestGeneration(2),
+                2,
+                definitions.clone(),
+                gen2_records.clone().into_iter().map(Ok),
+                ref_tree,
+            )
+            .unwrap();
+
+        // Exercise mid-scan cancellation during both prepare_reuse_definitions and emission,
+        // asserting exact stop unit and zero partial artifact/descriptor publication.
+        let scheduler = LocalQosScheduler::new(LocalQosPolicy {
+            max_background_operations: Some(1),
+            max_total_background_operations: Some(4),
+            ..LocalQosPolicy::default()
+        });
+        for (attempt, limit) in [10usize, 25, 220].into_iter().enumerate() {
+            let probe = Arc::new(CheckpointWorkProbe::default());
+            probe.cancel_after.store(limit, Ordering::SeqCst);
+            let cancel_path = root.join(format!("tiny-cancel-{attempt}.hawdb"));
+            let cancel_pages = root.join(format!("tiny-cancel-{attempt}.pages.hawdb"));
+            let cancel_root = root.join(format!("tiny-cancel-{attempt}.root.hawdb"));
+            let cancel_tree = PersistentPropertyProjectionDescriptorTree::new(
+                GraphDescriptorTreePaths::new(cancel_pages.clone(), cancel_root.clone()),
+                GraphDescriptorTreeBuildConfig::default(),
+            );
+            let err = PersistentPropertyProjectionWriter::new(tiny_config)
+                .with_work_context(probe.context(scheduler.clone()))
+                .write_checkpoint_steps_with_reuse(
+                    &cancel_path,
+                    ManifestGeneration(2),
+                    2,
+                    definitions.clone(),
+                    gen2_records.clone().into_iter().map(|r| Ok(Some(r))),
+                    cancel_tree,
+                    Some(&reuse),
+                )
+                .unwrap_err();
+            assert!(
+                matches!(err, PersistentPropertyProjectionError::Work(_)),
+                "attempt {attempt} (limit {limit}) expected cancellation error, got {err:?}"
+            );
+            assert_eq!(probe.completed.load(Ordering::SeqCst), limit);
+            assert!(!cancel_path.exists());
+            assert!(!cancel_path.with_extension("hawdb.tmp").exists());
+            assert!(!cancel_pages.exists());
+            assert!(!cancel_root.exists());
+            probe.assert_released(&scheduler);
+        }
+
+        // Retry completes under the tiny budget and matches the full rebuild byte-for-byte.
+        let probe = Arc::new(CheckpointWorkProbe::default());
+        let reused_path = root.join("tiny-reused-2.hawdb");
+        let reused_tree = PersistentPropertyProjectionDescriptorTree::new(
+            GraphDescriptorTreePaths::new(
+                root.join("tiny-reused-desc-2.pages.hawdb"),
+                root.join("tiny-reused-desc-2.root.hawdb"),
+            ),
+            GraphDescriptorTreeBuildConfig::default(),
+        );
+        let reused = PersistentPropertyProjectionWriter::new(tiny_config)
+            .with_work_context(probe.context(scheduler.clone()))
+            .write_checkpoint_steps_with_reuse(
+                &reused_path,
+                ManifestGeneration(2),
+                2,
+                definitions,
+                gen2_records.into_iter().map(|r| Ok(Some(r))),
+                reused_tree.clone(),
+                Some(&reuse),
+            )
+            .unwrap();
+        probe.assert_released(&scheduler);
+        assert_eq!(reused.manifest.entry_count, reference.manifest.entry_count);
+        assert_eq!(reused.manifest.block_count, reference.manifest.block_count);
+        assert_eq!(reused.manifest.definitions, reference.manifest.definitions);
+        assert_eq!(
+            reused.manifest.artifact_sha256,
+            reference.manifest.artifact_sha256
+        );
+
+        let reused_reader = PersistentPropertyProjectionReader::open(
+            &reused_path,
+            reused.manifest,
+            reused_tree,
+            cache,
+            StoreId(2),
+            NonZeroU64::new(64 * 1024).unwrap(),
+        )
+        .unwrap();
+        reused_reader.deep_scrub().unwrap();
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn writer_refuses_tight_checkpoint_memory_budget_and_releases_permits() {
+        use crate::background::checkpoint_charge_tests::BudgetController;
+        use std::sync::atomic::Ordering;
+
+        let root = checkpoint_unit_directory();
+        let path = root.join("projection.hawdb");
+        let config = PersistentPropertyProjectionConfig {
+            memory_budget_bytes: NonZeroU64::new(4096).unwrap(),
+            target_block_bytes: NonZeroU64::new(512).unwrap(),
+            max_merge_fan_in: NonZeroUsize::new(2).unwrap(),
+            ..PersistentPropertyProjectionConfig::default()
+        };
+        let definitions = vec![checkpoint_unit_definitions().remove(0)];
+        let records = (0..128u64).map(|index| {
+            Ok(PersistentPropertyProjectionRecord::Node(node(
+                index + 1,
+                index as i64,
+                "",
+            )))
+        });
+
+        let tight = BudgetController::new(64);
+        let error = PersistentPropertyProjectionWriter::new(config)
+            .with_work_context(tight.work())
+            .write_fallible(
+                &path,
+                ManifestGeneration(1),
+                1,
+                definitions.clone(),
+                records.clone(),
+                PersistentPropertyProjectionDescriptorTree::new(
+                    test_descriptor_paths(&root, "projection"),
+                    GraphDescriptorTreeBuildConfig::default(),
+                ),
+            )
+            .unwrap_err();
+        assert!(
+            matches!(
+                error,
+                PersistentPropertyProjectionError::Work(CheckpointWorkError::Memory(_))
+            ),
+            "expected typed checkpoint memory error, got {error:?}"
+        );
+        assert!(tight.denials.load(Ordering::SeqCst) >= 1);
+        assert_eq!(tight.live.load(Ordering::SeqCst), 0);
+        assert!(!path.exists());
+        assert!(!path.with_extension("hawdb.tmp").exists());
+
+        let ample = BudgetController::new(u64::MAX);
+        let output = PersistentPropertyProjectionWriter::new(config)
+            .with_work_context(ample.work())
+            .write_fallible(
+                &path,
+                ManifestGeneration(1),
+                1,
+                definitions,
+                records,
+                PersistentPropertyProjectionDescriptorTree::new(
+                    test_descriptor_paths(&root, "projection-ok"),
+                    GraphDescriptorTreeBuildConfig::default(),
+                ),
+            )
+            .unwrap();
+        assert_eq!(output.report.input_record_count, 128);
+        assert!(ample.peak.load(Ordering::SeqCst) > 0);
+        assert_eq!(ample.live.load(Ordering::SeqCst), 0);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn equality_seek_uses_sparse_block_directory_and_handles_stride_boundary_duplicates() {
+        let root = checkpoint_unit_directory();
+        let path = root.join("projection.hawdb");
+        let desc = test_descriptor_paths(&root, "projection");
+        let definitions = vec![PersistentPropertyProjectionDefinition {
+            label_id: LabelId(1),
+            property: "k".to_string(),
+            kind: PersistentPropertyProjectionKind::Equality,
+            complete: true,
+        }];
+        let config = PersistentPropertyProjectionConfig {
+            target_block_bytes: NonZeroU64::new(1024 * 1024).unwrap(),
+            ..PersistentPropertyProjectionConfig::default()
+        };
+        // 512 entries in one block (8 strides of 64), with a duplicate run
+        // spanning stride boundary 63..=65 and a missing gap key (105).
+        let records = (0..512u64).map(|i| {
+            let key = if (62..=66).contains(&i) {
+                100
+            } else if i > 66 {
+                (i as i64) * 2
+            } else {
+                i as i64
+            };
+            Ok(PersistentPropertyProjectionRecord::Node(NodeRecord {
+                id: NodeId(i + 1),
+                labels: BTreeSet::from([LabelId(1)]),
+                properties: BTreeMap::from([("k".to_string(), Value::Int(key))]),
+            }))
+        });
+        let output = PersistentPropertyProjectionWriter::new(config)
+            .write_fallible(
+                &path,
+                ManifestGeneration(1),
+                1,
+                definitions,
+                records,
+                PersistentPropertyProjectionDescriptorTree::new(
+                    desc.clone(),
+                    GraphDescriptorTreeBuildConfig::default(),
+                ),
+            )
+            .unwrap();
+        assert_eq!(output.manifest.block_count, 1);
+        let reader = PersistentPropertyProjectionReader::open(
+            &path,
+            output.manifest,
+            PersistentPropertyProjectionDescriptorTree::new(
+                desc,
+                GraphDescriptorTreeBuildConfig::default(),
+            ),
+            Arc::new(SegmentCache::new(1024 * 1024)),
+            StoreId(2041),
+            NonZeroU64::new(1024 * 1024).unwrap(),
+        )
+        .unwrap();
+
+        // Cold read performs full validation and populates the directory cache.
+        let mut cold_hits = Vec::new();
+        let (cold_report, _) = reader
+            .scan_equality_candidates(LabelId(1), "k", &Value::Int(0), |id| {
+                cold_hits.push(id.0);
+                Ok(CanonicalScanControl::Continue)
+            })
+            .unwrap();
+        assert_eq!(cold_hits, vec![1]);
+        assert_eq!(cold_report.entries_decoded, 512);
+
+        // Warm duplicate run spanning stride boundary 63..=65.
+        let mut dup_hits = Vec::new();
+        let (dup_report, _) = reader
+            .scan_equality_candidates(LabelId(1), "k", &Value::Int(100), |id| {
+                dup_hits.push(id.0);
+                Ok(CanonicalScanControl::Continue)
+            })
+            .unwrap();
+        assert_eq!(dup_hits, vec![63, 64, 65, 66, 67]);
+        assert!(
+            dup_report.entries_decoded < 100,
+            "expected sparse directory seek, decoded {}",
+            dup_report.entries_decoded
+        );
+
+        // Warm Stop mid-duplicate-run returns only the first match and exits early.
+        let mut stop_hits = Vec::new();
+        let (stop_report, stop_control) = reader
+            .scan_equality_candidates(LabelId(1), "k", &Value::Int(100), |id| {
+                stop_hits.push(id.0);
+                Ok(CanonicalScanControl::Stop)
+            })
+            .unwrap();
+        assert_eq!(stop_control, CanonicalScanControl::Stop);
+        assert_eq!(stop_hits, vec![63]);
+        assert!(stop_report.entries_decoded < 100);
+
+        // Warm miss strictly inside [min_key, max_key].
+        let mut miss_hits = Vec::new();
+        let (miss_report, _) = reader
+            .scan_equality_candidates(LabelId(1), "k", &Value::Int(105), |id| {
+                miss_hits.push(id.0);
+                Ok(CanonicalScanControl::Continue)
+            })
+            .unwrap();
+        assert!(miss_hits.is_empty());
+        assert!(miss_report.entries_decoded < 100);
+
+        // Warm last entry.
+        let mut last_hits = Vec::new();
+        let (last_report, _) = reader
+            .scan_equality_candidates(LabelId(1), "k", &Value::Int(511 * 2), |id| {
+                last_hits.push(id.0);
+                Ok(CanonicalScanControl::Continue)
+            })
+            .unwrap();
+        assert_eq!(last_hits, vec![512]);
+        assert!(last_report.entries_decoded < 100);
+
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn newer_property_projection_magics_return_typed_unsupported_format() {
+        let descriptor_error =
+            PersistentPropertyProjectionBlockDescriptor::decode_descriptor_tree_entry(
+                b"",
+                b"SKPPDSC2",
+            )
+            .expect_err("SKPPDSC2 must refuse");
+        assert!(matches!(
+            descriptor_error,
+            PersistentPropertyProjectionError::UnsupportedFormat(
+                hawdb_core::StorageFormatError::UnsupportedVersion {
+                    format: hawdb_core::PROPERTY_PROJECTION_FORMAT,
+                    found: 2,
+                    supported: 1,
+                }
+            )
+        ));
+        let descriptor = PersistentPropertyProjectionBlockDescriptor {
+            block_id: 1,
+            kind: PersistentPropertyProjectionKind::Equality,
+            label_id: LabelId(1),
+            property: "name".to_string(),
+            offset: 0,
+            length: NonZeroU64::new(1).unwrap(),
+            entry_count: 0,
+            min_key: Value::Null,
+            max_key: Value::Null,
+            content_digest: content_digest(b""),
+        };
+        let block_error =
+            validate_projection_block_header(b"SKNIDX02", ManifestGeneration(1), &descriptor)
+                .expect_err("SKNIDX02 must refuse");
+        assert!(matches!(
+            block_error,
+            PersistentPropertyProjectionError::UnsupportedFormat(
+                hawdb_core::StorageFormatError::UnsupportedVersion {
+                    format: hawdb_core::PROPERTY_PROJECTION_FORMAT,
+                    found: 2,
+                    supported: 1,
+                }
+            )
+        ));
+        let dir = std::env::temp_dir().join(format!("hawdb-sknidxr-v2-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let run_path = dir.join("run.bin");
+        fs::write(&run_path, b"SKNIDXR2").unwrap();
+        let run_error = ProjectionRunReader::open(&run_path, NonZeroU64::new(64).unwrap())
+            .err()
+            .expect("SKNIDXR2 must refuse");
+        assert!(matches!(
+            run_error,
+            PersistentPropertyProjectionError::UnsupportedFormat(
+                hawdb_core::StorageFormatError::UnsupportedVersion {
+                    format: hawdb_core::PROPERTY_PROJECTION_FORMAT,
+                    found: 2,
+                    supported: 1,
+                }
+            )
+        ));
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn relationship_equality_mixed_variants_serve_range_queries_without_false_pruning() {
+        let root = checkpoint_unit_directory();
+        let path = root.join("mixed-rel-eq.hawdb");
+        let descriptor_paths = test_descriptor_paths(&root, "mixed-rel-eq");
+        let definitions = vec![PersistentPropertyProjectionDefinition {
+            label_id: LabelId(1),
+            property: "v".to_string(),
+            kind: PersistentPropertyProjectionKind::RelationshipEquality,
+            complete: false,
+        }];
+        let parse_temporal = |tag: &str, text: &str| {
+            hawdb_core::temporal::from_json_tag(tag, text)
+                .unwrap()
+                .unwrap()
+        };
+        let values = vec![
+            Value::Null,
+            Value::Bool(false),
+            Value::Bool(true),
+            Value::Int(-10),
+            Value::Int(5),
+            Value::Int(20),
+            Value::Float(-0.5),
+            Value::Float(5.0),
+            Value::Float(20.5),
+            Value::String("a".to_string()),
+            Value::String("m".to_string()),
+            Value::String("z".to_string()),
+            Value::Binary(vec![1, 2, 3]),
+            Value::List(vec![Value::Int(1), Value::Int(2)]),
+            Value::Map(BTreeMap::from([("k".to_string(), Value::Int(1))])),
+            parse_temporal("$date", "2024-01-10"),
+            parse_temporal("$date", "2024-06-15"),
+            parse_temporal("$localtime", "08:30:00"),
+            parse_temporal("$localdatetime", "2024-06-15T08:30:00"),
+            parse_temporal("$datetime", "2024-01-10T00:00:00Z"),
+            parse_temporal("$datetime", "2024-06-15T12:00:00Z"),
+            parse_temporal("$duration", "P1DT2H"),
+            Value::Decimal("-100.50".parse().unwrap()),
+            Value::Decimal("5.00".parse().unwrap()),
+            Value::Decimal("9007199254740993.01".parse().unwrap()),
+        ];
+        let records = values
+            .iter()
+            .enumerate()
+            .map(|(index, value)| {
+                let mut rel = relationship(index as u64 + 1, 0);
+                rel.properties.insert("v".to_string(), value.clone());
+                PersistentPropertyProjectionRecord::Relationship(rel)
+            })
+            .collect::<Vec<_>>();
+        let config = PersistentPropertyProjectionConfig {
+            target_block_bytes: NonZeroU64::new(256).unwrap(),
+            ..PersistentPropertyProjectionConfig::default()
+        };
+        let output = PersistentPropertyProjectionWriter::new(config)
+            .write_fallible(
+                &path,
+                ManifestGeneration(1),
+                1,
+                definitions,
+                records.into_iter().map(Ok),
+                PersistentPropertyProjectionDescriptorTree::new(
+                    descriptor_paths.clone(),
+                    GraphDescriptorTreeBuildConfig::default(),
+                ),
+            )
+            .unwrap();
+        assert!(
+            output.manifest.block_count >= 3,
+            "expected mixed variants to span multiple blocks, got {}",
+            output.manifest.block_count
+        );
+        assert!(output
+            .manifest
+            .definitions
+            .iter()
+            .all(|d| d.kind == PersistentPropertyProjectionKind::RelationshipEquality));
+        assert!(output.manifest.supports_relationship(
+            RelTypeId(1),
+            "v",
+            PersistentPropertyProjectionKind::RelationshipEquality,
+        ));
+        assert!(output.manifest.supports_relationship(
+            RelTypeId(1),
+            "v",
+            PersistentPropertyProjectionKind::RelationshipRange,
+        ));
+
+        let reader = PersistentPropertyProjectionReader::open(
+            &path,
+            output.manifest,
+            PersistentPropertyProjectionDescriptorTree::new(
+                descriptor_paths,
+                GraphDescriptorTreeBuildConfig::default(),
+            ),
+            Arc::new(SegmentCache::new(1024 * 1024)),
+            StoreId(91),
+            NonZeroU64::new(64 * 1024).unwrap(),
+        )
+        .unwrap();
+
+        let queries = [
+            // Cross-numeric ranges (Int / Float / Decimal)
+            (Some((Value::Int(5), true)), Some((Value::Int(20), true))),
+            (
+                Some((Value::Int(5), false)),
+                Some((Value::Float(20.5), true)),
+            ),
+            (
+                Some((Value::Decimal("-100.50".parse().unwrap()), true)),
+                Some((Value::Float(5.0), true)),
+            ),
+            (Some((Value::Int(100), false)), None),
+            (None, Some((Value::Float(-0.5), false))),
+            // String ranges (including below-min / above-max pruning)
+            (
+                Some((Value::String("b".to_string()), true)),
+                Some((Value::String("y".to_string()), true)),
+            ),
+            (None, Some((Value::String("0".to_string()), true))),
+            (Some((Value::String("zz".to_string()), true)), None),
+            // Temporal ranges
+            (
+                Some((parse_temporal("$date", "2024-01-10"), false)),
+                Some((parse_temporal("$date", "2024-12-31"), true)),
+            ),
+            (
+                Some((parse_temporal("$datetime", "2024-01-01T00:00:00Z"), true)),
+                Some((parse_temporal("$datetime", "2024-06-15T12:00:00Z"), false)),
+            ),
+            // Non-range bounds must return empty without leaking non-range variants
+            (
+                Some((Value::Bool(false), true)),
+                Some((Value::Bool(true), true)),
+            ),
+            (
+                Some((parse_temporal("$duration", "PT1S"), true)),
+                Some((parse_temporal("$duration", "P10D"), true)),
+            ),
+        ];
+        let mut saw_pruned_block = false;
+        for (lower, upper) in queries {
+            let mut expected = values
+                .iter()
+                .enumerate()
+                .filter(|(_, value)| {
+                    is_range_value(value)
+                        && range_bounds_match(value, lower.as_ref(), upper.as_ref())
+                })
+                .map(|(index, _)| index as u64 + 1)
+                .collect::<Vec<_>>();
+            expected.sort_unstable();
+
+            let mut actual = Vec::new();
+            let (report, _) = reader
+                .scan_relationship_range_candidates(
+                    RelTypeId(1),
+                    "v",
+                    lower.as_ref(),
+                    upper.as_ref(),
+                    |id| {
+                        actual.push(id.0);
+                        Ok(CanonicalScanControl::Continue)
+                    },
+                )
+                .unwrap();
+            actual.sort_unstable();
+            assert_eq!(actual, expected, "range {lower:?}..{upper:?}");
+            assert_eq!(report.candidates_returned, expected.len() as u64);
+            if report.blocks_pruned > 0 {
+                saw_pruned_block = true;
+            }
+
+            let (estimate, estimate_report) = reader
+                .estimate_relationship_range_entries(
+                    RelTypeId(1),
+                    "v",
+                    lower.as_ref(),
+                    upper.as_ref(),
+                )
+                .unwrap();
+            assert!(
+                estimate >= expected.len() as u64,
+                "estimate {estimate} < exact {} for {lower:?}..{upper:?}",
+                expected.len()
+            );
+            assert!(estimate <= values.len() as u64);
+            assert_eq!(estimate_report.blocks_pruned, report.blocks_pruned);
+        }
+        assert!(
+            saw_pruned_block,
+            "expected at least one out-of-range query to prune blocks in kind 5"
+        );
+        drop(reader);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn relationship_range_prefers_legacy_kind_6_and_reads_legacy_only_artifacts() {
+        let root = checkpoint_unit_directory();
+        // Part A: Artifact with legacy kind=6 only (no kind=5).
+        let legacy_path = root.join("legacy-only.hawdb");
+        let legacy_desc = test_descriptor_paths(&root, "legacy-only");
+        let legacy_defs = vec![PersistentPropertyProjectionDefinition {
+            label_id: LabelId(2),
+            property: "w".to_string(),
+            kind: PersistentPropertyProjectionKind::RelationshipRange,
+            complete: false,
+        }];
+        let legacy_records = (1..=3u64)
+            .map(|id| {
+                let mut rel = relationship(id + 200, 0);
+                rel.rel_type = RelTypeId(2);
+                rel.properties
+                    .insert("w".to_string(), Value::Int((id * 10) as i64));
+                PersistentPropertyProjectionRecord::Relationship(rel)
+            })
+            .collect::<Vec<_>>();
+        let legacy_out =
+            PersistentPropertyProjectionWriter::new(PersistentPropertyProjectionConfig::default())
+                .write_fallible(
+                    &legacy_path,
+                    ManifestGeneration(1),
+                    1,
+                    legacy_defs,
+                    legacy_records.into_iter().map(Ok),
+                    PersistentPropertyProjectionDescriptorTree::new(
+                        legacy_desc.clone(),
+                        GraphDescriptorTreeBuildConfig::default(),
+                    ),
+                )
+                .unwrap();
+        assert!(legacy_out.manifest.supports_relationship(
+            RelTypeId(2),
+            "w",
+            PersistentPropertyProjectionKind::RelationshipRange,
+        ));
+        assert!(!legacy_out.manifest.supports_relationship(
+            RelTypeId(2),
+            "w",
+            PersistentPropertyProjectionKind::RelationshipEquality,
+        ));
+        let legacy_reader = PersistentPropertyProjectionReader::open(
+            &legacy_path,
+            legacy_out.manifest,
+            PersistentPropertyProjectionDescriptorTree::new(
+                legacy_desc,
+                GraphDescriptorTreeBuildConfig::default(),
+            ),
+            Arc::new(SegmentCache::new(1024 * 1024)),
+            StoreId(92),
+            NonZeroU64::new(64 * 1024).unwrap(),
+        )
+        .unwrap();
+        let mut legacy_hits = Vec::new();
+        legacy_reader
+            .scan_relationship_range_candidates(
+                RelTypeId(2),
+                "w",
+                Some(&(Value::Int(15), true)),
+                Some(&(Value::Int(30), true)),
+                |id| {
+                    legacy_hits.push(id.0);
+                    Ok(CanonicalScanControl::Continue)
+                },
+            )
+            .unwrap();
+        assert_eq!(legacy_hits, vec![202, 203]);
+        let (legacy_estimate, _) = legacy_reader
+            .estimate_relationship_range_entries(
+                RelTypeId(2),
+                "w",
+                Some(&(Value::Int(15), true)),
+                Some(&(Value::Int(30), true)),
+            )
+            .unwrap();
+        assert_eq!(legacy_estimate, 3);
+        drop(legacy_reader);
+
+        // Part B: Artifact with both kind=5 and kind=6 where kind=6 has a distinct
+        // block count / entry set (via a non-range value excluded from kind=6).
+        // Verify range scans & estimates select kind=6 over kind=5.
+        let both_path = root.join("both-kinds.hawdb");
+        let both_desc = test_descriptor_paths(&root, "both-kinds");
+        let both_defs = vec![
+            PersistentPropertyProjectionDefinition {
+                label_id: LabelId(3),
+                property: "w".to_string(),
+                kind: PersistentPropertyProjectionKind::RelationshipEquality,
+                complete: false,
+            },
+            PersistentPropertyProjectionDefinition {
+                label_id: LabelId(3),
+                property: "w".to_string(),
+                kind: PersistentPropertyProjectionKind::RelationshipRange,
+                complete: false,
+            },
+        ];
+        let mut both_records = Vec::new();
+        for (id, value) in [
+            (301, Value::Null),
+            (302, Value::Bool(true)),
+            (303, Value::Int(10)),
+            (304, Value::Int(20)),
+        ] {
+            let mut rel = relationship(id, 0);
+            rel.rel_type = RelTypeId(3);
+            rel.properties.insert("w".to_string(), value);
+            both_records.push(PersistentPropertyProjectionRecord::Relationship(rel));
+        }
+        let both_out =
+            PersistentPropertyProjectionWriter::new(PersistentPropertyProjectionConfig::default())
+                .write_fallible(
+                    &both_path,
+                    ManifestGeneration(2),
+                    2,
+                    both_defs,
+                    both_records.into_iter().map(Ok),
+                    PersistentPropertyProjectionDescriptorTree::new(
+                        both_desc.clone(),
+                        GraphDescriptorTreeBuildConfig::default(),
+                    ),
+                )
+                .unwrap();
+        let both_reader = PersistentPropertyProjectionReader::open(
+            &both_path,
+            both_out.manifest,
+            PersistentPropertyProjectionDescriptorTree::new(
+                both_desc,
+                GraphDescriptorTreeBuildConfig::default(),
+            ),
+            Arc::new(SegmentCache::new(1024 * 1024)),
+            StoreId(93),
+            NonZeroU64::new(64 * 1024).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            both_reader.resolve_relationship_range_kind(RelTypeId(3), "w"),
+            PersistentPropertyProjectionKind::RelationshipRange
+        );
+        let (both_estimate, _) = both_reader
+            .estimate_relationship_range_entries(
+                RelTypeId(3),
+                "w",
+                Some(&(Value::Int(10), true)),
+                Some(&(Value::Int(20), true)),
+            )
+            .unwrap();
+        // kind=6 excludes Null and Bool(true), so it holds only the 2 Int entries.
+        assert_eq!(both_estimate, 2);
+        let mut both_hits = Vec::new();
+        both_reader
+            .scan_relationship_range_candidates(
+                RelTypeId(3),
+                "w",
+                Some(&(Value::Int(10), true)),
+                Some(&(Value::Int(20), true)),
+                |id| {
+                    both_hits.push(id.0);
+                    Ok(CanonicalScanControl::Continue)
+                },
+            )
+            .unwrap();
+        assert_eq!(both_hits, vec![303, 304]);
+        drop(both_reader);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn borrowed_resident_writer_matches_owned_artifact_bytes_and_signed_zero_bounds() {
+        let root = std::env::temp_dir().join(format!(
+            "hawdb_borrowed_resident_writer_parity_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+        let defs = vec![PersistentPropertyProjectionDefinition {
+            kind: PersistentPropertyProjectionKind::Equality,
+            label_id: LabelId(1),
+            property: "v".to_string(),
+            complete: true,
+        }];
+        let mut prop_index = crate::graph_index::NodePropertyIndex::default();
+        let values = [
+            Value::Float(-0.0),
+            Value::Float(0.0),
+            Value::Int(1),
+            Value::Int(1),
+            Value::Float(1.0),
+            Value::String("hello".to_string()),
+        ];
+        let mut records = Vec::new();
+        for (idx, value) in values.into_iter().enumerate() {
+            let id = NodeId(idx as u64 + 1);
+            prop_index
+                .entry_or_default((LabelId(1), Arc::<str>::from("v"), value.clone()))
+                .insert(id);
+            let mut n = node(id.0, 1, "");
+            n.labels = BTreeSet::from([LabelId(1)]);
+            n.properties.insert("v".to_string(), value);
+            records.push(PersistentPropertyProjectionRecord::Node(n));
+        }
+
+        let config = PersistentPropertyProjectionConfig {
+            target_block_bytes: NonZeroU64::new(96).unwrap(),
+            ..PersistentPropertyProjectionConfig::default()
+        };
+        let owned_path = root.join("owned.hawdb");
+        let owned_desc = test_descriptor_paths(&root, "owned");
+        let owned_out = PersistentPropertyProjectionWriter::new(config)
+            .write_fallible(
+                &owned_path,
+                ManifestGeneration(1),
+                1,
+                defs.clone(),
+                records.into_iter().map(Ok),
+                PersistentPropertyProjectionDescriptorTree::new(
+                    owned_desc.clone(),
+                    GraphDescriptorTreeBuildConfig::default(),
+                ),
+            )
+            .unwrap();
+
+        let res_path = root.join("resident.hawdb");
+        let res_desc = test_descriptor_paths(&root, "resident");
+        let empty_comp = crate::graph_index::CompositePropertyIndex::default();
+        let empty_ft = crate::graph_index::FullTextPropertyIndex::default();
+        let empty_rel = crate::graph_index::RelationshipPropertyIndex::default();
+        let res_out = PersistentPropertyProjectionWriter::new(config)
+            .write_from_resident_indexes(
+                &res_path,
+                ManifestGeneration(1),
+                1,
+                defs,
+                ResidentPropertyProjectionIndexes {
+                    property_index: &prop_index,
+                    composite_property_index: &empty_comp,
+                    full_text_property_index: &empty_ft,
+                    relationship_property_index: &empty_rel,
+                    input_record_count: 6,
+                },
+                PersistentPropertyProjectionDescriptorTree::new(
+                    res_desc.clone(),
+                    GraphDescriptorTreeBuildConfig::default(),
+                ),
+            )
+            .unwrap();
+
+        assert_eq!(fs::read(&owned_path).unwrap(), fs::read(&res_path).unwrap());
+        assert_eq!(
+            fs::read(&owned_desc.page_artifact).unwrap(),
+            fs::read(&res_desc.page_artifact).unwrap()
+        );
+        assert_eq!(
+            owned_out.manifest.artifact_sha256,
+            res_out.manifest.artifact_sha256
+        );
+        assert_eq!(owned_out.manifest.entry_count, res_out.manifest.entry_count);
+        assert_eq!(owned_out.manifest.block_count, res_out.manifest.block_count);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn entry_key_and_value_reuse_preserves_dedup_and_artifact_bytes() {
+        // 1) Dedup + variant switching (-0.0 vs +0.0, String/Binary/List/scalar).
+        let mk = |value: Value, id: u64| EntryKey {
+            kind: PersistentPropertyProjectionKind::Equality,
+            label_id: LabelId(1),
+            property: "prop".to_string(),
+            value,
+            node_id: NodeId(id),
+        };
+        let sequence = vec![
+            mk(Value::String("a".to_string()), 1),
+            mk(Value::String("a".to_string()), 1), // dup
+            mk(Value::String("b".to_string()), 2),
+            mk(Value::Binary(vec![1, 2]), 3),
+            mk(Value::Binary(vec![1, 2]), 3), // dup
+            mk(Value::Binary(vec![1, 3]), 4),
+            mk(
+                Value::List(vec![Value::Int(1), Value::String("x".into())]),
+                5,
+            ),
+            mk(
+                Value::List(vec![Value::Int(1), Value::String("x".into())]),
+                5,
+            ), // dup
+            mk(
+                Value::List(vec![Value::Int(2), Value::String("y".into())]),
+                6,
+            ),
+            mk(Value::List(vec![Value::Int(3)]), 7), // shorter list
+            mk(Value::Int(9), 8),
+            mk(Value::Float(-0.0), 9),
+            mk(Value::Float(0.0), 10),
+        ];
+        let mut previous = None;
+        let mut kept = Vec::new();
+        for key in &sequence {
+            if record_unique_entry_key(&mut previous, key) {
+                kept.push(key.node_id.0);
+            }
+        }
+        assert_eq!(kept, vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10]);
+
+        // 2) Fixed-width String dedup: exactly 2 allocations (property + value) across 500 keys.
+        let str_keys: Vec<EntryKey> = (0..500)
+            .map(|i| EntryKey {
+                kind: PersistentPropertyProjectionKind::Equality,
+                label_id: LabelId(1),
+                property: "content".to_string(),
+                value: Value::String(format!("entry-{i:08}-{}", "x".repeat(40))),
+                node_id: NodeId(i as u64 + 1),
+            })
+            .collect();
+        let mut prev_str = None;
+        let obs = crate::test_allocator::AllocationObservation::start_all();
+        for key in &str_keys {
+            assert!(record_unique_entry_key(&mut prev_str, key));
+        }
+        let stats = obs.finish_stats();
+        assert_eq!(
+            stats.allocations, 2,
+            "expected only 2 allocations (property + String value) for 500 fixed-width String keys"
+        );
+
+        // 3) Fixed-width Binary dedup: exactly 2 allocations across 500 keys.
+        let bin_keys: Vec<EntryKey> = (0..500)
+            .map(|i| {
+                let mut bytes = vec![b'b'; 48];
+                bytes[..8].copy_from_slice(&(i as u64).to_be_bytes());
+                EntryKey {
+                    kind: PersistentPropertyProjectionKind::Equality,
+                    label_id: LabelId(1),
+                    property: "payload".to_string(),
+                    value: Value::Binary(bytes),
+                    node_id: NodeId(i as u64 + 1),
+                }
+            })
+            .collect();
+        let mut prev_bin = None;
+        let obs = crate::test_allocator::AllocationObservation::start_all();
+        for key in &bin_keys {
+            assert!(record_unique_entry_key(&mut prev_bin, key));
+        }
+        let stats = obs.finish_stats();
+        assert_eq!(
+            stats.allocations, 2,
+            "expected only 2 allocations (property + Binary value) for 500 fixed-width Binary keys"
+        );
+
+        // 4) Fixed-width List([Int, String]) dedup: exactly 4 allocations (property + Vec + elem String + nothing else).
+        let list_keys: Vec<EntryKey> = (0..500)
+            .map(|i| EntryKey {
+                kind: PersistentPropertyProjectionKind::CompositeEquality,
+                label_id: LabelId(1),
+                property: "composite".to_string(),
+                value: Value::List(vec![
+                    Value::Int(i as i64),
+                    Value::String(format!("tag-{i:08}-{}", "z".repeat(20))),
+                ]),
+                node_id: NodeId(i as u64 + 1),
+            })
+            .collect();
+        let mut prev_list = None;
+        let obs = crate::test_allocator::AllocationObservation::start_all();
+        for key in &list_keys {
+            assert!(record_unique_entry_key(&mut prev_list, key));
+        }
+        let stats = obs.finish_stats();
+        assert_eq!(
+            stats.allocations, 3,
+            "expected 3 allocations (property + List Vec + inner String) for 500 fixed-width List keys"
+        );
+
+        // 5) Artifact builder reuses block.max_key String buffer across 500 ascending String entries.
+        let root = std::env::temp_dir().join(format!(
+            "hawdb-prop-proj-reuse-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir_all(&root).unwrap();
+        let defs = vec![PersistentPropertyProjectionDefinition {
+            kind: PersistentPropertyProjectionKind::Equality,
+            label_id: LabelId(1),
+            property: "content".to_string(),
+            complete: true,
+        }];
+        let config = PersistentPropertyProjectionConfig {
+            target_block_bytes: NonZeroU64::new(1024 * 1024).unwrap(),
+            ..PersistentPropertyProjectionConfig::default()
+        };
+        let work = CheckpointWorkContext::default();
+        let tree = GraphDescriptorTreeBuilder::create_with_work_context(
+            test_descriptor_paths(&root, "t"),
+            GraphDescriptorKind::PropertyProjection,
+            1,
+            1,
+            DESCRIPTOR_ARTIFACT_ID,
+            GraphDescriptorTreeBuildConfig::default(),
+            work.clone(),
+        )
+        .unwrap();
+        let file = File::create(root.join("t.hawdb")).unwrap();
+        let mut builder =
+            ProjectionArtifactBuilder::new(file, ManifestGeneration(1), defs, config, tree, work)
+                .unwrap();
+        let obs = crate::test_allocator::AllocationObservation::start_all();
+        for key in &str_keys {
+            builder
+                .push_borrowed(
+                    key.kind,
+                    key.label_id,
+                    &key.property,
+                    &key.value,
+                    key.node_id,
+                )
+                .unwrap();
+        }
+        let stats = obs.finish_stats();
+        let prepared = builder.finish().unwrap();
+        assert_eq!(prepared.entry_count, 500);
+        assert!(
+            stats.allocations <= 32,
+            "expected reused max_key & scratch buffers to stay <= 32 allocs, got {}",
+            stats.allocations
+        );
+        let _ = fs::remove_dir_all(&root);
     }
 }

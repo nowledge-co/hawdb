@@ -30,26 +30,30 @@ use hawdb_plan_cypher::{
     CoalesceDifferenceProjectionTerm, ComparisonOp, DatePart, PathFunction, Predicate, Projection,
     ProjectionExpression, SortDirection, SortItem, SortKey,
 };
-use hawdb_storage::{mutation::PropertyFilter, NodeRecord, RelRecord};
+use hawdb_storage_contracts::{mutation::PropertyFilter, NodeRecord, RelRecord};
 use std::collections::BTreeMap;
 
 type ValueRangeBound = (Value, bool);
 type ValueRangeBounds = (Option<ValueRangeBound>, Option<ValueRangeBound>);
 
 mod key;
+mod list_lookup;
 mod predicate;
 mod projection;
 mod simple_case;
+mod string_search;
 mod value;
 
 #[cfg(test)]
 pub(crate) use key::with_legacy_map_keys;
 pub(crate) use key::{
-    group_key_memory_bytes, group_output_binding, GroupKeyValue, KeyMemory, PreparedKey,
+    group_key_memory_bytes, group_output_binding, group_output_binding_cached, BorrowedGroupKey,
+    GroupKey, GroupKeyValue, GroupSlotKeyCache, KeyMemory, PreparedKey,
 };
 pub use predicate::*;
 pub(crate) use projection::{
-    prepare_borrowed_projection, push_borrowed_projection, SmallBorrowedProjection,
+    prepare_borrowed_projection, projection_preparation_bytes, push_borrowed_projection,
+    push_borrowed_projection_filtered, PreparedProjectionValues, SmallBorrowedProjection,
 };
 pub(crate) use simple_case::PreparedProjectionExpressions;
 pub use value::*;

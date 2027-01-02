@@ -36,6 +36,12 @@ const PAGE_BYTES: usize = 4096;
 
 #[path = "tests/admission.rs"]
 mod admission;
+#[path = "tests/admitted_page_cache.rs"]
+mod admitted_page_cache;
+#[path = "tests/descriptor_cache.rs"]
+mod descriptor_cache;
+#[path = "tests/dir_block_cache.rs"]
+mod dir_block_cache;
 
 #[test]
 fn descriptor_exhaustion_preserves_demand_reader_for_retry() {
@@ -347,6 +353,63 @@ fn range_cursor_is_ordered_bounded_and_applies_lower_bound_once() {
 }
 
 #[test]
+fn overlay_only_range_moves_payload_and_reports_early_stop() {
+    let fixture = DemandFixture::with_base_pages("overlay-only-range", false);
+    let mut overlay = BTreeMap::new();
+    for id in [1, 2] {
+        overlay.insert(
+            key(id),
+            RelationalRowPageProjectedOverlayValue::Present {
+                fields: vec![RelationalProjectedField {
+                    ordinal: 3,
+                    value: RelationalValue::Text("x".repeat(128 * 1024)),
+                }]
+                .into_boxed_slice(),
+                binds_overlay_overflow: false,
+            },
+        );
+    }
+    let mut rows = Vec::new();
+    let observation = crate::test_allocator::AllocationObservation::start();
+    let report = fixture
+        .reader
+        .visit_projected_range_with_overlay(
+            RelationalRowPageOverlayRead {
+                range: projected_range(Bound::Unbounded, Bound::Unbounded, &[3]),
+                limits: RelationalRowPageDemandReadLimits::default(),
+                overlay: RelationalRowPageOverlayRange {
+                    cursor: overlay.into_iter().peekable(),
+                    overflow_root: None,
+                },
+            },
+            &mut RelationalHydrationBudget::default(),
+            &RuntimeTaskContext::default(),
+            Some(&[3]),
+            &mut |_, _, _| Ok(()),
+            OwnedRows(|row, _: &mut RelationalHydrationBudget| {
+                rows.push(row);
+                false
+            }),
+        )
+        .unwrap();
+    assert_eq!(
+        observation.finish(),
+        0,
+        "range delivery copied a large value"
+    );
+    assert!(report.stopped_early);
+    assert_eq!(report.owned_rows_emitted, 1);
+    assert_eq!(report.borrowed_rows_emitted, 0);
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].primary_key, key(1));
+    assert_eq!(
+        rows[0].fields[0].value,
+        RelationalValue::Text("x".repeat(128 * 1024))
+    );
+    fixture.remove();
+}
+
+#[test]
 fn lending_range_keeps_base_rows_borrowed_and_overlay_rows_owned() {
     let fixture = DemandFixture::new("lending-range");
     let requested = [0, 3];
@@ -375,9 +438,8 @@ fn lending_range_keeps_base_rows_borrowed_and_overlay_rows_owned() {
     let mut visited = Vec::new();
     let report = fixture
         .reader
-        .visit_projected_range_with_overlay_ref(
+        .visit_projected_range_with_overlay(
             RelationalRowPageOverlayRead {
-                owned_callback: false,
                 range: projected_range(Bound::Unbounded, Bound::Unbounded, &requested),
                 limits: RelationalRowPageDemandReadLimits::default(),
                 overlay: RelationalRowPageOverlayRange {
@@ -389,14 +451,14 @@ fn lending_range_keeps_base_rows_borrowed_and_overlay_rows_owned() {
             &RuntimeTaskContext::default(),
             Some(&requested),
             &mut resolve,
-            |row, _| {
+            lending_rows(|row, _| {
                 let value = row
                     .value(3)
                     .expect("projected inline value")
                     .to_owned_value();
                 visited.push((row.is_borrowed(), row.primary_key().clone(), value));
                 true
-            },
+            }),
         )
         .expect("lending range read");
 
@@ -425,9 +487,8 @@ fn lending_range_keeps_base_rows_borrowed_and_overlay_rows_owned() {
                        _: &RuntimeTaskContext| { Ok(()) };
     let report = fixture
         .reader
-        .visit_projected_range_with_overlay_ref(
+        .visit_projected_range_with_overlay(
             RelationalRowPageOverlayRead {
-                owned_callback: false,
                 range: projected_range(Bound::Unbounded, Bound::Unbounded, &requested),
                 limits: RelationalRowPageDemandReadLimits::default(),
                 overlay: RelationalRowPageOverlayRange {
@@ -439,10 +500,10 @@ fn lending_range_keeps_base_rows_borrowed_and_overlay_rows_owned() {
             &RuntimeTaskContext::default(),
             Some(&requested),
             &mut resolve,
-            |row, _| {
+            lending_rows(|row, _| {
                 assert!(row.is_borrowed());
                 false
-            },
+            }),
         )
         .expect("early lending range stop");
     assert!(report.stopped_early);
@@ -662,6 +723,7 @@ fn table_root_column_count_must_match_every_demand_loaded_page() {
         page_count: 1,
         lower_bound: vec![1],
         upper_bound: vec![2],
+        dir_root: None,
     };
     assert!(matches!(
         validate_table_column_count(&table, &page),
@@ -681,6 +743,10 @@ struct DemandFixture {
 
 impl DemandFixture {
     fn new(label: &str) -> Self {
+        Self::with_base_pages(label, true)
+    }
+
+    fn with_base_pages(label: &str, with_pages: bool) -> Self {
         let directory = unique_test_dir(label);
         let overflow_config = RelationalOverflowPublicationConfig::default();
         let alpha = RelationalOverflowExtentInput::encode(
@@ -713,10 +779,14 @@ impl DemandFixture {
                 1,
                 10,
                 None,
-                vec![table_delta(vec![
-                    page(1, 1, 2, alpha_reference, beta_reference),
-                    page(2, 3, 4, alpha_reference, beta_reference),
-                ])],
+                vec![table_delta(if with_pages {
+                    vec![
+                        page(1, 1, 2, alpha_reference, beta_reference),
+                        page(2, 3, 4, alpha_reference, beta_reference),
+                    ]
+                } else {
+                    Vec::new()
+                })],
                 &overflow_root,
             )
             .expect("publish row-page fixture");
@@ -934,6 +1004,7 @@ fn controlled_point_read_admits_page_and_selected_payload_then_retries_without_p
                 task: scoped.task_context(),
                 hydration_fields: None,
                 allocations: Some(&allocations),
+                cache_use: ReadCacheUse::Private,
             })?;
             Ok::<_, RelationalRowPageDemandReadError>((row, allocations.memory.into_inner()))
         });
@@ -1025,6 +1096,7 @@ fn controlled_point_hydration_matches_bound_overflow_values_and_budget() {
             task: context.task_context(),
             hydration_fields: Some(&[1]),
             allocations: Some(&context),
+            cache_use: ReadCacheUse::Serving,
         })
         .unwrap();
     assert_eq!(row, expected.0);
@@ -1365,6 +1437,7 @@ fn controlled_point_with_wide_table_bounds_denies_without_cloning_root_metadata(
                 task: scoped.task_context(),
                 hydration_fields: None,
                 allocations: Some(&context),
+                cache_use: ReadCacheUse::Serving,
             })
         });
         let wide_allocations = observation.finish();
@@ -1393,4 +1466,217 @@ fn controlled_point_with_wide_table_bounds_denies_without_cloning_root_metadata(
     }
     drop(reader);
     fs::remove_dir_all(directory).unwrap();
+}
+
+#[test]
+fn ordinary_overlay_point_moves_resolved_row_without_deep_clone() {
+    let fixture = DemandFixture::new("overlay-point-move-no-clone");
+    let text_val = "x".repeat(128 * 1024);
+    let raw_val = vec![0xabu8; 128 * 1024];
+    let make_point = || RelationalRowPageOverlayPoint {
+        table: "documents",
+        primary_key: RelationalKey(vec![RelationalValue::Text("pk-move".to_string())]),
+        overflow_root: None,
+        value: RelationalRowPageProjectedOverlayValue::Present {
+            fields: vec![
+                RelationalProjectedField {
+                    ordinal: 1,
+                    value: RelationalValue::Text(text_val.clone()),
+                },
+                RelationalProjectedField {
+                    ordinal: 2,
+                    value: RelationalValue::Bytea(raw_val.clone()),
+                },
+            ]
+            .into_boxed_slice(),
+            binds_overlay_overflow: false,
+        },
+    };
+    let point = make_point();
+    let expected_pk = point.primary_key.clone();
+    let mut budget = RelationalHydrationBudget::default();
+    let observation = crate::test_allocator::AllocationObservation::start();
+    let (row, report) = fixture
+        .reader
+        .point_projected_overlay(
+            point,
+            RelationalRowPageDemandReadLimits::default(),
+            &mut budget,
+            &RuntimeTaskContext::default(),
+            None,
+        )
+        .unwrap();
+    let large_allocs = observation.finish();
+    assert_eq!(
+        large_allocs, 0,
+        "ordinary point_projected_overlay must move the resolved row without cloning >64 KiB columns"
+    );
+    let row = row.expect("present overlay row must be returned");
+    assert_eq!(row.primary_key, expected_pk);
+    assert_eq!(row.fields.len(), 2);
+    assert_eq!(row.fields[0].value, RelationalValue::Text(text_val));
+    assert_eq!(row.fields[1].value, RelationalValue::Bytea(raw_val));
+    assert_eq!(report.rows_decoded, 1);
+    assert_eq!(report.rows_emitted, 1);
+    assert_eq!(report.owned_rows_emitted, 1);
+
+    // Deleted tombstone returns None cleanly without cloning.
+    let mut del_budget = RelationalHydrationBudget::default();
+    let (deleted, del_report) = fixture
+        .reader
+        .point_projected_overlay(
+            RelationalRowPageOverlayPoint {
+                table: "documents",
+                primary_key: expected_pk,
+                overflow_root: None,
+                value: RelationalRowPageProjectedOverlayValue::Deleted,
+            },
+            RelationalRowPageDemandReadLimits::default(),
+            &mut del_budget,
+            &RuntimeTaskContext::default(),
+            None,
+        )
+        .unwrap();
+    assert!(deleted.is_none());
+    assert_eq!(del_report.rows_decoded, 0);
+    assert_eq!(del_report.rows_emitted, 0);
+}
+
+#[test]
+fn borrowed_overlay_and_multi_point_reads_skip_unnecessary_key_clones() {
+    let fixture = DemandFixture::new("borrowed-point-keys-demand");
+    let task = RuntimeTaskContext::default();
+    let limits = RelationalRowPageDemandReadLimits::default();
+    let large_pk = RelationalKey(vec![RelationalValue::Text("k".repeat(72 * 1024))]);
+    let large_col = "v".repeat(128 * 1024);
+
+    // Deleted tombstone borrows the key without cloning it.
+    let mut del_budget = RelationalHydrationBudget::default();
+    let observation = crate::test_allocator::AllocationObservation::start();
+    let (deleted, del_report) = fixture
+        .reader
+        .point_projected_overlay_borrowed(
+            RelationalRowPageOverlayPointRef {
+                table: "documents",
+                primary_key: &large_pk,
+                value: RelationalRowPageProjectedOverlayValue::Deleted,
+                overflow_root: None,
+            },
+            limits,
+            &mut del_budget,
+            &task,
+            None,
+        )
+        .unwrap();
+    let del_large_allocs = observation.finish();
+    assert!(deleted.is_none());
+    assert_eq!(del_report.rows_decoded, 0);
+    assert_eq!(del_large_allocs, 0);
+
+    // Missing-table error returns before cloning the borrowed key.
+    let mut err_budget = RelationalHydrationBudget::default();
+    let observation = crate::test_allocator::AllocationObservation::start();
+    let err = fixture
+        .reader
+        .point_projected_overlay_borrowed(
+            RelationalRowPageOverlayPointRef {
+                table: "missing-table",
+                primary_key: &large_pk,
+                value: RelationalRowPageProjectedOverlayValue::Present {
+                    fields: vec![RelationalProjectedField {
+                        ordinal: 1,
+                        value: RelationalValue::Text("x".to_string()),
+                    }]
+                    .into_boxed_slice(),
+                    binds_overlay_overflow: false,
+                },
+                overflow_root: None,
+            },
+            limits,
+            &mut err_budget,
+            &task,
+            None,
+        )
+        .unwrap_err();
+    let err_large_allocs = observation.finish();
+    assert!(matches!(
+        err,
+        RelationalRowPageDemandReadError::MissingTable(_)
+    ));
+    assert_eq!(err_large_allocs, 0);
+
+    // Present overlay row clones only the primary key (not the >64 KiB column).
+    let present_value = RelationalRowPageProjectedOverlayValue::Present {
+        fields: vec![RelationalProjectedField {
+            ordinal: 1,
+            value: RelationalValue::Text(large_col.clone()),
+        }]
+        .into_boxed_slice(),
+        binds_overlay_overflow: false,
+    };
+    let mut present_budget = RelationalHydrationBudget::default();
+    let observation = crate::test_allocator::AllocationObservation::start();
+    let (row, present_report) = fixture
+        .reader
+        .point_projected_overlay_borrowed(
+            RelationalRowPageOverlayPointRef {
+                table: "documents",
+                primary_key: &large_pk,
+                value: present_value,
+                overflow_root: None,
+            },
+            limits,
+            &mut present_budget,
+            &task,
+            None,
+        )
+        .unwrap();
+    let present_large_allocs = observation.finish();
+    let row = row.expect("present overlay row");
+    assert_eq!(row.primary_key, large_pk);
+    assert_eq!(row.fields[0].value, RelationalValue::Text(large_col));
+    assert_eq!(present_report.rows_emitted, 1);
+    assert_eq!(present_large_allocs, 1);
+
+    // points_projected_fields_borrowed matches owned wrapper across hits,
+    // misses, duplicates, and out-of-range keys.
+    let owned_keys = vec![key(99), key(2), key(0), key(1), key(2), key(1), key(500)];
+    let borrowed_keys: Vec<&RelationalKey> = owned_keys.iter().collect();
+    let fields = RelationalRowPageProjectedFields {
+        requested_fields: &[1],
+        hydration_fields: &[1],
+    };
+    let mut owned_budget = RelationalHydrationBudget::default();
+    let (owned_rows, owned_report) = fixture
+        .reader
+        .points_projected_fields(
+            "documents",
+            &owned_keys,
+            fields,
+            limits,
+            &mut owned_budget,
+            &task,
+        )
+        .unwrap();
+    let mut borrowed_budget = RelationalHydrationBudget::default();
+    let (borrowed_rows, borrowed_report) = fixture
+        .reader
+        .points_projected_fields_borrowed(
+            "documents",
+            &borrowed_keys,
+            fields,
+            limits,
+            &mut borrowed_budget,
+            &task,
+        )
+        .unwrap();
+    assert_eq!(borrowed_rows, owned_rows);
+    assert_eq!(borrowed_report.rows_emitted, owned_report.rows_emitted);
+    assert_eq!(borrowed_report.pages_read, owned_report.pages_read);
+    assert_eq!(
+        borrowed_rows.keys().collect::<Vec<_>>(),
+        owned_rows.keys().collect::<Vec<_>>()
+    );
+    assert_eq!(borrowed_rows.len(), 2);
+    fixture.remove();
 }

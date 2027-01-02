@@ -22,59 +22,6 @@ use hawdb_core::{RuntimeCancellationToken, RuntimeTaskContext};
 use std::collections::BTreeMap;
 
 #[test]
-fn retrieval_from_search_preserves_admitted_memory_and_result_ceilings() {
-    let mut database = Database::new();
-    database
-        .query("CREATE (:Memory {id: 'bounded', title: 'Budgeted memory'})")
-        .unwrap();
-    let mut index = SearchIndex::in_memory();
-    index
-        .upsert_projection_row(SearchProjectionRow {
-            kind: SearchProjectionKind::Memory,
-            external_id: "bounded".into(),
-            title: "Budgeted memory".into(),
-            body: "search budget".into(),
-            embedding: None,
-            source_id: None,
-            metadata: BTreeMap::new(),
-        })
-        .unwrap();
-    let request = crate::KnowledgeRetrievalRequest::nowledge_deep(
-        "Budgeted",
-        None,
-        crate::search::SearchMode::Text,
-        1,
-        0,
-        BTreeMap::new(),
-    );
-    for (memory, result, expected_error) in [
-        (0, 4096, Some("requires admitted working memory")),
-        (
-            1 << 20,
-            0,
-            Some("requires a positive result payload budget"),
-        ),
-        (1 << 20, 4096, None),
-    ] {
-        let context = RuntimeTaskContext::default()
-            .with_memory_reservation(hawdb_core::RuntimeMemoryReservation::new(memory, result));
-        let read = database
-            .begin_read_transaction_with_context(&context)
-            .unwrap();
-        let search = index
-            .search_with_report("Budgeted", None, crate::search::SearchMode::Text, 1)
-            .unwrap();
-        let output =
-            read.try_retrieve_knowledge_from_search(search, index.projection_freshness(), &request);
-        if let Some(message) = expected_error {
-            assert!(output.unwrap_err().to_string().contains(message));
-        } else {
-            assert_eq!(output.unwrap().search.hits.len(), 1);
-        }
-    }
-}
-
-#[test]
 fn search_helpers_preserve_their_pair_while_writers_and_fresh_helpers_advance() {
     use std::sync::mpsc;
     use std::time::Duration;
@@ -84,7 +31,12 @@ fn search_helpers_preserve_their_pair_while_writers_and_fresh_helpers_advance() 
         let handle = app_read_handle();
         if out_of_core {
             let mut store = handle.write_store().unwrap();
-            let resident = store.search_projection.take().unwrap();
+            let resident = match store.active_search_projection.take().unwrap() {
+                super::ActiveSearchProjection::Resident(resident) => resident,
+                super::ActiveSearchProjection::OutOfCore(_) => {
+                    panic!("expected resident search projection")
+                }
+            };
             let path = root.0.join("search");
             let mut writer =
                 crate::SearchOutOfCoreGenerationWriter::create(&path, Default::default()).unwrap();
@@ -94,19 +46,14 @@ fn search_helpers_preserve_their_pair_while_writers_and_fresh_helpers_advance() 
                     .unwrap();
             }
             writer.finish().unwrap();
-            store.out_of_core_search_projection = Some(
-                super::OutOfCoreSearchProjection::open_incremental(&path, Default::default())
-                    .unwrap(),
-            );
+            store.active_search_projection =
+                Some(super::ActiveSearchProjection::OutOfCore(Box::new(
+                    super::OutOfCoreSearchProjection::open_incremental(&path, Default::default())
+                        .unwrap(),
+                )));
         }
-        let request = crate::KnowledgeRetrievalRequest::nowledge_deep(
-            "App",
-            None,
-            crate::SearchMode::Text,
-            1,
-            0,
-            BTreeMap::from([("space_id".into(), "default".into())]),
-        );
+        let candidates = super::SearchCandidateRequest::text("App", 1)
+            .with_metadata_filters(BTreeMap::from([("space_id".into(), "default".into())]));
         let documents = vec!["memory:nearest".into()];
         let (start, started) = mpsc::channel();
         let (finished, done) = mpsc::channel();
@@ -138,30 +85,22 @@ fn search_helpers_preserve_their_pair_while_writers_and_fresh_helpers_advance() 
             }
         });
         let result = handle.with_admitted_search(|old| {
-            let before = old.retrieve(&request)?;
-            assert_eq!(before.output.search.hits.len(), 1);
+            let before = old.search_candidates(&candidates)?;
+            assert_eq!(before.accept_bounded().hits.len(), 1);
             assert_eq!(old.hydrate(&documents)?.documents[0].title, "nearest");
             start.send(()).unwrap();
             done.recv_timeout(Duration::from_secs(10)).map_err(|_| {
                 crate::HawDBError::Execution("search helper blocked writer publication".into())
             })??;
-            let fresh = handle.retrieve_knowledge_with_report(&request)?;
-            assert!(fresh.output.graph_commit_epoch > before.output.graph_commit_epoch);
-            assert_eq!(fresh.output.search.hits.len(), 1);
+            let fresh = handle.search_candidates(&candidates)?;
+            assert_eq!(fresh.accept_bounded().hits.len(), 1);
             assert_eq!(
                 handle.search_projection_documents(&documents, 1)?[0].title,
                 "Updated projection",
             );
             assert_eq!(old.hydrate(&documents)?.documents[0].title, "nearest");
             assert_eq!(
-                old.retrieve(&request)?.output.graph_commit_epoch,
-                before.output.graph_commit_epoch
-            );
-            let candidates = super::SearchCandidateRequest::text("App", 1)
-                .with_metadata_filters(BTreeMap::from([("space_id".into(), "default".into())]));
-            assert_eq!(
-                handle
-                    .search_candidates(&candidates)?
+                old.search_candidates(&candidates)?
                     .accept_bounded()
                     .hits
                     .len(),
@@ -2132,7 +2071,7 @@ fn failed_snapshot_publication_retains_the_last_generation_and_requires_reopen()
     assert_eq!(
         handle
             .published_read
-            .lock()
+            .read()
             .unwrap()
             .as_ref()
             .unwrap()
@@ -2188,6 +2127,7 @@ fn failed_snapshot_publication_retains_the_last_generation_and_requires_reopen()
 }
 
 #[test]
+#[cfg(feature = "test-support")]
 fn user_rejects_late_snapshot_success_after_post_wal_apply_failure() {
     for bounded in [false, true] {
         assert_late_snapshot_rejected(bounded, || crate::store::set_wal_apply_failpoint(Some(1)));
@@ -2205,6 +2145,7 @@ fn user_rejects_late_snapshot_success_after_uncertain_wal_append() {
     }
 }
 
+#[cfg(feature = "test-support")]
 fn assert_late_snapshot_rejected(bounded: bool, failure: impl FnOnce() + Send + 'static) {
     use crate::store::set_wal_apply_failpoint;
     // Given a callback that has already read an intact committed snapshot.

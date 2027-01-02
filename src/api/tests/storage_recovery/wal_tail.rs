@@ -451,7 +451,14 @@ fn rollback_and_sync_failures_poison_the_handle() {
         let before = fs::metadata(&wal).unwrap().len();
         set_wal_append_failpoint(failure);
         let error = db.query("CREATE (:Memory {id: 'uncertain'})").unwrap_err();
-        assert!(matches!(error, HawDBError::StorageIntegrity(_)), "{error}");
+        assert!(error.requires_storage_reopen(), "{error}");
+        if failure == WalAppendFailure::Rollback {
+            assert!(matches!(&error, HawDBError::DiskCapacity(error)
+                if error.kind == crate::DiskCapacityErrorKind::StorageFull
+                && error.recovery == crate::DiskCapacityRecovery::ReopenRequired));
+        } else {
+            assert!(matches!(&error, HawDBError::StorageIntegrity(_)));
+        }
         assert!(db.storage_handle_poisoned().unwrap());
         let damaged = fs::read(&wal).unwrap();
         assert!(damaged.len() as u64 > before);
@@ -509,9 +516,12 @@ fn automatic_repair_preserves_quarantine_and_acknowledged_commits() {
         .evidence_directory
         .join(&repair.repair_record_file)
         .exists());
-    let readiness = crate::EmbeddedStorageRecoveryReport::from_storage_report(&report);
-    assert_eq!(readiness.wal_repair, report.wal_repair);
-    assert!(readiness.json()["wal_repair"]["evidence_directory"].is_string());
+    #[cfg(feature = "nowledge-integration")]
+    {
+        let readiness = crate::EmbeddedStorageRecoveryReport::from_storage_report(&report);
+        assert_eq!(readiness.wal_repair, report.wal_repair);
+        assert!(readiness.json()["wal_repair"]["evidence_directory"].is_string());
+    }
     assert!(!report.torn_tail_ignored);
     assert_eq!(report.discarded_wal_tail_bytes, 7);
     assert!(report.torn_tail_reason.is_some());

@@ -90,8 +90,8 @@ fn mem_database() -> Database {
     db
 }
 
-fn reopened_out_of_core(name: &str, config: DatabaseConfig) -> Database {
-    let path = unique_test_dir(name);
+fn reopened_out_of_core(name: &str, config: DatabaseConfig) -> (Database, TestDir) {
+    let path = TestDir::new(name);
     {
         let mut db = Database::open(&path).unwrap();
         populate_mem(&mut db);
@@ -106,7 +106,7 @@ fn reopened_out_of_core(name: &str, config: DatabaseConfig) -> Database {
     )
     .unwrap();
     assert!(db.storage_residency_report().unwrap().out_of_core);
-    db
+    (db, path)
 }
 
 fn occurrence(table: i64, offsets: Value) -> BTreeMap<String, Value> {
@@ -360,13 +360,16 @@ fn written_lists() -> Vec<(i64, Value)> {
 #[test]
 fn transaction_writes_match_the_node_first_expand() {
     for out_of_core in [false, true] {
-        let mut db = if out_of_core {
+        let (mut db, _dir) = if out_of_core {
             reopened_out_of_core(
                 "relationship_seeds_in_transaction",
                 DatabaseConfig::default(),
             )
         } else {
-            mem_database()
+            (
+                mem_database(),
+                TestDir::new("relationship_seeds_in_resident_unused"),
+            )
         };
         let mut transaction = db.begin_transaction().unwrap();
         for write in WRITES {
@@ -401,7 +404,7 @@ fn transaction_writes_match_the_node_first_expand() {
 /// with the delta, and the report shows the seeding.
 #[test]
 fn out_of_core_in_lists_seed_from_the_persisted_projection() {
-    let mut db = reopened_out_of_core(
+    let (mut db, _dir) = reopened_out_of_core(
         "relationship_seeds_in_out_of_core",
         DatabaseConfig::default(),
     );
@@ -438,6 +441,7 @@ fn out_of_core_in_lists_seed_from_the_persisted_projection() {
 /// smaller batches; it never fails where the node-first expand runs.
 #[test]
 fn tight_memory_budgets_match_the_node_first_expand_for_in_lists() {
+    let mut reference = mem_database();
     for (index, (query_bytes, batch_bytes)) in [(65_536, 4_096), (24_576, 1_024), (16_384, 512)]
         .into_iter()
         .enumerate()
@@ -453,16 +457,32 @@ fn tight_memory_budgets_match_the_node_first_expand_for_in_lists() {
         };
         let mut resident = Database::new_with_config(config.clone());
         populate_mem(&mut resident);
-        let out_of_core =
+        let (out_of_core, _dir) =
             reopened_out_of_core(&format!("relationship_seeds_in_budget_{index}"), config);
         for mut db in [resident, out_of_core] {
             for (table, offsets) in [(3, ints(&[5, 6])), (3, ints(&(0..60).collect::<Vec<_>>()))] {
                 let parameters = occurrence(table, offsets);
-                for (seeded, node_first) in [(MEM, MEM_NODE_FIRST), (ROWS, ROWS_NODE_FIRST)] {
-                    let seeded = db.query_with_params(seeded, &parameters).map(values);
-                    let node_first = db.query_with_params(node_first, &parameters).map(values);
+                for (seeded_query, node_first_query) in
+                    [(MEM, MEM_NODE_FIRST), (ROWS, ROWS_NODE_FIRST)]
+                {
+                    let seeded = db.query_with_params(seeded_query, &parameters).map(values);
+                    let node_first = db
+                        .query_with_params(node_first_query, &parameters)
+                        .map(values);
                     match (seeded, node_first) {
                         (Ok(seeded), Ok(node_first)) => assert_eq!(seeded, node_first),
+                        // Seeded uses less slot memory (Arc<str>), so it can fit under a
+                        // tight batch ceiling that still refuses the wider node-first row;
+                        // verify its rows against the unconstrained query.
+                        (Ok(seeded), Err(_)) => assert_eq!(
+                            seeded,
+                            values(
+                                reference
+                                    .query_with_params(seeded_query, &parameters)
+                                    .unwrap()
+                            ),
+                            "budget {query_bytes}/{batch_bytes}: seeded mismatch"
+                        ),
                         // Both refuse: the per-row ceiling applies to either plan.
                         (Err(_), Err(_)) => {}
                         (seeded, node_first) => panic!(

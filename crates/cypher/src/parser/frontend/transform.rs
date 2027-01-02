@@ -99,11 +99,63 @@ impl Transformer<'_> {
     ) -> Result<QueryPipeline> {
         let mut nodes = Vec::new();
         self.clause_nodes(node, &mut nodes);
+        if nodes.iter().any(|&node| {
+            matches!(
+                self.tree.node(node).name,
+                Some(
+                    "create_clause"
+                        | "merge_clause"
+                        | "delete_clause"
+                        | "detach_clause"
+                        | "set_clause"
+                )
+            )
+        }) && nodes.iter().any(|&node| self.has_quantified_edge(node))
+        {
+            return Err(self.error(node, "quantified edges require a read-only pipeline"));
+        }
         let mut clauses = Vec::with_capacity(nodes.len());
         for child in nodes {
             let name = self.tree.node(child).name.expect("clause rule");
             if name == "call_clause" {
-                clauses.push(self.procedure_clause(child, depth)?);
+                if let [import, pattern, projection] = self.tree.children(child)
+                    && self.tokens[self.tree.node(child).start + 1].kind
+                        == super::lexer::TokenKind::LeftParen
+                {
+                    let (import, pattern, projection) = (*import, *pattern, *projection);
+                    let import = self.ident(import).into_owned();
+                    let matched = self.graph_clause(pattern, depth, anonymous)?;
+                    let ClauseKind::Match {
+                        optional: false,
+                        mut patterns,
+                        predicate: None,
+                    } = matched.kind
+                    else {
+                        return Err(self.error(child, "CALL requires a simple MATCH without WHERE"));
+                    };
+                    if patterns.len() != 1
+                        || patterns[0].first.variable != import
+                        || patterns[0].first.anonymous
+                    {
+                        return Err(
+                            self.error(child, "CALL pattern must start at its imported node")
+                        );
+                    }
+                    let returned = self.projection_clause(projection, depth, anonymous)?;
+                    let ClauseKind::Return(projection) = returned.kind else {
+                        return Err(self.error(child, "CALL requires RETURN"));
+                    };
+                    clauses.push(self.source(
+                        child,
+                        ClauseKind::CorrelatedCall {
+                            import,
+                            pattern: Box::new(patterns.remove(0)),
+                            projection: Box::new(projection),
+                        },
+                    ));
+                } else {
+                    clauses.push(self.procedure_clause(child, depth)?);
+                }
                 continue;
             }
             if matches!(name, "with_clause" | "return_clause") {
@@ -111,6 +163,23 @@ impl Transformer<'_> {
             } else {
                 clauses.push(self.graph_clause(child, depth, anonymous)?);
             }
+        }
+        if clauses
+            .iter()
+            .any(|c| matches!(c.kind, ClauseKind::CorrelatedCall { .. }))
+            && clauses.iter().any(|c| {
+                !matches!(
+                    c.kind,
+                    ClauseKind::Match { .. }
+                        | ClauseKind::With(_)
+                        | ClauseKind::Return(_)
+                        | ClauseKind::CorrelatedCall { .. }
+                        | ClauseKind::Unwind { .. }
+                        | ClauseKind::UnwindExpression { .. }
+                )
+            })
+        {
+            return Err(self.error(node, "correlated CALL requires a read-only pipeline"));
         }
         if !matches!(
             clauses.last().map(|clause| &clause.kind),
@@ -125,6 +194,22 @@ impl Transformer<'_> {
         ) {
             return Err(self.error(node, "query requires RETURN or a concluding mutation"));
         }
+        let positioned = |clause: &Clause| matches!(clause.kind, ClauseKind::For { .. });
+        if clauses.iter().skip(1).any(positioned)
+            || (clauses.first().is_some_and(positioned)
+                && clauses.iter().skip(1).any(|c| {
+                    !matches!(
+                        c.kind,
+                        ClauseKind::Match { .. }
+                            | ClauseKind::With(_)
+                            | ClauseKind::Return(_)
+                            | ClauseKind::Unwind { .. }
+                            | ClauseKind::UnwindExpression { .. }
+                    )
+                }))
+        {
+            return Err(self.error(node, "FOR must start a read-only pipeline"));
+        }
         Ok(AstNode::from_source(
             QueryPipelineKind { clauses },
             SourceSpan {
@@ -132,6 +217,21 @@ impl Transformer<'_> {
                 end: self.tree.span(node, self.tokens).end,
             },
         ))
+    }
+
+    fn has_quantified_edge(&self, node: NodeId) -> bool {
+        // Only MATCH accepts groups. Avoid walking unrelated expressions or
+        // large mutation payloads to enforce the read-only restriction.
+        if self.tree.node(node).name != Some("match_clause") {
+            return false;
+        }
+        let patterns = self.tree.required(node, rule_id!("p_patterns"));
+        self.iter_named_children(patterns, rule_id!("p_pattern"))
+            .any(|pattern| {
+                let chain = self.tree.required(pattern, rule_id!("p_chain"));
+                self.iter_named_children(chain, rule_id!("p_step"))
+                    .any(|step| self.tree.child(step, rule_id!("p_min")).is_some())
+            })
     }
 
     fn clause_nodes(&self, node: NodeId, output: &mut Vec<NodeId>) {

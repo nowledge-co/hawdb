@@ -508,6 +508,7 @@ fn json_error_from_hawdb(error: HawDBError) -> serde_json::Value {
         HawDBError::UnsupportedStorageFormat(error) => {
             json_error("unsupported_storage_format", error)
         }
+        HawDBError::StorageUpgrade(error) => json_error("storage_upgrade", error),
         HawDBError::Parse(message) => json_error("parse", message),
         HawDBError::Semantic(message) => json_error("semantic", message),
         HawDBError::Storage(message) => json_error("storage", message),
@@ -566,6 +567,7 @@ fn json_error_from_hawdb(error: HawDBError) -> serde_json::Value {
         }
         HawDBError::ProjectionBusy => json_error("storage", "search projection operation is busy"),
         HawDBError::SearchProjectionMismatch { message, .. } => json_error("storage", message),
+        HawDBError::DiskCapacity(error) => json_error("storage", error),
         HawDBError::StorageIntegrity(message) => json_error("storage", message),
         error @ HawDBError::WalRecoveryIo { .. } => json_error("storage", error),
         error @ HawDBError::PublishOutcomeUnknown { .. } => json_error("storage", error),
@@ -607,11 +609,11 @@ fn json_error_from_hawdb(error: HawDBError) -> serde_json::Value {
                 "resource": cause.resource.as_str(),
                 "scope": cause.scope.as_str(),
                 "owner": cause.owner,
-                "memory_class": cause.memory_class,
+                "memory_class": cause.memory_class.map(hawdb_core::MemoryClass::as_str),
                 "requested": cause.requested,
                 "used": cause.used,
                 "budget": cause.budget,
-                "budget_option": cause.budget_option,
+                "budget_option": cause.budget_option.as_str(),
             });
             response
         }
@@ -716,6 +718,7 @@ fn json_error_from_hawdb(error: HawDBError) -> serde_json::Value {
         error @ HawDBError::SearchProjectionOwnershipMarkerCorrupt { .. } => {
             json_error("execution", error)
         }
+        error @ HawDBError::SearchProjectionIntegrity { .. } => json_error("execution", error),
         error @ HawDBError::SearchProjectionOwnershipMismatch { .. } => {
             json_error("execution", error)
         }

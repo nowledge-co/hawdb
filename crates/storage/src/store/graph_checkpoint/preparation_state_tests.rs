@@ -995,3 +995,157 @@ fn candidate_block_metadata_verification_resumes_before_root_pin_and_reopens() {
         assert_eq!(actual, expected);
     }
 }
+
+#[test]
+fn staged_directory_lease_publishes_only_after_creation_and_rejects_leaked_same_generation() {
+    let dir = std::env::temp_dir().join(format!(
+        "hawdb-staged-lease-leaked-same-gen-{}",
+        hawdb_core::generate_uuidv7().unwrap()
+    ));
+    let mut catalog = Catalog::default();
+    let mut store = GraphStore::open(&dir, &mut catalog).unwrap();
+    store
+        .create_node(
+            &mut catalog,
+            "Item",
+            BTreeMap::from([("name".to_string(), Value::String("v1".to_string()))]),
+        )
+        .unwrap();
+
+    // 1. Pre-create a leaked `.checkpoint.<gen>.prepare` directory before
+    //    `begin_checkpoint_preparation`. Generation discovery skips that leaked
+    //    directory and allocates the next generation, so custody reports ONLY
+    //    the newly created directory — never the leaked one.
+    let durable = store.durable.as_ref().unwrap().clone();
+    let leaked_gen = durable.next_checkpoint_generation().unwrap();
+    let leaked_path = durable.checkpoint_staging_path(leaked_gen);
+    fs::create_dir(&leaked_path).unwrap();
+    let sentinel = leaked_path.join("leaked-marker");
+    fs::write(&sentinel, b"from refused explicit checkpoint").unwrap();
+
+    let slot: Arc<std::sync::Mutex<Option<PathBuf>>> = Arc::new(std::sync::Mutex::new(None));
+    let mut frame = store
+        .begin_checkpoint_preparation(&catalog)
+        .unwrap()
+        .unwrap();
+    frame.attach_staging_slot(Arc::clone(&slot));
+    assert_eq!(*slot.lock().unwrap(), None);
+
+    let unrestricted = crate::background::CheckpointWorkContext::default();
+    let prepared = frame
+        .prepare_with_work_context(&unrestricted)
+        .unwrap()
+        .unwrap();
+    assert_ne!(prepared.generation, leaked_gen);
+    let canonical_leaked =
+        std::fs::canonicalize(&leaked_path).unwrap_or_else(|_| leaked_path.clone());
+    let canonical_staging = std::fs::canonicalize(&prepared.staging_path)
+        .unwrap_or_else(|_| prepared.staging_path.clone());
+    assert_ne!(canonical_staging, canonical_leaked);
+    assert_eq!(
+        *slot.lock().unwrap(),
+        Some(canonical_staging),
+        "custody must identify only the owner's own generation, not the leaked directory"
+    );
+    drop(frame);
+    let staging_path = prepared.staging_path.clone();
+    assert!(staging_path.exists());
+    discard(&store, prepared);
+    assert!(!staging_path.exists());
+    assert_eq!(*slot.lock().unwrap(), None);
+    assert_eq!(
+        fs::read(&sentinel).unwrap(),
+        b"from refused explicit checkpoint",
+        "owner preparation must neither adopt nor delete the leaked directory"
+    );
+
+    // 2. Deterministic same-generation collision regression: if a leaked
+    //    `.checkpoint.<gen>.prepare` appears for the exact generation the owner
+    //    is about to create, `create_with` holds the custody mutex across
+    //    `prepare_checkpoint_staging(leaked_gen)`, atomic `create_dir` fails,
+    //    and a concurrent scanner blocks until failure and observes `None`
+    //    (never attributing the leaked path to the owner).
+    {
+        let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let slot_writer = Arc::clone(&slot);
+        let durable_writer = durable.clone();
+        let writer = std::thread::spawn(move || {
+            durable::StagedDirectoryLease::create_with(&slot_writer, || {
+                entered_tx.send(()).unwrap();
+                release_rx.recv().unwrap();
+                durable_writer.prepare_checkpoint_staging(leaked_gen)
+            })
+        });
+        entered_rx.recv().unwrap();
+        assert!(
+            slot.try_lock().is_err(),
+            "custody slot mutex must stay held across atomic creation"
+        );
+        let slot_reader = Arc::clone(&slot);
+        let reader = std::thread::spawn(move || slot_reader.lock().unwrap().clone());
+        release_tx.send(()).unwrap();
+        let create_err = writer
+            .join()
+            .unwrap()
+            .expect_err("existing leaked same-generation staging directory must fail create_dir");
+        assert!(
+            create_err.to_string().contains("already exists")
+                || create_err.to_string().contains("File exists"),
+            "unexpected error for existing staging directory: {create_err}"
+        );
+        assert_eq!(
+            reader.join().unwrap(),
+            None,
+            "concurrent scanner must observe None after failed same-generation create_dir"
+        );
+        assert_eq!(
+            fs::read(&sentinel).unwrap(),
+            b"from refused explicit checkpoint",
+            "failed same-generation creation must neither adopt nor delete the leaked directory"
+        );
+    }
+
+    // 3. Deterministic unreported-creation prevention: once the leaked
+    //    directory is removed, a concurrent scanner that sees the newly created
+    //    directory on disk and then samples the slot blocks until custody is
+    //    published and is guaranteed to observe `Some(canonical_path)`.
+    fs::remove_dir_all(&leaked_path).unwrap();
+    {
+        let (created_tx, created_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let slot_writer = Arc::clone(&slot);
+        let durable_writer = durable.clone();
+        let writer = std::thread::spawn(move || {
+            durable::StagedDirectoryLease::create_with(&slot_writer, || {
+                let path = durable_writer.prepare_checkpoint_staging(leaked_gen)?;
+                created_tx.send(()).unwrap();
+                release_rx.recv().unwrap();
+                Ok::<PathBuf, HawDBError>(path)
+            })
+        });
+        created_rx.recv().unwrap();
+        assert!(
+            leaked_path.exists(),
+            "directory is already visible on disk while mutex is still held"
+        );
+        assert!(slot.try_lock().is_err());
+        let slot_reader = Arc::clone(&slot);
+        let reader = std::thread::spawn(move || slot_reader.lock().unwrap().clone());
+        release_tx.send(()).unwrap();
+        let (created_path, lease) = writer.join().unwrap().unwrap();
+        let canonical_created =
+            std::fs::canonicalize(&created_path).unwrap_or_else(|_| created_path.clone());
+        assert_eq!(
+            reader.join().unwrap(),
+            Some(canonical_created),
+            "concurrent scanner must never observe an unreported creation"
+        );
+        drop(lease);
+        assert_eq!(*slot.lock().unwrap(), None);
+        fs::remove_dir_all(&created_path).unwrap();
+    }
+
+    drop(store);
+    fs::remove_dir_all(&dir).unwrap();
+}

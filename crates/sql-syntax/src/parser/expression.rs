@@ -19,7 +19,8 @@ use super::identifier_from_token;
 use crate::peg::{Expression as E, NodeId, ParseTree};
 use crate::{
     BinaryOperatorSyntax as B, ExpressionKindSyntax as Kind, ExpressionSyntax, LiteralSyntax,
-    QualifiedName, Span, TimeZoneSyntax, Token, TokenKind as T, UnaryOperatorSyntax as U,
+    NullOrderSyntax, OrderBySyntax, OrderDirectionSyntax, QualifiedName, Span, TimeZoneSyntax,
+    Token, TokenKind as T, UnaryOperatorSyntax as U, WindowSpecSyntax,
 };
 
 type Rule = (&'static str, E);
@@ -133,7 +134,10 @@ pub(super) fn rules() -> Vec<Rule> {
         ("LikeOp", choice(vec![k("LIKE"), k("ILIKE")])),
         ("Escape", seq(vec![k("ESCAPE"), r("Concat")])),
         binary("Concat", "Sum", "ConcatOp"),
-        ("ConcatOp", t(T::Concat)),
+        (
+            "ConcatOp",
+            choice(vec![t(T::Concat), t(T::ArrowRight), t(T::DoubleArrowRight)]),
+        ),
         binary("Sum", "Product", "SumOp"),
         ("SumOp", choice(vec![t(T::Plus), t(T::Minus)])),
         binary("Product", "Signed", "ProductOp"),
@@ -292,6 +296,7 @@ pub(super) fn rules() -> Vec<Rule> {
                 r("Name"),
                 r("Arguments"),
                 opt(r("Filter")),
+                opt(r("Over")),
             ]),
         ),
         (
@@ -320,6 +325,32 @@ pub(super) fn rules() -> Vec<Rule> {
             ]),
         ),
         ("FilterContents", seq(vec![k("WHERE"), r("Or")])),
+        (
+            "Over",
+            seq(vec![
+                k("OVER"),
+                t(T::LeftParen),
+                opt(r("WindowPartitionBy")),
+                opt(r("WindowOrderBy")),
+                t(T::RightParen),
+            ]),
+        ),
+        (
+            "WindowPartitionBy",
+            seq(vec![k("PARTITION"), k("BY"), list("Or")]),
+        ),
+        (
+            "WindowOrderBy",
+            seq(vec![k("ORDER"), k("BY"), list("WindowOrderItem")]),
+        ),
+        (
+            "WindowOrderItem",
+            seq(vec![
+                r("Or"),
+                opt(choice(vec![k("ASC"), k("DESC")])),
+                opt(seq(vec![k("NULLS"), choice(vec![k("FIRST"), k("LAST")])])),
+            ]),
+        ),
         (
             "QualifiedWildcard",
             seq(vec![r("Name"), t(T::Dot), t(T::Star)]),
@@ -502,16 +533,18 @@ impl Fold<'_, '_> {
                     .map(|id| self.expression(*id))
                     .collect();
                 let function_end = self.span(args).end;
-                let function = Kind::Function {
+                let mut kind = Kind::Function {
                     name: self.name(children[0]),
                     arguments,
                     distinct: self.tree.child(contents, "FunctionDistinct").is_some(),
                 };
+                let mut inner_end = function_end;
                 if let Some(filter) = self.tree.child(node, "Filter") {
-                    Kind::Filtered {
+                    let filter_end = self.span(filter).end;
+                    kind = Kind::Filtered {
                         function: Box::new(ExpressionSyntax {
-                            kind: function,
-                            span: Span::new(span.start, function_end),
+                            kind,
+                            span: Span::new(span.start, inner_end),
                         }),
                         predicate: Box::new(
                             self.expression(
@@ -519,9 +552,89 @@ impl Fold<'_, '_> {
                                     .required(self.tree.required(filter, "FilterContents"), "Or"),
                             ),
                         ),
+                    };
+                    inner_end = filter_end;
+                }
+                if let Some(over) = self.tree.child(node, "Over") {
+                    let partition_by = self
+                        .tree
+                        .child(over, "WindowPartitionBy")
+                        .map(|partition| {
+                            self.tree
+                                .children(partition)
+                                .iter()
+                                .filter(|id| self.tree.nodes[**id].name == Some("Or"))
+                                .map(|id| self.expression(*id))
+                                .collect()
+                        })
+                        .unwrap_or_default();
+                    let order_by = self
+                        .tree
+                        .child(over, "WindowOrderBy")
+                        .map(|order| {
+                            self.tree
+                                .children(order)
+                                .iter()
+                                .filter(|id| self.tree.nodes[**id].name == Some("WindowOrderItem"))
+                                .map(|id| {
+                                    let expr_node = self.tree.required(*id, "Or");
+                                    let tail = &self.tokens
+                                        [self.tree.nodes[expr_node].end..self.tree.nodes[*id].end];
+                                    let (direction, nulls) = match tail {
+                                        [] => (None, None),
+                                        [dir] => (
+                                            Some(if dir.span.len() == 3 {
+                                                OrderDirectionSyntax::Ascending
+                                            } else {
+                                                OrderDirectionSyntax::Descending
+                                            }),
+                                            None,
+                                        ),
+                                        [_nulls, pos] => (
+                                            None,
+                                            Some(if pos.span.len() == 5 {
+                                                NullOrderSyntax::First
+                                            } else {
+                                                NullOrderSyntax::Last
+                                            }),
+                                        ),
+                                        [dir, _nulls, pos] => (
+                                            Some(if dir.span.len() == 3 {
+                                                OrderDirectionSyntax::Ascending
+                                            } else {
+                                                OrderDirectionSyntax::Descending
+                                            }),
+                                            Some(if pos.span.len() == 5 {
+                                                NullOrderSyntax::First
+                                            } else {
+                                                NullOrderSyntax::Last
+                                            }),
+                                        ),
+                                        _ => unreachable!("window order item matched by grammar"),
+                                    };
+                                    OrderBySyntax {
+                                        expression: self.expression(expr_node),
+                                        direction,
+                                        nulls,
+                                        span: self.span(*id),
+                                    }
+                                })
+                                .collect()
+                        })
+                        .unwrap_or_default();
+                    Kind::Over {
+                        function: Box::new(ExpressionSyntax {
+                            kind,
+                            span: Span::new(span.start, inner_end),
+                        }),
+                        window: WindowSpecSyntax {
+                            partition_by,
+                            order_by,
+                            span: self.span(over),
+                        },
                     }
                 } else {
-                    function
+                    kind
                 }
             }
             other => unreachable!("unexpected expression CST node {other}"),
@@ -576,6 +689,8 @@ impl Fold<'_, '_> {
             T::Greater => B::Greater,
             T::GreaterOrEqual => B::GreaterOrEqual,
             T::Concat => B::Concat,
+            T::ArrowRight => B::JsonGet,
+            T::DoubleArrowRight => B::JsonGetText,
             T::Plus => B::Add,
             T::Minus => B::Subtract,
             T::Star => B::Multiply,

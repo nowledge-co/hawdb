@@ -46,13 +46,13 @@ pub(crate) struct RuntimePlanningSnapshot {
     _pin: ReaderPin,
 }
 
-struct RuntimePlanningContext<'a> {
-    branch_id: Option<hawdb_core::Uuid>,
-    catalog: &'a Catalog,
-    store: &'a GraphStore,
-    optimizer: &'a CascadesOptimizer,
-    config: &'a DatabaseConfig,
-    system_variables: &'a QuerySystemVariables,
+pub(super) struct RuntimePlanningContext<'a> {
+    pub(super) branch_id: Option<hawdb_core::Uuid>,
+    pub(super) catalog: &'a Catalog,
+    pub(super) store: &'a GraphStore,
+    pub(super) optimizer: &'a CascadesOptimizer,
+    pub(super) config: &'a DatabaseConfig,
+    pub(super) system_variables: &'a QuerySystemVariables,
 }
 
 #[cfg(test)]
@@ -123,19 +123,33 @@ impl PreparedRuntimeExecution {
             return Ok(None);
         };
         if let Some(scoring) = scoring {
-            scoring.rebind(&mut optimized.physical_plan)?;
+            scoring.rebind(Arc::make_mut(&mut optimized.physical_plan))?;
         }
         Ok(Some(optimized))
     }
 }
 
-#[derive(Clone, Copy, Default)]
+#[derive(Clone, Copy)]
 pub(super) struct QueryExecutionOptions<'a> {
     pub(super) capture_trace: bool,
+    pub(super) capture_process_memory: bool,
     pub(super) access_control: Option<&'a QueryAccessControlContext>,
     pub(super) task_context: Option<&'a hawdb_core::RuntimeTaskContext>,
     pub(super) scoring: Option<BoundScoringRequest<'a>>,
     pub(super) output_limits: QueryStreamOptions,
+}
+
+impl Default for QueryExecutionOptions<'_> {
+    fn default() -> Self {
+        Self {
+            capture_trace: false,
+            capture_process_memory: true,
+            access_control: None,
+            task_context: None,
+            scoring: None,
+            output_limits: QueryStreamOptions::default(),
+        }
+    }
 }
 
 impl<'a> QueryExecutionOptions<'a> {
@@ -145,6 +159,7 @@ impl<'a> QueryExecutionOptions<'a> {
     ) -> Self {
         Self {
             capture_trace: false,
+            capture_process_memory: true,
             access_control: request.access_control,
             task_context: request.task_context.or(fallback_context),
             scoring: request
@@ -161,6 +176,7 @@ impl<'a> QueryExecutionOptions<'a> {
     ) -> Self {
         Self {
             capture_trace: false,
+            capture_process_memory: true,
             access_control,
             task_context,
             scoring: None,
@@ -169,6 +185,11 @@ impl<'a> QueryExecutionOptions<'a> {
                 max_payload_bytes: None,
             },
         }
+    }
+
+    pub(super) fn with_process_memory_sampling(mut self, enabled: bool) -> Self {
+        self.capture_process_memory = enabled;
+        self
     }
 }
 
@@ -217,8 +238,13 @@ impl PreparedRuntimeQuery {
     }
 
     pub(crate) fn with_planning_memory(mut self, memory: hawdb_qos::RuntimeRetainedMemory) -> Self {
-        self.planning_memory = Some(memory);
+        self.attach_planning_memory(memory);
         self
+    }
+
+    pub(crate) fn attach_planning_memory(&mut self, memory: hawdb_qos::RuntimeRetainedMemory) {
+        debug_assert!(self.planning_memory.is_none());
+        self.planning_memory = Some(memory);
     }
 
     pub(crate) fn planning_memory_bytes(&self) -> u64 {
@@ -229,6 +255,17 @@ impl PreparedRuntimeQuery {
 
     pub(crate) fn admission(&self) -> &RuntimeAdmissionPlan {
         &self.admission
+    }
+
+    pub(crate) fn elastic_memory_requirements(
+        &self,
+    ) -> Option<hawdb_executor::memory::ExecutionMemoryRequirements> {
+        self.physical_plan().map(|plan| {
+            hawdb_executor::memory::execution_memory_requirements(
+                plan,
+                &self.config.execution_memory,
+            )
+        })
     }
 
     #[cfg(feature = "tokio-runtime")]
@@ -259,7 +296,7 @@ impl PreparedRuntimeQuery {
     pub(crate) fn uses_external_seed(&self) -> bool {
         let mut required = false;
         if let Some(optimized) = &self.optimized {
-            hawdb_plan_cypher::visit_plan(&optimized.physical_plan, &mut |plan| {
+            hawdb_plan_cypher::visit_plan(optimized.physical_plan.as_ref(), &mut |plan| {
                 required |= matches!(
                     plan,
                     hawdb_plan_cypher::PhysicalPlan::TextSeedScan { .. }
@@ -302,7 +339,7 @@ impl PreparedRuntimeQuery {
     pub(super) fn physical_plan(&self) -> Option<&PhysicalPlan> {
         self.optimized
             .as_ref()
-            .map(|optimized| &optimized.physical_plan)
+            .map(|optimized| optimized.physical_plan.as_ref())
     }
 
     pub(super) fn matches_request(&self, request: QueryRequest<'_>) -> bool {
@@ -430,6 +467,7 @@ impl Database {
         parameters: &BTreeMap<String, Value>,
     ) -> Result<PreparedRuntimeQuery> {
         let runtime = self.runtime.get()?;
+        runtime.store.ensure_graph_data_available()?;
         self.runtime_planning_context(&runtime)?.prepare(
             cypher_text,
             parameters,
@@ -443,6 +481,7 @@ impl Database {
         request: QueryRequest<'_>,
     ) -> Result<PreparedRuntimeQuery> {
         let runtime = self.runtime.get()?;
+        runtime.store.ensure_graph_data_available()?;
         self.runtime_planning_context(&runtime)?.prepare(
             request.cypher.to_string(),
             request.parameters.unwrap_or(&BTreeMap::new()),
@@ -508,6 +547,17 @@ impl DatabaseReadSnapshot {
 }
 
 impl RuntimePlanningContext<'_> {
+    pub(super) fn prepare_for_read_transaction(
+        &self,
+        cypher_text: String,
+        parameters: &BTreeMap<String, Value>,
+        plan_cache: &SharedState<PlanCache>,
+        planning_cache: &SharedState<OptimizerPlanningCache>,
+        options: QueryExecutionOptions<'_>,
+    ) -> Result<PreparedRuntimeQuery> {
+        self.prepare(cypher_text, parameters, plan_cache, planning_cache, options)
+    }
+
     fn prepare(
         &self,
         cypher_text: String,
@@ -529,13 +579,14 @@ impl RuntimePlanningContext<'_> {
         let mut optimizer_environment = None;
         let (
             is_mutation,
+            reserves_result_memory,
             estimated_memory_bytes,
             required_io_slots,
             parallel_execution_eligible,
             max_parallelism,
         ) = match body {
             cypher::Statement::Explain(explain) if !explain.analyze => {
-                (false, CONTROL_STATEMENT_MEMORY_BYTES, 0, false, 1)
+                (false, true, CONTROL_STATEMENT_MEMORY_BYTES, 0, false, 1)
             }
             // CHECKPOINT runs under the permit this plan admits, with no
             // nested admission, so the permit reserves the checkpoint
@@ -543,6 +594,7 @@ impl RuntimePlanningContext<'_> {
             // refused (`caller_permit_checkpoint_refusal`).
             cypher::Statement::Checkpoint => (
                 true,
+                false,
                 super::database_maintenance::CYPHER_CHECKPOINT_PERMIT_MEMORY_BYTES,
                 0,
                 false,
@@ -551,7 +603,9 @@ impl RuntimePlanningContext<'_> {
             cypher::Statement::SetSystemVariable(_)
             | cypher::Statement::BeginTransaction
             | cypher::Statement::Commit
-            | cypher::Statement::Rollback => (true, CONTROL_STATEMENT_MEMORY_BYTES, 0, false, 1),
+            | cypher::Statement::Rollback => {
+                (true, false, CONTROL_STATEMENT_MEMORY_BYTES, 0, false, 1)
+            }
             _ => {
                 let admission_statement = match body {
                     cypher::Statement::Explain(explain) => &explain.statement,
@@ -580,7 +634,7 @@ impl RuntimePlanningContext<'_> {
                     .total_bytes
                 };
                 let mut required_io_slots = 0;
-                hawdb_plan_cypher::visit_plan(&optimized.physical_plan, &mut |node| {
+                hawdb_plan_cypher::visit_plan(optimized.physical_plan.as_ref(), &mut |node| {
                     if node.kind() == hawdb_plan_cypher::PhysicalPlanKind::SourceSegmentScan {
                         required_io_slots =
                             required_io_slots.max(crate::executor::SOURCE_SEGMENT_SCAN_IO_DEPTH);
@@ -592,10 +646,12 @@ impl RuntimePlanningContext<'_> {
                         self.catalog,
                     );
                 let morsel_parallelism = if parallel_morsel_eligible {
+                    let read_store =
+                        crate::executor::store_adapter::GraphStoreExecutionAdapter(self.store);
                     executor::default_morsel_parallelism(
                         &optimized.physical_plan,
                         self.catalog,
-                        self.store,
+                        &read_store,
                         &self.config.execution_memory,
                     )
                 } else {
@@ -613,6 +669,7 @@ impl RuntimePlanningContext<'_> {
                 prepared_optimized = Some(optimized);
                 (
                     is_mutation,
+                    true,
                     estimated_memory_bytes,
                     required_io_slots,
                     parallel_execution_eligible,
@@ -635,6 +692,7 @@ impl RuntimePlanningContext<'_> {
             admission: RuntimeAdmissionPlan {
                 work_request,
                 is_mutation,
+                reserves_result_memory,
                 estimated_memory_bytes,
                 streaming_eligible,
                 required_io_slots,
@@ -748,7 +806,8 @@ impl Database {
     /// [`HawDBError::ResourceBudgetExceeded`]; see
     /// `docs/CHECKPOINT_WORKING_MEMORY_FLOOR.md`.
     pub fn query_request(&mut self, request: QueryRequest<'_>) -> Result<QueryOutput> {
-        let options = QueryExecutionOptions::for_request(request, None);
+        let options = QueryExecutionOptions::for_request(request, None)
+            .with_process_memory_sampling(self.telemetry.is_some());
         let empty = BTreeMap::new();
         self.query_with_params_trace_and_external_prepared(
             request.cypher,
@@ -778,6 +837,15 @@ impl Database {
         prepared: PreparedRuntimeQuery,
         request: QueryRequest<'_>,
     ) -> Result<QueryOutput> {
+        self.query_prepared_request_profile(prepared, request)
+            .map(|(output, _)| output)
+    }
+
+    pub(crate) fn query_prepared_request_profile(
+        &mut self,
+        prepared: PreparedRuntimeQuery,
+        request: QueryRequest<'_>,
+    ) -> Result<(QueryOutput, QueryExecutionTrace)> {
         self.validate_prepared_request(&prepared, request)?;
         let runtime = self.runtime.get()?;
         let (cypher_text, prepared) = prepared.into_execution(&runtime.catalog, &runtime.store);
@@ -788,9 +856,9 @@ impl Database {
             prepared,
             request.parameters.unwrap_or(&BTreeMap::new()),
             &mut external,
-            QueryExecutionOptions::for_request(request, None),
+            QueryExecutionOptions::for_request(request, None)
+                .with_process_memory_sampling(self.telemetry.is_some()),
         )
-        .map(|(output, _)| output)
     }
 
     pub fn query_with_context(
@@ -817,6 +885,7 @@ impl Database {
         .map(|(output, _)| output)
     }
 
+    #[cfg(feature = "nowledge-integration")]
     pub(crate) fn query_prepared_request_with_trace_and_external(
         &mut self,
         prepared: PreparedRuntimeQuery,
@@ -864,16 +933,24 @@ impl Database {
         task_context: Option<&hawdb_core::RuntimeTaskContext>,
     ) -> Result<(QueryOutput, QueryExecutionTrace)> {
         let mut external = executor::NoExternalReadOperator;
-        self.query_with_params_trace_and_external_with_context(
+        self.runtime.get()?.store.ensure_usable()?;
+        self.query_with_params_trace_and_external_prepared(
             cypher_text,
+            parse_runtime_execution(cypher_text)?,
             parameters,
-            capture_trace,
             &mut external,
-            access_control,
-            task_context,
+            QueryExecutionOptions {
+                capture_trace,
+                capture_process_memory: capture_trace || self.telemetry.is_some(),
+                access_control: access_control.as_ref(),
+                task_context,
+                scoring: None,
+                output_limits: QueryStreamOptions::default(),
+            },
         )
     }
 
+    #[cfg(test)]
     pub(crate) fn query_with_params_trace_and_external_with_context(
         &mut self,
         cypher_text: &str,
@@ -891,6 +968,7 @@ impl Database {
             external,
             QueryExecutionOptions {
                 capture_trace,
+                capture_process_memory: true,
                 access_control: access_control.as_ref(),
                 task_context,
                 scoring: None,
@@ -912,6 +990,7 @@ impl Database {
             prepared.take_optimized(options.access_control, options.scoring)?;
         let QueryExecutionOptions {
             capture_trace,
+            capture_process_memory,
             access_control,
             task_context,
             scoring,
@@ -1043,11 +1122,14 @@ impl Database {
                         )?
                         .map(|mut staged| {
                             let runtime = self.runtime.get()?;
+                            let read_store =
+                                crate::executor::store_adapter::GraphStoreExecutionAdapter(
+                                    &runtime.store,
+                                );
                             staged.resolve_endpoints(
                                 &runtime.catalog,
-                                &runtime.store,
+                                &read_store,
                                 mutation_limits,
-                                &self.config.execution_memory,
                                 task_context,
                             )?;
                             Ok::<_, HawDBError>(staged)
@@ -1069,7 +1151,7 @@ impl Database {
                                 output_limits.max_payload_bytes,
                             ),
                         };
-                        if let PhysicalPlan::MatchSetExec(set) = &optimized.physical_plan {
+                        if let PhysicalPlan::MatchSetExec(set) = &*optimized.physical_plan {
                             executor::execute_match_set(
                                 set,
                                 parameters,
@@ -1081,20 +1163,28 @@ impl Database {
                                 task_context,
                             )
                         } else if let Some(staged) = staged_mutations {
+                            let mut write_store =
+                                crate::executor::store_adapter::GraphStoreExecutionAdapter(
+                                    &mut branch_runtime.store,
+                                );
                             executor::commit_staged_mutations_counted(
                                 &optimized.physical_plan,
                                 staged,
                                 &mut branch_runtime.catalog,
-                                &mut branch_runtime.store,
+                                &mut write_store,
                                 mutation_limits,
                                 output_limits,
                                 task_context,
                             )
                         } else {
+                            let mut write_store =
+                                crate::executor::store_adapter::GraphStoreExecutionAdapter(
+                                    &mut branch_runtime.store,
+                                );
                             executor::execute_mutation_counted(
                                 &optimized.physical_plan,
                                 &mut branch_runtime.catalog,
-                                &mut branch_runtime.store,
+                                &mut write_store,
                                 mutation_limits,
                                 output_limits,
                                 &self.config.execution_memory,
@@ -1129,7 +1219,8 @@ impl Database {
                     ),
                 )
                 .with_optional_task_context(task_context)
-                .with_optional_host_scorer(scoring.and_then(BoundScoringRequest::host_scorer));
+                .with_optional_host_scorer(scoring.and_then(BoundScoringRequest::host_scorer))
+                .with_process_memory_sampling(capture_process_memory);
                 let profiled = if executor::requires_write_access(&optimized.physical_plan) {
                     // Projection registration is a procedure result, but its
                     // WAL append must use the same guard as other writes.
@@ -1161,7 +1252,7 @@ impl Database {
                     statement,
                     optimizer_cardinality_estimate_scope: capture_trace
                         .then_some(optimized.cardinality_estimate_scope),
-                    optimizer_trace: capture_trace.then_some(optimized.trace),
+                    optimizer_trace: capture_trace.then(|| optimized.take_trace()),
                     plan_cache_lookup: Some(optimized.plan_cache_lookup),
                     execution_profile,
                 },
@@ -1208,7 +1299,7 @@ impl Database {
         query_runtime_checkpoint(task_context)?;
         let work_request =
             query_work_request_for_statement(&self.system_variables, &explain.statement)?;
-        let optimized = self.optimized_query_plan_for_request(
+        let mut optimized = self.optimized_query_plan_for_request(
             cypher_text,
             &explain.statement,
             parameters,
@@ -1216,6 +1307,9 @@ impl Database {
             PlanTraceMode::Bound,
             options.scoring,
         )?;
+        if let Some(definition) = external.bound_vector_index_descriptor() {
+            optimized.bind_vector_explain_metric(definition)?;
+        }
         let inner_statement_kind = statement_kind(statement_body(&explain.statement));
         if explain.analyze {
             if executor::requires_write_access(&optimized.physical_plan) {
@@ -1279,625 +1373,4 @@ pub(super) fn query_runtime_checkpoint(
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[cfg(feature = "tokio-runtime")]
-    #[test]
-    fn fast_scheduling_requires_a_proven_identity_point_read() {
-        let point = PhysicalPlan::IndexNodeSeek {
-            variable: "m".into(),
-            label: "Memory".into(),
-            property: "id".into(),
-            value: Value::Int(1),
-        };
-        assert!(!is_bounded_point_read(&point));
-        let identity = PhysicalPlan::NodeProjectionScanExec {
-            variable: "m".into(),
-            label: "Memory".into(),
-            access: hawdb_plan_cypher::NodeProjectionAccess::IdSeek,
-            required_properties: vec!["id".into()],
-            predicate: Some(hawdb_plan_cypher::Predicate::IdEq {
-                variable: "m".into(),
-                value: Value::Int(1),
-            }),
-            items: vec![],
-        };
-        assert!(is_bounded_point_read(&identity));
-        let sorted = PhysicalPlan::SortExec {
-            items: Vec::new(),
-            input: Box::new(identity),
-        };
-        assert!(!is_bounded_point_read(&sorted));
-    }
-
-    #[test]
-    fn plain_explain_uses_a_read_snapshot_without_executing_writes() {
-        let mut db = Database::new();
-        db.query("CREATE (:Memory {id: 'existing'})").unwrap();
-        let before = db.graph_rag_schema_context(Default::default()).unwrap();
-        let publication = crate::api::PublishedConcurrentRead::capture(&db).unwrap();
-        for statement in [
-            "CREATE (:Memory {id: 'planned'})",
-            "CREATE NODE TABLE Planned",
-        ] {
-            let query = format!("EXPLAIN {statement}");
-            let request = QueryRequest::new(&query);
-            let prepared = publication.prepare(request).unwrap();
-            assert!(prepared.uses_read_snapshot());
-            assert!(!prepared.admission().is_mutation);
-            assert_eq!(prepared.admission().required_io_slots, 0);
-            let mut read = publication
-                .begin_read_transaction_with_context(&Default::default())
-                .unwrap();
-            let output = read
-                .query_prepared_request(prepared, request)
-                .unwrap()
-                .output;
-            assert_eq!(output.rows.len(), 1);
-            assert!(matches!(&output.rows[0]["plan"], Value::String(plan) if !plan.is_empty()));
-            assert!(executor::requires_write_access(
-                &read.explain_query(statement).unwrap().physical_plan
-            ));
-            let analyze = format!("EXPLAIN ANALYZE {statement}");
-            assert!(!publication
-                .prepare(QueryRequest::new(&analyze))
-                .unwrap()
-                .uses_read_snapshot());
-            assert!(read
-                .query(&analyze)
-                .unwrap_err()
-                .to_string()
-                .contains("EXPLAIN ANALYZE only supports read queries"));
-            for limits in [
-                QueryStreamOptions {
-                    max_rows: Some(0),
-                    max_payload_bytes: None,
-                },
-                QueryStreamOptions {
-                    max_rows: Some(1),
-                    max_payload_bytes: Some(0),
-                },
-            ] {
-                assert!(read
-                    .query_request(request.with_output_limits(limits))
-                    .is_err());
-            }
-            assert_eq!(read.graph_rag_schema_context(Default::default()), before);
-        }
-        assert_eq!(
-            db.graph_rag_schema_context(Default::default()).unwrap(),
-            before
-        );
-        assert_eq!(
-            db.query("MATCH (m:Memory) RETURN m.id AS id")
-                .unwrap()
-                .rows
-                .len(),
-            1
-        );
-    }
-
-    #[test]
-    fn snapshot_explain_preserves_captured_query_settings_and_statement_overrides() {
-        let mut db = Database::new();
-        db.query("CREATE (:Memory {id: 'existing'})").unwrap();
-        db.query("SET system.work_priority = 'background'").unwrap();
-        db.query("SET system.work_class = 'import'").unwrap();
-        db.query("SET system.estimated_operations = 8").unwrap();
-        let direct = db.begin_read_transaction().unwrap();
-        let publication = crate::api::PublishedConcurrentRead::capture(&db).unwrap();
-        db.query("SET system.work_priority = 'foreground'").unwrap();
-        db.query("SET system.work_class = 'query'").unwrap();
-        db.query("SET system.estimated_operations = 1").unwrap();
-        let fork = publication
-            .begin_read_transaction_with_context(&Default::default())
-            .unwrap();
-        for mut read in [direct, fork] {
-            let query = "MATCH (m:Memory) RETURN m.id AS id";
-            let expected = WorkRequest::background(WorkClass::Import, 8);
-            assert_eq!(read.explain_query(query).unwrap().work_request, expected);
-            let output = read.query(&format!("EXPLAIN {query}")).unwrap();
-            let Value::Map(work) = &output.rows[0]["work_request"] else {
-                panic!("missing work request");
-            };
-            assert_eq!(work["priority"], Value::String("background".into()));
-            assert_eq!(work["class"], Value::String("import".into()));
-            assert_eq!(work["estimated_operations"], Value::Int(8));
-            let hinted = read
-                .explain_query(
-                    "CYPHER system.work_priority = 'foreground' system.estimated_operations = 3 \
-                 system.optimizer_search = 'direct_fallback' MATCH (m:Memory) RETURN m.id AS id",
-                )
-                .unwrap();
-            assert_eq!(
-                hinted.work_request,
-                WorkRequest::foreground(WorkClass::Import, 3)
-            );
-            assert_eq!(hinted.trace.search_mode.as_str(), "direct_fallback");
-            assert_eq!(read.explain_query(query).unwrap().work_request, expected);
-        }
-        assert_eq!(
-            db.begin_read_transaction()
-                .unwrap()
-                .explain_query("MATCH (m:Memory) RETURN m.id AS id")
-                .unwrap()
-                .work_request,
-            WorkRequest::foreground(WorkClass::Query, 1)
-        );
-    }
-
-    #[test]
-    fn planning_cache_invalidation_does_not_reuse_an_in_flight_generation() {
-        let db = Database::new();
-        let planning = db.runtime_planning_snapshot().unwrap();
-        let parameters = BTreeMap::new();
-        let before = planning
-            .prepare(
-                "MATCH (m:Memory) RETURN m.id AS id".to_string(),
-                &parameters,
-            )
-            .unwrap();
-        db.runtime
-            .get()
-            .unwrap()
-            .optimizer_planning_cache
-            .borrow_mut()
-            .invalidate();
-        let after = planning
-            .prepare(
-                "MATCH (m:Memory) RETURN m.id AS id".to_string(),
-                &parameters,
-            )
-            .unwrap();
-        assert_ne!(before.optimizer_environment, after.optimizer_environment);
-        assert_eq!(
-            after.optimized.unwrap().plan_cache_lookup,
-            PlanCacheLookup::Miss
-        );
-    }
-
-    #[test]
-    fn mutation_preparation_reuses_data_changes_but_checks_configuration() {
-        let mut db = Database::new();
-        db.query("CREATE (:Memory {id: 'initial'})").unwrap();
-        let query = "CREATE (:Memory {id: 'new'})";
-        let old = db.runtime_planning_snapshot().unwrap();
-        let prepared = old.prepare(query.to_string(), &BTreeMap::new()).unwrap();
-        assert!(db.accepts_prepared_query(&prepared).unwrap());
-        db.query("CREATE (:Memory {id: 'other'})").unwrap();
-        assert!(db.accepts_prepared_query(&prepared).unwrap());
-        db.config.max_read_result_rows = Some(1);
-        assert!(!db.accepts_prepared_query(&prepared).unwrap());
-        let current = db.runtime_planning_snapshot().unwrap();
-        let prepared = current
-            .prepare(query.to_string(), &BTreeMap::new())
-            .unwrap();
-        assert!(db.accepts_prepared_query(&prepared).unwrap());
-        db.system_variables.estimated_operations += 1;
-        assert!(!db.accepts_prepared_query(&prepared).unwrap());
-    }
-
-    #[test]
-    fn prepared_execution_rejects_changed_configuration_and_request() {
-        for changed_config in [false, true] {
-            let mut db = Database::new();
-            let text = "CREATE NODE TABLE Prepared";
-            let prepared = db.prepare_runtime_request(QueryRequest::new(text)).unwrap();
-            if changed_config {
-                db.config.max_read_result_rows = Some(1);
-            }
-            let request = QueryRequest::new(if changed_config {
-                text
-            } else {
-                "CREATE NODE TABLE Other"
-            });
-            let epoch = db.commit_epoch().unwrap();
-            assert!(db
-                .query_prepared_request(prepared, request)
-                .unwrap_err()
-                .to_string()
-                .contains("prepare and admit again"));
-            assert_eq!(db.commit_epoch().unwrap(), epoch);
-        }
-    }
-
-    #[test]
-    fn prepared_query_identity_rejects_mismatched_transfer_and_records_current_text() {
-        let db = Database::new_with_config(DatabaseConfig {
-            slow_query_log_threshold_micros: 0,
-            slow_query_log_capacity: 8,
-            statement_summary_capacity: 8,
-            ..DatabaseConfig::default()
-        });
-        let original = "MATCH (n:Memory) RETURN 1 AS value";
-        let current = " match (n:Memory) return 2 as value; ";
-        let original_identity = hawdb_query::QueryIdentity::new("cypher", original);
-        let current_identity = hawdb_query::QueryIdentity::new("cypher", current);
-        assert_eq!(
-            original_identity.query_digest(),
-            current_identity.query_digest()
-        );
-        assert_ne!(
-            original_identity.query_text_hash(),
-            current_identity.query_text_hash()
-        );
-        let mut prepared = db
-            .prepare_runtime_request(QueryRequest::new(original))
-            .unwrap();
-        let error = db
-            .validate_prepared_request(&prepared, QueryRequest::new(current))
-            .unwrap_err();
-        let identity = prepared.take_query_identity(current);
-        assert!(identity.is_none());
-        db.record_statement_execution(
-            "cypher",
-            current,
-            prepared.statement_kind(),
-            hawdb_core::time::Instant::now(),
-            Err(&error),
-            StatementExecutionContext {
-                query_identity: identity.as_ref(),
-                ..Default::default()
-            },
-        );
-        let summary = db.statement_summary.borrow().snapshot();
-        assert_eq!(summary.len(), 1);
-        assert_eq!(summary[0].digest, current_identity.query_digest());
-        assert_eq!(
-            summary[0].sample_query_text_hash,
-            current_identity.query_text_hash()
-        );
-        assert_eq!(summary[0].error_count, 1);
-        assert_eq!(summary[0].success_count, 0);
-        assert!(db.slow_query_log_snapshot().is_empty());
-        assert_eq!(
-            prepared.take_query_identity(original),
-            Some(original_identity)
-        );
-        assert!(prepared.take_query_identity(original).is_none());
-    }
-
-    #[test]
-    fn mutation_preparation_rebinds_after_checkpoint_and_reopen() {
-        use hawdb_storage::config::StorageResidencyMode;
-
-        for mode in [
-            StorageResidencyMode::Materialized,
-            StorageResidencyMode::OutOfCore,
-        ] {
-            let path = std::env::temp_dir().join(format!(
-                "hawdb-planning-durable-{}-{mode:?}",
-                hawdb_core::generate_uuidv7().unwrap()
-            ));
-            let config = DatabaseConfig {
-                storage_residency_mode: mode,
-                ..Default::default()
-            };
-            let mut db = Database::open_with_config(&path, config.clone()).unwrap();
-            db.query("CREATE (:Memory {id: 'existing'})").unwrap();
-            for id in ["checkpointed", "reopened"] {
-                let planning = db.runtime_planning_snapshot().unwrap();
-                let request_text = "CREATE (:Memory {id: $id})";
-                let parameters = BTreeMap::from([("id".into(), Value::String(id.into()))]);
-                let prepared = planning.prepare(request_text.into(), &parameters).unwrap();
-                drop(planning);
-                db.checkpoint().unwrap();
-                // Physical generation replacement alone must not reject compatible
-                // syntax. The fresh kernel workspace owns the actual write source.
-                assert!(db.accepts_prepared_query(&prepared).unwrap(), "{mode:?}");
-                db.query_prepared_request(
-                    prepared,
-                    QueryRequest::new(request_text).with_params(&parameters),
-                )
-                .unwrap();
-                drop(db);
-                db = Database::open_with_config(&path, config.clone()).unwrap();
-            }
-            assert_eq!(
-                db.query("MATCH (m:Memory) RETURN m.id AS id")
-                    .unwrap()
-                    .rows
-                    .len(),
-                3
-            );
-            drop(db);
-            std::fs::remove_dir_all(path).unwrap();
-        }
-    }
-
-    #[test]
-    fn planning_snapshot_reuses_the_database_template_cache() {
-        let mut db = Database::new();
-        db.query("CREATE (:Memory {id: 'existing'})").unwrap();
-        let query = "MATCH (m:Memory) WHERE m.id = $id RETURN m.id AS id";
-        let parameters =
-            BTreeMap::from([("id".to_string(), Value::String("existing".to_string()))]);
-        let first = db
-            .runtime_planning_snapshot()
-            .unwrap()
-            .prepare(query.to_string(), &parameters)
-            .unwrap();
-        assert_eq!(
-            first.optimized.as_ref().unwrap().plan_cache_lookup,
-            PlanCacheLookup::Miss
-        );
-        let second = db
-            .runtime_planning_snapshot()
-            .unwrap()
-            .prepare(query.to_string(), &parameters)
-            .unwrap();
-        assert_eq!(
-            second.optimized.as_ref().unwrap().plan_cache_lookup,
-            PlanCacheLookup::Hit
-        );
-        let direct = db
-            .prepare_runtime_query(query.to_string(), &parameters)
-            .unwrap();
-        assert_eq!(
-            direct.optimized.as_ref().unwrap().plan_cache_lookup,
-            PlanCacheLookup::Hit
-        );
-        assert_eq!(first.admission, second.admission);
-        assert_eq!(second.admission, direct.admission);
-    }
-
-    #[test]
-    fn planning_snapshot_does_not_require_the_database_mutex() {
-        let mut db = Database::new();
-        db.query("CREATE (:Memory {id: 'existing'})").unwrap();
-        let db = Mutex::new(db);
-        let planning = db.lock().unwrap().runtime_planning_snapshot().unwrap();
-        let guard = db.lock().unwrap();
-        let (sender, receiver) = std::sync::mpsc::channel();
-        let worker = std::thread::spawn(move || {
-            let prepared =
-                planning.prepare_request(QueryRequest::new("MATCH (m:Memory) RETURN m.id AS id"));
-            sender
-                .send(prepared.map(|prepared| prepared.admission.is_mutation))
-                .unwrap();
-        });
-        // Keep the writer mutex held until the independent planner reports completion.
-        let result = receiver.recv_timeout(std::time::Duration::from_secs(5));
-        drop(guard);
-        worker.join().unwrap();
-        assert!(!result.unwrap().unwrap());
-    }
-
-    #[test]
-    fn planning_snapshots_keep_schema_keys_separate_and_release_reader_pins() {
-        let mut db = Database::new();
-        db.query("CREATE (:Memory {id: 'existing'})").unwrap();
-        let old = db.runtime_planning_snapshot().unwrap();
-        assert_eq!(
-            db.runtime
-                .get()
-                .unwrap()
-                .reader_pins
-                .lock()
-                .unwrap()
-                .active_views
-                .len(),
-            1
-        );
-        db.query("CREATE (:NewLabel {id: 'new'})").unwrap();
-        let new = db.runtime_planning_snapshot().unwrap();
-        assert_eq!(
-            db.runtime
-                .get()
-                .unwrap()
-                .reader_pins
-                .lock()
-                .unwrap()
-                .active_views
-                .len(),
-            2
-        );
-        assert!(old.catalog.label_id("NewLabel").is_none());
-        assert!(new.catalog.label_id("NewLabel").is_some());
-        let query = "MATCH (m:Memory) RETURN m.id AS id";
-        let parameters = BTreeMap::new();
-        let old_prepared = old.prepare(query.to_string(), &parameters).unwrap();
-        let new_prepared = new.prepare(query.to_string(), &parameters).unwrap();
-        assert_ne!(
-            old_prepared.optimizer_environment,
-            new_prepared.optimizer_environment
-        );
-        assert_eq!(
-            old_prepared.optimized.as_ref().unwrap().plan_cache_lookup,
-            PlanCacheLookup::Miss
-        );
-        assert_eq!(
-            new_prepared.optimized.as_ref().unwrap().plan_cache_lookup,
-            PlanCacheLookup::Miss
-        );
-        // An older snapshot may populate the shared cache after a newer one.
-        let old_again = old.prepare(query.to_string(), &parameters).unwrap();
-        let old_warm = old.prepare(query.to_string(), &parameters).unwrap();
-        let new_again = new.prepare(query.to_string(), &parameters).unwrap();
-        let new_warm = new.prepare(query.to_string(), &parameters).unwrap();
-        // Republishing different statistics advances the shared generation; it
-        // must not alias a generation independently reused by another snapshot.
-        assert_ne!(
-            old_again.optimizer_environment,
-            old_prepared.optimizer_environment
-        );
-        assert_ne!(
-            new_again.optimizer_environment,
-            new_prepared.optimizer_environment
-        );
-        assert_eq!(
-            old_again.optimizer_environment,
-            old_warm.optimizer_environment
-        );
-        assert_eq!(
-            new_again.optimizer_environment,
-            new_warm.optimizer_environment
-        );
-        assert_eq!(
-            old_warm.optimized.as_ref().unwrap().plan_cache_lookup,
-            PlanCacheLookup::Hit
-        );
-        assert_eq!(
-            new_warm.optimized.as_ref().unwrap().plan_cache_lookup,
-            PlanCacheLookup::Hit
-        );
-        drop(old);
-        assert_eq!(
-            db.runtime
-                .get()
-                .unwrap()
-                .reader_pins
-                .lock()
-                .unwrap()
-                .active_views
-                .len(),
-            1
-        );
-        drop(new);
-        assert!(db
-            .runtime
-            .get()
-            .unwrap()
-            .reader_pins
-            .lock()
-            .unwrap()
-            .active_views
-            .is_empty());
-    }
-
-    #[test]
-    fn prepared_runtime_query_reuses_plan_across_data_changes_with_compatible_schema() {
-        let mut db = Database::new();
-        db.query("CREATE (:Memory {id: 'existing'})").unwrap();
-        let query = "MATCH (m:Memory) WHERE m.id = $id RETURN m.id AS id";
-        let parameters =
-            BTreeMap::from([("id".to_string(), Value::String("existing".to_string()))]);
-
-        let (_, reusable) = db
-            .prepare_runtime_query(query.to_string(), &parameters)
-            .unwrap()
-            .into_execution(
-                &db.runtime.get().unwrap().catalog,
-                &db.runtime.get().unwrap().store,
-            );
-        assert!(reusable.optimized.is_some());
-
-        let reusable_after_data_change = db
-            .prepare_runtime_query(query.to_string(), &parameters)
-            .unwrap();
-        db.query("CREATE (:Memory {id: 'newer'})").unwrap();
-        let (_, reusable_after_data_change) = reusable_after_data_change.into_execution(
-            &db.runtime.get().unwrap().catalog,
-            &db.runtime.get().unwrap().store,
-        );
-        assert!(reusable_after_data_change.optimized.is_some());
-    }
-
-    #[test]
-    fn preparation_reuse_revalidates_execution_context_without_retaining_a_reader_pin() {
-        let mut db = Database::new();
-        db.query("CREATE (:Sample {id: 'first'})").unwrap();
-        let query = "MATCH (n:Sample) RETURN n.id AS id ORDER BY id";
-        let parameters = BTreeMap::new();
-        let prepared = {
-            let planning = db.runtime_planning_snapshot().unwrap();
-            planning
-                .prepare_request(QueryRequest::new(query).with_params(&parameters))
-                .unwrap()
-        };
-        assert!(db
-            .runtime
-            .get()
-            .unwrap()
-            .reader_pins
-            .lock()
-            .unwrap()
-            .active_views
-            .is_empty());
-        db.query("CREATE (:Sample {id: 'second'})").unwrap();
-        let mut current = db.runtime_planning_snapshot().unwrap();
-        assert!(current.accepts_prepared(&prepared));
-        current.config.max_read_result_rows = Some(1);
-        assert!(!current.accepts_prepared(&prepared));
-        current.config = prepared.config.clone();
-        current.system_variables.estimated_operations += 1;
-        assert!(!current.accepts_prepared(&prepared));
-        current.system_variables = prepared.system_variables.clone();
-        current.branch_id = Some(hawdb_core::Uuid::nil());
-        assert!(!current.accepts_prepared(&prepared));
-        drop(current);
-        let output = db
-            .begin_read_transaction()
-            .unwrap()
-            .query_prepared_request(prepared, QueryRequest::new(query).with_params(&parameters))
-            .unwrap()
-            .output;
-        assert_eq!(output.rows.len(), 2);
-
-        let prepared = db
-            .prepare_runtime_query(query.to_string(), &parameters)
-            .unwrap();
-        db.query("CREATE (:OtherLabel {id: 'schema-change'})")
-            .unwrap();
-        assert!(!db
-            .runtime_planning_snapshot()
-            .unwrap()
-            .accepts_prepared(&prepared));
-    }
-
-    #[test]
-    fn explain_analyze_reserves_the_inner_plan_memory() {
-        let mut db = Database::new();
-        db.query("CREATE (:Memory {id: 'explain-admission'})")
-            .unwrap();
-        let query = "MATCH (m:Memory) RETURN m.id AS id";
-        let parameters = BTreeMap::new();
-
-        let query_admission = db
-            .prepare_runtime_query(query.to_string(), &parameters)
-            .unwrap()
-            .admission;
-        let analyze_admission = db
-            .prepare_runtime_query(format!("EXPLAIN ANALYZE {query}"), &parameters)
-            .unwrap()
-            .admission;
-        let explain_admission = db
-            .prepare_runtime_query(format!("EXPLAIN {query}"), &parameters)
-            .unwrap()
-            .admission;
-
-        assert_eq!(
-            analyze_admission.estimated_memory_bytes,
-            query_admission.estimated_memory_bytes
-        );
-        assert_eq!(
-            explain_admission.estimated_memory_bytes,
-            CONTROL_STATEMENT_MEMORY_BYTES
-        );
-    }
-
-    #[test]
-    fn prepared_runtime_query_executes_against_a_read_snapshot() {
-        let mut db = Database::new();
-        db.query("CREATE (:Memory {id: 'prepared'})").unwrap();
-        let query = "MATCH (m:Memory) WHERE m.id = $id RETURN m.id AS id";
-        let parameters =
-            BTreeMap::from([("id".to_string(), Value::String("prepared".to_string()))]);
-        let prepared = db
-            .prepare_runtime_query(query.to_string(), &parameters)
-            .unwrap();
-        let mut read = db.begin_read_transaction().unwrap();
-
-        let output = read
-            .query_prepared_request(prepared, QueryRequest::new(query).with_params(&parameters))
-            .unwrap()
-            .output;
-
-        assert_eq!(output.rows.len(), 1);
-        assert_eq!(
-            output.rows[0].get("id"),
-            Some(&Value::String("prepared".to_string()))
-        );
-    }
-}
+mod tests;

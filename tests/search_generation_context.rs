@@ -299,6 +299,7 @@ fn stopped_or_unadmitted_context_rejects_both_facade_entrypoints() {
 fn cancellation_and_input_poison_keep_the_active_generation() {
     let root = Directory::new();
     seed(&root.0);
+    let reader = SearchOutOfCoreReader::open(&root.0).unwrap();
     let before = files(&root.0);
     let expected = BTreeMap::from([("memory:a".into(), row("a", 101).into_document())]);
     let task = admitted();
@@ -310,7 +311,6 @@ fn cancellation_and_input_poison_keep_the_active_generation() {
     assert!(writer.finish().unwrap_err().to_string().contains("cancel"));
     assert_eq!(files(&root.0), before);
 
-    let reader = SearchOutOfCoreReader::open(&root.0).unwrap();
     let task = admitted();
     let update = SearchOutOfCoreGenerationWriter::prepare_delta_with_context(
         &reader,
@@ -350,8 +350,8 @@ fn cancellation_and_input_poison_keep_the_active_generation() {
 fn abandoned_and_unwinding_facade_owners_discard_the_private_stage() {
     let root = Directory::new();
     seed(&root.0);
-    let before = files(&root.0);
     let reader = SearchOutOfCoreReader::open(&root.0).unwrap();
+    let before = files(&root.0);
     for unwind in [false, true] {
         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             let mut writer = SearchOutOfCoreGenerationWriter::create_with_context(
@@ -457,7 +457,6 @@ fn facade_rejects_incompatible_identity_without_publishing() {
 fn facade_captures_reader_term_and_manifest_admission() {
     let root = Directory::new();
     let initial = seed(&root.0);
-    let before = files(&root.0);
     let reader = SearchOutOfCoreReader::open_with_config(
         &root.0,
         SearchOutOfCoreConfig {
@@ -466,6 +465,7 @@ fn facade_captures_reader_term_and_manifest_admission() {
         },
     )
     .unwrap();
+    let before = files(&root.0);
     let mut input = delta("a", 102);
     input.upserts[0].body = (0..100).map(|i| format!("term{i:04} ")).collect();
     let update = SearchOutOfCoreGenerationWriter::prepare_delta_with_context(

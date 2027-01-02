@@ -73,6 +73,14 @@ def test_omitted_and_none_budgets_preserve_defaults(opener, database_path, optio
         assert result.fetchall() == [{"text": "x" * 1024}]
 
 
+def test_release_mapped_pages_after_search_option_opens_and_queries(opener, database_path):
+    with opener(database_path, release_mapped_pages_after_search=True) as db:
+        seed(db)
+        assert db.execute(
+            "MATCH (n:Item) RETURN n.id AS id ORDER BY id"
+        ).fetchall() == [{"id": 1}, {"id": 2}, {"id": 3}]
+
+
 def test_read_only_open_applies_each_ceiling(opener, tmp_path):
     path = tmp_path / "read-only"
     with hawdb.open(path) as writer:

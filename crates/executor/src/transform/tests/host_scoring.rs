@@ -502,3 +502,123 @@ fn scoring_overwrite_uses_final_resident_values_at_the_candidate_cap() {
         assert_eq!(ledger.snapshot().used_bytes, 0);
     }
 }
+
+#[test]
+fn host_scoring_variable_size_large_final_row_bounds_spare_slots_and_respects_downstream_stop() {
+    let small = Binding::values(BTreeMap::from([
+        ("id".into(), Value::Int(1)),
+        ("score".into(), Value::Float(0.25)),
+        ("authority".into(), Value::Float(1.0)),
+    ]));
+    let large = Binding::values(BTreeMap::from([
+        ("id".into(), Value::Int(2)),
+        ("score".into(), Value::Float(0.75)),
+        ("authority".into(), Value::Float(1.0)),
+        ("body".into(), Value::String("x".repeat(4096))),
+    ]));
+    let extra = Binding::values(BTreeMap::from([
+        ("id".into(), Value::Int(3)),
+        ("score".into(), Value::Float(0.5)),
+        ("authority".into(), Value::Float(1.0)),
+    ]));
+
+    let small_scored_bytes = crate::binding::binding_memory_bytes_replacing_value(
+        &small,
+        SCORING_RERANK_SCORE_COLUMN,
+        &Value::Float(0.0),
+    );
+    let large_scored_bytes = crate::binding::binding_memory_bytes_replacing_value(
+        &large,
+        SCORING_RERANK_SCORE_COLUMN,
+        &Value::Float(0.0),
+    );
+    // Exact payload budget for [small, large] with zero spare room after both rows.
+    let budget = small_scored_bytes + large_scored_bytes;
+    let memory = ExecutionMemoryConfig {
+        query_memory_bytes: NonZeroUsize::new(2 * 1024 * 1024).unwrap(),
+        blocking_operator_bytes: NonZeroUsize::new(1024 * 1024).unwrap(),
+        batch_payload_bytes: NonZeroUsize::new(budget).unwrap(),
+        batch_rows: NonZeroUsize::new(32).unwrap(),
+        ..Default::default()
+    };
+    let catalog = Catalog::default();
+
+    // Complete emission keeps every batch (payload + spare slots) within budget.
+    let ledger = QueryMemoryLedger::new(memory.query_memory_bytes);
+    let context = BatchExecutionContext {
+        catalog: &catalog,
+        memory: &memory,
+        memory_ledger: &ledger,
+        task_context: None,
+        observer: &crate::observer::NoopExecutionObserver,
+        graph: None,
+    };
+    let mut source = Source::new(vec![small.clone(), large.clone(), extra.clone()], 3);
+    let mut scorer = CohortScorer {
+        expected_rows: 3,
+        ..Default::default()
+    };
+    let mut batches = Vec::new();
+    stream_host_scoring_batches(
+        &PhysicalPlan::EmptyExec,
+        options(3, 3),
+        &mut scorer,
+        &mut source,
+        context,
+        ExecutionLimit::unlimited(),
+        &mut |batch| {
+            let payload: usize = batch
+                .iter()
+                .map(crate::binding::binding_memory_bytes)
+                .sum();
+            let spare = (batch.capacity() - batch.len()) * std::mem::size_of::<Binding>();
+            assert!(
+                payload + spare <= budget,
+                "host-scored batch footprint {} (payload={payload}, spare={spare}) exceeded budget {budget}",
+                payload + spare
+            );
+            batches.push(batch);
+            Ok(BatchControl::Continue)
+        },
+    )
+    .unwrap();
+    assert_eq!(batches.iter().map(Vec::len).sum::<usize>(), 3);
+    assert_eq!(scorer.calls, 1);
+    assert_eq!(ledger.snapshot().used_bytes, 0);
+
+    // Downstream Stop halts cleanly after the first emitted batch.
+    let stop_ledger = QueryMemoryLedger::new(memory.query_memory_bytes);
+    let stop_context = BatchExecutionContext {
+        catalog: &catalog,
+        memory: &memory,
+        memory_ledger: &stop_ledger,
+        task_context: None,
+        observer: &crate::observer::NoopExecutionObserver,
+        graph: None,
+    };
+    let mut stop_source = Source::new(vec![small, large, extra], 3);
+    let mut stop_scorer = CohortScorer {
+        expected_rows: 3,
+        ..Default::default()
+    };
+    let mut emitted_batches = 0usize;
+    let control = stream_host_scoring_batches(
+        &PhysicalPlan::EmptyExec,
+        options(3, 3),
+        &mut stop_scorer,
+        &mut stop_source,
+        stop_context,
+        ExecutionLimit::unlimited(),
+        &mut |batch| {
+            let payload: usize = batch.iter().map(crate::binding::binding_memory_bytes).sum();
+            let spare = (batch.capacity() - batch.len()) * std::mem::size_of::<Binding>();
+            assert!(payload + spare <= budget);
+            emitted_batches += 1;
+            Ok(BatchControl::Stop)
+        },
+    )
+    .unwrap();
+    assert_eq!(control, BatchControl::Stop);
+    assert_eq!(emitted_batches, 1);
+    assert_eq!(stop_ledger.snapshot().used_bytes, 0);
+}

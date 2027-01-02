@@ -42,6 +42,7 @@ mod frames;
 pub(super) mod records;
 
 pub(super) const MAGIC: &[u8; 8] = b"HDCBLK01";
+const MAGIC_VERSION: u16 = 1;
 /// Layout 2 stores binary records ([`records`]). Layout 1 held text `doc`
 /// lines and was never released; it is refused.
 pub(super) const LAYOUT_VERSION: u16 = 2;
@@ -99,6 +100,16 @@ pub(super) fn written_content_encoding() -> ContentEncoding {
 }
 
 fn invalid(reason: impl std::fmt::Display) -> HawDBError {
+    HawDBError::SearchProjectionIntegrity {
+        detail: format!("search content blocks {reason}"),
+        artifact: None,
+    }
+}
+
+/// A refusal that is not evidence of damage (an admission limit, a size that
+/// cannot be encoded, an unreleased layout): the original error type, never
+/// `SearchProjectionIntegrity`, so it cannot trigger fallback or rebuild.
+fn refused(reason: impl std::fmt::Display) -> HawDBError {
     HawDBError::Storage(format!("search content blocks {reason}"))
 }
 
@@ -130,6 +141,17 @@ impl Header {
     /// The declared index length, read only to bound the next read. Nothing
     /// in the header is trusted before the segment digest matches.
     fn declared_index_len(bytes: &[u8]) -> Result<u64> {
+        if let hawdb_core::VersionedMagic::Newer(found) =
+            hawdb_core::parse_versioned_magic(b"HDCBLK", 2, bytes, MAGIC_VERSION)
+        {
+            return Err(HawDBError::UnsupportedStorageFormat(
+                StorageFormatError::unsupported_version(
+                    SEARCH_PROJECTION_MANIFEST_FORMAT,
+                    found,
+                    MAGIC_VERSION,
+                ),
+            ));
+        }
         if bytes.len() < HEADER_BYTES || &bytes[..8] != MAGIC {
             return Err(invalid("header is missing"));
         }
@@ -146,6 +168,17 @@ impl Header {
                 tag,
             })
         };
+        if let hawdb_core::VersionedMagic::Newer(found) =
+            hawdb_core::parse_versioned_magic(b"HDCBLK", 2, bytes, MAGIC_VERSION)
+        {
+            return Err(HawDBError::UnsupportedStorageFormat(
+                StorageFormatError::unsupported_version(
+                    SEARCH_PROJECTION_MANIFEST_FORMAT,
+                    found,
+                    MAGIC_VERSION,
+                ),
+            ));
+        }
         if bytes.len() < HEADER_BYTES || &bytes[..8] != MAGIC {
             return Err(invalid("header is missing"));
         }
@@ -223,15 +256,23 @@ pub(super) struct WrittenBlock<'a> {
 }
 
 pub(super) fn entry_len(first: &str, last: &str) -> Result<usize> {
+    entry_len_of(first.len(), last.len())
+}
+
+fn entry_len_of(first: usize, last: usize) -> Result<usize> {
     ENTRY_FIXED_BYTES
-        .checked_add(first.len())
-        .and_then(|bytes| bytes.checked_add(last.len()))
-        .ok_or_else(|| invalid("index entry size overflow"))
+        .checked_add(first)
+        .and_then(|bytes| bytes.checked_add(last))
+        .ok_or_else(|| refused("index entry size overflow"))
+}
+
+fn id_length(length: usize) -> Result<u32> {
+    u32::try_from(length).map_err(|_| refused("document id is too long"))
 }
 
 pub(super) fn encode_entry(output: &mut Vec<u8>, block: &WrittenBlock<'_>) -> Result<()> {
-    let first = u32::try_from(block.first.len()).map_err(|_| invalid("document id is too long"))?;
-    let last = u32::try_from(block.last.len()).map_err(|_| invalid("document id is too long"))?;
+    let first = id_length(block.first.len())?;
+    let last = id_length(block.last.len())?;
     for value in [
         block.compressed_len,
         block.uncompressed_len,
@@ -288,7 +329,7 @@ impl<B: std::ops::Deref<Target = [u8]>> Index<B> {
             return Err(invalid("segment is empty"));
         }
         if header.uncompressed_len > expect.max_uncompressed_bytes {
-            return Err(invalid(format_args!(
+            return Err(refused(format_args!(
                 "uncompressed payload requires {} bytes, exceeding {}",
                 header.uncompressed_len, expect.max_uncompressed_bytes
             )));
@@ -1148,3 +1189,23 @@ impl SearchOutOfCoreReader {
 
 #[cfg(test)]
 pub(super) mod tests;
+
+#[cfg(test)]
+mod version_tests {
+    use super::*;
+
+    #[test]
+    fn newer_content_block_magic_returns_typed_unsupported_format() {
+        let expected =
+            HawDBError::UnsupportedStorageFormat(StorageFormatError::UnsupportedVersion {
+                format: SEARCH_PROJECTION_MANIFEST_FORMAT,
+                found: 2,
+                supported: 1,
+            });
+        assert_eq!(
+            Header::declared_index_len(b"HDCBLK02"),
+            Err(expected.clone())
+        );
+        assert_eq!(Header::decode(b"HDCBLK02"), Err(expected));
+    }
+}

@@ -116,3 +116,43 @@ fn projections_plan_temporal_calls_property_access_and_maps() {
     assert!(text.contains("name: \"p.birthday.month\""), "{text}");
     assert!(text.contains("name: \"date.truncate\""), "{text}");
 }
+
+#[test]
+fn fuzzy_date_bounds_fold_to_property_compare_when_constant() {
+    let text = rendered(&plan_query(
+        "MATCH (m:Message) WHERE m.on >= date.bounds('2024-Q3').start \
+         AND date.bounds('2024-Q3').end > m.on RETURN m.id AS id",
+        &[],
+    ));
+    assert!(!text.contains("TemporalFunction"), "{text}");
+    assert!(
+        text.contains(
+            "PropertyCompare { variable: \"m\", property: \"on\", op: Gte, value: Date(2024-07-01)"
+        ),
+        "{text}"
+    );
+    assert!(
+        text.contains(
+            "PropertyCompare { variable: \"m\", property: \"on\", op: Lt, value: Date(2024-10-01)"
+        ),
+        "{text}"
+    );
+
+    let text = rendered(&plan_query(
+        "MATCH (m:Message) WHERE m.ts = datetime.bounds($q, '+02:00').start RETURN m.id AS id",
+        &[("q", Value::String("2024-Q3".into()))],
+    ));
+    assert!(!text.contains("TemporalFunction"), "{text}");
+    assert!(
+        text.contains("PropertyEq { variable: \"m\", property: \"ts\", value: DateTime(2024-07-01 0:00:00.0 +02:00:00)"),
+        "{text}"
+    );
+
+    for query in [
+        "MATCH (m:Message) WHERE m.on >= date.bounds(m.raw).start RETURN m.id AS id",
+        "MATCH (m:Message) WHERE m.on >= date.bounds('2024-Q5').start RETURN m.id AS id",
+    ] {
+        let text = rendered(&plan_query(query, &[]));
+        assert!(text.contains("ExpressionCompare"), "{query}: {text}");
+    }
+}

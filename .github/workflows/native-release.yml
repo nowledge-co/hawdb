@@ -7,12 +7,10 @@ name: Native Release
 # `latest` dist-tag and a prerelease (<x.y.z>-dev.<n> or -nightly.<n>) to `dev`
 # or `nightly`, and refuses drafts, tag/version mismatches and any other
 # combination.
-# Pull requests that change this pipeline build and smoke-test every archive
+# Pull requests that change this pipeline build and smoke-test Linux and Windows archives
 # without uploading or publishing. See docs/PREBUILT_LIBRARIES.md.
 
 on:
-  release:
-    types: [published]
   workflow_dispatch:
     inputs:
       tag:
@@ -22,6 +20,10 @@ on:
   pull_request:
     paths:
       - ".github/workflows/native-release.yml"
+      - ".github/workflows/backward-compatibility.yml"
+      - "scripts/compatibility/**"
+      - ".github/actions/native-bazel/**"
+      - ".github/actions/native-cargo-cache/**"
       - "scripts/package-ffi-release.py"
       - "scripts/package-ffi-release.test.py"
       - "scripts/native-release-mode.py"
@@ -35,7 +37,7 @@ permissions:
   contents: read
 
 concurrency:
-  group: native-release-${{ github.event.release.tag_name || inputs.tag || github.ref }}
+  group: native-release-${{ inputs.tag || github.ref }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 env:
@@ -57,13 +59,13 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
-          ref: ${{ github.event_name == 'pull_request' && github.sha || format('refs/tags/{0}', github.event.release.tag_name || inputs.tag) }}
+          ref: ${{ github.event_name == 'pull_request' && github.sha || format('refs/tags/{0}', inputs.tag) }}
           fetch-depth: 0
           persist-credentials: false
       - name: Validate the release mode, tag and engine versions
         id: release
         env:
-          RELEASE_TAG: ${{ github.event.release.tag_name || inputs.tag }}
+          RELEASE_TAG: ${{ inputs.tag }}
           EVENT: ${{ github.event_name }}
           GH_TOKEN: ${{ github.token }}
         run: |
@@ -92,35 +94,24 @@ jobs:
           } | tee -a "$GITHUB_OUTPUT"
 
   build:
-    name: C ABI (${{ matrix.target }})
+    permissions:
+      contents: read
+    name: C ABI (${{ matrix.host.target }})
     needs: source
     if: needs.source.outputs.mode == 'release' || needs.source.outputs.mode == 'pull-request'
-    runs-on: ${{ matrix.os }}
+    runs-on: ${{ matrix.host.os }}
     timeout-minutes: 150
     strategy:
       fail-fast: false
       matrix:
-        include:
-          - os: ubuntu-24.04
-            target: x86_64-unknown-linux-gnu
-            npm: linux-x64-gnu
-            arch: x86_64
-          - os: ubuntu-24.04-arm
-            target: aarch64-unknown-linux-gnu
-            npm: linux-arm64-gnu
-            arch: aarch64
-          - os: macos-26
-            target: aarch64-apple-darwin
-            npm: darwin-arm64
-            arch: arm64
-          - os: macos-26-intel
-            target: x86_64-apple-darwin
-            npm: darwin-x64
-            arch: x86_64
-          - os: windows-2025
-            target: x86_64-pc-windows-msvc
-            npm: win32-x64-msvc
-            arch: x86_64
+        host:
+          - {"os": "ubuntu-24.04", "target": "x86_64-unknown-linux-gnu", "npm": "linux-x64-gnu", "arch": "x86_64"}
+          - {"os": "ubuntu-24.04-arm", "target": "aarch64-unknown-linux-gnu", "npm": "linux-arm64-gnu", "arch": "aarch64"}
+          - {"os": "windows-2025", "target": "x86_64-pc-windows-msvc", "npm": "win32-x64-msvc", "arch": "x86_64"}
+        include: >-
+          ${{ fromJSON(github.event_name == 'workflow_dispatch' &&
+              '[{"host": {"os": "macos-26", "target": "aarch64-apple-darwin", "npm": "darwin-arm64", "arch": "arm64"}},
+                {"host": {"os": "macos-26-intel", "target": "x86_64-apple-darwin", "npm": "darwin-x64", "arch": "x86_64"}}]' || '[]') }}
     defaults:
       run:
         shell: bash
@@ -133,15 +124,10 @@ jobs:
         with:
           python-version: "3.12"
       - name: Check the runner architecture
-        run: test "$(uname -m)" = "${{ matrix.arch }}"
+        run: test "$(uname -m)" = "${{ matrix.host.arch }}"
       - name: Install Bazel
         if: runner.os != 'Windows'
-        uses: bazel-contrib/setup-bazel@f34d6a05eae3c24acab7fa54587492daeaeffdab # 0.19.2
-        with:
-          bazelisk-cache: true
-          disk-cache: ${{ github.workflow }}-${{ matrix.target }}
-          repository-cache: true
-          external-cache: true
+        uses: ./.github/actions/native-bazel
       - name: Restore native Windows Bazel toolchain and caches
         id: windows-bazel
         if: runner.os == 'Windows'
@@ -154,12 +140,12 @@ jobs:
           set -euo pipefail
           files() { bazel cquery --config=prebuilt --output=files "$1" 2>/dev/null; }
           if [[ '${{ runner.os }}' == Windows ]]; then
-            bazel build --config=prebuilt //bindings/ffi:hawdb_ffi
+            bazel build --config=prebuilt --build_event_json_file="$RUNNER_TEMP/native-release.bep.json" //bindings/ffi:hawdb_ffi
             shared="$(files //bindings/ffi:hawdb_ffi | grep -E '\.dll$')"
             import="$(files //bindings/ffi:hawdb_ffi | grep -E '\.dll\.lib$')"
             static=""
           else
-            bazel build --config=prebuilt //bindings/ffi:hawdb_ffi //bindings/ffi:hawdb_ffi_static
+            bazel build --config=prebuilt --build_event_json_file="$RUNNER_TEMP/native-release.bep.json" //bindings/ffi:hawdb_ffi //bindings/ffi:hawdb_ffi_static
             shared="$(files //bindings/ffi:hawdb_ffi | grep -E '\.(so|dylib)$')"
             static="$(files //bindings/ffi:hawdb_ffi_static | grep -E '\.a$')"
             import=""
@@ -170,6 +156,13 @@ jobs:
             echo "static=$static"
             echo "import=$import"
           } | tee -a "$GITHUB_OUTPUT"
+      - name: Retain native build/cache evidence
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: native-bazel-${{ matrix.host.target }}-${{ github.sha }}
+          path: ${{ runner.temp }}/native-release.bep.json
+          if-no-files-found: warn
       - name: Package the archive and manifest
         id: package
         env:
@@ -182,7 +175,7 @@ jobs:
         run: |
           set -euo pipefail
           archive="$(python scripts/package-ffi-release.py --version "$VERSION" \
-            --target '${{ matrix.target }}' --revision "$SHA" --runner '${{ matrix.os }}' \
+            --target '${{ matrix.host.target }}' --revision "$SHA" --runner '${{ matrix.host.os }}' \
             --shared "$SHARED" ${STATIC:+--static "$STATIC"} ${IMPORT:+--import-lib "$IMPORT"} \
             --source-date-epoch "$EPOCH" --out dist)"
           echo "archive=$archive" | tee -a "$GITHUB_OUTPUT"
@@ -198,7 +191,7 @@ jobs:
           import shutil, sys
           shutil.unpack_archive(sys.argv[1], sys.argv[2])
           PY
-          root="$RUNNER_TEMP/unpacked/hawdb-ffi-$VERSION-${{ matrix.target }}"
+          root="$RUNNER_TEMP/unpacked/hawdb-ffi-$VERSION-${{ matrix.host.target }}"
           python - "$root" "$VERSION" <<'PY'
           import hashlib, json, sys
           from pathlib import Path
@@ -270,7 +263,7 @@ jobs:
           bun test
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
-          name: ffi-${{ matrix.target }}
+          name: ffi-${{ matrix.host.target }}
           path: ${{ steps.package.outputs.archive }}
           if-no-files-found: error
       - name: Save updated Windows disk actions
@@ -280,9 +273,16 @@ jobs:
           path: D:/hawdb-bazel-disk
           key: ${{ steps.windows-bazel.outputs.disk-cache-key }}
 
+  compatibility:
+    needs: source
+    if: needs.source.outputs.mode == 'release' || needs.source.outputs.mode == 'pull-request'
+    uses: ./.github/workflows/backward-compatibility.yml
+    with:
+      candidate: ${{ needs.source.outputs.sha }}
+
   assets:
     name: Release assets and checksums
-    needs: [source, build]
+    needs: [source, build, compatibility]
     if: needs.source.outputs.mode == 'release' || needs.source.outputs.mode == 'pull-request'
     runs-on: ubuntu-24.04
     permissions:
@@ -297,15 +297,17 @@ jobs:
         working-directory: dist
         env:
           VERSION: ${{ needs.source.outputs.version }}
+          MODE: ${{ needs.source.outputs.mode }}
         run: |
           set -euo pipefail
           expected=(
-            "hawdb-ffi-$VERSION-aarch64-apple-darwin.tar.gz"
-            "hawdb-ffi-$VERSION-x86_64-apple-darwin.tar.gz"
             "hawdb-ffi-$VERSION-x86_64-unknown-linux-gnu.tar.gz"
             "hawdb-ffi-$VERSION-aarch64-unknown-linux-gnu.tar.gz"
             "hawdb-ffi-$VERSION-x86_64-pc-windows-msvc.zip"
           )
+          if [[ "$MODE" == release ]]; then
+            expected+=("hawdb-ffi-$VERSION-aarch64-apple-darwin.tar.gz" "hawdb-ffi-$VERSION-x86_64-apple-darwin.tar.gz")
+          fi
           test "$(find . -maxdepth 1 -type f -printf '%f\n' | sort)" = "$(printf '%s\n' "${expected[@]}" | sort)"
           sha256sum -- * > "$RUNNER_TEMP/SHA256SUMS"
           mv "$RUNNER_TEMP/SHA256SUMS" SHA256SUMS
@@ -369,7 +371,7 @@ jobs:
         with:
           ref: ${{ needs.source.outputs.sha }}
           persist-credentials: false
-      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           # No registry-url: a generated .npmrc token placeholder must not
           # shadow the OIDC exchange npm performs for trusted publishing.

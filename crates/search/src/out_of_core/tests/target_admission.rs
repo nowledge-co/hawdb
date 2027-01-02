@@ -82,6 +82,9 @@ impl Fixture {
                 admission: Some((admission, 32 << 20)),
                 source: None,
                 capture: None,
+                active_manifest: None,
+                segment_manifests: None,
+                cache_mode: mutation_run::TargetValidationCacheMode::Disabled,
             },
         )
     }
@@ -123,6 +126,9 @@ fn target_validation_uses_one_admission_for_probe_hydration_and_stored_terms() {
             admission: None,
             source: None,
             capture: None,
+            active_manifest: None,
+            segment_manifests: None,
+            cache_mode: mutation_run::TargetValidationCacheMode::Disabled,
         },
     )
     .unwrap_err();
@@ -222,14 +228,16 @@ fn target_hydration_cancellation_during_selected_physical_read_refunds_io_and_me
     observation::take_max_request();
     let _cancel = observation::cancel_after_bytes(1, task.cancellation().clone());
     let result = hydration::source::Source::capture_with_read_admission(
-        artifact,
-        segment,
-        segment.first_document_id.as_str(),
-        output,
-        (
-            fixture.reader.config.max_uncompressed_segment_bytes.get(),
-            fixture.reader.config.max_document_header_bytes.get(),
-        ),
+        hydration::source::CaptureTarget {
+            artifact,
+            segment,
+            id: segment.first_document_id.as_str(),
+            output,
+            limits: (
+                fixture.reader.config.max_uncompressed_segment_bytes.get(),
+                fixture.reader.config.max_document_header_bytes.get(),
+            ),
+        },
         &admission,
         32 << 20,
     );
@@ -315,14 +323,16 @@ fn admitted_cjk_target_reanalysis_borrows_execution_until_worker_join_and_refund
         .open(fixture.root.join("cjk-body.tmp"))
         .unwrap();
     let source = hydration::source::Source::capture_with_read_admission(
-        artifact,
-        segment,
-        segment.first_document_id.as_str(),
-        output,
-        (
-            fixture.reader.config.max_uncompressed_segment_bytes.get(),
-            fixture.reader.config.max_document_header_bytes.get(),
-        ),
+        hydration::source::CaptureTarget {
+            artifact,
+            segment,
+            id: segment.first_document_id.as_str(),
+            output,
+            limits: (
+                fixture.reader.config.max_uncompressed_segment_bytes.get(),
+                fixture.reader.config.max_document_header_bytes.get(),
+            ),
+        },
         &admission,
         32 << 20,
     )

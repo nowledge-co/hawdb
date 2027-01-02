@@ -46,6 +46,10 @@ pub(super) struct OpenContext<'a, 'execution> {
     /// target independently of its diagnostic pathname.
     pub(super) stationary: Option<StationaryRoot<'a>>,
     pub(super) expected_stationary_manifest: Option<ObjectReference>,
+    /// Internal startup-migration open running under an already-held
+    /// [`super::root_registry::ExclusiveMigrationGuard`]. Ordinary callers
+    /// always pass `false`.
+    pub(super) allow_under_exclusive_migration: bool,
 }
 
 // Deliberately no Deref or public serving/refresh conversion for admitted roots.
@@ -60,6 +64,14 @@ pub(super) struct OpenedRoot {
     _collections_memory: Option<ReaderMemory>,
 }
 impl OpenedRoot {
+    pub(super) fn admitted_descriptor_bytes(&self) -> u64 {
+        self.reader
+            .segments
+            .iter()
+            .map(|segment| segment.0.descriptor.admitted_bytes())
+            .sum()
+    }
+
     pub(super) fn write_vector_successor(
         &self,
         index: &SearchIndex,
@@ -104,7 +116,7 @@ impl OpenedRoot {
         }
         let task = permit.bind_task_context(task);
         let mut memory = crate::build_memory::BuildMemory::new(&task)?;
-        memory.host_admission = Some(Arc::clone(&permit));
+        memory.host_admission = Some(Arc::clone(&permit).into());
         let admission = ReadAdmission {
             memory: &memory,
             task: &task,
@@ -168,7 +180,7 @@ impl OpenedRoot {
                 requested: metadata_bytes,
                 used: 0,
                 budget,
-                budget_option: "RuntimePermit.request.memory_bytes",
+                budget_option: hawdb_core::ResourceBudgetOption::RuntimePermitRequestMemoryBytes,
                 message: "search query metadata exceeds working admission".into(),
                 retryable: false,
             }
@@ -234,7 +246,9 @@ impl OpenedRoot {
             super::query_memory::Execution {
                 base: super::SearchOutOfCoreExecutionContext {
                     access_control: None,
-                    compressed_vector_search_mode: super::CompressedVectorSearchMode::Disabled,
+                    compressed_vector_search_mode: self
+                        .reader
+                        .default_compressed_vector_search_mode(),
                     vector_execution_options: super::VectorSearchExecutionOptions::bounded(
                         std::num::NonZeroUsize::new(
                             self.reader
@@ -252,6 +266,8 @@ impl OpenedRoot {
                 immutable_freshness: self.stationary_immutable,
                 scratch: scratch.as_deref(),
                 output: Some(&output),
+                typed_predicates: None,
+                shared_eligibility: None,
             },
         )?;
         output.finish(result).map_err(Into::into)
@@ -292,6 +308,7 @@ pub(super) fn open(context: OpenContext<'_, '_>) -> Result<OpenedRoot> {
         publication,
         stationary,
         expected_stationary_manifest,
+        allow_under_exclusive_migration,
     } = context;
     if stationary.is_some() != expected_stationary_manifest.is_some()
         || stationary.is_some() && (admission.is_none() || publication.is_none())
@@ -404,6 +421,25 @@ pub(super) fn open(context: OpenContext<'_, '_>) -> Result<OpenedRoot> {
     // Pending capture is installed and the exact head inode is open. Decode,
     // validation and artifact hydration need not retain our publication lease.
     drop(owned_publication);
+    let directory = if admission.is_none() {
+        Some(hawdb_storage::file_io::SourceDirectory::capture(
+            &root,
+            &project_files.io_context(),
+        )?)
+    } else {
+        None
+    };
+    let root_identity = directory.as_ref().map(|directory| directory.identity());
+    let serving_access = if allow_under_exclusive_migration {
+        None
+    } else {
+        directory
+            .as_ref()
+            .map(super::root_registry::ServingReaderGuard::acquire)
+            .transpose()?
+            .map(Arc::new)
+    };
+    drop(directory);
     let bytes = match admission {
         Some(admission) => {
             let head = head.as_ref().expect("admitted capture opened its head");
@@ -439,6 +475,8 @@ pub(super) fn open(context: OpenContext<'_, '_>) -> Result<OpenedRoot> {
         admission.map(|admission| admission.task),
     )?;
     drop(bytes);
+    let fd_pool =
+        hawdb_storage::file_io::ReadOnlyFilePool::new(super::DEFAULT_ARTIFACT_FD_POOL_CAPACITY);
     let closure = load_artifact_closure_with_context(
         ClosureLoadContext {
             cleanup_source: None,
@@ -451,12 +489,14 @@ pub(super) fn open(context: OpenContext<'_, '_>) -> Result<OpenedRoot> {
             lexical_source_policy,
             previous: None,
             admission,
+            fd_pool: admission.is_none().then_some((&fd_pool, root_identity)),
             max_artifact_read_bytes,
         },
         manifest,
     )?;
     drop(capture);
     let content_cache_bytes = config.content_cache_bytes;
+    let posting_cache_limit = super::posting_cache_bytes(&config);
     Ok(OpenedRoot {
         stationary_immutable: stationary.is_some(),
         _native_custody: native_custody,
@@ -473,6 +513,15 @@ pub(super) fn open(context: OpenContext<'_, '_>) -> Result<OpenedRoot> {
             lexical_term_policy,
             runtime_capabilities: crate::compiled_runtime_capabilities(),
             content_cache: super::content_blocks::ContentCache::new(content_cache_bytes),
+            metadata_decoder_pool: super::metadata_blocks::MetadataDecoderPool::default(),
+            #[cfg(feature = "vector-search")]
+            diskann_scratch_pool: super::vector_serving::DiskAnnScratchPool::default(),
+            posting_cache: crate::lexical_projection::SharedPostingBlockCache::new(
+                posting_cache_limit,
+            ),
+            fd_pool,
+            root_identity,
+            _serving_access: serving_access,
         },
         _root_memory: root_memory,
         _manifest_memory: manifest_memory,

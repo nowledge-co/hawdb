@@ -13,6 +13,7 @@ import {
   openInMemory,
   version,
   formatVersion,
+  QueryResult,
   restore,
   importDump,
   verifyDump,
@@ -207,11 +208,23 @@ test("persistent reopen, backup/restore and logical dump use the same database",
   const { root } = fixture;
   let db = fixture.open("database");
   db.exec("CREATE (:Note {body: 'durable'})");
+  assert.equal(db.checkpoint(), undefined);
+  assert.throws(
+    () => db.transaction(() => db.checkpoint()),
+    { kind: "transaction_open" },
+  );
   db.close();
   db.close();
+  assert.throws(() => db.checkpoint(), { kind: "closed" });
   assert.throws(() => db.query("UNWIND [1] AS seed RETURN 1 AS n"), {
     kind: "closed",
   });
+  const ro = fixture.open("database", { readOnly: true });
+  assert.throws(() => ro.checkpoint(), { kind: "read_only" });
+  ro.close();
+  const mem = openInMemory();
+  assert.equal(mem.checkpoint(), undefined);
+  mem.close();
   db = fixture.open("database");
   assert.deepEqual(db.query("MATCH (n:Note) RETURN n.body AS body").rows, [
     ["durable"],
@@ -241,8 +254,11 @@ test("configured result budgets refuse atomically and preserve error kinds", (t)
   const fixture = workspace(t);
   const { root } = fixture;
   const db = fixture.open("bounded", {
+    deploymentProfile: "mobile_embedded",
+    namespaceDurabilityAnchor: root,
     maxReadResultRows: 1,
     maxReadResultPayloadBytes: 1024,
+    releaseMappedPagesAfterSearch: true,
   });
   assert.throws(
     () => db.query("UNWIND [1, 2] AS n RETURN n"),
@@ -256,6 +272,14 @@ test("configured result budgets refuse atomically and preserve error kinds", (t)
   });
   assert.throws(
     () => open(join(root, "bad"), { maxReadResultPayloadBytes: 0 }),
+    { kind: "invalid_argument" },
+  );
+  assert.throws(
+    () => open(join(root, "bad"), { deploymentProfile: "desktop" }),
+    { kind: "invalid_argument" },
+  );
+  assert.throws(
+    () => open(join(root, "bad"), { namespaceDurabilityAnchor: "" }),
     { kind: "invalid_argument" },
   );
 });
@@ -273,4 +297,89 @@ test("argument getters cannot dispatch through a handle they closed", () => {
     { kind: "closed" },
   );
   db.close();
+});
+
+test("direct N-API query preserves tagged, nested, min-i64 values and rejects cycles", (t) => {
+  const db = openInMemory();
+  t.after(() => db.close());
+  const payload = {
+    minId: -9223372036854775808n,
+    uuid: { $uuid: "00000000-0000-0000-0000-000000000017" },
+    date: { $date: "2026-10-30" },
+    vec: { $vector: [1.5, -0.25, 0.5] },
+    nested: { list: [1, "two", new Uint8Array([9, 8, 7]), null] },
+  };
+  const res = db.query(
+    "UNWIND [1] AS s RETURN $minId AS minId, $uuid AS uuid, $date AS date, $vec AS vec, $nested AS nested",
+    payload,
+  );
+  assert.deepEqual(res.dicts(), [payload]);
+  const cyclic = {};
+  cyclic.self = cyclic;
+  assert.throws(
+    () => db.query("UNWIND [1] AS s RETURN $c AS c", { c: cyclic }),
+    /cycle/,
+  );
+});
+
+test("__proto__ columns and nested map keys stay own data properties", (t) => {
+  const scalar = 42;
+  const objVal = { polluted: true };
+
+  // 1. Direct QueryResult.dicts() with __proto__ column (scalar & object).
+  for (const val of [scalar, objVal]) {
+    const [dict] = new QueryResult(["__proto__"], [[val]]).dicts();
+    assert.equal(Object.getPrototypeOf(dict), Object.prototype);
+    assert.equal(Object.hasOwn(dict, "__proto__"), true);
+    assert.deepEqual(
+      Object.getOwnPropertyDescriptor(dict, "__proto__").value,
+      val,
+    );
+    assert.equal("polluted" in dict, false);
+  }
+
+  // 2. Real query returning nested map with own __proto__ key and __proto__ column alias.
+  const db = openInMemory();
+  t.after(() => db.close());
+  for (const val of [scalar, objVal]) {
+    const nestedInput = Object.defineProperty({}, "__proto__", {
+      value: val,
+      writable: true,
+      enumerable: true,
+      configurable: true,
+    });
+    const res = db.query(
+      "UNWIND [1] AS s RETURN $nested AS nested, $raw AS __proto__",
+      { nested: nestedInput, raw: val },
+    );
+
+    // Check positional row value before dicts() is called.
+    const nestedPositional = res.rows[0][0];
+    assert.equal(Object.getPrototypeOf(nestedPositional), Object.prototype);
+    assert.equal(Object.hasOwn(nestedPositional, "__proto__"), true);
+    assert.deepEqual(
+      Object.getOwnPropertyDescriptor(nestedPositional, "__proto__").value,
+      val,
+    );
+    assert.equal("polluted" in nestedPositional, false);
+
+    // Check dicts() row and nested map.
+    const [dict] = res.dicts();
+    assert.equal(Object.getPrototypeOf(dict), Object.prototype);
+    assert.equal(Object.hasOwn(dict, "__proto__"), true);
+    assert.deepEqual(
+      Object.getOwnPropertyDescriptor(dict, "__proto__").value,
+      val,
+    );
+    assert.equal("polluted" in dict, false);
+
+    const nestedDict = dict.nested;
+    assert.equal(Object.getPrototypeOf(nestedDict), Object.prototype);
+    assert.equal(Object.hasOwn(nestedDict, "__proto__"), true);
+    assert.deepEqual(
+      Object.getOwnPropertyDescriptor(nestedDict, "__proto__").value,
+      val,
+    );
+    assert.equal("polluted" in nestedDict, false);
+  }
 });

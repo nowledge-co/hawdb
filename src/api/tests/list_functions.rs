@@ -499,3 +499,190 @@ fn work_inside_comprehension_bodies_is_charged() {
         .unwrap_err();
     assert!(error.to_string().contains("work limit"), "{error}");
 }
+
+#[test]
+fn issue_2151_slice4_list_quantifiers_and_explain_write_parity() {
+    let mut db = items();
+
+    // Item 5: any / all / none / single in standalone RETURN, MATCH RETURN,
+    // WHERE, NOT, 3VL NULL handling, and empty lists.
+    let standalone = single_row(
+        &mut db,
+        "RETURN any(x IN [1, 2, 3] WHERE x > 2) AS any_t, \
+         any(x IN [1, 2] WHERE x > 5) AS any_f, \
+         all(x IN [1, 2, 3] WHERE x > 0) AS all_t, \
+         all(x IN [1, 2, 3] WHERE x > 1) AS all_f, \
+         none(x IN [1, 2] WHERE x < 0) AS none_t, \
+         none(x IN [1, 2] WHERE x = 2) AS none_f, \
+         single(x IN [1, 2, 3] WHERE x = 2) AS single_t, \
+         single(x IN [1, 2, 2] WHERE x = 2) AS single_f, \
+         all(x IN [] WHERE x > 0) AS all_empty, \
+         any(x IN [] WHERE x > 0) AS any_empty, \
+         none(x IN [] WHERE x > 0) AS none_empty, \
+         single(x IN [] WHERE x > 0) AS single_empty, \
+         any(x IN [null, true] WHERE x) AS any_null_t, \
+         any(x IN [null, false] WHERE x) AS any_null_u, \
+         all(x IN [null, false] WHERE x) AS all_null_f, \
+         all(x IN [null, true] WHERE x) AS all_null_u",
+    );
+    assert_eq!(standalone["any_t"], Value::Bool(true));
+    assert_eq!(standalone["any_f"], Value::Bool(false));
+    assert_eq!(standalone["all_t"], Value::Bool(true));
+    assert_eq!(standalone["all_f"], Value::Bool(false));
+    assert_eq!(standalone["none_t"], Value::Bool(true));
+    assert_eq!(standalone["none_f"], Value::Bool(false));
+    assert_eq!(standalone["single_t"], Value::Bool(true));
+    assert_eq!(standalone["single_f"], Value::Bool(false));
+    assert_eq!(standalone["all_empty"], Value::Bool(true));
+    assert_eq!(standalone["any_empty"], Value::Bool(false));
+    assert_eq!(standalone["none_empty"], Value::Bool(true));
+    assert_eq!(standalone["single_empty"], Value::Bool(false));
+    assert_eq!(standalone["any_null_t"], Value::Bool(true));
+    assert_eq!(standalone["any_null_u"], Value::Null);
+    assert_eq!(standalone["all_null_f"], Value::Bool(false));
+    assert_eq!(standalone["all_null_u"], Value::Null);
+
+    let tag_params = BTreeMap::from([("tag".to_string(), Value::String("b".into()))]);
+    let matched_any = db
+        .query_with_params(
+            "MATCH (n:Item) WHERE any(t IN n.tags WHERE t = $tag) RETURN n.id AS id ORDER BY id",
+            &tag_params,
+        )
+        .unwrap();
+    assert_eq!(ids(&matched_any), vec![Value::Int(1)]);
+
+    let matched_none = db
+        .query_with_params(
+            "MATCH (n:Item) WHERE none(t IN n.tags WHERE t = $tag) RETURN n.id AS id ORDER BY id",
+            &tag_params,
+        )
+        .unwrap();
+    assert_eq!(ids(&matched_none), vec![Value::Int(3)]);
+
+    // Item 7: explain_query_with_params vs EXPLAIN statement vs execution
+    // parity across valid and invalid write queries.
+    let write_cases: Vec<(&str, BTreeMap<String, Value>, bool)> = vec![
+        (
+            "CREATE (n:Item {id: $id})",
+            BTreeMap::from([("id".into(), Value::Int(10))]),
+            true,
+        ),
+        (
+            "CREATE (n:Item {id: $id}) SET n.name = $name RETURN n.id AS id",
+            BTreeMap::from([
+                ("id".into(), Value::Int(11)),
+                ("name".into(), Value::String("new".into())),
+            ]),
+            true,
+        ),
+        (
+            "MATCH (n:Item {id: $id}) SET n.name = $name",
+            BTreeMap::from([
+                ("id".into(), Value::Int(1)),
+                ("name".into(), Value::String("updated".into())),
+            ]),
+            true,
+        ),
+        (
+            "MATCH (n:Item {id: $id}) SET n.name = $name RETURN n.name AS name",
+            BTreeMap::from([
+                ("id".into(), Value::Int(1)),
+                ("name".into(), Value::String("returned".into())),
+            ]),
+            true,
+        ),
+        (
+            "MERGE (n:Item {id: $id}) ON CREATE SET n.name = 'c' ON MATCH SET n.name = 'm'",
+            BTreeMap::from([("id".into(), Value::Int(12))]),
+            true,
+        ),
+        (
+            "MATCH (n:Item {id: $id}) DELETE n",
+            BTreeMap::from([("id".into(), Value::Int(12))]),
+            true,
+        ),
+        (
+            "UNWIND $ids AS id CREATE (:Item {id: id})",
+            BTreeMap::from([("ids".into(), ints(&[20, 21]))]),
+            false,
+        ),
+        (
+            "MATCH (n:Item {id: $id}) DETACH DELETE n",
+            BTreeMap::from([("id".into(), Value::Int(11))]),
+            true,
+        ),
+        (
+            "MATCH (n:Item {id: $a}), (m:Item {id: $b}) \
+             CREATE (n)-[r:NEXT]->(m) SET n.last = $b SET r.tag = 'v1' RETURN n.last AS last",
+            BTreeMap::from([("a".into(), Value::Int(1)), ("b".into(), Value::Int(2))]),
+            true,
+        ),
+        (
+            "MATCH (n:Item {id: $a}), (m:Item {id: $b}) \
+             CREATE (n)-[r:NEXT]->(m) SET n.last = $b SET r.after = n.last",
+            BTreeMap::from([("a".into(), Value::Int(1)), ("b".into(), Value::Int(2))]),
+            false,
+        ),
+        ("CREATE (n:Item {id: 'x'}) DELETE n", BTreeMap::new(), false),
+        (
+            "MATCH (n:Item {id: $id}) SET n.name = $missing",
+            BTreeMap::from([("id".into(), Value::Int(1))]),
+            false,
+        ),
+    ];
+    for (stmt, params, expect_ok) in write_cases {
+        let api_explain = db.explain_query_with_params(stmt, &params);
+        let sql_explain = db.query_with_params(&format!("EXPLAIN {stmt}"), &params);
+        assert_eq!(
+            api_explain.is_ok(),
+            expect_ok,
+            "explain_query_with_params mismatch for `{stmt}`: {:?}",
+            api_explain.err()
+        );
+        assert_eq!(
+            sql_explain.is_ok(),
+            expect_ok,
+            "EXPLAIN statement mismatch for `{stmt}`: {:?}",
+            sql_explain.err()
+        );
+        let exec = db.query_with_params(stmt, &params);
+        assert_eq!(
+            exec.is_ok(),
+            expect_ok,
+            "execution mismatch for `{stmt}`: {:?}",
+            exec.err()
+        );
+        if let (Ok(e), Ok(_)) = (&api_explain, &exec) {
+            assert!(
+                !e.statement_kind.is_empty(),
+                "missing statement_kind for `{stmt}`"
+            );
+        }
+        // EXPLAIN ANALYZE must reject every executable write statement.
+        if expect_ok {
+            let analyze_api = db.explain_analyze_query_with_params(stmt, &params);
+            let analyze_stmt = db.query_with_params(&format!("EXPLAIN ANALYZE {stmt}"), &params);
+            assert!(
+                analyze_api.is_err(),
+                "explain_analyze_query_with_params must refuse write `{stmt}`"
+            );
+            assert!(
+                analyze_stmt.is_err(),
+                "EXPLAIN ANALYZE statement must refuse write `{stmt}`"
+            );
+        }
+    }
+
+    // Session EXPLAIN ANALYZE must also refuse WAL-appending procedures such as
+    // `CALL project_graph(...)` via `requires_write_access` (matching
+    // `database_query.rs` and `query_runtime.rs`).
+    let mut session = db.session();
+    let err = session
+        .query("EXPLAIN ANALYZE CALL project_graph('pg', ['Item'], ['NEXT'])")
+        .unwrap_err()
+        .to_string();
+    assert!(
+        err.contains("EXPLAIN ANALYZE only supports read queries"),
+        "{err}"
+    );
+}

@@ -13,6 +13,7 @@
 // limitations under the License.
 
 use super::*;
+use std::sync::Arc;
 
 #[derive(Clone)]
 pub struct AggregateProjectionState {
@@ -34,7 +35,7 @@ impl AggregateProjectionState {
             } => Ok(Self {
                 name: alias.clone().unwrap_or_else(|| name.name.clone()),
                 expression: AggregateExpressionState::First {
-                    column: name.clone(),
+                    column: Arc::new(name.clone()),
                     value: None,
                 },
             }),
@@ -59,6 +60,29 @@ impl AggregateProjectionState {
     pub fn finish(self) -> Result<(String, Value)> {
         Ok((self.name, self.expression.finish()?))
     }
+
+    /// Clones only the accumulator state, leaving `name` empty (`0` bytes
+    /// allocated) so grouped hash tables share output names from the template
+    /// (#2341/#1615/#2163).
+    pub(crate) fn clone_state(&self) -> Self {
+        Self {
+            name: String::new(),
+            expression: self.expression.clone(),
+        }
+    }
+
+    pub(crate) fn name(&self) -> &str {
+        &self.name
+    }
+
+    pub(crate) fn with_name_from(mut self, template: &Self) -> Self {
+        self.name.clone_from(&template.name);
+        self
+    }
+
+    pub(crate) fn finish_value(self) -> Result<Value> {
+        self.expression.finish()
+    }
 }
 
 #[derive(Clone)]
@@ -68,18 +92,18 @@ pub(super) enum AggregateExpressionState {
     Having(Box<super::having::HavingState>),
     Constant(Value),
     First {
-        column: SqlColumnRef,
+        column: Arc<SqlColumnRef>,
         value: Option<RelationalValue>,
     },
     Count {
-        column: Option<SqlColumnRef>,
-        filter: Option<SqlPredicate>,
+        column: Option<Arc<SqlColumnRef>>,
+        filter: Option<Arc<SqlPredicate>>,
         count: usize,
         distinct: Option<BTreeSet<RelationalValue>>,
     },
     Numeric {
-        expression: SqlExpression,
-        filter: Option<SqlPredicate>,
+        expression: Arc<SqlExpression>,
+        filter: Option<Arc<SqlPredicate>>,
         aggregate: NumericAggregate,
         value: Option<RelationalValue>,
         distinct: Option<BTreeSet<RelationalValue>>,
@@ -161,7 +185,7 @@ impl AggregateExpressionState {
                 kind: ExprKind::Column(column),
                 ..
             } => Ok(Self::First {
-                column: column.clone(),
+                column: Arc::new(column.clone()),
                 value: None,
             }),
             Expr {
@@ -185,7 +209,7 @@ impl AggregateExpressionState {
                         SqlFunctionArgument::Expression(Expr {
                             kind: ExprKind::Column(column),
                             ..
-                        }) => Some(column.clone()),
+                        }) => Some(Arc::new(column.clone())),
                         _ => {
                             return Err(HawDBError::Semantic(
                                 "COUNT supports wildcard or a column argument".to_string(),
@@ -199,7 +223,7 @@ impl AggregateExpressionState {
                     }
                     Ok(Self::Count {
                         column,
-                        filter: filter.as_deref().cloned(),
+                        filter: filter.as_deref().cloned().map(Arc::new),
                         count: 0,
                         distinct: distinct.then(BTreeSet::new),
                     })
@@ -211,8 +235,8 @@ impl AggregateExpressionState {
                         ));
                     };
                     Ok(Self::Numeric {
-                        expression: bind_row_parameters(expression, parameters)?,
-                        filter: filter.as_deref().cloned(),
+                        expression: Arc::new(bind_row_parameters(expression, parameters)?),
+                        filter: filter.as_deref().cloned().map(Arc::new),
                         aggregate: match name.as_str() {
                             "sum" => NumericAggregate::Sum,
                             "min" => NumericAggregate::Min,
@@ -285,24 +309,20 @@ impl AggregateExpressionState {
                 count,
                 distinct,
             } => {
-                if !aggregate_filter_matches(filter.as_ref(), row, parameters)? {
-                    return Ok(AggregateMemoryDelta::default());
-                }
-                let value = column
-                    .as_ref()
-                    .map(|column| resolve_column(row, column).cloned())
-                    .transpose()?;
-                if value
-                    .as_ref()
-                    .is_some_and(|value| matches!(value, RelationalValue::Null))
-                {
+                if !aggregate_filter_matches(filter.as_deref(), row, parameters)? {
                     return Ok(AggregateMemoryDelta::default());
                 }
                 if let Some(distinct) = distinct {
-                    let value = value.expect("DISTINCT COUNT has a column");
-                    let value_bytes = relational_value_memory_bytes(&value)
-                        .saturating_add(std::mem::size_of::<usize>() * 4);
-                    if distinct.insert(value) {
+                    let column = column.as_deref().expect("DISTINCT COUNT has a column");
+                    let value = resolve_column(row, column)?;
+                    if matches!(value, RelationalValue::Null) {
+                        return Ok(AggregateMemoryDelta::default());
+                    }
+                    if !distinct.contains(value) {
+                        let owned = value.clone();
+                        let value_bytes = relational_value_memory_bytes(&owned)
+                            .saturating_add(std::mem::size_of::<usize>() * 4);
+                        distinct.insert(owned);
                         *count = count.saturating_add(1);
                         return Ok(AggregateMemoryDelta {
                             added_bytes: value_bytes,
@@ -310,6 +330,11 @@ impl AggregateExpressionState {
                         });
                     }
                 } else {
+                    if let Some(column) = column.as_deref()
+                        && matches!(resolve_column(row, column)?, RelationalValue::Null)
+                    {
+                        return Ok(AggregateMemoryDelta::default());
+                    }
                     *count = count.saturating_add(1);
                 }
                 Ok(AggregateMemoryDelta::default())
@@ -321,7 +346,7 @@ impl AggregateExpressionState {
                 value,
                 distinct,
             } => {
-                if !aggregate_filter_matches(filter.as_ref(), row, parameters)? {
+                if !aggregate_filter_matches(filter.as_deref(), row, parameters)? {
                     return Ok(AggregateMemoryDelta::default());
                 }
                 let candidate = evaluate_row_expression(expression, row)?;
@@ -330,9 +355,10 @@ impl AggregateExpressionState {
                 }
                 let mut delta = AggregateMemoryDelta::default();
                 if let Some(distinct) = distinct {
-                    if !distinct.insert(candidate.clone()) {
+                    if distinct.contains(&candidate) {
                         return Ok(delta);
                     }
+                    distinct.insert(candidate.clone());
                     delta.added_bytes = delta.added_bytes.saturating_add(
                         relational_value_memory_bytes(&candidate)
                             .saturating_add(std::mem::size_of::<usize>() * 4),
@@ -482,6 +508,7 @@ pub fn aggregate_group_base_memory_bytes(
     )
 }
 
+#[cfg_attr(not(target_arch = "wasm32"), stacksafe::stacksafe)]
 pub(super) fn aggregate_expression_base_memory_bytes(state: &AggregateExpressionState) -> usize {
     let state_bytes = std::mem::size_of::<AggregateExpressionState>();
     state_bytes.saturating_add(match state {
@@ -505,9 +532,9 @@ pub(super) fn aggregate_expression_base_memory_bytes(state: &AggregateExpression
             distinct,
             ..
         } => column
-            .as_ref()
+            .as_deref()
             .map_or(0, column_ref_memory_bytes)
-            .saturating_add(filter.as_ref().map_or(0, sql_predicate_memory_bytes))
+            .saturating_add(filter.as_deref().map_or(0, sql_predicate_memory_bytes))
             .saturating_add(
                 distinct
                     .as_ref()
@@ -520,7 +547,7 @@ pub(super) fn aggregate_expression_base_memory_bytes(state: &AggregateExpression
             distinct,
             ..
         } => sql_expression_memory_bytes(expression)
-            .saturating_add(filter.as_ref().map_or(0, sql_predicate_memory_bytes))
+            .saturating_add(filter.as_deref().map_or(0, sql_predicate_memory_bytes))
             .saturating_add(value.as_ref().map_or(0, relational_value_memory_bytes))
             .saturating_add(
                 distinct
@@ -534,11 +561,12 @@ pub(super) fn aggregate_expression_base_memory_bytes(state: &AggregateExpression
     })
 }
 
+#[cfg_attr(not(target_arch = "wasm32"), stacksafe::stacksafe)]
 pub(super) fn sql_expression_memory_bytes(expression: &SqlExpression) -> usize {
     let children = match &expression.kind {
         ExprKind::Column(column) => column_ref_memory_bytes(column),
         ExprKind::Value(value) => sql_value_memory_bytes(value),
-        ExprKind::CurrentTimestamp(_) => 0,
+        ExprKind::CurrentTimestamp(_) | ExprKind::Default => 0,
         ExprKind::Function {
             name,
             arguments,
@@ -560,7 +588,8 @@ pub(super) fn sql_expression_memory_bytes(expression: &SqlExpression) -> usize {
         ExprKind::And(left, right)
         | ExprKind::Or(left, right)
         | ExprKind::Compare { left, right, .. }
-        | ExprKind::Arithmetic { left, right, .. } => {
+        | ExprKind::Arithmetic { left, right, .. }
+        | ExprKind::JsonExtract { left, right, .. } => {
             sql_expression_memory_bytes(left).saturating_add(sql_expression_memory_bytes(right))
         }
         ExprKind::RowCompare { left, right, .. } => left.iter().chain(right).fold(
@@ -579,6 +608,15 @@ pub(super) fn sql_expression_memory_bytes(expression: &SqlExpression) -> usize {
         ExprKind::Like { left, pattern, .. } => {
             sql_expression_memory_bytes(left).saturating_add(sql_expression_memory_bytes(pattern))
         }
+        ExprKind::Window {
+            arguments, window, ..
+        } => arguments
+            .iter()
+            .chain(&window.partition_by)
+            .chain(window.order_by.iter().map(|item| &item.expression))
+            .fold(0usize, |total, expr| {
+                total.saturating_add(sql_expression_memory_bytes(expr))
+            }),
     };
     std::mem::size_of::<Expr>().saturating_add(children)
 }
@@ -616,4 +654,72 @@ fn bind_row_parameters(expression: &Expr, parameters: &[Value]) -> Result<Expr> 
         Ok(())
     })?;
     Ok(expression)
+}
+
+#[cfg(test)]
+mod shared_expr_tests {
+    use super::*;
+
+    #[test]
+    fn clone_state_shares_immutable_ast_arcs_and_leaves_name_empty() {
+        let hawdb_sql::SqlStatement::Select(select) = hawdb_sql::prepare_postgres_sql(
+            "SELECT COUNT(cust_id) FILTER (WHERE amount > 10) AS cnt, SUM(amount * qty) FILTER (WHERE qty > 1) AS total FROM orders",
+        )
+        .expect("parse aggregate SQL")
+        .statement
+        else {
+            panic!("expected SELECT");
+        };
+        let count_tpl =
+            AggregateProjectionState::new(&select.projection[0], &[]).expect("count template");
+        let sum_tpl =
+            AggregateProjectionState::new(&select.projection[1], &[]).expect("sum template");
+
+        let count_copy = count_tpl.clone_state();
+        let sum_copy = sum_tpl.clone_state();
+        assert!(count_copy.name().is_empty());
+        assert_eq!(count_copy.name.capacity(), 0);
+        assert_eq!(sum_copy.name.capacity(), 0);
+        assert_eq!(count_copy.clone().with_name_from(&count_tpl).name(), "cnt");
+        match (&count_tpl.expression, &count_copy.expression) {
+            (
+                AggregateExpressionState::Count {
+                    column: Some(c1),
+                    filter: Some(f1),
+                    ..
+                },
+                AggregateExpressionState::Count {
+                    column: Some(c2),
+                    filter: Some(f2),
+                    ..
+                },
+            ) => {
+                assert!(Arc::ptr_eq(c1, c2));
+                assert!(Arc::ptr_eq(f1, f2));
+            }
+            _ => panic!("expected Count state"),
+        }
+        match (&sum_tpl.expression, &sum_copy.expression) {
+            (
+                AggregateExpressionState::Numeric {
+                    expression: e1,
+                    filter: Some(f1),
+                    ..
+                },
+                AggregateExpressionState::Numeric {
+                    expression: e2,
+                    filter: Some(f2),
+                    ..
+                },
+            ) => {
+                assert!(Arc::ptr_eq(e1, e2));
+                assert!(Arc::ptr_eq(f1, f2));
+            }
+            _ => panic!("expected Numeric state"),
+        }
+        assert_eq!(
+            aggregate_group_base_memory_bytes(&[], &[count_tpl.clone(), sum_tpl.clone()]),
+            aggregate_group_base_memory_bytes(&[], &[count_tpl, sum_tpl])
+        );
+    }
 }

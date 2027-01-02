@@ -81,6 +81,36 @@ envelope writer needed. A sequential whole-segment reader then meets the index
 before the blocks it describes, so every existing streaming consumer keeps one
 forward pass over the range.
 
+### Two-block reference vector (layout 2)
+
+The [golden test](../crates/search/src/out_of_core/content_blocks/tests.rs)
+`blocks1_two_block_golden_vector` stores a 206-byte segment. Its descriptor
+CRC32C is `0x58b6a80c` over bytes 0–123 inclusive. The first four lines
+below are the 64-byte header. Each subsequent pair of lines is one 30-byte
+index entry, including both copies of the one-byte document ID.
+
+```text
+48 44 43 42 4c 4b 30 31 02 00 01 00 00 00 00 00
+02 00 00 00 02 00 00 00 3c 00 00 00 44 00 00 00
+00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00
+00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00
+1e 00 00 00 19 00 00 00 15 30 b6 9b 88 39 59 f6
+01 00 00 00 01 00 00 00 01 00 00 00 61 61
+34 00 00 00 2b 00 00 00 b5 86 84 05 21 99 05 d0
+01 00 00 00 01 00 00 00 01 00 00 00 62 62
+```
+
+| ID | Frame offset | Frame bytes | Record bytes | Frame CRC32C | Record CRC32C |
+| --- | ---: | ---: | ---: | --- | --- |
+| a | 124 | 30 | 25 | `0x9bb63015` | `0xf6593988` |
+| b | 154 | 52 | 43 | `0x058486b5` | `0xd0059921` |
+
+Record `a` has title `A`, content `one`, no embedding and no metadata.
+Record `b` has title `B`, content `two`, embedding `[1.0, -0.5]` and
+metadata `{"k":"v"}`. The reader verifies the stored frames. The writer
+test uses their fixed lengths and checksums to reproduce the header and
+index byte for byte, since zstd versions can encode the same record differently.
+
 ## Versioning and compatibility
 
 - A content segment entry in the selector records its payload framing:

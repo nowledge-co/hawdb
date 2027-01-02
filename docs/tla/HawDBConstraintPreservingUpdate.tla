@@ -1,12 +1,13 @@
 ---------------- MODULE HawDBConstraintPreservingUpdate ----------------
 EXTENDS Naturals, FiniteSets
-CONSTANTS Values, IgnoreUniqueColumns, IgnoreForeignColumns
-Columns == {"primary", "unique", "declared", "foreign", "body"}
+CONSTANTS Values, IgnoreUniqueColumns, IgnorePartialPredicateColumns, IgnoreForeignColumns
+Columns == {"primary", "unique", "declared", "partial_pred", "foreign", "body"}
 UniqueColumns == {"unique", "declared"}
 Protected == {"primary"}
              \union (IF IgnoreUniqueColumns THEN {} ELSE UniqueColumns)
+             \union (IF IgnorePartialPredicateColumns THEN {} ELSE {"partial_pred"})
              \union (IF IgnoreForeignColumns THEN {} ELSE {"foreign"})
-Projection(row) == <<row["primary"], row["unique"], row["declared"], row["foreign"]>>
+Projection(row) == <<row["primary"], row["unique"], row["declared"], row["partial_pred"], row["foreign"]>>
 VARIABLES before, replacement, assigned, checked
 vars == <<before, replacement, assigned, checked>>
 After == [c \in Columns |-> IF c \in assigned THEN replacement[c] ELSE before[c]]

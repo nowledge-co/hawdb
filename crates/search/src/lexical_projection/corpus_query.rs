@@ -53,17 +53,16 @@ impl AccountedCorpusStatistics {
             // Dictionary views borrow this one validated encoded block. Admit
             // its Vec before reading, while both frequency maps stay retained.
             // Resolve each term's posting-block range once for both passes.
-            let ranges = projection.posting_block_ranges(query_terms);
-            let block_bytes =
-                usize::try_from(projection.statistics_block_bytes(&ranges)).map_err(|_| {
-                    HawDBError::Execution("lexical statistics block exceeds address space".into())
-                })?;
+            let resolved = projection.resolve_posting_blocks(query_terms, Some(context))?;
+            let block_bytes = usize::try_from(resolved.statistics_block_bytes()).map_err(|_| {
+                HawDBError::Execution("lexical statistics block exceeds address space".into())
+            })?;
             let _block = PostingBlockCache::reclaim_on_refusal(cache, || {
                 context.memory.reserve(block_bytes)
             })?;
-            let local = projection.query_statistics_in_ranges_cached(
+            let local = projection.query_statistics_in_resolved(
                 query_terms,
-                &ranges,
+                &resolved,
                 max_term_bytes,
                 Some(context),
                 cache,

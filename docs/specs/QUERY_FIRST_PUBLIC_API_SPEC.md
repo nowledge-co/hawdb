@@ -293,23 +293,48 @@ Mem bounded snapshots and read reports capture the graph/resident pair after
 execution admission, release the publication mutex, and then call
 `retain_with_permit`. The publication funds the resident generation it holds
 (`SearchIndexPublishedSnapshot`): that generation is resident whether or not
-anyone reads it, and the host's memory sample already counts it, so pinning it
-reserves nothing beyond the read's own admission. Only a superseded generation
-is charged on top. A reader that pins a generation no publication holds any
-more makes a nonqueueing reservation of its retained capacity; a refused source
-is dropped before the caller can wait or retry. When the last publication of a
-generation drops while readers still hold it, their owner is charged the
-generation's capacity without admission (the memory stays allocated either
-way), and that charge is refunded when the last of those readers drops. This
-charge can exceed the current budget; new admissions then wait. It takes no
-process-memory reservation because the resident sample includes the bytes.
+anyone reads it, and under a dynamic host/cgroup-sampled budget the host's
+memory sample already counts it, so pinning it reserves nothing beyond the
+read's own admission. When a new resident search-projection generation is
+published, `EmbeddedStoreWriteGuard::drop` releases the publication lock and
+calls `RuntimeGovernor::refresh_from_host_if_enabled()` so host-detected
+governors (`detect*`, unpinned) narrow the over-admission window before the
+next periodic host sample without overwriting explicit snapshots passed to
+`RuntimeGovernor::new*` (#1855). Under a fixed
+budget (`RuntimeGovernorConfig::memory_budget_bytes = Some(...)`) or when
+resource probing is disabled/pinned (`resources_pinned == true`), the published
+resident index itself is not reflected in host samples or `admitted_memory_bytes`;
+only superseded generations held by live readers are charged. Hosts running
+large resident search projections should enable dynamic budgets (#1855).
+
+Only a superseded generation is charged on top. A reader that pins a generation
+no publication holds any more makes a nonqueueing reservation of its retained
+capacity; a refused source is dropped before the caller can wait or retry. When
+the last publication of a generation drops while readers still hold it, their
+owner is charged the generation's capacity without admission (the memory stays
+allocated either way), and that charge is refunded when the last of those
+readers drops. This charge can exceed the current budget; new admissions then
+wait. It takes no process-memory reservation because the resident sample
+includes the bytes. `RuntimeGovernorSnapshot` exposes
+`superseded_resident_bytes` (gauge), `superseded_resident_generations` (gauge),
+and `superseded_resident_charges` (monotonic counter), and each non-zero charge
+emits `RuntimeTelemetryEventKind::ResidentGenerationCharged` (#1855). These
+metrics and events cover only the unadmitted `charge_resident` path (a
+generation superseded while readers already hold it), not the separate admitted
+`reserve_retained_memory` path used when a reader pins an already-superseded
+generation through `retain_with_permit`.
+
 Readers of one generation share one owner per host governor; changing governors
-adds an owner and preserves existing leases. A lease drops its source before
-its memory token, and retains no execution slots. Generation reuse checks
-document pages, configuration, analyzer/index owners, local marker state and
-checkpoint freshness. Capture performs no filesystem reads. External edits to
-marker files are observed by the live diagnostic API or after reopening; a read
-generation and its query reports retain the locally captured freshness.
+adds an owner and preserves existing leases. When multiple runtimes/governors
+concurrently retain leases on the same superseded resident generation, each
+governor is charged the generation's full `retained_capacity_bytes()`
+independently (intentionally conservative per-governor accounting, #1855). A
+lease drops its source before its memory token, and retains no execution slots.
+Generation reuse checks document pages, configuration, analyzer/index owners,
+local marker state and checkpoint freshness. Capture performs no filesystem
+reads. External edits to marker files are observed by the live diagnostic API or
+after reopening; a read generation and its query reports retain the locally
+captured freshness.
 
 Read generations preserve an already captured RaBitQ index. In-memory generations
 also reserve a conservative bound for all lazy projection segments, ID maps and

@@ -475,3 +475,56 @@ fn stopping_a_parked_handoff_does_not_wait_for_the_runtime_read_guard() {
         Value::Int(1)
     );
 }
+
+#[test]
+fn commit_adopt_and_stop_run_on_512_kib_thread_stack() {
+    let fixture = Fixture::new();
+    let db = database(&fixture.0);
+    // Complete lazy branch admission/recovery before testing the commit,
+    // adopt, and stop call chains on a 512 KiB thread stack.
+    let _ = db.commit_epoch().unwrap();
+    let control = db.runtime.checkpoint_control_for_test();
+    let shared = db.runtime.shared_runtime_for_test();
+    let concurrent = db.into_concurrent();
+    std::thread::Builder::new()
+        .name("hawdb-small-stack-2114".into())
+        .stack_size(512 * 1024)
+        .spawn(move || {
+            // Commit before holding the read guard so the concurrent commit
+            // never waits on our own rwlock.
+            let mut tx = concurrent.begin_transaction(Default::default()).unwrap();
+            tx.query("CREATE (:SmallStack {id: 1})").unwrap();
+            let _ = tx.commit_with_result().unwrap();
+
+            // Hold a read guard so the owner parks in Handoff, then drop it and
+            // read so `adopt_for_read` -> `Control::adopt` runs on this 512 KiB
+            // stack thread.
+            let runtime = shared.read(&control).unwrap().unwrap();
+            wait(&control, |state| state.phase == Phase::Handoff);
+            drop(runtime);
+            let rows = concurrent
+                .query("MATCH (n:SmallStack) RETURN count(n) AS total")
+                .unwrap();
+            assert_eq!(rows.rows[0]["total"], Value::Int(1));
+
+            // Wait for handoff adoption to finish and run a second commit.
+            wait(&control, |state| {
+                state.report.completed_checkpoints >= 1
+                    && state.phase == Phase::Idle
+                    && !state.report.waiting_for_handoff
+            });
+            let mut tx2 = concurrent.begin_transaction(Default::default()).unwrap();
+            tx2.query("CREATE (:SmallStack {id: 2})").unwrap();
+            let _ = tx2.commit_with_result().unwrap();
+            let rows = concurrent
+                .query("MATCH (n:SmallStack) RETURN count(n) AS total")
+                .unwrap();
+            assert_eq!(rows.rows[0]["total"], Value::Int(2));
+
+            // Stop the automatic checkpoint owner (`Owner::stop`) on the same 512 KiB stack.
+            drop(concurrent);
+        })
+        .unwrap()
+        .join()
+        .unwrap();
+}

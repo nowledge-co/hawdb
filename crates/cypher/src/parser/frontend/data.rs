@@ -42,8 +42,8 @@ impl<'a> Transformer<'a> {
     }
     pub(super) fn data_node(&mut self, node: NodeId, depth: usize) -> Result<CreateNode> {
         let label = self
-            .text(self.tree.required(node, rule_id!("v_identifier")))
-            .to_owned();
+            .ident(self.tree.required(node, rule_id!("v_identifier")))
+            .into_owned();
         let properties = self
             .tree
             .child(node, rule_id!("v_properties"))
@@ -63,8 +63,8 @@ impl<'a> Transformer<'a> {
         let source = self.data_node(source_node, depth)?;
         if let Some(edge) = self.tree.child(node, rule_id!("d_edge")) {
             let rel_type = self
-                .text(self.tree.required(edge, rule_id!("v_identifier")))
-                .to_owned();
+                .ident(self.tree.required(edge, rule_id!("v_identifier")))
+                .into_owned();
             let properties = self
                 .tree
                 .child(edge, rule_id!("v_properties"))
@@ -90,7 +90,7 @@ impl<'a> Transformer<'a> {
         let variable = self
             .tree
             .child(source_node, rule_id!("d_variable"))
-            .map(|id| self.text(id).to_owned());
+            .map(|id| self.ident(id).into_owned());
         let mut on_create_sets = Vec::new();
         let mut on_match_sets = Vec::new();
         for sets in self.iter_named_children(node, rule_id!("d_on_sets")) {

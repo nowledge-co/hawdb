@@ -61,7 +61,7 @@ impl ConsumerReadSlot {
                 requested: CONSUMER_REOPEN_MEMORY_BOUND,
                 used: 0,
                 budget,
-                budget_option: "RuntimePermit.request.memory_bytes",
+                budget_option: hawdb_core::ResourceBudgetOption::RuntimePermitRequestMemoryBytes,
                 message: "Consumer reopen control exceeds working admission".into(),
                 retryable: false,
             }
@@ -74,7 +74,7 @@ impl ConsumerReadSlot {
         }
         let task = permit.bind_task_context(task);
         let mut memory = BuildMemory::new(&task)?;
-        memory.host_admission = Some(Arc::clone(&permit));
+        memory.host_admission = Some(Arc::clone(&permit).into());
         // This is the original operation's account, before any Storage decode
         // or native target open. Payloads close before this envelope is refunded.
         let _control_memory = memory
@@ -97,6 +97,8 @@ impl ConsumerReadSlot {
                 &task,
             )?
         };
+        // The largest length the authenticated metadata records.
+        let recorded_read_bytes;
         let manifest = {
             let reference = native.receipt().metadata_reference();
             let length = usize::try_from(reference.byte_length)
@@ -177,6 +179,10 @@ impl ConsumerReadSlot {
                 return Err(invalid("Consumer artifact index exceeds admission"));
             }
             artifacts.extend(metadata.artifacts());
+            recorded_read_bytes = artifacts
+                .iter()
+                .map(|artifact| artifact.reference.byte_length)
+                .fold(manifest.byte_length, u64::max);
             verify_generation_contents(
                 directory,
                 manifest,
@@ -200,7 +206,10 @@ impl ConsumerReadSlot {
                 permit: &permit,
                 expected_manifest: manifest,
                 config: crate::SearchOutOfCoreConfig::default(),
-                max_artifact_read_bytes: limits.artifact_read_bytes,
+                max_artifact_read_bytes: NonZeroU64::new(recorded_read_bytes)
+                    .map_or(limits.artifact_read_bytes, |recorded| {
+                        recorded.min(limits.artifact_read_bytes)
+                    }),
             },
         )?;
         if view.source_epoch() != Some(native.receipt().source_epoch()) {

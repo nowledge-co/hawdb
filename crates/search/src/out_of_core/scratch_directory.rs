@@ -4,18 +4,19 @@
 //! Private scratch namespace; labels never select an I/O target.
 
 use crate::build_memory::read::ReadAdmission;
-use crate::build_memory::{checked_add, path::OwnedPath, BuildMemory, ACCOUNT_METADATA_BYTES};
+use crate::build_memory::{
+    checked_add, path::OwnedPath, BuildMemory, HostMemoryReservation, ACCOUNT_METADATA_BYTES,
+};
 use crate::{HawDBError, Result};
 use hawdb_core::{RuntimeIoWavePermit, RuntimeTaskContext};
 use hawdb_executor::QueryMemoryLease;
-use hawdb_qos::RuntimeRetainedMemory;
 use hawdb_storage::file_io::{File, SourceDirectory};
 use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::Path;
 
 pub(super) struct Funding {
     query: QueryMemoryLease,
-    host: Option<RuntimeRetainedMemory>,
+    host: Option<HostMemoryReservation>,
 }
 impl Funding {
     pub(super) fn new(
@@ -27,7 +28,7 @@ impl Funding {
     ) -> Result<Self> {
         if let Some(admission) = admission {
             admission.validate_mode()?;
-        } else if task.has_resource_controllers() || memory.host_admission.is_some() {
+        } else if task.has_resource_controllers() || memory.is_host_governed() {
             return Err(HawDBError::Execution(
                 "captured scratch requires originating admission".into(),
             ));
@@ -40,8 +41,7 @@ impl Funding {
         let host = admission
             .and_then(ReadAdmission::runtime_permit)
             .map(|permit| {
-                permit
-                    .reserve_retained_memory(host_bytes as u64)
+                HostMemoryReservation::reserve(permit, host_bytes as u64)
                     .map_err(HawDBError::from_execution_error)
             })
             .transpose()?;

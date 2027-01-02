@@ -1,0 +1,13 @@
+LABEL=head_pr2342
+workload|rows|hash|query_peak_bytes|accounts|blocking_peak_bytes|spilled_bytes|spill_runs|median_us|p95_us|iters
+W1_wide_topn_2k_8kib_single_node|10|918744974990f183|371766|11|84760|0|0|920.8|949.4|15
+W1b_wide_edge_topn_late_mat|10|d3b640c2b7c72ecf|16833520|23|9450|0|0|276.0|350.6|15
+W2_varlen_1_3_wide_edges|267|5ff0c7af1960162c|17335663|22|69954|0|0|213.2|299.1|15
+W3_hash_join_wide_400|1080|0f60c2663e428565|17189039|31|262000|325440|16|6415.6|6947.7|15
+W4_spill_distinct_sort_64kib|200|eecd0400e074bc59|136940|17|65505|3843840|54|11421.8|13179.6|10
+W5_count_sum_distinct_64kib|8|7d210ec2ab84767d|119314|19|65479|729342|10|3911.2|4127.4|10
+W6a_ordered_index_distinct|200|e1406295803651a9|176696|15|58454|0|0|787.6|1022.1|15
+W6b_ordered_index_aggregate|200|028b3f003c79aef5|176696|18|57728|0|0|858.4|955.0|15
+W6c_ordered_index_distinct_direct|200|5a9770277131a3bb|176696|9|58454|0|0|765.2|895.0|15
+W6d_ordered_index_agg_direct|200|1a12f7f19795a3a1|176696|12|57728|0|0|804.4|855.7|15
+W7_small_input_10rows|3|94b86020c02f0c4b|3866|13|1375|0|0|12.2|17.8|200

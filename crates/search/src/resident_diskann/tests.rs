@@ -164,9 +164,25 @@ fn oversized_default_resident_graph_falls_back_and_checkpoints_complete_source()
         .is_err());
     index.checkpoint().unwrap();
     drop(index);
+    // The over-cap source is no longer skipped at checkpoint: the persisted
+    // graph artifact is built under the task memory reservation, so the
+    // reopened index navigates it with no fallback code.
+    let assert_persisted_graph = |result: SearchResultSet| {
+        let report = &result.retrievers[0];
+        assert!(
+            report.backend.contains("diskann"),
+            "unexpected backend {}",
+            report.backend
+        );
+        assert!(report.fallback_reason_codes.is_empty());
+        assert_eq!(result.hits.len(), 8);
+        assert!(result.hits.iter().all(|hit| {
+            hit.id.parse::<usize>().unwrap().is_multiple_of(2) && hit.vector_score == 1.0
+        }));
+    };
     let mut index = SearchIndex::open(&root).unwrap();
     assert_eq!(index.document_count(), 1024);
-    assert_fallback(
+    assert_persisted_graph(
         index
             .try_search_with_options("", Some(&vector), SearchMode::Vector, options())
             .unwrap(),
@@ -184,7 +200,7 @@ fn oversized_default_resident_graph_falls_back_and_checkpoints_complete_source()
         .hits
         .iter()
         .all(|hit| hit.id != "0000" && hit.id != "0002"));
-    assert_fallback(actual);
+    assert_persisted_graph(actual);
     drop(index);
     std::fs::remove_dir_all(root).unwrap();
 }
@@ -1194,4 +1210,993 @@ fn resident_graph_navigation_beam_is_per_query() {
             .with_candidate_window(std::num::NonZeroUsize::new(16).unwrap()),
     );
     assert_eq!(narrow.hits, sixty_four.hits);
+}
+
+#[test]
+fn resident_diskann_fast_paths_preserve_exact_parity_across_unfiltered_filtered_and_dirty_overlay()
+{
+    let mut index = SearchIndex::in_memory();
+    for id in 0..256 {
+        let angle = id as f32 * 0.13;
+        let mut doc = document(id, Some(vec![angle.cos(), angle.sin(), 0.25, 0.5]));
+        doc.metadata
+            .insert("bucket".into(), format!("b{}", id % 16));
+        index.upsert(doc).unwrap();
+    }
+    let query = [0.7_f32, 0.5, 0.25, 0.5];
+    let check_parity = |index: &SearchIndex, filter: Option<(&str, &str)>| {
+        let mut opts = SearchQueryOptions {
+            limit: 10,
+            rank_window: Some(256),
+            metadata_filters: BTreeMap::new(),
+            ..options()
+        };
+        if let Some((k, v)) = filter {
+            opts.metadata_filters.insert(k.into(), v.into());
+        }
+        let diskann = index
+            .try_search_with_options_context(
+                "",
+                Some(&query),
+                SearchMode::Vector,
+                opts.clone(),
+                VectorSearchExecutionOptions::bounded(
+                    std::num::NonZeroUsize::MIN,
+                    CACHE_BYTES,
+                    None,
+                ),
+            )
+            .unwrap();
+        let exact = index
+            .try_search_with_options_context(
+                "",
+                Some(&query),
+                SearchMode::Vector,
+                opts,
+                VectorSearchExecutionOptions::default().with_exact_search(),
+            )
+            .unwrap();
+        assert_eq!(
+            diskann.retrievers[0].backend,
+            "hawdb_diskann_candidate_projection"
+        );
+        assert_eq!(exact.retrievers[0].backend, "scalar_vector_scan");
+        let actual_scores: Vec<_> = diskann
+            .hits
+            .iter()
+            .map(|h| (&h.id, h.vector_score.to_bits()))
+            .collect();
+        let expected_scores: Vec<_> = exact
+            .hits
+            .iter()
+            .map(|h| (&h.id, h.vector_score.to_bits()))
+            .collect();
+        assert_eq!(actual_scores, expected_scores);
+    };
+
+    // 1. Clean unfiltered fast path (passes candidates=None, zero overlay).
+    check_parity(&index, None);
+    // 2. Sparse metadata filter (1/16 selectivity -> galloping sorted merge).
+    check_parity(&index, Some(("bucket", "b3")));
+    // 3. Dense metadata filter (1/2 selectivity -> linear two-pointer merge).
+    check_parity(&index, Some(("group", "even")));
+
+    // 4. Dirty overlay: update an existing doc, insert a new doc, remove a doc.
+    let mut updated = document(7, Some(vec![0.71, 0.49, 0.25, 0.5]));
+    updated.metadata.insert("bucket".into(), "b3".into());
+    index.upsert(updated).unwrap();
+    let mut inserted = document(999, Some(vec![0.7, 0.5, 0.25, 0.5]));
+    inserted.metadata.insert("bucket".into(), "b3".into());
+    index.upsert(inserted).unwrap();
+    index.delete("0000");
+
+    check_parity(&index, None);
+    check_parity(&index, Some(("bucket", "b3")));
+    check_parity(&index, Some(("group", "even")));
+}
+
+/// 20,000 x 1024-d vectors exceed the former 64 MiB resident cap (about
+/// 15,000 vectors at this dimension). The checkpoint must still publish a graph
+/// built over a mapped spill, the reopened index must navigate it with no
+/// fallback code, and its top-10 must keep recall against brute force.
+/// Single-threaded DiskANN construction takes minutes here, so this runs on
+/// demand: `cargo test -p hawdb-search --features vector-search --release --lib
+/// twenty_thousand_vectors -- --ignored`.
+#[test]
+#[ignore = "minutes: single-threaded 20,000 x 1024-d DiskANN construction"]
+fn twenty_thousand_vectors_checkpoint_builds_a_graph_and_keeps_recall() {
+    const COUNT: usize = 20_000;
+    const DIMENSION: usize = 1024;
+    const QUERIES: usize = 40;
+    let mut random = 0x9e37_79b9_7f4a_7c15u64;
+    let mut next = move || {
+        random ^= random << 13;
+        random ^= random >> 7;
+        random ^= random << 17;
+        ((random >> 40) as f32 / (1u64 << 24) as f32) - 0.5
+    };
+    let vectors: Vec<Vec<f32>> = (0..COUNT)
+        .map(|_| (0..DIMENSION).map(|_| next()).collect())
+        .collect();
+    let root = std::env::temp_dir().join(format!(
+        "hawdb-resident-graph-20k-{}",
+        hawdb_core::generate_uuidv7().unwrap()
+    ));
+    let mut index = SearchIndex::open(&root).unwrap();
+    for (id, vector) in vectors.iter().enumerate() {
+        index.upsert(document(id, Some(vector.clone()))).unwrap();
+    }
+    index.checkpoint().unwrap();
+    drop(index);
+    let index = SearchIndex::open(&root).unwrap();
+    let all_documents = SearchQueryOptions {
+        limit: 10,
+        metadata_filters: BTreeMap::new(),
+        ..options()
+    };
+    let mut hits = 0usize;
+    for query in vectors.iter().take(QUERIES) {
+        let result = index
+            .try_search_with_options("", Some(query), SearchMode::Vector, all_documents.clone())
+            .unwrap();
+        let report = &result.retrievers[0];
+        assert!(report.backend.contains("diskann"), "{}", report.backend);
+        assert!(report.fallback_reason_codes.is_empty());
+        let mut exact: Vec<(f64, usize)> = vectors
+            .iter()
+            .enumerate()
+            .map(|(id, vector)| {
+                let dot: f32 = vector.iter().zip(query).map(|(a, b)| a * b).sum();
+                let norm: f32 = vector.iter().map(|a| a * a).sum::<f32>().sqrt();
+                (f64::from(dot / norm), id)
+            })
+            .collect();
+        exact.sort_by(|left, right| right.0.total_cmp(&left.0));
+        let truth: std::collections::BTreeSet<String> = exact
+            .iter()
+            .take(10)
+            .map(|(_, id)| format!("{id:04}"))
+            .collect();
+        hits += result
+            .hits
+            .iter()
+            .filter(|hit| truth.contains(&hit.id))
+            .count();
+    }
+    let recall = hits as f64 / (QUERIES * 10) as f64;
+    assert!(recall >= 0.9, "recall@10 {recall}");
+    drop(index);
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn spill_creation_never_removes_an_entry_it_did_not_create() {
+    let root = std::env::temp_dir().join(format!(
+        "hawdb-spill-owner-{}",
+        hawdb_core::generate_uuidv7().unwrap()
+    ));
+    std::fs::create_dir_all(&root).unwrap();
+    let lease = crate::out_of_core::SearchProjectionPublishLease::acquire(&root).unwrap();
+    let sentinel = root.join("search_rabitq.9.hawdb.source");
+    std::fs::write(&sentinel, b"not ours").unwrap();
+    let error = artifact::with_spill::<()>(&lease, "search_rabitq.9.hawdb.source", |_| {
+        panic!("the body must not run when the exclusive create fails")
+    })
+    .unwrap_err();
+    assert!(!error.to_string().is_empty());
+    assert_eq!(std::fs::read(&sentinel).unwrap(), b"not ours");
+    std::fs::remove_file(&sentinel).unwrap();
+
+    // After a successful create the file is removed on success, on failure
+    // (for example cancellation) and is gone for the next attempt.
+    for fail in [false, true] {
+        let outcome = artifact::with_spill(&lease, "search_rabitq.9.hawdb.source", |file| {
+            use std::io::Write;
+            file.write_all(b"spill")?;
+            if fail {
+                Err(HawDBError::Execution("cancelled".into()))
+            } else {
+                Ok(())
+            }
+        });
+        assert_eq!(outcome.is_err(), fail);
+        assert!(!sentinel.exists(), "spill must be removed (fail = {fail})");
+    }
+    drop(lease);
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[cfg(unix)]
+#[test]
+fn spill_replaced_during_the_checkpoint_is_preserved_and_refuses_publication() {
+    let root = std::env::temp_dir().join(format!(
+        "hawdb-spill-replaced-{}",
+        hawdb_core::generate_uuidv7().unwrap()
+    ));
+    std::fs::create_dir_all(&root).unwrap();
+    let lease = crate::out_of_core::SearchProjectionPublishLease::acquire(&root).unwrap();
+    let name = "search_rabitq.9.hawdb.source";
+    let path = root.join(name);
+    let result = artifact::with_spill(&lease, name, |file| {
+        use std::io::Write;
+        file.write_all(b"ours")?;
+        // A same-named replacement appears between the write and the cleanup.
+        std::fs::remove_file(&path)?;
+        std::fs::write(&path, b"replacement")?;
+        Ok(())
+    });
+    let error = result.expect_err("a replaced spill must refuse publication");
+    assert!(
+        matches!(error, HawDBError::SearchProjectionIntegrity { .. }),
+        "damage to scratch space is a projection error, not a store failure: {error:?}"
+    );
+    assert_eq!(std::fs::read(&path).unwrap(), b"replacement");
+    drop(lease);
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[cfg(unix)]
+#[test]
+fn spill_removed_during_the_checkpoint_refuses_publication() {
+    let root = std::env::temp_dir().join(format!(
+        "hawdb-spill-removed-{}",
+        hawdb_core::generate_uuidv7().unwrap()
+    ));
+    std::fs::create_dir_all(&root).unwrap();
+    let lease = crate::out_of_core::SearchProjectionPublishLease::acquire(&root).unwrap();
+    let name = "search_rabitq.9.hawdb.source";
+    let path = root.join(name);
+
+    // Unlinked without replacement during the body -> SearchProjectionIntegrity.
+    let result = artifact::with_spill(&lease, name, |file| {
+        use std::io::Write;
+        file.write_all(b"ours")?;
+        std::fs::remove_file(&path)?;
+        Ok(())
+    });
+    let error = result.expect_err("a missing spill must refuse publication");
+    match error {
+        HawDBError::SearchProjectionIntegrity { artifact, .. } => {
+            let artifact = artifact.expect("missing spill must identify the artifact");
+            assert_eq!(artifact.kind, "resident_diskann_source_spill");
+            assert_eq!(artifact.path, name);
+        }
+        other => panic!("missing scratch spill must not poison the store: {other:?}"),
+    }
+
+    // Unlinked in the window between identity validation and remove_child -> SearchProjectionIntegrity.
+    let unlink_path = path.clone();
+    artifact::tests::set_before_unlink(move |_| {
+        std::fs::remove_file(&unlink_path).unwrap();
+    });
+    let result = artifact::with_spill(&lease, name, |file| {
+        use std::io::Write;
+        file.write_all(b"ours")?;
+        Ok(())
+    });
+    let error = result.expect_err("a spill unlinked before remove_child must refuse publication");
+    match error {
+        HawDBError::SearchProjectionIntegrity { artifact, .. } => {
+            let artifact = artifact.expect("missing spill must identify the artifact");
+            assert_eq!(artifact.kind, "resident_diskann_source_spill");
+            assert_eq!(artifact.path, name);
+        }
+        other => panic!("missing scratch spill must not poison the store: {other:?}"),
+    }
+
+    // Prior body error still takes precedence over a missing spill.
+    let result = artifact::with_spill::<()>(&lease, name, |file| {
+        use std::io::Write;
+        file.write_all(b"ours")?;
+        std::fs::remove_file(&path)?;
+        Err(HawDBError::Execution("cancelled".into()))
+    });
+    assert!(
+        matches!(result, Err(HawDBError::Execution(ref message)) if message == "cancelled"),
+        "prior body error must take precedence: {result:?}"
+    );
+
+    // Non-NotFound I/O failures (for example a self-loop symlink) stay Storage.
+    let result = artifact::with_spill(&lease, name, |file| {
+        use std::io::Write;
+        file.write_all(b"ours")?;
+        std::fs::remove_file(&path)?;
+        std::os::unix::fs::symlink(name, &path)?;
+        Ok(())
+    });
+    assert!(
+        matches!(result, Err(HawDBError::Storage(_))),
+        "unrelated I/O failures must stay Storage: {result:?}"
+    );
+    std::fs::remove_file(&path).unwrap();
+
+    drop(lease);
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn legacy_graphless_store_is_detected_and_repaired_by_a_governed_checkpoint() {
+    let root = std::env::temp_dir().join(format!(
+        "hawdb-graphless-repair-{}",
+        hawdb_core::generate_uuidv7().unwrap()
+    ));
+    let mut index = SearchIndex::open(&root).unwrap();
+    for id in 0..40 {
+        index
+            .upsert(document(id, Some(vec![1.0, id as f32])))
+            .unwrap();
+    }
+    // The legacy state: a RaBitQ-only artifact without an explicit RaBitQ choice.
+    index.set_rabitq_projection_build_options(Default::default());
+    index.checkpoint().unwrap();
+    drop(index);
+    let mut index = SearchIndex::open(&root).unwrap();
+    index.rabitq_checkpoint = None;
+    assert!(index.vector_graph_repair_needed().unwrap());
+    // A cancelled governed repair publishes nothing and the need persists.
+    let cancellation = hawdb_core::RuntimeCancellationToken::new();
+    cancellation.cancel();
+    let cancelled = hawdb_core::RuntimeTaskContext::without_deadline(cancellation);
+    assert!(index.repair_vector_graph_with_context(&cancelled).is_err());
+    assert!(index.vector_graph_repair_needed().unwrap());
+    let task = hawdb_core::RuntimeTaskContext::default();
+    assert!(index
+        .repair_vector_graph_with_context(&task)
+        .unwrap()
+        .is_some());
+    assert!(!index.vector_graph_repair_needed().unwrap());
+    assert!(index
+        .repair_vector_graph_with_context(&task)
+        .unwrap()
+        .is_none());
+    drop(index);
+    let index = SearchIndex::open(&root).unwrap();
+    assert!(!index.vector_graph_repair_needed().unwrap());
+    // After repair the reopened index navigates a persisted graph.
+    let result = index
+        .try_search_with_options("", Some(&[1.0, 0.0]), SearchMode::Vector, options())
+        .unwrap();
+    assert!(result.retrievers[0].backend.contains("diskann"));
+    assert!(result.retrievers[0].fallback_reason_codes.is_empty());
+    drop(index);
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn a_spill_left_by_a_killed_checkpoint_is_swept_and_the_graph_is_correct() {
+    let root = std::env::temp_dir().join(format!(
+        "hawdb-spill-crash-{}",
+        hawdb_core::generate_uuidv7().unwrap()
+    ));
+    let mut index = SearchIndex::open(&root).unwrap();
+    let dimension = 16_384;
+    let mut vector = vec![0.0; dimension];
+    vector[0] = 1.0;
+    for id in 0..1024 {
+        index.upsert(document(id, Some(vector.clone()))).unwrap();
+    }
+    // The state a SIGKILL during graph construction leaves: a partial spill
+    // under the name the next checkpoint would use, and one under an older
+    // generation. Neither may survive, and neither may break the next build.
+    std::fs::write(root.join("search_rabitq.1.hawdb.source"), b"partial spill").unwrap();
+    std::fs::write(root.join("search_rabitq.7.hawdb.source"), b"older partial").unwrap();
+    let bystander = root.join("search_rabitq.1.hawdb.source.keep");
+    std::fs::write(&bystander, b"not a spill").unwrap();
+    index.checkpoint().unwrap();
+    for name in [
+        "search_rabitq.1.hawdb.source",
+        "search_rabitq.7.hawdb.source",
+    ] {
+        assert!(!root.join(name).exists(), "{name} must be swept");
+    }
+    assert!(bystander.exists(), "only exact spill names are swept");
+    drop(index);
+    let index = SearchIndex::open(&root).unwrap();
+    let result = index
+        .try_search_with_options("", Some(&vector), SearchMode::Vector, options())
+        .unwrap();
+    assert!(result.retrievers[0].backend.contains("diskann"));
+    assert_eq!(result.hits.len(), 8);
+    drop(index);
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+/// The out-of-core writer spills DiskANN source vectors to
+/// `search_diskann_source.N.hawdb` inside its private
+/// `.search-generation.<pid>.<seq>[.<scope>].stage/`; a killed writer leaves
+/// that directory. The next open sweeps same-namespace dead stages immediately,
+/// while preserving live stages and recently touched cross-namespace/unscoped
+/// stages, and the projection keeps serving from its published generation.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_diskann_source_spill_of_a_killed_out_of_core_writer_is_swept_at_open() {
+    let root = std::env::temp_dir().join(format!(
+        "hawdb-oc-spill-crash-{}",
+        hawdb_core::generate_uuidv7().unwrap()
+    ));
+    let mut index = SearchIndex::open(&root).unwrap();
+    for id in 0..40 {
+        index
+            .upsert(document(id, Some(vec![1.0, id as f32])))
+            .unwrap();
+    }
+    index.checkpoint().unwrap();
+    drop(index);
+    // A real writer process, killed: its pid is dead once it is reaped.
+    let mut child = std::process::Command::new("sleep")
+        .arg("60")
+        .spawn()
+        .unwrap();
+    let dead = child.id();
+    child.kill().unwrap();
+    child.wait().unwrap();
+    let stage = root.join(crate::out_of_core::generation_stage_dir_name(dead, 1));
+    std::fs::create_dir_all(&stage).unwrap();
+    std::fs::write(
+        stage.join("search_diskann_source.9.hawdb"),
+        b"partial spill",
+    )
+    .unwrap();
+    // A recently touched stage from another PID namespace (or an unscoped
+    // stage whose pid is absent locally) must not be swept before the grace
+    // window expires.
+    let recent_foreign = root.join(format!(".search-generation.{dead}.2.stage"));
+    std::fs::create_dir_all(&recent_foreign).unwrap();
+    std::fs::write(
+        recent_foreign.join("search_diskann_source.9.hawdb"),
+        b"active in another namespace",
+    )
+    .unwrap();
+    // A live process's stage (this test process) is never touched.
+    let live = root.join(crate::out_of_core::generation_stage_dir_name(
+        std::process::id(),
+        1,
+    ));
+    std::fs::create_dir_all(&live).unwrap();
+    std::fs::write(live.join("search_diskann_source.9.hawdb"), b"in use").unwrap();
+
+    let index = SearchIndex::open(&root).unwrap();
+    assert!(!stage.exists(), "the dead writer's stage must be swept");
+    assert!(
+        recent_foreign
+            .join("search_diskann_source.9.hawdb")
+            .exists(),
+        "recent cross-namespace/unscoped stage must be preserved"
+    );
+    assert!(live.join("search_diskann_source.9.hawdb").exists());
+    let result = index
+        .try_search_with_options("", Some(&[1.0, 3.0]), SearchMode::Vector, options())
+        .unwrap();
+    assert!(!result.hits.is_empty());
+    drop(index);
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn a_truncated_vector_artifact_counts_as_graphless_not_as_an_error() {
+    let root = std::env::temp_dir().join(format!(
+        "hawdb-truncated-artifact-{}",
+        hawdb_core::generate_uuidv7().unwrap()
+    ));
+    let mut index = SearchIndex::open(&root).unwrap();
+    index.upsert(document(0, Some(vec![1.0, 0.0]))).unwrap();
+    index.checkpoint().unwrap();
+    assert!(!index.vector_graph_repair_needed().unwrap());
+    let (_, artifact) = crate::latest_rabitq_artifact(&root).unwrap().unwrap();
+    std::fs::write(artifact, b"HD").unwrap();
+    assert!(index.vector_graph_repair_needed().unwrap());
+    drop(index);
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn materialize_limit_preserves_counts_tie_breaks_filtered_dirty_and_full_window_modes() {
+    let mut index = SearchIndex::in_memory();
+    for i in 0..48usize {
+        let mut doc = document(i, Some(vec![1.0, (i % 6) as f32 * 0.1]));
+        doc.metadata.insert("bucket".into(), format!("b{}", i % 3));
+        index.upsert(doc).unwrap();
+    }
+    let query = [1.0, 0.25];
+    let exec_opts = VectorSearchExecutionOptions::default();
+
+    // Direct resident_diskann.search parity for clean, filtered, and dirty states.
+    let assert_direct_parity = |index: &SearchIndex, docs: CandidateDocuments<'_>, label: &str| {
+        let full = index
+            .resident_diskann
+            .search(index, docs, &query, 16, None, exec_opts)
+            .unwrap();
+        let capped = index
+            .resident_diskann
+            .search(index, docs, &query, 16, Some(5), exec_opts)
+            .unwrap();
+        assert_eq!(
+            full.full_candidate_count,
+            full.batch.candidates.len(),
+            "{label}"
+        );
+        assert_eq!(
+            capped.full_candidate_count, full.full_candidate_count,
+            "{label}"
+        );
+        assert_eq!(
+            capped.batch.candidates.len(),
+            5.min(full.batch.candidates.len()),
+            "{label}"
+        );
+        assert_eq!(
+            capped.batch.candidates,
+            full.batch.candidates[..5.min(full.batch.candidates.len())],
+            "{label}"
+        );
+        let zero = index
+            .resident_diskann
+            .search(index, docs, &query, 16, Some(0), exec_opts)
+            .unwrap();
+        assert_eq!(
+            zero.full_candidate_count, full.full_candidate_count,
+            "{label}"
+        );
+        assert!(zero.batch.candidates.is_empty(), "{label}");
+    };
+
+    // Warm resident projection.
+    let mut page_opts = options();
+    page_opts.offset = 2;
+    page_opts.limit = 3;
+    let paged = index
+        .try_search_with_options_context(
+            "",
+            Some(&query),
+            SearchMode::Vector,
+            page_opts.clone(),
+            exec_opts,
+        )
+        .unwrap();
+    let mut rank_window_opts = page_opts.clone();
+    rank_window_opts.rank_window = Some(24);
+    let windowed = index
+        .try_search_with_options_context(
+            "",
+            Some(&query),
+            SearchMode::Vector,
+            rank_window_opts,
+            exec_opts,
+        )
+        .unwrap();
+    assert_eq!(paged.hits.len(), 3);
+    assert!(paged.truncated);
+    assert_eq!(paged.total_hits, windowed.total_hits);
+    assert_eq!(
+        paged
+            .hits
+            .iter()
+            .map(|h| (&h.id, h.score.to_bits()))
+            .collect::<Vec<_>>(),
+        windowed
+            .hits
+            .iter()
+            .map(|h| (&h.id, h.score.to_bits()))
+            .collect::<Vec<_>>(),
+    );
+
+    // capture_candidate_ids still materializes and returns the full candidate window.
+    let capture_opts = VectorSearchExecutionOptions::default().capture_candidates_for_validation();
+    let captured = index
+        .try_search_with_options_context(
+            "",
+            Some(&query),
+            SearchMode::Vector,
+            page_opts.clone(),
+            capture_opts,
+        )
+        .unwrap();
+    assert_eq!(
+        captured.total_hits, paged.total_hits,
+        "capture_candidate_ids must match total_hits"
+    );
+    assert_eq!(
+        captured
+            .hits
+            .iter()
+            .map(|h| (&h.id, h.score.to_bits()))
+            .collect::<Vec<_>>(),
+        paged
+            .hits
+            .iter()
+            .map(|h| (&h.id, h.score.to_bits()))
+            .collect::<Vec<_>>(),
+    );
+    let paged_vec = paged
+        .retrievers
+        .iter()
+        .find(|r| r.name == "vector")
+        .expect("vector retriever report");
+    let captured_vec = captured
+        .retrievers
+        .iter()
+        .find(|r| r.name == "vector")
+        .expect("vector retriever report");
+    assert_eq!(
+        captured_vec.generated_candidate_count,
+        paged_vec.generated_candidate_count
+    );
+    assert_eq!(
+        captured_vec.reranked_candidate_count,
+        paged_vec.reranked_candidate_count
+    );
+
+    let all_docs = CandidateDocuments::All(&index.documents);
+    assert_direct_parity(&index, all_docs, "clean");
+
+    let filtered: Vec<&SearchDocument> = index
+        .documents
+        .values()
+        .filter(|doc| doc.metadata.get("bucket").map(String::as_str) == Some("b1"))
+        .collect();
+    assert_direct_parity(&index, CandidateDocuments::Filtered(&filtered), "filtered");
+
+    // Dirty overlay path preserves identical counts and ordering.
+    let mut updated = document(1, Some(vec![1.0, 0.25]));
+    updated.metadata.insert("bucket".into(), "b1".into());
+    index.upsert(updated).unwrap();
+    assert_direct_parity(&index, CandidateDocuments::All(&index.documents), "dirty");
+}
+
+#[test]
+fn search_scratch_is_reused_bounded_and_isolated_on_error_cancel_capture_and_poison() {
+    let mut index = SearchIndex::in_memory();
+    for i in 0..48usize {
+        let mut doc = document(i, Some(vec![1.0, (i % 6) as f32 * 0.1]));
+        doc.metadata.insert("bucket".into(), format!("b{}", i % 3));
+        index.upsert(doc).unwrap();
+    }
+    let query = [1.0, 0.25];
+    let exec_opts = VectorSearchExecutionOptions::default();
+
+    // Cold pool starts empty.
+    assert!(index.resident_diskann.scratch.lock().unwrap().is_none());
+
+    // Repeated unfiltered queries populate and reuse the single scratch slot
+    // with bit-identical results and bytes strictly within the pool cap.
+    let first = index
+        .resident_diskann
+        .search(
+            &index,
+            CandidateDocuments::All(&index.documents),
+            &query,
+            10,
+            None,
+            exec_opts,
+        )
+        .unwrap();
+    let pooled_bytes = index
+        .resident_diskann
+        .scratch
+        .lock()
+        .unwrap()
+        .as_ref()
+        .expect("successful search returns scratch to pool")
+        .allocated_bytes();
+    assert!(pooled_bytes > 0 && pooled_bytes <= MAX_POOLED_SCRATCH_BYTES);
+
+    let second = index
+        .resident_diskann
+        .search(
+            &index,
+            CandidateDocuments::All(&index.documents),
+            &query,
+            10,
+            None,
+            exec_opts,
+        )
+        .unwrap();
+    assert_eq!(second.batch.candidates, first.batch.candidates);
+    assert_eq!(
+        index
+            .resident_diskann
+            .scratch
+            .lock()
+            .unwrap()
+            .as_ref()
+            .expect("reused scratch stays pooled")
+            .allocated_bytes(),
+        pooled_bytes
+    );
+
+    // Filtered path matches unpooled search and keeps scratch bounded.
+    let filtered: Vec<&SearchDocument> = index
+        .documents
+        .values()
+        .filter(|doc| doc.metadata.get("bucket").map(String::as_str) == Some("b1"))
+        .collect();
+    let unpooled_filtered = index.resident_diskann.capture();
+    let expected_filtered = unpooled_filtered
+        .search(
+            &index,
+            CandidateDocuments::Filtered(&filtered),
+            &query,
+            10,
+            None,
+            exec_opts,
+        )
+        .unwrap();
+    let actual_filtered = index
+        .resident_diskann
+        .search(
+            &index,
+            CandidateDocuments::Filtered(&filtered),
+            &query,
+            10,
+            None,
+            exec_opts,
+        )
+        .unwrap();
+    assert_eq!(
+        actual_filtered.batch.candidates,
+        expected_filtered.batch.candidates
+    );
+
+    // capture() never shares or retains the live index's pooled scratch.
+    let captured = index.resident_diskann.capture();
+    assert!(captured.scratch.lock().unwrap().is_none());
+    let _ = captured
+        .search(
+            &index,
+            CandidateDocuments::All(&index.documents),
+            &query,
+            10,
+            None,
+            exec_opts,
+        )
+        .unwrap();
+    assert!(captured.scratch.lock().unwrap().is_some());
+    assert!(index.resident_diskann.scratch.lock().unwrap().is_some());
+
+    // return_scratch enforces both the 4 MiB cap and max_working_bytes.
+    let mut oversized = index.resident_diskann.take_scratch();
+    let oversized_bytes = oversized.allocated_bytes();
+    assert!(oversized_bytes > 0);
+    index
+        .resident_diskann
+        .return_scratch(oversized, oversized_bytes.saturating_sub(1));
+    assert!(index.resident_diskann.scratch.lock().unwrap().is_none());
+    oversized = DiskAnnSearchScratch::default();
+    index.resident_diskann.return_scratch(oversized, usize::MAX);
+    assert!(index.resident_diskann.scratch.lock().unwrap().is_none());
+
+    // Cancelled / failing searches never retain scratch.
+    let cancellation = hawdb_core::RuntimeCancellationToken::new();
+    cancellation.cancel();
+    let cancelled = hawdb_core::RuntimeTaskContext::without_deadline(cancellation);
+    let cancel_opts = VectorSearchExecutionOptions::admitted(CACHE_BYTES, &cancelled);
+    assert!(index
+        .resident_diskann
+        .search(
+            &index,
+            CandidateDocuments::All(&index.documents),
+            &query,
+            10,
+            None,
+            cancel_opts,
+        )
+        .is_err());
+    assert!(index.resident_diskann.scratch.lock().unwrap().is_none());
+
+    let exhausted = hawdb_core::RuntimeTaskContext::default().with_work_limit(1);
+    let exhausted_opts = VectorSearchExecutionOptions::admitted(CACHE_BYTES, &exhausted);
+    assert!(index
+        .resident_diskann
+        .search(
+            &index,
+            CandidateDocuments::All(&index.documents),
+            &query,
+            10,
+            None,
+            exhausted_opts,
+        )
+        .is_err());
+    assert!(index.resident_diskann.scratch.lock().unwrap().is_none());
+
+    // Dirty overlay path matches fresh snapshot.
+    let mut updated = document(1, Some(vec![1.0, 0.25]));
+    updated.metadata.insert("bucket".into(), "b1".into());
+    index.upsert(updated).unwrap();
+    let dirty_fresh = index.resident_diskann.capture();
+    let expected_dirty = dirty_fresh
+        .search(
+            &index,
+            CandidateDocuments::All(&index.documents),
+            &query,
+            10,
+            None,
+            exec_opts,
+        )
+        .unwrap();
+    let actual_dirty = index
+        .resident_diskann
+        .search(
+            &index,
+            CandidateDocuments::All(&index.documents),
+            &query,
+            10,
+            None,
+            exec_opts,
+        )
+        .unwrap();
+    assert_eq!(
+        actual_dirty.batch.candidates,
+        expected_dirty.batch.candidates
+    );
+    assert!(index.resident_diskann.scratch.lock().unwrap().is_some());
+
+    // reset() clears pooled scratch immediately.
+    index.resident_diskann.reset();
+    assert!(index.resident_diskann.scratch.lock().unwrap().is_none());
+
+    // Poisoned scratch mutex degrades cleanly without panicking.
+    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let _guard = index.resident_diskann.scratch.lock().unwrap();
+        panic!("poison scratch mutex");
+    }));
+    let degraded = index
+        .resident_diskann
+        .search(
+            &index,
+            CandidateDocuments::All(&index.documents),
+            &query,
+            10,
+            None,
+            exec_opts,
+        )
+        .unwrap();
+    assert!(!degraded.batch.candidates.is_empty());
+}
+
+#[test]
+fn dirty_excluded_bitmap_handles_updates_deletes_embedding_removal_inserts_and_all_dirty() {
+    let count = 200usize;
+    let dim = 8usize;
+    let make_vec = |seed: usize| -> Vec<f32> {
+        (0..dim)
+            .map(|d| ((seed as f32 * 0.19) + (d as f32 * 0.71)).sin())
+            .collect()
+    };
+    let mut index = SearchIndex::in_memory();
+    for id in 0..count {
+        index.upsert(document(id, Some(make_vec(id)))).unwrap();
+    }
+    let query = make_vec(999);
+    let exec_opts = VectorSearchExecutionOptions::default();
+    // Warm the resident graph projection.
+    let _ = index
+        .resident_diskann
+        .search(
+            &index,
+            CandidateDocuments::All(&index.documents),
+            &query,
+            10,
+            None,
+            exec_opts,
+        )
+        .unwrap();
+
+    // 1. Insert-only dirty state (excluded_count == 0) must keep all clean docs + score insert.
+    let mut inserted = document(count, Some(query.clone()));
+    inserted.id = format!("{count:04}");
+    index.upsert(inserted).unwrap();
+    let after_insert = index
+        .resident_diskann
+        .search(
+            &index,
+            CandidateDocuments::All(&index.documents),
+            &query,
+            10,
+            None,
+            exec_opts,
+        )
+        .unwrap();
+    assert_eq!(after_insert.batch.candidates[0].id, format!("{count:04}"));
+
+    // 2. Mixed updates, delete, and embedding removal must never return retracted or deleted IDs.
+    let mut updated = document(3, Some(query.clone()));
+    updated.id = "0003".into();
+    index.upsert(updated).unwrap();
+    index.delete("0005");
+    index.upsert(document(7, None)).unwrap();
+    let mixed = index
+        .resident_diskann
+        .search(
+            &index,
+            CandidateDocuments::All(&index.documents),
+            &query,
+            12,
+            None,
+            exec_opts,
+        )
+        .unwrap();
+    assert!(mixed
+        .batch
+        .candidates
+        .iter()
+        .all(|c| c.id != "0005" && c.id != "0007"));
+    assert!(mixed.batch.candidates.iter().any(|c| c.id == "0003"));
+    assert!(mixed
+        .batch
+        .candidates
+        .iter()
+        .any(|c| c.id == format!("{count:04}")));
+    assert!(mixed.batch.candidates.windows(2).all(|pair| {
+        pair[0].score > pair[1].score
+            || (pair[0].score == pair[1].score && pair[0].id <= pair[1].id)
+    }));
+
+    // 3. Filtered subset query falls back to allowlist cleanly and keeps only matching docs.
+    let filtered_docs: Vec<&SearchDocument> = index
+        .documents
+        .values()
+        .filter(|doc| doc.metadata.get("group").map(String::as_str) == Some("even"))
+        .collect();
+    let filtered_out = index
+        .resident_diskann
+        .search(
+            &index,
+            CandidateDocuments::Filtered(&filtered_docs),
+            &query,
+            10,
+            None,
+            exec_opts,
+        )
+        .unwrap();
+    assert!(filtered_out.batch.candidates.iter().all(|c| {
+        index
+            .documents
+            .get(&c.id)
+            .and_then(|d| d.metadata.get("group"))
+            .map(String::as_str)
+            == Some("even")
+    }));
+
+    // 4. High dirty ratio (>50%) falls back cleanly.
+    for id in (0..count).step_by(2).chain((1..count).step_by(4)) {
+        index
+            .upsert(document(id, Some(make_vec(id + 500))))
+            .unwrap();
+    }
+    let high_dirty = index
+        .resident_diskann
+        .search(
+            &index,
+            CandidateDocuments::All(&index.documents),
+            &query,
+            10,
+            None,
+            exec_opts,
+        )
+        .unwrap();
+    assert_eq!(high_dirty.batch.candidates.len(), 10);
+
+    // 5. 100% dirty (all original ordinals retracted) scores live overlay only.
+    for id in 0..count {
+        index
+            .upsert(document(id, Some(make_vec(id + 1000))))
+            .unwrap();
+    }
+    let all_dirty = index
+        .resident_diskann
+        .search(
+            &index,
+            CandidateDocuments::All(&index.documents),
+            &query,
+            10,
+            None,
+            exec_opts,
+        )
+        .unwrap();
+    assert_eq!(all_dirty.batch.candidates.len(), 10);
+    assert!(all_dirty
+        .batch
+        .candidates
+        .iter()
+        .all(|c| index.documents.contains_key(&c.id)));
 }

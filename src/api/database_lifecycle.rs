@@ -10,6 +10,41 @@ impl Database {
         Self::default()
     }
 
+    #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+    pub(crate) fn clone_schema_snapshot(
+        &self,
+    ) -> Result<(Catalog, hawdb_storage::relational::RelationalState)> {
+        let runtime = self.runtime.get()?;
+        if !runtime.store.append_state().schemas().is_empty() {
+            return Err(HawDBError::Semantic(
+                "physical bulk import does not support strict_append tables".to_string(),
+            ));
+        }
+        if !runtime.store.projected_graph_statuses().is_empty() {
+            return Err(HawDBError::Semantic(
+                "physical bulk import does not support persisted projected graphs".to_string(),
+            ));
+        }
+        let stats = runtime.store.basic_statistics();
+        if stats.node_count != 0 || stats.relationship_count != 0 {
+            return Err(HawDBError::Semantic(
+                "physical bulk import schema staging database must contain no graph records"
+                    .to_string(),
+            ));
+        }
+        let relational = runtime.store.relational_state();
+        if relational.table_schemas().any(|schema| {
+            schema.name != hawdb_relational::system_schema::ENGINE_SYSTEM_SCHEMA_REGISTRY_TABLE
+                && relational.rows(&schema.name).next().is_some()
+        }) {
+            return Err(HawDBError::Semantic(
+                "physical bulk import schema staging database must contain no user relational rows"
+                    .to_string(),
+            ));
+        }
+        Ok((runtime.catalog.clone(), relational.clone()))
+    }
+
     /// Identifies the actual admitted selected runtime, independently of epoch.
     pub fn instance_identity(&self) -> Result<DatabaseInstanceIdentity> {
         self.runtime.get()?.store.ensure_usable()?;
@@ -24,6 +59,11 @@ impl Database {
         let config = effective_database_config(config);
         let local_qos_scheduler = LocalQosScheduler::new(config.local_qos_policy);
         let mut store = GraphStore::default();
+        store.configure_in_memory_relational_modes(
+            config.storage_residency_mode,
+            config.relational_index_mode,
+            config.relational_index_live_limits,
+        );
         configure_search_projection_changefeed(&mut store, &config);
         configure_relational_fast_paths(&mut store, &config);
         let optimizer = optimizer_from_database_config(&config);
@@ -52,6 +92,7 @@ impl Database {
                 },
             ),
             project_root_path: None,
+            branch_catalog_path: None,
 
             durability: DurabilityPolicy::default(),
 
@@ -66,8 +107,11 @@ impl Database {
             system_variables: QuerySystemVariables::default(),
 
             derived_artifact_jobs: hawdb_artifact::DerivedArtifactJobQueue::default(),
+            reopen_memory: Default::default(),
             derived_artifact_root_pins: BTreeMap::new(),
             telemetry: None,
+            wal_sync_telemetry_enabled: false,
+            disk_capacity_observer: None,
             runtime_governor: None,
             synchronous_schema_checkpoint_memory: Default::default(),
             retained_runtime: Arc::new(retained_query::RetainedRuntime::default()),
@@ -79,6 +123,29 @@ impl Database {
     /// first when this handle has only opened project metadata.
     pub fn commit_epoch(&self) -> Result<u64> {
         Ok(self.runtime.get()?.store.commit_epoch())
+    }
+
+    /// Returns the writable exclusive directory lease held by this database's
+    /// active branch runtime, or an error for read-only or in-memory handles.
+    #[cfg(any(test, feature = "nowledge-integration"))]
+    pub(crate) fn exclusive_directory_lease(
+        &self,
+    ) -> Result<Arc<hawdb_storage::ownership::DatabaseDirectoryLease>> {
+        if self.config.read_only {
+            return Err(HawDBError::ReadOnly {
+                operation: "exclusive_directory_lease",
+            });
+        }
+        self.runtime
+            .get()?
+            .store
+            .exclusive_branch_lease()
+            .ok_or_else(|| {
+                HawDBError::Semantic(
+                    "startup search storage migration requires writable exclusive database directory ownership"
+                        .to_string(),
+                )
+            })
     }
 
     /// Returns the commit epoch of the newest commit that changed graph data
@@ -127,6 +194,13 @@ impl Database {
     /// also attempt bounded pending-child recovery; inspect
     /// `branch_create_recovery_report` for retained, busy or unattempted receipts.
     ///
+    /// The first handle to access main's data takes its exclusive lease, even
+    /// when that handle is read-only. Another handle can therefore open later
+    /// and make this handle's first query return [`HawDBError::BranchBusy`].
+    /// To require main before serving requests, call [`Self::commit_epoch`]
+    /// immediately after opening and propagate any admission error. The two
+    /// calls are separate, so another handle can still win between them.
+    ///
     /// The first writable open publishes the project's main branch from the
     /// complete legacy state. Read-only legacy opens do not adopt that layout.
     pub fn open(path: impl AsRef<Path>) -> Result<Self> {
@@ -154,12 +228,75 @@ impl Database {
                 "persistent storage is unavailable in browser WASM; use Database::new()".into(),
             ));
         }
-        let config = effective_database_config(config);
+        let mut config = effective_database_config(config);
+        config.relational_work_policy.validate()?;
+        if config.relational_only_v9_recovery {
+            if !config.read_only {
+                return Err(HawDBError::Semantic(
+                    "relational-only v9 recovery requires read_only = true".into(),
+                ));
+            }
+            if config.recovery_mode != RecoveryMode::Strict {
+                return Err(HawDBError::Semantic(
+                    "relational-only v9 recovery requires RecoveryMode::Strict".into(),
+                ));
+            }
+            if config
+                .relational_index_mode
+                .requires_authoritative_indexes()
+            {
+                config.relational_index_mode =
+                    hawdb_storage::config::RelationalIndexMode::Materialized;
+            }
+        }
         if config.read_only && !hawdb_storage::file_io::try_exists(path.as_ref())? {
             return Err(HawDBError::Storage(format!(
                 "read-only database path does not exist: {}",
                 path.as_ref().display()
             )));
+        }
+        // Enforce explicit open-time storage upgrade policy before creating
+        // directories, acquiring writer leases, replaying WAL, or running any
+        // implicit schema migration / automatic checkpoint (#2008).
+        if !config.read_only
+            && !matches!(
+                config.storage_upgrade_policy,
+                hawdb_storage::upgrade::StorageUpgradePolicy::Upgrade
+            )
+            && hawdb_storage::file_io::try_exists(path.as_ref())?
+        {
+            let probe = hawdb_storage::probe::probe_storage(path.as_ref())?;
+            if let hawdb_storage::probe::StorageCompatibility::WouldUpgrade { from, to } =
+                probe.compatibility
+            {
+                let layout = match probe.layout {
+                    hawdb_storage::probe::StorageLayout::Missing => "missing",
+                    hawdb_storage::probe::StorageLayout::Legacy => "legacy",
+                    hawdb_storage::probe::StorageLayout::BranchProject => "branch_project",
+                };
+                match &config.storage_upgrade_policy {
+                    hawdb_storage::upgrade::StorageUpgradePolicy::Refuse => {
+                        return Err(HawDBError::StorageUpgrade(
+                            hawdb_core::StorageUpgradeError::StorageUpgradeRequired {
+                                from,
+                                to,
+                                layout: layout.to_string(),
+                            },
+                        ));
+                    }
+                    hawdb_storage::upgrade::StorageUpgradePolicy::BackupThenUpgrade {
+                        backup_dir,
+                    } => {
+                        hawdb_storage::upgrade::create_upgrade_backup(
+                            path.as_ref(),
+                            backup_dir,
+                            from,
+                            to,
+                        )?;
+                    }
+                    hawdb_storage::upgrade::StorageUpgradePolicy::Upgrade => {}
+                }
+            }
         }
         let local_qos_scheduler = LocalQosScheduler::new(config.local_qos_policy);
         let mut catalog = Catalog::default();
@@ -197,6 +334,9 @@ impl Database {
             )?
         };
         let project_root_path = hawdb_storage::file_io::canonicalize(&project_root_path)?;
+        let branch_catalog_path = Some(branch_lifecycle::join_branch_catalog_path(
+            &project_root_path,
+        ));
         configure_search_projection_changefeed(&mut store, &config);
         configure_relational_fast_paths(&mut store, &config);
         let mut database = Self {
@@ -224,6 +364,7 @@ impl Database {
                 },
             ),
             project_root_path: Some(project_root_path),
+            branch_catalog_path,
 
             durability,
 
@@ -238,15 +379,20 @@ impl Database {
             system_variables: QuerySystemVariables::default(),
 
             derived_artifact_jobs: hawdb_artifact::DerivedArtifactJobQueue::default(),
+            reopen_memory: Default::default(),
             derived_artifact_root_pins: BTreeMap::new(),
             telemetry: None,
+            wal_sync_telemetry_enabled: false,
+            disk_capacity_observer: None,
             runtime_governor: None,
             synchronous_schema_checkpoint_memory: Default::default(),
             retained_runtime: Arc::new(retained_query::RetainedRuntime::default()),
             branch_create_recovery: None,
         };
         if database.config.read_only {
-            database.apply_engine_system_schema()?;
+            if !database.config.relational_only_v9_recovery {
+                database.apply_engine_system_schema()?;
+            }
             return Ok(database);
         }
         let proposed = hawdb_storage::branch_project::ProjectSelector::new(
@@ -324,14 +470,13 @@ impl Database {
         let branch_create_recovery = if config.read_only {
             None
         } else {
-            // Best effort: the legacy root files are unreachable once the
-            // selector is published. A failure leaves them for the next open
-            // and reclamation keeps the bootstrap root meanwhile (#2162).
-            let _ = metadata.retire_legacy_bootstrap_artifacts();
             Some(metadata.recover_pending_creates(config.branch_create_recovery_limits)?)
         };
         let files = metadata.file_descriptors().clone();
         let project_root_path = Some(files.root().to_path_buf());
+        let branch_catalog_path = project_root_path
+            .as_deref()
+            .map(branch_lifecycle::join_branch_catalog_path);
         let project = metadata.into_capture();
         let local_qos_scheduler = LocalQosScheduler::new(config.local_qos_policy);
         Ok(Self {
@@ -341,11 +486,14 @@ impl Database {
                     durability,
                     scheduler: local_qos_scheduler.clone(),
                     telemetry: None,
+                    wal_sync_telemetry_enabled: false,
+                    disk_capacity_observer: None,
                     governor: None,
                 },
                 project,
             ),
             project_root_path,
+            branch_catalog_path,
             durability,
             slow_query_log: Arc::new(SharedState::new(system_sql::SlowQueryLog::new(
                 config.slow_query_log_capacity,
@@ -357,8 +505,11 @@ impl Database {
             local_qos_scheduler,
             system_variables: QuerySystemVariables::default(),
             derived_artifact_jobs: hawdb_artifact::DerivedArtifactJobQueue::default(),
+            reopen_memory: Default::default(),
             derived_artifact_root_pins: BTreeMap::new(),
             telemetry: None,
+            wal_sync_telemetry_enabled: false,
+            disk_capacity_observer: None,
             runtime_governor: None,
             synchronous_schema_checkpoint_memory: Default::default(),
             retained_runtime: Arc::new(retained_query::RetainedRuntime::default()),
@@ -368,6 +519,21 @@ impl Database {
 
     pub fn config(&self) -> &DatabaseConfig {
         &self.config
+    }
+
+    #[cfg(feature = "nowledge-integration")]
+    pub(crate) fn project_root_path(&self) -> Option<&Path> {
+        self.project_root_path.as_deref()
+    }
+
+    /// Suspends automatic checkpoint background work across a pre-ready startup
+    /// maintenance boundary (such as an authorized search storage format
+    /// migration) before branch admission can arm the background worker.
+    #[cfg(any(test, feature = "nowledge-integration"))]
+    pub(crate) fn suspend_automatic_checkpoint_for_startup(
+        &self,
+    ) -> Result<super::automatic_checkpoint::Suspension> {
+        self.runtime.suspend_automatic_checkpoint_for_startup()
     }
 
     /// Engine-owned descriptors and reservations shared by this canonical project.
@@ -418,11 +584,190 @@ impl Database {
                 .as_ref()
                 .map(|telemetry| qos_telemetry_sink(telemetry.clone())),
         );
+        self.runtime.checkpoint_control().set_telemetry_sink(
+            telemetry
+                .as_ref()
+                .map(|telemetry| runtime_telemetry_sink(telemetry.clone())),
+        );
         self.telemetry = telemetry;
     }
 
     pub fn telemetry_sink_configured(&self) -> bool {
         self.telemetry.is_some()
+    }
+
+    /// Enables or disables lock-free WAL durability barrier timing
+    /// aggregation (`Append` / `SyncGroup` / `SourcePrefix`) without requiring
+    /// a custom [`TelemetrySink`] (#2163).
+    pub fn set_wal_sync_telemetry_enabled(&mut self, enabled: bool) {
+        if let Some(mut runtime) = self.runtime.peek_mut() {
+            crate::store::StoreTelemetry::set_wal_sync_telemetry_enabled(
+                &mut runtime.store,
+                enabled,
+            );
+        }
+        if let Some(pending) = self.runtime.pending_mut() {
+            pending.wal_sync_telemetry_enabled = enabled;
+        }
+        self.wal_sync_telemetry_enabled = enabled;
+    }
+
+    /// Returns the aggregated WAL sync timing snapshot for the active branch
+    /// store (#2163). Also included in [`Self::storage_residency_report`].
+    pub fn wal_sync_metrics(&self) -> Result<crate::store::WalSyncMetricsSnapshot> {
+        let runtime = self.runtime.get()?;
+        Ok(crate::store::StoreTelemetry::wal_sync_metrics(
+            &runtime.store,
+        ))
+    }
+
+    pub fn disk_capacity_policy(&self) -> Option<hawdb_storage::pressure::DiskCapacityPolicy> {
+        self.config.disk_capacity_policy
+    }
+
+    pub fn set_disk_capacity_policy(
+        &mut self,
+        policy: Option<hawdb_storage::pressure::DiskCapacityPolicy>,
+    ) -> Result<()> {
+        if let Some(mut runtime) = self.runtime.try_peek_mut()? {
+            runtime.store.set_disk_capacity_policy(policy);
+        }
+        if let Some(pending) = self.runtime.pending_mut() {
+            pending.config.disk_capacity_policy = policy;
+        }
+        self.config.disk_capacity_policy = policy;
+        Ok(())
+    }
+
+    pub fn set_disk_capacity_observer(
+        &mut self,
+        observer: Option<Arc<dyn hawdb_storage::pressure::DiskCapacityObserver>>,
+    ) -> Result<()> {
+        if let Some(runtime) = self.runtime.try_peek()? {
+            runtime.store.set_disk_capacity_observer(observer.clone());
+        }
+        if let Some(pending) = self.runtime.pending_mut() {
+            pending.disk_capacity_observer = observer.clone();
+        }
+        self.disk_capacity_observer = observer;
+        Ok(())
+    }
+
+    pub fn disk_capacity_snapshot(
+        &self,
+    ) -> Result<Option<hawdb_storage::pressure::DiskCapacitySnapshot>> {
+        Ok(self.runtime.get()?.store.disk_capacity_snapshot())
+    }
+
+    pub(crate) fn ensure_disk_capacity_admits_write(
+        &self,
+        operation: &str,
+        estimated_bytes: u64,
+    ) -> Result<()> {
+        if self.config.disk_capacity_policy.is_none() {
+            return Ok(());
+        }
+        self.runtime
+            .get()?
+            .store
+            .ensure_disk_capacity_admits_write(operation, estimated_bytes)
+    }
+
+    pub(crate) fn ensure_disk_capacity_admits_destination(
+        &self,
+        operation: &str,
+        destination: &Path,
+    ) -> Result<()> {
+        if self.config.disk_capacity_policy.is_none() {
+            return Ok(());
+        }
+        self.runtime
+            .get()?
+            .store
+            .ensure_disk_capacity_admits_destination(operation, destination)
+    }
+
+    #[cfg(feature = "nowledge-integration")]
+    pub(crate) fn ensure_disk_capacity_admits_destination_write(
+        &self,
+        operation: &str,
+        destination: &Path,
+        estimated_bytes: u64,
+    ) -> Result<()> {
+        if self.config.disk_capacity_policy.is_none() {
+            return Ok(());
+        }
+        self.runtime
+            .get()?
+            .store
+            .ensure_disk_capacity_admits_destination_write(operation, destination, estimated_bytes)
+    }
+
+    pub(crate) fn ensure_disk_capacity_admits_directory(
+        &self,
+        operation: &str,
+        directory: &hawdb_storage::file_io::SourceDirectory,
+        estimated_bytes: u64,
+    ) -> Result<()> {
+        if self.config.disk_capacity_policy.is_none() {
+            return Ok(());
+        }
+        self.runtime
+            .get()?
+            .store
+            .ensure_disk_capacity_admits_directory(operation, directory, estimated_bytes)
+    }
+
+    #[cfg(feature = "nowledge-integration")]
+    pub(crate) fn disk_capacity_snapshot_for_destination(
+        &self,
+        destination: &Path,
+        pending_bytes: u64,
+    ) -> Result<Option<hawdb_storage::pressure::DiskCapacitySnapshot>> {
+        if self.config.disk_capacity_policy.is_none() {
+            return Ok(None);
+        }
+        Ok(self
+            .runtime
+            .get()?
+            .store
+            .disk_capacity_snapshot_for_destination(destination, pending_bytes))
+    }
+
+    #[cfg(feature = "nowledge-integration")]
+    pub(crate) fn reclaim_obsolete_generations(&mut self) -> Result<u64> {
+        let _checkpoint_suspension = self.runtime.suspend_automatic_checkpoint()?;
+        self.runtime.release_suspended_checkpoint_source()?;
+        let pinned_reader_generations = {
+            let runtime = self.runtime.get()?;
+            let pins = runtime
+                .reader_pins
+                .lock()
+                .expect("database reader pins lock should not be poisoned");
+            pins.pinned_physical_generations()
+        };
+        self.runtime
+            .get_mut()?
+            .store
+            .reclaim_obsolete_generations(Some(&pinned_reader_generations))
+    }
+
+    #[cfg(feature = "test-support")]
+    #[doc(hidden)]
+    pub fn set_disk_capacity_sample_override(&mut self, sample: Option<Option<(u64, u64)>>) {
+        if let Ok(mut runtime) = self.runtime.get_mut() {
+            runtime.store.set_disk_capacity_sample_override(sample);
+        }
+    }
+
+    #[cfg(feature = "test-support")]
+    #[doc(hidden)]
+    pub fn set_destination_capacity_sample_override(&mut self, sample: Option<Option<(u64, u64)>>) {
+        if let Ok(mut runtime) = self.runtime.get_mut() {
+            runtime
+                .store
+                .set_destination_capacity_sample_override(sample);
+        }
     }
 
     pub fn operations_telemetry_readiness(
@@ -534,6 +879,7 @@ impl Database {
         self.set_runtime_governor(binding.governor().clone());
     }
 
+    #[cfg(feature = "nowledge-integration")]
     pub(crate) fn adopt_runtime_governor(&mut self, governor: hawdb_qos::RuntimeGovernor) {
         // Ownership transfer changes the budget for future reads only. Existing
         // snapshots and cursors retain their captured binding and refund owner.
@@ -627,6 +973,26 @@ impl Database {
         Ok(self.runtime.get()?.store.segment_cache_snapshot())
     }
 
+    #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+    pub(crate) fn attach_elastic_segment_cache(
+        &self,
+        pool: &hawdb_qos::unstable::ElasticMemoryPool,
+        floor: std::num::NonZeroU64,
+        reclaim_batch: std::num::NonZeroU64,
+    ) -> std::result::Result<(), crate::elastic_query::ElasticQueryError> {
+        use crate::elastic_query::ElasticQueryError;
+        let runtime = self.runtime.get().map_err(ElasticQueryError::Query)?;
+        runtime
+            .store
+            .ensure_usable()
+            .map_err(ElasticQueryError::Query)?;
+        runtime
+            .store
+            .attach_elastic_segment_cache(pool, floor, reclaim_batch)
+            .map_err(ElasticQueryError::Memory)
+    }
+
+    #[cfg(feature = "nowledge-integration")]
     pub fn export_canonical_graph_snapshot(&self) -> Result<CanonicalGraphSnapshotExport> {
         Ok({
             export_canonical_graph_snapshot_for(
@@ -636,6 +1002,7 @@ impl Database {
         })
     }
 
+    #[cfg(feature = "nowledge-integration")]
     pub fn try_export_canonical_graph_snapshot(&self) -> Result<CanonicalGraphSnapshotExport> {
         canonical_snapshot::try_export_canonical_graph_snapshot_for(
             &self.runtime.get()?.catalog,
@@ -643,6 +1010,7 @@ impl Database {
         )
     }
 
+    #[cfg(feature = "nowledge-integration")]
     pub fn export_canonical_graph_snapshot_with_persisted_stable_ids(
         &mut self,
     ) -> Result<CanonicalGraphSnapshotExport> {

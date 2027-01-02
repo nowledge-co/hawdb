@@ -124,7 +124,7 @@ impl StageDirectory {
         let governed = admission.and_then(ReadAdmission::runtime_permit).is_some();
         if let Some(admission) = admission {
             admission.validate_mode()?;
-        } else if task.has_resource_controllers() || memory.host_admission.is_some() {
+        } else if task.has_resource_controllers() || memory.is_host_governed() {
             return Err(HawDBError::Execution(
                 "captured validation scratch requires originating admission".into(),
             ));
@@ -139,11 +139,12 @@ impl StageDirectory {
                     value.checked_add(1)
                 })
                 .map_err(|_| HawDBError::Execution("private stage name exhausted".into()))?;
-            let name = format!(
-                ".search-generation.{}.{}.stage",
-                std::process::id(),
-                sequence
-            );
+            let name = crate::out_of_core::generation_stage_dir_name(std::process::id(), sequence);
+            if name.capacity() > 128 {
+                return Err(HawDBError::Execution(
+                    "search stage name exceeds preflight capacity".into(),
+                ));
+            }
             let path = OwnedPath::join(&root, Path::new(&name), memory, task)?;
             let ticket_path = OwnedPath::copy(&path, memory, task)?;
             let source_root = OwnedPath::copy(&root, memory, task)?;

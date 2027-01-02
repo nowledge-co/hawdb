@@ -47,14 +47,14 @@ fn syntax_hash_merge_and_probe_costs_match_context_aware_prepared_profiles() {
             // Snapshot scan CPU: L7+6, R6+3. Point bounds take two steps
             // for two pages and one for one page, plus two artifact opens:
             // noncovering index CPU L6+12, R4+6, random L4+18/R3+6.
-            // Scans add three ordered metadata accesses per page. Hash's one
-            // estimated match also re-fetches L(CPU5/random7) and R(4/4)
-            // from their locators. A probe pays every raw right-input
-            // component three times; merge retains its projected rows.
+            // Scans add three ordered metadata accesses per page. Since #2248
+            // resident Hash retains projected rows without locator re-fetches,
+            // matching Merge. A probe pays every raw right-input component
+            // three times.
             let (algorithm, expected) = if !indexed {
                 (
                     RelationalPhysicalJoinAlgorithm::Hash,
-                    PlanCostBreakdown::new(1, 39, 11, 14, 5),
+                    PlanCostBreakdown::new(1, 30, 0, 14, 5),
                 )
             } else if mode_index < 2 {
                 (

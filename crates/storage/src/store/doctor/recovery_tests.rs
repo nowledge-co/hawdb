@@ -264,41 +264,10 @@ fn recovery_995_source_sync_and_policy_changes_protect_acknowledged_prefixes() {
 
 #[test]
 fn recovery_995_retries_every_evidence_and_truncate_persistence_step() {
-    let stages = [
-        "create evidence directory",
-        "synchronize doctor directory",
-        "synchronize quarantine directory",
-        "open WAL suffix",
-        "seek WAL suffix",
-        "create suffix evidence",
-        "write suffix evidence",
-        "flush suffix evidence",
-        "synchronize suffix evidence",
-        "publish suffix evidence",
-        "reopen suffix evidence",
-        "finish suffix evidence barrier",
-        "synchronize suffix directory",
-        "open retained prefix",
-        "open suffix for validation",
-        "inspect suffix evidence",
-        "read retained prefix",
-        "read suffix evidence",
-        "create audit directory",
-        "create audit",
-        "write audit",
-        "synchronize audit",
-        "publish audit",
-        "open WAL for repair",
-        "truncate WAL",
-        "synchronize repaired WAL",
-        "synchronize WAL directory",
-        "reopen repaired WAL",
-        "finish repaired WAL barrier",
-        "retire pending audit",
-        "synchronize retired audit",
-    ];
+    use hawdb_core::WalRecoveryOperation;
+    let stages = WalRecoveryOperation::ALL;
     for kind in [io::ErrorKind::PermissionDenied, io::ErrorKind::WouldBlock] {
-        for stage in stages {
+        for &stage in stages {
             let root = Fixture::new();
             let mut catalog = Catalog::default();
             let mut store = GraphStore::open(&root.0, &mut catalog).unwrap();
@@ -323,13 +292,13 @@ fn recovery_995_retries_every_evidence_and_truncate_persistence_step() {
                 "unreached stage {stage}"
             );
             if ![
-                "truncate WAL",
-                "synchronize repaired WAL",
-                "synchronize WAL directory",
-                "reopen repaired WAL",
-                "finish repaired WAL barrier",
-                "retire pending audit",
-                "synchronize retired audit",
+                WalRecoveryOperation::TruncateWal,
+                WalRecoveryOperation::SynchronizeRepairedWal,
+                WalRecoveryOperation::SynchronizeWalDirectory,
+                WalRecoveryOperation::ReopenRepairedWal,
+                WalRecoveryOperation::FinishRepairedWalBarrier,
+                WalRecoveryOperation::RetirePendingAudit,
+                WalRecoveryOperation::SynchronizeRetiredAudit,
             ]
             .contains(&stage)
             {

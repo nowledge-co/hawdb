@@ -380,3 +380,81 @@ fn new_process_open_hashes_each_mounted_object_once() {
     );
     std::fs::remove_dir_all(path).unwrap();
 }
+
+#[cfg(unix)]
+#[test]
+fn out_of_core_lazy_mount_defers_row_page_check_to_demand_read_and_scrub() {
+    use hawdb_storage::branch_head::read_branch_head;
+    use hawdb_storage::immutable_object::ImmutableObjectStore;
+    use hawdb_storage::sealed_root::SealedRoot;
+
+    let path = populated("ooc_lazy_row_page");
+    let branch = super::test_main_branch_directory(&path).unwrap();
+    let head = read_branch_head(&branch.join("branch.head")).unwrap();
+    let objects = ImmutableObjectStore::open(path.join("branches/objects")).unwrap();
+    let sealed = SealedRoot::decode(&objects.read(head.sealed_root).unwrap()).unwrap();
+    let row_page = sealed
+        .checkpoint_bindings
+        .iter()
+        .find(|binding| {
+            binding.relative_path.contains("relational-row-pages-")
+                && binding.relative_path.ends_with(".pages.hawdb")
+        })
+        .expect("populated store has a relational row-page artifact");
+    let row_page_path = objects.object_path(row_page.reference);
+    let row_page_len = row_page.reference.byte_length;
+
+    // Flip a byte inside the row-page payload while keeping mtime unchanged,
+    // and clear same-process publication records to simulate a cold process.
+    flip_middle_byte(&row_page_path, None);
+    for object in object_files(&path) {
+        forget_published_object(&object).unwrap();
+    }
+
+    let cfg = DatabaseConfig {
+        storage_residency_mode: hawdb_storage::config::StorageResidencyMode::OutOfCore,
+        ..Default::default()
+    };
+
+    // Lazy OutOfCore open succeeds without hashing the full row-page artifact.
+    let mut db = Database::open_with_config(&path, cfg).expect("lazy OutOfCore open succeeds");
+    let metrics = db.file_descriptor_metrics().unwrap();
+    assert!(
+        metrics.identity_verified_bytes < row_page_len,
+        "lazy OutOfCore mount must not hash full row-page file ({} >= {row_page_len})",
+        metrics.identity_verified_bytes
+    );
+
+    // First read touching the corrupted page (during admission or SELECT) fails
+    // closed on the per-page checksum instead of silently returning corrupt rows.
+    let read_err = db
+        .commit_epoch()
+        .and_then(|_| db.query_sql(ROWS).map(|_| ()))
+        .unwrap_err();
+    let msg = read_err.to_string();
+    assert!(
+        msg.contains("checksum") || msg.contains("CRC32C") || msg.contains("SHA-256"),
+        "unexpected demand-read error: {msg}"
+    );
+    let mounted = mounted_objects(&path);
+    let total_mounted_bytes: u64 = mounted.values().sum();
+    let metrics_after = db.file_descriptor_metrics().unwrap();
+    assert!(
+        metrics_after.mount_verification_reuses > 0,
+        "lazy-mounted row-page artifact should reuse its deferred stamp: {metrics_after:?}"
+    );
+    assert!(
+        metrics_after.identity_verified_bytes < total_mounted_bytes,
+        "demand read must skip hashing the lazy row-page artifact ({} >= {total_mounted_bytes})",
+        metrics_after.identity_verified_bytes
+    );
+
+    // Explicit object-store verification still runs full-file SHA-256 and rejects it.
+    let verify_err = objects.verify_stored(row_page.reference).unwrap_err();
+    assert!(
+        verify_err.to_string().contains("corrupt"),
+        "unexpected verify_stored error: {verify_err}"
+    );
+    drop(db);
+    std::fs::remove_dir_all(path).unwrap();
+}

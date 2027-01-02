@@ -1478,7 +1478,7 @@ fn search_projection_changefeed_replays_wal_only_mutations_after_restart() {
 
 #[test]
 fn search_projection_delta_request_requires_rebuild_when_changefeed_start_is_too_new() {
-    let path = unique_test_dir("search_projection_changefeed_checkpoint_gap");
+    let path = TestDir::new("search_projection_changefeed_checkpoint_gap");
     {
         let mut db = Database::open_with_config(
             &path,

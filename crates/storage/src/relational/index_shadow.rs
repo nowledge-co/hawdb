@@ -34,8 +34,8 @@ use crate::{
     index_page::{
         ImmutableIndexPage, ImmutableIndexPageBody, ImmutableIndexPageError,
         ImmutableIndexPageLimits, IndexIdentity, IndexInteriorEntry, IndexInteriorPage,
-        IndexLeafEntry, IndexLeafPage, IndexLeafPosting, IndexPageId, IndexPostingPage,
-        IndexRootPage, IndexRowId,
+        IndexLeafEntry, IndexLeafPage, IndexLeafPosting, IndexPageDirectory, IndexPageId,
+        IndexPostingPage, IndexRootPage, IndexRowId, VerifiedIndexPage,
     },
 };
 use hawdb_integrity::{
@@ -53,7 +53,8 @@ mod checkpoint;
 pub(super) use checkpoint::relational_schema_digest_with_work_context;
 mod demand_read;
 pub(crate) use demand_read::{
-    IndexReadAdmission, IndexReadCharge, IndexReadObserver, IndexReadPreflightError,
+    IndexReadAdmission, IndexReadBudgetDimension, IndexReadBudgetExhausted, IndexReadBudgetScope,
+    IndexReadCharge, IndexReadObserver, IndexReadPreflightError,
 };
 mod recovery;
 
@@ -75,7 +76,9 @@ pub(crate) use recovery::{
     relational_index_recovery_manifest_generation_file, relational_index_recovery_prefix_file,
 };
 
+const MANIFEST_MAGIC_PREFIX: &[u8; 7] = b"SKRIDXM";
 const MANIFEST_MAGIC: &[u8; 8] = b"SKRIDXM1";
+const MANIFEST_MAGIC_VERSION: u16 = 1;
 const MANIFEST_VERSION: u16 = 2;
 const MANIFEST_INTEGRITY_OFFSET: usize = 120;
 const MANIFEST_HEADER_BYTES: usize = 156;
@@ -332,6 +335,20 @@ impl RelationalIndexShadowManifest {
         work: &crate::background::CheckpointWorkContext,
         memory: &mut crate::background::CheckpointAllocationOwner,
     ) -> Result<Self, RelationalIndexShadowError> {
+        if let hawdb_core::VersionedMagic::Newer(found) = hawdb_core::parse_versioned_magic(
+            MANIFEST_MAGIC_PREFIX,
+            1,
+            encoded,
+            MANIFEST_MAGIC_VERSION,
+        ) {
+            return Err(RelationalIndexShadowError::UnsupportedFormat(
+                hawdb_core::StorageFormatError::unsupported_version(
+                    hawdb_core::RELATIONAL_INDEX_SHADOW_FORMAT,
+                    found,
+                    MANIFEST_MAGIC_VERSION,
+                ),
+            ));
+        }
         if encoded.len() > config.max_manifest_bytes.get() {
             return Err(RelationalIndexShadowError::Admission(format!(
                 "relational index manifest contains {} bytes, exceeding limit {}",
@@ -346,6 +363,15 @@ impl RelationalIndexShadowManifest {
         }
         let version = read_u16(&encoded[8..10]);
         let flags = read_u16(&encoded[10..12]);
+        if version > MANIFEST_VERSION {
+            return Err(RelationalIndexShadowError::UnsupportedFormat(
+                hawdb_core::StorageFormatError::unsupported_version(
+                    hawdb_core::RELATIONAL_INDEX_SHADOW_FORMAT,
+                    version,
+                    MANIFEST_VERSION,
+                ),
+            ));
+        }
         if version != MANIFEST_VERSION || flags != 0 {
             return Err(RelationalIndexShadowError::Corrupt(format!(
                 "unsupported relational index manifest version {version} or flags {flags}"
@@ -718,10 +744,17 @@ impl RelationalIndexShadowState {
     }
 
     pub fn snapshot_at_epoch(&self, commit_epoch: u64) -> Self {
-        let mut snapshot = self.clone();
-        snapshot.read_view = self.current_read_view(commit_epoch).cloned();
-        snapshot.recovery_builder = None;
-        snapshot
+        Self {
+            mode: self.mode,
+            expected_previous_generation: self.expected_previous_generation,
+            checkpoint_report: self.checkpoint_report.clone(),
+            recovery_builder: None,
+            recovery_report: self.recovery_report.clone(),
+            recovery_status: self.recovery_status.clone(),
+            read_view: self.current_read_view(commit_epoch).cloned(),
+            live_limits: self.live_limits,
+            generation_artifacts: self.generation_artifacts,
+        }
     }
 
     pub fn stage_live_publication(
@@ -841,6 +874,7 @@ impl From<ImmutableIndexPageError> for RelationalIndexShadowError {
     fn from(error: ImmutableIndexPageError) -> Self {
         match error {
             ImmutableIndexPageError::Admission(message) => Self::Admission(message),
+            ImmutableIndexPageError::UnsupportedFormat(error) => Self::UnsupportedFormat(error),
             ImmutableIndexPageError::Corrupt(message) => Self::Corrupt(message),
         }
     }
@@ -854,6 +888,43 @@ impl From<OrderedRelationalKeyError> for RelationalIndexShadowError {
 
 pub struct RelationalIndexShadowWriter {
     config: RelationalIndexShadowConfig,
+    work: Option<crate::background::CheckpointWorkContext>,
+}
+
+const INDEX_WORK_PROGRESS_STRIDE: usize = 64;
+
+pub(super) fn tick_index_work_now(
+    work: Option<&crate::background::CheckpointWorkContext>,
+) -> Result<(), RelationalIndexShadowError> {
+    let Some(work) = work else {
+        return Ok(());
+    };
+    let unit = work.start_unit().map_err(work_error)?;
+    unit.finish();
+    Ok(())
+}
+
+pub(super) fn tick_index_work(
+    work: Option<&crate::background::CheckpointWorkContext>,
+    counter: &mut usize,
+) -> Result<(), RelationalIndexShadowError> {
+    *counter = counter.wrapping_add(1);
+    if (*counter & (INDEX_WORK_PROGRESS_STRIDE - 1)) == 0 {
+        tick_index_work_now(work)?;
+    }
+    Ok(())
+}
+
+fn work_error(error: crate::background::CheckpointWorkError) -> RelationalIndexShadowError {
+    if let Some(reason) = error.stop_reason() {
+        return RelationalIndexShadowError::Stopped(reason);
+    }
+    match error {
+        crate::background::CheckpointWorkError::FileDescriptors(error) => {
+            RelationalIndexShadowError::FileDescriptors(error)
+        }
+        other => RelationalIndexShadowError::Admission(other.to_string()),
+    }
 }
 
 /// Repeatable row traversal used by the bounded relational index builder.
@@ -895,7 +966,13 @@ impl RelationalIndexRowSource for RelationalState {
 
 impl RelationalIndexShadowWriter {
     pub const fn new(config: RelationalIndexShadowConfig) -> Self {
-        Self { config }
+        Self { config, work: None }
+    }
+
+    #[doc(hidden)]
+    pub fn with_work_context(mut self, work: &crate::background::CheckpointWorkContext) -> Self {
+        self.work = Some(work.clone());
+        self
     }
 
     pub fn publish(
@@ -1044,7 +1121,7 @@ impl RelationalIndexShadowWriter {
         let mut sort_spill_run_count = 0usize;
         let mut sort_spill_bytes = 0u64;
         let mut peak_sort_memory_bytes = 0usize;
-        for (table, schema) in &state.schemas {
+        for (table, schema) in state.schemas.iter() {
             let schema_digest = relational_schema_digest(schema)?;
             for definition in schema.required_index_definitions() {
                 let identity = IndexIdentity {
@@ -1060,7 +1137,10 @@ impl RelationalIndexShadowWriter {
                     self.config.max_build_metadata_bytes.get(),
                 );
                 if definition.role == RelationalIndexRole::Primary {
+                    let mut work_counter = 0usize;
+                    tick_index_work_now(self.work.as_ref())?;
                     source.visit_rows(table, &mut |primary_key, _| {
+                        tick_index_work(self.work.as_ref(), &mut work_counter)?;
                         let encoded = encode_ordered_relational_key(primary_key)?;
                         tree.push(IndexLeafEntry {
                             key: encoded.clone(),
@@ -1091,6 +1171,7 @@ impl RelationalIndexShadowWriter {
                             root_ordinal: roots.len(),
                             config: self.config,
                             max_spill_bytes: remaining_spill_bytes,
+                            work: self.work.as_ref(),
                         },
                     )?;
                     sort_spill_run_count = sort_spill_run_count
@@ -1254,6 +1335,46 @@ impl ShadowPublicationPaths {
     }
 }
 
+const MAX_CACHED_INDEX_PAGE_DIRECTORIES: usize = 2048;
+const MAX_CACHED_INDEX_PAGE_DIRECTORY_BYTES: usize = 4 * 1024 * 1024;
+
+type PageDirectoryCacheKey = (IndexPageId, u32, [u8; SHA256_BYTES]);
+
+#[derive(Default)]
+struct BoundedPageDirectoryCache {
+    entries: std::collections::HashMap<PageDirectoryCacheKey, Arc<IndexPageDirectory>>,
+    eviction_order: std::collections::VecDeque<(PageDirectoryCacheKey, usize)>,
+    resident_bytes: usize,
+}
+
+impl BoundedPageDirectoryCache {
+    fn get(&self, key: &PageDirectoryCacheKey) -> Option<Arc<IndexPageDirectory>> {
+        self.entries.get(key).cloned()
+    }
+
+    fn insert(&mut self, key: PageDirectoryCacheKey, directory: Arc<IndexPageDirectory>) {
+        if self.entries.contains_key(&key) {
+            return;
+        }
+        let approx_bytes = directory.approx_bytes();
+        if approx_bytes > MAX_CACHED_INDEX_PAGE_DIRECTORY_BYTES {
+            return;
+        }
+        while (self.entries.len() >= MAX_CACHED_INDEX_PAGE_DIRECTORIES
+            || self.resident_bytes.saturating_add(approx_bytes)
+                > MAX_CACHED_INDEX_PAGE_DIRECTORY_BYTES)
+            && let Some((evicted_key, evicted_bytes)) = self.eviction_order.pop_front()
+        {
+            if self.entries.remove(&evicted_key).is_some() {
+                self.resident_bytes = self.resident_bytes.saturating_sub(evicted_bytes);
+            }
+        }
+        self.entries.insert(key, directory);
+        self.eviction_order.push_back((key, approx_bytes));
+        self.resident_bytes = self.resident_bytes.saturating_add(approx_bytes);
+    }
+}
+
 pub struct RelationalIndexShadowReader {
     verified_binding: Option<RelationalIndexGenerationArtifacts>,
     directory: PathBuf,
@@ -1262,12 +1383,13 @@ pub struct RelationalIndexShadowReader {
     page_cache: Option<Arc<SegmentCache>>,
     store_id: StoreId,
     artifact: OnceLock<File>,
+    page_directories: std::sync::RwLock<BoundedPageDirectoryCache>,
     poisoned: AtomicBool,
     _memory: crate::background::CheckpointAllocationOwner,
 }
 
-pub(super) struct RelationalIndexPageRead {
-    pub page: ImmutableIndexPage,
+pub(super) struct RelationalIndexPageViewRead {
+    pub page: VerifiedIndexPage,
     pub file_bytes_read: usize,
     pub cache_hit: bool,
     pub cache_miss: bool,
@@ -1546,6 +1668,7 @@ impl RelationalIndexShadowReader {
             page_cache,
             store_id,
             artifact: OnceLock::new(),
+            page_directories: std::sync::RwLock::new(BoundedPageDirectoryCache::default()),
             poisoned: AtomicBool::new(false),
             verified_binding: None,
             _memory: crate::background::CheckpointAllocationOwner::default(),
@@ -1615,16 +1738,16 @@ impl RelationalIndexShadowReader {
         &self,
         page_id: IndexPageId,
     ) -> Result<ImmutableIndexPage, RelationalIndexShadowError> {
-        self.read_page_accounted(page_id, usize::MAX, IndexReadAdmission::default())
-            .map(|read| read.page)
+        self.read_page_view_accounted(page_id, usize::MAX, IndexReadAdmission::default())
+            .map(|read| read.page.to_owned_page())
     }
 
-    pub(super) fn read_page_accounted(
+    pub(super) fn read_page_view_accounted(
         &self,
         page_id: IndexPageId,
         max_file_bytes: usize,
         read_admission: IndexReadAdmission<'_>,
-    ) -> Result<RelationalIndexPageRead, RelationalIndexShadowError> {
+    ) -> Result<RelationalIndexPageViewRead, RelationalIndexShadowError> {
         if page_id.get() > self.manifest.page_count {
             return Err(RelationalIndexShadowError::Corrupt(format!(
                 "page {} exceeds published page count {}",
@@ -1633,7 +1756,7 @@ impl RelationalIndexShadowReader {
             )));
         }
         self.check_not_poisoned()?;
-        let result = self.read_page_inner(page_id, max_file_bytes, read_admission);
+        let result = self.read_page_view_inner(page_id, max_file_bytes, read_admission);
         if result.as_ref().is_err_and(|error| {
             !matches!(
                 error,
@@ -1646,12 +1769,12 @@ impl RelationalIndexShadowReader {
         result
     }
 
-    fn read_page_inner(
+    fn read_page_view_inner(
         &self,
         page_id: IndexPageId,
         max_file_bytes: usize,
         read_admission: IndexReadAdmission<'_>,
-    ) -> Result<RelationalIndexPageRead, RelationalIndexShadowError> {
+    ) -> Result<RelationalIndexPageViewRead, RelationalIndexShadowError> {
         let page_bytes = self.config.page_limits.max_page_bytes.get();
         let cache_identity = SegmentCacheIdentity {
             store_id: self.store_id,
@@ -1662,12 +1785,36 @@ impl RelationalIndexShadowReader {
         if let Some(cache) = &self.page_cache
             && let Some(slot) = cache.get_by_identity(&cache_identity)
         {
-            let page = self.validate_selected_page(
-                ImmutableIndexPage::decode_cached_slot(&slot, self.config.page_limits)?,
-                page_id,
-            )?;
-            return Ok(RelationalIndexPageRead {
-                page,
+            let verified = slot.page_integrity_verified();
+            let directory = if verified
+                && let Some((crc, sha256)) = IndexPageDirectory::header_digest(&slot)
+                && let Some(cached) = self
+                    .page_directories
+                    .read()
+                    .unwrap_or_else(|error| error.into_inner())
+                    .get(&(page_id, crc, sha256))
+            {
+                cached.check_limits(slot.len(), self.config.page_limits)?;
+                self.validate_selected_directory(&cached, page_id)?;
+                cached
+            } else {
+                let parsed = Arc::new(IndexPageDirectory::open_slot(
+                    &slot,
+                    self.config.page_limits,
+                    verified,
+                )?);
+                self.validate_selected_directory(&parsed, page_id)?;
+                if verified {
+                    let dir_key = (page_id, parsed.page_crc32c, parsed.page_sha256);
+                    self.page_directories
+                        .write()
+                        .unwrap_or_else(|error| error.into_inner())
+                        .insert(dir_key, Arc::clone(&parsed));
+                }
+                parsed
+            };
+            return Ok(RelationalIndexPageViewRead {
+                page: VerifiedIndexPage::new(slot.into_bytes(), directory),
                 file_bytes_read: 0,
                 cache_hit: true,
                 cache_miss: false,
@@ -1675,6 +1822,7 @@ impl RelationalIndexShadowReader {
             });
         }
         if page_bytes > max_file_bytes {
+            read_admission.preflight_owner_budget(IndexReadCharge::FileBytes(page_bytes))?;
             return Err(RelationalIndexShadowError::Admission(format!(
                 "index lookup needs {page_bytes} file bytes, exceeding remaining file byte budget {max_file_bytes}"
             )));
@@ -1686,6 +1834,13 @@ impl RelationalIndexShadowReader {
             .ok_or_else(|| {
                 RelationalIndexShadowError::Corrupt("index page offset overflow".to_string())
             })?;
+        let mut read_memory = self
+            .page_cache
+            .as_ref()
+            .map(|cache| cache.reserve_read_buffer(page_bytes))
+            .transpose()
+            .map_err(|error| RelationalIndexShadowError::Admission(error.to_string()))?
+            .flatten();
         let mut slot = vec![0; page_bytes];
         let validation_bytes = crate::io::read_exact_at_admitted(
             self.artifact()?,
@@ -1724,12 +1879,14 @@ impl RelationalIndexShadowReader {
                 )
             })?;
 
-        let page = self.validate_selected_page(
-            ImmutableIndexPage::decode_slot(&slot, self.config.page_limits)?,
-            page_id,
-        )?;
+        let directory = Arc::new(IndexPageDirectory::open_slot(
+            &slot,
+            self.config.page_limits,
+            false,
+        )?);
+        self.validate_selected_directory(&directory, page_id)?;
         let mut cache_admission_rejected = false;
-        if let Some(cache) = &self.page_cache {
+        let bytes = if let Some(cache) = &self.page_cache {
             let key = SegmentCacheKey {
                 store_id: cache_identity.store_id,
                 manifest_generation: cache_identity.manifest_generation,
@@ -1737,8 +1894,15 @@ impl RelationalIndexShadowReader {
                 content_digest: content_digest(&slot),
                 representation: cache_identity.representation,
             };
-            match cache.insert_page_verified_prehashed(key, slot) {
-                Ok(_) => {}
+            match cache.insert_page_admitted(key, slot, &mut read_memory) {
+                Ok(lease) => {
+                    let dir_key = (page_id, directory.page_crc32c, directory.page_sha256);
+                    self.page_directories
+                        .write()
+                        .unwrap_or_else(|error| error.into_inner())
+                        .insert(dir_key, Arc::clone(&directory));
+                    lease.into_bytes()
+                }
                 Err(error)
                     if matches!(
                         error.error(),
@@ -1747,6 +1911,11 @@ impl RelationalIndexShadowReader {
                     ) =>
                 {
                     cache_admission_rejected = true;
+                    crate::cache::SegmentBytes::from_admitted(
+                        error.into_parts().1,
+                        read_memory.take(),
+                    )
+                    .map_err(|error| RelationalIndexShadowError::Admission(error.to_string()))?
                 }
                 Err(error) => {
                     return Err(RelationalIndexShadowError::Corrupt(format!(
@@ -1754,9 +1923,11 @@ impl RelationalIndexShadowReader {
                     )));
                 }
             }
-        }
-        Ok(RelationalIndexPageRead {
-            page,
+        } else {
+            slot.into()
+        };
+        Ok(RelationalIndexPageViewRead {
+            page: VerifiedIndexPage::new(bytes, directory),
             file_bytes_read,
             cache_hit: false,
             cache_miss: self.page_cache.is_some(),
@@ -1764,21 +1935,21 @@ impl RelationalIndexShadowReader {
         })
     }
 
-    fn validate_selected_page(
+    fn validate_selected_directory(
         &self,
-        page: ImmutableIndexPage,
+        directory: &IndexPageDirectory,
         page_id: IndexPageId,
-    ) -> Result<ImmutableIndexPage, RelationalIndexShadowError> {
-        if page.generation != self.manifest.generation
-            || page.source_commit_epoch != self.manifest.source_commit_epoch
-            || page.page_id != page_id
+    ) -> Result<(), RelationalIndexShadowError> {
+        if directory.generation != self.manifest.generation
+            || directory.source_commit_epoch != self.manifest.source_commit_epoch
+            || directory.page_id != page_id
         {
             return Err(RelationalIndexShadowError::Corrupt(format!(
                 "page {} does not match the selected generation/epoch/id",
                 page_id.get()
             )));
         }
-        Ok(page)
+        Ok(())
     }
 
     fn artifact(&self) -> Result<&File, RelationalIndexShadowError> {
@@ -1881,13 +2052,13 @@ impl SlotWriter {
                 page_id.get(),
             )));
         }
-        let slot = ImmutableIndexPage {
+        let mut slot = ImmutableIndexPage {
             generation: self.generation,
             source_commit_epoch: self.source_commit_epoch,
             page_id,
             body,
         }
-        .encode_slot(self.limits)?;
+        .encode(self.limits)?;
         let offset = page_id
             .get()
             .checked_sub(1)
@@ -1901,6 +2072,10 @@ impl SlotWriter {
         self.file
             .write_all(&slot)
             .map_err(durability("write shadow page slot"))?;
+        // The artifact is created truncated and slots are written in order.
+        // Seeking past padding leaves a zero-filled gap. Hash the original
+        // fixed-width representation so readers and backups see identical bytes.
+        slot.resize(self.limits.max_page_bytes.get(), 0);
         self.artifact_hasher.update(&slot);
         self.written_pages = expected_page_id;
         Ok(())
@@ -1914,9 +2089,6 @@ impl SlotWriter {
                 self.written_pages
             )));
         }
-        self.file
-            .sync_all()
-            .map_err(durability("sync shadow page artifact"))?;
         let encoded_len = page_count
             .checked_mul(self.limits.max_page_bytes.get() as u64)
             .ok_or_else(|| {
@@ -1924,6 +2096,13 @@ impl SlotWriter {
                     "relational index artifact length overflow".to_string(),
                 )
             })?;
+        // The last page has no following seek to supply its trailing zeros.
+        self.file
+            .set_len(encoded_len)
+            .map_err(durability("extend final shadow page slot"))?;
+        self.file
+            .sync_all()
+            .map_err(durability("sync shadow page artifact"))?;
         Ok((
             page_count,
             RelationalIndexArtifactMetadata::from_digest(
@@ -2057,7 +2236,9 @@ struct TreeWriter<'a> {
     child_metadata_bytes: usize,
     peak_metadata_bytes: usize,
     max_metadata_bytes: usize,
-    last_key: Option<Vec<u8>>,
+    last_key: Vec<u8>,
+    has_last_key: bool,
+    previous_row_id: Vec<u8>,
     statistics: LeadingPrefixStatisticsBuilder,
 }
 
@@ -2081,17 +2262,16 @@ impl<'a> TreeWriter<'a> {
             child_metadata_bytes: 0,
             peak_metadata_bytes: 0,
             max_metadata_bytes,
-            last_key: None,
+            last_key: Vec::new(),
+            has_last_key: false,
+            previous_row_id: Vec::new(),
             statistics: LeadingPrefixStatisticsBuilder::new(prefix_count),
         }
     }
 
     fn push(&mut self, entry: IndexLeafEntry) -> Result<(), RelationalIndexShadowError> {
-        if self
-            .last_key
-            .as_ref()
-            .is_some_and(|previous| previous.as_slice() >= entry.key.as_slice())
-        {
+        let previous_key = self.has_last_key.then_some(self.last_key.as_slice());
+        if previous_key.is_some_and(|previous| previous >= entry.key.as_slice()) {
             return Err(RelationalIndexShadowError::Corrupt(format!(
                 "index {}.{} does not encode to strictly ordered keys",
                 self.identity.namespace, self.identity.name
@@ -2108,7 +2288,7 @@ impl<'a> TreeWriter<'a> {
         self.statistics.push(
             &entry.key,
             index_leaf_posting_rows(&entry.posting)?,
-            self.last_key.as_deref(),
+            previous_key,
         )?;
         if !self.leaf_entries.is_empty()
             && (self.leaf_entries.len() >= self.pages.limits.max_entries.get()
@@ -2116,7 +2296,9 @@ impl<'a> TreeWriter<'a> {
         {
             self.flush_leaf()?;
         }
-        self.last_key = Some(entry.key.clone());
+        self.last_key.clear();
+        self.last_key.extend_from_slice(&entry.key);
+        self.has_last_key = true;
         self.leaf_payload_bytes = self.leaf_payload_bytes.saturating_add(entry_bytes);
         self.leaf_entries.push(entry);
         Ok(())
@@ -2133,11 +2315,13 @@ impl<'a> TreeWriter<'a> {
         let limits = self.pages.limits;
         let max_inline_postings = limits.max_inline_postings.get();
         let max_inline_bytes = max_page_payload(limits)? / 2;
-        let identity = (self.identity.namespace.clone(), self.identity.name.clone());
+        let namespace = &self.identity.namespace;
+        let name = &self.identity.name;
+        let previous = &mut self.previous_row_id;
+        let mut has_previous = false;
         let mut inline = Vec::new();
         let mut inline_bytes = 0usize;
         let mut paged = None;
-        let mut previous = None;
         let mut total_rows = 0u64;
         for row_id in row_ids {
             let row_id = row_id?;
@@ -2148,10 +2332,7 @@ impl<'a> TreeWriter<'a> {
                     limits.max_row_id_bytes
                 )));
             }
-            if previous
-                .as_ref()
-                .is_some_and(|previous: &Vec<u8>| previous.as_slice() >= row_id.as_slice())
-            {
+            if has_previous && previous.as_slice() >= row_id.as_slice() {
                 return Err(RelationalIndexShadowError::Corrupt(
                     "relational index posting row ids are not strictly ordered".to_string(),
                 ));
@@ -2163,8 +2344,7 @@ impl<'a> TreeWriter<'a> {
             })?;
             if unique && total_rows > 1 {
                 return Err(RelationalIndexShadowError::Corrupt(format!(
-                    "unique relational index {}.{} contains duplicate keys",
-                    identity.0, identity.1
+                    "unique relational index {namespace}.{name} contains duplicate keys"
                 )));
             }
             let row_id = IndexRowId::new(row_id);
@@ -2175,7 +2355,9 @@ impl<'a> TreeWriter<'a> {
                 && inline.len() < max_inline_postings
                 && inline_bytes.saturating_add(entry_bytes) <= max_inline_bytes
             {
-                previous = Some(row_id.as_bytes().to_vec());
+                previous.clear();
+                previous.extend_from_slice(row_id.as_bytes());
+                has_previous = true;
                 inline_bytes = inline_bytes.saturating_add(entry_bytes);
                 inline.push(row_id);
                 continue;
@@ -2187,7 +2369,9 @@ impl<'a> TreeWriter<'a> {
                 }
                 paged = Some(stream);
             }
-            previous = Some(row_id.as_bytes().to_vec());
+            previous.clear();
+            previous.extend_from_slice(row_id.as_bytes());
+            has_previous = true;
             paged
                 .as_mut()
                 .expect("posting page stream was initialized")
@@ -2492,7 +2676,7 @@ fn encode_relational_key(key: &RelationalKey) -> Result<Vec<u8>, RelationalIndex
     encode_ordered_relational_key(key).map_err(Into::into)
 }
 
-pub(super) fn relational_schema_digest(
+pub(crate) fn relational_schema_digest(
     schema: &RelationalTableSchema,
 ) -> Result<Sha256Digest, RelationalIndexShadowError> {
     digest_with_include_metadata(schema, true)
@@ -2562,6 +2746,14 @@ fn digest_with_include_metadata(
             Some(RelationalColumnDefault::CurrentTimestamp(kind)) => {
                 encoded.push(3);
                 encoded.extend_from_slice(&crate::relational::clock_default_bytes(*kind));
+            }
+            // Hash only the immutable structural identity definition so
+            // advancing `next_value` on INSERT does not invalidate index shadows.
+            Some(RelationalColumnDefault::Identity(spec)) => {
+                encoded.push(4);
+                encoded.push(u8::from(spec.always));
+                encoded.extend_from_slice(&spec.start.to_le_bytes());
+                encoded.extend_from_slice(&spec.increment.to_le_bytes());
             }
         }
     }
@@ -2684,7 +2876,7 @@ fn required_logical_roots(
 ) -> Result<Vec<RelationalIndexLogicalRoot>, RelationalIndexShadowError> {
     let expected_count = required_root_count(state, max_roots, error_class)?;
     let mut roots = Vec::with_capacity(expected_count);
-    for (table, schema) in &state.schemas {
+    for (table, schema) in state.schemas.iter() {
         let definitions = schema.required_index_definitions();
         let recorded = definitions
             .first()
@@ -3193,6 +3385,57 @@ impl From<RelationalError> for RelationalIndexShadowError {
 mod tests {
     use super::*;
 
+    #[test]
+    fn sparse_slots_match_dense_bytes_and_digest_including_the_final_tail() {
+        let limits = ImmutableIndexPageLimits::default();
+        let path = std::env::temp_dir().join(format!(
+            "hawdb-slot-padding-{}-{}.tmp",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let mut writer = SlotWriter::new(File::create(&path).unwrap(), 1, 1, limits);
+        let mut dense = Vec::new();
+        let mut payload = 0;
+        for key in [1, 2, 3] {
+            let page_id = writer.allocate().unwrap();
+            let body = ImmutableIndexPageBody::Leaf(IndexLeafPage {
+                entries: vec![IndexLeafEntry {
+                    key: vec![key],
+                    posting: IndexLeafPosting::Inline(vec![IndexRowId::new(vec![key])]),
+                }],
+            });
+            let page = ImmutableIndexPage {
+                generation: 1,
+                source_commit_epoch: 1,
+                page_id,
+                body,
+            };
+            let encoded = page.encode(limits).unwrap();
+            dense.extend(page.encode_slot(limits).unwrap());
+            writer.write(page_id, page.body).unwrap();
+            // Before the next seek or final extension, only the payload was written.
+            let end = dense.len() - limits.max_page_bytes.get() + encoded.len();
+            assert_eq!(writer.file.metadata().unwrap().len(), end as u64);
+            payload += encoded.len();
+        }
+        let (count, metadata) = writer.finish().unwrap();
+        let actual = fs::read(&path).unwrap();
+        fs::remove_file(path).unwrap();
+        assert_eq!(count, 3);
+        assert_eq!(actual, dense);
+        assert_eq!(
+            metadata,
+            RelationalIndexArtifactMetadata::from_digest(
+                dense.len() as u64,
+                integrity_digest(&dense)
+            )
+        );
+        eprintln!("index slot bytes submitted={payload} dense={}", dense.len());
+    }
+
     fn one_prefix_statistics() -> RelationalIndexStatistics {
         RelationalIndexStatistics {
             leading_prefixes: vec![RelationalIndexPrefixStatistics {
@@ -3449,5 +3692,298 @@ mod lock_tests {
                 51, 12, 150, 204, 212, 161, 190, 17, 109, 5, 54, 154, 150, 61,
             ]
         );
+    }
+
+    #[test]
+    fn snapshot_at_epoch_omits_recovery_builder_and_preserves_metadata() {
+        let dir = std::env::temp_dir().join(format!(
+            "hawdb-index-shadow-snapshot-test-{}",
+            std::process::id()
+        ));
+        let mut state =
+            RelationalIndexShadowState::new(crate::config::RelationalIndexMode::DemandPaged);
+        state.expected_previous_generation = Some(4);
+        state.recovery_builder = Some(
+            recovery::RelationalIndexRecoveryBuilder::new(
+                &dir,
+                4,
+                10,
+                recovery::RelationalIndexRecoveryConfig::default(),
+            )
+            .unwrap(),
+        );
+        let snapshot = state.snapshot_at_epoch(10);
+        assert!(snapshot.recovery_builder.is_none());
+        assert!(state.recovery_builder.is_some());
+        assert_eq!(snapshot.mode, state.mode);
+        assert_eq!(snapshot.expected_previous_generation, Some(4));
+        assert_eq!(snapshot.live_limits, state.live_limits);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn newer_index_shadow_manifest_magic_returns_typed_unsupported_format() {
+        let error = RelationalIndexShadowManifest::decode(
+            b"SKRIDXM2",
+            RelationalIndexShadowConfig::default(),
+        )
+        .expect_err("SKRIDXM2 must refuse");
+        assert!(matches!(
+            error,
+            RelationalIndexShadowError::UnsupportedFormat(
+                hawdb_core::StorageFormatError::UnsupportedVersion {
+                    format: hawdb_core::RELATIONAL_INDEX_SHADOW_FORMAT,
+                    found: 2,
+                    supported: 1,
+                }
+            )
+        ));
+    }
+
+    #[test]
+    fn index_shadow_writer_advances_checkpoint_work_progress() {
+        use crate::relational::{
+            RelationalColumnSchema, RelationalIndexSchema, RelationalInsertMode,
+            RelationalMutationLimits, RelationalOverflowConfig, RelationalRow,
+            RelationalTransaction, RelationalWrite,
+        };
+        use std::sync::{
+            atomic::{AtomicU64, Ordering},
+            Arc,
+        };
+
+        let dir = std::env::temp_dir().join(format!(
+            "hawdb-index-shadow-work-progress-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let schema = RelationalTableSchema {
+            materialized_view: None,
+            name: "events".to_string(),
+            columns: vec![
+                RelationalColumnSchema {
+                    name: "id".to_string(),
+                    scalar_type: RelationalScalarType::BigInt,
+                    nullable: false,
+                    default: None,
+                },
+                RelationalColumnSchema {
+                    name: "seq".to_string(),
+                    scalar_type: RelationalScalarType::BigInt,
+                    nullable: false,
+                    default: None,
+                },
+            ],
+            primary_key: vec!["id".to_string()],
+            unique_constraints: Vec::new(),
+            foreign_keys: Vec::new(),
+            indexes: vec![RelationalIndexSchema {
+                name: "events_seq_idx".to_string(),
+                columns: vec!["seq".to_string()],
+                included_columns: Vec::new(),
+                unique: false,
+                predicate: None,
+            }],
+        };
+        let rows = (0..160_i64)
+            .map(|i| {
+                RelationalRow::new(vec![
+                    RelationalValue::BigInt(i),
+                    RelationalValue::BigInt(i * 3),
+                ])
+            })
+            .collect();
+        let state = RelationalState::default()
+            .stage_transaction(
+                RelationalTransaction {
+                    writes: vec![
+                        RelationalWrite::CreateTable(schema),
+                        RelationalWrite::Insert {
+                            table: "events".to_string(),
+                            rows,
+                            mode: RelationalInsertMode::Error,
+                        },
+                    ],
+                },
+                RelationalMutationLimits::default(),
+                RelationalOverflowConfig::default(),
+            )
+            .unwrap();
+
+        let progress = Arc::new(AtomicU64::new(0));
+        let work = crate::background::CheckpointWorkContext::default()
+            .with_progress_counter(Arc::clone(&progress));
+        let writer = RelationalIndexShadowWriter::new(RelationalIndexShadowConfig::default())
+            .with_work_context(&work);
+        writer.publish_generation(&dir, &state, 1, 1).unwrap();
+        assert!(
+            progress.load(Ordering::Acquire) >= 4,
+            "expected index shadow writer to tick progress across primary and secondary builds, got {}",
+            progress.load(Ordering::Acquire)
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn work_error_preserves_nested_stop_reasons_and_file_descriptors() {
+        let reason = hawdb_core::RuntimeCancellationReason::Cancelled;
+        for err in [
+            crate::background::CheckpointWorkError::Stopped(reason),
+            crate::background::CheckpointWorkError::Io(hawdb_core::RuntimeIoWaveError::Stopped(
+                reason,
+            )),
+            crate::background::CheckpointWorkError::Memory(
+                hawdb_core::RuntimeMemoryError::Stopped(reason),
+            ),
+        ] {
+            assert!(
+                matches!(work_error(err), RelationalIndexShadowError::Stopped(got) if got == reason),
+                "expected typed Stopped({reason:?})"
+            );
+        }
+        let fd_err = hawdb_core::error::FileDescriptorError::BudgetExceeded {
+            requested: 1,
+            available: 0,
+            limit: 4,
+        };
+        assert!(matches!(
+            work_error(crate::background::CheckpointWorkError::FileDescriptors(
+                fd_err
+            )),
+            RelationalIndexShadowError::FileDescriptors(_)
+        ));
+    }
+
+    #[test]
+    fn tree_writer_reuses_buffers_and_preserves_order_and_empty_key_errors() {
+        let config = RelationalIndexShadowConfig::default();
+        let nonce = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let path = std::env::temp_dir().join(format!(
+            "hawdb-tree-writer-reuse-test-{}-{nonce}.tmp",
+            std::process::id()
+        ));
+
+        // 1) Empty key boundary + exact ordering error messages + error precedence.
+        {
+            let file = File::create(&path).expect("create test file");
+            let mut pages = SlotWriter::new(file, 1, 1, config.page_limits);
+            let mut tree = TreeWriter::new(
+                &mut pages,
+                IndexIdentity {
+                    namespace: "items".to_string(),
+                    name: "u_idx".to_string(),
+                },
+                RelationalIndexRole::DeclaredUnique,
+                Sha256Digest::from_bytes([0u8; 32]),
+                0,
+                config.max_build_metadata_bytes.get(),
+            );
+            // Manually mark an empty last key to assert has_last_key rejects a subsequent empty key.
+            tree.has_last_key = true;
+            tree.last_key.clear();
+            let err = tree
+                .push(IndexLeafEntry {
+                    key: Vec::new(),
+                    posting: IndexLeafPosting::Inline(vec![IndexRowId::new(vec![1])]),
+                })
+                .expect_err("empty key following empty last_key must be rejected");
+            assert!(matches!(
+                err,
+                RelationalIndexShadowError::Corrupt(message)
+                    if message == "index items.u_idx does not encode to strictly ordered keys"
+            ));
+
+            // Reset and verify valid key followed by duplicate/smaller key fails with exact message.
+            let sample_key =
+                encode_ordered_relational_key(&RelationalKey(vec![RelationalValue::BigInt(2)]))
+                    .expect("encode sample key");
+            tree.has_last_key = false;
+            tree.push(IndexLeafEntry {
+                key: sample_key.clone(),
+                posting: IndexLeafPosting::Inline(vec![IndexRowId::new(vec![1])]),
+            })
+            .expect("first non-empty key succeeds");
+            let err = tree
+                .push(IndexLeafEntry {
+                    key: sample_key,
+                    posting: IndexLeafPosting::Inline(vec![IndexRowId::new(vec![2])]),
+                })
+                .expect_err("duplicate key must fail");
+            assert!(matches!(
+                err,
+                RelationalIndexShadowError::Corrupt(message)
+                    if message == "index items.u_idx does not encode to strictly ordered keys"
+            ));
+
+            // Unique out-of-order row_ids keep "not strictly ordered" precedence over "duplicate keys".
+            let err = tree
+                .write_encoded_postings([Ok(vec![5]), Ok(vec![3])], true)
+                .expect_err("out-of-order unique row_ids must fail");
+            assert!(matches!(
+                err,
+                RelationalIndexShadowError::Corrupt(message)
+                    if message == "relational index posting row ids are not strictly ordered"
+            ));
+
+            // Unique strictly increasing row_ids fail with exact duplicate-key message using borrowed identity.
+            let err = tree
+                .write_encoded_postings([Ok(vec![1]), Ok(vec![2])], true)
+                .expect_err("multiple unique row_ids must fail");
+            assert!(matches!(
+                err,
+                RelationalIndexShadowError::Corrupt(message)
+                    if message == "unique relational index items.u_idx contains duplicate keys"
+            ));
+        }
+
+        // 2) Allocation check: 1,000 distinct unique keys reuse last_key & previous_row_id and never clone identity.
+        {
+            let keys: Vec<Vec<u8>> = (0..1_000i64)
+                .map(|k| {
+                    encode_ordered_relational_key(&RelationalKey(vec![RelationalValue::BigInt(k)]))
+                        .expect("encode key")
+                })
+                .collect();
+            let row_ids: Vec<Vec<u8>> = keys.clone();
+            let file = File::create(&path).expect("create alloc test file");
+            let mut pages = SlotWriter::new(file, 1, 1, config.page_limits);
+            let mut tree = TreeWriter::new(
+                &mut pages,
+                IndexIdentity {
+                    namespace: "items".to_string(),
+                    name: "u_idx".to_string(),
+                },
+                RelationalIndexRole::DeclaredUnique,
+                Sha256Digest::from_bytes([0u8; 32]),
+                1,
+                config.max_build_metadata_bytes.get(),
+            );
+            let obs = crate::test_allocator::AllocationObservation::start_all();
+            for (key, row_id) in keys.into_iter().zip(row_ids) {
+                let posting = tree
+                    .write_encoded_postings([Ok(row_id)], true)
+                    .expect("write single unique posting");
+                tree.push(IndexLeafEntry { key, posting })
+                    .expect("push ordered leaf entry");
+            }
+            let stats = obs.finish_stats();
+            // Previously: ~5,000+ allocations (last_key clone + 2 identity String clones + previous row_id clone + inline Vec).
+            // Now: only 1 inline Vec per key + leaf/page Vecs + 2 reused scratch buffers (last_key, previous_row_id).
+            assert!(
+                stats.allocations <= 1_100,
+                "expected reused buffers to keep allocations <= 1100 for 1000 unique keys, got {}",
+                stats.allocations
+            );
+            let (root, _peak) = tree.finish().expect("finish tree");
+            assert!(root.root_page_id.get() >= 1);
+        }
+
+        let _ = std::fs::remove_file(&path);
     }
 }

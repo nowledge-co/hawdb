@@ -188,12 +188,15 @@ impl Database {
         durability: ProjectionSourceDurability,
         limits: RegisteredConsumerLimits,
     ) -> CatchUpResult<SearchProjectionConsumerCatchUpReport> {
-        let preparation =
-            self.reserve_covered_consumer_with_limits(consumer, covered, durability, limits)?;
-        let prepared = preparation.prepare();
-        Ok(self
-            .publish_search_projection_consumer_prepared_update(prepared)?
-            .into_report())
+        let scope = covered.base.task.clone();
+        hawdb_storage::branch_project::with_catalog_lock_wait(Some(&scope), || {
+            let preparation =
+                self.reserve_covered_consumer_with_limits(consumer, covered, durability, limits)?;
+            let prepared = preparation.prepare();
+            Ok(self
+                .publish_search_projection_consumer_prepared_update(prepared)?
+                .into_report())
+        })
     }
 
     /// Reserve native custody under the owner, then release its guard before
@@ -214,6 +217,21 @@ impl Database {
     }
 
     fn reserve_covered_consumer_with_limits<'consumer>(
+        &mut self,
+        consumer: &'consumer mut SearchProjectionConsumer,
+        covered: ProjectionCoveredConsumerUpdate,
+        durability: ProjectionSourceDurability,
+        limits: RegisteredConsumerLimits,
+    ) -> CatchUpResult<ProjectionConsumerPreparation<'consumer>> {
+        let scope = covered.base.task.clone();
+        hawdb_storage::branch_project::with_catalog_lock_wait(Some(&scope), || {
+            self.reserve_covered_consumer_with_limits_in_scope(
+                consumer, covered, durability, limits,
+            )
+        })
+    }
+
+    fn reserve_covered_consumer_with_limits_in_scope<'consumer>(
         &mut self,
         consumer: &'consumer mut SearchProjectionConsumer,
         covered: ProjectionCoveredConsumerUpdate,
@@ -260,6 +278,12 @@ impl Database {
         }
         // Idle compared records retain no execution slot. Re-admit and settle
         // deterministic resident/reader refusals before reserving a birth.
+        self.ensure_disk_capacity_admits_write("search_projection_consumer_covered_update", 0)?;
+        self.ensure_disk_capacity_admits_directory(
+            "search_projection_consumer_covered_update",
+            consumer.projection().captured_parent()?,
+            0,
+        )?;
         let permit = self.consumer_publication_permit()?;
         let documents = covered.documents.admit_publication(
             Arc::clone(&permit),
@@ -278,7 +302,8 @@ impl Database {
                 requested: error.requested,
                 used: 0,
                 budget: error.available,
-                budget_option: "RuntimeGovernor.available_retained_memory_bytes",
+                budget_option:
+                    hawdb_core::ResourceBudgetOption::RuntimeGovernorAvailableRetainedMemoryBytes,
                 message: error.to_string(),
                 // The governor decided: within its capacity, other work holds the memory.
                 retryable: error.retryable,
@@ -324,6 +349,19 @@ impl Database {
     /// resident retirement are outside this database borrow. A lost reply still
     /// requires native resolution; source validation never rolls selection back.
     pub fn publish_search_projection_consumer_prepared_update(
+        &mut self,
+        update: ProjectionPreparedConsumerUpdate<'_>,
+    ) -> CatchUpResult<ProjectionConsumerPublication> {
+        let scope = update
+            .context
+            .as_ref()
+            .map(|context| context.base.task.clone());
+        hawdb_storage::branch_project::with_catalog_lock_wait(scope.as_ref(), || {
+            self.publish_search_projection_consumer_prepared_update_in_scope(update)
+        })
+    }
+
+    fn publish_search_projection_consumer_prepared_update_in_scope(
         &mut self,
         mut update: ProjectionPreparedConsumerUpdate<'_>,
     ) -> CatchUpResult<ProjectionConsumerPublication> {

@@ -35,8 +35,8 @@ use hawdb_plan_cypher::{
     BatchMutationOperation, BatchMutationValue, PhysicalPlan, Predicate,
     SetNodePropertiesReturnMode,
 };
-use hawdb_storage::mutation::evaluate::evaluate_node_set_value;
-use hawdb_storage::{
+use hawdb_storage_contracts::mutation::evaluate::evaluate_node_set_value;
+use hawdb_storage_contracts::{
     mutation::{GraphMutation, MatchedRelationshipCreate, MutationLimits, NodeSetAssignment},
     NodeId,
 };
@@ -45,6 +45,9 @@ use std::collections::BTreeMap;
 mod endpoints;
 mod relationship;
 pub use endpoints::resolve_relationship_merge_endpoints;
+pub(super) use endpoints::{
+    resolve_matched_relationship_endpoints, EndpointResolutionLedger, MatchedEndpointKind,
+};
 
 /// Executes a mutation plan with the default execution memory configuration.
 pub fn execute_mutation_with_store(
@@ -74,7 +77,7 @@ pub struct MutationExecution {
 }
 
 impl MutationExecution {
-    fn from_summary(summary: hawdb_storage::mutation::MutationSummary) -> Self {
+    fn from_summary(summary: crate::store::GraphMutationOutcome) -> Self {
         Self {
             rows: summary.rows,
             counters: summary.counters,
@@ -146,7 +149,7 @@ pub fn execute_mutation_counted(
         let ledger = QueryMemoryLedger::for_query(memory, task_context)?;
         let mut staged =
             stage_unwind_mutations(rows, variable, operation, limits, &ledger, task_context)?;
-        staged.resolve_endpoints(catalog, &*store, limits, memory, task_context)?;
+        staged.resolve_endpoints(catalog, &*store, limits, task_context)?;
         return commit_staged_mutations_counted(
             plan,
             staged,
@@ -201,17 +204,21 @@ pub fn execute_mutation_counted(
     } = plan
     {
         return execute_set_node_properties_return_with_limits(
-            variable,
-            label,
-            predicate.as_ref(),
-            assignments,
-            returns,
+            SetNodePropertiesReturnSpec {
+                variable,
+                label,
+                predicate: predicate.as_ref(),
+                assignments,
+                returns,
+            },
             catalog,
             store,
-            limits,
-            output_limits,
-            memory,
-            task_context,
+            SetNodePropertiesReturnContext {
+                limits,
+                output_limits,
+                memory,
+                task_context,
+            },
         );
     }
     match mutation_command(plan) {
@@ -472,7 +479,7 @@ pub fn materialize_unwind_mutations(
 }
 
 /// [`materialize_unwind_mutations`] as a staged batch, ready for
-/// [`StagedMutations::resolve_matched_endpoints`]. The mutation list keeps the
+/// [`StagedMutations::resolve_endpoints`]. The mutation list keeps the
 /// `UNWIND` contract and is bounded by `limits` only; endpoint resolution
 /// charges its scans, id maps and the id lists it copies into the endpoint
 /// filters to `ledger`.
@@ -618,7 +625,9 @@ fn resolve_row_mutation(
                     .any(|value| matches!(value, Value::Null))
                 {
                     // Cypher equality with NULL never binds an endpoint.
-                    Some(hawdb_storage::mutation::PropertyFilter::Or(Vec::new()))
+                    Some(hawdb_storage_contracts::mutation::PropertyFilter::Or(
+                        Vec::new(),
+                    ))
                 } else {
                     property_filter_from_properties(properties)
                 }
@@ -633,7 +642,7 @@ fn resolve_row_mutation(
                 )));
             }
             Ok(Some(GraphMutation::MergeRelationshipsBetweenMatches(
-                hawdb_storage::mutation::MatchedRelationshipMerge {
+                hawdb_storage_contracts::mutation::MatchedRelationshipMerge {
                     source_label: merge.source_label.clone(),
                     source_filter: endpoint_filter(&source),
                     target_label: merge.target_label.clone(),
@@ -655,7 +664,7 @@ fn resolve_row_mutation(
             Ok(Some(GraphMutation::SetMatchedNodes(
                 nodes
                     .iter()
-                    .map(|node| hawdb_storage::mutation::MatchedNodeSet {
+                    .map(|node| hawdb_storage_contracts::mutation::MatchedNodeSet {
                         label: node.label.clone(),
                         filter: property_filter_from_properties(&node.properties),
                         assignments: node.assignments.clone(),
@@ -780,6 +789,26 @@ fn resolve_row_value(value: &BatchMutationValue, variable: &str, row: &Value) ->
         }
         BatchMutationValue::Converted { function, input } => {
             function.apply_unaccounted(&resolve_row_value(input, variable, row)?)
+        }
+        BatchMutationValue::Map(entries) => entries
+            .iter()
+            .map(|(key, entry)| Ok((key.clone(), resolve_row_value(entry, variable, row)?)))
+            .collect::<Result<BTreeMap<_, _>>>()
+            .map(Value::Map),
+        BatchMutationValue::Temporal {
+            function,
+            arguments,
+        } => {
+            let arguments = arguments
+                .iter()
+                .map(|argument| resolve_row_value(argument, variable, row))
+                .collect::<Result<Vec<_>>>()?;
+            hawdb_core::temporal::evaluate(
+                *function,
+                &arguments,
+                hawdb_core::temporal::statement_now(),
+            )
+            .map_err(|error| HawDBError::Semantic(error.to_string()))
         }
     }
 }
@@ -935,7 +964,7 @@ pub fn materialize_node_mutation(
     else {
         return Ok(None);
     };
-    let filter = Some(hawdb_storage::mutation::PropertyFilter::IdIn {
+    let filter = Some(hawdb_storage_contracts::mutation::PropertyFilter::IdIn {
         values: ids.into_iter().map(|id| Value::Int(id.0 as i64)).collect(),
     });
     Ok(Some(match action {
@@ -1065,7 +1094,7 @@ impl PreflightPredicateMemory {
                 crate::QueryMemoryClass::ExternalRead,
                 "mutation preflight predicate",
                 memory.query_memory_bytes,
-                "ExecutionMemoryConfig.query_memory_bytes",
+                hawdb_core::ResourceBudgetOption::ExecutionMemoryConfigQueryMemoryBytes,
             ),
         }
     }
@@ -1098,20 +1127,40 @@ enum NodeMutationPreflightAction {
     Delete { detach: bool },
 }
 
-#[allow(clippy::too_many_arguments)]
-fn execute_set_node_properties_return_with_limits(
-    variable: &str,
-    label: &str,
-    predicate: Option<&Predicate>,
-    assignments: &[hawdb_plan_cypher::SetAssignment],
-    returns: &SetNodePropertiesReturnMode,
-    catalog: &mut Catalog,
-    store: &mut dyn GraphExecutionWrite,
+struct SetNodePropertiesReturnSpec<'a> {
+    variable: &'a str,
+    label: &'a str,
+    predicate: Option<&'a Predicate>,
+    assignments: &'a [hawdb_plan_cypher::SetAssignment],
+    returns: &'a SetNodePropertiesReturnMode,
+}
+
+struct SetNodePropertiesReturnContext<'a> {
     limits: MutationLimits,
     output_limits: OutputLimits,
-    memory: &ExecutionMemoryConfig,
-    task_context: Option<&RuntimeTaskContext>,
+    memory: &'a ExecutionMemoryConfig,
+    task_context: Option<&'a RuntimeTaskContext>,
+}
+
+fn execute_set_node_properties_return_with_limits(
+    spec: SetNodePropertiesReturnSpec<'_>,
+    catalog: &mut Catalog,
+    store: &mut dyn GraphExecutionWrite,
+    context: SetNodePropertiesReturnContext<'_>,
 ) -> Result<MutationExecution> {
+    let SetNodePropertiesReturnSpec {
+        variable,
+        label,
+        predicate,
+        assignments,
+        returns,
+    } = spec;
+    let SetNodePropertiesReturnContext {
+        limits,
+        output_limits,
+        memory,
+        task_context,
+    } = context;
     let assignments = assignments
         .iter()
         .map(node_set_assignment)

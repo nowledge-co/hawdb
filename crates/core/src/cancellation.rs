@@ -30,7 +30,9 @@ const RESOURCE_EXHAUSTED: u8 = 2;
 
 #[derive(Debug, Clone)]
 pub struct RuntimeCancellationToken {
-    state: Arc<RuntimeCancellationState>,
+    /// `None` represents an immutable uncancelled token with zero heap
+    /// allocation (`Option<Arc<_>>` has the same size as `Arc<_>`).
+    state: Option<Arc<RuntimeCancellationState>>,
 }
 
 #[derive(Debug)]
@@ -46,12 +48,12 @@ struct RuntimeCancellationState {
 impl Default for RuntimeCancellationToken {
     fn default() -> Self {
         Self {
-            state: Arc::new(RuntimeCancellationState {
+            state: Some(Arc::new(RuntimeCancellationState {
                 cancellation_reason: AtomicU8::new(NOT_CANCELLED),
                 parents: [None, None],
                 next_waiter_id: AtomicU64::new(1),
                 waiters: Mutex::new(BTreeMap::new()),
-            }),
+            })),
         }
     }
 }
@@ -59,6 +61,16 @@ impl Default for RuntimeCancellationToken {
 impl RuntimeCancellationToken {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Returns a zero-allocation token that can never transition to cancelled.
+    ///
+    /// Intended for internal fallback paths that only poll cancellation state
+    /// when a caller supplied no cancellation token. Calling [`Self::cancel`]
+    /// or [`Self::cancel_for_resource_exhaustion`] returns `false`.
+    #[inline]
+    pub const fn uncancelled() -> Self {
+        Self { state: None }
     }
 
     pub fn cancel(&self) -> bool {
@@ -73,8 +85,10 @@ impl RuntimeCancellationToken {
     }
 
     fn cancel_with_code(&self, reason: u8) -> bool {
-        if self
-            .state
+        let Some(state) = self.state.as_ref() else {
+            return false;
+        };
+        if state
             .cancellation_reason
             .compare_exchange(NOT_CANCELLED, reason, Ordering::AcqRel, Ordering::Acquire)
             .is_err()
@@ -82,8 +96,7 @@ impl RuntimeCancellationToken {
             return false;
         }
         let waiters = {
-            let mut waiters = self
-                .state
+            let mut waiters = state
                 .waiters
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
@@ -106,11 +119,12 @@ impl RuntimeCancellationToken {
     /// which selects the same reason in the same depth-first order.
     #[inline]
     fn reason(&self) -> Option<RuntimeCancellationReason> {
-        let code = self.state.cancellation_reason.load(Ordering::Acquire);
-        if code == NOT_CANCELLED && self.state.parents[0].is_none() {
+        let state = self.state.as_ref()?;
+        let code = state.cancellation_reason.load(Ordering::Acquire);
+        if code == NOT_CANCELLED && state.parents[0].is_none() {
             return None;
         }
-        Self::reason_of(&self.state, code)
+        Self::reason_of(state, code)
     }
 
     #[cold]
@@ -128,27 +142,33 @@ impl RuntimeCancellationToken {
     }
 
     pub fn child(&self) -> Self {
+        if self.state.is_none() {
+            return Self::new();
+        }
         Self {
-            state: Arc::new(RuntimeCancellationState {
+            state: Some(Arc::new(RuntimeCancellationState {
                 cancellation_reason: AtomicU8::new(NOT_CANCELLED),
                 parents: [Some(self.clone()), None],
                 next_waiter_id: AtomicU64::new(1),
                 waiters: Mutex::new(BTreeMap::new()),
-            }),
+            })),
         }
     }
 
     fn linked(&self, other: &Self) -> Self {
-        if Arc::ptr_eq(&self.state, &other.state) {
-            return self.child();
-        }
-        Self {
-            state: Arc::new(RuntimeCancellationState {
-                cancellation_reason: AtomicU8::new(NOT_CANCELLED),
-                parents: [Some(self.clone()), Some(other.clone())],
-                next_waiter_id: AtomicU64::new(1),
-                waiters: Mutex::new(BTreeMap::new()),
-            }),
+        match (&self.state, &other.state) {
+            (None, None) => Self::new(),
+            (Some(_), None) => self.child(),
+            (None, Some(_)) => other.child(),
+            (Some(left), Some(right)) if Arc::ptr_eq(left, right) => self.child(),
+            (Some(_), Some(_)) => Self {
+                state: Some(Arc::new(RuntimeCancellationState {
+                    cancellation_reason: AtomicU8::new(NOT_CANCELLED),
+                    parents: [Some(self.clone()), Some(other.clone())],
+                    next_waiter_id: AtomicU64::new(1),
+                    waiters: Mutex::new(BTreeMap::new()),
+                })),
+            },
         }
     }
 
@@ -180,25 +200,30 @@ impl Future for RuntimeCancellationFuture<'_> {
             return Poll::Ready(());
         }
 
+        if self.token.state.is_none() {
+            return Poll::Pending;
+        }
         if self.registrations.is_empty() {
             let mut pending = vec![self.token];
             let mut visited = BTreeSet::new();
             while let Some(current) = pending.pop() {
-                if !visited.insert(Arc::as_ptr(&current.state)) {
+                let Some(state) = current.state.as_ref() else {
+                    continue;
+                };
+                if !visited.insert(Arc::as_ptr(state)) {
                     continue;
                 }
-                let waiter_id = current.state.next_waiter_id.fetch_add(1, Ordering::Relaxed);
-                current
-                    .state
+                let waiter_id = state.next_waiter_id.fetch_add(1, Ordering::Relaxed);
+                state
                     .waiters
                     .lock()
                     .unwrap_or_else(|poisoned| poisoned.into_inner())
                     .insert(waiter_id, context.waker().clone());
                 self.registrations.push(RuntimeCancellationRegistration {
-                    state: Arc::downgrade(&current.state),
+                    state: Arc::downgrade(state),
                     waiter_id,
                 });
-                pending.extend(current.state.parents.iter().flatten());
+                pending.extend(state.parents.iter().flatten());
             }
         } else {
             for registration in &self.registrations {
@@ -241,6 +266,18 @@ impl Drop for RuntimeCancellationFuture<'_> {
 pub trait RuntimeIoWavePermit: Debug + Send {}
 
 impl<T: Debug + Send> RuntimeIoWavePermit for T {}
+
+/// Execution-owned hook for cooperatively yielding a long-running background
+/// permit when another waiter is queued on the runtime governor.
+pub trait RuntimeYieldController: Debug + Send + Sync {
+    /// Yields and reacquires execution capacity if another waiter is queued.
+    fn maybe_yield(&self) -> crate::Result<()>;
+
+    /// Total number of cooperative yields performed by this controller.
+    fn yield_count(&self) -> u64 {
+        0
+    }
+}
 
 /// Execution-owned hook for acquiring the I/O capacity declared at admission.
 pub trait RuntimeIoWaveController: Debug + Send + Sync {
@@ -310,7 +347,8 @@ pub use admission::{
     DEFAULT_MAINTENANCE_ADMISSION_WAIT,
 };
 pub use memory::{
-    RuntimeMemoryController, RuntimeMemoryError, RuntimeMemoryPermit, RuntimeMemoryTarget,
+    RuntimeMemoryBenefit, RuntimeMemoryBenefitGuard, RuntimeMemoryController, RuntimeMemoryError,
+    RuntimeMemoryPermit, RuntimeMemoryPhase, RuntimeMemoryTarget,
 };
 
 #[derive(Debug, Clone)]
@@ -323,6 +361,7 @@ pub struct RuntimeTaskContext {
     memory_controller: Option<Arc<dyn RuntimeMemoryController>>,
     memory_target: Option<Arc<dyn RuntimeMemoryTarget>>,
     io_wave_controller: Option<Arc<dyn RuntimeIoWaveController>>,
+    yield_controller: Option<Arc<dyn RuntimeYieldController>>,
     work_budget: Option<Arc<work::RuntimeWorkBudget>>,
     admission_priority: RuntimeWorkPriority,
     admission_queue_priority: RuntimeWorkPriority,
@@ -382,6 +421,7 @@ impl RuntimeTaskContext {
             memory_controller: None,
             memory_target: None,
             io_wave_controller: None,
+            yield_controller: None,
             work_budget: None,
             admission_priority: RuntimeWorkPriority::Foreground,
             admission_queue_priority: RuntimeWorkPriority::Foreground,
@@ -415,6 +455,7 @@ impl RuntimeTaskContext {
             memory_controller: self.memory_controller.clone(),
             memory_target: self.memory_target.clone(),
             io_wave_controller: self.io_wave_controller.clone(),
+            yield_controller: self.yield_controller.clone(),
             work_budget: self.work_budget.clone(),
             admission_priority: self.admission_priority,
             admission_queue_priority: self.admission_queue_priority,
@@ -475,6 +516,11 @@ impl RuntimeTaskContext {
                 &self.io_wave_controller,
                 &request.io_wave_controller,
                 "I/O",
+            )?,
+            yield_controller: controller(
+                &self.yield_controller,
+                &request.yield_controller,
+                "yield",
             )?,
             work_budget: work::RuntimeWorkBudget::intersect(
                 &self.work_budget,
@@ -717,6 +763,30 @@ impl RuntimeTaskContext {
             || self.io_wave_controller.is_some()
     }
 
+    /// Experimental query-ledger admission attached by a typed memory target.
+    /// Existing static query limits remain authoritative.
+    #[doc(hidden)]
+    pub fn query_memory_controller(
+        &self,
+    ) -> Option<(&Arc<dyn RuntimeMemoryController>, NonZeroUsize)> {
+        self.memory_target
+            .as_ref()
+            .and_then(|target| target.query_memory_controller())
+    }
+
+    /// Returns a governor-backed cumulative working-memory controller for this
+    /// task's existing permit reservation when `memory_target` belongs to a
+    /// live runtime governor (#2078).
+    #[doc(hidden)]
+    pub fn target_reserved_memory_controller(
+        &self,
+        ceiling_bytes: u64,
+    ) -> Option<Arc<dyn RuntimeMemoryController>> {
+        self.memory_target
+            .as_ref()
+            .and_then(|target| target.reserved_memory_controller(ceiling_bytes))
+    }
+
     /// Carries host-driven pressure feedback to revocable operator work areas.
     pub fn with_memory_target(mut self, target: Arc<dyn RuntimeMemoryTarget>) -> Self {
         self.memory_target = Some(target);
@@ -729,6 +799,47 @@ impl RuntimeTaskContext {
         self.memory_target.as_ref().map_or(hard_limit, |target| {
             target.target_bytes(hard_limit).min(hard_limit)
         })
+    }
+
+    /// Return unused capacity at an operator safe point, outside ledger locks.
+    /// This is not permission to release any live allocation or result.
+    #[doc(hidden)]
+    pub fn reclaim_unused_memory(&self) -> u64 {
+        self.memory_target
+            .as_ref()
+            .map_or(0, |target| target.reclaim_unused())
+    }
+
+    /// Sample only at a benefit-aware phase boundary. This can inspect peers.
+    #[doc(hidden)]
+    pub fn memory_benefit_target(&self, hard_limit: u64) -> u64 {
+        self.memory_target.as_ref().map_or(hard_limit, |target| {
+            target.benefit_target_bytes(hard_limit).min(hard_limit)
+        })
+    }
+
+    #[doc(hidden)]
+    pub fn memory_benefit_enabled(&self) -> bool {
+        self.memory_target
+            .as_ref()
+            .is_some_and(|target| target.memory_benefit_enabled())
+    }
+
+    #[doc(hidden)]
+    pub fn observe_memory_benefit(
+        &self,
+        benefit: RuntimeMemoryBenefit,
+    ) -> Option<Box<dyn RuntimeMemoryBenefitGuard>> {
+        self.memory_target
+            .as_ref()
+            .and_then(|target| target.observe_memory_benefit(benefit))
+    }
+
+    #[doc(hidden)]
+    pub fn external_graph_spill_enabled(&self) -> bool {
+        self.memory_target
+            .as_ref()
+            .is_some_and(|target| target.external_graph_spill_enabled())
     }
 
     /// Binds actual allocation ownership to an already admitted task.
@@ -802,6 +913,23 @@ impl RuntimeTaskContext {
     /// inside an admitted query).
     pub fn without_io_wave_controller(mut self) -> Self {
         self.io_wave_controller = None;
+        self
+    }
+
+    /// Binds a cooperative yield controller for long-running background work.
+    pub fn with_yield_controller(mut self, controller: Arc<dyn RuntimeYieldController>) -> Self {
+        self.yield_controller = Some(controller);
+        self
+    }
+
+    /// Returns the bound cooperative yield controller, if any.
+    pub fn yield_controller(&self) -> Option<&Arc<dyn RuntimeYieldController>> {
+        self.yield_controller.as_ref()
+    }
+
+    /// Drops any cooperative yield controller for non-yielding child contexts.
+    pub fn without_yield_controller(mut self) -> Self {
+        self.yield_controller = None;
         self
     }
 
@@ -899,6 +1027,18 @@ impl RuntimeTaskContext {
         self.check_cancellation()?;
         if self.deadline.is_some() {
             self.check_deadline_at(Instant::now())?;
+        }
+        Ok(())
+    }
+
+    /// Checks cancellation/deadline and cooperatively yields execution capacity
+    /// at safe single-thread boundaries when another governor waiter is queued.
+    #[inline]
+    pub fn yield_checkpoint(&self) -> crate::Result<()> {
+        self.checkpoint()
+            .map_err(crate::HawDBError::RuntimeTaskStopped)?;
+        if let Some(controller) = &self.yield_controller {
+            controller.maybe_yield()?;
         }
         Ok(())
     }
@@ -1101,7 +1241,7 @@ mod tests {
         // Root tokens answer from their own state; descendants walk parents
         // depth first, first parent before second (#1651).
         let root = RuntimeCancellationToken::new();
-        assert!(root.state.parents[0].is_none());
+        assert!(root.state.as_ref().unwrap().parents[0].is_none());
         assert_eq!(root.reason(), None);
         let first = RuntimeCancellationToken::new();
         let second = RuntimeCancellationToken::new();
@@ -1273,13 +1413,45 @@ mod tests {
         let mut context = Context::from_waker(&waker);
         let mut cancelled = Box::pin(combined.cancellation().cancelled());
         assert!(cancelled.as_mut().poll(&mut context).is_pending());
-        assert_eq!(parent.cancellation.state.waiters.lock().unwrap().len(), 1);
-        assert_eq!(request.cancellation.state.waiters.lock().unwrap().len(), 1);
+        assert_eq!(
+            parent
+                .cancellation
+                .state
+                .as_ref()
+                .unwrap()
+                .waiters
+                .lock()
+                .unwrap()
+                .len(),
+            1
+        );
+        assert_eq!(
+            request
+                .cancellation
+                .state
+                .as_ref()
+                .unwrap()
+                .waiters
+                .lock()
+                .unwrap()
+                .len(),
+            1
+        );
         drop(cancelled);
-        assert!(parent.cancellation.state.waiters.lock().unwrap().is_empty());
+        assert!(parent
+            .cancellation
+            .state
+            .as_ref()
+            .unwrap()
+            .waiters
+            .lock()
+            .unwrap()
+            .is_empty());
         assert!(request
             .cancellation
             .state
+            .as_ref()
+            .unwrap()
             .waiters
             .lock()
             .unwrap()

@@ -28,6 +28,17 @@ pub(super) fn lower(logical: &LogicalPlan) -> Option<PhysicalPlan> {
         LogicalPlan::CreateNodeTable { name } => {
             Some(PhysicalPlan::CreateNodeTable { name: name.clone() })
         }
+        LogicalPlan::CreateNodeTableWithSchema {
+            name,
+            if_not_exists,
+            columns,
+            primary_key,
+        } => Some(PhysicalPlan::CreateNodeTableWithSchema {
+            name: name.clone(),
+            if_not_exists: *if_not_exists,
+            columns: columns.clone(),
+            primary_key: primary_key.clone(),
+        }),
         LogicalPlan::CreateRelationshipTable { name } => {
             Some(PhysicalPlan::CreateRelationshipTable { name: name.clone() })
         }
@@ -65,6 +76,17 @@ pub(super) fn lower(logical: &LogicalPlan) -> Option<PhysicalPlan> {
             table: table.clone(),
             property: property.clone(),
             state: *state,
+        }),
+        LogicalPlan::AlterPropertyDefault {
+            table_kind,
+            table,
+            property,
+            default,
+        } => Some(PhysicalPlan::AlterPropertyDefault {
+            table_kind: *table_kind,
+            table: table.clone(),
+            property: property.clone(),
+            default: default.clone(),
         }),
         LogicalPlan::CreateIndex { label, property } => Some(PhysicalPlan::CreateIndex {
             label: label.clone(),

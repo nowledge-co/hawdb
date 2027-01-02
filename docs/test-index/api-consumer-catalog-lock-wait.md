@@ -17,3 +17,6 @@ refused at once), held past a 300 ms explicit wait it is `BranchBusy` with
 its wait and nothing registered, and a cancellation stops the wait.
 `setup_consumer` in `tests/support/registered_consumer_coverage.rs` no longer
 settles the pending schema checkpoint first. Each case takes under a second.
+
+The short-deadline case covers both ordinary catch-up and the relationship
+domain entry point under the same held catalog lock.

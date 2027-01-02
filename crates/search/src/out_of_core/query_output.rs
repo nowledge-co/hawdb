@@ -188,7 +188,7 @@ impl<'a> Frame<'a> {
                 requested: bytes as u64,
                 used: memory.bytes() as u64,
                 budget: self.limit as u64,
-                budget_option: "RuntimePermit.request.result_bytes",
+                budget_option: hawdb_core::ResourceBudgetOption::RuntimePermitRequestResultBytes,
                 message: "search output exceeds admitted retained capacity".into(),
                 retryable: false,
             }
@@ -292,6 +292,21 @@ impl Memory<'_> {
         }
         Ok(output)
     }
+    pub(super) fn owned_text(self, value: String) -> Result<String> {
+        if let Some(frame) = self.0 {
+            frame.grow(value.len())?;
+            if value.capacity() != value.len() {
+                let exact = value.as_str().to_owned();
+                if exact.capacity() != exact.len() {
+                    return Err(HawDBError::Execution(
+                        "output string exceeded admission".into(),
+                    ));
+                }
+                return Ok(exact);
+            }
+        }
+        Ok(value)
+    }
     pub(super) fn one_owned<T>(self, value: T) -> Result<Vec<T>> {
         let mut output = self.vec(1)?;
         output.push(value);
@@ -302,6 +317,9 @@ impl Memory<'_> {
     }
     pub(super) fn optional(self, value: Option<&str>) -> Result<Option<String>> {
         value.map(|value| self.text(value)).transpose()
+    }
+    pub(super) fn owned_optional(self, value: Option<String>) -> Result<Option<String>> {
+        value.map(|value| self.owned_text(value)).transpose()
     }
     pub(super) fn codes<T: Copy>(self, values: &[T]) -> Result<Vec<T>> {
         if self.0.is_none() {

@@ -21,11 +21,13 @@
 //! openCypher requires: one month or one day has no fixed length.
 
 mod arithmetic;
+mod bounds;
 pub mod codec;
 mod component;
 mod construct;
 mod format;
 mod parse;
+mod range;
 mod text;
 pub use text::{parse_metadata_millis, parse_rfc3339_millis};
 
@@ -46,12 +48,27 @@ use crate::Value;
 
 use arithmetic::between;
 pub use arithmetic::{arithmetic, truncate, TemporalArithmeticOp};
+pub use bounds::{parse_date_bounds, parse_datetime_bounds, TemporalBounds, TemporalPrecision};
 pub use component::component;
 pub use construct::{construct, from_epoch, from_epoch_millis};
 pub use format::{format_date, format_datetime, format_local_datetime, format_local_time};
 pub use parse::{
     parse_date, parse_datetime, parse_duration, parse_local_datetime, parse_local_time,
+    parse_utc_offset_seconds, split_offset,
 };
+pub use range::{Range, RangeElement};
+
+/// Converts a date (`00:00:00Z`), local datetime (assumed UTC), or zoned
+/// datetime value to signed UTC epoch milliseconds. Other value kinds return
+/// `None`.
+pub fn instant_epoch_millis(value: &Value) -> Option<i64> {
+    match value {
+        Value::DateTime(dt) => Some(epoch_millis(*dt)),
+        Value::LocalDateTime(ldt) => Some(epoch_millis(ldt.assume_utc())),
+        Value::Date(d) => Some(epoch_millis(d.midnight().assume_utc())),
+        _ => None,
+    }
+}
 
 pub(crate) const NANOS_PER_SECOND: i128 = 1_000_000_000;
 pub(crate) const SECONDS_PER_DAY: i128 = 86_400;
@@ -222,6 +239,10 @@ pub enum TemporalFunction {
     DurationInSeconds,
     /// `date.truncate(unit, value)` and its siblings.
     Truncate(TemporalKind),
+    /// `date.bounds(x)` -> `{start, end, precision}` half-open interval.
+    DateBounds,
+    /// `datetime.bounds(x[, timezone])` -> `{start, end, precision}` half-open interval.
+    DateTimeBounds,
     /// `datetime.fromepoch(seconds, nanoseconds)`.
     DateTimeFromEpoch,
     /// `datetime.fromepochmillis(milliseconds)`.
@@ -237,7 +258,7 @@ const KINDS: [TemporalKind; 4] = [
 
 impl TemporalFunction {
     /// Every function, for parser dispatch and exhaustive tests.
-    pub const ALL: [Self; 15] = [
+    pub const ALL: [Self; 17] = [
         Self::Construct(TemporalKind::Date),
         Self::Construct(TemporalKind::LocalTime),
         Self::Construct(TemporalKind::LocalDateTime),
@@ -251,6 +272,8 @@ impl TemporalFunction {
         Self::Truncate(TemporalKind::LocalTime),
         Self::Truncate(TemporalKind::LocalDateTime),
         Self::Truncate(TemporalKind::DateTime),
+        Self::DateBounds,
+        Self::DateTimeBounds,
         Self::DateTimeFromEpoch,
         Self::DateTimeFromEpochMillis,
     ];
@@ -287,6 +310,8 @@ impl TemporalFunction {
             Self::DurationInDays => ("duration", Some("inDays")),
             Self::DurationInSeconds => ("duration", Some("inSeconds")),
             Self::Truncate(kind) => (kind.function_name(), Some("truncate")),
+            Self::DateBounds => ("date", Some("bounds")),
+            Self::DateTimeBounds => ("datetime", Some("bounds")),
             Self::DateTimeFromEpoch => ("datetime", Some("fromepoch")),
             Self::DateTimeFromEpochMillis => ("datetime", Some("fromepochmillis")),
         }
@@ -304,7 +329,8 @@ impl TemporalFunction {
     pub const fn arity(self) -> (usize, usize) {
         match self {
             Self::Construct(_) => (0, 1),
-            Self::Duration | Self::DateTimeFromEpochMillis => (1, 1),
+            Self::Duration | Self::DateBounds | Self::DateTimeFromEpochMillis => (1, 1),
+            Self::DateTimeBounds => (1, 2),
             Self::DurationBetween
             | Self::DurationInMonths
             | Self::DurationInDays
@@ -328,6 +354,25 @@ pub fn evaluate(
     arguments: &[Value],
     now: OffsetDateTime,
 ) -> TemporalResult<Value> {
+    if arguments.len() <= 4 {
+        let mut refs: [&Value; 4] = [&Value::Null; 4];
+        for (slot, value) in refs.iter_mut().zip(arguments) {
+            *slot = value;
+        }
+        return evaluate_refs(function, &refs[..arguments.len()], now);
+    }
+    let refs: Vec<&Value> = arguments.iter().collect();
+    evaluate_refs(function, &refs, now)
+}
+
+/// Evaluates a temporal function over borrowed argument references without
+/// cloning input strings or maps. NULL arguments produce NULL, except that a
+/// missing argument to a constructor reads `now`.
+pub fn evaluate_refs(
+    function: TemporalFunction,
+    arguments: &[&Value],
+    now: OffsetDateTime,
+) -> TemporalResult<Value> {
     let (min, max) = function.arity();
     if !(min..=max).contains(&arguments.len()) {
         return Err(TemporalError::new(format!(
@@ -349,41 +394,41 @@ pub fn evaluate(
             let now = now.checked_to_offset(UtcOffset::UTC).ok_or_else(|| {
                 TemporalError::new("statement clock UTC datetime is out of range")
             })?;
-            construct(kind, arguments.first(), now)
+            construct(kind, arguments.first().copied(), now)
         }
-        TemporalFunction::Duration => construct::duration(&arguments[0]),
+        TemporalFunction::Duration => construct::duration(arguments[0]),
         TemporalFunction::DurationBetween => {
-            between(&arguments[0], &arguments[1], arithmetic::BetweenMode::Full)
+            between(arguments[0], arguments[1], arithmetic::BetweenMode::Full)
         }
-        TemporalFunction::DurationInMonths => between(
-            &arguments[0],
-            &arguments[1],
-            arithmetic::BetweenMode::Months,
-        ),
+        TemporalFunction::DurationInMonths => {
+            between(arguments[0], arguments[1], arithmetic::BetweenMode::Months)
+        }
         TemporalFunction::DurationInDays => {
-            between(&arguments[0], &arguments[1], arithmetic::BetweenMode::Days)
+            between(arguments[0], arguments[1], arithmetic::BetweenMode::Days)
         }
-        TemporalFunction::DurationInSeconds => between(
-            &arguments[0],
-            &arguments[1],
-            arithmetic::BetweenMode::Seconds,
-        ),
+        TemporalFunction::DurationInSeconds => {
+            between(arguments[0], arguments[1], arithmetic::BetweenMode::Seconds)
+        }
         TemporalFunction::Truncate(kind) => {
-            let Value::String(unit) = &arguments[0] else {
+            let Value::String(unit) = arguments[0] else {
                 return Err(TemporalError::new(format!(
                     "{}() unit must be a string",
                     function.function_name()
                 )));
             };
-            truncate(kind, unit, &arguments[1])
+            truncate(kind, unit, arguments[1])
         }
-        TemporalFunction::DateTimeFromEpoch => match (&arguments[0], &arguments[1]) {
+        TemporalFunction::DateBounds => bounds::evaluate_date_bounds(arguments[0]),
+        TemporalFunction::DateTimeBounds => {
+            bounds::evaluate_datetime_bounds(arguments[0], arguments.get(1).copied())
+        }
+        TemporalFunction::DateTimeFromEpoch => match (arguments[0], arguments[1]) {
             (Value::Int(seconds), Value::Int(nanos)) => from_epoch(*seconds, *nanos),
             _ => Err(TemporalError::new(
                 "datetime.fromepoch() expects integer seconds and nanoseconds",
             )),
         },
-        TemporalFunction::DateTimeFromEpochMillis => match &arguments[0] {
+        TemporalFunction::DateTimeFromEpochMillis => match arguments[0] {
             Value::Int(millis) => from_epoch_millis(*millis),
             _ => Err(TemporalError::new(
                 "datetime.fromepochmillis() expects integer milliseconds",
@@ -421,19 +466,31 @@ pub fn comparable_ordering(left: &Value, right: &Value) -> Option<Ordering> {
     }
 }
 
-/// Whether `value`, as the argument of a temporal constructor, reads the
-/// statement clock: a map without keys other than `timezone`
-/// (`datetime({timezone: '+01:00'})`).
+/// Whether `value`, when passed directly as the argument of a temporal
+/// constructor, reads the statement clock: a map without keys other than
+/// exact `"timezone"` (`datetime({})`, `datetime({timezone: '+01:00'})`).
+/// Matches `construct.rs`'s case-sensitive key comparison.
 pub fn is_clock_reading_map(value: &Value) -> bool {
-    matches!(value, Value::Map(map)
-        if map.keys().all(|key| key.eq_ignore_ascii_case("timezone")))
+    matches!(value, Value::Map(map) if map.keys().all(|key| key == "timezone"))
 }
 
-/// Whether `<`, `<=`, `>` and `>=` are undefined (NULL) for this pair:
-/// openCypher durations have no order because months and days have no
-/// fixed length. Other incomparable pairs keep HawDB's `false` result.
+/// Whether `<`, `<=`, `>` and `>=` are undefined (`NULL`) for this pair:
+/// openCypher leaves durations and cross-type temporal comparisons (such as
+/// `Int` vs `DateTime`, `Date` vs `LocalDateTime`, or `Date` vs `String`)
+/// unordered, so ordering returns `NULL`. Equality (`=` / `<>`) keeps
+/// openCypher cross-type `false` / `true`. Other non-temporal incomparable
+/// pairs keep HawDB's `false` result.
 pub const fn ordering_is_null(left: &Value, right: &Value) -> bool {
-    matches!((left, right), (Value::Duration(_), Value::Duration(_)))
+    if !is_temporal(left) && !is_temporal(right) {
+        return false;
+    }
+    !matches!(
+        (left, right),
+        (Value::Date(_), Value::Date(_))
+            | (Value::LocalTime(_), Value::LocalTime(_))
+            | (Value::LocalDateTime(_), Value::LocalDateTime(_))
+            | (Value::DateTime(_), Value::DateTime(_))
+    )
 }
 
 /// Orders zoned datetimes by UTC instant, then by offset (east of UTC last),

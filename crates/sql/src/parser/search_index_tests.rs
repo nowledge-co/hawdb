@@ -29,7 +29,28 @@ fn search_index_ddl_parses_names_column_and_analyzer() {
     assert_eq!(plain.table.schema.as_deref(), Some("public"));
     assert_eq!(plain.column, "Body");
     assert_eq!(plain.analyzer, None);
+    assert!(plain.filter_columns.is_empty());
     assert!(!plain.if_not_exists);
+    let SqlStatement::CreateSearchIndex(filtered) = prepare_postgres_sql(
+        "CREATE SEARCH INDEX events_filtered ON events (text) INCLUDE (stream, \"Tenant\") WITH (analyzer = 'cjk_ngram')",
+    )
+    .unwrap()
+    .statement
+    else {
+        panic!("expected CREATE SEARCH INDEX");
+    };
+    assert_eq!(filtered.column, "text");
+    assert_eq!(filtered.filter_columns, vec!["stream", "Tenant"]);
+    assert_eq!(filtered.analyzer.as_deref(), Some("cjk_ngram"));
+    let SqlStatement::CreateSearchIndex(filtered_no_with) =
+        prepare_postgres_sql("CREATE SEARCH INDEX idx ON docs (body) INCLUDE (space_id)")
+            .unwrap()
+            .statement
+    else {
+        panic!("expected CREATE SEARCH INDEX");
+    };
+    assert_eq!(filtered_no_with.filter_columns, vec!["space_id"]);
+    assert_eq!(filtered_no_with.analyzer, None);
     let SqlStatement::DropSearchIndex(drop) =
         prepare_postgres_sql("DROP SEARCH INDEX IF EXISTS idx;")
             .unwrap()
@@ -41,6 +62,9 @@ fn search_index_ddl_parses_names_column_and_analyzer() {
     assert!(drop.if_exists);
     for sql in [
         "CREATE SEARCH INDEX idx ON docs (a, b)",
+        "CREATE SEARCH INDEX idx ON docs (body) INCLUDE ()",
+        "CREATE SEARCH INDEX idx ON docs (body) INCLUDE (docs.stream)",
+        "CREATE SEARCH INDEX idx ON docs (body) WITH (analyzer = 'cjk_ngram') INCLUDE (stream)",
         "CREATE SEARCH INDEX idx ON docs (body) WITH (analyzer = 1)",
         "CREATE SEARCH INDEX idx ON docs (body) WITH (analyzer = 'a', analyzer = 'b')",
         "CREATE SEARCH INDEX idx ON docs (body) WITH (tokenizer = 'x')",

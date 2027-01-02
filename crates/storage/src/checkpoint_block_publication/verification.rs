@@ -557,14 +557,12 @@ impl GenerationVerification {
             }
             Phase::Binding => {
                 let unit = work.start_unit()?;
-                self.manifest
-                    .as_ref()
-                    .expect("decoded manifest")
-                    .verify_descriptor_receipts(
-                        self.table.as_ref().expect("authenticated table").reference,
-                        &self.kinds,
-                        &self.descriptors,
-                    )?;
+                checkpoint_block_manifest::verify_descriptor_receipts(
+                    self.manifest.as_ref().expect("decoded manifest"),
+                    self.table.as_ref().expect("authenticated table").reference,
+                    &self.kinds,
+                    &self.descriptors,
+                )?;
                 if self.from_fallback {
                     self.manifest_publication = Some(ObjectPublication::new(
                         ObjectKind::CheckpointBlockManifest,

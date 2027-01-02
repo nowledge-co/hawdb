@@ -169,3 +169,33 @@ fn overflow_read_failures_keep_their_type() {
         RelationalError::Corruption(_)
     ));
 }
+
+#[test]
+fn row_admission_deduplicates_overflow_and_rejects_conflicting_metadata() {
+    use super::{
+        RelationalDecodeLimits, RelationalOverflowRef, RelationalValue, RowRootDecodeAdmission,
+    };
+    use crate::relational::{RelationalRow, RelationalScalarType};
+    let reference = RelationalOverflowRef {
+        digest: hawdb_integrity::integrity_digest(b"shared").sha256,
+        scalar_type: RelationalScalarType::Text,
+        compressed_bytes: 20,
+        uncompressed_bytes: 100,
+    };
+    let row = |value| RelationalRow::new(vec![RelationalValue::Overflow(value)]);
+    let mut admission = RowRootDecodeAdmission::new(RelationalDecodeLimits::checkpoint());
+    let mut reachable = std::collections::BTreeMap::new();
+    for _ in 0..2 {
+        admission.row(&row(reference), &mut reachable).unwrap();
+    }
+    assert_eq!(reachable.len(), 1);
+    assert_eq!(reachable[&reference.digest], reference);
+    let conflict = RelationalOverflowRef {
+        uncompressed_bytes: 101,
+        ..reference
+    };
+    assert!(matches!(
+        admission.row(&row(conflict), &mut reachable),
+        Err(RelationalError::Corruption(message)) if message.contains("conflicting reference metadata")
+    ));
+}

@@ -17,30 +17,11 @@ fn assert_not_configured(error: HawDBError) {
     );
 }
 
-fn retrieval_request() -> KnowledgeRetrievalRequest {
-    KnowledgeRetrievalRequest {
-        query_text: "missing projection".to_string(),
-        query_embedding: None,
-        mode: SearchMode::Text,
-        limit: 4,
-        offset: 0,
-        rank_window: None,
-        search_fusion_weights: SearchFusionWeights::default(),
-        metadata_filters: BTreeMap::new(),
-        candidate_limit: None,
-        candidate_scoring: KnowledgeCandidateScoringPolicy::Max,
-        graph_seed_limit: 4,
-        graph_context_limit: 4,
-        graph_context_max_hops: 1,
-    }
-}
-
 /// Every public search read refuses with the same `Semantic` error, and the
 /// handle keeps serving graph reads and writes afterwards.
 fn assert_search_reads_not_configured(handle: &EmbeddedStoreHandle) {
     let request = SearchCandidateRequest::text("missing projection", 4);
     assert_not_configured(handle.search_candidates(&request).unwrap_err());
-    assert_not_configured(handle.retrieve_knowledge(&retrieval_request()).unwrap_err());
     assert_not_configured(
         handle
             .search_projection_documents(&["m1".to_string()], 1)

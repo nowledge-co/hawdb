@@ -22,7 +22,8 @@ fn replacement_input_keeps_original_documents(partitioned: bool) {
             ..Default::default()
         },
     )
-    .unwrap();
+    .unwrap()
+    .with_storage_format(crate::out_of_core::SearchOutOfCoreStorageFormat::Compatible);
     let mut replacement = SPOOL_HEADER.to_vec();
     for original in &documents {
         writer.push(original.clone()).unwrap();

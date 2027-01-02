@@ -38,8 +38,9 @@
 //! (`permission_denied` or `read_only_filesystem`) and `"path"` when the
 //! engine knew which file or directory was refused; a Windows file held by
 //! another process reports `storage_file_in_use` with reason `file_in_use`
-//! (not retryable; back off and repeat the call, unless later writes report
-//! `storage_writes_fenced`, which requires a reopen).
+//! and, like the other refusals, `"path"` (#2220) (not retryable; back off
+//! and repeat the call, unless later writes report `storage_writes_fenced`,
+//! which requires a reopen).
 //! A `storage_writes_fenced` error (the handle refuses further writes after a
 //! storage failure left its on-disk state uncertain; reads continue; not
 //! retryable on this handle: close it and open the database again) carries
@@ -83,6 +84,7 @@ pub use boundary_profile::BoundaryProfileSnapshot;
 
 use std::collections::BTreeMap;
 use std::ffi::{c_char, CString};
+use std::io::Write as _;
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::path::PathBuf;
 use std::ptr;
@@ -220,6 +222,9 @@ struct FfiError {
     /// `wal_limit_exceeded` refusal: its JSON key and object. Boxed to keep
     /// the error small.
     storage_limit: Option<Box<(&'static str, serde_json::Value)>>,
+    /// The typed metadata of a `disk_capacity` refusal or I/O failure. Boxed
+    /// to keep the error small.
+    disk_capacity: Option<Box<hawdb::DiskCapacityError>>,
 }
 
 impl FfiError {
@@ -234,6 +239,7 @@ impl FfiError {
             reason_fields: None,
             live_overlay_limit: None,
             storage_limit: None,
+            disk_capacity: None,
         }
     }
 
@@ -247,6 +253,7 @@ impl FfiError {
             reason_fields: None,
             live_overlay_limit: None,
             storage_limit: None,
+            disk_capacity: None,
         }
     }
 
@@ -260,6 +267,7 @@ impl FfiError {
             reason_fields: None,
             live_overlay_limit: None,
             storage_limit: None,
+            disk_capacity: None,
         }
     }
 
@@ -272,6 +280,7 @@ impl FfiError {
             reason_fields: None,
             live_overlay_limit: None,
             storage_limit: None,
+            disk_capacity: None,
         }
     }
 
@@ -305,6 +314,10 @@ impl FfiError {
                 EmbeddedQueryError::Database(inner) => storage_limit(inner),
                 _ => None,
             },
+            disk_capacity: match error {
+                EmbeddedQueryError::Database(inner) => disk_capacity_error(inner),
+                _ => None,
+            },
         }
     }
 
@@ -317,6 +330,7 @@ impl FfiError {
             reason_fields: reason_fields(error),
             live_overlay_limit: live_overlay_limit(error),
             storage_limit: storage_limit(error),
+            disk_capacity: disk_capacity_error(error),
         }
     }
 }
@@ -360,6 +374,13 @@ fn live_overlay_limit(error: &HawDBError) -> Option<Box<hawdb::LiveOverlayLimitE
     }
 }
 
+fn disk_capacity_error(error: &HawDBError) -> Option<Box<hawdb::DiskCapacityError>> {
+    match error {
+        HawDBError::DiskCapacity(capacity) => Some(Box::new(capacity.clone())),
+        _ => None,
+    }
+}
+
 fn storage_limit(error: &HawDBError) -> Option<Box<(&'static str, serde_json::Value)>> {
     match error {
         HawDBError::OutOfCoreDeltaLimitExceeded { limit, .. } => Some(Box::new((
@@ -394,11 +415,11 @@ fn resource_budget_json(error: &HawDBError) -> Option<serde_json::Value> {
         "resource": budget.resource.as_str(),
         "scope": budget.scope.as_str(),
         "owner": budget.owner,
-        "memory_class": budget.memory_class,
+        "memory_class": budget.memory_class.map(hawdb::MemoryClass::as_str),
         "requested": budget.requested,
         "used": budget.used,
         "budget": budget.budget,
-        "budget_option": budget.budget_option,
+        "budget_option": budget.budget_option.as_str(),
     }))
 }
 
@@ -412,19 +433,43 @@ unsafe fn set_buffer(out: *mut HawdbBuffer, text: impl std::fmt::Display) {
     if out.is_null() {
         return;
     }
-    let mut text = text.to_string();
-    if text.contains('\0') {
-        text = text.replace('\0', " ");
-    }
-    let len = text.len();
-    match CString::new(text) {
-        Ok(text) => {
-            let buffer = unsafe { &mut *out };
-            buffer.ptr = text.into_raw();
-            buffer.len = len;
+    let mut bytes = text.to_string().into_bytes();
+    for byte in &mut bytes {
+        if *byte == 0 {
+            *byte = b' ';
         }
-        Err(_) => unsafe { clear_buffer(out) },
     }
+    let len = bytes.len();
+    bytes.push(0);
+    // SAFETY: every interior NUL byte was replaced with a space above and one
+    // terminating NUL byte was appended.
+    let text = unsafe { CString::from_vec_with_nul_unchecked(bytes) };
+    let buffer = unsafe { &mut *out };
+    buffer.ptr = text.into_raw();
+    buffer.len = len;
+}
+
+/// Write pre-serialized JSON `bytes` (guaranteed free of interior NUL bytes)
+/// into `*out` without an intermediate `String` or NUL rescan.
+///
+/// # Safety
+/// `out` must be NULL or point to writable [`HawdbBuffer`] storage.
+pub(crate) unsafe fn set_json_bytes_buffer(out: *mut HawdbBuffer, mut bytes: Vec<u8>) {
+    if out.is_null() {
+        return;
+    }
+    debug_assert!(
+        !bytes.contains(&0),
+        "serialized JSON output must not contain raw NUL bytes"
+    );
+    let len = bytes.len();
+    bytes.push(0);
+    // SAFETY: RFC 8259 JSON escapes control bytes (< 0x20) including 0x00, and
+    // a single terminating NUL byte was pushed above.
+    let text = unsafe { CString::from_vec_with_nul_unchecked(bytes) };
+    let buffer = unsafe { &mut *out };
+    buffer.ptr = text.into_raw();
+    buffer.len = len;
 }
 
 /// Zero an out buffer so callers that read it unconditionally see {NULL, 0}.
@@ -443,9 +488,7 @@ unsafe fn clear_buffer(out: *mut HawdbBuffer) {
 /// Deliver `error` through `err_out` as `{"kind", "message"}` JSON.
 /// A NULL `err_out` discards it.
 ///
-/// # Safety
-/// `err_out` must be NULL or point to writable [`HawdbBuffer`] storage.
-unsafe fn set_error(err_out: *mut HawdbBuffer, error: FfiError) {
+fn error_to_json(error: FfiError) -> serde_json::Value {
     let mut payload = json!({ "kind": error.kind, "message": error.message });
     // Additive: only retryable errors carry the key, so every other error
     // keeps its existing shape. Absent means not retryable.
@@ -478,7 +521,30 @@ unsafe fn set_error(err_out: *mut HawdbBuffer, error: FfiError) {
         let (key, value) = *limit;
         payload[key] = value;
     }
-    unsafe { set_buffer(err_out, payload) };
+    if let Some(capacity) = error.disk_capacity {
+        payload["disk_capacity"] = json!({
+            "kind": match capacity.kind {
+                hawdb::DiskCapacityErrorKind::Admission => "admission",
+                hawdb::DiskCapacityErrorKind::StorageFull => "storage_full",
+                hawdb::DiskCapacityErrorKind::QuotaExceeded => "quota_exceeded",
+                hawdb::DiskCapacityErrorKind::ProbeUnavailable => "probe_unavailable",
+            },
+            "recovery": match capacity.recovery {
+                hawdb::DiskCapacityRecovery::RetryAfterSpaceAvailable => "retry_after_space_available",
+                hawdb::DiskCapacityRecovery::ReopenRequired => "reopen_required",
+            },
+            "operation": capacity.operation,
+            "sqlstate": capacity.sqlstate(),
+            "os_code": capacity.os_code,
+        });
+    }
+    payload
+}
+
+/// # Safety
+/// `err_out` must be NULL or point to writable [`HawdbBuffer`] storage.
+unsafe fn set_error(err_out: *mut HawdbBuffer, error: FfiError) {
+    unsafe { set_buffer(err_out, error_to_json(error)) };
 }
 
 /// A borrowed `(ptr, len)` string argument at the FFI boundary.
@@ -513,55 +579,159 @@ unsafe fn read_opt_str<'a>(text: FfiStr, name: &str) -> Result<Option<&'a str>, 
     unsafe { read_str(text, name) }.map(Some)
 }
 
-/// Convert a HawDB [`Value`] into `serde_json::Value`.
-///
-/// `Binary` becomes `{"$binary": "<base64>"}` and `Uuid` becomes
-/// `{"$uuid": "<canonical>"}` so both stay distinguishable from plain
-/// strings. `Vector` uses `{"$vector": [1.0, 0.0]}` with Float32 coordinates.
-/// Temporal values use ISO 8601 text under `$date`, `$localtime`,
-/// `$localdatetime`, `$datetime` and `$duration`, for example
-/// `{"$datetime": "2026-10-30T12:00:00+02:00"}`.
-fn value_to_json(value: &Value) -> serde_json::Value {
+fn write_json_str(buf: &mut Vec<u8>, text: &str) {
+    let bytes = text.as_bytes();
+    if bytes.iter().all(|&b| b >= 0x20 && b != b'"' && b != b'\\') {
+        buf.push(b'"');
+        buf.extend_from_slice(bytes);
+        buf.push(b'"');
+    } else {
+        serde_json::to_writer(buf, text).expect("writing JSON string into Vec<u8> cannot fail");
+    }
+}
+
+fn write_value_json(buf: &mut Vec<u8>, value: &Value, base64_scratch: &mut String) {
     match value {
-        Value::Null => serde_json::Value::Null,
-        Value::Bool(item) => json!(item),
-        Value::Int(item) => json!(item),
-        Value::Float(item) if item.is_finite() => json!(item),
-        Value::Float(_) => serde_json::Value::Null,
-        Value::String(item) => json!(item),
-        Value::Binary(item) => json!({ "$binary": BASE64.encode(item) }),
-        Value::Uuid(item) => json!({ "$uuid": item.to_string() }),
-        Value::Decimal(item) => json!({ "$decimal": item.to_string() }),
+        Value::Null => buf.extend_from_slice(b"null"),
+        Value::Bool(true) => buf.extend_from_slice(b"true"),
+        Value::Bool(false) => buf.extend_from_slice(b"false"),
+        Value::Int(item) => {
+            let _ = write!(buf, "{item}");
+        }
+        Value::Float(item) if item.is_finite() => {
+            serde_json::to_writer(buf, item).expect("writing JSON float into Vec<u8> cannot fail");
+        }
+        Value::Float(_) => buf.extend_from_slice(b"null"),
+        Value::String(item) => write_json_str(buf, item),
+        Value::Binary(item) => {
+            buf.extend_from_slice(b"{\"$binary\":\"");
+            base64_scratch.clear();
+            BASE64.encode_string(item, base64_scratch);
+            buf.extend_from_slice(base64_scratch.as_bytes());
+            buf.extend_from_slice(b"\"}");
+        }
+        Value::Uuid(item) => {
+            let _ = write!(buf, "{{\"$uuid\":\"{item}\"}}");
+        }
+        Value::Decimal(item) => {
+            let _ = write!(buf, "{{\"$decimal\":\"{item}\"}}");
+        }
         Value::Vector(item) => {
-            json!({ "$vector": item.as_ref().coordinates().collect::<Vec<_>>() })
+            buf.extend_from_slice(b"{\"$vector\":[");
+            for (index, coord) in item.as_ref().coordinates().enumerate() {
+                if index > 0 {
+                    buf.push(b',');
+                }
+                serde_json::to_writer(&mut *buf, &coord)
+                    .expect("writing JSON f32 into Vec<u8> cannot fail");
+            }
+            buf.extend_from_slice(b"]}");
         }
         Value::Date(_)
         | Value::LocalTime(_)
         | Value::LocalDateTime(_)
         | Value::DateTime(_)
         | Value::Duration(_) => {
-            json!({ hawdb::temporal::json_tag(value).expect("temporal value"): value.to_string() })
+            let tag = hawdb::temporal::json_tag(value).expect("temporal value");
+            let _ = write!(buf, "{{\"{tag}\":\"{value}\"}}");
         }
-        Value::List(items) => serde_json::Value::Array(items.iter().map(value_to_json).collect()),
-        Value::Map(items) => serde_json::Value::Object(
-            items
-                .iter()
-                .map(|(key, item)| (key.clone(), value_to_json(item)))
-                .collect(),
-        ),
+        Value::List(items) => {
+            buf.push(b'[');
+            for (index, item) in items.iter().enumerate() {
+                if index > 0 {
+                    buf.push(b',');
+                }
+                write_value_json(buf, item, base64_scratch);
+            }
+            buf.push(b']');
+        }
+        Value::Map(items) => {
+            buf.push(b'{');
+            for (index, (key, item)) in items.iter().enumerate() {
+                if index > 0 {
+                    buf.push(b',');
+                }
+                write_json_str(buf, key);
+                buf.push(b':');
+                write_value_json(buf, item, base64_scratch);
+            }
+            buf.push(b'}');
+        }
     }
 }
 
-/// Convert a `serde_json::Value` into a HawDB [`Value`] for parameters.
-///
-/// This is the inverse of [`value_to_json`]: the single-key objects
-/// `{"$binary": "<base64>"}`, `{"$uuid": "<canonical>"}`,
-/// `{"$vector": [1.0, 0.0]}` and the temporal tags (`{"$date": "..."}`,
-/// ...) decode to their typed values; other objects become maps.
-fn json_to_value(value: &serde_json::Value) -> Result<Value, String> {
+fn write_counters_json(buf: &mut Vec<u8>, counters: &hawdb::QueryCounters) {
+    let hawdb::QueryCounters {
+        nodes_created,
+        nodes_deleted,
+        relationships_created,
+        relationships_deleted,
+        properties_set,
+        labels_added,
+        labels_removed,
+        indexes_added,
+        indexes_removed,
+        constraints_added,
+        constraints_removed,
+    } = *counters;
+    let _ = write!(
+        buf,
+        "{{\"constraints_added\":{constraints_added},\"constraints_removed\":{constraints_removed},\
+         \"indexes_added\":{indexes_added},\"indexes_removed\":{indexes_removed},\
+         \"labels_added\":{labels_added},\"labels_removed\":{labels_removed},\
+         \"nodes_created\":{nodes_created},\"nodes_deleted\":{nodes_deleted},\
+         \"properties_set\":{properties_set},\
+         \"relationships_created\":{relationships_created},\"relationships_deleted\":{relationships_deleted}}}"
+    );
+}
+
+/// Stream a [`QueryOutput`] directly into compact UTF-8 JSON bytes without
+/// constructing an intermediate `serde_json::Value` DOM.
+pub(crate) fn output_to_json_bytes(output: &QueryOutput) -> Vec<u8> {
+    let columns = output.schema().columns();
+    let row_count = output.rows.len();
+    let estimated = 256usize
+        .saturating_add(columns.len().saturating_mul(16))
+        .saturating_add(
+            row_count
+                .saturating_mul(columns.len().max(1))
+                .saturating_mul(16),
+        );
+    let mut buf = Vec::with_capacity(estimated);
+    let mut base64_scratch = String::new();
+    buf.extend_from_slice(b"{\"columns\":[");
+    for (index, column) in columns.iter().enumerate() {
+        if index > 0 {
+            buf.push(b',');
+        }
+        write_json_str(&mut buf, column);
+    }
+    buf.extend_from_slice(b"],\"counters\":");
+    write_counters_json(&mut buf, &output.counters);
+    buf.extend_from_slice(b",\"rows\":[");
+    for (row_index, row) in output.value_rows().enumerate() {
+        if row_index > 0 {
+            buf.push(b',');
+        }
+        buf.push(b'[');
+        for (col_index, cell) in row.iter().enumerate() {
+            if col_index > 0 {
+                buf.push(b',');
+            }
+            write_value_json(&mut buf, cell, &mut base64_scratch);
+        }
+        buf.push(b']');
+    }
+    buf.extend_from_slice(b"]}");
+    buf
+}
+
+/// Consume an owned `serde_json::Value` into a HawDB [`Value`] without cloning
+/// strings or map keys.
+fn json_into_value(value: serde_json::Value) -> Result<Value, String> {
     Ok(match value {
         serde_json::Value::Null => Value::Null,
-        serde_json::Value::Bool(item) => Value::Bool(*item),
+        serde_json::Value::Bool(item) => Value::Bool(item),
         serde_json::Value::Number(item) => {
             if let Some(item) = item.as_i64() {
                 Value::Int(item)
@@ -571,10 +741,13 @@ fn json_to_value(value: &serde_json::Value) -> Result<Value, String> {
                 return Err("number is out of range".to_string());
             }
         }
-        serde_json::Value::String(item) => Value::String(item.clone()),
-        serde_json::Value::Array(items) => {
-            Value::List(items.iter().map(json_to_value).collect::<Result<_, _>>()?)
-        }
+        serde_json::Value::String(item) => Value::String(item),
+        serde_json::Value::Array(items) => Value::List(
+            items
+                .into_iter()
+                .map(json_into_value)
+                .collect::<Result<_, _>>()?,
+        ),
         serde_json::Value::Object(items) => {
             if items.len() == 1 {
                 if let Some(encoded) = items.get("$decimal") {
@@ -624,18 +797,57 @@ fn json_to_value(value: &serde_json::Value) -> Result<Value, String> {
                         .map_err(|error| format!("invalid {tag} parameter: {error}"));
                 }
             }
-            Value::Map(
-                items
-                    .iter()
-                    .map(|(key, item)| Ok((key.clone(), json_to_value(item)?)))
-                    .collect::<Result<BTreeMap<_, _>, String>>()?,
-            )
+            let mut map = BTreeMap::new();
+            for (key, item) in items {
+                map.insert(key, json_into_value(item)?);
+            }
+            Value::Map(map)
         }
     })
 }
 
+/// Convert a HawDB [`Value`] into `serde_json::Value`.
+#[cfg(test)]
+fn value_to_json(value: &Value) -> serde_json::Value {
+    match value {
+        Value::Null => serde_json::Value::Null,
+        Value::Bool(item) => json!(item),
+        Value::Int(item) => json!(item),
+        Value::Float(item) if item.is_finite() => json!(item),
+        Value::Float(_) => serde_json::Value::Null,
+        Value::String(item) => json!(item),
+        Value::Binary(item) => json!({ "$binary": BASE64.encode(item) }),
+        Value::Uuid(item) => json!({ "$uuid": item.to_string() }),
+        Value::Decimal(item) => json!({ "$decimal": item.to_string() }),
+        Value::Vector(item) => {
+            json!({ "$vector": item.as_ref().coordinates().collect::<Vec<_>>() })
+        }
+        Value::Date(_)
+        | Value::LocalTime(_)
+        | Value::LocalDateTime(_)
+        | Value::DateTime(_)
+        | Value::Duration(_) => {
+            json!({ hawdb::temporal::json_tag(value).expect("temporal value"): value.to_string() })
+        }
+        Value::List(items) => serde_json::Value::Array(items.iter().map(value_to_json).collect()),
+        Value::Map(items) => serde_json::Value::Object(
+            items
+                .iter()
+                .map(|(key, item)| (key.clone(), value_to_json(item)))
+                .collect(),
+        ),
+    }
+}
+
+/// Convert a `serde_json::Value` into a HawDB [`Value`] for parameters.
+#[cfg(test)]
+fn json_to_value(value: &serde_json::Value) -> Result<Value, String> {
+    json_into_value(value.clone())
+}
+
 /// Materialize a [`QueryOutput`] into the result envelope:
 /// `{"columns": [...], "rows": [[...], ...], "counters": {...}}`.
+#[cfg(test)]
 fn output_to_json(output: &QueryOutput) -> serde_json::Value {
     let columns = output.schema().columns();
     let rows: Vec<serde_json::Value> = output
@@ -651,6 +863,7 @@ fn output_to_json(output: &QueryOutput) -> serde_json::Value {
 
 /// The envelope's `"counters"` object: every [`hawdb::QueryCounters`] field
 /// under its Rust name, always present, so hosts never test for absent keys.
+#[cfg(test)]
 fn counters_to_json(counters: &hawdb::QueryCounters) -> serde_json::Value {
     let hawdb::QueryCounters {
         nodes_created,
@@ -687,6 +900,13 @@ fn counters_to_json(counters: &hawdb::QueryCounters) -> serde_json::Value {
 /// Rust configuration field it sets; an absent key keeps the embedded
 /// default. Unknown keys and ill-typed values fail with `invalid_argument`.
 ///
+/// - `"deployment_profile": "shared_host" | "mobile_embedded"` (default
+///   `"shared_host"`). Selects the embedded resource profile defaults; explicit
+///   sibling options override the profile defaults regardless of key order.
+/// - `"namespace_durability_anchor": string | null` (default null). Existing
+///   ancestor directory where namespace durability synchronization stops. Use
+///   the app sandbox directory (for example Android `noBackupFilesDir`) when
+///   parent directories cannot be opened.
 /// - `"read_only": bool` (default false). A read-only open uses strict
 ///   recovery and never repairs a torn WAL tail.
 /// - `"durability": "sync_on_every_write" | "sync_on_checkpoint"` (default
@@ -703,9 +923,19 @@ fn counters_to_json(counters: &hawdb::QueryCounters) -> serde_json::Value {
 ///   `max_read_result_rows`; 0 means no intermediate row ceiling.
 /// - `"max_read_result_payload_bytes": integer > 0` (default 67108864).
 ///   Host-wide read result payload budget; it can be tuned but not removed.
+/// - `"relational_index_mode": "materialized" | "shadow" | "demand_paged" | "authoritative"`
+///   (default "materialized"). Writable authoritative recovery can upgrade
+///   unindexed checkpoints. Read-only recovery can use resident indexes.
+/// - `"storage_residency_mode": "auto" | "materialized" | "out_of_core"` (default "auto").
 /// - `"relational_monotonic_append_fast_path": bool` (default false). Opt-in
 ///   metadata-only INSERT path for RowPage tables whose primary keys arrive
 ///   in increasing order; other inserts fall back to the ordinary path.
+/// - `"release_mapped_pages_after_search": bool` (default false). Opt-in
+///   advisory release (`MADV_DONTNEED` on Unix) of clean resident pages mapped
+///   from immutable read-only vector artifacts after each vector search.
+/// - `"disk_capacity_policy": {"stop_percent", "warning_percent", "recovery_percent", "max_bytes"?} | null`
+///   (default null). Opt-in volume free-space admission thresholds (`0 < stop <
+///   warning < recovery <= 100` and optional nonzero `max_bytes` cap).
 ///
 /// A read that exceeds a budget fails (`read_budget_exceeded`, or
 /// `resource_budget_exceeded` with a `resource_budget` object) rather than
@@ -769,6 +999,7 @@ unsafe fn hawdb_open_inner(
             .ok_or_else(|| FfiError::invalid("hawdb: options_json must be a JSON object"))?;
         open_options::apply_open_options(&mut options, object)?;
     }
+    hawdb_binding_zstd::install();
     let database =
         HawDBEmbedded::open_with_options(options).map_err(|error| FfiError::open(&error))?;
     Ok(Box::into_raw(Box::new(HawdbDatabase::new(database))))
@@ -783,7 +1014,10 @@ unsafe fn hawdb_open_inner(
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn hawdb_open_in_memory(err_out: *mut HawdbBuffer) -> *mut HawdbDatabase {
     unsafe { clear_buffer(err_out) };
-    match catch_unwind(AssertUnwindSafe(HawDBEmbedded::open_in_memory)) {
+    match catch_unwind(AssertUnwindSafe(|| {
+        hawdb_binding_zstd::install();
+        HawDBEmbedded::open_in_memory()
+    })) {
         Ok(database) => Box::into_raw(Box::new(HawdbDatabase::new(database))),
         Err(_) => {
             unsafe { set_error(err_out, FfiError::panic()) };
@@ -971,7 +1205,7 @@ unsafe fn query_impl(
         Ok(Ok(output)) => {
             #[cfg(feature = "boundary-profiling")]
             let _conversion = boundary_profile::PhaseTimer::start(boundary_profile::Phase::Results);
-            unsafe { set_buffer(result_out, output_to_json(&output)) };
+            unsafe { set_json_bytes_buffer(result_out, output_to_json_bytes(&output)) };
             true
         }
         Ok(Err(error)) => {
@@ -991,16 +1225,19 @@ unsafe fn parse_cypher_params(params_json: FfiStr) -> Result<BTreeMap<String, Va
     let Some(text) = unsafe { read_opt_str(params_json, "params_json") }? else {
         return Ok(BTreeMap::new());
     };
-    parsed_params(text, "cypher params must be a JSON object")?
-        .as_object()
-        .unwrap()
-        .iter()
-        .map(|(key, item)| {
-            json_to_value(item)
-                .map(|value| (key.clone(), value))
-                .map_err(FfiError::invalid)
-        })
-        .collect()
+    if text.trim() == "{}" {
+        return Ok(BTreeMap::new());
+    }
+    let serde_json::Value::Object(items) =
+        parsed_params(text, "cypher params must be a JSON object")?
+    else {
+        unreachable!("parsed_params validated JSON object")
+    };
+    let mut map = BTreeMap::new();
+    for (key, item) in items {
+        map.insert(key, json_into_value(item).map_err(FfiError::invalid)?);
+    }
+    Ok(map)
 }
 
 unsafe fn parse_sql_params(params_json: FfiStr) -> Result<Vec<Value>, FfiError> {
@@ -1009,11 +1246,16 @@ unsafe fn parse_sql_params(params_json: FfiStr) -> Result<Vec<Value>, FfiError> 
     let Some(text) = unsafe { read_opt_str(params_json, "params_json") }? else {
         return Ok(Vec::new());
     };
-    parsed_params(text, "sql params must be a JSON array")?
-        .as_array()
-        .unwrap()
-        .iter()
-        .map(|item| json_to_value(item).map_err(FfiError::invalid))
+    if text.trim() == "[]" {
+        return Ok(Vec::new());
+    }
+    let serde_json::Value::Array(items) = parsed_params(text, "sql params must be a JSON array")?
+    else {
+        unreachable!("parsed_params validated JSON array")
+    };
+    items
+        .into_iter()
+        .map(|item| json_into_value(item).map_err(FfiError::invalid))
         .collect()
 }
 
@@ -1062,4 +1304,154 @@ pub unsafe extern "C" fn hawdb_buffer_free(buffer: *mut HawdbBuffer) {
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn hawdb_version(out: *mut HawdbBuffer) {
     unsafe { set_buffer(out, concat!("hawdb ", env!("CARGO_PKG_VERSION"))) };
+}
+
+fn error_to_json_string(error: FfiError) -> String {
+    error_to_json(error).to_string()
+}
+
+/// Rust-only direct bridge for native bindings (such as `hawdb-node`) that
+/// link `hawdb-ffi` as an `rlib` and want typed `Value` / `QueryOutput`
+/// exchange without JSON round-trips while preserving exact C ABI panic and
+/// error envelope semantics.
+///
+/// cbindgen:ignore
+#[doc(hidden)]
+pub mod direct_bridge {
+    use super::{
+        catch_unwind, error_to_json_string, transaction, AssertUnwindSafe, BTreeMap, FfiError,
+        HawdbDatabase, QueryOutput, Value, BASE64,
+    };
+    use base64::Engine as _;
+
+    pub use hawdb::{
+        temporal, Decimal, QueryCounters, QueryOutput as DirectQueryOutput, Uuid,
+        Value as DirectValue, Vector,
+    };
+
+    pub enum DirectParams {
+        Cypher(BTreeMap<String, Value>),
+        Sql(Vec<Value>),
+    }
+
+    pub fn decode_base64(encoded: &str) -> Result<Vec<u8>, String> {
+        BASE64
+            .decode(encoded)
+            .map_err(|error| format!("invalid $binary parameter: {error}"))
+    }
+
+    /// Execute a query directly against a live [`HawdbDatabase`] handle without
+    /// JSON parameter parsing or JSON result serialization.
+    ///
+    /// # Safety
+    /// `db` must be NULL or a live handle returned by `hawdb_open` /
+    /// `hawdb_open_in_memory` and not concurrently closed.
+    pub unsafe fn query_direct(
+        db: *mut HawdbDatabase,
+        statement: &str,
+        params: DirectParams,
+        transaction: bool,
+    ) -> Result<QueryOutput, String> {
+        if db.is_null() {
+            return Err(error_to_json_string(FfiError::invalid(
+                "hawdb: database handle is NULL",
+            )));
+        }
+        let database = unsafe { &*db };
+        let result = catch_unwind(AssertUnwindSafe(|| match params {
+            DirectParams::Sql(params) => {
+                if transaction {
+                    database.with_embedded_mut(|inner| {
+                        transaction::ensure_open(inner)?;
+                        inner
+                            .transaction_query_sql_with_params(statement, &params)
+                            .map_err(|error| FfiError::open(&error))
+                    })
+                } else {
+                    let _autocommit = database.autocommit()?;
+                    database
+                        .inner
+                        .query_sql_request_admitted(
+                            hawdb::SqlQueryRequest::new(statement).with_params(&params),
+                        )
+                        .map_err(|error| FfiError::query(&error))
+                }
+            }
+            DirectParams::Cypher(params) => {
+                if transaction {
+                    database.with_embedded_mut(|inner| {
+                        transaction::ensure_open(inner)?;
+                        inner
+                            .transaction_query_with_params(statement, &params)
+                            .map_err(|error| FfiError::open(&error))
+                    })
+                } else {
+                    let _autocommit = database.autocommit()?;
+                    database
+                        .inner
+                        .query_request_admitted(
+                            hawdb::QueryRequest::new(statement).with_params(&params),
+                        )
+                        .map_err(|error| FfiError::query(&error))
+                }
+            }
+        }));
+        match result {
+            Ok(Ok(output)) => Ok(output),
+            Ok(Err(error)) => Err(error_to_json_string(error)),
+            Err(_) => Err(error_to_json_string(FfiError::panic())),
+        }
+    }
+}
+
+#[cfg(test)]
+mod streaming_json_tests {
+    use super::*;
+
+    #[test]
+    fn streamed_output_json_matches_dom_serialization_for_all_value_types() {
+        let mut map = BTreeMap::new();
+        map.insert(
+            "a\"b\\c\0\n".to_string(),
+            Value::String("x\"y\0\t\n".to_string()),
+        );
+        map.insert("plain".to_string(), Value::Int(-9_223_372_036_854_775_808));
+        let row = vec![
+            Value::Null,
+            Value::Bool(true),
+            Value::Bool(false),
+            Value::Int(42),
+            Value::Float(3.5),
+            Value::Float(f64::NAN),
+            Value::String("hello \"world\"\0\n\\".to_string()),
+            Value::Binary(vec![0, 128, 255]),
+            Value::Uuid(Uuid::parse_str("00000000-0000-0000-0000-000000000017").unwrap()),
+            Value::Decimal("12.34".parse().unwrap()),
+            Value::Vector(hawdb::Vector::new(&[1.0, -0.5, 0.25]).unwrap()),
+            hawdb::temporal::from_json_tag("$date", "2026-10-30")
+                .unwrap()
+                .unwrap(),
+            Value::List(vec![Value::Int(1), Value::String("ok".to_string())]),
+            Value::Map(map),
+        ];
+        let row_map: BTreeMap<String, Value> = row
+            .into_iter()
+            .enumerate()
+            .map(|(i, val)| (format!("c{i:02}"), val))
+            .collect();
+        let mut output = QueryOutput::from_rows(vec![row_map]);
+        output.counters = hawdb::QueryCounters {
+            nodes_created: 3,
+            properties_set: 7,
+            ..hawdb::QueryCounters::default()
+        };
+        let streamed_bytes = output_to_json_bytes(&output);
+        assert!(
+            !streamed_bytes.contains(&0),
+            "streamed JSON must escape interior NULs"
+        );
+        let streamed_str = String::from_utf8(streamed_bytes).unwrap();
+        let expected_str = output_to_json(&output).to_string();
+        assert_eq!(streamed_str, expected_str);
+    }
 }

@@ -199,6 +199,14 @@ impl Database {
     where
         F: FnMut(&Database, &mut SearchIndex, usize) -> Result<Option<usize>>,
     {
+        match search_index.path() {
+            Some(path) => {
+                self.ensure_disk_capacity_admits_destination("search_projection_catch_up", path)?;
+            }
+            None => {
+                self.ensure_disk_capacity_admits_write("search_projection_catch_up", 0)?;
+            }
+        }
         run_search_projection_catch_up(
             search_index,
             self.runtime.get()?.store.commit_epoch(),
@@ -218,6 +226,14 @@ impl Database {
         max_batches: usize,
     ) -> Result<ScheduledSearchProjectionCatchUpReport> {
         self.ensure_runtime_capability(hawdb_core::RuntimeCapability::BackgroundMaintenance)?;
+        match search_index.path() {
+            Some(path) => {
+                self.ensure_disk_capacity_admits_destination("search_projection_catch_up", path)?;
+            }
+            None => {
+                self.ensure_disk_capacity_admits_write("search_projection_catch_up", 0)?;
+            }
+        }
         let scheduler = self.local_qos_scheduler_for_work();
         run_scheduled_search_projection_catch_up(
             search_index,

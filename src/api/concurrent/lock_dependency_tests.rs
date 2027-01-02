@@ -300,3 +300,294 @@ fn dependency_history_survives_checkpoint_and_incremental_writes_recover() {
         std::fs::remove_dir_all(path).unwrap();
     }
 }
+
+fn serializable() -> ConcurrentTransactionOptions {
+    options().with_isolation(crate::TransactionIsolation::Serializable)
+}
+
+#[test]
+fn initial_current_read_increments_from_the_lock_holders_committed_version() {
+    for commit in [false, true] {
+        let db = fixture();
+        let mut owner = db.begin_transaction(serializable()).unwrap();
+        owner
+            .query_sql("UPDATE warehouses SET value=40 WHERE id=1")
+            .unwrap();
+        let mut waiter = db
+            .begin_transaction_with_current_read(serializable())
+            .unwrap();
+        let id = waiter.transaction_id();
+        let epoch = waiter.base_commit_epoch();
+        let handle = std::thread::spawn(move || {
+            waiter
+                .prepare_sql("UPDATE warehouses SET value=value+$1 WHERE id=$2")
+                .unwrap()
+                .execute(&[Value::Int(2), Value::Int(1)])
+                .unwrap();
+            assert_eq!(waiter.base_commit_epoch() > epoch, commit);
+            let usage = waiter.read_dependency_usage().unwrap();
+            assert_eq!(usage.source_epoch, waiter.base_commit_epoch());
+            assert_eq!(usage.exact_relational_rows, 1);
+            assert_eq!(read(&mut waiter, 1), if commit { 42 } else { 12 });
+            waiter.commit().unwrap();
+        });
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while !db.inner.locks.is_waiting(id) {
+            assert!(Instant::now() < deadline, "writer never queued");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        if commit {
+            owner.commit().unwrap();
+        } else {
+            owner.rollback();
+        }
+        handle.join().unwrap();
+        let mut check = db.begin_transaction(options()).unwrap();
+        assert_eq!(read(&mut check, 1), if commit { 42 } else { 12 });
+    }
+}
+
+#[test]
+fn initial_current_read_requires_opt_in_and_preserves_observed_results() {
+    let db = fixture();
+    assert!(db
+        .begin_transaction_with_current_read(ConcurrentTransactionOptions::optimistic())
+        .is_err());
+    for (opt_in, prior_read) in [(false, false), (true, true), (true, false)] {
+        let mut tx = if opt_in {
+            db.begin_transaction_with_current_read(serializable())
+        } else {
+            db.begin_transaction(serializable())
+        }
+        .unwrap();
+        let old_epoch = tx.base_commit_epoch();
+        let old = if prior_read {
+            Some(read(&mut tx, 1))
+        } else {
+            None
+        };
+        db.query_sql("UPDATE warehouses SET value=value+1 WHERE id=1")
+            .unwrap();
+        let locked = tx
+            .query_sql("SELECT value FROM warehouses WHERE id=1 FOR UPDATE")
+            .unwrap();
+        let mut current = db.begin_transaction(options()).unwrap();
+        let latest = read(&mut current, 1);
+        current.rollback();
+        if opt_in && !prior_read {
+            assert!(tx.base_commit_epoch() > old_epoch);
+            assert_eq!(locked.rows[0]["value"], Value::Int(latest));
+            tx.commit().unwrap();
+        } else {
+            assert_eq!(tx.base_commit_epoch(), old_epoch);
+            assert_eq!(
+                locked.rows[0]["value"],
+                Value::Int(old.unwrap_or(latest - 1))
+            );
+            tx.query_sql("UPDATE warehouses SET value=99 WHERE id=2")
+                .unwrap();
+            assert!(tx.commit().unwrap_err().is_retryable_transaction_conflict());
+        }
+    }
+}
+
+#[test]
+fn current_read_retains_capture_limits_and_graph_publish_guard() {
+    let db = fixture();
+    let mut limited = serializable();
+    limited.read_dependency_limits.entries = std::num::NonZeroUsize::new(1).unwrap();
+    let mut tx = db.begin_transaction_with_current_read(limited).unwrap();
+    db.query_sql("UPDATE warehouses SET value=11 WHERE id=1")
+        .unwrap();
+    assert!(matches!(
+        tx.query_sql("UPDATE warehouses SET value=12 WHERE id=1"),
+        Err(HawDBError::TransactionReadDependencyRefused { .. })
+    ));
+    assert!(tx.read_dependency_usage().unwrap().refused);
+    assert!(tx.commit().is_err());
+    let mut guarded = db
+        .begin_transaction_with_current_read(serializable())
+        .unwrap();
+    let expected = guarded.graph_change_commit_epoch().unwrap();
+    db.query("CREATE (:Marker {id: 1})").unwrap();
+    guarded
+        .query_sql("UPDATE warehouses SET value=13 WHERE id=1")
+        .unwrap();
+    assert_eq!(guarded.graph_change_commit_epoch().unwrap(), expected);
+    assert!(guarded.commit().unwrap_err().is_graph_change_conflict());
+    let mut check = db.begin_transaction(options()).unwrap();
+    assert_eq!(read(&mut check, 1), 11);
+}
+
+#[test]
+fn pinned_serializable_sql_acquires_additional_locks_without_the_sequencer() {
+    let db = fixture();
+    db.enable_concurrency_metrics();
+    let mut tx = db
+        .begin_transaction_with_current_read(serializable())
+        .unwrap();
+    tx.query_sql("UPDATE warehouses SET value=11 WHERE id=1")
+        .unwrap();
+    let before = db.concurrency_metrics().sequencer_wait.count;
+    tx.query_sql("UPDATE warehouses SET value=22 WHERE id=2")
+        .unwrap();
+    tx.query_sql("SELECT value FROM warehouses WHERE id=3 FOR SHARE")
+        .unwrap();
+    assert_eq!(db.concurrency_metrics().sequencer_wait.count, before);
+    assert_eq!(read(&mut tx, 1), 11);
+    tx.commit().unwrap();
+}
+
+#[test]
+fn validated_current_read_waits_then_preserves_all_prior_reads_until_commit() {
+    let db = fixture();
+    let mut tx = db
+        .begin_transaction_with_validated_current_read(serializable())
+        .unwrap();
+    assert_eq!(read(&mut tx, 1), 10);
+    let base = tx.base_commit_epoch();
+    let mut owner = db.begin_transaction(options()).unwrap();
+    owner
+        .query_sql("UPDATE warehouses SET value=40 WHERE id=2")
+        .unwrap();
+    let id = tx.transaction_id();
+    let waiter = std::thread::spawn(move || {
+        tx.prepare_sql("UPDATE warehouses SET value=value+$1 WHERE id=$2")
+            .unwrap()
+            .execute(&[Value::Int(2), Value::Int(2)])
+            .unwrap();
+        tx
+    });
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while !db.inner.locks.is_waiting(id) {
+        assert!(Instant::now() < deadline, "writer never queued");
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    owner.commit().unwrap();
+    let mut tx = waiter.join().unwrap();
+    let usage = tx.read_dependency_usage().unwrap();
+    assert!(usage.source_epoch > base);
+    assert_eq!(usage.source_epoch, tx.base_commit_epoch());
+    assert_eq!(usage.exact_relational_rows, 2);
+    assert_eq!(read(&mut tx, 2), 42);
+    let mut other = db.begin_transaction(options()).unwrap();
+    other
+        .query_sql("UPDATE warehouses SET value=11 WHERE id=1")
+        .unwrap();
+    other.commit().unwrap();
+    assert!(tx.commit().unwrap_err().is_retryable_transaction_conflict());
+    let mut check = db.begin_transaction(options()).unwrap();
+    assert_eq!(read(&mut check, 2), 40);
+}
+
+#[test]
+fn validated_current_read_rejects_aba_and_releases_the_new_lock() {
+    let db = fixture();
+    let mut tx = db
+        .begin_transaction_with_validated_current_read(serializable())
+        .unwrap();
+    assert_eq!(read(&mut tx, 1), 10);
+    assert_eq!(read(&mut tx, 3), 30);
+    for value in [11, 10] {
+        db.query_sql_with_params(
+            "UPDATE warehouses SET value=$1 WHERE id=1",
+            &[Value::Int(value)],
+        )
+        .unwrap();
+    }
+    let err = tx
+        .query_sql("UPDATE warehouses SET value=99 WHERE id=2")
+        .unwrap_err();
+    assert!(err.is_retryable_transaction_conflict(), "{err}");
+    let mut next = db
+        .begin_transaction(ConcurrentTransactionOptions::pessimistic(Duration::ZERO))
+        .unwrap();
+    next.query_sql("UPDATE warehouses SET value=value+1 WHERE id=2")
+        .unwrap();
+    next.commit().unwrap();
+    assert!(tx.commit().is_err());
+}
+
+#[test]
+fn validated_current_read_pins_at_first_lock_and_keeps_dependency_budget() {
+    let db = fixture();
+    assert!(db
+        .begin_transaction_with_validated_current_read(options())
+        .is_err());
+    assert!(db
+        .begin_transaction_with_validated_current_read(
+            ConcurrentTransactionOptions::optimistic()
+                .with_isolation(crate::TransactionIsolation::Serializable)
+        )
+        .is_err());
+    let mut limited = serializable();
+    limited.read_dependency_limits.entries = std::num::NonZeroUsize::new(2).unwrap();
+    let mut tx = db
+        .begin_transaction_with_validated_current_read(limited)
+        .unwrap();
+    assert_eq!(read(&mut tx, 1), 10);
+    db.query_sql("UPDATE warehouses SET value=41 WHERE id=2")
+        .unwrap();
+    assert!(matches!(
+        tx.query_sql("UPDATE warehouses SET value=42 WHERE id=2"),
+        Err(HawDBError::TransactionReadDependencyRefused { .. })
+    ));
+    assert!(tx.read_dependency_usage().unwrap().refused);
+    assert!(tx.commit().is_err());
+
+    let mut tx = db
+        .begin_transaction_with_validated_current_read(serializable())
+        .unwrap();
+    assert_eq!(read(&mut tx, 1), 10);
+    db.query_sql("UPDATE warehouses SET value=44 WHERE id=2")
+        .unwrap();
+    let result = tx
+        .query_sql("SELECT value FROM warehouses WHERE id=2 FOR UPDATE")
+        .unwrap();
+    assert_eq!(result.rows[0]["value"], Value::Int(44));
+    let pinned = tx.base_commit_epoch();
+    tx.query_sql("UPDATE warehouses SET value=45 WHERE id=2")
+        .unwrap();
+    let mut other = db.begin_transaction(options()).unwrap();
+    other
+        .query_sql("UPDATE warehouses SET value=33 WHERE id=3")
+        .unwrap();
+    other.commit().unwrap();
+    tx.query_sql("UPDATE warehouses SET value=value+1 WHERE id=3")
+        .unwrap();
+    assert_eq!(tx.base_commit_epoch(), pinned);
+    assert_eq!(read(&mut tx, 2), 45);
+    assert!(tx.commit().unwrap_err().is_retryable_transaction_conflict());
+}
+
+#[test]
+fn validated_current_read_preserves_absence_and_commits_independent_updates() {
+    for fill_gap in [false, true] {
+        let db = fixture();
+        let mut tx = db
+            .begin_transaction_with_validated_current_read(serializable())
+            .unwrap();
+        assert!(tx
+            .query_sql("SELECT value FROM warehouses WHERE id=4")
+            .unwrap()
+            .rows
+            .is_empty());
+        assert_eq!(read(&mut tx, 1), 10);
+        if fill_gap {
+            db.query_sql("INSERT INTO warehouses VALUES (4,40)")
+                .unwrap();
+        }
+        db.query_sql("UPDATE warehouses SET value=41 WHERE id=2")
+            .unwrap();
+        let update = tx.query_sql("UPDATE warehouses SET value=value+1 WHERE id=2");
+        if fill_gap {
+            assert!(update.unwrap_err().is_retryable_transaction_conflict());
+        } else {
+            update.unwrap();
+            assert_eq!(read(&mut tx, 1), 10);
+            tx.commit().unwrap();
+        }
+        let mut check = db.begin_transaction(options()).unwrap();
+        assert_eq!(read(&mut check, 2), if fill_gap { 41 } else { 42 });
+    }
+}

@@ -59,6 +59,18 @@ pub fn validate_having(
     Ok(())
 }
 
+pub(crate) fn validate_grouped_order_columns<'a>(
+    select: &SelectStatement,
+    state: &RelationalState,
+    columns: impl Iterator<Item = &'a hawdb_sql::SqlColumnRef>,
+) -> Result<()> {
+    let bindings = HavingBindings::new(select, &[], state)?;
+    for column in columns {
+        bindings.column_type(column, true)?;
+    }
+    Ok(())
+}
+
 pub fn projection_template(
     select: &SelectStatement,
     parameters: &[Value],

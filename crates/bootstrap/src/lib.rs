@@ -18,6 +18,8 @@
 //! import-readiness decisions. The embedded facade remains responsible for
 //! extracting a live graph snapshot from its `GraphStore`.
 
+#![cfg_attr(not(test), warn(clippy::print_stdout, clippy::print_stderr))]
+
 use hawdb_core::{HawDBError, Result, Value};
 use hawdb_search::{SearchProjectionDelta, SearchProjectionFreshness, SearchProjectionKind};
 use hawdb_storage::{

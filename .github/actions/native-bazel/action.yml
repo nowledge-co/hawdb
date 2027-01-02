@@ -1,0 +1,12 @@
+name: Native Bazel
+description: Set up Bazel and dependency caches without a remote action cache
+runs:
+  using: composite
+  steps:
+    - name: Configure Bazel and dependency caches
+      uses: bazel-contrib/setup-bazel@f34d6a05eae3c24acab7fa54587492daeaeffdab # 0.19.2
+      with:
+        bazelisk-cache: true
+        repository-cache: true
+        external-cache: true
+        disk-cache: false

@@ -595,3 +595,221 @@ fn block_encoding_differential_smoke() {
 fn block_encoding_differential_campaign() {
     campaign(512);
 }
+
+#[test]
+fn encode_postings_chunks_high_df_terms_into_128_posting_frames() {
+    let mut entries = Vec::new();
+    for i in 0..300u64 {
+        // Jump > u32::MAX between posting 140 and 141 inside frame 1 so both
+        // mode=0 (bitpacked <= 32-bit delta), mode=2 (wide varint 128-posting frame),
+        // and mode=1 (< 128-posting tail frame) are exercised in one term run.
+        let ordinal = if i <= 140 {
+            i * 2
+        } else {
+            (1u64 << 33) + (i - 140) * 3
+        };
+        entries.push(Posting {
+            term: "alpha".into(),
+            ordinal,
+            term_frequency: ((i % 17) + 1) as u32,
+        });
+    }
+    for i in 0..130u64 {
+        entries.push(Posting {
+            term: "beta".into(),
+            ordinal: i * 5 + 1,
+            term_frequency: ((i % 7) + 1) as u32,
+        });
+    }
+
+    let mut artifact = Vec::new();
+    let descriptor = write_block(
+        &mut artifact,
+        7,
+        0,
+        24,
+        u64::MAX,
+        Entries::Postings(&entries),
+    )
+    .unwrap();
+    assert_eq!(descriptor.entry_count, entries.len() as u32);
+    assert_eq!(descriptor.min_key, "alpha");
+    assert_eq!(descriptor.max_key, "beta");
+
+    let mut decoded = Vec::new();
+    decode_posting_block(&artifact, 7, &descriptor, 4096, |posting| {
+        decoded.push(posting);
+        Ok(())
+    })
+    .unwrap();
+    assert_eq!(decoded, entries);
+
+    let mut alpha_only = Vec::new();
+    decode_posting_block_for_term(&artifact, 7, &descriptor, "alpha", |posting| {
+        alpha_only.push((posting.ordinal, posting.tf));
+        Ok(())
+    })
+    .unwrap();
+    let expected_alpha: Vec<(u64, u32)> = entries[..300]
+        .iter()
+        .map(|p| (p.ordinal, p.term_frequency))
+        .collect();
+    assert_eq!(alpha_only, expected_alpha);
+
+    let unordered = [
+        vec![
+            Posting {
+                term: "dup".into(),
+                ordinal: 10,
+                term_frequency: 1,
+            };
+            128
+        ],
+        vec![Posting {
+            term: "dup".into(),
+            ordinal: 5,
+            term_frequency: 1,
+        }],
+    ]
+    .concat();
+    let mut rejected = ObservedWriter::default();
+    assert!(write_block(
+        &mut rejected,
+        7,
+        0,
+        24,
+        u64::MAX,
+        Entries::Postings(&unordered),
+    )
+    .is_err());
+}
+
+#[test]
+fn artifact_builder_targets_block_bytes_and_enforces_max_block_bytes() {
+    let fixture = Fixture::new();
+
+    // Part A: default config (target_block_bytes = 1 MiB) keeps 1024 postings in
+    // one block instead of splitting at 128 postings.
+    let single_path = fixture.0.join("single.hawdb");
+    let config = LexicalProjectionConfig::default();
+    let mut builder = ArtifactBuilder::new(&single_path, 1, config).unwrap();
+    builder.push_document(0, "doc-0", 1024).unwrap();
+    builder.finish_documents().unwrap();
+    for i in 0..512u64 {
+        builder
+            .push_posting(&Posting {
+                term: "alpha".into(),
+                ordinal: i,
+                term_frequency: 1,
+            })
+            .unwrap();
+    }
+    for i in 0..256u64 {
+        builder
+            .push_posting(&Posting {
+                term: "beta".into(),
+                ordinal: i,
+                term_frequency: 2,
+            })
+            .unwrap();
+    }
+    for i in 0..256u64 {
+        builder
+            .push_posting(&Posting {
+                term: format!("uniq-{i:04}").into(),
+                ordinal: 0,
+                term_frequency: 1,
+            })
+            .unwrap();
+    }
+    builder.merge_postings(&[], config).unwrap();
+    let summary = builder.finish().unwrap();
+    let posting_blocks: Vec<_> = summary
+        .blocks
+        .iter()
+        .filter(|b| b.kind == BlockKind::Postings)
+        .collect();
+    assert_eq!(posting_blocks.len(), 1);
+    assert_eq!(posting_blocks[0].entry_count, 1024);
+    assert!(posting_blocks[0].length <= config.max_block_bytes.get());
+
+    // Part B: 64 KiB target produces multiple blocks well above 128 postings per
+    // block while respecting max_block_bytes.
+    let multi_path = fixture.0.join("multi.hawdb");
+    let multi_config = LexicalProjectionConfig {
+        target_block_bytes: NonZeroU64::new(64 * 1024).unwrap(),
+        max_block_bytes: NonZeroU64::new(128 * 1024).unwrap(),
+        ..Default::default()
+    };
+    let mut multi = ArtifactBuilder::new(&multi_path, 2, multi_config).unwrap();
+    multi.push_document(0, "doc-0", 4096).unwrap();
+    multi.finish_documents().unwrap();
+    for term_idx in 0..10u64 {
+        let term = format!("t{term_idx:02}");
+        for ord in 0..300u64 {
+            multi
+                .push_posting(&Posting {
+                    term: term.clone().into(),
+                    ordinal: ord,
+                    term_frequency: 1,
+                })
+                .unwrap();
+        }
+    }
+    multi.merge_postings(&[], multi_config).unwrap();
+    let multi_summary = multi.finish().unwrap();
+    let multi_posting_blocks: Vec<_> = multi_summary
+        .blocks
+        .iter()
+        .filter(|b| b.kind == BlockKind::Postings)
+        .collect();
+    assert!(multi_posting_blocks.len() >= 2);
+    assert!(multi_posting_blocks[0].entry_count > 512);
+    assert!(multi_posting_blocks
+        .iter()
+        .all(|b| b.length <= multi_config.max_block_bytes.get()));
+
+    // Part C: fallback split when target_block_bytes exceeds max_block_bytes.
+    let bounded_path = fixture.0.join("bounded.hawdb");
+    let bounded_config = LexicalProjectionConfig {
+        target_block_bytes: NonZeroU64::new(4096).unwrap(),
+        max_block_bytes: NonZeroU64::new(512).unwrap(),
+        ..Default::default()
+    };
+    let mut bounded = ArtifactBuilder::new(&bounded_path, 3, bounded_config).unwrap();
+    bounded.push_document(0, "doc-0", 64).unwrap();
+    bounded.finish_documents().unwrap();
+    let mut expected = Vec::new();
+    for i in 0..64u64 {
+        let p = Posting {
+            term: format!("distinct-key-{i:04}").into(),
+            ordinal: 0,
+            term_frequency: 1,
+        };
+        bounded.push_posting(&p).unwrap();
+        expected.push(p);
+    }
+    bounded.merge_postings(&[], bounded_config).unwrap();
+    let bounded_summary = bounded.finish().unwrap();
+    let bytes = fs::read(&bounded_path).unwrap();
+    let mut roundtrip = Vec::new();
+    for block in bounded_summary
+        .blocks
+        .iter()
+        .filter(|b| b.kind == BlockKind::Postings)
+    {
+        assert!(
+            block.length <= 512,
+            "block {} length {} exceeded max_block_bytes 512",
+            block.block_id,
+            block.length
+        );
+        let slice = &bytes[block.offset as usize..(block.offset + block.length) as usize];
+        decode_posting_block(slice, 3, block, 4096, |p| {
+            roundtrip.push(p);
+            Ok(())
+        })
+        .unwrap();
+    }
+    assert_eq!(roundtrip, expected);
+}

@@ -33,6 +33,33 @@ impl Drop for Fixture {
 }
 
 #[test]
+fn cleanup_report_supports_exhaustive_rust_callers() {
+    let SearchStagingCleanupReport {
+        attempted_stages,
+        removed_stages,
+        pending_stages,
+        reserved_disk_bytes,
+        retained_memory_bytes,
+        descriptor_denials,
+        progress_limited_stages,
+        blocked_stages,
+        descriptor_error,
+    } = SearchStagingCleanupReport::default();
+    let report = SearchStagingCleanupReport {
+        attempted_stages,
+        removed_stages,
+        pending_stages,
+        reserved_disk_bytes,
+        retained_memory_bytes,
+        descriptor_denials,
+        progress_limited_stages,
+        blocked_stages,
+        descriptor_error,
+    };
+    assert_eq!(report.pending_stages, 0);
+}
+
+#[test]
 fn cleanup_unwind_preserves_evidence_and_retained_admission() {
     const CHILD: &str = "HAWDB_CLEANUP_UNWIND_CHILD";
     if std::env::var_os(CHILD).is_none() {
@@ -492,7 +519,7 @@ fn pending_cleanup_releases_work_admission_and_retries_on_the_next_create() {
     let permit = std::sync::Arc::new(governor.try_admit(request).unwrap());
     let task = permit.bind_task_context(RuntimeTaskContext::default());
     let mut memory = BuildMemory::new(&task).unwrap();
-    memory.host_admission = Some(permit.clone());
+    memory.host_admission = Some(permit.clone().into());
     let stage = StageDirectory::create(&fixture.0, &memory, &task).unwrap();
     let path = stage.path.to_path_buf();
     let unexpected = path.join("unexpected-directory");
@@ -514,7 +541,7 @@ fn pending_cleanup_releases_work_admission_and_retries_on_the_next_create() {
     let permit = std::sync::Arc::new(governor.try_admit(request).unwrap());
     let task = permit.bind_task_context(RuntimeTaskContext::default());
     let mut memory = BuildMemory::new(&task).unwrap();
-    memory.host_admission = Some(permit);
+    memory.host_admission = Some(permit.into());
     fs::remove_dir(&unexpected).unwrap();
     let next = StageDirectory::create(&fixture.0, &memory, &task).unwrap();
     assert!(!path.exists());
@@ -941,12 +968,23 @@ fn persistent_unlink_failure_preserves_generation_and_releases_work_resources() 
     assert!(debt.reserved_disk_bytes > 0);
     assert!(debt.retained_memory_bytes > 0);
     assert!(debt.retained_memory_bytes < 8192);
-    let refused = SearchOutOfCoreGenerationWriter::retry_staging_cleanup(&fixture.0, 1).unwrap();
+    let refused = SearchOutOfCoreGenerationWriter::retry_staging_cleanup_detailed(
+        &fixture.0,
+        1,
+        &Default::default(),
+    )
+    .unwrap();
     assert_eq!(refused.admission_refusals, 1);
-    assert_eq!(refused.blocked_stages, debt.blocked_stages);
+    assert_eq!(refused.summary.blocked_stages, debt.blocked_stages);
     assert_eq!(refused.io_capacity_denials, 0);
-    assert_eq!(refused.retained_memory_bytes, debt.retained_memory_bytes);
-    assert_eq!(refused.reserved_disk_bytes, debt.reserved_disk_bytes);
+    assert_eq!(
+        refused.summary.retained_memory_bytes,
+        debt.retained_memory_bytes
+    );
+    assert_eq!(
+        refused.summary.reserved_disk_bytes,
+        debt.reserved_disk_bytes
+    );
     assert_eq!(fault.attempts(), 1);
     for _ in 0..3 {
         let report = admitted_retry(&governor, &fixture.0, 1).unwrap();

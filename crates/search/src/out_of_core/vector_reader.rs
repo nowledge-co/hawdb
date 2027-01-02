@@ -28,6 +28,11 @@ use hawdb_vector_projection::{
 use std::path::Path;
 
 mod diskann;
+#[cfg(test)]
+pub(in crate::out_of_core) use diskann::{
+    f16_tier_calls_for_tests, override_f16_coarse_linear_max_eligible_for_tests,
+    reset_f16_tier_calls_for_tests,
+};
 
 /// Algorithm-neutral borrowed diagnostics for the selected candidate artifact.
 pub(super) struct Manifest<'a> {
@@ -78,6 +83,25 @@ pub(super) enum Projection {
     AdmittedDiskAnn(Box<diskann::GraphProjection<ReaderMemory>>),
 }
 
+#[derive(Debug, Clone)]
+pub(super) enum QuantizedFileSource {
+    Ordinary(FileProjection),
+    Admitted(FileProjection<ReaderMemory>),
+}
+
+impl QuantizedFileSource {
+    pub(super) fn read_raw_quantized_by_id(
+        &self,
+        id: u64,
+    ) -> hawdb_vector_projection::Result<Option<hawdb_vector_projection::RawQuantizedVector<'_>>>
+    {
+        match self {
+            Self::Ordinary(value) => value.read_raw_quantized_by_id(id),
+            Self::Admitted(value) => value.read_raw_quantized_by_id(id),
+        }
+    }
+}
+
 /// The candidate score a graph projection reports for a raw distance.
 /// DiskANN layers report cosine as `1 - distance` and Euclidean as
 /// `-(distance * distance)`; both preserve distance ordering.
@@ -91,6 +115,138 @@ pub(super) fn projection_score(metric: hawdb_core::VectorDistance, distance: f64
 impl Projection {
     pub(super) fn is_diskann(&self) -> bool {
         matches!(self, Self::DiskAnn(_) | Self::AdmittedDiskAnn(_))
+    }
+
+    pub(super) fn is_diskann_float16(&self) -> bool {
+        match self {
+            Self::DiskAnn(value) => value.is_float16(),
+            Self::AdmittedDiskAnn(value) => value.is_float16(),
+            Self::Ordinary(_) | Self::Admitted(_) => false,
+        }
+    }
+
+    pub(super) fn score_quantized_id(
+        &self,
+        query: &[f32],
+        id: u64,
+    ) -> hawdb_vector_projection::Result<Option<f64>> {
+        let score_file =
+            |proj: &FileProjection<ReaderMemory>| -> hawdb_vector_projection::Result<Option<f64>> {
+                let m = proj.manifest();
+                let bit_width = hawdb_vector_projection::RaBitQBitWidth::from_bits(m.bit_width)?;
+                let prepared = hawdb_vector_projection::PreparedRaBitQQuery::new(
+                    query,
+                    m.dimension,
+                    m.transform_seed,
+                    m.metric,
+                    bit_width,
+                    hawdb_vector_projection::KernelPreference::Auto,
+                )?;
+                prepared.score_id(proj, id)
+            };
+        match self {
+            Self::Ordinary(proj) => {
+                let m = proj.manifest();
+                let bit_width = hawdb_vector_projection::RaBitQBitWidth::from_bits(m.bit_width)?;
+                let prepared = hawdb_vector_projection::PreparedRaBitQQuery::new(
+                    query,
+                    m.dimension,
+                    m.transform_seed,
+                    m.metric,
+                    bit_width,
+                    hawdb_vector_projection::KernelPreference::Auto,
+                )?;
+                prepared.score_id(proj, id)
+            }
+            Self::Admitted(proj) => score_file(proj),
+            Self::DiskAnn(_) | Self::AdmittedDiskAnn(_) => Ok(None),
+        }
+    }
+
+    pub(super) fn quantized_source(&self) -> Option<QuantizedFileSource> {
+        match self {
+            Self::Ordinary(value) => Some(QuantizedFileSource::Ordinary(value.clone())),
+            Self::Admitted(value) => Some(QuantizedFileSource::Admitted(value.clone())),
+            Self::DiskAnn(_) | Self::AdmittedDiskAnn(_) => None,
+        }
+    }
+
+    #[cfg(feature = "vector-search")]
+    pub(super) fn diskann_base_source(
+        &self,
+    ) -> Option<hawdb_vector_projection::diskann::DiskAnnBaseSource> {
+        match self {
+            Self::DiskAnn(value) => Some(value.base_source()),
+            Self::AdmittedDiskAnn(value) => Some(value.base_source()),
+            Self::Ordinary(_) | Self::Admitted(_) => None,
+        }
+    }
+
+    pub(super) fn release_pages(&self) {
+        match self {
+            Self::Ordinary(value) => value.release_pages(),
+            Self::Admitted(value) => value.release_pages(),
+            Self::DiskAnn(value) => value.release_pages(),
+            Self::AdmittedDiskAnn(value) => value.release_pages(),
+        }
+    }
+
+    pub(super) fn read_diskann_embedding(
+        &self,
+        id: u64,
+        out: &mut Vec<f32>,
+        task: Option<&hawdb_core::RuntimeTaskContext>,
+    ) -> Option<hawdb_vector_projection::Result<bool>> {
+        match self {
+            Self::DiskAnn(value) => Some(value.read_embedding_by_id(id, out, task)),
+            Self::AdmittedDiskAnn(value) => Some(value.read_embedding_by_id(id, out, task)),
+            Self::Ordinary(_) | Self::Admitted(_) => None,
+        }
+    }
+
+    pub(super) fn open_diskann_resumable_cursor(
+        &self,
+        query: &[f32],
+        allowed_ids: Option<Vec<u64>>,
+        options: hawdb_vector_projection::diskann::DiskAnnResumableCursorOptions,
+        task: Option<&hawdb_core::RuntimeTaskContext>,
+    ) -> Option<
+        hawdb_vector_projection::Result<hawdb_vector_projection::diskann::DiskAnnResumableCursor>,
+    > {
+        match self {
+            Self::DiskAnn(value) => {
+                Some(value.open_resumable_cursor(query, allowed_ids, options, task))
+            }
+            Self::AdmittedDiskAnn(value) => {
+                Some(value.open_resumable_cursor(query, allowed_ids, options, task))
+            }
+            Self::Ordinary(_) | Self::Admitted(_) => None,
+        }
+    }
+
+    pub(super) fn next_diskann_resumable_batch(
+        &self,
+        cursor: &mut hawdb_vector_projection::diskann::DiskAnnResumableCursor,
+        expected_snapshot_identity: &str,
+        batch_size: usize,
+        task: Option<&hawdb_core::RuntimeTaskContext>,
+    ) -> Option<hawdb_vector_projection::Result<hawdb_vector_projection::diskann::DiskAnnCursorBatch>>
+    {
+        match self {
+            Self::DiskAnn(value) => Some(value.next_resumable_cursor_batch(
+                cursor,
+                expected_snapshot_identity,
+                batch_size,
+                task,
+            )),
+            Self::AdmittedDiskAnn(value) => Some(value.next_resumable_cursor_batch(
+                cursor,
+                expected_snapshot_identity,
+                batch_size,
+                task,
+            )),
+            Self::Ordinary(_) | Self::Admitted(_) => None,
+        }
     }
 
     /// Distance metric recorded in the artifact, shared by candidate selection
@@ -175,22 +331,225 @@ impl Projection {
         options: ProjectionSearchOptions<'_>,
         navigation_beam: usize,
         result_bound: Option<f64>,
+        diskann_scratch: &mut hawdb_vector_projection::diskann::DiskAnnSearchScratch,
     ) -> hawdb_vector_projection::Result<ProjectionSearchOutput> {
         match self {
             Self::Ordinary(value) => value.search(query, top_k, options),
             Self::Admitted(value) => value.search(query, top_k, options),
-            Self::DiskAnn(value) => {
-                value.search(query, top_k, options, navigation_beam, result_bound)
-            }
-            Self::AdmittedDiskAnn(value) => {
-                value.search(query, top_k, options, navigation_beam, result_bound)
-            }
+            Self::DiskAnn(value) => value.search(
+                query,
+                top_k,
+                options,
+                navigation_beam,
+                result_bound,
+                diskann_scratch,
+            ),
+            Self::AdmittedDiskAnn(value) => value.search(
+                query,
+                top_k,
+                options,
+                navigation_beam,
+                result_bound,
+                diskann_scratch,
+            ),
         }
     }
 }
 
 pub(super) use crate::diskann_identity::embedding as embedding_identity_digest;
 
+/// Verified artifact checksums keyed by their cryptographic SHA-256
+/// `ObjectReference`. Bounded; a forgotten entry simply restores a full stream
+/// checksum pass.
+static VERIFIED_VECTOR_CHECKSUMS: std::sync::Mutex<
+    std::collections::BTreeMap<hawdb_storage::immutable_object::ObjectReference, u64>,
+> = std::sync::Mutex::new(std::collections::BTreeMap::new());
+const MAX_VERIFIED_VECTOR_CHECKSUMS: usize = 512;
+
+pub(super) fn known_vector_checksum(
+    reference: hawdb_storage::immutable_object::ObjectReference,
+) -> Option<u64> {
+    VERIFIED_VECTOR_CHECKSUMS
+        .lock()
+        .unwrap_or_else(|error| error.into_inner())
+        .get(&reference)
+        .copied()
+}
+
+pub(super) fn remember_vector_checksum(
+    reference: hawdb_storage::immutable_object::ObjectReference,
+    checksum: u64,
+) {
+    let mut cache = VERIFIED_VECTOR_CHECKSUMS
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
+    if !cache.contains_key(&reference) && cache.len() >= MAX_VERIFIED_VECTOR_CHECKSUMS {
+        cache.pop_first();
+    }
+    cache.insert(reference, checksum);
+}
+
+/// Validates `file` against `(length, checksum)`, reusing an in-process
+/// verified checksum when this exact unmodified inode was already verified
+/// against its cryptographic `ObjectReference`.
+pub(super) fn validate_captured_vector_file(
+    file: hawdb_storage::file_io::File,
+    reference: Option<hawdb_storage::immutable_object::ObjectReference>,
+    length: u64,
+    checksum: u64,
+    admission: &ReadAdmission<'_>,
+    max_read_bytes: u64,
+) -> Result<hawdb_storage::file_io::File> {
+    if let Some(reference) = reference
+        && known_vector_checksum(reference) == Some(checksum)
+        && hawdb_storage::immutable_object::verified_file_unchanged(reference, &file)
+    {
+        crate::build_control::checkpoint(admission.task)?;
+        admission.require_read_limit(length, max_read_bytes)?;
+        if file.metadata()?.len() != length {
+            return Err(HawDBError::StorageIntegrity(
+                "captured vector artifact length mismatch".into(),
+            ));
+        }
+        return Ok(file);
+    }
+    let file = admission.visit_file_bound(file, length, checksum, max_read_bytes, |_| Ok(()))?;
+    if let Some(reference) = reference
+        && hawdb_storage::immutable_object::verified_file_unchanged(reference, &file)
+    {
+        remember_vector_checksum(reference, checksum);
+    }
+    Ok(file)
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+struct VerifiedVectorArtifactKey {
+    object: hawdb_storage::immutable_object::ObjectReference,
+    generation: u64,
+    source_graph_commit_epoch: Option<u64>,
+    embedding_model: Option<String>,
+    embedding_version: Option<String>,
+    embedding_dimension: Option<usize>,
+    vector_index_binding: Option<String>,
+    vector_scoring: u8,
+    vector_quantization: u8,
+    rabitq_artifact_len: Option<u64>,
+    rabitq_artifact_checksum: Option<u64>,
+    rabitq_source_digest: Option<u64>,
+    diskann_source_digest: Option<[u8; 32]>,
+    rabitq_vector_document_count: Option<usize>,
+    rabitq_payload_checksum: Option<u32>,
+    rabitq_peak_build_working_bytes: Option<usize>,
+    max_working_bytes: usize,
+}
+
+static VERIFIED_VECTOR_ARTIFACTS: std::sync::Mutex<
+    std::collections::BTreeSet<VerifiedVectorArtifactKey>,
+> = std::sync::Mutex::new(std::collections::BTreeSet::new());
+const MAX_VERIFIED_VECTOR_ARTIFACTS: usize = 512;
+
+fn build_verified_vector_artifact_key(
+    active: &SearchOutOfCoreManifestBody,
+    manifest: &SearchOutOfCoreSegmentManifest,
+    max_working_bytes: usize,
+) -> Option<VerifiedVectorArtifactKey> {
+    let object = manifest.objects.rabitq?.reference();
+    let vector_scoring = match active.vector_scoring {
+        crate::SearchVectorScoring::ProjectionMetric => 0,
+        crate::SearchVectorScoring::LinearSquaredL2 => 1,
+    };
+    let vector_quantization = match active.vector_quantization {
+        crate::out_of_core::SearchVectorQuantizationMode::Float32 => 0,
+        crate::out_of_core::SearchVectorQuantizationMode::Float16DiskAnnRaBitQ => 1,
+        crate::out_of_core::SearchVectorQuantizationMode::RaBitQ4BitOnly => 2,
+    };
+    Some(VerifiedVectorArtifactKey {
+        object,
+        generation: manifest.generation,
+        source_graph_commit_epoch: manifest.source_graph_commit_epoch,
+        embedding_model: active.embedding_model.clone(),
+        embedding_version: active.embedding_version.clone(),
+        embedding_dimension: active.embedding_dimension,
+        vector_index_binding: active.vector_index_binding.clone(),
+        vector_scoring,
+        vector_quantization,
+        rabitq_artifact_len: manifest.rabitq_artifact_len,
+        rabitq_artifact_checksum: manifest.rabitq_artifact_checksum,
+        rabitq_source_digest: manifest.rabitq_source_digest,
+        diskann_source_digest: manifest.diskann_source_digest,
+        rabitq_vector_document_count: manifest.rabitq_vector_document_count,
+        rabitq_payload_checksum: manifest.rabitq_payload_checksum,
+        rabitq_peak_build_working_bytes: manifest.rabitq_peak_build_working_bytes,
+        max_working_bytes,
+    })
+}
+
+/// Validates a vector projection artifact during captured cleanup closure
+/// verification without mapping/re-streaming a file this process already
+/// validated against the exact same cryptographic `ObjectReference` and
+/// manifest binding on an unmodified inode.
+pub(super) fn verify_for_cleanup(
+    root: &Path,
+    active: &SearchOutOfCoreManifestBody,
+    manifest: &SearchOutOfCoreSegmentManifest,
+    max_working_bytes: usize,
+    admission: Option<&ReadAdmission<'_>>,
+    max_artifact_read_bytes: u64,
+    captured_file: Option<hawdb_storage::file_io::File>,
+) -> Result<()> {
+    let key = build_verified_vector_artifact_key(active, manifest, max_working_bytes);
+    let file_verified = match (&key, &captured_file) {
+        (Some(key), Some(file)) => {
+            hawdb_storage::immutable_object::verified_file_unchanged(key.object, file)
+        }
+        _ => false,
+    };
+    if file_verified
+        && let (Some(key), Some(file)) = (&key, &captured_file)
+        && VERIFIED_VECTOR_ARTIFACTS
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .contains(key)
+    {
+        if let Some(admission) = admission {
+            crate::build_control::checkpoint(admission.task)?;
+            if let Some(length) = manifest.rabitq_artifact_len {
+                admission.require_read_limit(length, max_artifact_read_bytes)?;
+                if file.metadata()?.len() != length {
+                    return Err(HawDBError::StorageIntegrity(
+                        "captured vector artifact length mismatch".into(),
+                    ));
+                }
+            }
+        }
+        return Ok(());
+    }
+    let opened = open(
+        root,
+        active,
+        manifest,
+        max_working_bytes,
+        admission,
+        max_artifact_read_bytes,
+        captured_file,
+        false,
+    )?;
+    if opened.is_some()
+        && file_verified
+        && let Some(key) = key
+    {
+        let mut cache = VERIFIED_VECTOR_ARTIFACTS
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        if !cache.contains(&key) && cache.len() >= MAX_VERIFIED_VECTOR_ARTIFACTS {
+            cache.pop_first();
+        }
+        cache.insert(key);
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
 pub(super) fn open(
     root: &Path,
     active: &SearchOutOfCoreManifestBody,
@@ -199,6 +558,7 @@ pub(super) fn open(
     admission: Option<&ReadAdmission<'_>>,
     max_artifact_read_bytes: u64,
     captured_file: Option<hawdb_storage::file_io::File>,
+    lazy_verify: bool,
 ) -> Result<Option<Projection>> {
     if manifest.diskann_source_digest.is_some() {
         return diskann::open(
@@ -208,12 +568,20 @@ pub(super) fn open(
             admission,
             max_artifact_read_bytes,
             captured_file,
+            lazy_verify,
         )
         .map(Some);
     }
     let Some(admission) = admission else {
-        return open_rabitq_projection(root, active, manifest, max_working_bytes, captured_file)
-            .map(|value| value.map(Projection::Ordinary));
+        return open_rabitq_projection(
+            root,
+            active,
+            manifest,
+            max_working_bytes,
+            captured_file,
+            lazy_verify,
+        )
+        .map(|value| value.map(Projection::Ordinary));
     };
     if admission.is_synchronous()
         && manifest.rabitq_artifact_file.is_some()
@@ -242,10 +610,18 @@ pub(super) fn open(
         .rabitq_artifact_checksum
         .expect("validated vector checksum");
     let path = OwnedPath::join(root, Path::new(name), admission.memory, admission.task)?;
+    let captured_file_was_none = captured_file.is_none();
     let file = match captured_file {
-        Some(file) => {
-            admission
-                .visit_file_bound(file, length, checksum, max_artifact_read_bytes, |_| Ok(()))?
+        Some(file) => validate_captured_vector_file(
+            file,
+            manifest.objects.rabitq.map(|object| object.reference()),
+            length,
+            checksum,
+            admission,
+            max_artifact_read_bytes,
+        )?,
+        None if lazy_verify => {
+            admission.open_bound_length(&path, length, max_artifact_read_bytes)?
         }
         None => {
             admission.visit_bound(&path, length, checksum, max_artifact_read_bytes, |_| Ok(()))?
@@ -255,8 +631,12 @@ pub(super) fn open(
     // metadata()/read()/map(). Keep its admitted native lease until mapping and
     // metadata construction finish; the projection retains the map, not the FD.
     let file = admission.pin_bound_file(file, length, max_artifact_read_bytes)?;
-    let projection = FileProjection::open_admitted_file(file, &path, admission)
-        .map_err(vector_projection_error)?;
+    let projection = if lazy_verify && captured_file_was_none {
+        FileProjection::open_lazy_admitted_file(file, &path, admission)
+    } else {
+        FileProjection::open_admitted_file(file, &path, admission)
+    }
+    .map_err(vector_projection_error)?;
     active
         .vector_scoring
         .validate(active.vector_index_binding.is_some())?;

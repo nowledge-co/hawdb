@@ -272,7 +272,7 @@ fn synchronize(file: &File, work: &CheckpointWorkContext) -> Result<()> {
 fn publish(temporary: &Path, destination: &Path, work: &CheckpointWorkContext) -> Result<()> {
     let unit = work.start_unit().map_err(HawDBError::from_storage_error)?;
     let _wave = work.io_wave().map_err(HawDBError::from_storage_error)?;
-    durable_replace_file(temporary, destination)?;
+    crate::durability::durable_replace_file_retrying(temporary, destination)?;
     unit.finish();
     Ok(())
 }

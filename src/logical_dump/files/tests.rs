@@ -174,3 +174,40 @@ fn a_parent_sync_failure_after_the_move_is_an_unknown_outcome_that_reconciles() 
     fs::write(temp.0.join("file"), b"not a dump").unwrap();
     assert!(confirm_publication(temp.0.join("file")).is_err());
 }
+
+#[cfg(unix)]
+#[test]
+fn import_anchors_private_stage_to_destination_parent() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let temp = TempDir::new("import-anchor");
+    let outer = temp.0.join("unreadable-outer");
+    let app_files = outer.join("app-files");
+    fs::create_dir_all(&app_files).unwrap();
+    let db = crate::Database::new();
+    let dump = app_files.join("dump");
+    db.export_logical_dump(&dump).unwrap();
+    drop(db);
+
+    struct RestoreMode(PathBuf, fs::Permissions);
+    impl Drop for RestoreMode {
+        fn drop(&mut self) {
+            let _ = fs::set_permissions(&self.0, self.1.clone());
+        }
+    }
+    let original_mode = fs::metadata(&outer).unwrap().permissions();
+    fs::set_permissions(&outer, fs::Permissions::from_mode(0o111)).unwrap();
+    let _restore = RestoreMode(outer.clone(), original_mode);
+    // Root or CAP_DAC_OVERRIDE can still enumerate an execute-only directory.
+    if fs::read_dir(&outer).is_ok() {
+        return;
+    }
+
+    let imported = app_files.join("imported");
+    let report = crate::Database::import_logical_dump(&dump, &imported).unwrap();
+    assert_eq!(
+        report.dump_format_version,
+        crate::logical_dump::LOGICAL_DUMP_FORMAT_VERSION
+    );
+    assert!(imported.is_dir());
+}

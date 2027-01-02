@@ -16,57 +16,7 @@ use super::{DateTimeMinMax, MembershipVerdict, NumericMinMax, ScanScalar, Segmen
 use hawdb_core::Value;
 use roaring::RoaringTreemap;
 
-#[derive(Debug, Clone, PartialEq)]
-pub struct RangeBound {
-    pub value: Value,
-    pub inclusive: bool,
-}
-
-impl RangeBound {
-    pub fn inclusive(value: Value) -> Self {
-        Self {
-            value,
-            inclusive: true,
-        }
-    }
-
-    pub fn exclusive(value: Value) -> Self {
-        Self {
-            value,
-            inclusive: false,
-        }
-    }
-}
-
-#[derive(Debug, Clone, PartialEq)]
-pub enum ScanPredicate {
-    True,
-    False,
-    And(Vec<ScanPredicate>),
-    Or(Vec<ScanPredicate>),
-    Eq {
-        property: String,
-        value: Value,
-    },
-    In {
-        property: String,
-        values: Vec<Value>,
-    },
-    Range {
-        property: String,
-        lower: Option<RangeBound>,
-        upper: Option<RangeBound>,
-    },
-    IsNull {
-        property: String,
-    },
-    IsMissing {
-        property: String,
-    },
-    Exists {
-        property: String,
-    },
-}
+pub use hawdb_storage_contracts::scan::{RangeBound, ScanPredicate};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PruningReason {
@@ -161,6 +111,17 @@ impl<'a> SegmentPruner<'a> {
         let Some(field) = self.summary.field(property) else {
             return skip(PruningReason::FieldAbsent);
         };
+        if let Some(may_match) = field
+            .temporal_zone_map
+            .as_ref()
+            .and_then(|map| map.may_match_eq(value))
+        {
+            return if may_match {
+                read(PruningReason::SummaryMayMatch)
+            } else {
+                skip(PruningReason::RangeDisjoint)
+            };
+        }
         let Some(summary_value) = ScanScalar::from_value(value) else {
             return read(PruningReason::SummaryUnavailable);
         };
@@ -212,11 +173,19 @@ impl<'a> SegmentPruner<'a> {
         let Some(field) = self.summary.field(property) else {
             return skip(PruningReason::FieldAbsent);
         };
+        let temporal_disjoint = field
+            .temporal_zone_map
+            .as_ref()
+            .and_then(|map| map.range_disjoint(lower, upper));
         if range_disjoint_numeric(field.numeric_min_max, lower, upper)
             || range_disjoint_datetime(field.datetime_min_max, lower, upper)
+            || temporal_disjoint == Some(true)
         {
             skip(PruningReason::RangeDisjoint)
-        } else if field.numeric_min_max.is_some() || field.datetime_min_max.is_some() {
+        } else if field.numeric_min_max.is_some()
+            || field.datetime_min_max.is_some()
+            || temporal_disjoint == Some(false)
+        {
             read(PruningReason::SummaryMayMatch)
         } else {
             read(PruningReason::SummaryUnavailable)

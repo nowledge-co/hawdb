@@ -204,6 +204,7 @@ fn field_summary<R: SourceScanProperties>(
     let mut numeric_complete = true;
     let mut datetime_min = None::<i64>;
     let mut datetime_max = None::<i64>;
+    let mut temporal = crate::scan::TemporalZoneMap::empty_complete();
     for (row_id, row) in rows.iter().enumerate() {
         let unit = work.start_unit().map_err(HawDBError::from_storage_error)?;
         let Some(input) = row.properties().get(field) else {
@@ -229,6 +230,7 @@ fn field_summary<R: SourceScanProperties>(
             datetime_min = Some(datetime_min.map_or(time, |min| min.min(time)));
             datetime_max = Some(datetime_max.map_or(time, |max| max.max(time)));
         }
+        temporal.observe(input);
         let scalar_input = ScalarRef::from_value(input);
         unit.finish();
         let Some(key) = scalar_input else {
@@ -286,6 +288,9 @@ fn field_summary<R: SourceScanProperties>(
         summary = summary
             .with_datetime_min_max(min, max)
             .expect("valid Source datetime range");
+    }
+    if !temporal.is_empty() {
+        summary = summary.with_temporal_zone_map(temporal);
     }
     if !dictionary.values.is_empty() {
         summary.enum_dictionary = Some(dictionary);

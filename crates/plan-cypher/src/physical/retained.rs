@@ -75,6 +75,30 @@ impl RetainedHeapBytes for PhysicalPlan {
             Self::CreateNodeTable { name } => {
                 checked_retained_heap_sum([name.retained_heap_bytes()])
             }
+            Self::CreateNodeTableWithSchema {
+                name,
+                if_not_exists,
+                columns,
+                primary_key,
+            } => {
+                let mut total = name.retained_heap_bytes()?;
+                total = total.checked_add(if_not_exists.retained_heap_bytes()?)?;
+                for col in columns {
+                    total = total.checked_add(col.name.retained_heap_bytes()?)?;
+                    total = total.checked_add(col.value_type.retained_heap_bytes()?)?;
+                    total = total.checked_add(col.nullable.retained_heap_bytes()?)?;
+                    total = total.checked_add(match &col.default {
+                        Some(hawdb_core::PropertyDefault::Value(value)) => {
+                            value.retained_heap_bytes()?
+                        }
+                        _ => 0,
+                    })?;
+                }
+                if let Some(pk) = primary_key {
+                    total = total.checked_add(pk.retained_heap_bytes()?)?;
+                }
+                Some(total)
+            }
             Self::CreateRelationshipTable { name } => {
                 checked_retained_heap_sum([name.retained_heap_bytes()])
             }
@@ -115,6 +139,20 @@ impl RetainedHeapBytes for PhysicalPlan {
                 table.retained_heap_bytes(),
                 property.retained_heap_bytes(),
                 state.retained_heap_bytes(),
+            ]),
+            Self::AlterPropertyDefault {
+                table_kind,
+                table,
+                property,
+                default,
+            } => checked_retained_heap_sum([
+                table_kind.retained_heap_bytes(),
+                table.retained_heap_bytes(),
+                property.retained_heap_bytes(),
+                match default {
+                    hawdb_core::PropertyDefault::Value(value) => value.retained_heap_bytes(),
+                    hawdb_core::PropertyDefault::CurrentTimestamp => Some(0),
+                },
             ]),
             Self::CreateIndex { label, property } => checked_retained_heap_sum([
                 label.retained_heap_bytes(),
@@ -556,6 +594,15 @@ impl RetainedHeapBytes for PhysicalPlan {
                 rows.retained_heap_bytes(),
                 variable.retained_heap_bytes(),
             ]),
+            Self::PositionedUnwindExec {
+                rows,
+                variable,
+                position,
+            } => checked_retained_heap_sum([
+                position.retained_heap_bytes(),
+                rows.retained_heap_bytes(),
+                variable.retained_heap_bytes(),
+            ]),
             Self::UnwindRowsExec {
                 expression,
                 variable,
@@ -607,7 +654,7 @@ impl RetainedHeapBytes for PhysicalPlan {
                 variable.retained_heap_bytes(),
                 predicate.retained_heap_bytes(),
             ]),
-            Self::NodeCartesianProductExec { left, right } => {
+            Self::UnionAllExec { left, right } | Self::NodeCartesianProductExec { left, right } => {
                 checked_retained_heap_sum([left.retained_heap_bytes(), right.retained_heap_bytes()])
             }
             Self::HashJoinExec {

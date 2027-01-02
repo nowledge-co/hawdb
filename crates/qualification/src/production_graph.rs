@@ -527,7 +527,6 @@ pub fn run_production_graph_storage_qualification(
             ));
         }
         let mut cancellation = cancellation_evidence
-            .clone()
             .expect("a persistent graph index requirement produces cancellation evidence");
         cancellation.subsequent_read_succeeded = post_cancellation_read_succeeded;
         if !cancellation.cancellation_observed {
@@ -1082,6 +1081,7 @@ mod tests {
                     max_output_rows: 128,
                     max_output_payload_bytes: 1024 * 1024,
                     require_fully_streamed: true,
+                    relational_work_policy: hawdb::RelationalWorkPolicy::default(),
                 },
                 evidence_binding: ProductionEvidenceBinding {
                     identity: identity.clone(),

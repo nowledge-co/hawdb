@@ -115,17 +115,41 @@ fn background_waiter_yields_to_a_later_foreground_waiter() {
 
 #[test]
 fn admission_deadline_returns_the_retryable_refusal() {
+    use std::sync::mpsc;
+
     let governor = one_cpu_governor();
     let _held = governor
         .try_admit(request(RuntimeWorkPriority::Foreground))
         .unwrap();
-    let error = governor
-        .admit_waiting(
-            request(RuntimeWorkPriority::Background),
-            &RuntimeTaskContext::default(),
-            Instant::now().checked_add(Duration::from_millis(20)),
-        )
-        .unwrap_err();
+    let wait = Duration::from_millis(50);
+    let done = AtomicBool::new(false);
+    let (deadline_tx, deadline_rx) = mpsc::channel();
+    let started = Instant::now();
+    let (deadline, observed_queued, error, elapsed) = thread::scope(|scope| {
+        let waiter = scope.spawn(|| {
+            let deadline = Instant::now().checked_add(wait).unwrap();
+            deadline_tx.send(deadline).unwrap();
+            let result = governor.admit_waiting(
+                request(RuntimeWorkPriority::Background),
+                &RuntimeTaskContext::default(),
+                Some(deadline),
+            );
+            done.store(true, Ordering::Release);
+            result
+        });
+        let deadline = deadline_rx.recv().unwrap();
+        let mut observed_queued = None;
+        while !done.load(Ordering::Acquire) {
+            if governor.snapshot().queued_admission_waiters >= 1 {
+                observed_queued = Some(Instant::now());
+                break;
+            }
+            thread::yield_now();
+        }
+        let error = waiter.join().unwrap().unwrap_err();
+        let elapsed = started.elapsed();
+        (deadline, observed_queued, error, elapsed)
+    });
     let RuntimeAdmissionWaitError::Refused {
         error: refusal,
         waited,
@@ -135,8 +159,33 @@ fn admission_deadline_returns_the_retryable_refusal() {
     };
     assert!(refusal.is_retryable());
     assert_eq!(refusal.code, RuntimeAdmissionCode::CpuSaturated);
-    // A refusal from the queue reports how long the caller waited.
-    assert!(waited.is_some_and(|waited| waited >= Duration::from_millis(20)));
+    assert!(
+        elapsed >= wait,
+        "admission wait returned before its deadline: elapsed={elapsed:?}, wait={wait:?}"
+    );
+    // A refusal from the queue reports how long the caller waited. Because the
+    // deadline is computed before the slow path starts its clock, `waited` can
+    // be slightly less than `wait` under scheduling jitter. `elapsed >= wait`
+    // proves the deadline was respected, while `deadline - observed_queued` is
+    // a strictly monotonic lower bound on `waited` because `started` runs
+    // before queue registration (synchronized by the governor mutex) and the
+    // waiter cannot exit until `now >= deadline`.
+    let waited = waited.expect("expired wait refusal must report time spent queued");
+    assert!(
+        waited > Duration::ZERO,
+        "reported queued time must be non-zero after an expired wait: {waited:?}"
+    );
+    if let Some(observed) = observed_queued {
+        let guaranteed = deadline.saturating_duration_since(observed);
+        assert!(
+            waited >= guaranteed,
+            "reported queued time {waited:?} fell below observed remaining deadline {guaranteed:?}"
+        );
+    }
+    assert!(
+        waited <= elapsed,
+        "reported queued time {waited:?} cannot exceed elapsed call duration {elapsed:?}"
+    );
     assert_eq!(governor.snapshot().queued_admission_waiters, 0);
 }
 
@@ -871,4 +920,328 @@ fn waiter_short_of_process_memory_is_not_overtaken_by_small_requests() {
     );
     drop(waiter);
     drop(governor.try_admit(small).unwrap());
+}
+
+#[test]
+fn aged_multi_resource_waiter_blocks_complementary_immediate_requests() {
+    // Waiter needs 2 CPUs, 100 memory bytes, and 1 Foreground task slot.
+    // With 3 CPUs (so foreground_task_limit == 3 is never saturated) and 100
+    // memory bytes total, a 2-CPU holder leaves the waiter short of CPU only
+    // while memory is free, and a 100-byte holder leaves it short of memory
+    // only while CPU is free. Before aging, an immediate request touching only
+    // the non-short resource may pass; after BACKGROUND_ADMISSION_AGING, both
+    // complementary streams yield QueuedAhead (#1969).
+    let governor = RuntimeGovernor::new(
+        RuntimeGovernorConfig {
+            foreground_task_limit: NonZeroUsize::new(8),
+            background_task_limit: NonZeroUsize::new(2),
+            memory_budget_bytes: Some(100),
+            ..RuntimeGovernorConfig::shared_host()
+        },
+        RuntimeResourceSnapshot::from_parts(
+            RuntimeResourceBudget::from_limits(NonZeroUsize::new(3).unwrap(), None, None),
+            RuntimeMemorySnapshot::from_limits(Some(8 * GIB), Some(6 * GIB), None, None, None),
+        ),
+        IoConcurrencyBudget::new(4, 1),
+    );
+    let waiter_req = RuntimeWorkRequest::foreground_query(100, 0)
+        .with_cpu_slots(2)
+        .with_blocking(false);
+    let cpu_only = RuntimeWorkRequest::foreground_query(0, 0)
+        .with_cpu_slots(2)
+        .with_blocking(false);
+    let mem_only = RuntimeWorkRequest::foreground_query(100, 0)
+        .with_cpu_slots(0)
+        .with_blocking(false);
+
+    // Case 1: waiter is short of CPU only (2/3 CPUs held, 0/100 memory held).
+    let cpu_holder = governor.try_admit(cpu_only).unwrap();
+    let waiter = governor.admission_waiter(RuntimeWorkPriority::Foreground);
+    assert_eq!(
+        governor
+            .try_admit_waiter(&waiter, waiter_req)
+            .unwrap_err()
+            .code,
+        RuntimeAdmissionCode::CpuSaturated
+    );
+    drop(governor.try_admit(mem_only).unwrap());
+    {
+        let mut state = mutex_lock(&governor.inner.state);
+        state.admission_waiters[0].enqueued_at = Instant::now() - BACKGROUND_ADMISSION_AGING;
+    }
+    assert_eq!(
+        governor.try_admit(mem_only).unwrap_err().code,
+        RuntimeAdmissionCode::QueuedAhead
+    );
+    drop(cpu_holder);
+    drop(governor.try_admit_waiter(&waiter, waiter_req).unwrap());
+    drop(waiter);
+
+    // Case 2: symmetrically, waiter is short of memory only (100/100 memory held,
+    // 0/3 CPUs held). Fresh: CPU-only passes; aged: yields QueuedAhead.
+    let mem_holder = governor.try_admit(mem_only).unwrap();
+    let waiter = governor.admission_waiter(RuntimeWorkPriority::Foreground);
+    assert_eq!(
+        governor
+            .try_admit_waiter(&waiter, waiter_req)
+            .unwrap_err()
+            .code,
+        RuntimeAdmissionCode::MemorySaturated
+    );
+    drop(governor.try_admit(cpu_only).unwrap());
+    {
+        let mut state = mutex_lock(&governor.inner.state);
+        state.admission_waiters[0].enqueued_at = Instant::now() - BACKGROUND_ADMISSION_AGING;
+    }
+    assert_eq!(
+        governor.try_admit(cpu_only).unwrap_err().code,
+        RuntimeAdmissionCode::QueuedAhead
+    );
+    drop(mem_holder);
+    drop(governor.try_admit_waiter(&waiter, waiter_req).unwrap());
+    drop(waiter);
+    assert_eq!(governor.snapshot().queued_admission_waiters, 0);
+}
+
+#[test]
+fn aged_waiter_short_of_io_still_lets_background_maintenance_pass_on_two_cpus() {
+    // Regression guard for #1969 item 3: tightening aged waiters must keep
+    // Background Maintenance exempt so an automatic checkpoint can still run
+    // beside a waiter that has been queued > BACKGROUND_ADMISSION_AGING on a
+    // Foreground I/O slot held by a writer waiting on that checkpoint.
+    let governor = governor_with(2, 1);
+    let io_req = RuntimeWorkRequest::foreground_query(0, 0)
+        .with_blocking(false)
+        .with_io_slots(1);
+    let writer = governor.try_admit(io_req).unwrap();
+    let waiter = governor.admission_waiter(RuntimeWorkPriority::Foreground);
+    assert_eq!(
+        governor.try_admit_waiter(&waiter, io_req).unwrap_err().code,
+        RuntimeAdmissionCode::IoSaturated
+    );
+    {
+        let mut state = mutex_lock(&governor.inner.state);
+        state.admission_waiters[0].enqueued_at = Instant::now() - BACKGROUND_ADMISSION_AGING;
+    }
+    let checkpoint = governor
+        .try_admit(RuntimeWorkRequest::background_maintenance(1024))
+        .unwrap();
+    drop((checkpoint, writer));
+    drop(governor.try_admit_waiter(&waiter, io_req).unwrap());
+    drop(waiter);
+    assert_eq!(governor.snapshot().queued_admission_waiters, 0);
+}
+
+#[test]
+fn explicit_background_read_holds_single_background_slot_while_ranked_read_does_not() {
+    // Documents and locks in the #1969 item 2 decision: below eight CPUs
+    // background_task_limit stays 1 (no hidden reserved checkpoint slot).
+    // Moving a read into the Background pool blocks automatic checkpoints;
+    // lowering only its queue rank keeps the Background slot free.
+    let governor = RuntimeGovernor::new(
+        RuntimeGovernorConfig::shared_host(),
+        RuntimeResourceSnapshot::from_parts(
+            RuntimeResourceBudget::from_limits(NonZeroUsize::new(4).unwrap(), None, None),
+            RuntimeMemorySnapshot::from_limits(Some(8 * GIB), Some(6 * GIB), None, None, None),
+        ),
+        IoConcurrencyBudget::new(4, 1),
+    );
+    assert_eq!(governor.snapshot().limits.background_task_limit.get(), 1);
+    let checkpoint_req = RuntimeWorkRequest::background_maintenance(1024);
+
+    let bg_read = governor
+        .try_admit(
+            RuntimeWorkRequest::query(RuntimeWorkPriority::Background, 0, 0).with_blocking(false),
+        )
+        .unwrap();
+    assert_eq!(
+        governor.try_admit(checkpoint_req).unwrap_err().code,
+        RuntimeAdmissionCode::BackgroundTaskSaturated
+    );
+    drop(bg_read);
+
+    let ranked_read = governor
+        .try_admit_ranked(
+            RuntimeWorkRequest::foreground_query(0, 0).with_blocking(false),
+            RuntimeWorkPriority::Background,
+        )
+        .unwrap();
+    let checkpoint = governor.try_admit(checkpoint_req).unwrap();
+    drop((checkpoint, ranked_read));
+    assert_eq!(governor.snapshot().active_background_tasks, 0);
+}
+
+#[test]
+fn foreground_reads_bypass_aged_background_waiter_blocked_on_background_pool() {
+    // Regression guard for #2142: with background_task_limit == 1 and free CPU
+    // headroom (2 CPUs), a long-running Background query (B1) keeps an aged
+    // queued Background query (B2) blocked on the Background-only task slot.
+    // Neither immediate nor queued Foreground reads may stall behind B2 while
+    // B1 keeps running.
+    let governor = RuntimeGovernor::new(
+        RuntimeGovernorConfig {
+            background_task_limit: NonZeroUsize::new(1),
+            ..RuntimeGovernorConfig::shared_host()
+        },
+        RuntimeResourceSnapshot::from_parts(
+            RuntimeResourceBudget::from_limits(NonZeroUsize::new(2).unwrap(), None, None),
+            RuntimeMemorySnapshot::from_limits(Some(8 * GIB), Some(6 * GIB), None, None, None),
+        ),
+        IoConcurrencyBudget::new(4, 1),
+    );
+    let bg_req = RuntimeWorkRequest::query(RuntimeWorkPriority::Background, 0, 0)
+        .with_cpu_slots(1)
+        .with_blocking(false);
+    let fg_req = RuntimeWorkRequest::foreground_query(0, 0)
+        .with_cpu_slots(1)
+        .with_blocking(false);
+
+    let b1 = governor.try_admit(bg_req).unwrap();
+    let b2 = governor.admission_waiter(RuntimeWorkPriority::Background);
+    assert_eq!(
+        governor.try_admit_waiter(&b2, bg_req).unwrap_err().code,
+        RuntimeAdmissionCode::BackgroundTaskSaturated
+    );
+    {
+        let mut state = mutex_lock(&governor.inner.state);
+        state.admission_waiters[0].enqueued_at = Instant::now() - BACKGROUND_ADMISSION_AGING;
+    }
+
+    // Immediate Foreground read succeeds despite aged B2 (would have been
+    // QueuedAhead before #2142 because strict_aging saw 1 + 1 + 1 > 2 CPUs).
+    let fg_immediate = governor
+        .try_admit(fg_req)
+        .expect("immediate foreground read must bypass Background-pool-blocked waiter");
+    drop(fg_immediate);
+
+    // Queued Foreground waiter also gets selected ahead of aged B2 while B1
+    // holds the single Background slot (and exits cleanly without waiting for B1).
+    let fg_waiter = governor.admission_waiter(RuntimeWorkPriority::Foreground);
+    let fg_queued = governor
+        .try_admit_waiter(&fg_waiter, fg_req)
+        .expect("queued foreground waiter must bypass Background-pool-blocked waiter");
+    drop((fg_queued, fg_waiter));
+
+    // Another Background request still yields to B2 (FIFO preserved).
+    assert_eq!(
+        governor.try_admit(bg_req).unwrap_err().code,
+        RuntimeAdmissionCode::QueuedAhead
+    );
+
+    // Once B1 releases the Background slot, B2 is unblocked and keeps its
+    // normal anti-starvation priority again.
+    drop(b1);
+    let b2_permit = governor
+        .try_admit_waiter(&b2, bg_req)
+        .expect("B2 must proceed once B1 releases the Background slot");
+    drop((b2_permit, b2));
+}
+
+#[test]
+fn single_cpu_foreground_wait_returns_bounded_refusal_within_window() {
+    // On a single-CPU-slot host where a long Background task (e.g. automatic
+    // checkpoint owner) holds the only CPU slot, a queued Foreground read with
+    // a short wait window returns a bounded retryable CpuSaturated refusal
+    // rather than stalling past its window (#2142 / #2139).
+    let governor = one_cpu_governor();
+    let holder = governor
+        .try_admit(RuntimeWorkRequest::background_maintenance(0).with_blocking(false))
+        .unwrap();
+    let window = Duration::from_millis(120);
+    let started = Instant::now();
+    let err = governor
+        .admit_waiting(
+            RuntimeWorkRequest::foreground_query(0, 0).with_blocking(false),
+            &RuntimeTaskContext::default(),
+            Some(started + window),
+        )
+        .unwrap_err();
+    let elapsed = started.elapsed();
+    assert!(
+        matches!(
+            err,
+            RuntimeAdmissionWaitError::Refused { ref error, waited: Some(_) }
+                if error.code == RuntimeAdmissionCode::CpuSaturated && error.is_retryable()
+        ),
+        "expected bounded CpuSaturated refusal, got {err:?}"
+    );
+    assert!(elapsed >= window, "returned early: {elapsed:?}");
+    assert!(
+        elapsed < window + Duration::from_secs(2),
+        "stalled: {elapsed:?}"
+    );
+    drop(holder);
+}
+
+#[test]
+fn per_class_queue_depth_and_wait_time_metrics_track_foreground_and_background_waiters() {
+    let governor = one_cpu_governor();
+    let held = governor
+        .try_admit(request(RuntimeWorkPriority::Foreground))
+        .unwrap();
+
+    // A Foreground-pool request lowered to Background queue rank counts in the
+    // Background queue class, matching waiter selection (#2022).
+    let bg_context = RuntimeTaskContext::default()
+        .with_admission_queue_priority(RuntimeWorkPriority::Background);
+    let bg_waiter = thread::spawn({
+        let governor = governor.clone();
+        move || governor.admit_waiting(request(RuntimeWorkPriority::Foreground), &bg_context, None)
+    });
+    wait_for_queue(&governor, 1);
+
+    let fg_waiter = thread::spawn({
+        let governor = governor.clone();
+        move || {
+            governor.admit_waiting(
+                request(RuntimeWorkPriority::Foreground),
+                &RuntimeTaskContext::default(),
+                None,
+            )
+        }
+    });
+    wait_for_queue(&governor, 2);
+
+    let mid = governor.snapshot();
+    assert_eq!(mid.queued_admission_waiters, 2);
+    assert_eq!(mid.queued_foreground_waiters, 1);
+    assert_eq!(mid.queued_background_waiters, 1);
+
+    thread::sleep(Duration::from_millis(15));
+    drop(held);
+
+    let fg_permit = fg_waiter.join().unwrap().unwrap();
+    drop(fg_permit);
+    let bg_permit = bg_waiter.join().unwrap().unwrap();
+    drop(bg_permit);
+
+    // Non-retryable hard memory refusal must not leave queued waiters behind.
+    let too_large = request(RuntimeWorkPriority::Foreground).with_memory_bytes(u64::MAX);
+    let refusal = governor
+        .admit_waiting(too_large, &RuntimeTaskContext::default(), None)
+        .unwrap_err();
+    assert!(matches!(
+        refusal,
+        RuntimeAdmissionWaitError::Refused { ref error, waited: None } if !error.is_retryable()
+    ));
+
+    let after = governor.snapshot();
+    assert_eq!(after.queued_admission_waiters, 0);
+    assert_eq!(after.queued_foreground_waiters, 0);
+    assert_eq!(after.queued_background_waiters, 0);
+    assert_eq!(after.foreground_admission_waits, 1);
+    assert_eq!(after.background_admission_waits, 1);
+    assert_eq!(
+        after.foreground_admission_waits + after.background_admission_waits,
+        after.admission_waits
+    );
+    assert!(after.foreground_admission_wait_micros_total > 0);
+    assert!(after.background_admission_wait_micros_total > 0);
+    assert!(
+        after.foreground_admission_wait_micros_total >= after.foreground_admission_wait_micros_max
+    );
+    assert!(
+        after.background_admission_wait_micros_total >= after.background_admission_wait_micros_max
+    );
+    assert_eq!(after.admission_rejections, 1);
 }

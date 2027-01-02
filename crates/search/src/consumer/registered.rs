@@ -22,6 +22,97 @@ pub struct RegisteredConsumerLimits {
     pub resident_bytes: NonZeroU64,
     pub metadata: generation_metadata::MetadataLimits,
 }
+impl RegisteredConsumerLimits {
+    /// Limits for building one generation of up to `bytes` published bytes,
+    /// counting any single artifact against the same bound.
+    pub fn with_generation_bytes(mut self, bytes: NonZeroU64) -> Self {
+        self.generation_bytes = bytes;
+        self.metadata.artifact_bytes = bytes.get();
+        self
+    }
+
+    /// Bounds for reopening an already published generation. Its size passed
+    /// the build limit at publication, and the selected receipt authenticates
+    /// the metadata that records every artifact's length, so those lengths are
+    /// the bound. Metadata size, artifact count and manifest size stay limited.
+    fn for_reopen(mut self) -> Self {
+        self.generation_bytes = NonZeroU64::MAX;
+        self.metadata.artifact_bytes = u64::MAX;
+        self
+    }
+}
+
+fn published_total(references: &crate::out_of_core::ConsumerProducerReferences) -> Result<u64> {
+    references.artifacts.iter().try_fold(
+        references.manifest.byte_length,
+        |total, (_, reference)| {
+            total
+                .checked_add(reference.byte_length)
+                .ok_or_else(|| invalid("vector baseline byte length overflow"))
+        },
+    )
+}
+
+fn over_vector_generation_bound(what: &str, requested: u64, budget: u64) -> HawDBError {
+    hawdb_core::ResourceBudgetError {
+        resource: hawdb_core::ResourceBudgetKind::SpillBytes,
+        scope: hawdb_core::ResourceBudgetScope::Operator,
+        owner: "vector index generation".into(),
+        memory_class: None,
+        retryable: false,
+        requested,
+        used: 0,
+        budget,
+        budget_option: hawdb_core::ResourceBudgetOption::VectorIndexBuildOptionsMaxGenerationBytes,
+        message: format!(
+            "{what} requires {requested} bytes, exceeding {budget}; \
+             raise VectorIndexBuildOptions.max_generation_bytes"
+        ),
+    }
+    .into()
+}
+
+/// A canonical vector build is configured through the caller's build options,
+/// so name those in place of the internal limits they drive.
+fn name_vector_build_option(
+    error: HawDBError,
+    projector: RegisteredConsumerProjector,
+) -> HawDBError {
+    use hawdb_core::ResourceBudgetOption as Option_;
+    match error {
+        HawDBError::ResourceBudgetExceeded(mut budget)
+            if projector == RegisteredConsumerProjector::CanonicalVectorField
+                && matches!(
+                    budget.budget_option,
+                    Option_::SearchOutOfCoreGenerationBuildOptionsMaxGenerationBytes
+                        | Option_::SearchOutOfCoreGenerationBuildOptionsMaxSpoolBytes
+                        | Option_::LexicalProjectionConfigMaxSpillBytes
+                ) =>
+        {
+            budget.budget_option = Option_::VectorIndexBuildOptionsMaxGenerationBytes;
+            budget.message = format!(
+                "{}; raise VectorIndexBuildOptions.max_generation_bytes",
+                budget.message
+            );
+            HawDBError::ResourceBudgetExceeded(budget)
+        }
+        HawDBError::ResourceBudgetExceeded(mut budget)
+            if projector == RegisteredConsumerProjector::CanonicalVectorField
+                && budget.budget_option == Option_::QueryMemoryLedgerAccountBudgetBytes =>
+        {
+            budget.budget_option = Option_::VectorIndexBuildOptionsMemoryBytes;
+            budget.message = format!(
+                "this step needs at least {} bytes of working memory and later steps can need \
+                 more; raise VectorIndexBuildOptions.memory_bytes: {}",
+                budget.used.saturating_add(budget.requested),
+                budget.message
+            );
+            HawDBError::ResourceBudgetExceeded(budget)
+        }
+        error => error,
+    }
+}
+
 impl Default for RegisteredConsumerLimits {
     fn default() -> Self {
         Self {
@@ -131,6 +222,17 @@ impl ConsumerProjection {
             .locator)
     }
 
+    /// Returns the captured parent directory handle used for successor births,
+    /// avoiding reliance on a replaceable diagnostic pathname.
+    #[doc(hidden)]
+    pub fn captured_parent(&self) -> Result<&SourceDirectory> {
+        Ok(&self
+            .stationary
+            .as_ref()
+            .ok_or_else(|| invalid("Consumer is not stationary"))?
+            .parent)
+    }
+
     pub fn stationary_receipt(&self) -> Result<&ConsumerSelectionReceipt> {
         let native = self
             .stationary
@@ -155,6 +257,22 @@ impl ConsumerProjection {
             .expect("stationary owner")
             .slot
             .pin(permit)
+    }
+
+    /// Published size of the selected generation, manifest included.
+    #[doc(hidden)]
+    pub fn published_generation_bytes(&self) -> Result<u64> {
+        let references =
+            crate::out_of_core::consumer_producer_references(self.authority.publication())?;
+        published_total(&references)
+    }
+
+    /// A lower bound on the working memory that reopening the selected
+    /// generation needs, when this handle's reader was admitted.
+    #[doc(hidden)]
+    pub fn reopen_memory_at_least_bytes(&self) -> Option<u64> {
+        let bytes = self.stationary.as_ref()?.view.admitted_descriptor_bytes();
+        (bytes > 0).then_some(bytes)
     }
 
     pub fn require_completed_view(&self) -> Result<()> {
@@ -204,6 +322,7 @@ impl ConsumerProjection {
             scratch: None,
             locator: locator.to_owned(),
             target_children: Vec::new(),
+            staged_links: Vec::new(),
             cleaned: false,
             _memory: Some(recovery_memory),
         };
@@ -287,7 +406,14 @@ impl ConsumerProjection {
                 .checked_add(input.encoded_len(limits.metadata, &task)? as u64)
                 .ok_or_else(|| invalid("Consumer metadata length overflow"))?;
             if total > limits.generation_bytes.get() {
-                return Err(invalid("Consumer generation exceeds configured byte bound"));
+                if projector != RegisteredConsumerProjector::CanonicalVectorField {
+                    return Err(invalid("Consumer generation exceeds configured byte bound"));
+                }
+                return Err(over_vector_generation_bound(
+                    "vector index generation",
+                    total,
+                    limits.generation_bytes.get(),
+                ));
             }
             cleanup
                 .target_children
@@ -296,6 +422,8 @@ impl ConsumerProjection {
                 crate::out_of_core::OUT_OF_CORE_MANIFEST_FILE.to_owned(),
                 GENERATION_METADATA_FILE.to_owned(),
                 ".search_projection.publish.lock".to_owned(),
+                ".search_projection.access.lock".to_owned(),
+                crate::projection_ownership::GRAPH_BINDING_MARKER.to_owned(),
                 ".search-source-process.lock".to_owned(),
             ]);
             let mut target = ConsumerStationaryTargetLease::acquire_governed(
@@ -305,21 +433,31 @@ impl ConsumerProjection {
             )?;
             {
                 let mut output = target.begin_candidate_output(total)?;
-                output.install_sealed_artifact_link(
-                    scratch_directory,
-                    crate::out_of_core::OUT_OF_CORE_MANIFEST_FILE,
-                    crate::out_of_core::OUT_OF_CORE_MANIFEST_FILE,
-                    manifest,
-                )?;
-                for artifact in &artifacts {
+                let mut pending_staging = None;
+                let install = (|| -> Result<()> {
                     output.install_sealed_artifact_link(
                         scratch_directory,
-                        artifact.name,
-                        artifact.name,
-                        artifact.reference,
+                        crate::out_of_core::OUT_OF_CORE_MANIFEST_FILE,
+                        crate::out_of_core::OUT_OF_CORE_MANIFEST_FILE,
+                        manifest,
+                        &mut pending_staging,
                     )?;
+                    for artifact in &artifacts {
+                        output.install_sealed_artifact_link(
+                            scratch_directory,
+                            artifact.name,
+                            artifact.name,
+                            artifact.reference,
+                            &mut pending_staging,
+                        )?;
+                    }
+                    output.seal_generation_metadata(&input, limits.metadata)?;
+                    Ok(())
+                })();
+                if let Some(staging) = pending_staging {
+                    cleanup.staged_links.push(staging);
                 }
-                output.seal_generation_metadata(&input, limits.metadata)?;
+                install?;
             }
             target.prepare_candidate_view(limits.generation_bytes)?;
             let detached = target.detach_candidate()?;
@@ -371,6 +509,7 @@ impl ConsumerProjection {
         let mut prepared = match built {
             Ok(prepared) => prepared,
             Err(error) => {
+                let error = name_vector_build_option(error, projector);
                 let recovery = match cleanup.retire() {
                     Ok(()) => None,
                     Err(_) => Some(RegisteredConsumerRecovery::Unsealed(Box::new(cleanup))),
@@ -476,6 +615,7 @@ impl ConsumerProjection {
         task: RuntimeTaskContext,
         limits: RegisteredConsumerLimits,
     ) -> Result<Self> {
+        let limits = limits.for_reopen();
         if task.has_resource_controllers() {
             return Err(invalid("Consumer open requires an unbound task"));
         }
@@ -663,17 +803,12 @@ impl ConsumerProjection {
         )?;
         let references =
             crate::out_of_core::consumer_producer_references(self.authority.publication())?;
-        let total = references.artifacts.iter().try_fold(
-            references.manifest.byte_length,
-            |total, (_, reference)| {
-                total
-                    .checked_add(reference.byte_length)
-                    .ok_or_else(|| invalid("vector baseline byte length overflow"))
-            },
-        )?;
+        let total = published_total(&references)?;
         if total > generation_bytes {
-            return Err(invalid(
-                "vector baseline exceeds successor generation admission",
+            return Err(over_vector_generation_bound(
+                "existing vector index",
+                total,
+                generation_bytes,
             ));
         }
         let mut buffer = [0; crate::build_memory::SPOOL_BUFFER_BYTES];
@@ -701,7 +836,20 @@ impl ConsumerProjection {
                             &mut buffer,
                             None,
                         )?;
-                        source.link_child_new(&context, name, &file, destination, name)?;
+                        source.link_child_new_with_controls(
+                            &context,
+                            name,
+                            &file,
+                            destination,
+                            name,
+                            hawdb_storage::file_io::LinkChildControls {
+                                cancel: &mut || {
+                                    crate::build_control::checkpoint(task)
+                                        .map_err(std::io::Error::other)
+                                },
+                                retained_staging: None,
+                            },
+                        )?;
                     }
                     destination.sync(&destination.operation_context())?;
                     Ok(())

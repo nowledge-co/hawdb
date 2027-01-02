@@ -25,7 +25,6 @@ use crate::NodeId;
 
 use crate::{
     config::DurableCompression,
-    durability::durable_replace_file,
     scan::{
         DateTimeMinMax, EnumDictionaryStats, FieldSummary, PersistedScanSegment, ScanPredicate,
         ScanSegmentFallback, ScanSegmentManifest, SegmentPayloadRange, SegmentReadExecutionReport,
@@ -646,6 +645,21 @@ pub fn load(
         .map_err(HawDBError::from_storage_error)
 }
 
+/// Splits a tab-separated line onto a fixed stack array. Lines exceeding `N`
+/// fields return `N + 1` so callers reject them without heap allocation.
+fn split_tab_fields<const N: usize>(line: &str) -> ([&str; N], usize) {
+    let mut fields = [""; N];
+    let mut count = 0usize;
+    for field in line.split('\t') {
+        if count == N {
+            return (fields, N + 1);
+        }
+        fields[count] = field;
+        count += 1;
+    }
+    (fields, count)
+}
+
 pub fn decode_payload(payload: &[u8]) -> Result<Vec<SourceScanRow>> {
     let text = read_durable_text_bytes(payload, "source scan segment")?;
     let mut rows = Vec::new();
@@ -653,8 +667,13 @@ pub fn decode_payload(payload: &[u8]) -> Result<Vec<SourceScanRow>> {
         if line == SOURCE_SCAN_SEGMENT_HEADER {
             continue;
         }
-        let fields = line.split('\t').collect::<Vec<_>>();
-        match fields.as_slice() {
+        let (fields, field_count) = split_tab_fields::<4>(line);
+        let fields = if field_count <= 4 {
+            &fields[..field_count]
+        } else {
+            &[]
+        };
+        match fields {
             ["row", raw_node_id, raw_properties] => rows.push(SourceScanRow {
                 node_id: parse_u64(raw_node_id, "source scan node id")?,
                 properties: decode_properties(raw_properties)?,
@@ -889,6 +908,46 @@ fn encode_descriptor_segment(
             }
             body.append("\n", work)?;
         }
+        if let Some(temporal) = &summary.temporal_zone_map {
+            if let Some(range) = temporal.date {
+                body.append("temporal\t", work)?;
+                body.hex(field, work)?;
+                body.fields(
+                    format_args!("\tD\t{}\t{}\n", range.min_ce_days, range.max_ce_days),
+                    work,
+                )?;
+            }
+            if let Some(range) = temporal.local_time {
+                body.append("temporal\t", work)?;
+                body.hex(field, work)?;
+                body.fields(
+                    format_args!("\tT\t{}\t{}\n", range.min_nanos, range.max_nanos),
+                    work,
+                )?;
+            }
+            if let Some(range) = temporal.local_datetime {
+                body.append("temporal\t", work)?;
+                body.hex(field, work)?;
+                body.fields(
+                    format_args!(
+                        "\tL\t{}:{}\t{}:{}\n",
+                        range.min.0, range.min.1, range.max.0, range.max.1
+                    ),
+                    work,
+                )?;
+            }
+            if let Some(range) = temporal.datetime_utc {
+                body.append("temporal\t", work)?;
+                body.hex(field, work)?;
+                body.fields(
+                    format_args!(
+                        "\tZ\t{}:{}\t{}:{}\n",
+                        range.min_utc.0, range.min_utc.1, range.max_utc.0, range.max_utc.1
+                    ),
+                    work,
+                )?;
+            }
+        }
     }
     work.checkpoint().map_err(HawDBError::from_storage_error)?;
     Ok(())
@@ -911,8 +970,13 @@ fn decode_descriptor(text: &str, expected_checksum: u64) -> Result<SourceScanPro
         if line == SOURCE_SCAN_DESCRIPTOR_HEADER {
             continue;
         }
-        let fields = line.split('\t').collect::<Vec<_>>();
-        match fields.as_slice() {
+        let (fields, field_count) = split_tab_fields::<12>(line);
+        let fields = if field_count <= 12 {
+            &fields[..field_count]
+        } else {
+            &[]
+        };
+        match fields {
             ["graph_epoch", raw_epoch] => {
                 graph_epoch = Some(parse_u64(raw_epoch, "source scan epoch")?)
             }
@@ -1003,6 +1067,28 @@ fn decode_descriptor(text: &str, expected_checksum: u64) -> Result<SourceScanPro
                     .unique_mut()
                     .insert_field(field, summary.with_exact_row_ids(value, row_ids));
             }
+            ["temporal", raw_field, tag, raw_min, raw_max] => {
+                let segment = current.as_mut().ok_or_else(|| {
+                    HawDBError::Storage(
+                        "source scan temporal zone map appears before a segment".to_string(),
+                    )
+                })?;
+                let field = decode_string(raw_field)?;
+                let summary = segment
+                    .summary
+                    .unique_mut()
+                    .fields
+                    .get_mut(&field)
+                    .ok_or_else(|| {
+                        HawDBError::Storage(
+                            "source scan temporal zone map references unknown field".to_string(),
+                        )
+                    })?;
+                let map = summary
+                    .temporal_zone_map
+                    .get_or_insert_with(crate::scan::TemporalZoneMap::empty_complete);
+                decode_temporal_zone_entry(map, tag, raw_min, raw_max)?;
+            }
             [""] => {}
             _ => {
                 return Err(HawDBError::Storage(format!(
@@ -1075,6 +1161,81 @@ fn decode_optional_f64(value: &str) -> Result<Option<f64>> {
         return Ok(None);
     }
     Ok(Some(f64::from_bits(parse_u64(value, "source scan float")?)))
+}
+
+fn decode_temporal_zone_entry(
+    map: &mut crate::scan::TemporalZoneMap,
+    tag: &str,
+    raw_min: &str,
+    raw_max: &str,
+) -> Result<()> {
+    use crate::scan::{DateMinMax, DateTimeUtcMinMax, LocalDateTimeMinMax, LocalTimeMinMax};
+    let parse_i32 = |raw: &str, what: &str| {
+        i32::try_from(parse_i64(raw, what)?)
+            .map_err(|_| HawDBError::Storage(format!("invalid {what}: {raw}")))
+    };
+    let parse_day_nanos = |raw: &str, what: &str| -> Result<(i32, u64)> {
+        let (day, nanos) = raw
+            .split_once(':')
+            .ok_or_else(|| HawDBError::Storage(format!("invalid {what}: {raw}")))?;
+        Ok((parse_i32(day, what)?, parse_u64(nanos, what)?))
+    };
+    match tag {
+        "D" => {
+            if map.date.is_some() {
+                return Err(HawDBError::Storage(
+                    "duplicate source scan temporal D bound".to_string(),
+                ));
+            }
+            let min = parse_i32(raw_min, "source scan date bound")?;
+            let max = parse_i32(raw_max, "source scan date bound")?;
+            map.date = Some(DateMinMax::new(min, max).ok_or_else(|| {
+                HawDBError::Storage("invalid source scan date range".to_string())
+            })?);
+        }
+        "T" => {
+            if map.local_time.is_some() {
+                return Err(HawDBError::Storage(
+                    "duplicate source scan temporal T bound".to_string(),
+                ));
+            }
+            let min = parse_u64(raw_min, "source scan local time bound")?;
+            let max = parse_u64(raw_max, "source scan local time bound")?;
+            map.local_time = Some(LocalTimeMinMax::new(min, max).ok_or_else(|| {
+                HawDBError::Storage("invalid source scan local time range".to_string())
+            })?);
+        }
+        "L" => {
+            if map.local_datetime.is_some() {
+                return Err(HawDBError::Storage(
+                    "duplicate source scan temporal L bound".to_string(),
+                ));
+            }
+            let min = parse_day_nanos(raw_min, "source scan local datetime bound")?;
+            let max = parse_day_nanos(raw_max, "source scan local datetime bound")?;
+            map.local_datetime = Some(LocalDateTimeMinMax::new(min, max).ok_or_else(|| {
+                HawDBError::Storage("invalid source scan local datetime range".to_string())
+            })?);
+        }
+        "Z" => {
+            if map.datetime_utc.is_some() {
+                return Err(HawDBError::Storage(
+                    "duplicate source scan temporal Z bound".to_string(),
+                ));
+            }
+            let min = parse_day_nanos(raw_min, "source scan datetime UTC bound")?;
+            let max = parse_day_nanos(raw_max, "source scan datetime UTC bound")?;
+            map.datetime_utc = Some(DateTimeUtcMinMax::new(min, max).ok_or_else(|| {
+                HawDBError::Storage("invalid source scan datetime UTC range".to_string())
+            })?);
+        }
+        other => {
+            return Err(HawDBError::Storage(format!(
+                "unknown source scan temporal zone map tag: {other}"
+            )));
+        }
+    }
+    Ok(())
 }
 
 fn decode_optional_i64(value: &str) -> Result<Option<i64>> {

@@ -362,7 +362,7 @@ fn resident_frequency_denial_stops_analysis_and_preserves_the_active_generation(
     assert!(
         matches!(&error, HawDBError::ResourceBudgetExceeded(details)
             if details.owner == "search build state"
-                && details.memory_class == Some("blocking_state")
+                && details.memory_class == Some(hawdb_core::MemoryClass::BlockingState)
                 && details.budget == budget),
         "{error}"
     );

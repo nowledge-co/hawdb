@@ -13,6 +13,7 @@
 // limitations under the License.
 
 use super::*;
+#[cfg(feature = "test-support")]
 use crate::store::set_wal_apply_failpoint;
 use crate::{HawDBError, StorageResidencyMode};
 
@@ -241,6 +242,7 @@ fn generated_append_watermark_survives_checkpoint_and_wal_replay() {
     std::fs::remove_dir_all(path).unwrap();
 }
 
+#[cfg(feature = "nowledge-integration")]
 #[test]
 fn wal_pressure_schedules_and_completes_a_bounded_background_checkpoint() {
     let path = unique_test_dir("wal_pressure_background_checkpoint");
@@ -343,6 +345,7 @@ fn wal_pressure_rejects_before_append_and_leaves_no_partial_mutation() {
 }
 
 #[test]
+#[cfg(feature = "test-support")]
 fn user_rejects_existing_snapshots_after_post_wal_failure_until_reopen() {
     let path = unique_test_dir("post_wal_apply_poison");
     let mut db = Database::open(&path).unwrap();
@@ -450,9 +453,12 @@ fn forced_out_of_core_checkpoint_reopen_and_mutation_are_equivalent() {
             .query("CALL page_rank('MemoryGraph') RETURN node, pagerank_score")
             .unwrap();
         assert_eq!(page_rank.rows.len(), 3);
-        let snapshot = db.try_export_canonical_graph_snapshot().unwrap();
-        assert_eq!(snapshot.nodes.len(), 3);
-        assert_eq!(snapshot.relationships.len(), 1);
+        #[cfg(feature = "nowledge-integration")]
+        {
+            let snapshot = db.try_export_canonical_graph_snapshot().unwrap();
+            assert_eq!(snapshot.nodes.len(), 3);
+            assert_eq!(snapshot.relationships.len(), 1);
+        }
         let statistics = db.statistics().unwrap();
         assert!(!statistics.advanced_statistics_complete);
         assert_eq!(statistics.node_count, 3);
@@ -819,6 +825,7 @@ fn production_sized_resource_profile_stays_within_admission_budgets() {
                 max_output_rows: node_count,
                 max_output_payload_bytes: 16 * 1024 * 1024,
                 require_fully_streamed: true,
+                relational_work_policy: crate::RelationalWorkPolicy::default(),
             },
         )
         .unwrap();
@@ -902,6 +909,7 @@ fn typed_storage_resource_profile_gates_larger_than_cache_reads() {
                 max_output_rows: 64,
                 max_output_payload_bytes: 1024 * 1024,
                 require_fully_streamed: true,
+                relational_work_policy: crate::RelationalWorkPolicy::default(),
             },
         )
         .unwrap();
@@ -996,6 +1004,7 @@ fn platform_storage_resource_profile_emits_bound_evidence() {
                 max_output_rows: 64,
                 max_output_payload_bytes: 1024 * 1024,
                 require_fully_streamed: true,
+                relational_work_policy: crate::RelationalWorkPolicy::default(),
             },
             crate::ProductionEvidenceBinding {
                 identity: identity.clone(),
@@ -2212,6 +2221,7 @@ fn relational_storage_residency_tracks_checkpoint_live_and_recovery_views() {
                 max_output_rows: 1,
                 max_output_payload_bytes: 1024,
                 require_fully_streamed: true,
+                relational_work_policy: crate::RelationalWorkPolicy::default(),
             },
         )
         .unwrap();
@@ -2288,6 +2298,7 @@ fn relational_storage_residency_tracks_checkpoint_live_and_recovery_views() {
     std::fs::remove_dir_all(path).unwrap();
 }
 
+#[cfg(feature = "nowledge-integration")]
 #[test]
 fn mem_shaped_graph_mutations_recover_across_checkpoint_and_wal() {
     let path = unique_test_dir("mem_shaped_recovery");
@@ -2366,6 +2377,7 @@ fn mem_shaped_graph_mutations_recover_across_checkpoint_and_wal() {
     std::fs::remove_dir_all(path).unwrap();
 }
 
+#[cfg(feature = "nowledge-integration")]
 #[test]
 fn mem_shaped_post_checkpoint_batch_replays_before_torn_tail() {
     let path = unique_test_dir("mem_shaped_recovery_torn_tail");

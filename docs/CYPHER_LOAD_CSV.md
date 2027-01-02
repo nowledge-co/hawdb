@@ -263,12 +263,13 @@ either side. The copies are charged to the query memory ledger for `LOAD CSV`
 and `UNWIND` alike, so a batch whose copies do not fit fails with
 `ResourceBudgetExceeded` before anything is written.
 
-Endpoints that cannot be keyed this way keep the per-record label scan under
-the write guard: a filter that is not made only of property equalities, an
-endpoint without properties (bounded by the affected-row limit), and an
-unlabelled endpoint such as `MATCH (a {id: row.src}), ...`. The last scans every
-node for every record, O(records x all nodes); give such endpoints a label for
-bulk loads.
+Unlabelled endpoints (such as `MATCH (a {id: row.src}), ...`) and endpoints
+without properties (such as `MATCH (a:Person), ...`, bounded by the
+affected-row limit) are keyed the same way: unlabelled patterns run one
+all-nodes scan per distinct property set, kept distinct from any named label,
+and property-less patterns decode no properties. Only a filter that is not made
+strictly of distinct sorted property equalities keeps the per-record scan under
+the write guard.
 
 Results are unchanged: duplicate matching nodes still produce every
 `(a, b)` pair, an endpoint that matches nothing still creates nothing, and in

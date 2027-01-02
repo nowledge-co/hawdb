@@ -12,12 +12,23 @@ because this resource is distributed inside its archive.
 | Distinct dictionary entries | 349,045 |
 | Total entry frequency | 60,101,964 |
 | Original SHA-256 | `139519822fe8ab9e10d9d07e68ea0451045380aedaf54ecc51e2a28c6b42a13f` |
-| Compressed bytes | 2,126,841 |
-| Compressed SHA-256 | `e7f58aba802185562a9314461a2a15fcb10df750f3f1470cb3c98eac677ce0df` |
+| Compressed bytes | 1,639,580 |
+| Compressed SHA-256 | `ec89d4bfc772e5b2d7f1f3ea9bec588e38984999d05a9b0f2462145f854a2be2` |
 
-The resource uses Zstd 0.14.3's streaming encoder at level `0` with bundled
-Zstd 1.5.7. The decompressed bytes, including word order, frequencies and tags,
-are the identity contract; do not normalize or edit them. Jieba 0.11.0's public
+To regenerate the resource in this directory, use the Zstd 1.5.7 CLI and the
+pinned upstream `dict.txt`. Pipe the input so the encoder emits a streaming
+frame without a content size. Level 19 is used only during regeneration.
+The 2 MiB window bounds the decoder's history.
+
+```sh
+cat dict.txt | zstd -19 --zstd=wlog=21 -qc > jieba-0.11.0.dict.txt.zst
+zstd -dc jieba-0.11.0.dict.txt.zst | cmp - dict.txt
+shasum -a 256 dict.txt jieba-0.11.0.dict.txt.zst
+```
+
+Verify both hashes against the table above. The decompressed bytes, including
+word order, frequencies and tags, define dictionary identity.
+Jieba 0.11.0's public
 `with_dict` loader receives a streaming decoder over the embedded resource.
 There is no runtime filesystem access, download, process or environment setting.
 The decoded source is not retained alongside the dictionary structures.
@@ -32,5 +43,5 @@ algorithms have not changed. Tests verify the complete decompressed digest and
 48 token/offset cases recorded from the unmodified upstream loader. The
 [manual component probe](../../../../docs/benchmarks/jieba_dictionary_loading_2026_10_27/README.md)
 records the complete dictionary-word comparison, mixed phrases, initialization
-allocations and regeneration command. Its baseline dependencies are isolated
+allocations and the original level-0 encoding. Its baseline dependencies are isolated
 outside the production workspace and package archives.

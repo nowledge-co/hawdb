@@ -19,7 +19,7 @@ use super::{
     QosTelemetryOutcome, QosTelemetryPhase, QosTelemetrySink, WorkClass, WorkRequest,
 };
 use hawdb_core::time::{Duration, Instant};
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::mpsc::sync_channel;
 use std::sync::{Arc, Mutex};
 use std::thread;
 
@@ -208,63 +208,54 @@ fn telemetry_change_reclaims_idle_batches_into_the_previous_sink() {
 #[test]
 fn concurrent_resume_and_reclaim_never_exceed_the_budget() {
     let scheduler = one_operation();
-    let running = Arc::new(AtomicUsize::new(0));
-    let stop = Arc::new(AtomicBool::new(false));
-    let competitor_admitted = Arc::new(AtomicUsize::new(0));
+    const ROUNDS: usize = 1_000;
+    let (start, ready) = sync_channel(0);
+    let (send, result) = sync_channel(0);
     let competitor = {
         let scheduler = scheduler.clone();
-        let running = running.clone();
-        let stop = stop.clone();
-        let admitted = competitor_admitted.clone();
         thread::spawn(move || {
-            while !stop.load(Ordering::SeqCst) {
-                if let Ok(permit) = scheduler.try_start(unit()) {
-                    assert_eq!(running.fetch_add(1, Ordering::SeqCst), 0);
-                    admitted.fetch_add(1, Ordering::SeqCst);
-                    thread::yield_now();
-                    running.fetch_sub(1, Ordering::SeqCst);
-                    permit.finish();
-                }
+            while ready.recv().is_ok() {
+                // Transfer the live permit so neither winner can release its
+                // slot before both admission decisions have been checked.
+                send.send(scheduler.try_start(unit()).ok()).unwrap();
             }
         })
     };
-    let mut batch = None;
-    let mut owner_units = 0;
-    let mut admissions = 0;
-    let started = Instant::now();
-    let minimum = started + Duration::from_millis(200);
-    let limit = started + Duration::from_secs(20);
-    while Instant::now() < limit
-        && (Instant::now() < minimum
-            || owner_units < 1_000
-            || competitor_admitted.load(Ordering::SeqCst) == 0)
-    {
-        let resumed = batch
-            .as_ref()
-            .is_some_and(super::LocalQosBatchPermit::resume);
-        if !resumed {
-            if let Some(old) = batch.take() {
-                old.finish_with_outcome(true);
-            }
-            match scheduler.try_start_batch_at(unit(), Instant::now()) {
-                Ok(admitted) => {
-                    admissions += 1;
-                    batch = Some(admitted);
-                }
-                Err(_) => continue,
-            }
+    let mut batch = scheduler
+        .try_start_batch_at(unit(), Instant::now())
+        .unwrap();
+    let receive = || result.recv_timeout(Duration::from_secs(20)).unwrap();
+
+    // Force a reclaim once. The races below need no scheduling fairness.
+    batch.idle();
+    start.send(()).unwrap();
+    let permit = receive().expect("idle batch must be reclaimable");
+    assert!(!batch.resume());
+    batch.finish_with_outcome(true);
+    permit.finish();
+    batch = scheduler
+        .try_start_batch_at(unit(), Instant::now())
+        .unwrap();
+
+    for round in 0..ROUNDS {
+        batch.idle();
+        start.send(()).unwrap();
+        let resumed = batch.resume();
+        let admitted = receive();
+        assert_ne!(resumed, admitted.is_some(), "round {round}");
+        assert_eq!(scheduler.state().running_background_operations, 1);
+        if let Some(permit) = admitted {
+            batch.finish_with_outcome(true);
+            permit.finish();
+            batch = scheduler
+                .try_start_batch_at(unit(), Instant::now())
+                .unwrap();
         }
-        assert_eq!(running.fetch_add(1, Ordering::SeqCst), 0);
-        owner_units += 1;
-        running.fetch_sub(1, Ordering::SeqCst);
-        batch.as_ref().unwrap().idle();
-        thread::yield_now();
+        assert!(batch.resume());
+        assert_eq!(scheduler.state().running_background_operations, 1);
     }
-    stop.store(true, Ordering::SeqCst);
+    drop(start);
     competitor.join().unwrap();
     drop(batch);
-    assert!(admissions >= 1);
-    assert!(owner_units >= 1_000);
-    assert!(competitor_admitted.load(Ordering::SeqCst) >= 1);
     assert_eq!(scheduler.state().running_background_operations, 0);
 }

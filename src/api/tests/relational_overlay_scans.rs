@@ -42,7 +42,8 @@ fn overlay_database(
     residency: StorageResidencyMode,
     index: RelationalIndexMode,
     max_read_result_rows: Option<usize>,
-) -> Database {
+) -> (Database, TestDir) {
+    let dir = TestDir::new(name);
     let config = DatabaseConfig {
         storage_residency_mode: residency,
         relational_index_mode: index,
@@ -50,7 +51,7 @@ fn overlay_database(
         max_read_result_rows,
         ..Default::default()
     };
-    let mut db = Database::open_with_config(unique_test_dir(name), config).unwrap();
+    let mut db = Database::open_with_config(&dir, config).unwrap();
     db.query_sql("CREATE TABLE t (id BIGINT PRIMARY KEY, v BIGINT)")
         .unwrap();
     db.query_sql("INSERT INTO t VALUES (0, 0)").unwrap();
@@ -63,7 +64,7 @@ fn overlay_database(
         db.query_sql(&format!("INSERT INTO t VALUES {values}"))
             .unwrap();
     }
-    db
+    (db, dir)
 }
 
 fn int(db: &mut Database, sql: &str) -> i64 {
@@ -88,7 +89,7 @@ fn ids(db: &mut Database, sql: &str) -> Vec<i64> {
 #[test]
 fn scans_merge_more_uncheckpointed_rows_than_the_former_entry_limit() {
     for (residency, index) in modes() {
-        let mut db = overlay_database("overlay_scans", residency, index, None);
+        let (mut db, _dir) = overlay_database("overlay_scans", residency, index, None);
         let sum = ROWS * (ROWS + 1) / 2;
         assert_eq!(
             int(&mut db, "SELECT COUNT(*) FROM t"),
@@ -139,7 +140,7 @@ fn scans_merge_more_uncheckpointed_rows_than_the_former_entry_limit() {
 #[test]
 fn a_statement_row_limit_still_bounds_merged_uncheckpointed_rows() {
     for (residency, index) in modes() {
-        let mut db = overlay_database("overlay_row_limit", residency, index, Some(100));
+        let (mut db, _dir) = overlay_database("overlay_row_limit", residency, index, Some(100));
         let error = db
             .query_sql("SELECT COUNT(*) FROM t")
             .unwrap_err()

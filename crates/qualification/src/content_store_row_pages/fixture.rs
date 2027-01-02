@@ -243,7 +243,7 @@ pub(super) fn thread_message_parameters(
 ) -> Vec<Value> {
     let content_message_id = format!("content-message-{position:08}");
     vec![
-        Value::String(content_message_id.clone()),
+        Value::String(content_message_id),
         Value::String(format!("message-{position:08}")),
         Value::String(THREAD_STORAGE_ID.to_string()),
         Value::String(THREAD_OWNER_ID.to_string()),

@@ -203,6 +203,7 @@ fn host_system_schema_records_survive_export_and_import() {
     );
     let source = directory.0.join("source");
     {
+        hawdb_binding_zstd::install();
         let mut database = hawdb::Database::open(&source).unwrap();
         database.apply_schema_migration_registry(&registry).unwrap();
         database
@@ -215,6 +216,7 @@ fn host_system_schema_records_survive_export_and_import() {
     unsafe { hawdb_close(db) };
     let imported = directory.0.join("imported");
     import(&dump, &imported).unwrap();
+    hawdb_binding_zstd::install();
     let mut database = hawdb::Database::open(&imported).unwrap();
     let report = database.apply_schema_migration_registry(&registry).unwrap();
     assert!(report.applied_versions.is_empty());
@@ -388,4 +390,98 @@ fn verify_and_confirm_reconcile_a_publication() {
     let error = verify(&dump).unwrap_err();
     assert_eq!(error["kind"], "storage_integrity", "{error}");
     assert_eq!(std::fs::read(&table).unwrap(), bytes);
+}
+
+#[test]
+fn import_installs_compression_backend_in_fresh_process() {
+    const TEST: &str = "dump_tests::import_installs_compression_backend_in_fresh_process";
+    const DUMP_ENV: &str = "HAWDB_FFI_TEST_FRESH_IMPORT_DUMP";
+    const DEST_ENV: &str = "HAWDB_FFI_TEST_FRESH_IMPORT_DEST";
+
+    if let (Some(dump_path), Some(dest_path)) =
+        (std::env::var_os(DUMP_ENV), std::env::var_os(DEST_ENV))
+    {
+        // First HawDB call in this process; must not open a database or call install() first.
+        let report = import(Path::new(&dump_path), Path::new(&dest_path))
+            .expect("hawdb_import should install compression backend in a fresh process");
+        assert!(report["table_row_count"].as_u64().unwrap() >= 2, "{report}");
+        assert_eq!(report["node_count"], 1, "{report}");
+        return;
+    }
+
+    let directory = TestDirectory::new("fresh-import");
+    let db = open(&directory.0.join("source"));
+    sql(
+        db,
+        "CREATE TABLE t (id BIGINT PRIMARY KEY, body TEXT)",
+        serde_json::json!([]),
+    );
+    sql(
+        db,
+        "INSERT INTO t (id, body) VALUES ($1, $2), ($3, $4)",
+        serde_json::json!([1, "one", 2, "two"]),
+    );
+    let create_node = "CREATE (:Note {body: 'fresh'})";
+    let mut result = empty_buffer();
+    let mut error = empty_buffer();
+    let ok = unsafe {
+        hawdb_query(
+            db,
+            create_node.as_ptr().cast(),
+            create_node.len(),
+            ptr::null(),
+            0,
+            &mut result,
+            &mut error,
+        )
+    };
+    let (_, error) = unsafe { (take(&mut result), take(&mut error)) };
+    assert!(ok, "{create_node}: {error:?}");
+
+    let dump_path = directory.0.join("dump");
+    export(db, &dump_path).unwrap();
+    unsafe { hawdb_close(db) };
+
+    let imported_path = directory.0.join("imported");
+    let output = std::process::Command::new(std::env::current_exe().unwrap())
+        .args([TEST, "--exact", "--nocapture"])
+        .env(DUMP_ENV, &dump_path)
+        .env(DEST_ENV, &imported_path)
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "fresh-process hawdb_import failed (status {}):\nstdout:\n{}\nstderr:\n{}",
+        output.status,
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+
+    let imported = open(&imported_path);
+    assert_eq!(
+        sql(
+            imported,
+            "SELECT id, body FROM t ORDER BY id",
+            serde_json::json!([])
+        )["rows"],
+        serde_json::json!([[1, "one"], [2, "two"]])
+    );
+    let read_node = "MATCH (n:Note) RETURN n.body AS body";
+    let mut result = empty_buffer();
+    let mut error = empty_buffer();
+    let ok = unsafe {
+        hawdb_query(
+            imported,
+            read_node.as_ptr().cast(),
+            read_node.len(),
+            ptr::null(),
+            0,
+            &mut result,
+            &mut error,
+        )
+    };
+    let (result, error) = unsafe { (take(&mut result), take(&mut error)) };
+    assert!(ok, "{read_node}: {error:?}");
+    assert_eq!(result.unwrap()["rows"], serde_json::json!([["fresh"]]));
+    unsafe { hawdb_close(imported) };
 }

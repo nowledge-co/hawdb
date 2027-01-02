@@ -329,6 +329,7 @@ fn explain_names_the_chosen_start_and_the_seek() {
 }
 
 /// The seek inside a longer pattern reads the matching node, not the label.
+#[cfg(feature = "test-support")]
 #[test]
 fn a_graph_match_seek_scans_no_nodes() {
     let mut db = random_graph(3);

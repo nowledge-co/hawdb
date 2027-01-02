@@ -14,9 +14,23 @@
 
 //! Shared vector plan IR and bounded vector planning.
 
+#![cfg_attr(not(test), warn(clippy::print_stdout, clippy::print_stderr))]
+
+pub mod hybrid_cost;
+pub mod local_pass_rate;
 pub mod optimizer;
 pub mod vector;
 pub use hawdb_cascades::{OptimizerContext, QueryFamily, ResourceHints, VectorPrecision};
+pub use hybrid_cost::{
+    plan_hybrid_vector_search, ExcludedHybridVectorPlan, HybridVectorCostInput,
+    HybridVectorCostModel, HybridVectorPlanCostBreakdown, HybridVectorPlanDecision,
+    HybridVectorPlanError, HybridVectorPlanExclusionReason, HybridVectorPlanKind,
+    HybridVectorPlanOverride,
+};
+pub use local_pass_rate::{
+    LiveBatchObservation, LocalPassRateConfig, LocalPassRateEstimate, LocalPassRateEstimator,
+    LocalPassRateFallbackReason, LocalPassRateQuery,
+};
 pub use optimizer::{
     plan_vector_search, select_adaptive_vector_backend, validate_vector_pipeline,
     AdaptiveVectorBackend, AdaptiveVectorBackendDecision, AdaptiveVectorBackendInput,

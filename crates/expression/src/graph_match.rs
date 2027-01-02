@@ -91,11 +91,12 @@ pub struct GraphMatchHashJoin {
     pub probe_conjuncts: usize,
 }
 
-/// `variable IN column` evaluated as a WHERE conjunct, where `variable` is
-/// a graph variable and `column` a row column, such as `friend IN friends`
-/// after `collect(friend) AS friends`. A node's value carries its `_id`, so
-/// only list elements with the node's id can equal it: an executor may
-/// reject a candidate whose id no element has before reading its record.
+/// `variable IN column` or `id(variable) IN column` evaluated as a WHERE
+/// conjunct, where `variable` is a graph variable and `column` a row column,
+/// such as `friend IN friends` after `collect(friend) AS friends` (or its
+/// identity-rewritten form `id(friend) IN friends` after `collect(id(friend))`).
+/// An executor may reject a candidate whose id no element has before reading
+/// its record.
 pub fn membership_conjunct(predicate: &Predicate) -> Option<(&str, &str)> {
     let Predicate::ExpressionEq {
         expression:
@@ -111,7 +112,8 @@ pub fn membership_conjunct(predicate: &Predicate) -> Option<(&str, &str)> {
     };
     match (left.as_ref(), right.as_ref()) {
         (
-            crate::ProjectionExpression::Variable { variable },
+            crate::ProjectionExpression::Variable { variable }
+            | crate::ProjectionExpression::Id { variable },
             crate::ProjectionExpression::Column(column),
         ) => Some((variable, column)),
         _ => None,
@@ -123,6 +125,7 @@ pub fn membership_conjunct(predicate: &Predicate) -> Option<(&str, &str)> {
 /// constants (including membership in a constant list, as visibility
 /// policies use), combined by AND, OR and NOT. Anything else, including
 /// arithmetic and functions, may fail.
+#[cfg_attr(not(target_arch = "wasm32"), stacksafe::stacksafe)]
 pub fn predicate_cannot_fail(predicate: &Predicate) -> bool {
     match predicate {
         Predicate::And(children) | Predicate::Or(children) => {
@@ -193,6 +196,15 @@ pub enum GraphMatchStep {
         min_hops: usize,
         max_hops: usize,
         target: GraphMatchNode,
+        /// Optional inline per-hop `WHERE` predicate evaluated before target
+        /// hydration and recursion.
+        hop_predicate: Option<Box<Predicate>>,
+        /// Whether a bounded step must materialize traversed `RelRecord`s into
+        /// the relationship-list slot (`false` keeps only an `O(depth)` trail).
+        materialize_relationships: bool,
+        /// Optional path value column bound by a finite bounded pattern
+        /// `MATCH p = (a)-[:T*lo..hi]->(b)` (`None` when unused or demoted).
+        path_variable: Option<String>,
     },
     /// Binds `path` to the shortest path(s) between two already bound nodes.
     ShortestPath(Box<GraphMatchShortestPath>),
@@ -248,6 +260,9 @@ impl std::fmt::Debug for GraphMatchStep {
                 min_hops,
                 max_hops,
                 target,
+                hop_predicate,
+                materialize_relationships,
+                path_variable,
             } => {
                 let mut debug = f.debug_struct("Expand");
                 debug
@@ -264,8 +279,17 @@ impl std::fmt::Debug for GraphMatchStep {
                     .field("direction", direction)
                     .field("min_hops", min_hops)
                     .field("max_hops", max_hops)
-                    .field("target", target)
-                    .finish()
+                    .field("target", target);
+                if let Some(hop_predicate) = hop_predicate {
+                    debug.field("hop_predicate", hop_predicate);
+                }
+                if *materialize_relationships {
+                    debug.field("materialize_relationships", materialize_relationships);
+                }
+                if let Some(path_variable) = path_variable {
+                    debug.field("path_variable", path_variable);
+                }
+                debug.finish()
             }
             Self::ShortestPath(path) => f.debug_tuple("ShortestPath").field(path).finish(),
         }
@@ -287,6 +311,20 @@ pub enum ShortestPathSelection {
     All,
 }
 
+/// Which parts of a shortest-path value downstream consumers read.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub enum ShortestPathProjectionMode {
+    /// Materialize full nodes and relationships (default).
+    #[default]
+    Full,
+    /// Only `length(p)` (or nullness) is read; skip decoding all node and
+    /// relationship records.
+    LengthOnly,
+    /// Only selected node properties (e.g. `properties(nodes(p), 'key')`) are
+    /// read; decode only those properties on path nodes and skip relationships.
+    NodeProperties(BTreeSet<String>),
+}
+
 /// `p = shortestPath((source)-[:T*min..max]-(target))` over bound endpoints.
 ///
 /// `min_hops` is 0 or 1. With 0, equal endpoints produce a zero-length path;
@@ -304,6 +342,7 @@ pub struct GraphMatchShortestPath {
     pub max_hops: usize,
     pub bounded: bool,
     pub selection: ShortestPathSelection,
+    pub projection: ShortestPathProjectionMode,
 }
 
 // Retained query ownership: GraphMatchProgram.
@@ -366,6 +405,9 @@ impl hawdb_core::RetainedHeapBytes for GraphMatchStep {
                 min_hops,
                 max_hops,
                 target,
+                hop_predicate,
+                materialize_relationships,
+                path_variable,
             } => hawdb_core::checked_retained_heap_sum([
                 hawdb_core::RetainedHeapBytes::retained_heap_bytes(source),
                 hawdb_core::RetainedHeapBytes::retained_heap_bytes(relationship),
@@ -376,6 +418,9 @@ impl hawdb_core::RetainedHeapBytes for GraphMatchStep {
                 hawdb_core::RetainedHeapBytes::retained_heap_bytes(min_hops),
                 hawdb_core::RetainedHeapBytes::retained_heap_bytes(max_hops),
                 hawdb_core::RetainedHeapBytes::retained_heap_bytes(target),
+                hawdb_core::RetainedHeapBytes::retained_heap_bytes(hop_predicate),
+                hawdb_core::RetainedHeapBytes::retained_heap_bytes(materialize_relationships),
+                hawdb_core::RetainedHeapBytes::retained_heap_bytes(path_variable),
             ]),
         }
     }
@@ -391,8 +436,19 @@ hawdb_core::impl_retained_heap_for_struct!(GraphMatchShortestPath {
     min_hops,
     max_hops,
     bounded,
-    selection
+    selection,
+    projection
 });
+
+// Retained query ownership: ShortestPathProjectionMode.
+impl hawdb_core::RetainedHeapBytes for ShortestPathProjectionMode {
+    fn retained_heap_bytes(&self) -> Option<usize> {
+        match self {
+            Self::Full | Self::LengthOnly => Some(0),
+            Self::NodeProperties(properties) => properties.retained_heap_bytes(),
+        }
+    }
+}
 
 // Retained query ownership: ShortestPathSelection.
 hawdb_core::impl_retained_heap_for_copy!(ShortestPathSelection);

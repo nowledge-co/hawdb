@@ -55,7 +55,7 @@ pub(super) struct BoundedScoreCollector {
     storage: Storage,
     pub(super) matching_count: usize,
     max_entries: usize,
-    budget_option: &'static str,
+    budget_option: hawdb_core::ResourceBudgetOption,
     memory: Option<QueryMemoryLease>,
 }
 
@@ -65,7 +65,7 @@ impl BoundedScoreCollector {
     pub(super) fn with_context(
         limit: Option<usize>,
         max_entries: usize,
-        budget_option: &'static str,
+        budget_option: hawdb_core::ResourceBudgetOption,
         context: Option<QueryContext<'_>>,
     ) -> Result<Self> {
         if let Some(limit) = limit.filter(|limit| *limit > max_entries) {
@@ -191,9 +191,42 @@ impl BoundedScoreCollector {
 
     pub(super) fn push_borrowed(&mut self, id: &str, score: f64) -> Result<()> {
         if self.retain(id, score)? {
+            if let Storage::TopK { limit, heap } = &mut self.storage
+                && heap.len() == *limit
+            {
+                let mut worst = heap.peek_mut().expect("full score heap");
+                let old_cap = worst.0.id.capacity();
+                if id.len() <= old_cap {
+                    worst.0.id.clear();
+                    worst.0.id.push_str(id);
+                    worst.0.score = score;
+                    return Ok(());
+                }
+                if let Some(memory) = &mut self.memory {
+                    memory.grow(id.len())?;
+                }
+                let owned = id.to_owned();
+                if owned.capacity() > id.len() {
+                    if let Some(memory) = &mut self.memory {
+                        memory.shrink(id.len());
+                    }
+                    return Err(HawDBError::Execution(
+                        "vector score ID exceeded admission".into(),
+                    ));
+                }
+                worst.0.id = owned;
+                worst.0.score = score;
+                if let Some(memory) = &mut self.memory {
+                    memory.shrink(old_cap);
+                }
+                return Ok(());
+            }
             self.admit_id(id.len())?;
             let owned = id.to_owned();
             if owned.capacity() > id.len() {
+                if let Some(memory) = &mut self.memory {
+                    memory.shrink(id.len());
+                }
                 return Err(HawDBError::Execution(
                     "vector score ID exceeded admission".into(),
                 ));
@@ -245,7 +278,7 @@ pub(super) fn score_entries_refusal(
     requested: usize,
     used: usize,
     budget: usize,
-    budget_option: &'static str,
+    budget_option: hawdb_core::ResourceBudgetOption,
     message: String,
 ) -> HawDBError {
     let entries = |value: usize| u64::try_from(value).unwrap_or(u64::MAX);

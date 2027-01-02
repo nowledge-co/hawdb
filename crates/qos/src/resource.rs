@@ -14,11 +14,11 @@
 
 #![forbid(unsafe_code)]
 
+use crate::host_memory::{HostMemoryDetector, HostMemoryError};
 use crate::{StorageDeviceProfile, StorageMediaKind};
 #[cfg(any(target_os = "linux", test))]
 use hawdb_util::cgroup::{LinuxCgroupSnapshot, LinuxCgroupValue, LinuxCgroupVersion};
 use std::num::NonZeroUsize;
-use sysinfo::System;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct RuntimeResourceBudget {
@@ -76,7 +76,7 @@ pub struct RuntimeResourceSnapshot {
 
 #[derive(Debug)]
 pub(crate) struct RuntimeResourceDetector {
-    system: Option<System>,
+    host_memory: Option<HostMemoryDetector>,
     #[cfg(test)]
     scripted: Option<ScriptedHostResources>,
 }
@@ -108,7 +108,7 @@ impl ScriptedHostResources {
 
     pub(crate) fn detector(&self) -> RuntimeResourceDetector {
         RuntimeResourceDetector {
-            system: None,
+            host_memory: None,
             scripted: Some(self.clone()),
         }
     }
@@ -117,7 +117,7 @@ impl ScriptedHostResources {
 impl RuntimeResourceDetector {
     pub(crate) fn new() -> Self {
         Self {
-            system: None,
+            host_memory: None,
             #[cfg(test)]
             scripted: None,
         }
@@ -131,9 +131,12 @@ impl RuntimeResourceDetector {
                 .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             return *scripted.current.lock().unwrap();
         }
+        #[cfg(windows)]
+        let host_parallelism = crate::windows_job::detect_host_parallelism();
+        #[cfg(not(windows))]
         let host_parallelism = std::thread::available_parallelism().unwrap_or(NonZeroUsize::MIN);
         let (host_total_bytes, host_available_bytes) =
-            detect_host_memory(&mut self.system, System::new);
+            detect_host_memory(&mut self.host_memory, HostMemoryDetector::new);
 
         #[cfg(target_os = "linux")]
         let mut snapshot = {
@@ -146,7 +149,26 @@ impl RuntimeResourceDetector {
             )
         };
 
-        #[cfg(not(target_os = "linux"))]
+        #[cfg(windows)]
+        let mut snapshot = {
+            let job = crate::windows_job::detect_job_limits(host_parallelism);
+            RuntimeResourceSnapshot::from_parts(
+                RuntimeResourceBudget::from_limits(
+                    host_parallelism,
+                    job.cpu_quota_parallelism,
+                    job.affinity_parallelism,
+                ),
+                RuntimeMemorySnapshot::from_limits(
+                    host_total_bytes,
+                    host_available_bytes,
+                    job.memory_limit_bytes,
+                    None,
+                    job.memory_current_bytes,
+                ),
+            )
+        };
+
+        #[cfg(not(any(target_os = "linux", windows)))]
         let mut snapshot = RuntimeResourceSnapshot::from_parts(
             RuntimeResourceBudget::from_limits(host_parallelism, None, None),
             RuntimeMemorySnapshot::from_limits(
@@ -186,10 +208,18 @@ fn test_background_slots() -> Option<NonZeroUsize> {
 
 impl RuntimeResourceBudget {
     pub fn detect() -> Self {
+        #[cfg(windows)]
+        let host = crate::windows_job::detect_host_parallelism();
+        #[cfg(not(windows))]
         let host = std::thread::available_parallelism().unwrap_or(NonZeroUsize::MIN);
         #[cfg(target_os = "linux")]
         let (quota, cpuset) = linux_cgroup_cpu_limits();
-        #[cfg(not(target_os = "linux"))]
+        #[cfg(windows)]
+        let (quota, cpuset) = {
+            let job = crate::windows_job::detect_job_limits(host);
+            (job.cpu_quota_parallelism, job.affinity_parallelism)
+        };
+        #[cfg(not(any(target_os = "linux", windows)))]
         let (quota, cpuset) = (None, None);
         Self::from_limits(host, quota, cpuset).with_test_background_slots()
     }
@@ -231,13 +261,20 @@ impl RuntimeResourceBudget {
 
 impl RuntimeMemorySnapshot {
     pub fn detect() -> Self {
-        let mut system = None;
-        let (host_total_bytes, host_available_bytes) = detect_host_memory(&mut system, System::new);
+        let mut detector = None;
+        let (host_total_bytes, host_available_bytes) =
+            detect_host_memory(&mut detector, HostMemoryDetector::new);
 
         #[cfg(target_os = "linux")]
         let (cgroup_limit_bytes, cgroup_high_bytes, cgroup_current_bytes) =
             linux_cgroup_memory_limits();
-        #[cfg(not(target_os = "linux"))]
+        #[cfg(windows)]
+        let (cgroup_limit_bytes, cgroup_high_bytes, cgroup_current_bytes) = {
+            let host = crate::windows_job::detect_host_parallelism();
+            let job = crate::windows_job::detect_job_limits(host);
+            (job.memory_limit_bytes, None, job.memory_current_bytes)
+        };
+        #[cfg(not(any(target_os = "linux", windows)))]
         let (cgroup_limit_bytes, cgroup_high_bytes, cgroup_current_bytes) = (None, None, None);
 
         Self::from_limits(
@@ -454,20 +491,22 @@ fn admitted_memory_current(value: LinuxCgroupValue<u64>) -> Option<u64> {
 }
 
 fn detect_host_memory(
-    system: &mut Option<System>,
-    initialize: impl FnOnce() -> Result<System, sysinfo::Error>,
+    detector: &mut Option<HostMemoryDetector>,
+    initialize: impl FnOnce() -> Result<HostMemoryDetector, HostMemoryError>,
 ) -> (Option<u64>, Option<u64>) {
-    // sysinfo initialization can fail, including on unsupported targets. Keep
+    // Host memory detection can fail, including on unsupported targets. Keep
     // host readings unknown and retain independent cgroup limits in that case.
     // A later refresh can recover; a successful detector remains cached.
-    if system.is_none() {
-        *system = initialize().ok();
+    if detector.is_none() {
+        *detector = initialize().ok();
     }
-    let Some(system) = system.as_mut() else {
+    let Some(detector) = detector.as_mut() else {
         return (None, None);
     };
-    system.refresh_memory();
-    host_memory_values(system.total_memory(), system.available_memory())
+    let Ok(sample) = detector.sample() else {
+        return (None, None);
+    };
+    host_memory_values(sample.total_bytes, sample.available_bytes)
 }
 
 fn host_memory_values(total_bytes: u64, available_bytes: u64) -> (Option<u64>, Option<u64>) {
@@ -514,14 +553,14 @@ mod tests {
     #[test]
     fn failed_host_initialization_retains_unknown_and_cgroup_budgets() {
         for error in [
-            sysinfo::Error::Unsupported,
-            sysinfo::Error::Io(std::io::ErrorKind::PermissionDenied.into()),
-            sysinfo::Error::Other("host initialization failed".into()),
+            HostMemoryError::Unsupported,
+            HostMemoryError::Io(std::io::ErrorKind::PermissionDenied.into()),
+            HostMemoryError::Other("host initialization failed".into()),
         ] {
-            let mut system = None;
-            let (total, available) = detect_host_memory(&mut system, || Err(error));
+            let mut detector = None;
+            let (total, available) = detect_host_memory(&mut detector, || Err(error));
             assert_eq!((total, available), (None, None));
-            assert!(system.is_none());
+            assert!(detector.is_none());
             let resources = RuntimeResourceSnapshot::from_parts(
                 RuntimeResourceBudget::from_limits(NonZeroUsize::MIN, None, None),
                 RuntimeMemorySnapshot::from_limits(total, available, None, None, None),
@@ -552,17 +591,17 @@ mod tests {
     #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
     #[test]
     fn host_initialization_recovers_and_reuses_the_successful_detector() {
-        let mut system = None;
+        let mut detector = None;
         assert_eq!(
-            detect_host_memory(&mut system, || Err(sysinfo::Error::Unsupported)),
+            detect_host_memory(&mut detector, || Err(HostMemoryError::Unsupported)),
             (None, None)
         );
-        let (total, _) = detect_host_memory(&mut system, System::new);
+        let (total, _) = detect_host_memory(&mut detector, HostMemoryDetector::new);
         assert!(
-            system.is_some(),
-            "the native system detector must initialize"
+            detector.is_some(),
+            "the native host memory detector must initialize"
         );
-        let (cached_total, _) = detect_host_memory(&mut system, || {
+        let (cached_total, _) = detect_host_memory(&mut detector, || {
             panic!("a successful detector must be reused")
         });
         assert_eq!(cached_total, total);

@@ -52,7 +52,79 @@ mod checkpoint_native_decode_tests;
 #[path = "graph_recovery/checkpoint_native_decode_related_tests.rs"]
 mod checkpoint_native_decode_related_tests;
 
+/// Tracks per-batch ids without allocating a `BTreeSet` when ids arrive in
+/// strictly ascending order (#2161). On the first out-of-order id (`id < prev`),
+/// backfills every prior id from the caller's slice before inserting `id` so
+/// duplicates against earlier items are never missed.
+enum BatchIdTracker<T: Copy + Ord> {
+    Monotonic { last: Option<T> },
+    Set(BTreeSet<T>),
+}
+
+impl<T: Copy + Ord> BatchIdTracker<T> {
+    fn new() -> Self {
+        Self::Monotonic { last: None }
+    }
+
+    fn insert_with_backfill<R>(&mut self, id: T, prior_slice: &[R], id_of: fn(&R) -> T) -> bool {
+        match self {
+            Self::Monotonic { last: None } => {
+                *self = Self::Monotonic { last: Some(id) };
+                true
+            }
+            Self::Monotonic { last: Some(prev) } => match id.cmp(prev) {
+                std::cmp::Ordering::Greater => {
+                    *prev = id;
+                    true
+                }
+                std::cmp::Ordering::Equal => false,
+                std::cmp::Ordering::Less => {
+                    let mut set: BTreeSet<T> = prior_slice.iter().map(id_of).collect();
+                    let inserted = set.insert(id);
+                    *self = Self::Set(set);
+                    inserted
+                }
+            },
+            Self::Set(set) => set.insert(id),
+        }
+    }
+
+    fn contains<R>(&self, id: T, all_items: &[R], id_of: fn(&R) -> T) -> bool {
+        match self {
+            Self::Monotonic { last: None } => false,
+            Self::Monotonic { last: Some(prev) } => {
+                if id > *prev {
+                    false
+                } else {
+                    all_items.binary_search_by_key(&id, id_of).is_ok()
+                }
+            }
+            Self::Set(set) => set.contains(&id),
+        }
+    }
+}
+
 impl GraphStore {
+    fn relationship_exists(&self, id: RelId) -> Result<bool> {
+        if self.relationship_tombstones.contains(&id) {
+            return Ok(false);
+        }
+        if self.relationships.contains_key(&id) {
+            return Ok(true);
+        }
+        Ok(self
+            .canonical_base
+            .as_ref()
+            .map(|reader| {
+                reader
+                    .relationship_identity(id)
+                    .map_err(canonical_segment_error)
+            })
+            .transpose()?
+            .flatten()
+            .is_some())
+    }
+
     pub fn import_graph_snapshot_rows(
         &mut self,
         catalog: &mut Catalog,
@@ -96,40 +168,46 @@ impl GraphStore {
         relationships: Vec<GraphSnapshotRelationshipImport>,
         apply_creation_defaults: bool,
     ) -> Result<()> {
-        let mut node_ids = BTreeSet::new();
-        for (id, label, _) in &nodes {
+        let node_id_of = |row: &GraphSnapshotNodeImport| row.0;
+        let rel_id_of = |row: &GraphSnapshotRelationshipImport| row.0;
+        let mut node_ids = BatchIdTracker::new();
+        for (idx, (id, label, _)) in nodes.iter().enumerate() {
             if label.is_empty() {
                 return Err(HawDBError::Storage(
                     "HawDB Lightning initial import node label is empty".to_string(),
                 ));
             }
-            if !node_ids.insert(*id) || self.contains_node(*id)? {
+            if !node_ids.insert_with_backfill(*id, &nodes[..idx], node_id_of)
+                || self.contains_node(*id)?
+            {
                 return Err(HawDBError::Storage(format!(
                     "HawDB Lightning initial import duplicate node id {}",
                     id.0
                 )));
             }
         }
-        let mut relationship_ids = BTreeSet::new();
-        for (id, source, target, rel_type, _) in &relationships {
+        let mut relationship_ids = BatchIdTracker::new();
+        for (idx, (id, source, target, rel_type, _)) in relationships.iter().enumerate() {
             if rel_type.is_empty() {
                 return Err(HawDBError::Storage(
                     "HawDB Lightning initial import relationship type is empty".to_string(),
                 ));
             }
-            if !relationship_ids.insert(*id) || self.relationship_owned(*id)?.is_some() {
+            if !relationship_ids.insert_with_backfill(*id, &relationships[..idx], rel_id_of)
+                || self.relationship_exists(*id)?
+            {
                 return Err(HawDBError::Storage(format!(
                     "HawDB Lightning initial import duplicate relationship id {}",
                     id.0
                 )));
             }
-            if !node_ids.contains(source) && !self.contains_node(*source)? {
+            if !node_ids.contains(*source, &nodes, node_id_of) && !self.contains_node(*source)? {
                 return Err(HawDBError::Storage(format!(
                     "HawDB Lightning initial import relationship {} references missing source node {}",
                     id.0, source.0
                 )));
             }
-            if !node_ids.contains(target) && !self.contains_node(*target)? {
+            if !node_ids.contains(*target, &nodes, node_id_of) && !self.contains_node(*target)? {
                 return Err(HawDBError::Storage(format!(
                     "HawDB Lightning initial import relationship {} references missing target node {}",
                     id.0, target.0
@@ -150,23 +228,23 @@ impl GraphStore {
         let mut ops = Vec::with_capacity(nodes.len() + relationships.len());
         ops.extend(
             nodes
-                .iter()
+                .into_iter()
                 .map(|(id, label, properties)| WalOp::CreateNode {
-                    id: *id,
-                    label: label.clone(),
-                    properties: properties.clone(),
+                    id,
+                    label,
+                    properties,
                 }),
         );
         ops.extend(
             relationships
-                .iter()
+                .into_iter()
                 .map(
                     |(id, source, target, rel_type, properties)| WalOp::CreateRelationship {
-                        id: *id,
-                        source: *source,
-                        target: *target,
-                        rel_type: rel_type.clone(),
-                        properties: properties.clone(),
+                        id,
+                        source,
+                        target,
+                        rel_type,
+                        properties,
                     },
                 ),
         );
@@ -293,11 +371,17 @@ impl GraphStore {
             &ops,
             None,
         )?;
+        let staged_relationship_change = self.prepare_relationship_search_changes_for_ops(
+            &working_catalog,
+            target_commit_epoch,
+            &ops,
+        )?;
         // The mapping is durable before the WAL batch; recovery never observes imported
         // graph rows without the stable identities required to address them.
         self.replace_stable_id_mapping_for_epoch(stable_id_mapping, target_commit_epoch)?;
         self.append_durable_wal_batch(&ops)?;
         self.install_search_projection_change(staged_projection_change);
+        self.install_relationship_search_change(staged_relationship_change);
         for op in ops {
             self.apply_wal_op(catalog, op)?;
         }
@@ -388,6 +472,7 @@ impl GraphStore {
             )));
         }
         let relational_checkpoint = relational_checkpoint_metadata(body)?;
+        let mut relational_row_dir_chunked = None;
         let canonical_relational_manifest = if config.residency_mode
             == StorageResidencyMode::OutOfCore
             && config
@@ -395,12 +480,11 @@ impl GraphStore {
                 .requires_authoritative_indexes()
         {
             let overflow = durable.open_bound_relational_overflow()?;
-            Some(
-                durable
-                    .open_bound_relational_row_pages(&overflow)?
-                    .manifest()
-                    .clone(),
-            )
+            let rows = durable.open_bound_relational_row_pages(&overflow)?;
+            relational_row_dir_chunked = Some(
+                !hawdb_storage::relational::RowPageDirMigrator::needs_migration(rows.manifest()),
+            );
+            Some(rows.manifest().clone())
         } else {
             None
         };
@@ -408,35 +492,42 @@ impl GraphStore {
         // and overflow roots omit the legacy full-row file (#1737). Modes that
         // serve SQL from resident rows rebuild them from those roots; earlier
         // checkpoints that still name a full-row file decode it below.
-        let row_root_relational_checkpoint =
-            if relational_checkpoint.is_none() && canonical_relational_manifest.is_none() {
-                let overflow = durable.open_bound_relational_overflow()?;
-                let rows = durable.open_bound_relational_row_pages(&overflow)?;
-                if rows.manifest().tables.is_empty() {
-                    None
-                } else {
-                    let index_load = if config
-                        .relational_index_mode
-                        .requires_authoritative_indexes()
-                    {
-                        RelationalCheckpointIndexLoad::OmitMaterializedPostings
-                    } else {
-                        RelationalCheckpointIndexLoad::MaterializedPostings
-                    };
-                    Some(
-                        decode_relational_checkpoint_from_row_root(
-                            &durable_root_path,
-                            &rows,
-                            &overflow,
-                            RelationalDecodeLimits::checkpoint(),
-                            index_load,
-                        )
-                        .map_err(HawDBError::from_storage_error)?,
-                    )
-                }
-            } else {
+        let row_root_relational_checkpoint = if relational_checkpoint.is_none()
+            && canonical_relational_manifest.is_none()
+        {
+            let overflow = durable.open_bound_relational_overflow()?;
+            let rows = durable.open_bound_relational_row_pages(&overflow)?;
+            relational_row_dir_chunked = Some(
+                !hawdb_storage::relational::RowPageDirMigrator::needs_migration(rows.manifest()),
+            );
+            if rows.manifest().tables.is_empty() {
                 None
-            };
+            } else {
+                let index_load = if config
+                    .relational_index_mode
+                    .requires_authoritative_indexes()
+                {
+                    RelationalCheckpointIndexLoad::OmitMaterializedPostings
+                } else {
+                    RelationalCheckpointIndexLoad::MaterializedPostings
+                };
+                Some(
+                    decode_relational_checkpoint_from_row_root(
+                        &durable_root_path,
+                        &rows,
+                        &overflow,
+                        RelationalDecodeLimits::checkpoint(),
+                        index_load,
+                    )
+                    .map_err(HawDBError::from_storage_error)?,
+                )
+            }
+        } else {
+            None
+        };
+        if let Some(durable) = self.durable.as_mut() {
+            durable.relational_row_dir_chunked = relational_row_dir_chunked;
+        }
         let mut decoded = hawdb_storage::checkpoint::DecodedCheckpoint::default();
         hawdb_storage::checkpoint::parse_checkpoint(body, catalog, &mut decoded)?;
         self.next_node_id = decoded.next_node_id;
@@ -450,6 +541,8 @@ impl GraphStore {
         // exactly. It may advance once across a reopen. Commits lost by a
         // crash under SyncOnCheckpoint are not part of that history.
         self.graph_change_commit_epoch = self.commit_epoch;
+        self.graph_data_change_commit_epoch = self.commit_epoch;
+        self.property_projection_change_commit_epoch = self.commit_epoch;
         self.adjacency_change_commit_epoch = self.commit_epoch;
         if let Some(start_epoch) = decoded.search_projection_change_log_start_epoch {
             self.search_projection_change_log_start_epoch = start_epoch;
@@ -463,27 +556,41 @@ impl GraphStore {
             .into_iter()
             .map(Arc::new)
             .collect();
+        let loaded_search_projection_relationship_change_log_start_epoch =
+            decoded.search_projection_relationship_change_log_start_epoch;
+        if let Some(start_epoch) = loaded_search_projection_relationship_change_log_start_epoch {
+            self.search_projection_relationship_change_log_start_epoch = start_epoch;
+        }
+        self.search_projection_relationship_change_log_retained_bytes =
+            decoded.search_projection_relationship_change_log_retained_bytes;
+        self.search_projection_relationship_changes = decoded
+            .search_projection_relationship_changes
+            .into_iter()
+            .map(Arc::new)
+            .collect();
         self.basic_statistics = decoded.basic_statistics.into();
         self.checkpoint_statistics = decoded.checkpoint_statistics.into();
-        for (name, definition) in decoded.projected_graphs {
-            self.apply_project_graph_definition(name, definition)?;
-        }
-        if !decoded.nodes.is_empty() || !decoded.relationships.is_empty() {
-            // Applying inline records rebuilds the basic counts. The decoded
-            // totals must not be counted again during that reconstruction.
-            self.basic_statistics = BasicStatisticsState::default();
-        }
-        for node in decoded.nodes {
-            self.apply_create_node_with_labels(catalog, node.id, node.labels, node.properties);
-        }
-        for relationship in decoded.relationships {
-            self.apply_create_relationship(
-                relationship.id,
-                relationship.source,
-                relationship.target,
-                relationship.rel_type,
-                relationship.properties,
-            );
+        if !self.relational_only_recovery {
+            for (name, definition) in decoded.projected_graphs {
+                self.apply_project_graph_definition(name, definition)?;
+            }
+            if !decoded.nodes.is_empty() || !decoded.relationships.is_empty() {
+                // Applying inline records rebuilds the basic counts. The decoded
+                // totals must not be counted again during that reconstruction.
+                self.basic_statistics = BasicStatisticsState::default();
+            }
+            for node in decoded.nodes {
+                self.apply_create_node_with_labels(catalog, node.id, node.labels, node.properties);
+            }
+            for relationship in decoded.relationships {
+                self.apply_create_relationship(
+                    relationship.id,
+                    relationship.source,
+                    relationship.target,
+                    relationship.rel_type,
+                    relationship.properties,
+                );
+            }
         }
         let loaded_search_projection_change_log_start_epoch =
             decoded.search_projection_change_log_start_epoch;
@@ -586,7 +693,38 @@ impl GraphStore {
                 ));
             }
         }
-        if canonical_records {
+        match loaded_search_projection_relationship_change_log_start_epoch {
+            Some(start_epoch) => {
+                crate::checkpoint::validate_search_projection_relationship_checkpoint_changes(
+                    start_epoch,
+                    self.commit_epoch,
+                    self.search_projection_relationship_changes
+                        .iter()
+                        .map(Arc::as_ref),
+                )?;
+            }
+            None if !self.search_projection_relationship_changes.is_empty() => {
+                return Err(HawDBError::Storage(
+                    "checkpoint search projection relationship changes are missing their start epoch"
+                        .to_string(),
+                ));
+            }
+            None => {}
+        }
+        if !self.capture_relationship_search_changes {
+            // Keep disabled stores free of retained entries and start_epoch so
+            // subsequent checkpoints stay byte-identical to v1.
+            self.search_projection_relationship_changes = Default::default();
+            self.search_projection_relationship_change_log_retained_bytes = 0;
+            self.search_projection_relationship_change_log_start_epoch = 0;
+        } else if loaded_search_projection_relationship_change_log_start_epoch.is_none()
+            && self.commit_epoch > 0
+        {
+            // Reopening a v1 checkpoint with relationship capture enabled must
+            // fence off pre-checkpoint uncaptured commits before WAL replay.
+            self.search_projection_relationship_change_log_start_epoch = self.commit_epoch;
+        }
+        if canonical_records && !self.relational_only_recovery {
             let reader = self
                 .durable
                 .as_ref()
@@ -930,7 +1068,7 @@ impl GraphStore {
                     })?;
                     let repair =
                         super::doctor::automatic_wal_tail_repair_locked(repair_directory, config)?;
-                    durable.wal_bytes = repair.retained_wal_len;
+                    durable.set_synced_wal_bytes(repair.retained_wal_len);
                     durable.wal_tail_repair = Some(repair.clone());
                     tail_repair = Some(repair);
                     torn_tail_reason = Some(reason);
@@ -1125,13 +1263,15 @@ impl GraphStore {
             operation => std::slice::from_ref(operation),
         };
         let changes_graph = operation.changes_graph();
+        let changes_graph_data = operation.changes_graph_data();
+        let changes_property_projection = operation.changes_property_projection();
         let changes_adjacency = operation.changes_adjacency();
         if let Some(work) = work {
             work.checkpoint().map_err(HawDBError::from_storage_error)?;
         }
         if let Some(work) = work {
             self.ensure_checkpoint_out_of_core_delta_replay_admission(operations, work)?;
-        } else {
+        } else if !self.relational_only_recovery {
             self.ensure_out_of_core_delta_replay_admission(operations)?;
         }
         if let Some(work) = work {
@@ -1155,6 +1295,8 @@ impl GraphStore {
                 &mut relational_records,
                 work,
             )?
+        } else if self.relational_only_recovery {
+            None
         } else {
             self.relational_primary_key_changes_from_wal_ops(operations)?
         };
@@ -1206,6 +1348,8 @@ impl GraphStore {
                 ));
             }
             work.checkpoint().map_err(HawDBError::from_storage_error)?;
+        } else if self.relational_only_recovery {
+            self.apply_non_graph_wal_op(catalog, operation)?;
         } else {
             self.record_search_projection_changes_for_ops(
                 catalog,
@@ -1226,11 +1370,30 @@ impl GraphStore {
         if changes_graph {
             self.graph_change_commit_epoch = epoch;
         }
+        if changes_graph_data {
+            self.graph_data_change_commit_epoch = epoch;
+        }
+        if changes_property_projection {
+            self.property_projection_change_commit_epoch = epoch;
+        }
         if changes_adjacency {
             self.adjacency_change_commit_epoch = epoch;
         }
         self.advance_relational_row_recovery_epoch(epoch);
         Ok(())
+    }
+
+    fn apply_non_graph_wal_op(&mut self, catalog: &mut Catalog, op: WalOp) -> Result<()> {
+        match op {
+            WalOp::Batch(operations) => {
+                for operation in operations {
+                    self.apply_non_graph_wal_op(catalog, operation)?;
+                }
+                Ok(())
+            }
+            operation if operation.changes_graph() => Ok(()),
+            operation => self.apply_wal_op(catalog, operation),
+        }
     }
 
     fn prepare_replayed_checkpoint_record_copies(
@@ -1496,5 +1659,176 @@ fn reject_wal_source_corruption<T>(
             record_start,
             reason,
         )
+    }
+}
+
+#[cfg(test)]
+mod batch_id_tracker_tests {
+    use super::*;
+
+    fn id_of(row: &u64) -> u64 {
+        *row
+    }
+
+    #[test]
+    fn batch_id_tracker_handles_monotonic_adjacent_and_out_of_order_duplicates() {
+        // 1. Strictly ascending, no duplicates (stays Monotonic).
+        let asc = [1u64, 3, 7, 10];
+        let mut tracker = BatchIdTracker::new();
+        for (idx, &id) in asc.iter().enumerate() {
+            assert!(tracker.insert_with_backfill(id, &asc[..idx], id_of));
+        }
+        assert!(matches!(tracker, BatchIdTracker::Monotonic { .. }));
+        for &id in &asc {
+            assert!(tracker.contains(id, &asc, id_of));
+        }
+        for missing in [0u64, 2, 5, 11] {
+            assert!(!tracker.contains(missing, &asc, id_of));
+        }
+
+        // 2. Ascending with adjacent duplicate (stays Monotonic, catches duplicate).
+        let adj_dup = [1u64, 3, 3, 7];
+        let mut tracker = BatchIdTracker::new();
+        assert!(tracker.insert_with_backfill(adj_dup[0], &adj_dup[..0], id_of));
+        assert!(tracker.insert_with_backfill(adj_dup[1], &adj_dup[..1], id_of));
+        assert!(!tracker.insert_with_backfill(adj_dup[2], &adj_dup[..2], id_of));
+        assert!(matches!(tracker, BatchIdTracker::Monotonic { .. }));
+
+        // 3. Out-of-order duplicate against an earlier item (backfills before checking).
+        for ooo_dup in [[10u64, 20, 30, 10], [10u64, 20, 30, 20]] {
+            let mut tracker = BatchIdTracker::new();
+            assert!(tracker.insert_with_backfill(ooo_dup[0], &ooo_dup[..0], id_of));
+            assert!(tracker.insert_with_backfill(ooo_dup[1], &ooo_dup[..1], id_of));
+            assert!(tracker.insert_with_backfill(ooo_dup[2], &ooo_dup[..2], id_of));
+            assert!(!tracker.insert_with_backfill(ooo_dup[3], &ooo_dup[..3], id_of));
+            assert!(matches!(tracker, BatchIdTracker::Set(_)));
+        }
+
+        // 4. Out-of-order without duplicates (falls back to Set and catches later dup).
+        let ooo_ok = [10u64, 20, 5, 15, 25];
+        let mut tracker = BatchIdTracker::new();
+        for (idx, &id) in ooo_ok.iter().enumerate() {
+            assert!(tracker.insert_with_backfill(id, &ooo_ok[..idx], id_of));
+        }
+        assert!(matches!(tracker, BatchIdTracker::Set(_)));
+        for &id in &ooo_ok {
+            assert!(tracker.contains(id, &ooo_ok, id_of));
+        }
+        assert!(!tracker.contains(99, &ooo_ok, id_of));
+        assert!(!tracker.insert_with_backfill(5, &ooo_ok, id_of));
+        assert!(!tracker.insert_with_backfill(20, &ooo_ok, id_of));
+    }
+
+    #[test]
+    fn import_graph_rows_rejects_adjacent_and_out_of_order_duplicates_and_accepts_ooo_unique() {
+        let dir =
+            std::env::temp_dir().join(format!("hawdb-import-monotonic-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut catalog = Catalog::default();
+        let mut store = GraphStore::open(&dir, &mut catalog).unwrap();
+
+        let node = |id: u64| (NodeId(id), "Person".to_string(), BTreeMap::new());
+        let rel = |id: u64, src: u64, dst: u64| {
+            (
+                RelId(id),
+                NodeId(src),
+                NodeId(dst),
+                "KNOWS".to_string(),
+                BTreeMap::new(),
+            )
+        };
+
+        // Adjacent duplicate node rejected without mutating store.
+        let err = store
+            .import_graph_rows_batch(&mut catalog, vec![node(1), node(2), node(2)], vec![])
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("duplicate node id 2"), "{err}");
+
+        // Out-of-order earlier duplicate node rejected.
+        let err = store
+            .import_graph_rows_batch(&mut catalog, vec![node(1), node(5), node(1)], vec![])
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("duplicate node id 1"), "{err}");
+
+        // Out-of-order unique nodes + out-of-order unique rels succeed.
+        store
+            .import_graph_rows_batch(
+                &mut catalog,
+                vec![node(10), node(20), node(5)],
+                vec![rel(100, 10, 5), rel(50, 20, 10)],
+            )
+            .unwrap();
+
+        // Duplicate existing relationship rejected via lightweight relationship_exists.
+        let err = store
+            .import_graph_rows_batch(&mut catalog, vec![], vec![rel(50, 10, 20)])
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("duplicate relationship id 50"), "{err}");
+
+        // Out-of-order duplicate relationship inside same batch rejected.
+        let err = store
+            .import_graph_rows_batch(
+                &mut catalog,
+                vec![],
+                vec![rel(200, 10, 20), rel(201, 20, 10), rel(200, 5, 10)],
+            )
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("duplicate relationship id 200"), "{err}");
+
+        drop(store);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn import_graph_rows_after_out_of_core_checkpoint_accepts_new_rel_and_rejects_duplicate() {
+        let dir =
+            std::env::temp_dir().join(format!("hawdb-import-monotonic-ooc-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut catalog = Catalog::default();
+        let mut store = GraphStore::open_with_durability_and_replay_config(
+            &dir,
+            &mut catalog,
+            DurabilityPolicy::SyncOnEveryWrite,
+            WalReplayConfig {
+                residency_mode: StorageResidencyMode::OutOfCore,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+        let node = |id: u64| (NodeId(id), "Person".to_string(), BTreeMap::new());
+        let rel = |id: u64, src: u64, dst: u64| {
+            (
+                RelId(id),
+                NodeId(src),
+                NodeId(dst),
+                "KNOWS".to_string(),
+                BTreeMap::new(),
+            )
+        };
+        store
+            .import_graph_rows_batch(&mut catalog, vec![node(1), node(2)], vec![rel(10, 1, 2)])
+            .unwrap();
+        store.checkpoint(&catalog).unwrap();
+        assert!(store.canonical_base.is_some());
+
+        // New relationship id absent from canonical_base must succeed (not false-positive duplicate).
+        store
+            .import_graph_rows_batch(&mut catalog, vec![], vec![rel(20, 1, 2)])
+            .unwrap();
+
+        // Relationship id already persisted in canonical_base must still fail as duplicate.
+        let err = store
+            .import_graph_rows_batch(&mut catalog, vec![], vec![rel(10, 1, 2)])
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("duplicate relationship id 10"), "{err}");
+
+        drop(store);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

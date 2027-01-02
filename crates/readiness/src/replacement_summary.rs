@@ -26,7 +26,6 @@ use crate::graph_summary::nowledge_graph_route_readiness_summary_from_bundle;
 use crate::source_mutation::{
     REQUIRED_SOURCE_MUTATION_FAMILIES, SOURCE_MUTATION_DUAL_WRITE_READINESS_PROTOCOL,
 };
-use hawdb_core::GRAPH_RAG_SCHEMA_CONTEXT_PROTOCOL;
 use hawdb_evidence::inventory::{
     replacement_readiness_family_evidence_health_from_bundle,
     REQUIRED_NOWLEDGE_REPLACEMENT_QUERY_FAMILIES,
@@ -263,9 +262,6 @@ pub fn nowledge_replacement_summary_json_with_options(
         "failed_bounded_expansion_probe_count": workload_fixture_evidence.failed_bounded_expansion_probe_count,
         "search_metadata_probe_count": workload_fixture_evidence.search_metadata_probe_count,
         "failed_search_metadata_probe_count": workload_fixture_evidence.failed_search_metadata_probe_count,
-        "graph_rag_probe_count": workload_fixture_evidence.graph_rag_probe_count,
-        "failed_graph_rag_probe_count": workload_fixture_evidence.failed_graph_rag_probe_count,
-        "graph_rag_reports": workload_fixture_evidence.graph_rag_reports,
         "source_projection_probe_count": workload_fixture_evidence.source_projection_probe_count,
         "failed_source_projection_probe_count": workload_fixture_evidence.failed_source_projection_probe_count,
         "source_projection_reports": workload_fixture_evidence.source_projection_reports,
@@ -1000,9 +996,6 @@ struct WorkloadFixtureEvidenceSummary {
     failed_bounded_expansion_probe_count: Option<u64>,
     search_metadata_probe_count: Option<u64>,
     failed_search_metadata_probe_count: Option<u64>,
-    graph_rag_probe_count: Option<u64>,
-    failed_graph_rag_probe_count: Option<u64>,
-    graph_rag_reports: serde_json::Value,
     source_projection_probe_count: Option<u64>,
     failed_source_projection_probe_count: Option<u64>,
     source_projection_reports: serde_json::Value,
@@ -2411,16 +2404,6 @@ fn workload_fixture_evidence_summary(bundle: &serde_json::Value) -> WorkloadFixt
         json_get_u64_path_from_dynamic(bundle, path, "search_metadata_probe_count");
     let failed_search_metadata_probe_count =
         json_get_u64_path_from_dynamic(bundle, path, "failed_search_metadata_probe_count");
-    let graph_rag_probe_count =
-        json_get_u64_path_from_dynamic(bundle, path, "graph_rag_probe_count");
-    let failed_graph_rag_probe_count =
-        json_get_u64_path_from_dynamic(bundle, path, "failed_graph_rag_probe_count");
-    let graph_rag_reports = json_get_array_path_from_dynamic(bundle, path, "graph_rag_reports");
-    let graph_rag_ready = graph_rag_probe_count.is_some_and(|count| count > 0)
-        && failed_graph_rag_probe_count == Some(0)
-        && graph_rag_reports
-            .as_array()
-            .is_some_and(|reports| reports.iter().any(graph_rag_workload_report_ready));
     let source_projection_probe_count =
         json_get_u64_path_from_dynamic(bundle, path, "source_projection_probe_count");
     let failed_source_projection_probe_count =
@@ -2442,7 +2425,6 @@ fn workload_fixture_evidence_summary(bundle: &serde_json::Value) -> WorkloadFixt
         && failed_bounded_expansion_probe_count == Some(0)
         && search_metadata_probe_count.is_some_and(|count| count > 0)
         && failed_search_metadata_probe_count == Some(0)
-        && graph_rag_ready
         && source_projection_ready;
     WorkloadFixtureEvidenceSummary {
         protocol,
@@ -2455,9 +2437,6 @@ fn workload_fixture_evidence_summary(bundle: &serde_json::Value) -> WorkloadFixt
         failed_bounded_expansion_probe_count,
         search_metadata_probe_count,
         failed_search_metadata_probe_count,
-        graph_rag_probe_count,
-        failed_graph_rag_probe_count,
-        graph_rag_reports,
         source_projection_probe_count,
         failed_source_projection_probe_count,
         source_projection_reports,
@@ -2512,23 +2491,6 @@ fn source_mutation_dual_write_readiness_summary(
         duplicate_families,
         blocker_codes,
     }
-}
-
-fn graph_rag_workload_report_ready(report: &serde_json::Value) -> bool {
-    json_get_bool_path(report, &["ready"]) == Some(true)
-        && json_get_str_path(report, &["schema_protocol"])
-            == Some(GRAPH_RAG_SCHEMA_CONTEXT_PROTOCOL)
-        && json_get_u64_path(report, &["label_count"]).is_some_and(|count| count > 0)
-        && json_get_u64_path(report, &["relationship_type_count"]).is_some_and(|count| count > 0)
-        && json_get_u64_path(report, &["route_count"]).is_some_and(|count| count > 0)
-        && json_get_u64_path(report, &["parameter_requirement_count"])
-            .is_some_and(|count| count > 0)
-        && json_get_u64_path(report, &["row_count"]).is_some_and(|count| count > 0)
-        && json_get_bool_path(report, &["row_budget_exceeded"]) == Some(false)
-        && json_get_bool_path(report, &["payload_budget_exceeded"]) == Some(false)
-        && json_get_u64_path(report, &["blocking_operator_count"]) == Some(0)
-        && json_get_bool_path(report, &["streaming"]) == Some(false)
-        && json_get_str_path(report, &["error_class"]).is_none()
 }
 
 fn source_projection_workload_report_ready(report: &serde_json::Value) -> bool {
@@ -3085,9 +3047,6 @@ fn nowledge_replacement_next_actions(
                 "workload_fixture_evidence.failed_bounded_expansion_probe_count",
                 "workload_fixture_evidence.search_metadata_probe_count",
                 "workload_fixture_evidence.failed_search_metadata_probe_count",
-                "workload_fixture_evidence.graph_rag_probe_count",
-                "workload_fixture_evidence.failed_graph_rag_probe_count",
-                "workload_fixture_evidence.graph_rag_reports",
                 "workload_fixture_evidence.source_projection_probe_count",
                 "workload_fixture_evidence.failed_source_projection_probe_count",
                 "workload_fixture_evidence.source_projection_reports",

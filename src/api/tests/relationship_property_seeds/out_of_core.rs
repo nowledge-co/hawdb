@@ -28,8 +28,12 @@ fn out_of_core_config() -> DatabaseConfig {
 }
 
 /// Populates, checkpoints and reopens `name` out of core.
-fn reopened(name: &str, setup: impl FnOnce(&mut Database), config: DatabaseConfig) -> Database {
-    let path = unique_test_dir(name);
+fn reopened(
+    name: &str,
+    setup: impl FnOnce(&mut Database),
+    config: DatabaseConfig,
+) -> (Database, TestDir) {
+    let path = TestDir::new(name);
     {
         let mut db = Database::open(&path).unwrap();
         setup(&mut db);
@@ -37,7 +41,7 @@ fn reopened(name: &str, setup: impl FnOnce(&mut Database), config: DatabaseConfi
     }
     let db = Database::open_with_config(&path, config).unwrap();
     assert!(db.storage_residency_report().unwrap().out_of_core);
-    db
+    (db, path)
 }
 
 /// The node scan-pruning report of a seeded source, if the source seeded.
@@ -79,7 +83,7 @@ fn assert_seeded_matches_node_first(db: &mut Database, offsets: &[i64]) {
 /// projection and reported.
 #[test]
 fn canonical_base_seeds_from_the_persisted_projection() {
-    let mut db = reopened(
+    let (mut db, _dir) = reopened(
         "relationship_seeds_ooc_base",
         populate,
         out_of_core_config(),
@@ -157,7 +161,7 @@ fn written_offset_matches(offset: i64) -> usize {
 /// base, and the delta index covers rewritten canonical relationships.
 #[test]
 fn committed_delta_writes_merge_with_the_canonical_base() {
-    let mut db = reopened(
+    let (mut db, _dir) = reopened(
         "relationship_seeds_ooc_delta",
         populate,
         out_of_core_config(),
@@ -212,7 +216,7 @@ fn committed_delta_writes_merge_with_the_canonical_base() {
 /// transaction, and a snapshot pinned before them keeps its view.
 #[test]
 fn transaction_writes_and_pinned_snapshots_match_the_node_first_expand() {
-    let mut db = reopened(
+    let (mut db, _dir) = reopened(
         "relationship_seeds_ooc_transaction",
         populate,
         out_of_core_config(),
@@ -260,7 +264,7 @@ fn tight_memory_budgets_match_the_node_first_expand_out_of_core() {
         .into_iter()
         .enumerate()
     {
-        let mut db = reopened(
+        let (mut db, _dir) = reopened(
             &format!("relationship_seeds_ooc_budget_{index}"),
             populate,
             DatabaseConfig {
@@ -296,7 +300,7 @@ fn tight_memory_budgets_match_the_node_first_expand_out_of_core() {
 /// scan with equal results.
 #[test]
 fn incomplete_and_missing_projections_fall_back_to_the_label_scan() {
-    let mut incomplete = reopened(
+    let (mut incomplete, _incomplete_dir) = reopened(
         "relationship_seeds_ooc_incomplete",
         |db| {
             populate(db);
@@ -309,7 +313,7 @@ fn incomplete_and_missing_projections_fall_back_to_the_label_scan() {
         },
         out_of_core_config(),
     );
-    let mut missing = reopened(
+    let (mut missing, _missing_dir) = reopened(
         "relationship_seeds_ooc_missing",
         populate,
         out_of_core_config(),
@@ -349,7 +353,7 @@ fn incomplete_and_missing_projections_fall_back_to_the_label_scan() {
 /// seeding, before and after later delta writes.
 #[test]
 fn auto_residency_crossing_the_threshold_in_process_keeps_seeding() {
-    let path = unique_test_dir("relationship_seeds_ooc_auto");
+    let path = TestDir::new("relationship_seeds_ooc_auto");
     let mut db = Database::open_with_config(
         &path,
         DatabaseConfig {

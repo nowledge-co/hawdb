@@ -41,7 +41,7 @@ pub struct SearchOutOfCoreGenerationUpdate {
 }
 
 impl SearchOutOfCoreGenerationUpdate {
-    pub(super) fn prepare(
+    pub(in crate::out_of_core) fn prepare(
         reader: &SearchOutOfCoreReader,
         delta: SearchProjectionDelta,
         options: SearchOutOfCoreGenerationBuildOptions,
@@ -72,20 +72,44 @@ impl SearchOutOfCoreGenerationUpdate {
             });
         }
         if operation_count > options.max_delta_operations.get() {
-            return Err(HawDBError::Storage(format!(
-                "incremental projection update operation count {operation_count} exceeded the generation admission {}",
-                options.max_delta_operations
-            )));
+            return Err(crate::build_control::ConfiguredBudgetRefusal {
+                resource: hawdb_core::ResourceBudgetKind::WorkUnits,
+                scope: hawdb_core::ResourceBudgetScope::Operator,
+                owner: "incremental projection update",
+                requested: operation_count as u64,
+                used: 0,
+                budget: options.max_delta_operations.get() as u64,
+                budget_option: hawdb_core::ResourceBudgetOption::SearchOutOfCoreGenerationBuildOptionsMaxDeltaOperations,
+                message: format!(
+                    "incremental projection update operation count {operation_count} exceeded the generation admission {}",
+                    options.max_delta_operations
+                ),
+            }
+            .into_error());
         }
         let delta_working_bytes = delta_working_bytes(&delta, &task)?;
         if delta_working_bytes > options.max_delta_working_bytes.get() {
-            return Err(HawDBError::Storage(format!(
-                "incremental projection update requires {delta_working_bytes} bytes, exceeding the generation admission {}",
-                options.max_delta_working_bytes
-            )));
+            return Err(crate::build_control::ConfiguredBudgetRefusal {
+                resource: hawdb_core::ResourceBudgetKind::MemoryBytes,
+                scope: hawdb_core::ResourceBudgetScope::Operator,
+                owner: "incremental projection update",
+                requested: delta_working_bytes,
+                used: 0,
+                budget: options.max_delta_working_bytes.get(),
+                budget_option: hawdb_core::ResourceBudgetOption::SearchOutOfCoreGenerationBuildOptionsMaxDeltaWorkingBytes,
+                message: format!(
+                    "incremental projection update requires {delta_working_bytes} bytes, exceeding the generation admission {}",
+                    options.max_delta_working_bytes
+                ),
+            }
+            .into_error());
         }
 
         let source_graph_commit_epoch_before = reader.source_graph_commit_epoch();
+        crate::validate_delta_source_epoch(
+            source_graph_commit_epoch_before,
+            delta.source_graph_commit_epoch,
+        )?;
         let source_graph_commit_epoch_after = delta
             .source_graph_commit_epoch
             .or(source_graph_commit_epoch_before);
@@ -126,24 +150,29 @@ impl SearchOutOfCoreGenerationUpdate {
         // Only globally ordered new IDs use the append fast path. An arbitrary
         // new ID (including a UUID between existing IDs) publishes independent
         // content through the same target-bound mutation boundary as an edit.
-        let targets_existing_document = input
-            .upserts
-            .iter()
-            .map(|document| document.id.as_str())
-            .chain(input.deletes.iter().map(String::as_str))
-            .try_fold(false, |found, id| {
-                reader
-                    .resolve_mutation_segment(id)
-                    .map(|segment| found || segment.is_some())
-            })?;
-        let can_append = reader.visibility.is_empty()
-            && !targets_existing_document
+        // Skip target segment probes when append is already ruled out (non-empty
+        // visibility, deletes present, or empty upserts), avoiding a duplicate
+        // `segment_for_document` scan before `mutation::Prepared::prepare`.
+        let can_append = if reader.visibility.is_empty()
+            && input.deletes.is_empty()
             && reader.can_append_after(
                 input.upserts.front().map_or("", |upsert| &upsert.id),
                 &memory,
                 &task,
-            )?
-            && !input.upserts.is_empty();
+            )? {
+            let targets_existing_document = input
+                .upserts
+                .iter()
+                .map(|document| document.id.as_str())
+                .try_fold(false, |found, id| {
+                    reader
+                        .resolve_mutation_segment(id)
+                        .map(|segment| found || segment.is_some())
+                })?;
+            !targets_existing_document
+        } else {
+            false
+        };
         if !can_append || !input.deletes.is_empty() {
             writer
                 .stage
@@ -306,31 +335,73 @@ impl SearchOutOfCorePreparedUpdate {
     }
 }
 
-fn validate_delta_ids(
+pub(in crate::out_of_core) fn validate_delta_ids(
     upserts: &[SearchDocument],
     deletes: &[String],
     task: &RuntimeTaskContext,
 ) -> Result<()> {
+    validate_sorted_delta_ids(
+        upserts.len(),
+        |index| upserts[index].id.as_str(),
+        deletes.len(),
+        |index| deletes[index].as_str(),
+        task,
+    )
+}
+
+pub(in crate::out_of_core) fn validate_delta_id_slices(
+    upserts: &[&str],
+    deletes: &[&str],
+    task: &RuntimeTaskContext,
+) -> Result<()> {
+    validate_sorted_delta_ids(
+        upserts.len(),
+        |index| upserts[index],
+        deletes.len(),
+        |index| deletes[index],
+        task,
+    )
+}
+
+fn validate_sorted_delta_ids<'a, U, D>(
+    upsert_len: usize,
+    upsert_id: U,
+    delete_len: usize,
+    delete_id: D,
+    task: &RuntimeTaskContext,
+) -> Result<()>
+where
+    U: Fn(usize) -> &'a str,
+    D: Fn(usize) -> &'a str,
+{
     checkpoint(task)?;
-    for id in upserts.iter().map(|document| &document.id).chain(deletes) {
+    for index in 0..upsert_len {
         checkpoint(task)?;
-        if id.is_empty() {
+        if upsert_id(index).is_empty() {
             return Err(HawDBError::Storage(
                 "search generation delta document ids must not be empty".into(),
             ));
         }
     }
-    for pair in upserts.windows(2) {
+    for index in 0..delete_len {
         checkpoint(task)?;
-        if pair[0].id == pair[1].id {
+        if delete_id(index).is_empty() {
+            return Err(HawDBError::Storage(
+                "search generation delta document ids must not be empty".into(),
+            ));
+        }
+    }
+    for index in 1..upsert_len {
+        checkpoint(task)?;
+        if upsert_id(index - 1) == upsert_id(index) {
             return Err(HawDBError::Storage(
                 "search generation delta contains duplicate upsert ids".into(),
             ));
         }
     }
-    for pair in deletes.windows(2) {
+    for index in 1..delete_len {
         checkpoint(task)?;
-        if pair[0] == pair[1] {
+        if delete_id(index - 1) == delete_id(index) {
             return Err(HawDBError::Storage(
                 "search generation delta contains duplicate delete ids".into(),
             ));
@@ -338,15 +409,16 @@ fn validate_delta_ids(
     }
     let mut upsert_index = 0usize;
     let mut delete_index = 0usize;
-    while upsert_index < upserts.len() && delete_index < deletes.len() {
+    while upsert_index < upsert_len && delete_index < delete_len {
         checkpoint(task)?;
-        match upserts[upsert_index].id.cmp(&deletes[delete_index]) {
+        let left = upsert_id(upsert_index);
+        let right = delete_id(delete_index);
+        match left.cmp(right) {
             std::cmp::Ordering::Less => upsert_index = upsert_index.saturating_add(1),
             std::cmp::Ordering::Greater => delete_index = delete_index.saturating_add(1),
             std::cmp::Ordering::Equal => {
                 return Err(HawDBError::Storage(format!(
-                    "search generation delta contains both upsert and delete for {}",
-                    deletes[delete_index]
+                    "search generation delta contains both upsert and delete for {right}"
                 )));
             }
         }

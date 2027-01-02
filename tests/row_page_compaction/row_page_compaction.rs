@@ -491,9 +491,9 @@ fn row_page_compaction_admits_before_building_and_shares_shadow_capacity() {
         } else {
             let report = result.unwrap();
             assert_eq!(report.allocated_pages, report.root_pages);
-            // One planning admission, then the explicit maintenance owner
-            // (#2070); the shadow draws on the owner and admits nothing.
-            assert_eq!(snapshot.admissions, 2);
+            // One planning admission, the explicit maintenance owner (#2070,
+            // #2099), and the columnar shadow's own post-publication admission.
+            assert_eq!(snapshot.admissions, 3);
             assert_eq!(snapshot.admission_rejections, 0);
             assert_eq!(
                 engine

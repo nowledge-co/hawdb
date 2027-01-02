@@ -16,10 +16,11 @@
 
 mod graph_slots;
 pub use graph_slots::GraphSlots;
+pub(crate) use graph_slots::{GraphSlotPairPool, SharedGraphRecord};
 
 use hawdb_core::{LabelId, Value};
 use hawdb_plan_cypher::SortDirection;
-use hawdb_storage::{NodeRecord, RelRecord};
+use hawdb_storage_contracts::{NodeRecord, RelRecord};
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -44,6 +45,53 @@ impl Binding {
     }
 }
 
+/// Resident keys occupy at most the historical vector header. Only the
+/// in-memory representation changes. Admission and spill still account for
+/// the entire tuple even when there is no heap allocation.
+#[derive(Debug)]
+pub(crate) enum ResidentKeys {
+    #[cfg(target_pointer_width = "64")]
+    Integer(i64, SortDirection),
+    #[cfg(target_pointer_width = "64")]
+    Float(f64, SortDirection),
+    // The prefix is populated only for the duration of a string-led run.
+    Owned(Box<[(Value, SortDirection)]>, u32),
+}
+
+const _: () = assert!(
+    std::mem::size_of::<ResidentKeys>() <= std::mem::size_of::<Vec<(Value, SortDirection)>>()
+);
+
+impl From<Vec<(Value, SortDirection)>> for ResidentKeys {
+    fn from(keys: Vec<(Value, SortDirection)>) -> Self {
+        Self::Owned(keys.into_boxed_slice(), 0)
+    }
+}
+
+impl ResidentKeys {
+    #[cfg(any(test, target_pointer_width = "64"))]
+    pub(crate) fn with_slice<R>(&self, f: impl FnOnce(&[(Value, SortDirection)]) -> R) -> R {
+        match self {
+            #[cfg(target_pointer_width = "64")]
+            Self::Integer(n, direction) => f(&[(Value::Int(*n), *direction)]),
+            #[cfg(target_pointer_width = "64")]
+            Self::Float(n, direction) => f(&[(Value::Float(*n), *direction)]),
+            Self::Owned(keys, _) => f(keys),
+        }
+    }
+
+    pub(crate) fn memory_bytes(&self) -> usize {
+        match self {
+            #[cfg(target_pointer_width = "64")]
+            Self::Integer(..) | Self::Float(..) => {
+                std::mem::size_of::<Vec<(Value, SortDirection)>>()
+                    + std::mem::size_of::<(Value, SortDirection)>()
+            }
+            Self::Owned(keys, _) => sort_key_bytes(keys, keys.len()),
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TopNBinding {
     pub sort_values: Vec<(Value, SortDirection)>,
@@ -59,11 +107,12 @@ impl TopNBinding {
 }
 
 pub(crate) fn sort_values_memory_bytes(values: &Vec<(Value, SortDirection)>) -> usize {
-    let layout = std::mem::size_of::<Vec<(Value, SortDirection)>>().saturating_add(
-        values
-            .capacity()
-            .saturating_mul(std::mem::size_of::<(Value, SortDirection)>()),
-    );
+    sort_key_bytes(values, values.capacity())
+}
+
+fn sort_key_bytes(values: &[(Value, SortDirection)], capacity: usize) -> usize {
+    let layout = std::mem::size_of::<Vec<(Value, SortDirection)>>()
+        .saturating_add(capacity.saturating_mul(std::mem::size_of::<(Value, SortDirection)>()));
     values.iter().fold(layout, |total, (value, _)| {
         total.saturating_add(value_memory_bytes(value).saturating_sub(std::mem::size_of::<Value>()))
     })
@@ -173,14 +222,8 @@ fn graph_binding_bytes(
     property_bytes: fn(&BTreeMap<String, Value>) -> usize,
 ) -> usize {
     graph_binding_parts_bytes(
-        binding
-            .nodes
-            .iter()
-            .map(|(name, node)| (name.as_str(), node)),
-        binding
-            .relationships
-            .iter()
-            .map(|(name, row)| (name.as_str(), row)),
+        binding.nodes.iter(),
+        binding.relationships.iter(),
         property_bytes,
     )
 }
@@ -265,17 +308,7 @@ pub(crate) fn binding_memory_bytes_with_values<'a>(
     binding: &'a Binding,
     values: impl Iterator<Item = (&'a str, &'a Value)>,
 ) -> usize {
-    binding_memory_bytes_with_parts(
-        values,
-        binding
-            .nodes
-            .iter()
-            .map(|(name, node)| (name.as_str(), node)),
-        binding
-            .relationships
-            .iter()
-            .map(|(name, row)| (name.as_str(), row)),
-    )
+    binding_memory_bytes_with_parts(values, binding.nodes.iter(), binding.relationships.iter())
 }
 
 pub(crate) fn binding_memory_bytes_with_parts<'a>(
@@ -311,20 +344,33 @@ pub(crate) fn binding_memory_bytes_with_parts<'a>(
         }))
 }
 
-pub(crate) fn graph_slot_memory_bytes(entries: usize) -> usize {
+pub(crate) const fn graph_slot_memory_bytes(entries: usize) -> usize {
     if entries == 0 {
         return 0;
     }
     // A Vec grown one slot at a time has capacity at most max(4, 2*len).
-    std::mem::size_of::<Vec<usize>>()
+    // Each `(Arc<str>, Arc<T>)` slot is 3 words; each entry holds two 2-word
+    // Arc headers plus up to 1 word of alignment rounding for `Arc<str>`.
+    // Also upper-bound nested `OneInline` `SlotStorage` variants across both
+    // `NodeRecord` and `RelRecord` on 64-bit and 32-bit targets (#2341).
+    let doubled = entries.saturating_mul(2);
+    let capacity = if doubled > 4 { doubled } else { 4 };
+    let vec_upper = std::mem::size_of::<Vec<usize>>()
         .saturating_add(2 * std::mem::size_of::<usize>())
-        .saturating_add(
-            entries
-                .saturating_mul(2)
-                .max(4)
-                .saturating_mul(2 * std::mem::size_of::<usize>()),
-        )
-        .saturating_add(entries.saturating_mul(10 * std::mem::size_of::<usize>()))
+        .saturating_add(capacity.saturating_mul(3 * std::mem::size_of::<usize>()))
+        .saturating_add(entries.saturating_mul(5 * std::mem::size_of::<usize>()));
+    let node_upper = graph_slots::slot_storage_retained_upper_bound::<NodeRecord>(entries);
+    let rel_upper = graph_slots::slot_storage_retained_upper_bound::<RelRecord>(entries);
+    let slot_upper = if node_upper > rel_upper {
+        node_upper
+    } else {
+        rel_upper
+    };
+    if slot_upper > vec_upper {
+        slot_upper
+    } else {
+        vec_upper
+    }
 }
 
 pub fn node_memory_bytes(node: &NodeRecord) -> usize {
@@ -515,7 +561,7 @@ pub fn value_ref_payload_bytes(value: hawdb_core::ValueRef<'_>) -> usize {
 mod tests {
     use super::*;
     use hawdb_core::RelTypeId;
-    use hawdb_storage::{NodeId, RelId};
+    use hawdb_storage_contracts::{NodeId, RelId};
     use std::collections::BTreeSet;
 
     #[test]

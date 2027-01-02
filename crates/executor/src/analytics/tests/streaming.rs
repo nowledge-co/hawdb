@@ -95,7 +95,7 @@ fn dense_fixture() -> Fixture {
 }
 
 fn predicate_fixture(prefilter: bool) -> Fixture {
-    use hawdb_storage::projection::ProjectedRelationshipPredicate as Filter;
+    use hawdb_storage_contracts::projection::ProjectedRelationshipPredicate as Filter;
     let mut fixture = dense_fixture();
     for node in &mut fixture.nodes {
         node.properties
@@ -482,7 +482,13 @@ fn streaming_visibility_admits_filtered_node_before_copy() {
         .properties
         .insert("visible".into(), Value::Bool(false));
     let mut options = RunOptions {
-        predicate: Some(visibility()),
+        predicate: Some(Predicate::And(vec![
+            visibility(),
+            Predicate::PropertyIsNotNull {
+                variable: "n".into(),
+                property: "body".into(),
+            },
+        ])),
         ..RunOptions::default()
     };
     options.memory.blocking_operator_bytes = nz(4096);
@@ -509,7 +515,7 @@ fn streaming_adjacency_admits_rejected_record_before_copy() {
         .relationship_predicates
         .insert(
             "LINK".into(),
-            hawdb_storage::projection::ProjectedRelationshipPredicate::Eq {
+            hawdb_storage_contracts::projection::ProjectedRelationshipPredicate::Eq {
                 property: "active".into(),
                 value: Value::Bool(true),
             },

@@ -1,0 +1,14 @@
+package(default_visibility = ["//visibility:public"])
+
+platform(
+    name = "aarch64-apple-ios",
+    constraint_values = ["@platforms//cpu:aarch64", "@platforms//os:ios", "@apple_support//constraints:device"],
+)
+platform(
+    name = "aarch64-apple-ios-sim",
+    constraint_values = ["@platforms//cpu:aarch64", "@platforms//os:ios", "@apple_support//constraints:simulator"],
+)
+platform(
+    name = "x86_64-apple-ios",
+    constraint_values = ["@platforms//cpu:x86_64", "@platforms//os:ios", "@apple_support//constraints:simulator"],
+)

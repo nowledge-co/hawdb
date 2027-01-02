@@ -249,7 +249,7 @@ impl GenerationPreparation {
         }
         if self.manifest_publication.is_none() {
             let unit = work.start_unit()?;
-            let manifest = CheckpointBlockManifest::from_prepared_inline_table(
+            let manifest = checkpoint_block_manifest::from_prepared_inline_table(
                 self.generation,
                 self.source_commit_epoch,
                 table,

@@ -33,9 +33,14 @@ DROP SEARCH INDEX events_text;
 
 ## Statements
 
-- `CREATE SEARCH INDEX [IF NOT EXISTS] name ON table (column) [WITH (analyzer = '...')]`.
-  The column must be `TEXT`. `analyzer` is optional and defaults to
-  `cjk_ngram`, the only analyzer in this release. Creation backfills existing
+- `CREATE SEARCH INDEX [IF NOT EXISTS] name ON table (column) [INCLUDE (filter_col1, ...)] [WITH (analyzer = '...')]`.
+  The indexed column must be `TEXT`. Up to 8 optional `INCLUDE` filter columns
+  (`BOOLEAN`, `BIGINT`, `DECIMAL`, `TEXT`, `BYTEA`, `UUID`, `TIMESTAMP`,
+  `TIMESTAMPTZ`) may be named for exact in-index pre-filtering on `=`, `IN`,
+  and `IS NULL` predicates. `analyzer` is optional and defaults to
+  `cjk_ngram`; `unicode_fold` and the per-language Snowball analyzers
+  (`english`, `german`, `french`, `spanish`, `italian`, `portuguese`, `dutch`,
+  `swedish`) are also supported as opt-in analyzers. Creation backfills existing
   rows in the same transaction. The index name shares the relation namespace,
   as PostgreSQL index names do. `IF NOT EXISTS` accepts an existing search
   index of that name without comparing its definition.
@@ -131,21 +136,29 @@ floor, so read-ahead does not undo the skipping. Reads are windows (4 to 64
 consecutive competitive blocks; 128 lengths rows) because every range read has a fixed cost that
 dominates small reads on a snapshot with a large uncheckpointed overlay.
 
-**Filters: bounded iterative over-fetch.** A `WHERE` clause cannot be decided
-from the index (the index holds no source columns), so it is applied to
-hydrated candidates in rank order. The first round ranks `4k` documents
-(`k` without a `WHERE`); when
-candidates fail `WHERE` and more are needed, the next round ranks a prefix
-four times as long (rank order is total, so each round extends the previous
-one exactly; the scan checks it) and hydration continues where it stopped.
-A prefix that would reach the queried terms' total postings ranks the whole
-match set instead. Rounds stop as soon as enough rows are accepted, or the
-match set is exhausted. The total ranking work is at most about 4/3 of the
-last round's, and nothing ranks more than the hydration needs, rounded up
-by the growth factor. A filter that
-rejects every candidate still hydrates every match; pushing filters into the
-index would need filter columns stored in it, which this release does not
-do.
+**Filters: in-index pre-filtering and bounded iterative over-fetch.** When the
+index declares `INCLUDE (col1, ...)` filter columns, top-level `WHERE`
+conjuncts of the form `col = literal/$param`, `col IN (literals/$params)`, and
+`col IS NULL` on those columns are pushed directly into `Bm25IndexScan`:
+
+- Filter dictionaries are checked first: an empty value (or unsatisfiable
+  `col = NULL` / `col IN (NULL)`) short-circuits before reading any term
+  posting blocks or hydrating any source rows.
+- Matching filter posting lists advance via monotonic leapfrog inside
+  Block-Max WAND (`Bm25Documents::next_allowed_ordinal`), skipping non-matching
+  pivots before block decoding and scoring while preserving exact BM25 top-k
+  scores.
+- When every `WHERE` conjunct is pushed into the index, no post-filter
+  `SelectionExec` or 4x over-fetch is needed (1 round with `k = needed`).
+
+Any remaining (non-pushed) `WHERE` predicates are applied to hydrated
+candidates in rank order using bounded iterative over-fetch: the first round
+ranks `4k` documents (`k` without a residual `WHERE`); when candidates fail
+`WHERE` and more are needed, the next round ranks a prefix four times as long
+(rank order is total, so each round extends the previous one exactly; the scan
+checks it) and hydration continues where it stopped. A prefix that would reach
+the upper bound on matching candidates ranks the whole match set instead.
+Rounds stop as soon as enough rows are accepted, or the match set is exhausted.
 
 **Observability.** `EXPLAIN ANALYZE` reports, on the `Bm25IndexScan` row:
 `rounds`, `final_k`, `ranked_rows`, `matched_terms` (terms present / query
@@ -193,6 +206,83 @@ its final output is small.
 - Words longer than 128 bytes (hashes, encoded blobs) are not indexed.
 - The analyzer is part of the persistent definition. Its output never
   changes; a different analysis would be a new analyzer name.
+
+## Analyzer `unicode_fold`
+
+`unicode_fold` (tag `2`, opt-in via `WITH (analyzer = 'unicode_fold')`) keeps
+the same CJK unigram/bigram indexing, 128-byte cap, full-width ASCII folding,
+and streaming admission/checkpoint behavior as `cjk_ngram`, and adds
+deterministic Unicode normalization and diacritic/ligature folding via
+`hawdb_core::text_analysis`:
+
+- Combining diacritical and Arabic/Hebrew vocalization marks continue
+  non-ideographic words instead of splitting them (so NFD input such as
+  `verla\u{0308}ngern` stays one word and matches `verlängern` and
+  `verlangern`). Orphan marks do not start words or bridge ideographic runs.
+- Each word emits one folded token (no index or document-length inflation):
+  Latin and Greek diacritics strip combining marks (`ä` -> `a`, `é` -> `e`,
+  `ñ` -> `n`, `ά` -> `α`, final `ς` -> `σ`), common non-decomposing Latin
+  letters and typographic ligatures fold (`ß`/`ẞ` -> `ss`, `ø` -> `o`,
+  `ł` -> `l`, `đ`/`ð` -> `d`, `æ` -> `ae`, `œ` -> `oe`, `þ` -> `th`,
+  `ı` -> `i`, `ħ` -> `h`, `ŧ` -> `t`, `ŋ` -> `n`, `ĳ` -> `ij`,
+  `ﬁ`/`ﬂ`/`ﬀ`/`ﬃ`/`ﬄ`/`ﬅ`/`ﬆ`), Cyrillic `ё` folds to `е` (other
+  precomposed Cyrillic and Arabic forms are not decomposed, so NFC/NFD parity
+  applies to Latin and Greek only), and Arabic/Hebrew vowel marks are stripped.
+- Han, Hiragana (including `が`/`ぱ`), Katakana, and Hangul runs are never
+  decomposed or altered.
+- `cjk_ngram` remains the default when `WITH (analyzer = ...)` is omitted and
+  its output is frozen.
+
+## Language stemming analyzers
+
+Opt-in per-language Snowball analyzers add deterministic morphological stemming
+via `hawdb_core::text_analysis` while keeping Han/Kana/Hangul unigrams and
+bigrams, full-width ASCII folding, 128-byte post-stem cap (256-byte raw NFD
+accumulation cap), and pre-allocation admission/checkpoints:
+
+| Analyzer | Tag | Algorithm |
+| --- | --- | --- |
+| `english` | `3` | Snowball English (Porter2) |
+| `german` | `4` | Snowball German (includes `ß -> ss` and `ae`/`oe`/`ue` umlaut equivalence outside `qu`) |
+| `french` | `5` | Snowball French |
+| `spanish` | `6` | Snowball Spanish |
+| `italian` | `7` | Snowball Italian |
+| `portuguese` | `8` | Snowball Portuguese |
+| `dutch` | `9` | Snowball Dutch (Porter) |
+| `swedish` | `10` | Snowball Swedish |
+| `german_compound` | `11` | Snowball German + deterministic compound splitting |
+| `dutch_compound` | `12` | Snowball Dutch + deterministic compound splitting |
+| `swedish_compound` | `13` | Snowball Swedish + deterministic compound splitting |
+| `chinese` | `14` | Dictionary-free Mandarin/Cantonese (CJK compat canonicalization + 1-to-1 Trad→Simp BMP table + CJK unigrams/bigrams + Unicode folding for Latin/pinyin) |
+| `japanese` | `15` | Dictionary-free Japanese (half-width Katakana→full-width + NFD Kana dakuten/handakuten composition + script-run splitting + trailing `ー` stem on Katakana length >= 4) |
+| `korean` | `16` | Dictionary-free Korean (Hangul Jamo NFC composition + batchim-aware nominal particle stripping + Hangul unigrams/bigrams + separate Hanja runs) |
+| `malayalam` | `17` | Dictionary-free Malayalam (vowel-sign/virama/joiner-preserving tokenization + split-vowel/legacy chillu canonicalization + suffix stripping with `-ം` sandhi restoration) |
+| `tamil` | `18` | Dictionary-free Tamil (vowel-sign/pulli/joiner-preserving tokenization + split-vowel/`ஶ்ரீ` canonicalization + Snowball-inspired suffix stripping with sandhi restoration) |
+| `hindi` | `19` | Dictionary-free Hindi/Devanagari (vowel-sign/halant/nukta/joiner-preserving tokenization + nukta/chandrabindu/candra-vowel canonicalization + Lucene-style suffix stripping) |
+
+- Recognized combining marks stay attached to their active non-ideographic word
+  so Latin/Greek NFD runs (e.g. `verla\u{0308}ngern`) NFC-recompose before
+  Snowball runs, and typographic ligatures expand before stemming. Remaining
+  diacritics and ligatures fold via `fold_lowercased_char_into` afterward.
+- Language-specific orthographic rules (such as German `ae`/`oe`/`ue`) stay
+  isolated to that language's analyzer.
+- Per-language stopword lists are intentionally omitted; BM25 IDF discounts
+  common terms.
+- `cjk_ngram` (`1`, default) and `unicode_fold` (`2`) remain frozen.
+- Expected dictionary-free CJK trade-offs: Japanese Katakana prolonged-sound
+  (`ー`) stemming for length >= 4 omits the trailing `"ー"` bigram (so `"バー"`
+  does not match `"サーバー"`), and the Chinese 1-to-1 Trad→Simp table has 128
+  standard many-to-one folds (for example, `髮`/`發` → `发`, `復`/`複` → `复`).
+
+Rust language projections use the same word boundaries, length limits and
+CJK query rules. For bare SQL token parity use
+`SearchAnalyzerLexicon::empty().with_analyzer_language(SearchLanguage::English)`.
+German queries also check a final e stripped by stemming when accent folding
+can leave the e in the indexed form (for example, `cafe` and `café`).
+This can broaden matches without adding postings.
+Rust lexicon overrides (aliases and stopwords) apply to the resulting terms.
+Field weights and scoring can still differ. See the
+[projection upgrade guide](SEARCH_PROJECTION_MANIFEST_VERSION.md) for v11 data.
 
 ## Catalog and maintenance
 
@@ -258,19 +348,52 @@ bytes plus an estimated map entry) before it is allocated, repeated tokens
 allocate nothing, and long analyses reach a cancellation checkpoint every 4,096
 tokens, so a large ideographic value is refused part-way through analysis
 instead of first expanding into millions of token strings. A transaction that
-exceeds the budget is rejected before WAL append with its source rows; load in
-smaller transactions, or create the index on a smaller corpus first, when a
-backfill is refused.
+exceeds the budget is rejected before WAL append with its source rows.
 
-The same residency requirement applies as for materialized views: index rows
-are resident relational rows, and `RelationalIndexMode::Authoritative` refuses a
-database containing a search index. Shadow, demand-paged and the default
-materialized index modes, and `OutOfCore` residency with materialized postings,
-are supported.
+**Chunked / resumable backfill for large existing tables.** When creating a
+search index on an existing table whose backfill would exceed the single-transaction
+budget, hosts can use `Database::create_search_index_chunked` (or drive individual
+chunks with `create_search_index_deferred` + `backfill_search_index_chunk` +
+`search_index_backfill_pending`). Deferred creation stores a durable backfill
+cursor row (`KIND_BACKFILL = 7`) inside the search index relation in O(1) and
+records a pending layout tag (`SEARCH_INDEX_PENDING_BACKFILL_LAYOUT_TAG = 5` (or `6` when `INCLUDE` filter
+columns are declared) on the index schema so older readers refuse an incomplete
+checkpoint even after the backfill WAL is retired. Each chunk streams source
+keys under bounded `chunk_rows` and `chunk_work_units` limits (refusing zero
+limits upfront and refusing an oversized first document without advancing the
+cursor); live writes behind the cursor are maintained synchronously while writes
+ahead of the cursor are deferred until the cursor reaches them. `text_search`
+refuses queries until the final chunk atomically removes the cursor row and
+flips the schema layout back to ordinary layout tag `3` (or `4` when `INCLUDE`
+filter columns are declared). Before opening the database with an older reader,
+finish the backfill and checkpoint to retire WAL records with tags 10 and 11.
+
+**Creating and resuming an index.** All three mutation APIs require a writable
+handle. A read-only handle can inspect `search_index_backfill_pending`.
+Sparse `Authoritative` + `OutOfCore` staging rejects schema changes, including
+deferred creation and chunk advancement. It can still maintain live writes
+while the cursor is pending. To build or resume, checkpoint the writable
+sparse handle and close it. Reopen in materialized mode, create the deferred
+index if absent, and call `backfill_search_index_chunk` until `completed`.
+Checkpoint and close before switching back to sparse mode.
+
+Completed indexes support queries across every relational index and residency mode:
+materialized, shadow, demand-paged, and `RelationalIndexMode::Authoritative`
+(both resident and `OutOfCore` canonical row-page storage). Under
+`Authoritative` + `OutOfCore`, live writes hydrate only the touched search
+index rows (`statistics`, `document`, `lengths`, `dictionary`, and owning
+sealed blocks/bounds) and record exact replay-access sets so WAL recovery
+re-derives identical postings without materializing the corpus. Ordinary
+materialized views still require resident relational rows.
 
 ## Physical layout
 
-Layout tag `2`. Every row of the hidden relation has the primary key
+Layout tag `3` (completed index without `INCLUDE` filter columns,
+backward-compatible with existing databases), layout tag `4` (completed index
+with `INCLUDE (...)` filter columns, appending the filter column name list to
+the schema encoding), layout tag `5` (during deferred backfill without
+`INCLUDE`), and layout tag `6` (during deferred backfill with `INCLUDE`). Every
+row of the hidden relation has the primary key
 `(kind BIGINT, name BYTEA, slot BIGINT)` and one `data BYTEA` payload of
 unsigned LEB128 varints (canonical spelling only; decoders refuse overlong,
 truncated or trailing bytes):
@@ -283,6 +406,10 @@ truncated or trailing bytes):
 | 3 term dictionary | term (UTF-8) | `i64::MAX` | document frequency, sealed block count, tail start, tail minimum length, tail postings |
 | 3 sealed block | term (UTF-8) | fence | posting count, first/last ordinal, maximum term frequency, postings, CRC32C |
 | 4 block bounds | term (UTF-8) | fence | last ordinal - fence, posting count, maximum frequency, minimum length, CRC32C |
+| 5 filter dictionary | encoded `(filter_col_idx, value)` | `i64::MAX` | document frequency, sealed block count, tail start, tail minimum length, tail postings |
+| 5 filter sealed block | encoded `(filter_col_idx, value)` | fence | posting count, first/last ordinal, maximum frequency (1), postings, CRC32C |
+| 6 filter block bounds | encoded `(filter_col_idx, value)` | fence | last ordinal - fence, posting count, maximum frequency (1), minimum length (1), CRC32C |
+| 7 backfill cursor | empty | 0 | durable last backfilled source primary key while backfill is pending |
 
 - **Ordinals.** A document entering the corpus gets the next dense integer
   ordinal, in source-key order within a commit; ordinals are never reused,
@@ -512,8 +639,12 @@ What the numbers say:
 
 The relational schema encoding tags the derived-relation definition: `0` none,
 `1` materialized view (unchanged layout), `2` search index (source table,
-column, analyzer tag, physical layout tag; `cjk_ngram` is analyzer `1`, the
-layout above is layout `3`). The engine-wide `PERSISTENT_FORMAT_VERSION`
+column, analyzer tag, physical layout tag; `cjk_ngram` is analyzer `1`,
+`unicode_fold` is analyzer `2`, `english`..`swedish` are analyzers `3`..`10`,
+`german_compound`..`swedish_compound` are analyzers `11`..`13`,
+`chinese`..`korean` are analyzers `14`..`16`, and
+`malayalam`..`hindi` are analyzers `17`..`19`,
+and the layout above is layout `3`). The engine-wide `PERSISTENT_FORMAT_VERSION`
 advances from `1` to `2` because layout `3` refuses search indexes created with
 layouts `1` or `2`. Databases without those older search indexes remain
 readable. Individual codec versions and their strict unsupported-format

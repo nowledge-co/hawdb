@@ -54,6 +54,7 @@ pub struct RaBitQCandidateScanOptions<'a> {
     pub max_working_bytes: usize,
     pub kernel: KernelPreference,
     pub task_context: Option<&'a RuntimeTaskContext>,
+    pub release_mapped_pages: bool,
 }
 
 impl RaBitQCandidateScanOptions<'_> {
@@ -63,6 +64,7 @@ impl RaBitQCandidateScanOptions<'_> {
             max_working_bytes: DEFAULT_RABITQ_SEARCH_MEMORY_BYTES,
             kernel: KernelPreference::Auto,
             task_context: None,
+            release_mapped_pages: false,
         }
     }
 }
@@ -513,7 +515,8 @@ impl RaBitQCandidateProjection {
         let mut scan_options = ProjectionSearchOptions::new()
             .with_max_parallelism(options.max_parallelism)
             .with_max_working_bytes(scan_working_bytes)
-            .with_kernel(options.kernel);
+            .with_kernel(options.kernel)
+            .with_release_mapped_pages(options.release_mapped_pages);
         if let Some(allowed) = &allowed_ordinals {
             scan_options = scan_options.with_allowed_ids(allowed);
         }
@@ -682,6 +685,7 @@ fn projection_error(error: ProjectionError) -> HawDBError {
 pub(crate) fn map_projection_error(error: ProjectionError, context: &str) -> HawDBError {
     match error {
         ProjectionError::Admission(error) => error,
+        ProjectionError::UnsupportedFormat(error) => HawDBError::UnsupportedStorageFormat(error),
         ProjectionError::Io(error) => HawDBError::from_storage_error(error),
         ProjectionError::Cancelled(reason) => {
             let _ = context;
@@ -837,5 +841,21 @@ mod tests {
             "hawdb_rabitq_candidate_projection_{name}_{}_{nanos}",
             std::process::id()
         ))
+    }
+
+    #[test]
+    fn map_projection_error_preserves_unsupported_format() {
+        let format_error = hawdb_core::StorageFormatError::UnsupportedVersion {
+            format: hawdb_core::VECTOR_QUANTIZATION_FORMAT,
+            found: 3,
+            supported: 2,
+        };
+        assert_eq!(
+            map_projection_error(
+                ProjectionError::UnsupportedFormat(format_error.clone()),
+                "ctx"
+            ),
+            HawDBError::UnsupportedStorageFormat(format_error)
+        );
     }
 }

@@ -16,7 +16,7 @@ struct LimitArrowStream(hawdb::ArrowArrayStream);
 impl Drop for LimitArrowStream {
     fn drop(&mut self) {
         if let Some(release) = self.0.release {
-            // This guard owns the sole raw stream release obligation.
+            // SAFETY: this guard owns the sole raw stream release obligation.
             unsafe { release(&mut self.0) };
         }
     }
@@ -27,7 +27,7 @@ struct LimitArrowArray(hawdb::ArrowArray);
 impl Drop for LimitArrowArray {
     fn drop(&mut self) {
         if let Some(release) = self.0.release {
-            // Each successful pull transfers this array's release obligation.
+            // SAFETY: each successful pull transfers this array's release obligation.
             unsafe { release(&mut self.0) };
         }
     }
@@ -38,17 +38,20 @@ fn consume_limit_arrow(cursor: hawdb::RetainedQueryCursor) -> Result<usize, (usi
     let mut rows = 0usize;
     loop {
         let mut array = LimitArrowArray(hawdb::ArrowArray::default());
-        // Descriptors remain owned by their guards through callbacks and reads.
+        // SAFETY: descriptors remain owned by their guards through callbacks and reads.
         let code = unsafe { stream.0.get_next.unwrap()(&mut stream.0, &mut array.0) };
         if code != 0 {
             assert!(array.0.release.is_none());
+            // SAFETY: `stream.0` is a live unreleased Arrow C stream owned by this function.
             let error = unsafe { stream.0.get_last_error.unwrap()(&mut stream.0) };
             assert!(!error.is_null());
+            // SAFETY: `get_last_error` returns a valid NUL-terminated C string tied to `stream.0`.
             let message = unsafe { std::ffi::CStr::from_ptr(error) }
                 .to_str()
                 .unwrap()
                 .to_owned();
             assert!(!message.is_empty());
+            // SAFETY: `stream.0` and `array.0` remain valid writable descriptors owned by this function.
             let repeated = unsafe { stream.0.get_next.unwrap()(&mut stream.0, &mut array.0) };
             assert_eq!(repeated, code, "terminal refusal must not turn into EOF");
             assert!(array.0.release.is_none());
@@ -59,10 +62,11 @@ fn consume_limit_arrow(cursor: hawdb::RetainedQueryCursor) -> Result<usize, (usi
         }
         assert_eq!(array.0.n_children, 1);
         let count = usize::try_from(array.0.length).unwrap();
-        // The fixture exports one non-null signed-int column in insertion order.
+        // SAFETY: the fixture exports one non-null signed-int column in insertion order.
         let child = unsafe { &**array.0.children };
         assert_eq!(child.null_count, 0);
         let offset = usize::try_from(child.offset).unwrap();
+        // SAFETY: `child.buffers[1]` holds at least `offset + count` valid `i64` values while `array` is live.
         let values = unsafe {
             std::slice::from_raw_parts((*child.buffers.add(1)).cast::<i64>(), offset + count)
         };
@@ -390,7 +394,7 @@ fn configured_sql_row_limits_refuse_work_instead_of_returning_partial_aggregates
                 if cause.resource == ResourceBudgetKind::WorkUnits
                     && cause.scope == ResourceBudgetScope::Query
                     && cause.owner == "relational SQL"
-                    && cause.budget_option == "max_intermediate_rows"
+                    && cause.budget_option == hawdb::ResourceBudgetOption::MaxIntermediateRows
                     && cause.budget == 2),
             "unexpected refusal: {error:?}"
         );
@@ -1478,7 +1482,7 @@ fn assert_host_row_ceiling(error: hawdb::HawDBError) {
             || matches!(&error, hawdb::HawDBError::Execution(message)
                 if message.contains("max_mutation_result_rows 2"))
             || matches!(&error, hawdb::HawDBError::ResourceBudgetExceeded(cause)
-                if cause.budget_option == "MutationLimits.max_result_rows" && cause.budget == 2),
+                if cause.budget_option == hawdb::ResourceBudgetOption::MutationLimitsMaxResultRows && cause.budget == 2),
         "unexpected host-ceiling refusal: {error}"
     );
 }
@@ -2013,4 +2017,99 @@ fn unlimited_rows_still_refuse_wide_json_payload_before_delivery() {
             .rows[0]["total"],
         Value::Int(1000)
     );
+}
+
+#[test]
+fn embedded_store_handle_streaming_collect_preserves_report_and_limits() {
+    let mut database = hawdb::Database::new();
+    database
+        .query(
+            "CREATE (:Memory {id: 'mem-1', space: 'alpha', title: 'first streamed payload'}), \
+             (:Memory {id: 'mem-2', space: 'alpha', title: 'second streamed payload'})",
+        )
+        .unwrap();
+    let graph = hawdb::EmbeddedGraph::from_database(database, hawdb::GraphMode::ShadowReadOnly);
+    let handle = hawdb::EmbeddedStoreHandle::new(hawdb::EmbeddedStore::new(graph, None)).unwrap();
+    let query =
+        "MATCH (m:Memory) WHERE m.space = $space RETURN m.id AS id, m.title AS title ORDER BY m.id";
+    let params = BTreeMap::from([("space".to_string(), Value::String("alpha".to_string()))]);
+
+    let collected = handle
+        .read_query_with_params_streaming_collect(
+            query,
+            &params,
+            &hawdb::EmbeddedReadOptions {
+                max_rows: Some(2),
+                max_estimated_payload_bytes: Some(4096),
+            },
+        )
+        .unwrap();
+    assert!(collected.report.streaming);
+    assert_eq!(collected.report.json()["streaming"].as_bool(), Some(true));
+    assert_eq!(collected.report.row_count, 2);
+    assert_eq!(collected.report.max_rows, Some(2));
+    assert_eq!(collected.report.max_estimated_payload_bytes, Some(4096));
+    assert_eq!(
+        collected.output.rows[0].get("id"),
+        Some(&Value::String("mem-1".to_string()))
+    );
+    assert_eq!(
+        collected.output.rows[1].get("id"),
+        Some(&Value::String("mem-2".to_string()))
+    );
+
+    let non_streaming = handle
+        .read_query_with_params(
+            query,
+            &params,
+            &hawdb::EmbeddedReadOptions {
+                max_rows: Some(2),
+                max_estimated_payload_bytes: Some(4096),
+            },
+        )
+        .unwrap();
+    assert!(!non_streaming.report.streaming);
+
+    let row_limit_error = handle
+        .read_query_with_params_streaming_collect(
+            query,
+            &params,
+            &hawdb::EmbeddedReadOptions {
+                max_rows: Some(1),
+                max_estimated_payload_bytes: Some(4096),
+            },
+        )
+        .unwrap_err();
+    assert!(
+        matches!(
+            &row_limit_error,
+            hawdb::HawDBError::ReadBudgetExceeded(cause)
+                if cause.resource == hawdb::ReadBudgetResource::Rows && cause.limit == 1
+        ),
+        "unexpected row-limit error: {row_limit_error:?}"
+    );
+
+    let payload_limit_error = handle
+        .read_query_with_params_streaming_collect(
+            query,
+            &params,
+            &hawdb::EmbeddedReadOptions {
+                max_rows: Some(2),
+                max_estimated_payload_bytes: Some(1),
+            },
+        )
+        .unwrap_err();
+    assert!(
+        matches!(
+            &payload_limit_error,
+            hawdb::HawDBError::ReadBudgetExceeded(cause)
+                if cause.resource == hawdb::ReadBudgetResource::PayloadBytes && cause.limit == 1
+        ),
+        "unexpected payload-limit error: {payload_limit_error:?}"
+    );
+
+    let snapshot = handle.runtime_governor_snapshot().unwrap();
+    assert_eq!(snapshot.admissions, snapshot.completions);
+    assert_eq!(snapshot.active_foreground_io_slots, 0);
+    assert_eq!(snapshot.admitted_memory_bytes, 0);
 }

@@ -22,7 +22,9 @@ pub mod distribution;
 pub mod node_index_updates;
 
 use crate::cow::NodeRecordRead;
-use crate::graph_index::{CompositePropertyIndex, NodePropertyIndex, RelationshipPropertyIndex};
+use crate::graph_index::{
+    CompositePropertyIndex, CompositePropertyKey, NodePropertyIndex, RelationshipPropertyIndex,
+};
 use crate::statistics_refresh::{
     adaptive_histogram_sample_limit, node_property_supports_optimizer_statistics,
     relationship_property_supports_optimizer_statistics, sample_histogram_values,
@@ -36,20 +38,58 @@ use hawdb_core::{
     LabelId, RelTypeId, Value,
 };
 use std::collections::{BTreeMap, BTreeSet};
+use std::ops::Bound;
+use std::sync::Arc;
+
+pub(crate) type ScalarIndexEntryKey = (LabelId, Arc<str>, Value);
+
+pub(crate) fn scalar_property_index_bounds(
+    label_id: LabelId,
+    property: &str,
+) -> (ScalarIndexEntryKey, ScalarIndexEntryKey) {
+    let mut upper_property = String::with_capacity(property.len() + 1);
+    upper_property.push_str(property);
+    upper_property.push('\0');
+    (
+        (label_id, Arc::from(property), Value::Null),
+        (label_id, Arc::from(upper_property), Value::Null),
+    )
+}
+
+pub(crate) type CompositeIndexEntryKey = (LabelId, CompositePropertyKey);
+
+pub(crate) fn composite_property_index_schema_bounds(
+    label_id: LabelId,
+    schema: Arc<[String]>,
+) -> (CompositeIndexEntryKey, CompositeIndexEntryKey) {
+    let mut successor = Vec::with_capacity(schema.len() + 1);
+    successor.extend(schema.iter().cloned());
+    successor.push(String::new());
+    (
+        (label_id, CompositePropertyKey::new(schema, Vec::new())),
+        (
+            label_id,
+            CompositePropertyKey::new(Arc::from(successor), Vec::new()),
+        ),
+    )
+}
 
 pub fn composite_property_index_key(
     node: &NodeRecord,
     properties: &[String],
-) -> Option<Vec<(String, Value)>> {
-    properties
+) -> Option<CompositePropertyKey> {
+    composite_property_index_key_with_schema(node, &Arc::<[String]>::from(properties))
+}
+
+pub(crate) fn composite_property_index_key_with_schema(
+    node: &NodeRecord,
+    schema: &Arc<[String]>,
+) -> Option<CompositePropertyKey> {
+    let values = schema
         .iter()
-        .map(|property| {
-            node.properties
-                .get(property)
-                .cloned()
-                .map(|value| (property.clone(), value))
-        })
-        .collect()
+        .map(|property| node.properties.get(property).cloned())
+        .collect::<Option<Vec<_>>>()?;
+    Some(CompositePropertyKey::new(Arc::clone(schema), values))
 }
 
 pub fn scalar_property_index_cardinality(
@@ -57,11 +97,9 @@ pub fn scalar_property_index_cardinality(
     label_id: LabelId,
     property: &str,
 ) -> (u64, u64) {
+    let (first, last) = scalar_property_index_bounds(label_id, property);
     index
-        .iter()
-        .filter(|((candidate_label, candidate_property, _), _)| {
-            *candidate_label == label_id && candidate_property == property
-        })
+        .range_bounds(Bound::Included(&first), Bound::Excluded(&last))
         .fold((0_u64, 0_u64), |(size, unique), (_, node_ids)| {
             (
                 size.saturating_add(node_ids.len() as u64),
@@ -75,15 +113,10 @@ pub fn composite_property_index_unique_values(
     label_id: LabelId,
     properties: &[String],
 ) -> u64 {
+    let (first, last) =
+        composite_property_index_schema_bounds(label_id, Arc::<[String]>::from(properties));
     index
-        .keys()
-        .filter(|(candidate_label, key)| {
-            *candidate_label == label_id
-                && key
-                    .iter()
-                    .map(|(property, _)| property)
-                    .eq(properties.iter())
-        })
+        .range_bounds(Bound::Included(&first), Bound::Excluded(&last))
         .count() as u64
 }
 
@@ -92,58 +125,186 @@ pub fn compute_index_statistics_samples(
     property_index: &NodePropertyIndex,
     composite_property_index: &CompositePropertyIndex,
 ) -> BTreeMap<IndexId, IndexStatisticsSample> {
+    let mut visited = 0_u64;
+    compute_index_statistics_samples_counted(
+        catalog,
+        property_index,
+        composite_property_index,
+        &mut visited,
+    )
+}
+
+pub(crate) fn compute_index_statistics_samples_counted(
+    catalog: &Catalog,
+    property_index: &NodePropertyIndex,
+    composite_property_index: &CompositePropertyIndex,
+    composite_entries_visited: &mut u64,
+) -> BTreeMap<IndexId, IndexStatisticsSample> {
     let mut samples = BTreeMap::new();
+    let mut scalar_groups = BTreeMap::<(LabelId, &str), Vec<IndexId>>::new();
     for index in catalog
         .property_indexes()
         .filter(|index| index.kind != IndexKind::FullText)
     {
-        let (index_size, unique_values) =
-            scalar_property_index_cardinality(property_index, index.label_id, &index.property);
-        samples.insert(
-            index.id,
-            IndexStatisticsSample::exact(index_size, unique_values),
-        );
+        scalar_groups
+            .entry((index.label_id, index.property.as_str()))
+            .or_default()
+            .push(index.id);
     }
-    for index in catalog.composite_property_indexes() {
-        let index_size = composite_property_index
-            .iter()
-            .filter(|((candidate_label, key), _)| {
-                *candidate_label == index.label_id
-                    && key
-                        .iter()
-                        .map(|(property, _)| property)
-                        .eq(index.properties.iter())
-            })
-            .fold(0_u64, |size, (_, node_ids)| {
-                size.saturating_add(node_ids.len() as u64)
+    for ((label_id, property), index_ids) in scalar_groups {
+        let (index_size, unique_values) =
+            scalar_property_index_cardinality(property_index, label_id, property);
+        let sample = IndexStatisticsSample::exact(index_size, unique_values);
+        for index_id in index_ids {
+            samples.insert(index_id, sample);
+        }
+    }
+
+    let mut composite_groups = BTreeMap::<(LabelId, Arc<[String]>), Vec<IndexId>>::new();
+    for (index, schema) in catalog.composite_property_indexes_with_schemas() {
+        composite_groups
+            .entry((index.label_id, Arc::clone(schema)))
+            .or_default()
+            .push(index.id);
+    }
+    for ((label_id, schema), index_ids) in composite_groups {
+        let (first, last) = composite_property_index_schema_bounds(label_id, schema);
+        let (index_size, unique_values) = composite_property_index
+            .range_bounds(Bound::Included(&first), Bound::Excluded(&last))
+            .fold((0_u64, 0_u64), |(size, unique), (_, node_ids)| {
+                *composite_entries_visited = composite_entries_visited.saturating_add(1);
+                (
+                    size.saturating_add(node_ids.len() as u64),
+                    unique.saturating_add(1),
+                )
             });
-        let unique_values = composite_property_index_unique_values(
-            composite_property_index,
-            index.label_id,
-            &index.properties,
-        );
-        samples.insert(
-            index.id,
-            IndexStatisticsSample::exact(index_size, unique_values),
-        );
+        let sample = IndexStatisticsSample::exact(index_size, unique_values);
+        for index_id in index_ids {
+            samples.insert(index_id, sample);
+        }
     }
     samples
 }
 
-pub fn full_text_index_tokens(value: &str) -> BTreeSet<String> {
-    let normalized = value.to_lowercase();
-    let chars = normalized.chars().collect::<Vec<_>>();
+fn normalize_for_full_text<'a>(
+    value: &'a str,
+    stack_buf: &'a mut [u8; 256],
+    owned: &'a mut String,
+) -> &'a str {
+    if value.is_ascii() {
+        if !value.bytes().any(|b| b.is_ascii_uppercase()) {
+            value
+        } else if value.len() <= stack_buf.len() {
+            let len = value.len();
+            stack_buf[..len].copy_from_slice(value.as_bytes());
+            stack_buf[..len].make_ascii_lowercase();
+            std::str::from_utf8(&stack_buf[..len]).unwrap_or(value)
+        } else {
+            *owned = value.to_ascii_lowercase();
+            owned.as_str()
+        }
+    } else {
+        *owned = value.to_lowercase();
+        owned.as_str()
+    }
+}
+
+fn is_ascii_unicode_whitespace(byte: u8) -> bool {
+    matches!(byte, b'\t'..=b'\r' | b' ')
+}
+
+fn full_text_ascii_tokens(bytes: &[u8]) -> BTreeSet<String> {
+    let needed = bytes.len().saturating_mul(3);
+    let mut stack_keys = [0_u32; 512];
+    let mut heap_keys = Vec::new();
+    let keys_buf: &mut [u32] = if needed <= stack_keys.len() {
+        &mut stack_keys[..needed]
+    } else {
+        heap_keys.resize(needed, 0);
+        &mut heap_keys[..]
+    };
+    let mut len = 0_usize;
+    for i in 0..bytes.len() {
+        let b0 = bytes[i];
+        let ws0 = is_ascii_unicode_whitespace(b0);
+        if !ws0 {
+            keys_buf[len] = (u32::from(b0) << 24) | 1;
+            len += 1;
+        }
+        if i + 1 < bytes.len() {
+            let b1 = bytes[i + 1];
+            let ws1 = is_ascii_unicode_whitespace(b1);
+            if !ws0 || !ws1 {
+                keys_buf[len] = (u32::from(b0) << 24) | (u32::from(b1) << 16) | 2;
+                len += 1;
+            }
+            if i + 2 < bytes.len() {
+                let b2 = bytes[i + 2];
+                let ws2 = is_ascii_unicode_whitespace(b2);
+                if !ws0 || !ws1 || !ws2 {
+                    keys_buf[len] =
+                        (u32::from(b0) << 24) | (u32::from(b1) << 16) | (u32::from(b2) << 8) | 3;
+                    len += 1;
+                }
+            }
+        }
+    }
+    let slice = &mut keys_buf[..len];
+    slice.sort_unstable();
     let mut tokens = BTreeSet::new();
-    for start in 0..chars.len() {
-        for width in 1..=3 {
-            let end = start + width;
-            if end > chars.len() {
-                break;
+    let mut prev: Option<u32> = None;
+    for &key in slice.iter() {
+        if prev == Some(key) {
+            continue;
+        }
+        prev = Some(key);
+        let n = (key & 0xff) as usize;
+        let raw = [(key >> 24) as u8, (key >> 16) as u8, (key >> 8) as u8];
+        if let Ok(token) = std::str::from_utf8(&raw[..n]) {
+            tokens.insert(token.to_owned());
+        }
+    }
+    tokens
+}
+
+pub fn full_text_index_tokens(value: &str) -> BTreeSet<String> {
+    let mut stack_buf = [0_u8; 256];
+    let mut owned = String::new();
+    let normalized = normalize_for_full_text(value, &mut stack_buf, &mut owned);
+    if normalized.is_ascii() {
+        return full_text_ascii_tokens(normalized.as_bytes());
+    }
+
+    let mut tokens = BTreeSet::new();
+    let mut iter = normalized
+        .char_indices()
+        .map(|(idx, ch)| (idx, ch.is_whitespace()));
+    let mut window = [None; 3];
+    for slot in &mut window {
+        *slot = iter.next();
+    }
+    while let Some((start, ws0)) = window[0] {
+        let end1 = window[1].map_or(normalized.len(), |(idx, _)| idx);
+        if !ws0 {
+            tokens.insert(normalized[start..end1].to_owned());
+        }
+        if let Some((_, ws1)) = window[1] {
+            let end2 = window[2].map_or(normalized.len(), |(idx, _)| idx);
+            if !ws0 || !ws1 {
+                tokens.insert(normalized[start..end2].to_owned());
             }
-            let token = chars[start..end].iter().collect::<String>();
-            if !token.chars().all(char::is_whitespace) {
-                tokens.insert(token);
+            if let Some((_, ws2)) = window[2] {
+                let next = iter.next();
+                let end3 = next.map_or(normalized.len(), |(idx, _)| idx);
+                if !ws0 || !ws1 || !ws2 {
+                    tokens.insert(normalized[start..end3].to_owned());
+                }
+                window = [window[1], window[2], next];
+            } else {
+                window = [window[1], None, None];
             }
+        } else {
+            break;
         }
     }
     tokens
@@ -191,6 +352,163 @@ pub fn graph_statistics_from_basic(
     }
 }
 
+enum DistinctValueState {
+    Active(BTreeSet<Value>),
+    Excluded,
+}
+
+struct PropertyGroupState {
+    declared_supported: bool,
+    dist_sample: Option<distribution::PropertyRowSample>,
+    values_state: DistinctValueState,
+}
+
+/// Reports the heap capacity of a cloned `String` key (`capacity == len`)
+/// without allocating a temporary `String` before budget admission.
+struct KeyLenBytes(usize);
+
+impl hawdb_core::RetainedHeapBytes for KeyLenBytes {
+    fn retained_heap_bytes(&self) -> Option<usize> {
+        Some(self.0)
+    }
+}
+
+struct PropertyStatCollector<Id: Ord + Copy> {
+    groups: BTreeMap<Id, BTreeMap<String, PropertyGroupState>>,
+    dist_charged: usize,
+    dist_admission_closed: bool,
+}
+
+impl<Id: Ord + Copy> Default for PropertyStatCollector<Id> {
+    fn default() -> Self {
+        Self {
+            groups: BTreeMap::new(),
+            dist_charged: 0,
+            dist_admission_closed: false,
+        }
+    }
+}
+
+impl<Id: Ord + Copy> PropertyStatCollector<Id> {
+    fn observe(
+        &mut self,
+        id: Id,
+        property: &str,
+        value: &Value,
+        declared_supported: impl FnOnce() -> bool,
+        value_supported: impl FnOnce(&Value) -> bool,
+        budget: &mut distribution::PropertyValueBudget,
+    ) {
+        let state = match self
+            .groups
+            .get_mut(&id)
+            .and_then(|props| props.get_mut(property))
+        {
+            Some(existing) => existing,
+            None => {
+                let mut dist_admitted = false;
+                if !self.dist_admission_closed {
+                    let reservation = property.len().saturating_mul(4).saturating_add(512);
+                    if self
+                        .dist_charged
+                        .saturating_add(reservation)
+                        .saturating_add(distribution::PROPERTY_DISTRIBUTION_BYTES)
+                        > distribution::PROPERTY_DISTRIBUTIONS_BYTES
+                    {
+                        // Never admit a target halfway through its source population.
+                        self.dist_admission_closed = true;
+                    } else {
+                        self.dist_charged = self.dist_charged.saturating_add(reservation);
+                        dist_admitted = true;
+                    }
+                }
+                let values_admitted = budget.admit_group(&KeyLenBytes(property.len()));
+                if !dist_admitted && !values_admitted {
+                    // Preserve strict 8 MiB group bound: once both independent
+                    // budgets refuse admission, never allocate or insert keys.
+                    return;
+                }
+                let props = self.groups.entry(id).or_default();
+                props
+                    .entry(property.to_owned())
+                    .or_insert_with(|| PropertyGroupState {
+                        declared_supported: declared_supported(),
+                        dist_sample: dist_admitted.then(distribution::PropertyRowSample::default),
+                        values_state: if values_admitted {
+                            DistinctValueState::Active(BTreeSet::new())
+                        } else {
+                            DistinctValueState::Excluded
+                        },
+                    })
+            }
+        };
+        let eligible = state.declared_supported && value_supported(value);
+        if let Some(sample) = state.dist_sample.as_mut() {
+            let before = sample.charged_bytes();
+            let allowance = distribution::PROPERTY_DISTRIBUTIONS_BYTES
+                .saturating_sub(self.dist_charged)
+                .saturating_add(before);
+            sample.observe(value, eligible, allowance);
+            self.dist_charged = self
+                .dist_charged
+                .saturating_sub(before)
+                .saturating_add(sample.charged_bytes());
+        }
+        match &mut state.values_state {
+            DistinctValueState::Excluded => {}
+            DistinctValueState::Active(group) => {
+                if eligible && group.contains(value) {
+                    return;
+                }
+                if eligible && budget.admit_value(value) {
+                    group.insert(value.clone());
+                } else {
+                    state.values_state = DistinctValueState::Excluded;
+                }
+            }
+        }
+    }
+
+    fn finish(
+        self,
+        distinct_counts: &mut BTreeMap<(Id, String), u64>,
+        histograms: &mut BTreeMap<(Id, String), Vec<Value>>,
+        sampled_histograms: &mut BTreeMap<(Id, String), bool>,
+        distributions: &mut BTreeMap<(Id, String), hawdb_core::CompressedHistogram>,
+        mut population: impl FnMut(&Id) -> u64,
+    ) {
+        for (id, props) in self.groups {
+            let pop = population(&id);
+            for (property, state) in props {
+                let dist_hist = state.dist_sample.and_then(|sample| sample.finish(pop));
+                match (state.values_state, dist_hist) {
+                    (DistinctValueState::Active(values), Some(hist)) => {
+                        let histogram_sample_limit = adaptive_histogram_sample_limit(values.len());
+                        let is_sampled = values.len() > histogram_sample_limit;
+                        let key = (id, property);
+                        distinct_counts.insert(key.clone(), values.len() as u64);
+                        histograms.insert(key.clone(), sample_histogram_values(values));
+                        sampled_histograms.insert(key.clone(), is_sampled);
+                        distributions.insert(key, hist);
+                    }
+                    (DistinctValueState::Active(values), None) => {
+                        let histogram_sample_limit = adaptive_histogram_sample_limit(values.len());
+                        let is_sampled = values.len() > histogram_sample_limit;
+                        let key = (id, property);
+                        distinct_counts.insert(key.clone(), values.len() as u64);
+                        histograms.insert(key.clone(), sample_histogram_values(values));
+                        sampled_histograms.insert(key, is_sampled);
+                    }
+                    (_, Some(hist)) => {
+                        distributions.insert((id, property), hist);
+                    }
+                    (_, None) => {}
+                }
+            }
+        }
+    }
+}
+
 pub fn compute_statistics_with_basic(
     nodes: &impl NodeRecordRead,
     relationships: &crate::cow::CowRelMap,
@@ -198,13 +516,9 @@ pub fn compute_statistics_with_basic(
     basic_statistics: BasicGraphStatistics,
 ) -> GraphStatistics {
     let mut statistics = graph_statistics_from_basic(basic_statistics, true);
-    let mut property_values = BTreeMap::<(LabelId, String), BTreeSet<Value>>::new();
-    let mut rel_property_values = BTreeMap::<(RelTypeId, String), BTreeSet<Value>>::new();
-    let mut excluded_property_groups = BTreeSet::<(LabelId, String)>::new();
-    let mut excluded_rel_property_groups = BTreeSet::<(RelTypeId, String)>::new();
     let mut property_budget = distribution::PropertyValueBudget::default();
-    let mut node_distributions = distribution::PropertyDistributionCollector::default();
-    let mut rel_distributions = distribution::PropertyDistributionCollector::default();
+    let mut node_stats = PropertyStatCollector::<LabelId>::default();
+    let mut rel_stats = PropertyStatCollector::<RelTypeId>::default();
     let mut rel_type_sources = BTreeMap::<RelTypeId, BTreeSet<NodeId>>::new();
     let mut rel_type_targets = BTreeMap::<RelTypeId, BTreeSet<NodeId>>::new();
     let mut path_sources = BTreeMap::<(LabelId, RelTypeId, LabelId), BTreeSet<NodeId>>::new();
@@ -214,25 +528,21 @@ pub fn compute_statistics_with_basic(
     for node in nodes.values() {
         for label_id in &node.labels {
             for (property, value) in &node.properties {
-                let key = (*label_id, property.clone());
-                node_distributions.observe(
-                    key.clone(),
-                    property.len(),
+                node_stats.observe(
+                    *label_id,
+                    property,
                     value,
-                    node_property_supports_optimizer_statistics(
-                        catalog, *label_id, property, value,
-                    ),
-                );
-                drop(collect_property_statistic_value(
-                    &mut property_values,
-                    &mut excluded_property_groups,
-                    key,
-                    value,
-                    node_property_supports_optimizer_statistics(
-                        catalog, *label_id, property, value,
-                    ),
+                    || {
+                        node_property_supports_optimizer_statistics(
+                            catalog,
+                            *label_id,
+                            property,
+                            &Value::Null,
+                        )
+                    },
+                    |v| node_property_supports_optimizer_statistics(None, *label_id, property, v),
                     &mut property_budget,
-                ));
+                );
             }
         }
     }
@@ -250,31 +560,28 @@ pub fn compute_statistics_with_basic(
             .or_default()
             .push(relationship.target);
         for (property, value) in &relationship.properties {
-            let key = (relationship.rel_type, property.clone());
-            rel_distributions.observe(
-                key.clone(),
-                property.len(),
+            rel_stats.observe(
+                relationship.rel_type,
+                property,
                 value,
-                relationship_property_supports_optimizer_statistics(
-                    catalog,
-                    relationship.rel_type,
-                    property,
-                    value,
-                ),
-            );
-            drop(collect_property_statistic_value(
-                &mut rel_property_values,
-                &mut excluded_rel_property_groups,
-                key,
-                value,
-                relationship_property_supports_optimizer_statistics(
-                    catalog,
-                    relationship.rel_type,
-                    property,
-                    value,
-                ),
+                || {
+                    relationship_property_supports_optimizer_statistics(
+                        catalog,
+                        relationship.rel_type,
+                        property,
+                        &Value::Null,
+                    )
+                },
+                |v| {
+                    relationship_property_supports_optimizer_statistics(
+                        None,
+                        relationship.rel_type,
+                        property,
+                        v,
+                    )
+                },
                 &mut property_budget,
-            ));
+            );
         }
         if let (Some(source), Some(target)) = (
             nodes.get(&relationship.source),
@@ -312,32 +619,26 @@ pub fn compute_statistics_with_basic(
         .into_iter()
         .map(|(path, targets)| (path, targets.len() as u64))
         .collect();
-    for (key, values) in property_values {
-        let histogram_sample_limit = adaptive_histogram_sample_limit(values.len());
-        let is_sampled = values.len() > histogram_sample_limit;
-        statistics
-            .property_distinct_counts
-            .insert(key.clone(), values.len() as u64);
-        statistics
-            .property_histograms
-            .insert(key.clone(), sample_histogram_values(values));
-        statistics
-            .sampled_property_histograms
-            .insert(key, is_sampled);
-    }
-    for (key, values) in rel_property_values {
-        let histogram_sample_limit = adaptive_histogram_sample_limit(values.len());
-        let is_sampled = values.len() > histogram_sample_limit;
-        statistics
-            .rel_property_distinct_counts
-            .insert(key.clone(), values.len() as u64);
-        statistics
-            .rel_property_histograms
-            .insert(key.clone(), sample_histogram_values(values));
-        statistics
-            .sampled_rel_property_histograms
-            .insert(key, is_sampled);
-    }
+    node_stats.finish(
+        &mut statistics.property_distinct_counts,
+        &mut statistics.property_histograms,
+        &mut statistics.sampled_property_histograms,
+        &mut statistics.property_distributions,
+        |label| statistics.label_counts.get(label).copied().unwrap_or(0),
+    );
+    rel_stats.finish(
+        &mut statistics.rel_property_distinct_counts,
+        &mut statistics.rel_property_histograms,
+        &mut statistics.sampled_rel_property_histograms,
+        &mut statistics.rel_property_distributions,
+        |rel_type| {
+            statistics
+                .rel_type_counts
+                .get(rel_type)
+                .copied()
+                .unwrap_or(0)
+        },
+    );
     let bounded_path_statistics = compute_bounded_path_statistics(
         nodes,
         &outgoing_by_source_type,
@@ -348,15 +649,6 @@ pub fn compute_statistics_with_basic(
         (!bounded_path_statistics.truncated).then_some(MAX_BOUNDED_PATH_STAT_HOPS);
     statistics.bounded_path_source_distinct_counts = bounded_path_statistics.source_distinct_counts;
     statistics.bounded_path_target_distinct_counts = bounded_path_statistics.target_distinct_counts;
-    statistics.property_distributions = node_distributions
-        .finish(|(label, _)| statistics.label_counts.get(label).copied().unwrap_or(0));
-    statistics.rel_property_distributions = rel_distributions.finish(|(rel_type, _)| {
-        statistics
-            .rel_type_counts
-            .get(rel_type)
-            .copied()
-            .unwrap_or(0)
-    });
     statistics
 }
 
@@ -398,7 +690,7 @@ pub fn compute_node_property_distinct_counts_from_index(
     compute_supported_property_distinct_counts(
         property_index
             .keys()
-            .map(|(label, property, value)| ((*label, property.clone()), value)),
+            .map(|(label, property, value)| ((*label, property.to_string()), value)),
         |(label, property), value| {
             node_property_supports_optimizer_statistics(Some(catalog), *label, property, value)
         },
@@ -412,7 +704,7 @@ pub fn compute_relationship_property_distinct_counts_from_index(
     compute_supported_property_distinct_counts(
         relationship_property_index
             .keys()
-            .map(|(rel_type, property, value)| ((*rel_type, property.clone()), value)),
+            .map(|(rel_type, property, value)| ((*rel_type, property.to_string()), value)),
         |(rel_type, property), value| {
             relationship_property_supports_optimizer_statistics(
                 Some(catalog),
@@ -454,16 +746,33 @@ pub fn recompute_node_property_index(
     catalog: &Catalog,
 ) -> NodePropertyIndex {
     let mut index = NodePropertyIndex::default();
+    let interner = crate::graph_index::PropertyNameInterner::default();
+    let has_scalar_index = catalog.property_indexes().any(|idx| {
+        matches!(
+            idx.kind,
+            crate::schema::IndexKind::Equality | crate::schema::IndexKind::Range
+        )
+    });
+    if !has_scalar_index {
+        return index;
+    }
     for node in nodes.values() {
-        for label_id in &node.labels {
-            for (property, value) in &node.properties {
-                if !catalog.has_scalar_property_index(*label_id, property) {
-                    continue;
-                }
-                index
-                    .entry_or_default((*label_id, property.clone(), value.clone()))
-                    .insert(node.id);
+        // Iterate declared scalar indexes directly so recomputation never
+        // allocates a lookup `String` per property (#2161).
+        for idx in catalog.property_indexes() {
+            if !matches!(
+                idx.kind,
+                crate::schema::IndexKind::Equality | crate::schema::IndexKind::Range
+            ) || !node.labels.contains(&idx.label_id)
+            {
+                continue;
             }
+            let Some(value) = node.properties.get(&idx.property) else {
+                continue;
+            };
+            index
+                .entry_or_default((idx.label_id, interner.intern(&idx.property), value.clone()))
+                .insert(node.id);
         }
     }
     index
@@ -473,10 +782,15 @@ pub fn recompute_relationship_property_index(
     relationships: &crate::cow::CowRelMap,
 ) -> RelationshipPropertyIndex {
     let mut index = RelationshipPropertyIndex::default();
+    let interner = crate::graph_index::PropertyNameInterner::default();
     for relationship in relationships.values() {
         for (property, value) in &relationship.properties {
             index
-                .entry_or_default((relationship.rel_type, property.clone(), value.clone()))
+                .entry_or_default((
+                    relationship.rel_type,
+                    interner.intern(property),
+                    value.clone(),
+                ))
                 .insert(relationship.id);
         }
     }
@@ -748,6 +1062,369 @@ mod tests {
         assert_eq!(
             stats.target_distinct_counts[&(label, rel_type, label, 3)],
             1
+        );
+    }
+
+    #[test]
+    fn recompute_node_property_index_matches_scalar_indexes_only() {
+        use crate::schema::{IndexId, IndexKind};
+
+        let mut catalog = Catalog::default();
+        let person = catalog.get_or_create_label("Person");
+        let note = catalog.get_or_create_label("Note");
+        let mut nodes = CowSegmentedMap::default();
+        nodes.insert(
+            NodeId(1),
+            NodeRecord {
+                id: NodeId(1),
+                labels: BTreeSet::from([person]),
+                properties: BTreeMap::from([
+                    ("p_eq".into(), Value::String("a".into())),
+                    ("p_rng".into(), Value::Int(7)),
+                    ("p_ft".into(), Value::String("hello".into())),
+                    ("unindexed".into(), Value::Int(9)),
+                ]),
+            },
+        );
+        nodes.insert(
+            NodeId(2),
+            NodeRecord {
+                id: NodeId(2),
+                labels: BTreeSet::from([note]),
+                properties: BTreeMap::from([("p_eq".into(), Value::String("a".into()))]),
+            },
+        );
+
+        assert!(recompute_node_property_index(&nodes, &catalog).is_empty());
+
+        catalog.import_property_index_with_kind(
+            IndexId(1),
+            person,
+            "p_eq".into(),
+            IndexKind::Equality,
+        );
+        catalog.import_property_index_with_kind(
+            IndexId(2),
+            person,
+            "p_rng".into(),
+            IndexKind::Range,
+        );
+        catalog.import_property_index_with_kind(
+            IndexId(3),
+            person,
+            "p_ft".into(),
+            IndexKind::FullText,
+        );
+        let built = recompute_node_property_index(&nodes, &catalog);
+        let interner = crate::graph_index::PropertyNameInterner::default();
+        assert_eq!(built.len(), 2);
+        assert!(built
+            .get(&(person, interner.intern("p_eq"), Value::String("a".into())))
+            .is_some_and(|ids| ids.contains(&NodeId(1))));
+        assert!(built
+            .get(&(person, interner.intern("p_rng"), Value::Int(7)))
+            .is_some_and(|ids| ids.contains(&NodeId(1))));
+        assert!(built
+            .get(&(
+                person,
+                interner.intern("p_ft"),
+                Value::String("hello".into())
+            ))
+            .is_none());
+        assert!(built
+            .get(&(note, interner.intern("p_eq"), Value::String("a".into())))
+            .is_none());
+    }
+
+    #[test]
+    fn property_stat_collector_matches_legacy_policy_mixed_types_and_budget() {
+        let mut catalog = Catalog::default();
+        let person = catalog.get_or_create_label("Person");
+        let note = catalog.get_or_create_label("Note");
+        let knows = catalog.get_or_create_rel_type("KNOWS");
+        let p_table = catalog.get_or_create_table(hawdb_core::TableKind::Node, "Person");
+        catalog.import_property_descriptor(
+            hawdb_core::PropertyId(1),
+            p_table,
+            "score".into(),
+            hawdb_core::PropertyType::Int,
+            true,
+            hawdb_core::SchemaObjectState::Public,
+        );
+        catalog.import_property_descriptor(
+            hawdb_core::PropertyId(2),
+            p_table,
+            "body".into(),
+            hawdb_core::PropertyType::Text,
+            true,
+            hawdb_core::SchemaObjectState::Public,
+        );
+        let r_table = catalog.get_or_create_table(hawdb_core::TableKind::Relationship, "KNOWS");
+        catalog.import_property_descriptor(
+            hawdb_core::PropertyId(3),
+            r_table,
+            "w".into(),
+            hawdb_core::PropertyType::Int,
+            true,
+            hawdb_core::SchemaObjectState::Public,
+        );
+
+        let mut nodes = crate::cow::CowNodeMap::default();
+        for i in 0..8_u64 {
+            let mut props = BTreeMap::new();
+            props.insert("score".to_string(), Value::Int((i % 3) as i64));
+            props.insert("body".to_string(), Value::String(format!("txt_{i}")));
+            props.insert(
+                "mixed".to_string(),
+                if i == 5 {
+                    Value::List(vec![Value::Int(1)])
+                } else {
+                    Value::Int(i as i64)
+                },
+            );
+            let mut labels = BTreeSet::new();
+            labels.insert(person);
+            if i % 2 == 0 {
+                labels.insert(note);
+            }
+            nodes.insert(
+                NodeId(i),
+                NodeRecord {
+                    id: NodeId(i),
+                    labels,
+                    properties: props,
+                },
+            );
+        }
+        let mut rels = crate::cow::CowRelMap::default();
+        for i in 0..4_u64 {
+            rels.insert(
+                RelId(i),
+                RelRecord {
+                    id: RelId(i),
+                    source: NodeId(i),
+                    target: NodeId((i + 1) % 8),
+                    rel_type: knows,
+                    properties: BTreeMap::from([("w".to_string(), Value::Int((i % 2) as i64))]),
+                },
+            );
+        }
+
+        let basic = compute_basic_statistics(&nodes, &rels, 1);
+        let got = compute_statistics_with_basic(&nodes, &rels, Some(&catalog), basic.clone());
+
+        // Reference oracle using legacy collect_property_statistic_value + PropertyDistributionCollector.
+        let mut exp_vals = BTreeMap::<(LabelId, String), BTreeSet<Value>>::new();
+        let mut exp_excl = BTreeSet::<(LabelId, String)>::new();
+        let mut exp_rvals = BTreeMap::<(RelTypeId, String), BTreeSet<Value>>::new();
+        let mut exp_rexcl = BTreeSet::<(RelTypeId, String)>::new();
+        let mut exp_budget = distribution::PropertyValueBudget::default();
+        let mut exp_ndist = distribution::PropertyDistributionCollector::default();
+        let mut exp_rdist = distribution::PropertyDistributionCollector::default();
+        for node in nodes.values() {
+            for label_id in &node.labels {
+                for (property, value) in &node.properties {
+                    let key = (*label_id, property.clone());
+                    let ok = node_property_supports_optimizer_statistics(
+                        Some(&catalog),
+                        *label_id,
+                        property,
+                        value,
+                    );
+                    exp_ndist.observe(key.clone(), property.len(), value, ok);
+                    drop(collect_property_statistic_value(
+                        &mut exp_vals,
+                        &mut exp_excl,
+                        key,
+                        value,
+                        ok,
+                        &mut exp_budget,
+                    ));
+                }
+            }
+        }
+        for rel in rels.values() {
+            for (property, value) in &rel.properties {
+                let key = (rel.rel_type, property.clone());
+                let ok = relationship_property_supports_optimizer_statistics(
+                    Some(&catalog),
+                    rel.rel_type,
+                    property,
+                    value,
+                );
+                exp_rdist.observe(key.clone(), property.len(), value, ok);
+                drop(collect_property_statistic_value(
+                    &mut exp_rvals,
+                    &mut exp_rexcl,
+                    key,
+                    value,
+                    ok,
+                    &mut exp_budget,
+                ));
+            }
+        }
+
+        let exp_distinct: BTreeMap<_, _> = exp_vals
+            .iter()
+            .map(|(k, v)| (k.clone(), v.len() as u64))
+            .collect();
+        let exp_rdistinct: BTreeMap<_, _> = exp_rvals
+            .iter()
+            .map(|(k, v)| (k.clone(), v.len() as u64))
+            .collect();
+        assert_eq!(got.property_distinct_counts, exp_distinct);
+        assert_eq!(got.rel_property_distinct_counts, exp_rdistinct);
+        assert_eq!(
+            got.property_distributions,
+            exp_ndist.finish(|(l, _)| basic.label_counts.get(l).copied().unwrap_or(0))
+        );
+        assert_eq!(
+            got.rel_property_distributions,
+            exp_rdist.finish(|(r, _)| basic.rel_type_counts.get(r).copied().unwrap_or(0))
+        );
+        // Declared Text property "body" and mixed List property "mixed" must be excluded.
+        assert!(!got
+            .property_distinct_counts
+            .contains_key(&(person, "body".into())));
+        assert!(!got
+            .property_distinct_counts
+            .contains_key(&(person, "mixed".into())));
+        assert_eq!(
+            got.property_distinct_counts.get(&(person, "score".into())),
+            Some(&3)
+        );
+        assert_eq!(
+            got.rel_property_distinct_counts.get(&(knows, "w".into())),
+            Some(&2)
+        );
+    }
+
+    #[test]
+    fn property_stat_collector_caps_groups_when_both_budgets_close() {
+        let mut collector = PropertyStatCollector::<LabelId>::default();
+        let mut budget = distribution::PropertyValueBudget::default();
+        let label = LabelId(1);
+        for index in 0..20_000_usize {
+            let prop = format!("dyn_prop_{index:05}");
+            collector.observe(label, &prop, &Value::Int(1), || true, |_| true, &mut budget);
+        }
+        assert!(collector.dist_admission_closed);
+        let group_count = collector.groups.values().map(BTreeMap::len).sum::<usize>();
+        assert!(
+            group_count < 20_000,
+            "expected groups to be strictly bounded by PROPERTY_DISTRIBUTIONS_BYTES, got {group_count}"
+        );
+        // Ensure zero further insertions once both budgets are closed.
+        collector.observe(
+            label,
+            "post_close_prop",
+            &Value::Int(1),
+            || panic!("declared_supported must not be called after both budgets close"),
+            |_| true,
+            &mut budget,
+        );
+        assert_eq!(
+            collector.groups.values().map(BTreeMap::len).sum::<usize>(),
+            group_count
+        );
+
+        // When dist_admission_closed is true while PropertyValueBudget is still open,
+        // finish() must emit distinct counts/histograms WITHOUT fabricating a
+        // 100%-missing CompressedHistogram in distributions.
+        let mut mixed_collector = PropertyStatCollector::<LabelId> {
+            dist_admission_closed: true,
+            ..Default::default()
+        };
+        let mut open_budget = distribution::PropertyValueBudget::default();
+        mixed_collector.observe(
+            label,
+            "values_only_prop",
+            &Value::Int(42),
+            || true,
+            |_| true,
+            &mut open_budget,
+        );
+        let mut distinct_counts = BTreeMap::new();
+        let mut histograms = BTreeMap::new();
+        let mut sampled_histograms = BTreeMap::new();
+        let mut distributions = BTreeMap::new();
+        mixed_collector.finish(
+            &mut distinct_counts,
+            &mut histograms,
+            &mut sampled_histograms,
+            &mut distributions,
+            |_| 1,
+        );
+        assert_eq!(
+            distinct_counts.get(&(label, "values_only_prop".to_string())),
+            Some(&1)
+        );
+        assert!(
+            !distributions.contains_key(&(label, "values_only_prop".to_string())),
+            "unadmitted distribution group must not emit a fabricated CompressedHistogram"
+        );
+    }
+
+    #[test]
+    fn full_text_index_tokens_matches_reference_across_ascii_and_unicode() {
+        fn reference_tokens(value: &str) -> BTreeSet<String> {
+            let normalized = value.to_lowercase();
+            let chars = normalized.chars().collect::<Vec<_>>();
+            let mut tokens = BTreeSet::new();
+            for start in 0..chars.len() {
+                for width in 1..=3 {
+                    let end = start + width;
+                    if end > chars.len() {
+                        break;
+                    }
+                    let token = chars[start..end].iter().collect::<String>();
+                    if !token.chars().all(char::is_whitespace) {
+                        tokens.insert(token);
+                    }
+                }
+            }
+            tokens
+        }
+
+        let long_mixed_ascii = "Alpha Beta Gamma ".repeat(24);
+        let long_cjk = "知识图谱记忆引擎索引查询".repeat(12);
+        let samples = [
+            "",
+            "   \t\n  ",
+            "\x0b",
+            " \x0b\t",
+            "a",
+            "ab",
+            "abc",
+            "a\0b\0\0",
+            "alpha beta alpha gamma delta",
+            "Alpha BETA  Gamma\tDelta",
+            long_mixed_ascii.as_str(),
+            "你好 世界 你好\u{3000}HawDB",
+            long_cjk.as_str(),
+            "Café İstanbul Straße Ωω Σσς",
+            "  a ",
+            "ab\ncd",
+        ];
+        for byte in 0_u8..128 {
+            assert_eq!(
+                is_ascii_unicode_whitespace(byte),
+                char::from(byte).is_whitespace(),
+                "whitespace classification mismatch for ASCII byte 0x{byte:02x}"
+            );
+        }
+        for sample in samples {
+            assert_eq!(
+                full_text_index_tokens(sample),
+                reference_tokens(sample),
+                "token mismatch for sample {sample:?}"
+            );
+        }
+        assert_eq!(
+            full_text_query_tokens("Alpha  BETA"),
+            reference_tokens("Alpha  BETA")
+                .into_iter()
+                .collect::<Vec<_>>()
         );
     }
 }

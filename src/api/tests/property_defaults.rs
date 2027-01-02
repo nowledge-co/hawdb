@@ -771,55 +771,430 @@ pub(super) fn unpack_fixture(bundle: &[u8], target: &std::path::Path) {
     }
 }
 
-/// A database written by HawDB before property defaults existed (generated
-/// on main at d5ebd79b8: descriptors in both a checkpoint and the WAL tail)
-/// reopens with every descriptor reporting no default.
+/// A pre-v10 database fixture (generated on main at d5ebd79b8 with v1
+/// canonical manifests) is refused on format v10 with a typed
+/// `UnsupportedStorageFormat` error and zero mutation of durable files.
 #[test]
 fn database_written_before_property_defaults_reopens_without_defaults() {
     let path = unique_test_dir("property_defaults_pre_change_fixture");
     unpack_fixture(PRE_DEFAULTS_FIXTURE, &path);
+    let before = std::fs::read_dir(&path)
+        .unwrap()
+        .filter_map(|entry| {
+            let entry = entry.unwrap();
+            entry
+                .file_type()
+                .unwrap()
+                .is_file()
+                .then(|| (entry.file_name(), entry.metadata().unwrap().len()))
+        })
+        .collect::<BTreeMap<_, _>>();
+    let err = Database::open(&path)
+        .and_then(|db| db.property_schemas())
+        .unwrap_err();
+    assert!(
+        matches!(
+            err,
+            HawDBError::UnsupportedStorageFormat(crate::StorageFormatError::UnsupportedVersion {
+                format: crate::CANONICAL_SEGMENT_FORMAT,
+                found: 1,
+                supported: 2,
+            })
+        ),
+        "expected typed v9 canonical format refusal, got {err:?}"
+    );
+    assert_eq!(err.code(), "unsupported_storage_format");
+    assert!(!err.is_retryable());
+    let after = std::fs::read_dir(&path)
+        .unwrap()
+        .filter_map(|entry| {
+            let entry = entry.unwrap();
+            entry
+                .file_type()
+                .unwrap()
+                .is_file()
+                .then(|| (entry.file_name(), entry.metadata().unwrap().len()))
+        })
+        .collect::<BTreeMap<_, _>>();
+    assert_eq!(after, before);
+    std::fs::remove_dir_all(path).unwrap();
+}
+
+#[test]
+fn defaulted_property_backfill_cursor_survives_wal_and_checkpoint_recovery() {
+    let path = unique_test_dir("property_defaults_cursor_recovery");
+    let cursor_after_batch1;
+    let cursor_after_batch2;
+    let wal_len_before_final;
+    let prop_id = |db: &Database, table: &str, name: &str| {
+        let catalog = db.runtime.get().unwrap().catalog.clone();
+        let table_id = catalog
+            .table_id(hawdb_core::TableKind::Node, table)
+            .or_else(|| catalog.table_id(hawdb_core::TableKind::Relationship, table))
+            .unwrap();
+        catalog.property_descriptor_id(table_id, name).unwrap()
+    };
+
     {
         let mut db = Database::open(&path).unwrap();
-        let schemas = db.property_schemas().unwrap();
-        assert_eq!(schemas.len(), 3);
-        for (table, property, value_type) in [
-            ("Memory", "score", PropertyType::Float),
-            ("Memory", "kind", PropertyType::String),
-            ("LINKS", "weight", PropertyType::Int),
-        ] {
-            let schema = schema(&schemas, table, property);
-            assert_eq!(schema.value_type, value_type);
-            assert_eq!(schema.state, SchemaObjectState::Public);
-            assert_eq!(schema.default, None, "{table}.{property}");
+        for i in 0..8 {
+            db.query(&format!("CREATE (:CB {{id: 'n{i}'}})")).unwrap();
         }
-        assert_eq!(
-            node_value(&mut db, "Memory", "m1", "score"),
-            Value::Float(1.5)
-        );
-        assert_eq!(node_value(&mut db, "Memory", "m2", "score"), Value::Null);
-        assert_eq!(
-            node_value(&mut db, "Memory", "m3", "kind"),
-            Value::String("note".into())
-        );
-        db.query("CREATE (:Memory {id: 'm4'})").unwrap();
-        assert!(!node_map(&mut db, "Memory", "m4").contains_key("score"));
-
-        // The old database accepts a defaulted declaration and backfills it.
-        db.query("CREATE PROPERTY ON NODE TABLE Memory(rank) TYPE INT DEFAULT 0")
+        db.query("CREATE PROPERTY ON NODE TABLE CB(q) TYPE INT DEFAULT 42")
             .unwrap();
-        db.run_schema_maintenance().unwrap();
-        db.run_schema_maintenance().unwrap();
+        assert_eq!(schema_state(&db, "CB", "q"), SchemaObjectState::Backfill);
+        db.run_bounded_schema_maintenance(2).unwrap();
+        let id = prop_id(&db, "CB", "q");
+        cursor_after_batch1 = db
+            .runtime
+            .get()
+            .unwrap()
+            .catalog
+            .property_backfill_cursor(id)
+            .expect("first bounded batch must persist backfill cursor");
+    }
+
+    // Reopen via WAL replay without checkpoint: cursor is preserved.
+    {
+        let mut db = Database::open(&path).unwrap();
+        let id = prop_id(&db, "CB", "q");
+        assert_eq!(
+            db.runtime
+                .get()
+                .unwrap()
+                .catalog
+                .property_backfill_cursor(id),
+            Some(cursor_after_batch1)
+        );
+        db.run_bounded_schema_maintenance(2).unwrap();
+        cursor_after_batch2 = db
+            .runtime
+            .get()
+            .unwrap()
+            .catalog
+            .property_backfill_cursor(id)
+            .expect("second bounded batch must advance backfill cursor");
+        assert!(cursor_after_batch2 > cursor_after_batch1);
         db.checkpoint().unwrap();
     }
+
+    // Reopen from checkpoint: cursor survives checkpoint serialization.
     {
         let mut db = Database::open(&path).unwrap();
-        for id in ["m1", "m2", "m3", "m4"] {
-            assert_eq!(node_value(&mut db, "Memory", id, "rank"), Value::Int(0));
-        }
+        let id = prop_id(&db, "CB", "q");
         assert_eq!(
-            schema_state(&db, "Memory", "rank"),
-            SchemaObjectState::Public
+            db.runtime
+                .get()
+                .unwrap()
+                .catalog
+                .property_backfill_cursor(id),
+            Some(cursor_after_batch2)
+        );
+        wal_len_before_final = std::fs::metadata(active_wal_path(&path)).unwrap().len();
+        db.run_schema_maintenance().unwrap();
+        assert_eq!(schema_state(&db, "CB", "q"), SchemaObjectState::Validating);
+        assert_eq!(
+            db.runtime
+                .get()
+                .unwrap()
+                .catalog
+                .property_backfill_cursor(id),
+            None
         );
     }
+
+    // Tear the final batch (remaining fills + Validating) and recover.
+    let wal = active_wal_path(&path);
+    let wal_len_after_final = std::fs::metadata(&wal).unwrap().len();
+    assert!(wal_len_after_final > wal_len_before_final);
+    std::fs::OpenOptions::new()
+        .write(true)
+        .open(&wal)
+        .unwrap()
+        .set_len(wal_len_before_final + (wal_len_after_final - wal_len_before_final) / 2)
+        .unwrap();
+    let opened = Database::open_with_config(
+        &path,
+        DatabaseConfig {
+            recovery_mode: RecoveryMode::Strict,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    if opened.commit_epoch().is_err() {
+        drop(opened);
+        let plan =
+            DatabaseDoctor::plan_wal_tail_repair(&path, WalDoctorOptions::default()).unwrap();
+        DatabaseDoctor::apply_wal_tail_repair(
+            &path,
+            &plan,
+            plan.acknowledge_potential_data_loss(),
+            WalDoctorOptions::default(),
+        )
+        .unwrap();
+    } else {
+        drop(opened);
+    }
+
+    let mut db = Database::open(&path).unwrap();
+    let id = prop_id(&db, "CB", "q");
+    assert_eq!(schema_state(&db, "CB", "q"), SchemaObjectState::Backfill);
+    assert_eq!(
+        db.runtime
+            .get()
+            .unwrap()
+            .catalog
+            .property_backfill_cursor(id),
+        Some(cursor_after_batch2)
+    );
+    db.run_schema_maintenance().unwrap();
+    db.run_schema_maintenance().unwrap();
+    assert_eq!(schema_state(&db, "CB", "q"), SchemaObjectState::Public);
+    assert_eq!(
+        db.runtime
+            .get()
+            .unwrap()
+            .catalog
+            .property_backfill_cursor(id),
+        None
+    );
+    for i in 0..8 {
+        assert_eq!(
+            node_value(&mut db, "CB", &format!("n{i}"), "q"),
+            Value::Int(42)
+        );
+    }
+    drop(db);
     std::fs::remove_dir_all(path).unwrap();
+}
+
+#[test]
+fn alter_property_set_default_backfills_with_cursor_and_recovers() {
+    let path = unique_test_dir("alter_property_set_default");
+    let cursor_after_batch1;
+    let prop_id = |db: &Database, kind: hawdb_core::TableKind, table: &str, name: &str| {
+        let catalog = db.runtime.get().unwrap().catalog.clone();
+        let table_id = catalog.table_id(kind, table).unwrap();
+        catalog.property_descriptor_id(table_id, name).unwrap()
+    };
+
+    {
+        let mut db = Database::open(&path).unwrap();
+        db.query("CREATE NODE TABLE Item").unwrap();
+        db.query("CREATE PROPERTY ON NODE TABLE Item(score) TYPE DOUBLE")
+            .unwrap();
+        db.query("CREATE PROPERTY ON NODE TABLE Item(strict_flag) TYPE BOOL NOT NULL")
+            .unwrap();
+        db.query("CREATE PROPERTY ON NODE TABLE Item(empty_tag) TYPE STRING")
+            .unwrap();
+        db.query("CREATE RELATIONSHIP TABLE LINK").unwrap();
+        db.query("CREATE PROPERTY ON RELATIONSHIP TABLE LINK(weight) TYPE INT")
+            .unwrap();
+        // Advance all newly created empty properties to Public.
+        db.run_schema_maintenance().unwrap();
+        db.run_schema_maintenance().unwrap();
+        assert_eq!(
+            schema_state(&db, "Item", "score"),
+            SchemaObjectState::Public
+        );
+        assert_eq!(
+            schema_state(&db, "LINK", "weight"),
+            SchemaObjectState::Public
+        );
+
+        // Reject invalid defaults and non-existent properties before WAL append.
+        db.query("ALTER PROPERTY ON NODE TABLE Item(strict_flag) SET DEFAULT NULL")
+            .unwrap_err();
+        db.query("ALTER PROPERTY ON NODE TABLE Item(score) SET DEFAULT 'bad'")
+            .unwrap_err();
+        let err = db
+            .query("ALTER PROPERTY ON NODE TABLE MissingTable(score) SET DEFAULT 1")
+            .unwrap_err();
+        assert!(
+            matches!(err, HawDBError::Semantic(_)),
+            "expected Semantic for missing table, got: {err:?}"
+        );
+        let err = db
+            .query("ALTER PROPERTY ON NODE TABLE Item(missing) SET DEFAULT 1")
+            .unwrap_err();
+        assert!(
+            matches!(err, HawDBError::Semantic(_)),
+            "expected Semantic for missing property, got: {err:?}"
+        );
+
+        // Seed nodes: 6 lacking `score`, 1 explicit NULL, 1 present value.
+        for i in 0..6 {
+            db.query(&format!(
+                "CREATE (:Item {{id: 'n{i}', strict_flag: true, empty_tag: 'ok'}})"
+            ))
+            .unwrap();
+        }
+        db.query(
+            "CREATE (:Item {id: 'null_row', score: NULL, strict_flag: true, empty_tag: 'ok'})",
+        )
+        .unwrap();
+        db.query("CREATE (:Item {id: 'val_row', score: 9.5, strict_flag: false, empty_tag: 'ok'})")
+            .unwrap();
+        db.query("MATCH (a:Item {id: 'n0'}), (b:Item {id: 'n1'}) CREATE (a)-[:LINK {k: 1}]->(b)")
+            .unwrap();
+        db.query(
+            "MATCH (a:Item {id: 'n1'}), (b:Item {id: 'n2'}) CREATE (a)-[:LINK {k: 2, weight: 5}]->(b)",
+        )
+        .unwrap();
+
+        // When no row lacks the property, SET DEFAULT stays Public immediately.
+        db.query("ALTER PROPERTY ON NODE TABLE Item(empty_tag) SET DEFAULT 'fallback'")
+            .unwrap();
+        assert_eq!(
+            schema_state(&db, "Item", "empty_tag"),
+            SchemaObjectState::Public
+        );
+        // Reject duplicate SET DEFAULT once a default is attached.
+        db.query("ALTER PROPERTY ON NODE TABLE Item(empty_tag) SET DEFAULT 'other'")
+            .unwrap_err();
+
+        // Existing rows lack `score` and `weight`: transition atomically to Backfill.
+        db.query("ALTER PROPERTY ON NODE TABLE Item(score) SET DEFAULT 1.25")
+            .unwrap();
+        db.query("ALTER PROPERTY ON RELATIONSHIP TABLE LINK(weight) SET DEFAULT 3")
+            .unwrap();
+        assert_eq!(
+            schema_state(&db, "Item", "score"),
+            SchemaObjectState::Backfill
+        );
+        assert_eq!(
+            schema_state(&db, "LINK", "weight"),
+            SchemaObjectState::Backfill
+        );
+        // Reject SET DEFAULT while descriptor is not Public.
+        db.query("ALTER PROPERTY ON NODE TABLE Item(score) SET DEFAULT 2.0")
+            .unwrap_err();
+
+        // New writes created during Backfill receive the default immediately.
+        db.query("CREATE (:Item {id: 'during', strict_flag: true})")
+            .unwrap();
+        assert_eq!(
+            node_value(&mut db, "Item", "during", "score"),
+            Value::Float(1.25)
+        );
+        assert_eq!(
+            node_value(&mut db, "Item", "during", "empty_tag"),
+            Value::String("fallback".into())
+        );
+
+        // One bounded batch fills 2 records and persists the #1701 resume cursor.
+        db.run_bounded_schema_maintenance(2).unwrap();
+        let score_id = prop_id(&db, hawdb_core::TableKind::Node, "Item", "score");
+        cursor_after_batch1 = db
+            .runtime
+            .get()
+            .unwrap()
+            .catalog
+            .property_backfill_cursor(score_id)
+            .expect("bounded backfill must persist resume cursor");
+    }
+
+    // Reopen via WAL replay without checkpoint: default, state, and cursor survive.
+    {
+        let mut db = Database::open(&path).unwrap();
+        let score_id = prop_id(&db, hawdb_core::TableKind::Node, "Item", "score");
+        assert_eq!(
+            schema_state(&db, "Item", "score"),
+            SchemaObjectState::Backfill
+        );
+        assert_eq!(
+            db.runtime
+                .get()
+                .unwrap()
+                .catalog
+                .property_backfill_cursor(score_id),
+            Some(cursor_after_batch1)
+        );
+        let declared = schema(&db.property_schemas().unwrap(), "Item", "score")
+            .default
+            .clone()
+            .unwrap();
+        assert_eq!(declared.value, PropertyDefault::Value(Value::Float(1.25)));
+        db.checkpoint().unwrap();
+    }
+
+    // Reopen from checkpoint and finish maintenance.
+    {
+        let mut db = Database::open(&path).unwrap();
+        let score_id = prop_id(&db, hawdb_core::TableKind::Node, "Item", "score");
+        assert_eq!(
+            db.runtime
+                .get()
+                .unwrap()
+                .catalog
+                .property_backfill_cursor(score_id),
+            Some(cursor_after_batch1)
+        );
+        db.run_schema_maintenance().unwrap();
+        db.run_schema_maintenance().unwrap();
+        assert_eq!(
+            schema_state(&db, "Item", "score"),
+            SchemaObjectState::Public
+        );
+        assert_eq!(
+            schema_state(&db, "LINK", "weight"),
+            SchemaObjectState::Public
+        );
+        assert_eq!(
+            db.runtime
+                .get()
+                .unwrap()
+                .catalog
+                .property_backfill_cursor(score_id),
+            None
+        );
+        for i in 0..6 {
+            assert_eq!(
+                node_value(&mut db, "Item", &format!("n{i}"), "score"),
+                Value::Float(1.25)
+            );
+        }
+        assert_eq!(
+            node_value(&mut db, "Item", "null_row", "score"),
+            Value::Null
+        );
+        assert_eq!(
+            node_value(&mut db, "Item", "val_row", "score"),
+            Value::Float(9.5)
+        );
+        let r1 = db
+            .query("MATCH (:Item)-[r:LINK]->(:Item) WHERE r.k = 1 RETURN r.weight AS w")
+            .unwrap();
+        let r2 = db
+            .query("MATCH (:Item)-[r:LINK]->(:Item) WHERE r.k = 2 RETURN r.weight AS w")
+            .unwrap();
+        assert_eq!(r1.rows[0]["w"], Value::Int(3));
+        assert_eq!(r2.rows[0]["w"], Value::Int(5));
+    }
+
+    std::fs::remove_dir_all(path).unwrap();
+}
+
+#[test]
+fn alter_property_set_default_applies_in_same_batch_on_catalog_without_prior_defaults() {
+    let mut db = Database::new();
+    db.query("CREATE NODE TABLE Fresh").unwrap();
+    db.query("CREATE PROPERTY ON NODE TABLE Fresh(tag) TYPE STRING")
+        .unwrap();
+    db.run_schema_maintenance().unwrap();
+    db.run_schema_maintenance().unwrap();
+    assert_eq!(schema_state(&db, "Fresh", "tag"), SchemaObjectState::Public);
+
+    // Stage ALTER PROPERTY SET DEFAULT and CREATE in the same transaction on a
+    // catalog that previously had no property defaults declared.
+    let mut tx = db.begin_transaction().unwrap();
+    tx.query("ALTER PROPERTY ON NODE TABLE Fresh(tag) SET DEFAULT 'same_tx'")
+        .unwrap();
+    tx.query("CREATE (:Fresh {id: 'n1'})").unwrap();
+    tx.commit().unwrap();
+
+    assert_eq!(
+        node_value(&mut db, "Fresh", "n1", "tag"),
+        Value::String("same_tx".into())
+    );
 }

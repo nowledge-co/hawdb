@@ -44,11 +44,14 @@ impl GraphStore {
         let mut ops = [WalOp::CreateNode {
             id,
             label: label.to_string(),
-            properties: properties.clone(),
+            properties,
         }];
         fill_creation_defaults(catalog, &mut ops, &mut lazy_creation_clock(None));
         self.validate_constraints_for_ops(catalog, &ops)?;
         self.append_graph_wal_and_capture(catalog, &ops, true)?;
+        let [WalOp::CreateNode { properties, .. }] = ops else {
+            unreachable!("single CreateNode op");
+        };
         self.apply_create_node(catalog, id, label_id, properties);
         self.finish_non_relational_commit();
         Ok(id)
@@ -97,11 +100,14 @@ impl GraphStore {
         let mut ops = [WalOp::CreateNode {
             id,
             label: label.to_string(),
-            properties: properties.clone(),
+            properties,
         }];
         fill_creation_defaults(catalog, &mut ops, &mut lazy_creation_clock(None));
         self.validate_constraints_for_ops(catalog, &ops)?;
         self.append_graph_wal_and_capture(catalog, &ops, true)?;
+        let [WalOp::CreateNode { properties, .. }] = ops else {
+            unreachable!("single CreateNode op");
+        };
         self.apply_create_node(catalog, id, label_id, properties);
         self.finish_non_relational_commit();
         Ok((id, true))
@@ -115,13 +121,13 @@ impl GraphStore {
         rel_type: &str,
         mut properties: BTreeMap<String, Value>,
     ) -> Result<RelId> {
-        if self.node_owned(source)?.is_none() {
+        if !self.contains_node(source)? {
             return Err(HawDBError::Storage(format!(
                 "source node {} does not exist",
                 source.0
             )));
         }
-        if self.node_owned(target)?.is_none() {
+        if !self.contains_node(target)? {
             return Err(HawDBError::Storage(format!(
                 "target node {} does not exist",
                 target.0
@@ -135,16 +141,18 @@ impl GraphStore {
         );
         let rel_type_id = catalog.get_or_create_rel_type(rel_type);
         let id = RelId(self.next_rel_id);
-        let mut ops = [WalOp::CreateRelationship {
+        let ops = [WalOp::CreateRelationship {
             id,
             source,
             target,
             rel_type: rel_type.to_string(),
-            properties: properties.clone(),
+            properties,
         }];
-        fill_creation_defaults(catalog, &mut ops, &mut lazy_creation_clock(None));
         self.validate_constraints_for_ops(catalog, &ops)?;
         self.append_graph_wal_and_capture(catalog, &ops, true)?;
+        let [WalOp::CreateRelationship { properties, .. }] = ops else {
+            unreachable!("single CreateRelationship op");
+        };
         self.apply_create_relationship(id, source, target, rel_type_id, properties);
         self.finish_non_relational_commit();
         Ok(id)
@@ -1205,6 +1213,9 @@ impl GraphStore {
             }
             if self.node_owned(relationship.target)?.is_some_and(|target| {
                 target_label_id.is_none_or(|label| target.labels.contains(&label))
+                    && update.target_filter.as_ref().is_none_or(|filter| {
+                        property_filter_matches(filter, target.id.0, &target.properties)
+                    })
             }) {
                 ids.push(relationship.id);
             }
@@ -1507,16 +1518,20 @@ impl GraphStore {
         properties: &BTreeMap<String, Value>,
     ) -> Result<Option<RelId>> {
         let mut found = None;
-        self.visit_adjacent_relationships_owned(
+        // Match the key first; fetch the record only for candidate edges to
+        // `target` (#2161: checkpointed entries carry no record).
+        self.visit_adjacent_relationship_refs(
             source,
             Some(rel_type_id),
             AdjacencyDirection::Outgoing,
             |relationship| {
-                if relationship.target == target && &relationship.properties == properties {
+                if relationship.target == target
+                    && relationship.with_record(|record| &record.properties == properties)?
+                {
                     found = Some(relationship.id);
-                    GraphScanControl::Stop
+                    Ok(GraphScanControl::Stop)
                 } else {
-                    GraphScanControl::Continue
+                    Ok(GraphScanControl::Continue)
                 }
             },
         )?;
@@ -1531,19 +1546,56 @@ impl GraphStore {
         properties: &BTreeMap<String, Value>,
     ) -> Result<Option<RelId>> {
         let mut found = None;
-        self.visit_adjacent_relationships_owned(
+        self.visit_adjacent_relationship_refs(
             source,
             Some(rel_type_id),
             AdjacencyDirection::Outgoing,
             |relationship| {
                 if relationship.target == target
-                    && properties_contain_all(&relationship.properties, properties)
+                    && (properties.is_empty()
+                        || relationship.with_record(|record| {
+                            properties_contain_all(&record.properties, properties)
+                        })?)
                 {
                     found = Some(relationship.id);
-                    GraphScanControl::Stop
+                    Ok(GraphScanControl::Stop)
                 } else {
-                    GraphScanControl::Continue
+                    Ok(GraphScanControl::Continue)
                 }
+            },
+        )?;
+        Ok(found)
+    }
+
+    pub(super) fn find_relationships_by_property_subset(
+        &self,
+        source: NodeId,
+        target: NodeId,
+        rel_type_id: RelTypeId,
+        properties: &BTreeMap<String, Value>,
+        overrides: &BTreeMap<RelId, BTreeMap<String, Value>>,
+    ) -> Result<Vec<RelId>> {
+        let mut found = Vec::new();
+        self.visit_adjacent_relationship_refs(
+            source,
+            Some(rel_type_id),
+            AdjacencyDirection::Outgoing,
+            |relationship| {
+                if relationship.target == target {
+                    let matches = if properties.is_empty() {
+                        true
+                    } else if let Some(updated) = overrides.get(&relationship.id) {
+                        properties_contain_all(updated, properties)
+                    } else {
+                        relationship.with_record(|record| {
+                            properties_contain_all(&record.properties, properties)
+                        })?
+                    };
+                    if matches {
+                        found.push(relationship.id);
+                    }
+                }
+                Ok(GraphScanControl::Continue)
             },
         )?;
         Ok(found)
@@ -1557,14 +1609,14 @@ impl GraphStore {
         relationship: RelId,
     ) -> Result<Vec<WalOp>> {
         let mut ops = Vec::new();
-        if self.node_owned(source)?.is_none() {
+        if !self.contains_node(source)? {
             ops.push(WalOp::CreateNode {
                 id: source,
                 label: request.source_label.clone(),
                 properties: request.source_properties.clone(),
             });
         }
-        if self.node_owned(target)?.is_none() {
+        if !self.contains_node(target)? {
             ops.push(WalOp::CreateNode {
                 id: target,
                 label: request.target_label.clone(),
@@ -1934,11 +1986,11 @@ impl GraphStore {
         detach: bool,
         max_operations: usize,
     ) -> Result<Vec<WalOp>> {
+        ensure_graph_read_flags_usable(&self.integrity_poisoned, &self.post_wal_apply_poisoned)?;
         let mut relationship_ids = BTreeSet::new();
         for id in ids {
-            for relationship in self.relationship_records_owned() {
-                let relationship = relationship?;
-                if relationship.source == *id || relationship.target == *id {
+            for direction in [AdjacencyDirection::Outgoing, AdjacencyDirection::Incoming] {
+                self.visit_adjacent_relationship_refs(*id, None, direction, |relationship| {
                     if !detach {
                         return Err(HawDBError::Storage(format!(
                             "node {} has relationships; use DETACH DELETE",
@@ -1951,7 +2003,8 @@ impl GraphStore {
                             "mutation would exceed max_mutation_operations {max_operations}"
                         )));
                     }
-                }
+                    Ok(GraphScanControl::Continue)
+                })?;
             }
         }
         if ids.len() > max_operations {
@@ -2096,5 +2149,222 @@ pub(super) fn internal_id_candidates(
             _ => None,
         },
         _ => None,
+    }
+}
+
+#[cfg(test)]
+mod endpoint_existence_tests {
+    use super::*;
+
+    struct Fixture(std::path::PathBuf);
+    impl Drop for Fixture {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn create_relationship_checks_endpoints_without_cloning_large_node_properties() {
+        let dir = std::env::temp_dir().join(format!(
+            "hawdb-graph-mutation-endpoints-{}",
+            hawdb_core::generate_uuidv7().unwrap()
+        ));
+        let _fixture = Fixture(dir.clone());
+        let mut catalog = Catalog::default();
+        let mut store = GraphStore::open_with_durability_and_replay_config(
+            &dir,
+            &mut catalog,
+            DurabilityPolicy::SyncOnCheckpoint,
+            WalReplayConfig {
+                residency_mode: StorageResidencyMode::OutOfCore,
+                ..WalReplayConfig::default()
+            },
+        )
+        .unwrap();
+
+        let big_payload = "x".repeat(64 * 1024);
+        let a = store
+            .create_node(
+                &mut catalog,
+                "Item",
+                BTreeMap::from([("payload".into(), Value::String(big_payload.clone()))]),
+            )
+            .unwrap();
+        let b = store
+            .create_node(
+                &mut catalog,
+                "Item",
+                BTreeMap::from([("payload".into(), Value::String(big_payload))]),
+            )
+            .unwrap();
+
+        // Missing source/target return exact error messages.
+        let missing = NodeId(999_999);
+        assert_eq!(
+            store
+                .create_relationship(&mut catalog, missing, b, "LINK", BTreeMap::new())
+                .unwrap_err()
+                .to_string(),
+            "storage error: source node 999999 does not exist"
+        );
+        assert_eq!(
+            store
+                .create_relationship(&mut catalog, a, missing, "LINK", BTreeMap::new())
+                .unwrap_err()
+                .to_string(),
+            "storage error: target node 999999 does not exist"
+        );
+
+        // Resident endpoint validation must not clone the 64 KiB node payloads.
+        let obs = crate::test_allocator::AllocationObservation::start_all();
+        store
+            .create_relationship(&mut catalog, a, b, "LINK", BTreeMap::new())
+            .unwrap();
+        let stats = obs.finish_stats();
+        assert!(
+            stats.allocated_bytes < 32 * 1024,
+            "create_relationship cloned endpoint node payloads: {stats:?}"
+        );
+
+        // Out-of-core canonical endpoints succeed, and tombstoned endpoints fail closed.
+        store.checkpoint(&catalog).unwrap();
+        assert!(store.is_out_of_core());
+        let obs = crate::test_allocator::AllocationObservation::start_all();
+        store
+            .create_relationship(&mut catalog, a, b, "LINK", BTreeMap::new())
+            .unwrap();
+        let ooc_stats = obs.finish_stats();
+        assert!(
+            ooc_stats.allocated_bytes < 32 * 1024,
+            "out-of-core create_relationship decoded endpoint payloads: {ooc_stats:?}"
+        );
+
+        let deleted = store
+            .delete_nodes(
+                &mut catalog,
+                "Item",
+                Some(&PropertyFilter::IdEq {
+                    value: Value::Int(b.0 as i64),
+                }),
+                true,
+            )
+            .unwrap();
+        assert_eq!(deleted, vec![b]);
+        assert_eq!(
+            store
+                .create_relationship(&mut catalog, a, b, "LINK", BTreeMap::new())
+                .unwrap_err()
+                .to_string(),
+            format!("storage error: target node {} does not exist", b.0)
+        );
+    }
+
+    #[test]
+    fn delete_node_ops_bounded_uses_adjacency_and_preserves_invariants() {
+        let dir = std::env::temp_dir().join(format!(
+            "hawdb-delete-node-ops-{}",
+            hawdb_core::generate_uuidv7().unwrap()
+        ));
+        let _fixture = Fixture(dir.clone());
+        let mut catalog = Catalog::default();
+        let mut store = GraphStore::open_with_durability_and_replay_config(
+            &dir,
+            &mut catalog,
+            DurabilityPolicy::SyncOnCheckpoint,
+            WalReplayConfig {
+                residency_mode: StorageResidencyMode::OutOfCore,
+                ..WalReplayConfig::default()
+            },
+        )
+        .unwrap();
+
+        let big = "z".repeat(64 * 1024);
+        let isolated = store
+            .create_node(&mut catalog, "Item", BTreeMap::new())
+            .unwrap();
+        let a = store
+            .create_node(&mut catalog, "Item", BTreeMap::new())
+            .unwrap();
+        let b = store
+            .create_node(&mut catalog, "Item", BTreeMap::new())
+            .unwrap();
+        let self_loop = store
+            .create_relationship(
+                &mut catalog,
+                a,
+                a,
+                "LOOP",
+                BTreeMap::from([("payload".into(), Value::String(big.clone()))]),
+            )
+            .unwrap();
+        let cross = store
+            .create_relationship(
+                &mut catalog,
+                a,
+                b,
+                "LINK",
+                BTreeMap::from([("payload".into(), Value::String(big))]),
+            )
+            .unwrap();
+
+        let assert_invariants = |s: &GraphStore, check_no_clone: bool| {
+            // !detach names the first conflicting node in input order (skipping isolated).
+            assert_eq!(
+                s.delete_node_ops_bounded(&[isolated, b, a], false, 100)
+                    .unwrap_err()
+                    .to_string(),
+                format!(
+                    "storage error: node {} has relationships; use DETACH DELETE",
+                    b.0
+                )
+            );
+            // Self-loop, dual-endpoint delete, and duplicate ids deduplicate RelIds in sorted order.
+            let obs = crate::test_allocator::AllocationObservation::start_all();
+            let ops = s.delete_node_ops_bounded(&[a, b, a], true, 5).unwrap();
+            let stats = obs.finish_stats();
+            let summary = ops
+                .into_iter()
+                .map(|op| match op {
+                    WalOp::DeleteRelationship { id } => (0u8, id.0),
+                    WalOp::DeleteNode { id } => (1u8, id.0),
+                    other => panic!("unexpected op: {other:?}"),
+                })
+                .collect::<Vec<_>>();
+            assert_eq!(
+                summary,
+                vec![(0, self_loop.0), (0, cross.0), (1, a.0), (1, b.0), (1, a.0),]
+            );
+            if check_no_clone {
+                assert!(
+                    stats.allocated_bytes < 32 * 1024,
+                    "delete_node_ops_bounded cloned 64 KiB relationship payload: {stats:?}"
+                );
+            }
+            // max_operations counts unique RelIds + ids.len(): 2 + 3 = 5 passes, 4 fails.
+            assert!(s
+                .delete_node_ops_bounded(&[a, b, a], true, 4)
+                .unwrap_err()
+                .to_string()
+                .contains("max_mutation_operations 4"));
+        };
+
+        // 1. Resident delta.
+        assert_invariants(&store, true);
+
+        // 2. Out-of-core checkpointed WITH canonical adjacency index.
+        store.checkpoint(&catalog).unwrap();
+        assert!(store.is_out_of_core());
+        assert!(store.canonical_adjacency.is_some());
+        assert_invariants(&store, false);
+
+        // 3. Out-of-core checkpointed WITHOUT canonical adjacency index (endpoint-scan fallback).
+        store.canonical_adjacency = None;
+        assert_invariants(&store, false);
+
+        // 4. Poisoned store fails closed.
+        store
+            .integrity_poisoned
+            .store(true, std::sync::atomic::Ordering::Release);
+        assert!(store.delete_node_ops_bounded(&[a], true, 100).is_err());
     }
 }

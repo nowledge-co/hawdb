@@ -121,4 +121,6 @@ pub(in crate::relational::row_page::publication) use reader::{
 mod reader;
 
 mod schema;
-pub(in crate::relational::row_page::publication) use schema::{clone_schema, same_schema};
+pub(in crate::relational::row_page::publication) use schema::{
+    clone_schema, same_incremental_schema, same_schema,
+};

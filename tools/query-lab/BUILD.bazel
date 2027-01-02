@@ -6,7 +6,7 @@ rust_library(
     name = "query_lab",
     crate_name = "query_lab",
     crate_root = "src/lib.rs",
-    srcs = glob(["src/**/*.rs"], exclude = ["src/main.rs"]),
+    srcs = glob(["src/**/*.rs"], exclude = ["src/main.rs", "src/bin/**/*.rs"]),
     edition = "2024",
     tags = ["manual"],
     deps = [

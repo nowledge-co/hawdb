@@ -15,12 +15,12 @@
 //! Embedded graph and search-projection coordination for host applications.
 
 use crate::search::{
-    AdaptiveVectorSearchOptions, CompressedVectorSearchMode, SearchFallbackReasonCode,
-    SearchLexicalProductionQualificationReport, SearchOutOfCoreConfig,
-    SearchOutOfCoreDocumentLookup, SearchOutOfCoreHydrationOutput, SearchOutOfCoreMetrics,
-    SearchOutOfCoreReader, SearchProjectionKind, SearchQueryOptions, SearchRangeReadConfig,
-    VectorRecallProductionQualificationReport, VectorRecallValidationOptions,
-    VectorRecallValidationReport, VectorSearchExecutionOptions,
+    CompressedVectorSearchMode, LexicalQueryTermPolicy, SearchFallbackReasonCode,
+    SearchLexicalOversizedTermPolicy, SearchLexicalProductionQualificationReport,
+    SearchLexicalTermPolicy, SearchOutOfCoreConfig, SearchOutOfCoreDocumentLookup,
+    SearchOutOfCoreHydrationOutput, SearchOutOfCoreMetrics, SearchOutOfCoreReader,
+    SearchProjectionKind, SearchRangeReadConfig, VectorRecallProductionQualificationReport,
+    VectorRecallValidationOptions, VectorRecallValidationReport, VectorSearchExecutionOptions,
     NOWLEDGE_SEARCH_PROJECTION_SCAN_FILTER_FIELDS,
 };
 use crate::search_projection_evidence::{
@@ -30,20 +30,18 @@ use crate::search_projection_evidence::{
 use crate::{
     cypher, BackgroundMaintenanceOptions, BackgroundMaintenanceSummary, BackgroundWorkHint,
     BackgroundWorkPlan, BoundedReadQueryOutput, Database, DatabaseConfig, DatabaseReadTransaction,
-    ExternallyOwnedRowsToken, GraphRagGeneratedQuery, GraphRagSchemaContext,
-    GraphRagSchemaContextOptions, HawDBError, HawDBLightningBootstrapManifest,
+    ExternallyOwnedRowsToken, HawDBError, HawDBLightningBootstrapManifest,
     HawDBLightningInitialImportApplyReport, HawDBLightningInitialImportCheckpoint,
     HawDBLightningInitialImportCutoverCatchUpReport, HawDBLightningInitialImportDocumentIdentity,
-    HawDBLightningInitialImportRecoveryReadinessReport, KnowledgeRetrievalOutput,
-    KnowledgeRetrievalRequest, LocalQosPolicy, LocalQosState, NowledgeGraphStatement,
-    PlanCacheLookup, QueryOutput, QueryStreamOptions, QueryStreamReport, ReadBudgetResource,
-    ReadExecutionProfile, Result, ScheduledSearchProjectionCatchUpReport, SearchCheckpointReport,
-    SearchDocument, SearchIndex, SearchProjectionCatchUpReport, SearchProjectionChangeBatch,
-    SearchProjectionChangefeedReadiness, SearchProjectionCleanupOptions,
-    SearchProjectionCleanupReport, SearchProjectionDelta, SearchProjectionDeltaReport,
-    SearchProjectionFreshness, SearchProjectionGraphDeltaRequest, SearchProjectionProbeOptions,
-    SearchProjectionRelationalDelta, StorageResourceProfileLimits, StorageResourceProfileReport,
-    TelemetrySink, Value, STORAGE_RESOURCE_PROFILE_PROTOCOL,
+    HawDBLightningInitialImportRecoveryReadinessReport, LocalQosPolicy, LocalQosState,
+    NowledgeGraphStatement, PlanCacheLookup, QueryOutput, QueryStreamOptions, QueryStreamReport,
+    ReadBudgetResource, ReadExecutionProfile, Result, ScheduledSearchProjectionCatchUpReport,
+    SearchCheckpointReport, SearchDocument, SearchIndex, SearchProjectionCatchUpReport,
+    SearchProjectionChangeBatch, SearchProjectionChangefeedReadiness,
+    SearchProjectionCleanupOptions, SearchProjectionCleanupReport, SearchProjectionDelta,
+    SearchProjectionDeltaReport, SearchProjectionFreshness, SearchProjectionGraphDeltaRequest,
+    SearchProjectionProbeOptions, SearchProjectionRelationalDelta, StorageResourceProfileLimits,
+    StorageResourceProfileReport, TelemetrySink, Value, STORAGE_RESOURCE_PROFILE_PROTOCOL,
 };
 use crate::{
     graph_route_readiness::NMEM_GRAPH_ROUTE_READINESS_PROTOCOL,
@@ -61,7 +59,114 @@ use crate::{
     },
 };
 use hawdb_core::{RuntimeAdmissionWait, RuntimeTaskContext};
+mod external_read;
+mod graph;
+mod options;
+mod projections;
+mod reports;
+use external_read::*;
+pub use graph::EmbeddedGraph;
+pub use options::{
+    EmbeddedStoreOpenDiagnosticOptions, EmbeddedStoreOpenOptions, QualifiedOutOfCoreSearchOptions,
+    SearchProjectionOpenMode, SearchProjectionRole,
+};
+use projections::*;
+pub use projections::{
+    InitialImportProjectionPending, OutOfCoreSearchCandidateOutput, OutOfCoreSearchProjection,
+    SearchHydrationOutput, SearchProjection, SearchProjectionDocumentLookup,
+    SearchProjectionMetadataLookup,
+};
+use reports::*;
+pub use reports::{
+    EmbeddedReadOptions, EmbeddedReadOutput, EmbeddedStoreOpenReport, ReadinessOptions,
+};
+
+pub use hawdb_readiness::runtime_status::{
+    EmbeddedProductionStatus, EmbeddedRuntimeStatus, SearchProjectionRefreshFailure,
+    PRODUCTION_STATUS_PROTOCOL, RUNTIME_STATUS_PROTOCOL,
+};
+
+pub use hawdb_readiness::cutover::{
+    CutoverControls, CutoverControlsReport, ReadControl, WorkControl,
+};
+
+pub use hawdb_readiness::contracts::{
+    EmbeddedReadSnapshotBudget, EmbeddedReadSnapshotReport, EmbeddedStorageRecoveryReport,
+    StorageLifecycleActionKind, StorageLifecycleDecision, READ_SNAPSHOT_REPORT_PROTOCOL,
+    STORAGE_LIFECYCLE_DECISION_PROTOCOL,
+};
+
+#[cfg(test)]
+mod storage_lifecycle_facade_tests {
+    use super::*;
+    use std::any::TypeId;
+
+    #[test]
+    fn facade_reexports_storage_lifecycle_contracts_without_conversion() {
+        assert_eq!(
+            TypeId::of::<EmbeddedStorageRecoveryReport>(),
+            TypeId::of::<hawdb_readiness::contracts::EmbeddedStorageRecoveryReport>(),
+        );
+        assert_eq!(
+            TypeId::of::<StorageLifecycleDecision>(),
+            TypeId::of::<hawdb_readiness::contracts::StorageLifecycleDecision>(),
+        );
+        assert_eq!(
+            TypeId::of::<StorageLifecycleActionKind>(),
+            TypeId::of::<hawdb_readiness::contracts::StorageLifecycleActionKind>(),
+        );
+    }
+
+    #[test]
+    fn facade_reexports_read_snapshot_contracts_without_conversion() {
+        assert_eq!(
+            TypeId::of::<EmbeddedReadSnapshotBudget>(),
+            TypeId::of::<hawdb_readiness::contracts::EmbeddedReadSnapshotBudget>(),
+        );
+        assert_eq!(
+            TypeId::of::<EmbeddedReadSnapshotReport>(),
+            TypeId::of::<hawdb_readiness::contracts::EmbeddedReadSnapshotReport>(),
+        );
+        assert_eq!(
+            READ_SNAPSHOT_REPORT_PROTOCOL,
+            hawdb_readiness::contracts::READ_SNAPSHOT_REPORT_PROTOCOL,
+        );
+    }
+}
+
+pub use hawdb_readiness::source_mutation::{
+    source_mutation_dual_write_evidence_all_ready, source_mutation_dual_write_readiness,
+    source_mutation_family_requirements, SourceMutationDualWriteEvidence,
+    SourceMutationDualWriteReadinessReport, SourceMutationFamilyRequirement,
+    REQUIRED_SOURCE_MUTATION_FAMILIES, SOURCE_MUTATION_DUAL_WRITE_READINESS_PROTOCOL,
+    SOURCE_MUTATION_FAMILY_CONTENT_REFRESH_REPARSE, SOURCE_MUTATION_FAMILY_GRAPH_DELETE,
+    SOURCE_MUTATION_FAMILY_INDEXED_TRANSITION, SOURCE_MUTATION_FAMILY_INGEST_CREATE,
+    SOURCE_MUTATION_FAMILY_LIFECYCLE, SOURCE_MUTATION_FAMILY_PATCH_DELETE,
+    SOURCE_MUTATION_FAMILY_REVISION_EDGES, SOURCE_MUTATION_FAMILY_SEARCH_PROJECTION_EFFECTS,
+};
+
+pub const OPEN_REPORT_PROTOCOL: &str = "hawdb-nowledge-mem-open-report";
+pub use hawdb_readiness::previous_wrapper_preflight::{
+    CUTOVER_CONTROLS_PROTOCOL, LIBRARY_READINESS_PROTOCOL,
+    NOWLEDGE_QUERY_RUNTIME_PREFLIGHT_PROTOCOL, OPERATIONS_READINESS_PROTOCOL,
+};
+
+pub use hawdb_route_ownership::graph::{
+    graph_read_route_catalog_digest, graph_read_route_spec, graph_read_route_spec_json,
+    graph_read_route_specs_json, required_query_families_for_route, GraphReadRouteEvidenceKind,
+    GraphReadRouteOwner, GraphReadRouteSpec, GRAPH_READ_ROUTE_CATALOG_VERSION,
+    GRAPH_READ_ROUTE_SPECS, REQUIRED_BOUNDED_READ_ROUTES, SEARCH_ROUTE,
+};
+
+pub const DEFAULT_READ_MAX_ROWS: usize = 512;
+pub const DEFAULT_READ_MAX_ESTIMATED_PAYLOAD_BYTES: usize = 4 * 1024 * 1024;
+
 mod concurrent_owner;
+mod search_metadata;
+pub use search_metadata::{
+    SearchMetadataInspection, SearchMetadataInspectionLimits, SearchMetadataInspectionReport,
+    SearchMetadataInspectionResources,
+};
 mod incremental_search;
 mod read_execution;
 mod resident_read;
@@ -75,10 +180,17 @@ mod search_read;
 mod search_refresh_health;
 mod system_schema;
 use resident_read::ResidentProjectionRef;
+mod graph_top_k;
+pub use graph_top_k::GraphTopK;
 mod handle;
+mod owned_transaction;
 mod registered_search;
 use handle::*;
-pub use handle::{search_projection_delta_bytes, EmbeddedReadSnapshot, EmbeddedStoreHandle};
+pub use handle::{
+    search_projection_delta_bytes, EmbeddedReadLimits, EmbeddedReadSnapshot,
+    EmbeddedStorageReclamationReport, EmbeddedStoreHandle, ProjectionAccess, ProjectionQueryReport,
+    ReclaimableStorageInventory,
+};
 use hawdb_optimizer::AdaptiveVectorBackendPolicy;
 use hawdb_qos::{
     IoConcurrencyBudget, RuntimeGovernor, RuntimeGovernorConfig, RuntimeGovernorSnapshot,
@@ -115,16 +227,22 @@ pub use hawdb_readiness::slow_query::{
     SlowQueryReport, SlowQueryReportRecord, SLOW_QUERY_REPORT_PROTOCOL,
 };
 pub use hawdb_readiness::{ReadinessAreaMap, ReadinessAreaSummary};
+pub use owned_transaction::{EmbeddedOwnedTransaction, EmbeddedOwnedTransactionCommitError};
 
-pub use incremental_search::{IncrementalSearchMaintenanceOptions, SearchMaintenanceAdmission};
+pub use incremental_search::{
+    IncrementalSearchMaintenanceOptions, SearchMaintenanceAdmission, SearchMaintenancePermit,
+    SearchMaintenancePriority, SearchProjectionBatchPublishOptions, SearchProjectionCheckpoint,
+    SearchProjectionDurability,
+};
 pub use registered_search::{
     DefinedSearchProjectionConsumer, PreparedSearchProjectionConsumerUpdate,
     RegisteredSearchProjectionConsumer,
 };
 pub use search_projection_rebuild::{
-    GraphOnlySearchProjectionRebuild, SearchProjectionRebuildOptions, SearchProjectionRebuildPhase,
-    SearchProjectionRebuildProgress, SearchProjectionRebuildReport, SearchProjectionRebuildSource,
-    SearchProjectionRebuildVerification,
+    GraphOnlySearchProjectionRebuild, ResumableSearchProjectionRebuildReport,
+    SearchProjectionRebuildCheckpointInfo, SearchProjectionRebuildOptions,
+    SearchProjectionRebuildPhase, SearchProjectionRebuildProgress, SearchProjectionRebuildReport,
+    SearchProjectionRebuildSource, SearchProjectionRebuildVerification,
 };
 
 #[cfg(test)]
@@ -186,23 +304,27 @@ use hawdb_search::candidate_evidence::{
 };
 pub use hawdb_search::candidate_evidence::{
     search_candidate_shadow_evidence_json, BoundedSearchCandidateOutput,
-    ExhaustiveSearchCandidates, RetrievalProjectionAdvisor, SearchCandidateExhaustionError,
-    SearchCandidateFieldSummary, SearchCandidateFilterPushdownEvidence, SearchCandidateOutput,
-    SearchCandidateReadinessOptions, SearchCandidateReadinessReport, SearchCandidateReport,
-    SearchCandidateRequest, SearchCandidateShadowAccumulator, SearchCandidateShadowEvidence,
-    SEARCH_CANDIDATE_EVIDENCE_ROUTE, SEARCH_CANDIDATE_EVIDENCE_SOURCE,
-    SEARCH_CANDIDATE_PRIMARY_ENGINE, SEARCH_CANDIDATE_READINESS_PROTOCOL,
-    SEARCH_CANDIDATE_REPORT_PROTOCOL, SEARCH_CANDIDATE_SHADOW_ENGINE,
-    SEARCH_CANDIDATE_SHADOW_EVIDENCE_PROTOCOL, SEARCH_CANDIDATE_TRACE_EVIDENCE_SOURCE,
-    SEARCH_CANDIDATE_TRACE_PRIMARY_ENGINE, SEARCH_CANDIDATE_TRACE_SHADOW_ENGINE,
+    ExhaustiveSearchCandidates, ExternalEligibleIds, HybridExecutionDiagnostics,
+    RetrievalProjectionAdvisor, SearchCandidateExhaustionError, SearchCandidateFieldSummary,
+    SearchCandidateFilterPushdownEvidence, SearchCandidateOutput, SearchCandidateReadinessOptions,
+    SearchCandidateReadinessReport, SearchCandidateReport, SearchCandidateRequest,
+    SearchCandidateShadowAccumulator, SearchCandidateShadowEvidence, SharedSearchEligibility,
+    SharedSearchEligibilityStats, TypedSearchCandidateRequest, SEARCH_CANDIDATE_EVIDENCE_ROUTE,
+    SEARCH_CANDIDATE_EVIDENCE_SOURCE, SEARCH_CANDIDATE_PRIMARY_ENGINE,
+    SEARCH_CANDIDATE_READINESS_PROTOCOL, SEARCH_CANDIDATE_REPORT_PROTOCOL,
+    SEARCH_CANDIDATE_SHADOW_ENGINE, SEARCH_CANDIDATE_SHADOW_EVIDENCE_PROTOCOL,
+    SEARCH_CANDIDATE_TRACE_EVIDENCE_SOURCE, SEARCH_CANDIDATE_TRACE_PRIMARY_ENGINE,
+    SEARCH_CANDIDATE_TRACE_SHADOW_ENGINE,
 };
 use std::collections::{BTreeMap, BTreeSet};
 use std::mem::size_of;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::{Arc, Mutex, RwLock, RwLockReadGuard};
 use std::time::Instant;
 
+#[cfg(test)]
+mod admission_capacity_fit_tests;
 #[cfg(test)]
 mod admission_sizing_tests;
 #[cfg(test)]
@@ -222,6 +344,10 @@ mod exact_candidate_tests;
 mod out_of_core_working_memory_tests;
 #[cfg(test)]
 mod projection_id_page_tests;
+#[cfg(test)]
+mod read_limits_tests;
+#[cfg(test)]
+mod typed_candidate_tests;
 
 #[cfg(test)]
 mod runtime_status_facade_tests {
@@ -287,6 +413,43 @@ pub fn graph_config_with_search_mode(
     }
 }
 
+/// Fits the per-request memory a typed read or transaction reserves into what
+/// the runtime governor can ever admit. Every typed request reserves
+/// `execution_memory.query_memory_bytes` plus the read result limit; a request
+/// larger than the governor's capacity can never be admitted, so under a small
+/// cgroup limit (capacity is a fraction of it) every query would fail with the
+/// non-retryable `memory_saturated`. A configuration that exceeds the capacity
+/// is shrunk to half of it (the result limit keeps at most a quarter of that
+/// half, the query memory the rest; neither goes below 1 MiB), matching
+/// `RuntimeWorkRequest::fitted_to_memory_capacity`, so a Foreground and a
+/// Background request can still be admitted together. A configuration that
+/// already fits is left unchanged. The capacity is read once at open; a later
+/// change of the sensed limit does not re-fit it.
+pub(crate) fn fit_config_to_memory_capacity(config: &mut DatabaseConfig, capacity: u64) -> bool {
+    const FLOOR: u64 = 1 << 20;
+    let capacity = capacity.max(2 * FLOOR);
+    let query = u64::try_from(config.execution_memory.query_memory_bytes.get()).unwrap_or(u64::MAX);
+    let result = config
+        .max_read_result_payload_bytes
+        .map_or(0, |bytes| u64::try_from(bytes).unwrap_or(u64::MAX));
+    if query.saturating_add(result) <= capacity {
+        return false;
+    }
+    let half = capacity / 2;
+    let fitted_result = result.min((half / 4).max(FLOOR));
+    let fitted_query = query.min(half.saturating_sub(fitted_result)).max(FLOOR);
+    if config.max_read_result_payload_bytes.is_some() {
+        config.max_read_result_payload_bytes = usize::try_from(fitted_result).ok();
+    }
+    if let Some(bytes) = usize::try_from(fitted_query)
+        .ok()
+        .and_then(std::num::NonZeroUsize::new)
+    {
+        config.execution_memory.query_memory_bytes = bytes;
+    }
+    true
+}
+
 fn default_embedded_runtime_governor(
     path: &Path,
     database_config: &DatabaseConfig,
@@ -302,1954 +465,15 @@ fn default_embedded_runtime_governor(
     )
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct EmbeddedStoreOpenOptions {
-    pub graph_path: PathBuf,
-    pub search_projection_path: Option<PathBuf>,
-    pub search_projection_open_mode: SearchProjectionOpenMode,
-    pub mode: GraphMode,
-    pub database_config: Option<DatabaseConfig>,
-    pub compressed_vector_search_mode: CompressedVectorSearchMode,
-    pub adaptive_vector_backend_policy: AdaptiveVectorBackendPolicy,
-    pub retrieval_projection_advisor: RetrievalProjectionAdvisor,
-    pub search_range_read_config: Option<SearchRangeReadConfig>,
-    pub system_schema_registries: Vec<crate::SchemaMigrationRegistry>,
-    /// Relational tables the host declares never feed its search projection.
-    /// See [`Self::with_non_projection_relational_tables`].
-    pub non_projection_relational_tables: Vec<String>,
-    /// Search projection kinds whose documents only the host writes.
-    /// See [`Self::with_externally_owned_search_kinds`].
-    pub externally_owned_search_kinds: BTreeSet<SearchProjectionKind>,
-    /// Rewrite the ownership records at open instead of comparing them.
-    /// See [`Self::with_externally_owned_search_kinds_reset`].
-    pub externally_owned_search_kinds_reset: bool,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct QualifiedOutOfCoreSearchOptions {
-    pub config: SearchOutOfCoreConfig,
-    pub qualification: SearchLexicalProductionQualificationReport,
-    pub expected_identity: crate::ProductionQualificationIdentity,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum SearchProjectionOpenMode {
-    FullResidencyMaintenance,
-    IncrementalMaintenance(Box<IncrementalSearchMaintenanceOptions>),
-    QualifiedOutOfCore(Box<QualifiedOutOfCoreSearchOptions>),
-}
-
-impl SearchProjectionOpenMode {
-    fn role(&self) -> SearchProjectionRole {
-        match self {
-            Self::FullResidencyMaintenance => SearchProjectionRole::FullResidencyMaintenance,
-            Self::IncrementalMaintenance(_) => SearchProjectionRole::IncrementalMaintenance,
-            Self::QualifiedOutOfCore(_) => SearchProjectionRole::QualifiedOutOfCore,
-        }
-    }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum SearchProjectionRole {
-    FullResidencyMaintenance,
-    IncrementalMaintenance,
-    QualifiedOutOfCore,
-}
-
-impl SearchProjectionRole {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::FullResidencyMaintenance => "full_residency_maintenance",
-            Self::IncrementalMaintenance => "incremental_maintenance",
-            Self::QualifiedOutOfCore => "qualified_out_of_core",
-        }
-    }
-}
-
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub struct EmbeddedStoreOpenDiagnosticOptions {
-    pub include_local_paths: bool,
-}
-
-impl EmbeddedStoreOpenOptions {
-    pub fn graph_only(graph_path: impl Into<PathBuf>, mode: GraphMode) -> Self {
-        Self {
-            graph_path: graph_path.into(),
-            search_projection_path: None,
-            search_projection_open_mode: SearchProjectionOpenMode::FullResidencyMaintenance,
-            mode,
-            database_config: None,
-            compressed_vector_search_mode: CompressedVectorSearchMode::Disabled,
-            adaptive_vector_backend_policy: AdaptiveVectorBackendPolicy::default(),
-            retrieval_projection_advisor: RetrievalProjectionAdvisor::default(),
-            search_range_read_config: None,
-            system_schema_registries: Vec::new(),
-            non_projection_relational_tables: Vec::new(),
-            externally_owned_search_kinds: BTreeSet::new(),
-            externally_owned_search_kinds_reset: false,
-        }
-    }
-
-    pub fn with_search_projection(
-        graph_path: impl Into<PathBuf>,
-        search_projection_path: impl Into<PathBuf>,
-        mode: GraphMode,
-    ) -> Self {
-        Self {
-            graph_path: graph_path.into(),
-            search_projection_path: Some(search_projection_path.into()),
-            search_projection_open_mode: SearchProjectionOpenMode::FullResidencyMaintenance,
-            mode,
-            database_config: None,
-            compressed_vector_search_mode: CompressedVectorSearchMode::Disabled,
-            adaptive_vector_backend_policy: AdaptiveVectorBackendPolicy::default(),
-            retrieval_projection_advisor: RetrievalProjectionAdvisor::default(),
-            search_range_read_config: None,
-            system_schema_registries: Vec::new(),
-            non_projection_relational_tables: Vec::new(),
-            externally_owned_search_kinds: BTreeSet::new(),
-            externally_owned_search_kinds_reset: false,
-        }
-    }
-
-    pub fn with_qualified_out_of_core_search_projection(
-        graph_path: impl Into<PathBuf>,
-        search_projection_path: impl Into<PathBuf>,
-        mode: GraphMode,
-        qualified: QualifiedOutOfCoreSearchOptions,
-    ) -> Self {
-        Self {
-            graph_path: graph_path.into(),
-            search_projection_path: Some(search_projection_path.into()),
-            search_projection_open_mode: SearchProjectionOpenMode::QualifiedOutOfCore(Box::new(
-                qualified,
-            )),
-            mode,
-            database_config: None,
-            compressed_vector_search_mode: CompressedVectorSearchMode::Disabled,
-            adaptive_vector_backend_policy: AdaptiveVectorBackendPolicy::default(),
-            retrieval_projection_advisor: RetrievalProjectionAdvisor::default(),
-            search_range_read_config: None,
-            system_schema_registries: Vec::new(),
-            non_projection_relational_tables: Vec::new(),
-            externally_owned_search_kinds: BTreeSet::new(),
-            externally_owned_search_kinds_reset: false,
-        }
-    }
-
-    pub fn with_compressed_vector_search_mode(mut self, mode: CompressedVectorSearchMode) -> Self {
-        self.compressed_vector_search_mode = mode;
-        self
-    }
-
-    /// Overrides resource and storage policy while retaining facade-owned mode
-    /// and vector-backend settings.
-    /// An explicit namespace durability anchor also applies to the search
-    /// projection and must contain both paths. The host must already guarantee
-    /// the anchor's namespace durability.
-    pub fn with_database_config(mut self, config: DatabaseConfig) -> Self {
-        self.database_config = Some(config);
-        self
-    }
-
-    /// Declares, once for this open, the relational tables whose rows never
-    /// feed the search projection, for example host import bookkeeping such as
-    /// `content_migration_state`. Only
-    /// [`EmbeddedStoreHandle::advance_search_projection_source_epoch`] reads
-    /// the list: a captured primary-key change to a declared table no longer
-    /// refuses a metadata-only epoch advance, and the report counts them in
-    /// `allowed_relational_change_count`. Every other relational change, and
-    /// every change HawDB cannot attribute to tables (snapshot replacement,
-    /// multiple relational transactions, missing capture), still refuses.
-    /// The default is empty: no relational change is assumed unaffected.
-    ///
-    /// The declaration is the host's: HawDB keeps no durable record of which
-    /// relational tables the host's catch-up hydrator maps to projection rows,
-    /// so it cannot reject a table the host does map. Declaring one makes an
-    /// advance skip its rows. Open rejects empty, duplicate and `hawdb_`
-    /// reserved names.
-    pub fn with_non_projection_relational_tables<I, S>(mut self, tables: I) -> Self
-    where
-        I: IntoIterator<Item = S>,
-        S: Into<String>,
-    {
-        self.non_projection_relational_tables = tables.into_iter().map(Into::into).collect();
-        self
-    }
-
-    /// Declares search projection kinds whose documents the host supplies
-    /// itself, for example Memory and Entity rows with host text, metadata
-    /// and embeddings applied through
-    /// [`EmbeddedStoreHandle::apply_search_projection_delta_and_checkpoint`].
-    ///
-    /// Graph changefeed catch-up then derives no rows for nodes of these
-    /// kinds, so a graph-only update (an access-count bump, a retitle) no
-    /// longer replaces the host's document or drops its embedding. Deleting
-    /// the graph node still removes the document. Host deltas remain the only
-    /// writer: a node created after opt-in has no document until the host
-    /// supplies one. Other kinds keep graph-derived rows. Full rebuilds
-    /// carry the current document of every live node of these kinds over
-    /// instead of deriving it, and metadata repair skips them. The default
-    /// is empty, which keeps the graph-derived behaviour for every kind.
-    ///
-    /// The set is recorded with the projection, in the sidecar file
-    /// [`crate::search::EXTERNALLY_OWNED_KINDS_MARKER`] (not the selector
-    /// manifest, which earlier readers would refuse). A maintenance open
-    /// without a record writes one for a non-empty set; an open whose set
-    /// differs from the record, including an empty set against a non-empty
-    /// record, is refused with
-    /// [`HawDBError::SearchProjectionOwnershipMismatch`]. Every opener must
-    /// therefore pass the same set; changing it requires rebuilding the
-    /// projection into a new directory. `runtime_status()` reports the
-    /// active set and, as
-    /// [`EmbeddedStore::externally_owned_rows_required`], when the host
-    /// must re-push its rows; see
-    /// [`EmbeddedStoreHandle::acknowledge_externally_owned_rows_restored`].
-    pub fn with_externally_owned_search_kinds<I>(mut self, kinds: I) -> Self
-    where
-        I: IntoIterator<Item = SearchProjectionKind>,
-    {
-        self.externally_owned_search_kinds = kinds.into_iter().collect();
-        self
-    }
-
-    /// Makes this open rewrite both externally owned records from the set
-    /// passed to [`Self::with_externally_owned_search_kinds`] instead of
-    /// comparing them, and create a fresh rows-required fence so the host
-    /// re-pushes its rows.
-    ///
-    /// This is the recovery for
-    /// [`HawDBError::SearchProjectionOwnershipMarkerCorrupt`]. An unreadable
-    /// rows-required state is replaced by a fresh projection incarnation at
-    /// epoch 1, so acknowledgements from the unreadable incarnation cannot
-    /// clear it. The open needs write access: read-only and qualified
-    /// out-of-core opens refuse the reset as `Semantic`. Hosts should reset
-    /// only on that error; changing the declared set still calls for a rebuild
-    /// into a new directory.
-    pub fn with_externally_owned_search_kinds_reset(mut self) -> Self {
-        self.externally_owned_search_kinds_reset = true;
-        self
-    }
-
-    /// A writable open refuses before opening anything when it could not
-    /// write the graph root or the maintained search projection directory
-    /// (#2054). Without this the open succeeded and the first search write
-    /// failed mid-run. Read-only and qualified out-of-core opens write
-    /// nothing there and are not checked.
-    fn ensure_writable_directories(&self) -> Result<()> {
-        if matches!(self.mode, GraphMode::ShadowReadOnly) {
-            return Ok(());
-        }
-        hawdb_storage::file_io::ensure_directory_writable(&self.graph_path)?;
-        if let Some(path) = &self.search_projection_path
-            && !matches!(
-                self.search_projection_open_mode,
-                SearchProjectionOpenMode::QualifiedOutOfCore(_)
-            )
-        {
-            hawdb_storage::file_io::ensure_directory_writable(path)?;
-        }
-        Ok(())
-    }
-
-    /// Whether an open with these options may record the externally owned
-    /// set. Read-only and qualified out-of-core opens only compare (#1845).
-    fn may_record_externally_owned_search_kinds(&self) -> bool {
-        !matches!(self.mode, GraphMode::ShadowReadOnly)
-            && !matches!(
-                self.search_projection_open_mode,
-                SearchProjectionOpenMode::QualifiedOutOfCore(_)
-            )
-    }
-
-    /// Registers application-owned system schemas that must be current before
-    /// the embedded store is returned to its host.
-    /// Former name of [`Self::with_schema_migration_registry`]; a plain
-    /// alias kept for existing embedders.
-    pub fn with_system_schema_registry(self, registry: crate::SchemaMigrationRegistry) -> Self {
-        self.with_schema_migration_registry(registry)
-    }
-
-    pub fn with_schema_migration_registry(
-        mut self,
-        registry: crate::SchemaMigrationRegistry,
-    ) -> Self {
-        self.system_schema_registries.push(registry);
-        self
-    }
-
-    pub fn with_adaptive_vector_backend_policy(
-        mut self,
-        policy: AdaptiveVectorBackendPolicy,
-    ) -> Self {
-        self.adaptive_vector_backend_policy = policy;
-        self
-    }
-
-    pub fn with_retrieval_projection_advisor(
-        mut self,
-        advisor: RetrievalProjectionAdvisor,
-    ) -> Self {
-        self.retrieval_projection_advisor = advisor;
-        self
-    }
-
-    pub fn with_search_range_read_config(mut self, config: SearchRangeReadConfig) -> Self {
-        self.search_range_read_config = Some(config);
-        self
-    }
-
-    fn effective_compressed_vector_search_mode(&self) -> CompressedVectorSearchMode {
-        advised_compressed_vector_search_mode(
-            self.compressed_vector_search_mode,
-            &self.retrieval_projection_advisor,
-        )
-    }
-
-    fn effective_database_config(&self) -> DatabaseConfig {
-        let mut config = self.database_config.clone().unwrap_or_default();
-        config.read_only = matches!(self.mode, GraphMode::ShadowReadOnly);
-        if config.read_only {
-            config.recovery_mode = crate::RecoveryMode::Strict;
-        }
-        config.compressed_vector_search_mode = self.effective_compressed_vector_search_mode();
-        config.adaptive_vector_backend_policy = self.adaptive_vector_backend_policy;
-        config
-    }
-
-    fn validate(&self) -> Result<()> {
-        non_projection_relational_table_set(&self.non_projection_relational_tables)?;
-        match (
-            self.search_projection_path.as_ref(),
-            &self.search_projection_open_mode,
-        ) {
-            (None, SearchProjectionOpenMode::IncrementalMaintenance(_)) => {
-                return Err(HawDBError::Semantic(
-                    "incremental search maintenance requires search_projection_path".into(),
-                ));
-            }
-            (Some(_), SearchProjectionOpenMode::IncrementalMaintenance(options)) => {
-                options.validate()?;
-                if self.search_range_read_config.is_some() {
-                    return Err(HawDBError::Semantic(
-                        "incremental search maintenance uses its typed reader configuration".into(),
-                    ));
-                }
-            }
-            (None, SearchProjectionOpenMode::QualifiedOutOfCore(_)) => {
-                return Err(HawDBError::Semantic(
-                    "qualified out-of-core search requires search_projection_path".to_string(),
-                ));
-            }
-            (Some(_), SearchProjectionOpenMode::QualifiedOutOfCore(qualified)) => {
-                qualified.expected_identity.validate()?;
-                if self.search_range_read_config.is_some() {
-                    return Err(HawDBError::Semantic(
-                        "search_range_read_config applies only to the full-residency maintenance projection"
-                            .to_string(),
-                    ));
-                }
-            }
-            _ => {}
-        }
-        if self.search_projection_path.is_none() && self.search_range_read_config.is_some() {
-            return Err(HawDBError::Semantic(
-                "search_range_read_config requires search_projection_path".to_string(),
-            ));
-        }
-        let mut schema_owners = BTreeSet::new();
-        for registry in &self.system_schema_registries {
-            if !schema_owners.insert(registry.owner()) {
-                return Err(HawDBError::Semantic(format!(
-                    "system schema owner {} is registered more than once",
-                    registry.owner()
-                )));
-            }
-        }
-        Ok(())
-    }
-
-    pub fn sanitized_report(&self) -> EmbeddedStoreOpenReport {
-        let effective_compressed_vector_search_mode =
-            self.effective_compressed_vector_search_mode();
-        EmbeddedStoreOpenReport {
-            protocol: OPEN_REPORT_PROTOCOL.to_string(),
-            mode: self.mode,
-            graph_configured: true,
-            search_projection_configured: self.search_projection_path.is_some(),
-            search_projection_role: self
-                .search_projection_path
-                .as_ref()
-                .map(|_| self.search_projection_open_mode.role()),
-            compressed_vector_search_mode: effective_compressed_vector_search_mode,
-            requested_compressed_vector_search_mode: self.compressed_vector_search_mode,
-            adaptive_vector_backend_policy: self.adaptive_vector_backend_policy,
-            retrieval_projection_advisor: self.retrieval_projection_advisor.clone(),
-            retrieval_projection_advisor_blocker_codes: if self.compressed_vector_search_mode
-                == effective_compressed_vector_search_mode
-            {
-                Vec::new()
-            } else {
-                retrieval_projection_advisor_blocker_codes(&self.retrieval_projection_advisor)
-            },
-            graph_opened: false,
-            search_projection_opened: false,
-            search_production_qualification_bound: false,
-            system_schema_upgrades: Vec::new(),
-        }
-    }
-
-    pub fn diagnostic_report_json(
-        &self,
-        options: EmbeddedStoreOpenDiagnosticOptions,
-    ) -> serde_json::Value {
-        let mut report = self.sanitized_report().json();
-        if let Some(object) = report.as_object_mut() {
-            object.insert(
-                "debug_local_paths_included".to_string(),
-                serde_json::Value::Bool(options.include_local_paths),
-            );
-            object.insert(
-                "local_paths_redacted".to_string(),
-                serde_json::Value::Bool(!options.include_local_paths),
-            );
-            if options.include_local_paths {
-                object.insert(
-                    "graph_path".to_string(),
-                    serde_json::Value::String(self.graph_path.to_string_lossy().into_owned()),
-                );
-                object.insert(
-                    "search_projection_path".to_string(),
-                    self.search_projection_path
-                        .as_ref()
-                        .map(|path| serde_json::Value::String(path.to_string_lossy().into_owned()))
-                        .unwrap_or(serde_json::Value::Null),
-                );
-            }
-        }
-        report
-    }
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct EmbeddedStoreOpenReport {
-    pub protocol: String,
-    pub mode: GraphMode,
-    pub graph_configured: bool,
-    pub search_projection_configured: bool,
-    pub search_projection_role: Option<SearchProjectionRole>,
-    pub compressed_vector_search_mode: CompressedVectorSearchMode,
-    pub requested_compressed_vector_search_mode: CompressedVectorSearchMode,
-    pub adaptive_vector_backend_policy: AdaptiveVectorBackendPolicy,
-    pub retrieval_projection_advisor: RetrievalProjectionAdvisor,
-    pub retrieval_projection_advisor_blocker_codes: Vec<String>,
-    pub graph_opened: bool,
-    pub search_projection_opened: bool,
-    pub search_production_qualification_bound: bool,
-    pub system_schema_upgrades: Vec<crate::SchemaMigrationReport>,
-}
-
-impl EmbeddedStoreOpenReport {
-    pub fn json(&self) -> serde_json::Value {
-        serde_json::json!({
-            "protocol": self.protocol,
-            "mode": self.mode.as_str(),
-            "graph_configured": self.graph_configured,
-            "search_projection_configured": self.search_projection_configured,
-            "search_projection_role": self.search_projection_role.map(SearchProjectionRole::as_str),
-            "compressed_vector_search_mode": self.compressed_vector_search_mode.as_str(),
-            "requested_compressed_vector_search_mode": self.requested_compressed_vector_search_mode.as_str(),
-            "adaptive_vector_backend_policy": {
-                "flat_scan_max_documents": self.adaptive_vector_backend_policy.flat_scan_max_documents,
-                "high_filter_selectivity_per_million": self.adaptive_vector_backend_policy.high_filter_selectivity_per_million,
-                "flat_scan_memory_budget_bytes": self.adaptive_vector_backend_policy.flat_scan_memory_budget_bytes,
-            },
-            "retrieval_projection_advisor": retrieval_projection_advisor_json(&self.retrieval_projection_advisor),
-            "retrieval_projection_advisor_blocker_codes": self.retrieval_projection_advisor_blocker_codes,
-            "graph_opened": self.graph_opened,
-            "search_projection_opened": self.search_projection_opened,
-            "search_production_qualification_bound": self.search_production_qualification_bound,
-            "system_schema_upgrades": self.system_schema_upgrades.iter().map(|upgrade| serde_json::json!({
-                "owner": upgrade.owner,
-                "previous_version": upgrade.previous_version,
-                "current_version": upgrade.current_version,
-                "applied_versions": upgrade.applied_versions,
-                "commit_epoch_before": upgrade.commit_epoch_before,
-                "commit_epoch_after": upgrade.commit_epoch_after,
-            })).collect::<Vec<_>>(),
-        })
-    }
-}
-
-pub use hawdb_readiness::runtime_status::{
-    EmbeddedProductionStatus, EmbeddedRuntimeStatus, SearchProjectionRefreshFailure,
-    PRODUCTION_STATUS_PROTOCOL, RUNTIME_STATUS_PROTOCOL,
-};
-
-pub use hawdb_readiness::cutover::{
-    CutoverControls, CutoverControlsReport, ReadControl, WorkControl,
-};
-
-pub use hawdb_nowledge_contracts::{
-    EmbeddedReadSnapshotBudget, EmbeddedReadSnapshotReport, EmbeddedStorageRecoveryReport,
-    StorageLifecycleActionKind, StorageLifecycleDecision, READ_SNAPSHOT_REPORT_PROTOCOL,
-    STORAGE_LIFECYCLE_DECISION_PROTOCOL,
-};
-
-#[cfg(test)]
-mod storage_lifecycle_facade_tests {
-    use super::*;
-    use std::any::TypeId;
-
-    #[test]
-    fn facade_reexports_storage_lifecycle_contracts_without_conversion() {
-        assert_eq!(
-            TypeId::of::<EmbeddedStorageRecoveryReport>(),
-            TypeId::of::<hawdb_nowledge_contracts::EmbeddedStorageRecoveryReport>(),
-        );
-        assert_eq!(
-            TypeId::of::<StorageLifecycleDecision>(),
-            TypeId::of::<hawdb_nowledge_contracts::StorageLifecycleDecision>(),
-        );
-        assert_eq!(
-            TypeId::of::<StorageLifecycleActionKind>(),
-            TypeId::of::<hawdb_nowledge_contracts::StorageLifecycleActionKind>(),
-        );
-    }
-
-    #[test]
-    fn facade_reexports_read_snapshot_contracts_without_conversion() {
-        assert_eq!(
-            TypeId::of::<EmbeddedReadSnapshotBudget>(),
-            TypeId::of::<hawdb_nowledge_contracts::EmbeddedReadSnapshotBudget>(),
-        );
-        assert_eq!(
-            TypeId::of::<EmbeddedReadSnapshotReport>(),
-            TypeId::of::<hawdb_nowledge_contracts::EmbeddedReadSnapshotReport>(),
-        );
-        assert_eq!(
-            READ_SNAPSHOT_REPORT_PROTOCOL,
-            hawdb_nowledge_contracts::READ_SNAPSHOT_REPORT_PROTOCOL,
-        );
-    }
-}
-
-pub use hawdb_readiness::source_mutation::{
-    source_mutation_dual_write_evidence_all_ready, source_mutation_dual_write_readiness,
-    source_mutation_family_requirements, SourceMutationDualWriteEvidence,
-    SourceMutationDualWriteReadinessReport, SourceMutationFamilyRequirement,
-    REQUIRED_SOURCE_MUTATION_FAMILIES, SOURCE_MUTATION_DUAL_WRITE_READINESS_PROTOCOL,
-    SOURCE_MUTATION_FAMILY_CONTENT_REFRESH_REPARSE, SOURCE_MUTATION_FAMILY_GRAPH_DELETE,
-    SOURCE_MUTATION_FAMILY_INDEXED_TRANSITION, SOURCE_MUTATION_FAMILY_INGEST_CREATE,
-    SOURCE_MUTATION_FAMILY_LIFECYCLE, SOURCE_MUTATION_FAMILY_PATCH_DELETE,
-    SOURCE_MUTATION_FAMILY_REVISION_EDGES, SOURCE_MUTATION_FAMILY_SEARCH_PROJECTION_EFFECTS,
-};
-
-pub const OPEN_REPORT_PROTOCOL: &str = "hawdb-nowledge-mem-open-report";
-pub use hawdb_readiness::previous_wrapper_preflight::{
-    CUTOVER_CONTROLS_PROTOCOL, LIBRARY_READINESS_PROTOCOL,
-    NOWLEDGE_QUERY_RUNTIME_PREFLIGHT_PROTOCOL, OPERATIONS_READINESS_PROTOCOL,
-};
-pub const RETRIEVAL_REPORT_PROTOCOL: &str = "hawdb-nowledge-mem-retrieval-report";
-
-pub use hawdb_route_ownership::graph::{
-    graph_read_route_catalog_digest, graph_read_route_spec, graph_read_route_spec_json,
-    graph_read_route_specs_json, required_query_families_for_route, GraphReadRouteEvidenceKind,
-    GraphReadRouteOwner, GraphReadRouteSpec, GRAPH_READ_ROUTE_CATALOG_VERSION,
-    GRAPH_READ_ROUTE_SPECS, REQUIRED_BOUNDED_READ_ROUTES, SEARCH_ROUTE,
-};
-
-pub const DEFAULT_READ_MAX_ROWS: usize = 512;
-pub const DEFAULT_READ_MAX_ESTIMATED_PAYLOAD_BYTES: usize = 4 * 1024 * 1024;
-
-#[derive(Debug)]
-pub struct EmbeddedGraph {
-    db: Database,
-    mode: GraphMode,
-    runtime_governor: RuntimeGovernor,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct EmbeddedReadOptions {
-    pub max_rows: Option<usize>,
-    pub max_estimated_payload_bytes: Option<usize>,
-}
-
-impl Default for EmbeddedReadOptions {
-    fn default() -> Self {
-        Self {
-            max_rows: Some(DEFAULT_READ_MAX_ROWS),
-            max_estimated_payload_bytes: Some(DEFAULT_READ_MAX_ESTIMATED_PAYLOAD_BYTES),
-        }
-    }
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct EmbeddedReadOutput {
-    pub output: QueryOutput,
-    pub report: EmbeddedReadReport,
-}
-
-#[derive(Debug, Clone, Default, PartialEq)]
-pub struct ReadinessOptions {
-    pub bounded_read_probe: Option<NowledgeGraphStatement>,
-    pub bounded_read_evidence: Option<serde_json::Value>,
-    pub covered_routes: Vec<String>,
-    pub graph_route_readiness: Option<RouteReadinessSummary>,
-    pub search_route_ownership: Option<SearchRouteOwnershipReadinessReport>,
-    pub active_search_route_ownership: Option<ActiveSearchRouteOwnershipReadinessReport>,
-    pub active_search_route_readiness: Option<ActiveSearchRouteReadinessReport>,
-    pub replacement_readiness_by_query_family: Option<serde_json::Value>,
-    pub read_options: EmbeddedReadOptions,
-    pub search_projection_evidence: Option<serde_json::Value>,
-    pub search_projection_probe_options: SearchProjectionProbeOptions,
-    pub primary_search_projection_probe: Option<serde_json::Value>,
-    pub search_projection_shadow_evidence: Option<serde_json::Value>,
-    pub search_candidate_shadow_evidence: Option<serde_json::Value>,
-    pub workload_fixture_evidence: Option<NowledgeGraphRouteWorkloadFixtureReport>,
-    pub production_resource_profile: Option<StorageResourceProfileReport>,
-    pub qos_policy: LocalQosPolicy,
-    pub qos_state: LocalQosState,
-    pub background_maintenance_options: BackgroundMaintenanceOptions,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct RetrievalReport {
-    pub protocol: String,
-    pub mode: GraphMode,
-    pub compressed_vector_search_mode: CompressedVectorSearchMode,
-    pub graph_commit_epoch: u64,
-    pub projection_source_graph_commit_epoch: Option<u64>,
-    pub projection_commit_lag: u64,
-    pub projection_stale: bool,
-    pub search_document_count: usize,
-    pub search_filtered_document_count: usize,
-    pub search_total_hits: usize,
-    pub candidate_count: usize,
-    pub candidate_total_count: usize,
-    pub evidence_count: usize,
-    pub graph_seed_count: usize,
-    pub graph_context_path_count: usize,
-    pub search_backend: Option<String>,
-    pub vector_backend: Option<String>,
-    pub text_backend: Option<String>,
-    pub search_fallback_reason_codes: Vec<String>,
-    pub retriever_fallback_reason_codes: Vec<String>,
-    pub knowledge_fallback_reason_codes: Vec<String>,
-    pub truncation_reason_codes: Vec<String>,
-    pub warning_count: usize,
-    pub warnings: Vec<String>,
-}
-
-impl RetrievalReport {
-    pub fn json(&self) -> serde_json::Value {
-        serde_json::json!({
-            "protocol": self.protocol,
-            "mode": self.mode.as_str(),
-            "compressed_vector_search_mode": self.compressed_vector_search_mode.as_str(),
-            "graph_commit_epoch": self.graph_commit_epoch,
-            "projection_source_graph_commit_epoch": self.projection_source_graph_commit_epoch,
-            "projection_commit_lag": self.projection_commit_lag,
-            "projection_stale": self.projection_stale,
-            "search_document_count": self.search_document_count,
-            "search_filtered_document_count": self.search_filtered_document_count,
-            "search_total_hits": self.search_total_hits,
-            "candidate_count": self.candidate_count,
-            "candidate_total_count": self.candidate_total_count,
-            "evidence_count": self.evidence_count,
-            "graph_seed_count": self.graph_seed_count,
-            "graph_context_path_count": self.graph_context_path_count,
-            "search_backend": self.search_backend,
-            "vector_backend": self.vector_backend,
-            "text_backend": self.text_backend,
-            "search_fallback_reason_codes": self.search_fallback_reason_codes,
-            "retriever_fallback_reason_codes": self.retriever_fallback_reason_codes,
-            "knowledge_fallback_reason_codes": self.knowledge_fallback_reason_codes,
-            "truncation_reason_codes": self.truncation_reason_codes,
-            "warning_count": self.warning_count,
-            "warnings": self.warnings,
-        })
-    }
-}
-
-#[derive(Debug, Clone, PartialEq)]
-pub struct RetrievalOutput {
-    pub output: KnowledgeRetrievalOutput,
-    pub report: RetrievalReport,
-    pub out_of_core_search_metrics: Option<SearchOutOfCoreMetrics>,
-}
-
-impl EmbeddedGraph {
-    pub fn open(path: impl AsRef<Path>, mode: GraphMode) -> Result<Self> {
-        let path = path.as_ref();
-        Self::open_with_config(path, graph_config(mode))
-    }
-
-    pub fn open_with_config(path: impl AsRef<Path>, config: DatabaseConfig) -> Result<Self> {
-        let path = path.as_ref();
-        let runtime_governor = default_embedded_runtime_governor(path, &config);
-        Self::open_with_config_and_runtime_governor(path, config, runtime_governor)
-    }
-
-    pub fn open_with_config_and_runtime_governor(
-        path: impl AsRef<Path>,
-        config: DatabaseConfig,
-        runtime_governor: RuntimeGovernor,
-    ) -> Result<Self> {
-        let mode = if config.read_only {
-            GraphMode::ShadowReadOnly
-        } else {
-            GraphMode::WritableCutover
-        };
-        let mut db = Database::open_with_config(path, config)?;
-        db.set_runtime_governor(runtime_governor.clone());
-        Ok(Self {
-            db,
-            mode,
-            runtime_governor,
-        })
-    }
-
-    pub fn from_database(db: Database, mode: GraphMode) -> Self {
-        let runtime_governor = default_embedded_runtime_governor(Path::new("."), db.config());
-        Self::from_database_with_runtime_governor(db, mode, runtime_governor)
-    }
-
-    pub fn from_database_with_runtime_governor(
-        mut db: Database,
-        mode: GraphMode,
-        runtime_governor: RuntimeGovernor,
-    ) -> Self {
-        db.adopt_runtime_governor(runtime_governor.clone());
-        Self {
-            db,
-            mode,
-            runtime_governor,
-        }
-    }
-
-    pub fn mode(&self) -> GraphMode {
-        self.mode
-    }
-
-    pub fn database(&self) -> &Database {
-        &self.db
-    }
-
-    pub fn database_mut(&mut self) -> &mut Database {
-        &mut self.db
-    }
-
-    pub fn runtime_governor(&self) -> &RuntimeGovernor {
-        &self.runtime_governor
-    }
-
-    pub fn runtime_governor_snapshot(&self) -> RuntimeGovernorSnapshot {
-        self.runtime_governor.snapshot()
-    }
-
-    /// Who holds the Background slots: see
-    /// [`RuntimeGovernor::active_background_tasks`].
-    pub fn active_background_tasks(&self) -> Vec<hawdb_qos::ActiveBackgroundTask> {
-        self.runtime_governor.active_background_tasks()
-    }
-
-    pub fn refresh_runtime_resources(&self) -> bool {
-        self.runtime_governor.refresh_from_host()
-    }
-
-    pub fn into_database(self) -> Database {
-        self.db
-    }
-
-    pub fn query(&mut self, cypher: &str) -> Result<QueryOutput> {
-        self.query_with_params(cypher, &BTreeMap::new())
-    }
-
-    pub fn query_with_report(&mut self, cypher: &str) -> Result<EmbeddedQueryOutput> {
-        self.query_with_params_with_report(cypher, &BTreeMap::new())
-    }
-
-    pub fn query_with_report_options(
-        &mut self,
-        cypher: &str,
-        options: EmbeddedQueryReportOptions,
-    ) -> Result<EmbeddedQueryOutput> {
-        self.query_with_params_with_report_options(cypher, &BTreeMap::new(), options)
-    }
-
-    pub fn query_with_params(
-        &mut self,
-        cypher: &str,
-        parameters: &BTreeMap<String, Value>,
-    ) -> Result<QueryOutput> {
-        let mut external = crate::executor::NoExternalReadOperator;
-        self.execute_query_request_with_external(
-            crate::QueryRequest::new(cypher).with_params(parameters),
-            false,
-            &mut external,
-        )
-        .map(|execution| execution.output)
-    }
-
-    pub fn query_with_params_with_report(
-        &mut self,
-        cypher: &str,
-        parameters: &BTreeMap<String, Value>,
-    ) -> Result<EmbeddedQueryOutput> {
-        self.query_with_params_with_report_options(
-            cypher,
-            parameters,
-            EmbeddedQueryReportOptions::default(),
-        )
-    }
-
-    pub fn query_with_params_with_report_options(
-        &mut self,
-        cypher: &str,
-        parameters: &BTreeMap<String, Value>,
-        options: EmbeddedQueryReportOptions,
-    ) -> Result<EmbeddedQueryOutput> {
-        let mut external = crate::executor::NoExternalReadOperator;
-        self.query_with_params_with_report_options_and_external(
-            cypher,
-            parameters,
-            options,
-            &mut external,
-        )
-    }
-
-    pub fn query_with_params_with_report_options_context(
-        &mut self,
-        cypher: &str,
-        parameters: &BTreeMap<String, Value>,
-        options: EmbeddedQueryReportOptions,
-        task_context: &RuntimeTaskContext,
-    ) -> Result<EmbeddedQueryOutput> {
-        let mut external = crate::executor::NoExternalReadOperator;
-        self.query_with_params_with_report_options_and_external_context(
-            cypher,
-            parameters,
-            options,
-            &mut external,
-            task_context,
-        )
-    }
-
-    fn query_with_params_with_report_options_and_external(
-        &mut self,
-        cypher: &str,
-        parameters: &BTreeMap<String, Value>,
-        options: EmbeddedQueryReportOptions,
-        external: &mut dyn crate::executor::ExternalReadOperator,
-    ) -> Result<EmbeddedQueryOutput> {
-        self.query_with_params_with_report_options_and_external_context(
-            cypher,
-            parameters,
-            options,
-            external,
-            &RuntimeTaskContext::default(),
-        )
-    }
-
-    fn query_with_params_with_report_options_and_external_context(
-        &mut self,
-        cypher: &str,
-        parameters: &BTreeMap<String, Value>,
-        options: EmbeddedQueryReportOptions,
-        external: &mut dyn crate::executor::ExternalReadOperator,
-        task_context: &RuntimeTaskContext,
-    ) -> Result<EmbeddedQueryOutput> {
-        self.query_request_with_report_and_external(
-            crate::QueryRequest::new(cypher)
-                .with_params(parameters)
-                .with_task_context(task_context),
-            options,
-            external,
-        )
-    }
-
-    pub(crate) fn query_request_with_report(
-        &mut self,
-        request: crate::QueryRequest<'_>,
-        options: EmbeddedQueryReportOptions,
-    ) -> Result<EmbeddedQueryOutput> {
-        self.query_request_with_report_and_external(
-            request,
-            options,
-            &mut crate::executor::NoExternalReadOperator,
-        )
-    }
-
-    fn query_request_with_report_and_external(
-        &mut self,
-        request: crate::QueryRequest<'_>,
-        options: EmbeddedQueryReportOptions,
-        external: &mut dyn crate::executor::ExternalReadOperator,
-    ) -> Result<EmbeddedQueryOutput> {
-        let execution = self.execute_query_request_with_external(
-            request,
-            options.capture_physical_plan,
-            external,
-        )?;
-        let report = embedded_query_report(EmbeddedQueryReportInput {
-            mode: self.mode,
-            statement: &execution.trace.statement,
-            trace: execution.trace.optimizer_trace.as_ref(),
-            optimizer_cardinality_estimate_scope: execution
-                .trace
-                .optimizer_cardinality_estimate_scope,
-            plan_cache_lookup: execution.trace.plan_cache_lookup,
-            execution_profile: execution.trace.execution_profile.as_ref(),
-            output: &execution.output,
-            options,
-            elapsed_micros: execution.elapsed_micros,
-        });
-        Ok(EmbeddedQueryOutput {
-            output: execution.output,
-            report,
-        })
-    }
-
-    fn execute_query_request_with_external(
-        &mut self,
-        request: crate::QueryRequest<'_>,
-        capture_physical_plan: bool,
-        external: &mut dyn crate::executor::ExternalReadOperator,
-    ) -> Result<ExecutedEmbeddedQuery> {
-        let default_context = RuntimeTaskContext::default();
-        let task_context = request.task_context.unwrap_or(&default_context);
-        let empty = BTreeMap::new();
-        let parameters = request.parameters.unwrap_or(&empty);
-        let cypher = request.cypher;
-        self.check_runtime_context(task_context)?;
-        let (permit, prepared) = self.admit_materialized_query(cypher, parameters)?;
-        let is_mutation = prepared.admission().is_mutation;
-        let execution_task_context = permit.bind_task_context(task_context.clone());
-        let started = Instant::now();
-        let result = self.db.query_prepared_request_with_trace_and_external(
-            prepared,
-            request.with_task_context(&execution_task_context),
-            capture_physical_plan,
-            external,
-        );
-        self.record_runtime_cancellation(result.as_ref().err(), task_context);
-        let (output, execution_trace) = result?;
-        if !is_mutation {
-            self.check_runtime_context(task_context)?;
-        }
-        let elapsed_micros = started.elapsed().as_micros();
-        Ok(ExecutedEmbeddedQuery {
-            output,
-            trace: execution_trace,
-            elapsed_micros,
-        })
-    }
-
-    fn admit_materialized_query(
-        &self,
-        cypher: &str,
-        parameters: &BTreeMap<String, Value>,
-    ) -> Result<(RuntimePermit, crate::api::PreparedRuntimeQuery)> {
-        let prepared = self.prepare_admitted_query(cypher, parameters)?;
-        let admission = prepared.admission();
-        let result_budget = read_execution::materialized_result_budget(
-            self.db.config(),
-            &self.runtime_governor,
-            admission.is_mutation,
-        )?;
-        let request = admission
-            .runtime_work_request_for_snapshot(result_budget, self.runtime_governor.snapshot())
-            .with_retained_memory_bytes(prepared.planning_memory_bytes());
-        read_execution::admit_reusable_prepared(
-            prepared,
-            &self.runtime_governor,
-            request,
-            &RuntimeTaskContext::default(),
-            || {
-                self.db
-                    .prepare_runtime_query(cypher.to_string(), parameters)
-            },
-        )
-    }
-
-    fn prepare_admitted_query(
-        &self,
-        cypher: &str,
-        parameters: &BTreeMap<String, Value>,
-    ) -> Result<crate::api::PreparedRuntimeQuery> {
-        let request = crate::api::runtime_planning_request(
-            cypher.len(),
-            hawdb_qos::RuntimeWorkPriority::Foreground,
-        );
-        let permit = self.try_admit_runtime(request)?;
-        let prepared = self
-            .db
-            .prepare_runtime_query(cypher.to_string(), parameters)?;
-        Ok(prepared.with_planning_memory(
-            permit
-                .into_retained_memory()
-                .expect("control work owns a fixed memory reservation"),
-        ))
-    }
-
-    fn admit_streaming_query(
-        &self,
-        cypher: &str,
-        parameters: &BTreeMap<String, Value>,
-        result_memory_bytes: u64,
-    ) -> Result<(RuntimePermit, crate::api::PreparedRuntimeQuery)> {
-        let prepared = self.prepare_admitted_query(cypher, parameters)?;
-        let admission = prepared.admission();
-        if admission.is_mutation {
-            return Err(HawDBError::Execution(
-                "admitted streaming query must be read-only".to_string(),
-            ));
-        }
-        let request = admission
-            .runtime_work_request_for_snapshot(
-                result_memory_bytes,
-                self.runtime_governor.snapshot(),
-            )
-            .with_retained_memory_bytes(prepared.planning_memory_bytes());
-        read_execution::admit_reusable_prepared(
-            prepared,
-            &self.runtime_governor,
-            request,
-            &RuntimeTaskContext::default(),
-            || {
-                self.db
-                    .prepare_runtime_query(cypher.to_string(), parameters)
-            },
-        )
-    }
-
-    fn try_admit_runtime(&self, request: hawdb_qos::RuntimeWorkRequest) -> Result<RuntimePermit> {
-        try_admit_runtime(&self.runtime_governor, request)
-    }
-
-    fn admitted_streaming_result_bytes(&self, options: &EmbeddedReadOptions) -> Result<usize> {
-        read_execution::admitted_result_bytes(self.db.config(), &self.runtime_governor, options)
-    }
-
-    fn check_runtime_context(&self, task_context: &RuntimeTaskContext) -> Result<()> {
-        task_context.checkpoint().map_err(|reason| {
-            self.runtime_governor.record_cancellation(reason);
-            HawDBError::RuntimeTaskStopped(reason)
-        })
-    }
-
-    fn record_runtime_cancellation(
-        &self,
-        error: Option<&HawDBError>,
-        task_context: &RuntimeTaskContext,
-    ) {
-        if error.is_some()
-            && let Err(reason) = task_context.checkpoint()
-        {
-            self.runtime_governor.record_cancellation(reason);
-        }
-    }
-
-    pub fn slow_query_report(&self) -> SlowQueryReport {
-        let config = self.db.config();
-        SlowQueryReport::from_summaries(
-            self.mode,
-            config.slow_query_log_capacity,
-            config.slow_query_log_threshold_micros,
-            self.db.slow_query_log_snapshot(),
-        )
-    }
-
-    pub fn slow_query_report_json(&self) -> serde_json::Value {
-        self.slow_query_report().json()
-    }
-
-    pub fn read_query(&self, cypher: &str) -> Result<EmbeddedReadOutput> {
-        self.read_query_with_params(cypher, &BTreeMap::new(), &EmbeddedReadOptions::default())
-    }
-
-    pub fn read_query_with_options(
-        &self,
-        cypher: &str,
-        options: &EmbeddedReadOptions,
-    ) -> Result<EmbeddedReadOutput> {
-        self.read_query_with_params(cypher, &BTreeMap::new(), options)
-    }
-
-    pub fn read_query_with_params(
-        &self,
-        cypher: &str,
-        parameters: &BTreeMap<String, Value>,
-        options: &EmbeddedReadOptions,
-    ) -> Result<EmbeddedReadOutput> {
-        let mut output = self
-            .read_query_with_params_streaming_collect(cypher, parameters, options)
-            .map_err(|error| legacy_embedded_read_error(error, options))?;
-        output.report.streaming = false;
-        Ok(output)
-    }
-
-    pub fn read_query_with_params_streaming(
-        &self,
-        cypher: &str,
-        parameters: &BTreeMap<String, Value>,
-        options: &EmbeddedReadOptions,
-        consumer: impl FnMut(BTreeMap<String, Value>) -> Result<()>,
-    ) -> Result<QueryStreamReport> {
-        self.read_query_with_params_streaming_context(
-            cypher,
-            parameters,
-            options,
-            &RuntimeTaskContext::default(),
-            consumer,
-        )
-    }
-
-    pub fn read_query_with_params_streaming_context(
-        &self,
-        cypher: &str,
-        parameters: &BTreeMap<String, Value>,
-        options: &EmbeddedReadOptions,
-        task_context: &RuntimeTaskContext,
-        consumer: impl FnMut(BTreeMap<String, Value>) -> Result<()>,
-    ) -> Result<QueryStreamReport> {
-        self.check_runtime_context(task_context)?;
-        let max_payload_bytes = self.admitted_streaming_result_bytes(options)?;
-        let (permit, prepared) = self.admit_streaming_query(
-            cypher,
-            parameters,
-            read_execution::result_memory_budget(self.db.config(), &self.runtime_governor),
-        )?;
-        let execution_task_context = permit.bind_task_context(task_context.clone());
-        let result = self
-            .db
-            .begin_read_transaction()?
-            .query_prepared_with_params_streaming_context(
-                prepared,
-                parameters,
-                QueryStreamOptions {
-                    max_rows: options.max_rows,
-                    max_payload_bytes: Some(max_payload_bytes),
-                },
-                crate::executor::StreamDelivery::Validated,
-                &execution_task_context,
-                consumer,
-            );
-        self.record_runtime_cancellation(result.as_ref().err(), task_context);
-        result
-    }
-
-    /// Collects compact owned rows with the same limits as streaming reads.
-    /// No result becomes observable before complete execution and validation.
-    pub fn read_query_with_params_streaming_collect(
-        &self,
-        cypher: &str,
-        parameters: &BTreeMap<String, Value>,
-        options: &EmbeddedReadOptions,
-    ) -> Result<EmbeddedReadOutput> {
-        let max_payload_bytes = self.admitted_streaming_result_bytes(options)?;
-        let (permit, prepared) = self.admit_streaming_query(
-            cypher,
-            parameters,
-            read_execution::result_memory_budget(self.db.config(), &self.runtime_governor),
-        )?;
-        let task_context = permit.bind_task_context(RuntimeTaskContext::default());
-        let bounded = self
-            .db
-            .begin_read_transaction()?
-            .query_prepared_with_params_profiled_context(
-                prepared,
-                parameters,
-                QueryStreamOptions {
-                    max_rows: options.max_rows,
-                    max_payload_bytes: Some(max_payload_bytes),
-                },
-                &task_context,
-            )?;
-        let mut output = bounded_embedded_read_output(self.mode, bounded, options)?;
-        output.report.streaming = true;
-        Ok(output)
-    }
-
-    pub fn graph_rag_schema_context(
-        &self,
-        options: GraphRagSchemaContextOptions,
-    ) -> Result<GraphRagSchemaContext> {
-        self.db.graph_rag_schema_context(options)
-    }
-
-    pub fn read_generated_graph_rag(
-        &self,
-        query: &GraphRagGeneratedQuery,
-        parameters: &BTreeMap<String, Value>,
-        options: &EmbeddedReadOptions,
-    ) -> Result<EmbeddedReadOutput> {
-        query
-            .validate_parameters(parameters)
-            .map_err(|error| HawDBError::Semantic(error.to_string()))?;
-        let max_payload_bytes = self.admitted_streaming_result_bytes(options)?;
-        let (permit, prepared) = self.admit_streaming_query(
-            query.cypher(),
-            parameters,
-            read_execution::result_memory_budget(self.db.config(), &self.runtime_governor),
-        )?;
-        let context = permit.bind_task_context(RuntimeTaskContext::default());
-        let mut read = self.db.begin_read_transaction_with_context(&context)?;
-        read.validate_generated_graph_rag(query, parameters)?;
-        let bounded = read.query_prepared_with_params_profiled_context(
-            prepared,
-            parameters,
-            QueryStreamOptions {
-                max_rows: options.max_rows,
-                max_payload_bytes: Some(max_payload_bytes),
-            },
-            &context,
-        )?;
-        bounded_embedded_read_output(self.mode, bounded, options)
-    }
-}
-
-/// Initial-import pages applied to the resident search projection since the
-/// last [`EmbeddedStore::checkpoint_initial_import_projection`]. These pages
-/// are lost on crash and must be replayed by the host.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub struct InitialImportProjectionPending {
-    /// Number of `apply_initial_import_projection_delta` calls not yet
-    /// checkpointed.
-    pub uncheckpointed_deltas: u64,
-    /// Estimated input bytes (row text, metadata, embeddings, ids) of those
-    /// deltas, using the same estimate as the maintenance admission.
-    pub uncheckpointed_input_bytes: u64,
-}
-
-#[derive(Debug)]
-pub struct SearchProjection {
-    index: SearchIndex,
-    /// Estimated input bytes applied through
-    /// [`EmbeddedStore::apply_initial_import_projection_delta`] since the last
-    /// [`EmbeddedStore::checkpoint_initial_import_projection`]. Process memory
-    /// only; never persisted.
-    uncheckpointed_initial_import_bytes: u64,
-    uncheckpointed_initial_import_deltas: u64,
-}
-
-#[derive(Debug)]
-pub struct OutOfCoreSearchProjection {
-    reader: Arc<SearchOutOfCoreReader>,
-    maintenance: Option<(PathBuf, IncrementalSearchMaintenanceOptions)>,
-}
-
-/// Out-of-core candidates share the same explicit coverage boundary as resident candidates.
-pub type OutOfCoreSearchCandidateOutput = SearchCandidateOutput;
-
-#[derive(Debug, Clone, PartialEq)]
-pub struct SearchHydrationOutput {
-    pub documents: Vec<SearchDocument>,
-    pub out_of_core_metrics: Option<SearchOutOfCoreMetrics>,
-}
-
-/// The result of [`EmbeddedReadSnapshot::lookup_search_projection_documents`].
-///
-/// Every requested id appears exactly once: either as a document in
-/// `documents` or in `missing_document_ids`. Both lists follow request order.
-#[derive(Debug, Clone, PartialEq)]
-pub struct SearchProjectionDocumentLookup {
-    /// The requested documents the pinned projection contains.
-    pub documents: Vec<SearchDocument>,
-    /// The requested ids the pinned projection does not contain: never
-    /// published, or deleted.
-    pub missing_document_ids: Vec<String>,
-    /// Physical read evidence on the out-of-core path; `None` on the resident
-    /// path.
-    pub out_of_core_metrics: Option<SearchOutOfCoreMetrics>,
-}
-
-impl OutOfCoreSearchProjection {
-    pub fn open(path: impl AsRef<Path>) -> Result<Self> {
-        Ok(Self {
-            reader: Arc::new(SearchOutOfCoreReader::open(path)?),
-            maintenance: None,
-        })
-    }
-
-    pub fn open_with_config(path: impl AsRef<Path>, config: SearchOutOfCoreConfig) -> Result<Self> {
-        Ok(Self {
-            reader: Arc::new(SearchOutOfCoreReader::open_with_config(path, config)?),
-            maintenance: None,
-        })
-    }
-
-    pub fn open_production(
-        path: impl AsRef<Path>,
-        qualification: &SearchLexicalProductionQualificationReport,
-        expected_identity: &crate::ProductionQualificationIdentity,
-    ) -> Result<Self> {
-        let projection = Self::open(path)?;
-        projection.validate_lexical_production_qualification(qualification, expected_identity)?;
-        Ok(projection)
-    }
-
-    pub fn open_production_with_config(
-        path: impl AsRef<Path>,
-        config: SearchOutOfCoreConfig,
-        qualification: &SearchLexicalProductionQualificationReport,
-        expected_identity: &crate::ProductionQualificationIdentity,
-    ) -> Result<Self> {
-        let projection = Self::open_with_config(path, config)?;
-        projection.validate_lexical_production_qualification(qualification, expected_identity)?;
-        Ok(projection)
-    }
-
-    pub fn validate_lexical_production_qualification(
-        &self,
-        qualification: &SearchLexicalProductionQualificationReport,
-        expected_identity: &crate::ProductionQualificationIdentity,
-    ) -> Result<()> {
-        qualification.validate_for_projection_and_release(
-            &self.reader.production_qualification_identity(),
-            expected_identity,
-        )
-    }
-
-    pub fn reader(&self) -> &SearchOutOfCoreReader {
-        &self.reader
-    }
-
-    fn read_snapshot(&self) -> Self {
-        Self {
-            reader: Arc::clone(&self.reader),
-            maintenance: None,
-        }
-    }
-
-    pub fn freshness(&self) -> SearchProjectionFreshness {
-        self.reader.projection_freshness()
-    }
-
-    fn runtime_admission_memory_bytes(
-        &self,
-        working_memory_bytes: u64,
-        result_budget_bytes: u64,
-    ) -> u64 {
-        let config = self.reader.config();
-        working_memory_bytes
-            .saturating_add(config.max_vector_search_working_bytes.get() as u64)
-            .saturating_add(config.max_uncompressed_segment_bytes.get())
-            .saturating_add(config.max_candidate_block_bytes.get())
-            .saturating_add(config.max_hydrated_bytes.get().min(result_budget_bytes))
-            .saturating_add(config.max_matched_span_bytes.get())
-    }
-
-    pub fn hydrate_documents(
-        &self,
-        document_ids: &[String],
-    ) -> Result<SearchOutOfCoreHydrationOutput> {
-        self.reader.hydrate_documents(document_ids)
-    }
-
-    /// See [`SearchOutOfCoreReader::lookup_documents`].
-    pub fn lookup_documents(
-        &self,
-        document_ids: &[String],
-    ) -> Result<SearchOutOfCoreDocumentLookup> {
-        self.reader.lookup_documents(document_ids)
-    }
-
-    pub fn search_candidates(
-        &self,
-        request: &SearchCandidateRequest,
-    ) -> Result<SearchCandidateOutput> {
-        self.search_candidates_with_report(request)
-    }
-
-    pub fn search_candidates_with_report(
-        &self,
-        request: &SearchCandidateRequest,
-    ) -> Result<OutOfCoreSearchCandidateOutput> {
-        self.search_candidates_with_report_context(request, VectorSearchExecutionOptions::default())
-    }
-
-    pub fn search_candidates_with_report_context(
-        &self,
-        request: &SearchCandidateRequest,
-        vector_execution_options: VectorSearchExecutionOptions<'_>,
-    ) -> Result<OutOfCoreSearchCandidateOutput> {
-        self.reader
-            .search_candidates_with_report_context(request, vector_execution_options)
-    }
-
-    /// See [`SearchOutOfCoreReader::exact_vector_search_capacity`].
-    pub fn exact_vector_search_capacity(
-        &self,
-        working_bytes: usize,
-        max_document_id_bytes: usize,
-    ) -> usize {
-        self.reader
-            .exact_vector_search_capacity(working_bytes, max_document_id_bytes)
-    }
-
-    /// Like [`Self::search_candidates_with_report_context`], under the
-    /// caller's runtime admission: every allocation that scales with the
-    /// eligible set is charged to `vector_execution_options.max_working_bytes`
-    /// (at most the task's memory reservation), and a request that does not
-    /// fit is refused with a typed memory-budget error. A hybrid request
-    /// without a rank window charges both complete rankings.
-    /// `vector_execution_options.task_context` must be bound to `permit`.
-    pub fn search_candidates_with_report_admitted(
-        &self,
-        request: &SearchCandidateRequest,
-        vector_execution_options: VectorSearchExecutionOptions<'_>,
-        permit: &RuntimePermit,
-    ) -> Result<OutOfCoreSearchCandidateOutput> {
-        self.reader.search_candidates_with_report_admitted(
-            request,
-            vector_execution_options,
-            permit,
-        )
-    }
-}
-
-impl SearchProjection {
-    pub fn open(path: impl AsRef<Path>) -> Result<Self> {
-        Ok(Self::from_index(SearchIndex::open(path)?))
-    }
-
-    pub fn from_index(index: SearchIndex) -> Self {
-        Self {
-            index,
-            uncheckpointed_initial_import_bytes: 0,
-            uncheckpointed_initial_import_deltas: 0,
-        }
-    }
-
-    pub fn set_range_read_config(&mut self, config: SearchRangeReadConfig) {
-        self.index.set_range_read_config(config);
-    }
-
-    pub fn index(&self) -> &SearchIndex {
-        &self.index
-    }
-
-    pub fn index_mut(&mut self) -> &mut SearchIndex {
-        &mut self.index
-    }
-
-    pub fn set_telemetry_sink(&mut self, telemetry: Option<Arc<dyn TelemetrySink>>) {
-        self.index.set_telemetry_sink(telemetry);
-    }
-
-    pub fn into_index(self) -> SearchIndex {
-        self.index
-    }
-
-    pub fn probe_json(&self, options: SearchProjectionProbeOptions) -> serde_json::Value {
-        self.index.nowledge_search_projection_probe_json(options)
-    }
-
-    pub fn evidence_json(&self, options: SearchProjectionProbeOptions) -> serde_json::Value {
-        nowledge_search_projection_evidence_json(&self.probe_json(options))
-    }
-
-    pub fn evidence_report(
-        &self,
-        options: SearchProjectionProbeOptions,
-    ) -> NowledgeSearchProjectionEvidenceReport {
-        NowledgeSearchProjectionEvidenceReport::from_probe(&self.probe_json(options))
-    }
-
-    pub fn validate_sampled_vector_recall(
-        &self,
-        options: VectorRecallValidationOptions,
-    ) -> VectorRecallValidationReport {
-        self.index.validate_sampled_vector_recall(options)
-    }
-
-    pub fn qualify_sampled_vector_recall_for_production(
-        &self,
-        options: VectorRecallValidationOptions,
-        evidence_binding: crate::ProductionEvidenceBinding,
-        expected_identity: crate::ProductionQualificationIdentity,
-    ) -> VectorRecallProductionQualificationReport {
-        self.index.qualify_sampled_vector_recall_for_production(
-            options,
-            evidence_binding,
-            expected_identity,
-        )
-    }
-
-    pub fn shadow_evidence_json(
-        &self,
-        primary_probe: &serde_json::Value,
-        options: SearchProjectionProbeOptions,
-    ) -> serde_json::Value {
-        nowledge_search_projection_shadow_evidence_json(primary_probe, &self.probe_json(options))
-    }
-
-    pub fn freshness(&self) -> SearchProjectionFreshness {
-        self.index.projection_freshness()
-    }
-
-    /// Retrieve candidates while retaining the explicit coverage choice.
-    ///
-    /// The former implicit raw-result return is deliberately rejected:
-    ///
-    /// ```compile_fail
-    /// use hawdb::{Result, SearchCandidateRequest, SearchProjection, SearchResultSet};
-    /// fn unchecked(projection: &SearchProjection, request: &SearchCandidateRequest)
-    ///     -> Result<SearchResultSet>
-    /// {
-    ///     projection.search_candidates(request)
-    /// }
-    /// ```
-    pub fn search_candidates(
-        &self,
-        request: &SearchCandidateRequest,
-    ) -> Result<SearchCandidateOutput> {
-        self.search_candidates_with_report(request)
-    }
-
-    pub fn search_candidates_with_report(
-        &self,
-        request: &SearchCandidateRequest,
-    ) -> Result<SearchCandidateOutput> {
-        self.index.search_candidates_with_report(request)
-    }
-
-    pub fn try_search_candidates_with_report(
-        &self,
-        request: &SearchCandidateRequest,
-    ) -> Result<SearchCandidateOutput> {
-        self.try_search_candidates_with_report_context(
-            request,
-            VectorSearchExecutionOptions::default(),
-        )
-    }
-
-    pub fn try_search_candidates_with_report_context(
-        &self,
-        request: &SearchCandidateRequest,
-        vector_execution_options: VectorSearchExecutionOptions<'_>,
-    ) -> Result<SearchCandidateOutput> {
-        self.index
-            .try_search_candidates_with_report_context(request, vector_execution_options)
-    }
-
-    pub fn search_candidate_readiness(
-        &self,
-        request: &SearchCandidateRequest,
-        options: &SearchCandidateReadinessOptions,
-    ) -> Result<SearchCandidateReadinessReport> {
-        self.search_candidates_with_report(request)
-            .map(|output| output.readiness_report(options))
-    }
-
-    pub fn search_candidate_shadow_evidence<I, S>(
-        &self,
-        request: &SearchCandidateRequest,
-        primary_candidate_ids: I,
-    ) -> Result<SearchCandidateShadowEvidence>
-    where
-        I: IntoIterator<Item = S>,
-        S: AsRef<str>,
-    {
-        let output = self.search_candidates_with_report(request)?;
-        let mut accumulator = SearchCandidateShadowAccumulator::new();
-        accumulator.record_search_candidate_output(primary_candidate_ids, &output);
-        Ok(accumulator.evidence())
-    }
-
-    pub fn search_candidate_shadow_evidence_json<I, S>(
-        &self,
-        request: &SearchCandidateRequest,
-        primary_candidate_ids: I,
-    ) -> Result<serde_json::Value>
-    where
-        I: IntoIterator<Item = S>,
-        S: AsRef<str>,
-    {
-        self.search_candidate_shadow_evidence(request, primary_candidate_ids)
-            .map(|evidence| evidence.json())
-    }
-}
-
-struct SearchProjectionExternalReadOperator<'a> {
-    projection: Option<ResidentProjectionRef<'a>>,
-    out_of_core_projection: Option<&'a OutOfCoreSearchProjection>,
-    vector_seed_execution_count: usize,
-}
-
-impl SearchProjectionExternalReadOperator<'_> {
-    fn execute_text_seed_mode(
-        &self,
-        request: crate::executor::TextSeedExecutionRequest<'_>,
-        complete: bool,
-    ) -> Result<crate::executor::TextSeedExecutionOutput> {
-        request.resources.checkpoint()?;
-        let mut output = if complete {
-            crate::executor::TextSeedExecutionOutput::new_complete(
-                request.result_account,
-                request.resources.result,
-            )
-        } else {
-            crate::executor::TextSeedExecutionOutput::new(
-                request.result_account,
-                request.resources.result,
-            )
-        }?;
-        if let (Some(projection), None) = (self.projection, self.out_of_core_projection) {
-            let default_task = RuntimeTaskContext::default();
-            let task = request.resources.task_context.unwrap_or(&default_task);
-            let scored = if complete {
-                projection.complete_text_seed_scores_with_context(
-                    request.query_text,
-                    request.metadata_filters,
-                    request.resources.result.max_rows,
-                    request.working_account,
-                    task,
-                )
-            } else {
-                projection.text_seed_scores_with_context(
-                    request.query_text,
-                    request.metadata_filters,
-                    request.resources.result.max_rows,
-                    request.working_account,
-                    task,
-                )
-            }?;
-            output = output.with_source_report(crate::executor::TextSeedSourceReport {
-                corpus_documents: Some(scored.corpus_document_count),
-                matching_documents: Some(scored.matching_document_count),
-                ..Default::default()
-            });
-            if complete {
-                for (id, score) in scored.scores() {
-                    request.resources.checkpoint()?;
-                    let document = projection.document(id).ok_or_else(|| {
-                        HawDBError::Storage(format!("text seed document {id} is missing"))
-                    })?;
-                    output.push(
-                        id,
-                        document.metadata.get("external_id").map(String::as_str),
-                        *score,
-                    )?;
-                }
-                request.resources.checkpoint()?;
-                return output.finish_complete();
-            }
-            let ranked_bytes = scored
-                .scores()
-                .len()
-                .checked_mul(std::mem::size_of::<(&String, &f64)>())
-                .ok_or_else(|| HawDBError::Execution("text seed rank size overflow".into()))?;
-            let _ranked_memory = request.working_account.reserve(ranked_bytes)?;
-            let mut ranked = scored.scores().iter().collect::<Vec<_>>();
-            ranked.sort_unstable_by(|(left_id, left_score), (right_id, right_score)| {
-                right_score
-                    .total_cmp(left_score)
-                    .then_with(|| left_id.cmp(right_id))
-            });
-            for (id, score) in ranked {
-                request.resources.checkpoint()?;
-                let document = projection.document(id).ok_or_else(|| {
-                    HawDBError::Storage(format!("text seed document {id} is missing"))
-                })?;
-                output.push(
-                    id,
-                    document.metadata.get("external_id").map(String::as_str),
-                    *score,
-                )?;
-            }
-            return Ok(output);
-        }
-        if let (None, Some(projection)) = (self.projection, self.out_of_core_projection) {
-            let default_task = RuntimeTaskContext::default();
-            let task = request.resources.task_context.unwrap_or(&default_task);
-            let scored = if complete {
-                projection
-                    .reader()
-                    .complete_text_seed_scores_with_metadata_filters(
-                        request.query_text,
-                        request.metadata_filters,
-                        request.resources.result.max_rows,
-                        request.working_account,
-                        task,
-                    )
-            } else {
-                projection.reader().text_seed_scores_with_metadata_filters(
-                    request.query_text,
-                    request.metadata_filters,
-                    request.resources.result.max_rows,
-                    request.working_account,
-                    task,
-                )
-            }?;
-            output = output.with_source_report(crate::executor::TextSeedSourceReport {
-                generation: Some(scored.report.generation),
-                source_commit_epoch: scored.report.source_graph_commit_epoch,
-                corpus_documents: Some(scored.report.corpus_document_count),
-                matching_documents: Some(scored.report.matching_document_count),
-                postings_visited: Some(scored.report.postings_visited),
-                bytes_read: Some(scored.report.bytes_read),
-                document_bytes_read: Some(scored.report.document_bytes_read),
-            });
-            if complete {
-                for (id, score) in scored.scores() {
-                    request.resources.checkpoint()?;
-                    output.push(id, scored.external_id(id), *score)?;
-                }
-                request.resources.checkpoint()?;
-                return output.finish_complete();
-            }
-            let ranked_bytes = scored
-                .scores()
-                .len()
-                .checked_mul(std::mem::size_of::<(&String, &f64)>())
-                .ok_or_else(|| HawDBError::Execution("text seed rank size overflow".into()))?;
-            let _ranked_memory = request.working_account.reserve(ranked_bytes)?;
-            let mut ranked = scored.scores().iter().collect::<Vec<_>>();
-            ranked.sort_unstable_by(|(left_id, left_score), (right_id, right_score)| {
-                right_score
-                    .total_cmp(left_score)
-                    .then_with(|| left_id.cmp(right_id))
-            });
-            for (id, score) in ranked {
-                request.resources.checkpoint()?;
-                output.push(id, scored.external_id(id), *score)?;
-            }
-            return Ok(output);
-        }
-        if self.projection.is_some() {
-            return Err(ambiguous_search_projection_error());
-        }
-        Err(missing_search_projection_error())
-    }
-}
-
-impl crate::executor::ExternalReadOperator for SearchProjectionExternalReadOperator<'_> {
-    fn execute_complete_text_seed(
-        &mut self,
-        request: crate::executor::TextSeedExecutionRequest<'_>,
-    ) -> Result<crate::executor::TextSeedExecutionOutput> {
-        self.execute_text_seed_mode(request, true)
-    }
-
-    fn execute_text_seed(
-        &mut self,
-        request: crate::executor::TextSeedExecutionRequest<'_>,
-    ) -> Result<crate::executor::TextSeedExecutionOutput> {
-        self.execute_text_seed_mode(request, false)
-    }
-
-    fn execute_vector_seed(
-        &mut self,
-        request: crate::executor::VectorSeedExecutionRequest<'_>,
-    ) -> Result<crate::executor::VectorSeedExecutionOutput> {
-        request.resources.checkpoint()?;
-        let top_k = vector_plan_top_k(request.vector_plan)?.min(request.resources.result.max_rows);
-        let search_request = SearchCandidateRequest::vector(request.embedding.to_vec(), top_k)
-            .with_metadata_filters(request.metadata_filters.clone());
-        let vector_execution_options = VectorSearchExecutionOptions::bounded(
-            request.resources.max_parallelism,
-            request.resources.max_working_memory_bytes.get(),
-            request.resources.task_context,
-        );
-        let output = match (self.projection, self.out_of_core_projection) {
-            (Some(projection), None) => projection.try_search_candidates_with_report_context(
-                &search_request,
-                vector_execution_options,
-            )?,
-            (None, Some(projection)) => projection
-                .search_candidates_with_report_context(&search_request, vector_execution_options)?,
-            (None, None) => return Err(missing_search_projection_error()),
-            (Some(_), Some(_)) => return Err(ambiguous_search_projection_error()),
-        };
-        // This executor implements a bounded vector seed, not source exhaustion.
-        let output = output.into_bounded();
-        let retriever = output
-            .result
-            .retrievers
-            .iter()
-            .find(|retriever| retriever.name == "vector")
-            .ok_or_else(|| {
-                HawDBError::Execution(
-                    "vector search did not produce a vector retriever report".to_string(),
-                )
-            })?;
-        let candidate_score_source = vector_score_source(&retriever.candidate_score_source)?;
-        let execution_output = crate::executor::VectorSeedExecutionOutput {
-            rows: output
-                .result
-                .hits
-                .into_iter()
-                .map(|hit| crate::executor::VectorSeedExecutionRow {
-                    id: hit.id,
-                    external_id: hit.external_id,
-                    score: hit.vector_score,
-                })
-                .collect(),
-            report: hawdb_executor::VectorExecutionReport {
-                backend: vector_execution_backend(candidate_score_source),
-                compression_mode: vector_compression_mode(
-                    output.report.compressed_vector_search_mode,
-                ),
-                candidate_source: vector_plan_candidate_source(request.vector_plan)?,
-                backend_selection_reason: retriever.backend_selection_reason,
-                estimated_raw_vector_bytes: retriever.estimated_raw_vector_bytes,
-                filter_selectivity_per_million: retriever.filter_selectivity_per_million,
-                candidate_score_source,
-                final_score_source: vector_score_source(&retriever.final_score_source)?,
-                generated_candidate_count: retriever.generated_candidate_count,
-                descriptor_pruned_count: retriever.descriptor_pruned_count,
-                scalar_filtered_count: retriever.scalar_filtered_count,
-                residual_filtered_count: retriever.residual_filtered_count,
-                candidate_scan_rounds: retriever.candidate_scan_rounds,
-                reranked_candidate_count: retriever.reranked_candidate_count,
-                returned_count: retriever.candidate_count,
-                raw_vector_bytes_read: retriever.raw_vector_bytes_read,
-                candidate_scan_metrics: retriever.candidate_scan_kernel.as_ref().map(|kernel| {
-                    hawdb_executor::VectorCandidateScanMetrics {
-                        kernel: kernel.clone(),
-                        worker_count: retriever.candidate_scan_worker_count,
-                        segment_count: retriever.candidate_scan_segment_count,
-                        scanned_segment_count: retriever.candidate_scan_scanned_segment_count,
-                        scored_document_count: retriever.candidate_scan_scored_document_count,
-                        filtered_document_count: retriever.candidate_scan_filtered_document_count,
-                        scanned_block_count: retriever.candidate_scan_scanned_block_count,
-                        skipped_block_count: retriever.candidate_scan_skipped_block_count,
-                        adaptive_exact_scan_count: retriever
-                            .candidate_scan_adaptive_exact_scan_count,
-                        payload_bytes_read: retriever.candidate_scan_payload_bytes_read,
-                        admitted_working_bytes: retriever.candidate_scan_admitted_working_bytes,
-                    }
-                }),
-                index_covered_document_count: Some(retriever.index_covered_document_count),
-                index_candidate_document_count: Some(retriever.index_candidate_document_count),
-                index_coverage_complete: Some(retriever.index_coverage_complete),
-                fallback_reason_codes: retriever
-                    .fallback_reason_codes
-                    .iter()
-                    .filter_map(|code| vector_fallback_reason_code(*code))
-                    .collect(),
-            },
-        };
-        execution_output.validate_result_budget(request.resources.result)?;
-        request.resources.checkpoint()?;
-        self.vector_seed_execution_count = self
-            .vector_seed_execution_count
-            .checked_add(1)
-            .ok_or_else(|| {
-                HawDBError::Execution(
-                    "bounded external vector seed execution count overflowed".to_string(),
-                )
-            })?;
-        Ok(execution_output)
-    }
-}
-
-fn vector_plan_top_k(plan: &hawdb_plan_cypher::VectorPhysicalPlan) -> Result<usize> {
-    match plan {
-        hawdb_plan_cypher::VectorPhysicalPlan::TopK { limit, .. } => Ok(*limit),
-        _ => Err(HawDBError::Execution(
-            "vector seed physical plan is missing TopK".to_string(),
-        )),
-    }
-}
-
-fn vector_plan_candidate_source(
-    plan: &hawdb_plan_cypher::VectorPhysicalPlan,
-) -> Result<hawdb_plan_cypher::VectorCandidateSource> {
-    match plan {
-        hawdb_plan_cypher::VectorPhysicalPlan::VectorCandidateScan { source, .. } => Ok(*source),
-        hawdb_plan_cypher::VectorPhysicalPlan::ResidualFilter { input, .. }
-        | hawdb_plan_cypher::VectorPhysicalPlan::RawVectorRerank { input, .. }
-        | hawdb_plan_cypher::VectorPhysicalPlan::TopK { input, .. } => {
-            vector_plan_candidate_source(input)
-        }
-        hawdb_plan_cypher::VectorPhysicalPlan::Filter { .. } => Err(HawDBError::Execution(
-            "vector seed physical plan is missing VectorCandidateScan".to_string(),
-        )),
-    }
-}
-
-fn vector_score_source(value: &str) -> Result<hawdb_executor::VectorScoreSource> {
-    match value {
-        "unavailable" | "none" => Ok(hawdb_executor::VectorScoreSource::Unavailable),
-        "raw_vector" => Ok(hawdb_executor::VectorScoreSource::RawVector),
-        "ann_approximate" | "graph_distance" => {
-            Ok(hawdb_executor::VectorScoreSource::AnnApproximate)
-        }
-        "quantized_approximate" | "quantized_projection" => {
-            Ok(hawdb_executor::VectorScoreSource::QuantizedApproximate)
-        }
-        _ => Err(HawDBError::Execution(
-            "vector search returned an unsupported score source".to_string(),
-        )),
-    }
-}
-
-fn vector_execution_backend(
-    score_source: hawdb_executor::VectorScoreSource,
-) -> hawdb_executor::VectorExecutionBackend {
-    match score_source {
-        hawdb_executor::VectorScoreSource::Unavailable => {
-            hawdb_executor::VectorExecutionBackend::Unavailable
-        }
-        hawdb_executor::VectorScoreSource::RawVector => {
-            hawdb_executor::VectorExecutionBackend::ScalarFlat
-        }
-        hawdb_executor::VectorScoreSource::AnnApproximate => {
-            hawdb_executor::VectorExecutionBackend::AnnProjection
-        }
-        hawdb_executor::VectorScoreSource::QuantizedApproximate => {
-            hawdb_executor::VectorExecutionBackend::QuantizedProjection
-        }
-    }
-}
-
-fn vector_compression_mode(
-    mode: CompressedVectorSearchMode,
-) -> hawdb_executor::VectorCompressionMode {
-    match mode {
-        CompressedVectorSearchMode::Disabled => hawdb_executor::VectorCompressionMode::Disabled,
-        CompressedVectorSearchMode::Preferred => hawdb_executor::VectorCompressionMode::Preferred,
-        CompressedVectorSearchMode::Required => hawdb_executor::VectorCompressionMode::Required,
-    }
-}
-
-fn vector_fallback_reason_code(
-    code: SearchFallbackReasonCode,
-) -> Option<hawdb_executor::VectorFallbackReasonCode> {
-    match code {
-        SearchFallbackReasonCode::VectorDimensionMismatch => {
-            Some(hawdb_executor::VectorFallbackReasonCode::VectorDimensionMismatch)
-        }
-        SearchFallbackReasonCode::VectorIndexEmpty => {
-            Some(hawdb_executor::VectorFallbackReasonCode::VectorIndexEmpty)
-        }
-        SearchFallbackReasonCode::CompressedVectorProjectionUnavailable => {
-            Some(hawdb_executor::VectorFallbackReasonCode::CompressedVectorProjectionUnavailable)
-        }
-        SearchFallbackReasonCode::CompressedVectorBudgetExceeded => {
-            Some(hawdb_executor::VectorFallbackReasonCode::CompressedVectorBudgetExceeded)
-        }
-        SearchFallbackReasonCode::DiskAnnCacheBudgetExceeded => {
-            Some(hawdb_executor::VectorFallbackReasonCode::DiskAnnCacheBudgetExceeded)
-        }
-        SearchFallbackReasonCode::QueryEmbeddingMissing => {
-            Some(hawdb_executor::VectorFallbackReasonCode::QueryEmbeddingMissing)
-        }
-        SearchFallbackReasonCode::TextQueryEmpty
-        | SearchFallbackReasonCode::TextQueryTermsReduced => None,
-    }
+fn default_embedded_lexical_term_policy() -> SearchLexicalTermPolicy {
+    SearchLexicalTermPolicy::default()
+        .with_oversized_term_policy(SearchLexicalOversizedTermPolicy::Skip)
 }
 
 #[derive(Debug)]
 pub struct EmbeddedStore {
     graph: EmbeddedGraph,
-    search_projection: Option<SearchProjection>,
-    out_of_core_search_projection: Option<OutOfCoreSearchProjection>,
-    retrieval_projection_advisor: RetrievalProjectionAdvisor,
+    active_search_projection: Option<ActiveSearchProjection>,
     /// Fixed at open by `with_non_projection_relational_tables`.
     non_projection_relational_tables: Arc<BTreeSet<String>>,
     /// Fixed at open by `with_externally_owned_search_kinds` (#1814).
@@ -2264,6 +488,9 @@ pub struct EmbeddedStore {
     /// The latest failed incremental reader refresh, cleared by a successful
     /// one; the previous reader keeps serving meanwhile (#2117).
     search_projection_refresh_failure: Option<SearchProjectionRefreshFailure>,
+    /// Outcome of an opt-in pre-ready startup search storage format migration,
+    /// populated only when configured on `EmbeddedStoreOpenOptions`.
+    startup_search_storage_migration_report: Option<crate::SearchStorageMigrationReport>,
 }
 
 /// Validates the host's declared non-projection relational tables.
@@ -2319,32 +546,33 @@ impl EmbeddedStore {
         }
         Self {
             graph,
-            search_projection,
-            out_of_core_search_projection: None,
-            retrieval_projection_advisor: RetrievalProjectionAdvisor::default(),
+            active_search_projection: search_projection
+                .map(|projection| ActiveSearchProjection::Resident(Box::new(projection))),
             non_projection_relational_tables: Arc::default(),
             externally_owned_search_kinds: Arc::default(),
             externally_owned_search_kinds_recorded: false,
             search_projection_path: None,
             search_projection_refresh_failure: None,
+            startup_search_storage_migration_report: None,
         }
     }
 
     fn new_with_out_of_core_search(
         graph: EmbeddedGraph,
         out_of_core_search_projection: OutOfCoreSearchProjection,
-        retrieval_projection_advisor: RetrievalProjectionAdvisor,
+        _retrieval_projection_advisor: RetrievalProjectionAdvisor,
     ) -> Self {
         Self {
             graph,
-            search_projection: None,
-            out_of_core_search_projection: Some(out_of_core_search_projection),
-            retrieval_projection_advisor,
+            active_search_projection: Some(ActiveSearchProjection::OutOfCore(Box::new(
+                out_of_core_search_projection,
+            ))),
             non_projection_relational_tables: Arc::default(),
             externally_owned_search_kinds: Arc::default(),
             externally_owned_search_kinds_recorded: false,
             search_projection_path: None,
             search_projection_refresh_failure: None,
+            startup_search_storage_migration_report: None,
         }
     }
 
@@ -2358,9 +586,16 @@ impl EmbeddedStore {
     }
 
     pub fn open_with_options_and_runtime_governor(
-        options: EmbeddedStoreOpenOptions,
+        mut options: EmbeddedStoreOpenOptions,
         runtime_governor: RuntimeGovernor,
     ) -> Result<(Self, EmbeddedStoreOpenReport)> {
+        let mut fitted = options.effective_database_config();
+        if fit_config_to_memory_capacity(
+            &mut fitted,
+            runtime_governor.snapshot().limits.memory_capacity_bytes,
+        ) {
+            options.database_config = Some(fitted);
+        }
         let tables = Arc::new(non_projection_relational_table_set(
             &options.non_projection_relational_tables,
         )?);
@@ -2373,6 +608,11 @@ impl EmbeddedStore {
         let may_record_ownership = options.may_record_externally_owned_search_kinds();
         let search_projection_path = options.search_projection_path.clone();
         let reset_ownership = options.externally_owned_search_kinds_reset;
+        if reset_ownership && matches!(options.mode, GraphMode::ShadowReadOnly) {
+            return Err(HawDBError::ReadOnly {
+                operation: "reset_externally_owned_search_kinds",
+            });
+        }
         if reset_ownership && (!may_record_ownership || search_projection_path.is_none()) {
             return Err(HawDBError::Semantic(
                 "resetting externally owned search kinds requires a writable maintenance search projection".into(),
@@ -2411,7 +651,7 @@ impl EmbeddedStore {
         // The index keeps the requested set even while nothing is recorded:
         // catch-up must never derive documents of kinds the host declares as
         // its own, and opens that may not record never write the projection.
-        if let Some(projection) = self.search_projection.as_mut() {
+        if let Some(projection) = self.search_projection_mut() {
             projection
                 .index_mut()
                 .set_externally_owned_kinds(owned.clone());
@@ -2479,9 +719,9 @@ impl EmbeddedStore {
         token: ExternallyOwnedRowsToken,
     ) -> Result<bool> {
         if self.graph.database().config().read_only {
-            return Err(HawDBError::Semantic(
-                "acknowledging externally owned rows requires a writable store".into(),
-            ));
+            return Err(HawDBError::ReadOnly {
+                operation: "acknowledge_externally_owned_rows_restored",
+            });
         }
         let Some(path) = &self.search_projection_path else {
             return Ok(false);
@@ -2503,18 +743,132 @@ impl EmbeddedStore {
         runtime_governor: RuntimeGovernor,
     ) -> Result<(Self, EmbeddedStoreOpenReport)> {
         options.validate()?;
+        if options.search_storage_format_migration.is_some()
+            && !matches!(
+                hawdb_storage::branch_project::inspect_project_manifest(&options.graph_path)?,
+                hawdb_storage::branch_project::ProjectManifest::Branch(_)
+            )
+        {
+            return Err(HawDBError::Semantic(format!(
+                "startup search storage migration requires an initialized branch-project graph with a durable identity at {}; open the graph writable without search storage format migration to initialize its durable branch identity and explicitly adopt (`adopt_legacy_search_projection_binding`) or rebuild its search projection binding first",
+                options.graph_path.display()
+            )));
+        }
         options.ensure_writable_directories()?;
         let mut report = options.sanitized_report();
         let graph_config = options.effective_database_config();
         let namespace_anchor = graph_config.namespace_durability_anchor.clone();
+        let release_mapped_pages = graph_config.release_mapped_pages_after_search;
         let mut graph = EmbeddedGraph::open_with_config_and_runtime_governor(
             &options.graph_path,
             graph_config,
             runtime_governor,
         )?;
+        // Suspend automatic checkpoint background work BEFORE branch admission
+        // (`commit_epoch()`) when a pre-ready startup search format migration
+        // is requested, so no background maintenance task can run until
+        // migration completes and verifies.
+        let _startup_checkpoint_suspension = if options.search_storage_format_migration.is_some() {
+            Some(
+                graph
+                    .database()
+                    .suspend_automatic_checkpoint_for_startup()?,
+            )
+        } else {
+            None
+        };
         // Project metadata can open without recovering main's data runtime.
         // Readiness requires data admission before any host schema mutation.
         graph.database().commit_epoch()?;
+        let default_search_range_read_config = SearchRangeReadConfig {
+            io_depth: graph.runtime_governor_snapshot().limits.foreground_io_depth,
+            ..SearchRangeReadConfig::default()
+        };
+
+        // Acquire the sibling search projection descriptor domain and preflight
+        // all deterministic search / ownership checks BEFORE committing any
+        // durable schema migration or one-way format rewrite.
+        //
+        // Commit order below: pending `system_schema_registries` commit first
+        // (atomic rollback on SQL/schema failure, leaving the search format
+        // untouched), followed by `preflighted.execute()` (atomic selector swap).
+        // If `preflighted.execute()` fails after schema commit due to I/O or
+        // interruption before swap, the upgraded graph schema remains durable
+        // and compatible with the untouched original search generation, and
+        // retrying startup idempotently skips applied schemas and completes the
+        // search upgrade.
+        let create_search = matches!(
+            &options.search_projection_open_mode,
+            SearchProjectionOpenMode::FullResidencyMaintenance
+        );
+        let _search_namespace = match (&options.search_projection_path, namespace_anchor.as_deref())
+        {
+            (Some(path), Some(anchor)) => Some(
+                hawdb_storage::file_descriptors::ProjectFileDescriptors::acquire_component_with_namespace_anchor(
+                    path,
+                    create_search,
+                    anchor,
+                )?,
+            ),
+            _ => None,
+        };
+        enum PreflightedIncrementalSearch {
+            None,
+            Opened(Box<OutOfCoreSearchProjection>),
+            Migration(Box<incremental_search::PreflightedIncrementalSearchMigration>),
+        }
+        let preflighted_incremental = match (
+            options.search_projection_path.as_deref(),
+            &options.search_projection_open_mode,
+            &options.search_storage_format_migration,
+        ) {
+            (
+                Some(path),
+                SearchProjectionOpenMode::IncrementalMaintenance(maintenance),
+                Some(migration),
+            ) => {
+                let mut maintenance = (**maintenance).clone();
+                maintenance.reader_config.release_mapped_pages_after_search |= release_mapped_pages;
+                maintenance.lexical_term_policy = options.effective_lexical_term_policy();
+                options.apply_out_of_core_lexical_query_options(&mut maintenance.reader_config);
+                PreflightedIncrementalSearch::Migration(Box::new(
+                    OutOfCoreSearchProjection::preflight_incremental_with_storage_migration(
+                        path,
+                        maintenance,
+                        migration,
+                        &graph,
+                    )?,
+                ))
+            }
+            (Some(path), SearchProjectionOpenMode::IncrementalMaintenance(maintenance), None) => {
+                let mut maintenance = (**maintenance).clone();
+                maintenance.reader_config.release_mapped_pages_after_search |= release_mapped_pages;
+                maintenance.lexical_term_policy = options.effective_lexical_term_policy();
+                options.apply_out_of_core_lexical_query_options(&mut maintenance.reader_config);
+                PreflightedIncrementalSearch::Opened(Box::new(
+                    OutOfCoreSearchProjection::open_incremental_with_expected_quantization(
+                        path,
+                        maintenance,
+                        options.search_vector_quantization,
+                    )?,
+                ))
+            }
+            _ => PreflightedIncrementalSearch::None,
+        };
+        if let Some(path) = options.search_projection_path.as_deref()
+            && !options.externally_owned_search_kinds_reset
+        {
+            // Read-only preflight (`may_record = false`) under the captured
+            // startup migration ownership: catches ownership mismatches and
+            // corrupt markers before durable schema commits or one-way search
+            // format upgrades.
+            crate::search::projection_ownership::reconcile(
+                path,
+                &options.externally_owned_search_kinds,
+                false,
+            )?;
+        }
+
         // One commit for every registered owner: each schema commit forces a
         // canonical row checkpoint, so per-owner commits would pay N (#1942).
         if !options.system_schema_registries.is_empty() {
@@ -2523,54 +877,46 @@ impl EmbeddedStore {
                 .apply_schema_migration_registries(&options.system_schema_registries)?;
         }
         report.graph_opened = true;
-        let default_search_range_read_config = SearchRangeReadConfig {
-            io_depth: graph.runtime_governor_snapshot().limits.foreground_io_depth,
-            ..SearchRangeReadConfig::default()
-        };
         let Some(path) = options.search_projection_path.as_ref() else {
             return Ok((Self::new(graph, None), report));
         };
-        // A sibling search projection is a separate descriptor domain. Admit
-        // the same explicit host boundary before its internal component opens;
-        // the returned index/reader retains that domain after this guard drops.
-        // Reader modes must not create or synchronize an absent projection.
-        let create_search = matches!(
-            &options.search_projection_open_mode,
-            SearchProjectionOpenMode::FullResidencyMaintenance
-        );
-        let _search_namespace = namespace_anchor
-            .as_deref()
-            .map(|anchor| {
-                hawdb_storage::file_descriptors::ProjectFileDescriptors::acquire_component_with_namespace_anchor(
-                    path,
-                    create_search,
-                    anchor,
-                )
-            })
-            .transpose()?;
         match &options.search_projection_open_mode {
             SearchProjectionOpenMode::FullResidencyMaintenance => {
-                let mut projection = SearchProjection::open(path)?;
+                let mut projection = SearchProjection::open_with_term_policy(
+                    path,
+                    options.effective_lexical_term_policy(),
+                )?;
                 projection.set_range_read_config(
                     options
                         .search_range_read_config
                         .unwrap_or(default_search_range_read_config),
                 );
+                projection.set_lexical_query_term_policy(options.lexical_query_term_policy);
+                if let Some(max_terms) = options.max_lexical_query_terms {
+                    projection.set_max_lexical_query_terms(max_terms);
+                }
                 report.search_projection_opened = true;
                 Ok((Self::new(graph, Some(projection)), report))
             }
-            SearchProjectionOpenMode::IncrementalMaintenance(maintenance) => {
-                let projection =
-                    OutOfCoreSearchProjection::open_incremental(path, (**maintenance).clone())?;
+            SearchProjectionOpenMode::IncrementalMaintenance(_) => {
+                let (projection, migration_report) = match preflighted_incremental {
+                    PreflightedIncrementalSearch::Migration(preflighted) => {
+                        let (projection, migration_report) = preflighted.execute()?;
+                        (projection, Some(migration_report))
+                    }
+                    PreflightedIncrementalSearch::Opened(projection) => (*projection, None),
+                    PreflightedIncrementalSearch::None => {
+                        unreachable!("incremental maintenance was preflighted above")
+                    }
+                };
                 report.search_projection_opened = true;
-                Ok((
-                    Self::new_with_out_of_core_search(
-                        graph,
-                        projection,
-                        options.retrieval_projection_advisor.clone(),
-                    ),
-                    report,
-                ))
+                let mut store = Self::new_with_out_of_core_search(
+                    graph,
+                    projection,
+                    options.retrieval_projection_advisor.clone(),
+                );
+                store.startup_search_storage_migration_report = migration_report;
+                Ok((store, report))
             }
             SearchProjectionOpenMode::QualifiedOutOfCore(qualified) => {
                 let graph_commit_epoch = graph.database().commit_epoch()?;
@@ -2586,12 +932,26 @@ impl EmbeddedStore {
                         },
                     );
                 }
-                let projection = OutOfCoreSearchProjection::open_production_with_config(
-                    path,
-                    qualified.config.clone(),
-                    &qualified.qualification,
-                    &qualified.expected_identity,
-                )?;
+                let mut ooc_config = qualified.config.clone();
+                ooc_config.release_mapped_pages_after_search |= release_mapped_pages;
+                options.apply_out_of_core_lexical_query_options(&mut ooc_config);
+                let projection =
+                    OutOfCoreSearchProjection::open_production_with_config_and_term_policy(
+                        path,
+                        ooc_config,
+                        options.effective_lexical_term_policy(),
+                        &qualified.qualification,
+                        &qualified.expected_identity,
+                    )?;
+                if let Some(expected_quantization) = options.search_vector_quantization
+                    && projection.reader.vector_quantization() != expected_quantization
+                {
+                    return Err(HawDBError::Semantic(format!(
+                        "opened search projection uses vector quantization mode {:?}, but {:?} was configured",
+                        projection.reader.vector_quantization(),
+                        expected_quantization
+                    )));
+                }
                 report.search_projection_opened = true;
                 report.search_production_qualification_bound = true;
                 Ok((
@@ -2629,20 +989,91 @@ impl EmbeddedStore {
     }
 
     pub fn search_projection(&self) -> Option<&SearchProjection> {
-        self.search_projection.as_ref()
+        self.active_search_projection
+            .as_ref()
+            .and_then(ActiveSearchProjection::resident)
     }
 
     pub fn search_projection_mut(&mut self) -> Option<&mut SearchProjection> {
-        self.search_projection.as_mut()
+        self.active_search_projection
+            .as_mut()
+            .and_then(ActiveSearchProjection::resident_mut)
     }
 
     pub fn out_of_core_search_projection(&self) -> Option<&OutOfCoreSearchProjection> {
-        self.out_of_core_search_projection.as_ref()
+        self.active_search_projection
+            .as_ref()
+            .and_then(ActiveSearchProjection::out_of_core)
+    }
+
+    pub(super) fn out_of_core_search_projection_mut(
+        &mut self,
+    ) -> Option<&mut OutOfCoreSearchProjection> {
+        self.active_search_projection
+            .as_mut()
+            .and_then(ActiveSearchProjection::out_of_core_mut)
+    }
+
+    /// Outcome of an opt-in pre-ready startup search storage format migration
+    /// executed during open, if requested on [`EmbeddedStoreOpenOptions`].
+    pub fn startup_search_storage_migration_report(
+        &self,
+    ) -> Option<&crate::SearchStorageMigrationReport> {
+        self.startup_search_storage_migration_report.as_ref()
+    }
+
+    /// Explicitly adopts an existing legacy external out-of-core search
+    /// projection (created before `.search_projection.graph_binding` existed)
+    /// under this writable store's graph database identity.
+    ///
+    /// Ordinary opens never claim unbound legacy projections automatically.
+    /// Hosts upgrading a pre-existing external projection with
+    /// [`EmbeddedStoreOpenOptions::with_search_storage_format_migration`] must
+    /// either rebuild the projection from the owning graph or invoke this
+    /// explicit host-authorized adoption step once on the owning writable
+    /// store.
+    ///
+    /// Returns `Ok(true)` when `.search_projection.graph_binding` was newly
+    /// created, `Ok(false)` when it was already bound to this same graph, and
+    /// an error without modifying disk when the store is read-only, has no
+    /// writable incremental out-of-core projection, or the projection is
+    /// already bound to a different graph database.
+    ///
+    /// Both success outcomes require a directory sync. If that sync fails,
+    /// the marker may already be visible. Retry with the same graph before
+    /// relying on the binding. A successful retry can return `Ok(false)`.
+    pub fn adopt_legacy_search_projection_binding(&self) -> Result<bool> {
+        if matches!(self.graph.mode(), GraphMode::ShadowReadOnly) {
+            return Err(HawDBError::ReadOnly {
+                operation: "adopt_legacy_search_projection_binding",
+            });
+        }
+        let projection_path = self
+            .out_of_core_search_projection()
+            .and_then(|projection| projection.maintenance.as_ref().map(|(path, _)| path.as_path()))
+            .ok_or_else(|| {
+                HawDBError::Semantic(
+                    "legacy search projection binding adoption requires a writable incremental out-of-core search projection"
+                        .into(),
+                )
+            })?;
+        let lease = self.graph.database().exclusive_directory_lease()?;
+        let ownership =
+            crate::search::__startup_migration_internal::StartupMigrationOwnership::from_database_lease(
+                &lease,
+            )?;
+        crate::search::__startup_migration_internal::adopt_legacy_graph_binding(
+            projection_path,
+            &ownership,
+        )
     }
 
     /// Applies a projection delta and checkpoints it before acknowledging
-    /// success to the host. A checkpoint failure is returned to the caller,
-    /// leaving the host free to retry its idempotent batch.
+    /// success to the host. On a resident projection, the publication lease is
+    /// acquired before mutating in-memory state so [`HawDBError::ProjectionBusy`]
+    /// leaves search results, freshness, and disk state unchanged (#2150).
+    /// Other checkpoint failures are returned to the caller, leaving the host
+    /// free to retry its idempotent batch.
     ///
     /// A resident checkpoint rewrites the whole projection even for an empty
     /// delta. To move only the source epoch past graph commits the projection
@@ -2653,23 +1084,25 @@ impl EmbeddedStore {
         delta: SearchProjectionDelta,
     ) -> Result<SearchProjectionDeltaReport> {
         if self.incremental_search_enabled() {
-            let permit = self.admit_incremental_search_maintenance(
-                search_projection_delta_bytes(&delta),
-                "search_delta",
-            )?;
-            return self.apply_incremental_search_delta(
+            if self.batch_publish_enabled() {
+                return self.apply_batched_search_projection_delta(delta);
+            }
+            let delta_bytes = search_projection_delta_bytes(&delta);
+            let permit = self.admit_incremental_search_maintenance(delta_bytes, "search_delta")?;
+            return self.apply_incremental_search_delta_with_estimate(
                 delta,
                 std::sync::Arc::new(permit),
                 &RuntimeTaskContext::default(),
+                Some(u64::try_from(delta_bytes).unwrap_or(u64::MAX)),
             );
         }
-        let projection = require_search_projection_mut(&mut self.search_projection)?;
-        let mut report = projection.index_mut().apply_projection_delta(delta)?;
-        report.projection_cleanup = projection
-            .index()
-            .checkpoint_with_report()?
-            .projection_cleanup;
-        Ok(report)
+        self.ensure_resident_search_projection_write_capacity("search_projection_write", || {
+            u64::try_from(search_projection_delta_bytes(&delta)).unwrap_or(u64::MAX)
+        })?;
+        let projection = require_search_projection_mut(&mut self.active_search_projection)?;
+        projection
+            .index_mut()
+            .apply_projection_delta_and_checkpoint(delta)
     }
 
     /// Runs one search-projection generation cleanup pass with explicit
@@ -2679,19 +1112,18 @@ impl EmbeddedStore {
         &mut self,
         options: SearchProjectionCleanupOptions,
     ) -> Result<SearchProjectionCleanupReport> {
-        if let Some(projection) = &self.search_projection {
+        if let Some(projection) = self.search_projection() {
             return Ok(projection.index().retry_projection_cleanup(options));
         }
         if self
-            .out_of_core_search_projection
-            .as_ref()
+            .out_of_core_search_projection()
             .is_some_and(|projection| projection.maintenance.is_some())
         {
             // Clean the durable head, which may be newer than the attached
             // reader after a publication whose response was lost.
             self.refresh_incremental_search_reader()?;
         }
-        match &self.out_of_core_search_projection {
+        match self.out_of_core_search_projection() {
             Some(projection) => Ok(projection.reader.retry_projection_cleanup(options)),
             None => Err(missing_search_projection_error()),
         }
@@ -2727,7 +1159,7 @@ impl EmbeddedStore {
         // created a new local WAL history, so the projection cursor must be
         // stamped from that local history before it is made durable.
         let local_graph_commit_epoch = self.graph.database().commit_epoch()?;
-        let projection = require_search_projection_mut(&mut self.search_projection)?;
+        let projection = require_search_projection_mut(&mut self.active_search_projection)?;
         projection
             .index()
             .validate_import_source_graph_commit_epoch(import_source_graph_commit_epoch)?;
@@ -2764,7 +1196,8 @@ impl EmbeddedStore {
     /// empty page and checkpoint only to move the source epoch; see
     /// [`Self::advance_search_projection_source_epoch`].
     pub fn checkpoint_initial_import_projection(&mut self) -> Result<SearchCheckpointReport> {
-        let projection = require_search_projection_mut(&mut self.search_projection)?;
+        self.ensure_resident_search_projection_capacity("search_projection_checkpoint", 0)?;
+        let projection = require_search_projection_mut(&mut self.active_search_projection)?;
         let report = projection.index().checkpoint_with_report()?;
         projection.uncheckpointed_initial_import_bytes = 0;
         projection.uncheckpointed_initial_import_deltas = 0;
@@ -2774,8 +1207,7 @@ impl EmbeddedStore {
     /// Reports initial-import work that is resident but not yet durable.
     /// Returns `None` when no resident search projection is open.
     pub fn initial_import_projection_pending(&self) -> Option<InitialImportProjectionPending> {
-        self.search_projection
-            .as_ref()
+        self.search_projection()
             .map(|projection| InitialImportProjectionPending {
                 uncheckpointed_deltas: projection.uncheckpointed_initial_import_deltas,
                 uncheckpointed_input_bytes: projection.uncheckpointed_initial_import_bytes,
@@ -2804,9 +1236,139 @@ impl EmbeddedStore {
         self.graph
             .database_mut()
             .set_telemetry_sink(telemetry.clone());
-        if let Some(search_projection) = &mut self.search_projection {
+        if let Some(search_projection) = self.search_projection_mut() {
             search_projection.set_telemetry_sink(telemetry);
         }
+    }
+
+    pub fn disk_capacity_policy(&self) -> Option<crate::DiskCapacityPolicy> {
+        self.graph.database().disk_capacity_policy()
+    }
+
+    pub fn set_disk_capacity_policy(
+        &mut self,
+        policy: Option<crate::DiskCapacityPolicy>,
+    ) -> Result<()> {
+        self.graph.database_mut().set_disk_capacity_policy(policy)
+    }
+
+    pub fn set_disk_capacity_observer(
+        &mut self,
+        observer: Option<Arc<dyn crate::DiskCapacityObserver>>,
+    ) -> Result<()> {
+        self.graph
+            .database_mut()
+            .set_disk_capacity_observer(observer)
+    }
+
+    pub fn disk_capacity_snapshot(&self) -> Result<Option<crate::DiskCapacitySnapshot>> {
+        self.graph.database().disk_capacity_snapshot()
+    }
+
+    #[cfg(feature = "test-support")]
+    #[doc(hidden)]
+    pub fn set_disk_capacity_sample_override(&mut self, sample: Option<Option<(u64, u64)>>) {
+        self.graph
+            .database_mut()
+            .set_disk_capacity_sample_override(sample);
+    }
+
+    #[cfg(feature = "test-support")]
+    #[doc(hidden)]
+    pub fn set_destination_capacity_sample_override(&mut self, sample: Option<Option<(u64, u64)>>) {
+        self.graph
+            .database_mut()
+            .set_destination_capacity_sample_override(sample);
+    }
+
+    pub(super) fn ensure_resident_search_projection_capacity(
+        &self,
+        operation: &str,
+        estimated_bytes: u64,
+    ) -> Result<()> {
+        self.ensure_resident_search_projection_write_capacity(operation, || estimated_bytes)
+    }
+
+    pub(super) fn ensure_resident_search_projection_write_capacity(
+        &self,
+        operation: &str,
+        estimate_bytes: impl FnOnce() -> u64,
+    ) -> Result<()> {
+        if self.graph.database().disk_capacity_policy().is_none() {
+            return Ok(());
+        }
+        let path = self
+            .search_projection()
+            .and_then(|projection| projection.index().path());
+        self.ensure_search_projection_path_capacity(path, operation, estimate_bytes())
+    }
+
+    pub(super) fn ensure_out_of_core_search_projection_capacity(
+        &self,
+        operation: &str,
+        estimated_bytes: u64,
+    ) -> Result<()> {
+        self.ensure_out_of_core_search_projection_write_capacity(operation, || estimated_bytes)
+    }
+
+    pub(super) fn ensure_out_of_core_search_projection_write_capacity(
+        &self,
+        operation: &str,
+        estimate_bytes: impl FnOnce() -> u64,
+    ) -> Result<()> {
+        if self.graph.database().disk_capacity_policy().is_none() {
+            return Ok(());
+        }
+        let path = self.out_of_core_search_projection().map(|projection| {
+            projection
+                .maintenance
+                .as_ref()
+                .map(|(dir, _)| dir.as_path())
+                .unwrap_or_else(|| projection.reader.root())
+        });
+        self.ensure_search_projection_path_capacity(path, operation, estimate_bytes())
+    }
+
+    pub(super) fn ensure_search_projection_path_capacity(
+        &self,
+        path: Option<&Path>,
+        operation: &str,
+        estimated_bytes: u64,
+    ) -> Result<()> {
+        match path {
+            Some(dir) => self
+                .graph
+                .database()
+                .ensure_disk_capacity_admits_destination_write(operation, dir, estimated_bytes),
+            None => self
+                .graph
+                .database()
+                .ensure_disk_capacity_admits_write(operation, estimated_bytes),
+        }
+    }
+
+    pub(super) fn out_of_core_search_projection_is_healthy(&self) -> bool {
+        if self.graph.database().disk_capacity_policy().is_none() {
+            return true;
+        }
+        let path = self.out_of_core_search_projection().map(|projection| {
+            projection
+                .maintenance
+                .as_ref()
+                .map(|(dir, _)| dir.as_path())
+                .unwrap_or_else(|| projection.reader.root())
+        });
+        let snapshot = match path {
+            Some(dir) => self
+                .graph
+                .database()
+                .disk_capacity_snapshot_for_destination(dir, 0),
+            None => self.graph.database().disk_capacity_snapshot(),
+        };
+        !snapshot
+            .ok()
+            .flatten()
+            .is_some_and(|snapshot| !matches!(snapshot.state, crate::DiskCapacityState::Healthy))
     }
 
     pub fn storage_recovery_report(&self) -> Result<EmbeddedStorageRecoveryReport> {
@@ -3028,7 +1590,7 @@ impl EmbeddedStore {
         request: &SearchProjectionGraphDeltaRequest,
         hint: BackgroundWorkHint,
     ) -> Result<Option<BackgroundWorkPlan>> {
-        let Some(search_projection) = self.search_projection.as_ref() else {
+        let Some(search_projection) = self.search_projection() else {
             return Ok(None);
         };
         self.graph
@@ -3046,10 +1608,10 @@ impl EmbeddedStore {
     ) -> Result<SearchProjectionDeltaReport> {
         let Self {
             graph,
-            search_projection,
+            active_search_projection,
             ..
         } = self;
-        let search_projection = require_search_projection_mut(search_projection)?;
+        let search_projection = require_search_projection_mut(active_search_projection)?;
         graph
             .database()
             .apply_search_projection_graph_delta(search_projection.index_mut(), request)
@@ -3062,10 +1624,10 @@ impl EmbeddedStore {
     ) -> Result<SearchProjectionCatchUpReport> {
         let Self {
             graph,
-            search_projection,
+            active_search_projection,
             ..
         } = self;
-        let search_projection = require_search_projection_mut(search_projection)?;
+        let search_projection = require_search_projection_mut(active_search_projection)?;
         graph.database().catch_up_search_projection(
             search_projection.index_mut(),
             max_operations_per_batch,
@@ -3087,10 +1649,10 @@ impl EmbeddedStore {
     {
         let Self {
             graph,
-            search_projection,
+            active_search_projection,
             ..
         } = self;
-        let search_projection = require_search_projection_mut(search_projection)?;
+        let search_projection = require_search_projection_mut(active_search_projection)?;
         graph.database().catch_up_search_projection_with_relational(
             search_projection.index_mut(),
             max_operations_per_batch,
@@ -3131,10 +1693,10 @@ impl EmbeddedStore {
         }
         let Self {
             graph,
-            search_projection,
+            active_search_projection,
             ..
         } = self;
-        let search_projection = require_search_projection_mut(search_projection)?;
+        let search_projection = require_search_projection_mut(active_search_projection)?;
         graph
             .database()
             .catch_up_search_projection_with_batch_hydrator(
@@ -3153,10 +1715,10 @@ impl EmbeddedStore {
     ) -> Result<ScheduledSearchProjectionCatchUpReport> {
         let Self {
             graph,
-            search_projection,
+            active_search_projection,
             ..
         } = self;
-        let search_projection = require_search_projection_mut(search_projection)?;
+        let search_projection = require_search_projection_mut(active_search_projection)?;
         graph.database().catch_up_search_projection_scheduled(
             search_projection.index_mut(),
             max_operations_per_batch,
@@ -3170,10 +1732,10 @@ impl EmbeddedStore {
     ) -> Result<SearchProjectionDeltaReport> {
         let Self {
             graph,
-            search_projection,
+            active_search_projection,
             ..
         } = self;
-        let search_projection = require_search_projection_mut(search_projection)?;
+        let search_projection = require_search_projection_mut(active_search_projection)?;
         graph
             .database()
             .apply_scheduled_background_search_projection_graph_delta(
@@ -3241,14 +1803,33 @@ impl EmbeddedStore {
         &self,
         request: &SearchCandidateRequest,
     ) -> Result<SearchCandidateOutput> {
-        match (
-            self.search_projection.as_ref(),
-            self.out_of_core_search_projection.as_ref(),
-        ) {
-            (Some(projection), None) => projection.try_search_candidates_with_report(request),
-            (None, Some(projection)) => projection.search_candidates_with_report(request),
-            (None, None) => Err(missing_search_projection_error()),
-            (Some(_), Some(_)) => Err(ambiguous_search_projection_error()),
+        match self.active_search_projection.as_ref() {
+            Some(ActiveSearchProjection::Resident(projection)) => {
+                projection.try_search_candidates_with_report(request)
+            }
+            Some(ActiveSearchProjection::OutOfCore(projection)) => {
+                projection.search_candidates_with_report(request)
+            }
+            None => Err(missing_search_projection_error()),
+        }
+    }
+
+    pub fn search_typed_candidates(
+        &self,
+        request: &TypedSearchCandidateRequest,
+    ) -> Result<SearchCandidateOutput> {
+        match self.active_search_projection.as_ref() {
+            Some(ActiveSearchProjection::Resident(projection)) => projection
+                .try_search_typed_candidates_with_report_context(
+                    request,
+                    VectorSearchExecutionOptions::default(),
+                ),
+            Some(ActiveSearchProjection::OutOfCore(projection)) => projection
+                .search_typed_candidates_with_report_context(
+                    request,
+                    VectorSearchExecutionOptions::default(),
+                ),
+            None => Err(missing_search_projection_error()),
         }
     }
 
@@ -3273,53 +1854,6 @@ impl EmbeddedStore {
             .search_candidate_shadow_evidence_json(request, primary_candidate_ids)
     }
 
-    pub fn retrieve_knowledge(
-        &self,
-        request: &KnowledgeRetrievalRequest,
-    ) -> Result<KnowledgeRetrievalOutput> {
-        Ok(self.retrieve_knowledge_with_report(request)?.output)
-    }
-
-    pub fn retrieve_knowledge_with_report(
-        &self,
-        request: &KnowledgeRetrievalRequest,
-    ) -> Result<RetrievalOutput> {
-        let (output, out_of_core_search_metrics) = match (
-            self.search_projection.as_ref(),
-            self.out_of_core_search_projection.as_ref(),
-        ) {
-            (Some(search_projection), None) => (
-                self.graph
-                    .database()
-                    .try_retrieve_knowledge(search_projection.index(), request)?,
-                None,
-            ),
-            (None, Some(search_projection)) => {
-                let search = search_projection
-                    .search_candidates_with_report(&self.search_request_for_retrieval(request))?
-                    .into_bounded();
-                let output = self.graph.database().try_retrieve_knowledge_from_search(
-                    search.result,
-                    search_projection.freshness(),
-                    request,
-                )?;
-                (output, search.out_of_core_metrics)
-            }
-            (None, None) => return Err(missing_search_projection_error()),
-            (Some(_), Some(_)) => return Err(ambiguous_search_projection_error()),
-        };
-        let report = retrieval_report(
-            self.graph.mode(),
-            self.graph.database().config().compressed_vector_search_mode,
-            &output,
-        );
-        Ok(RetrievalOutput {
-            output,
-            report,
-            out_of_core_search_metrics,
-        })
-    }
-
     pub fn read_query(&self, cypher: &str) -> Result<EmbeddedReadOutput> {
         self.graph.read_query(cypher)
     }
@@ -3330,14 +1864,6 @@ impl EmbeddedStore {
             &BTreeMap::new(),
             EmbeddedQueryReportOptions::default(),
         )
-    }
-
-    pub fn query_with_report_options(
-        &mut self,
-        cypher: &str,
-        options: EmbeddedQueryReportOptions,
-    ) -> Result<EmbeddedQueryOutput> {
-        self.query_with_params_with_report_options(cypher, &BTreeMap::new(), options)
     }
 
     pub fn query_with_params_with_report(
@@ -3360,13 +1886,13 @@ impl EmbeddedStore {
     ) -> Result<EmbeddedQueryOutput> {
         let Self {
             graph,
-            search_projection,
-            out_of_core_search_projection,
+            active_search_projection,
             ..
         } = self;
         let mut external = SearchProjectionExternalReadOperator {
-            projection: search_projection.as_ref().map(ResidentProjectionRef::Live),
-            out_of_core_projection: out_of_core_search_projection.as_ref(),
+            projection: active_search_projection
+                .as_ref()
+                .map(ActiveSearchProjection::as_external_ref),
             vector_seed_execution_count: 0,
         };
         graph.query_with_params_with_report_options_and_external(
@@ -3386,13 +1912,13 @@ impl EmbeddedStore {
     ) -> Result<EmbeddedQueryOutput> {
         let Self {
             graph,
-            search_projection,
-            out_of_core_search_projection,
+            active_search_projection,
             ..
         } = self;
         let mut external = SearchProjectionExternalReadOperator {
-            projection: search_projection.as_ref().map(ResidentProjectionRef::Live),
-            out_of_core_projection: out_of_core_search_projection.as_ref(),
+            projection: active_search_projection
+                .as_ref()
+                .map(ActiveSearchProjection::as_external_ref),
             vector_seed_execution_count: 0,
         };
         graph.query_with_params_with_report_options_and_external_context(
@@ -3426,14 +1952,6 @@ impl EmbeddedStore {
         self.slow_query_report().json()
     }
 
-    pub fn read_query_with_options(
-        &self,
-        cypher: &str,
-        options: &EmbeddedReadOptions,
-    ) -> Result<EmbeddedReadOutput> {
-        self.graph.read_query_with_options(cypher, options)
-    }
-
     pub fn read_query_with_params(
         &self,
         cypher: &str,
@@ -3442,61 +1960,6 @@ impl EmbeddedStore {
     ) -> Result<EmbeddedReadOutput> {
         self.graph
             .read_query_with_params(cypher, parameters, options)
-    }
-
-    pub fn read_query_with_params_streaming(
-        &self,
-        cypher: &str,
-        parameters: &BTreeMap<String, Value>,
-        options: &EmbeddedReadOptions,
-        consumer: impl FnMut(BTreeMap<String, Value>) -> Result<()>,
-    ) -> Result<QueryStreamReport> {
-        self.graph
-            .read_query_with_params_streaming(cypher, parameters, options, consumer)
-    }
-
-    pub fn read_query_with_params_streaming_context(
-        &self,
-        cypher: &str,
-        parameters: &BTreeMap<String, Value>,
-        options: &EmbeddedReadOptions,
-        task_context: &RuntimeTaskContext,
-        consumer: impl FnMut(BTreeMap<String, Value>) -> Result<()>,
-    ) -> Result<QueryStreamReport> {
-        self.graph.read_query_with_params_streaming_context(
-            cypher,
-            parameters,
-            options,
-            task_context,
-            consumer,
-        )
-    }
-
-    pub fn read_query_with_params_streaming_collect(
-        &self,
-        cypher: &str,
-        parameters: &BTreeMap<String, Value>,
-        options: &EmbeddedReadOptions,
-    ) -> Result<EmbeddedReadOutput> {
-        self.graph
-            .read_query_with_params_streaming_collect(cypher, parameters, options)
-    }
-
-    pub fn graph_rag_schema_context(
-        &self,
-        options: GraphRagSchemaContextOptions,
-    ) -> Result<GraphRagSchemaContext> {
-        self.graph.graph_rag_schema_context(options)
-    }
-
-    pub fn read_generated_graph_rag(
-        &self,
-        query: &GraphRagGeneratedQuery,
-        parameters: &BTreeMap<String, Value>,
-        options: &EmbeddedReadOptions,
-    ) -> Result<EmbeddedReadOutput> {
-        self.graph
-            .read_generated_graph_rag(query, parameters, options)
     }
 }
 impl EmbeddedStore {
@@ -3508,7 +1971,7 @@ impl EmbeddedStore {
     ) -> Result<BackgroundMaintenanceSummary> {
         Ok({
             self.graph.database().background_maintenance_summary(
-                self.search_projection.as_ref().map(SearchProjection::index),
+                self.search_projection().map(SearchProjection::index),
                 policy,
                 state,
                 options,
@@ -3741,39 +2204,19 @@ impl EmbeddedStore {
     }
 
     fn search_projection_freshness(&self) -> Option<SearchProjectionFreshness> {
-        match (
-            self.search_projection.as_ref(),
-            self.out_of_core_search_projection.as_ref(),
-        ) {
-            (Some(projection), None) => Some(projection.freshness()),
-            (None, Some(projection)) => Some(projection.freshness()),
-            _ => None,
-        }
+        self.active_search_projection
+            .as_ref()
+            .map(ActiveSearchProjection::freshness)
     }
 
     fn external_seed_io_slots(&self) -> usize {
-        self.search_projection
+        self.active_search_projection
             .as_ref()
-            .map_or(0, |projection| {
-                projection.index().range_read_config().io_depth.get()
-            })
-            .max(usize::from(self.out_of_core_search_projection.is_some()))
-    }
-
-    fn search_request_for_retrieval(
-        &self,
-        request: &KnowledgeRetrievalRequest,
-    ) -> SearchCandidateRequest {
-        search_read::retrieval_request(
-            self.graph.database().config(),
-            &self.retrieval_projection_advisor,
-            request,
-        )
+            .map_or(0, ActiveSearchProjection::external_seed_io_slots)
     }
 
     fn require_search_projection(&self) -> Result<&SearchProjection> {
-        self.search_projection
-            .as_ref()
+        self.search_projection()
             .ok_or_else(missing_search_projection_error)
     }
 }
@@ -3788,742 +2231,13 @@ fn missing_search_projection_error() -> HawDBError {
     HawDBError::Semantic("nowledge mem search projection is not configured".to_string())
 }
 
-/// Both a resident and an out-of-core projection attached is an ownership
-/// state no constructor produces; it is refused as `Semantic` for the same
-/// reason as [`missing_search_projection_error`] (#1927).
-fn ambiguous_search_projection_error() -> HawDBError {
-    HawDBError::Semantic("nowledge mem search projection ownership is ambiguous".to_string())
-}
-
 fn require_search_projection_mut(
-    search_projection: &mut Option<SearchProjection>,
+    active_search_projection: &mut Option<ActiveSearchProjection>,
 ) -> Result<&mut SearchProjection> {
-    search_projection
+    active_search_projection
         .as_mut()
+        .and_then(ActiveSearchProjection::resident_mut)
         .ok_or_else(missing_search_projection_error)
-}
-
-struct EmbeddedQueryReportInput<'a> {
-    mode: GraphMode,
-    statement: &'a cypher::Statement,
-    trace: Option<&'a crate::optimizer::OptimizerTrace>,
-    optimizer_cardinality_estimate_scope: Option<crate::api::PlanCardinalityEstimateScope>,
-    plan_cache_lookup: Option<PlanCacheLookup>,
-    execution_profile: Option<&'a ReadExecutionProfile>,
-    output: &'a QueryOutput,
-    options: EmbeddedQueryReportOptions,
-    elapsed_micros: u128,
-}
-
-struct ExecutedEmbeddedQuery {
-    output: QueryOutput,
-    trace: crate::api::QueryExecutionTrace,
-    elapsed_micros: u128,
-}
-
-fn embedded_query_report(input: EmbeddedQueryReportInput<'_>) -> EmbeddedQueryReport {
-    let statement_kind = crate::api::statement_kind(
-        hawdb_cypher::read_route::query_statement_body(input.statement),
-    );
-    let decision = fast_path_classification(input.statement);
-    hawdb_readiness::embedded_query_report::embedded_query_report(
-        hawdb_readiness::embedded_query_report::EmbeddedQueryReportInput {
-            mode: input.mode,
-            statement_kind,
-            statement: input.statement,
-            execution_path: decision.execution_path,
-            fast_path_reason: decision.fast_path_reason,
-            physical_plan_captured: input.trace.is_some(),
-            physical_operator_counts: input
-                .trace
-                .map(|trace| trace.selected_plan_operator_counts.clone())
-                .unwrap_or_default(),
-            optimizer_decision_count: input
-                .trace
-                .map(|trace| trace.decisions.len())
-                .unwrap_or_default(),
-            optimizer_rule_event_count: input
-                .trace
-                .map(|trace| trace.rule_events.len())
-                .unwrap_or_default(),
-            plan_cache_lookup: input.plan_cache_lookup,
-            selected_plan_fingerprint: input
-                .trace
-                .map(|trace| trace.selected_plan_fingerprint.as_str()),
-            optimizer_cardinality_estimate_scope: input.optimizer_cardinality_estimate_scope.map(
-                |scope| match scope {
-                    crate::api::PlanCardinalityEstimateScope::TemplatePlan => {
-                        EmbeddedOptimizerCardinalityEstimateScope::TemplatePlan
-                    }
-                    crate::api::PlanCardinalityEstimateScope::BoundPlan => {
-                        EmbeddedOptimizerCardinalityEstimateScope::BoundPlan
-                    }
-                },
-            ),
-            optimizer_cardinality_estimates: input
-                .trace
-                .map(|trace| {
-                    trace
-                        .selected_plan_cardinality_estimates
-                        .iter()
-                        .map(|estimate| EmbeddedOptimizerCardinalityEstimate {
-                            operator_id: estimate.operator_id.ordinal(),
-                            operator: estimate.operator.as_str().to_string(),
-                            estimated_rows: estimate.estimated_rows,
-                        })
-                        .collect()
-                })
-                .unwrap_or_default(),
-            execution_profile: input.execution_profile,
-            output: input.output,
-            options: input.options,
-            elapsed_micros: input.elapsed_micros,
-        },
-    )
-}
-
-fn nowledge_query_runtime_preflight_report(
-    db: &mut Database,
-    probes: &[NowledgeQueryRuntimePreflightProbe],
-) -> NowledgeQueryRuntimePreflightReport {
-    let route_coverage = nowledge_query_runtime_route_coverage(probes);
-    let probe_reports = probes
-        .iter()
-        .map(|probe| nowledge_query_runtime_probe_report(db, probe))
-        .collect::<Vec<_>>();
-    let passed_probe_count = probe_reports.iter().filter(|probe| probe.ready).count();
-    let failed_probe_count = probe_reports.len().saturating_sub(passed_probe_count);
-    let blocker_codes =
-        query_runtime_preflight_blocker_codes(probes.len(), failed_probe_count, &route_coverage);
-
-    NowledgeQueryRuntimePreflightReport {
-        protocol: NOWLEDGE_QUERY_RUNTIME_PREFLIGHT_PROTOCOL.to_string(),
-        ready: blocker_codes.is_empty(),
-        database_opened: true,
-        redaction: NowledgeQueryRuntimePreflightRedactionSummary::default(),
-        probe_count: probes.len(),
-        passed_probe_count,
-        failed_probe_count,
-        required_route_count: route_coverage.required_route_count,
-        covered_route_count: route_coverage.covered_route_count,
-        covered_routes: route_coverage.covered_routes,
-        missing_required_routes: route_coverage.missing_required_routes,
-        required_routes_covered: route_coverage.required_routes_covered,
-        unknown_routes: route_coverage.unknown_routes,
-        duplicate_routes: route_coverage.duplicate_routes,
-        route_catalog_version: GRAPH_READ_ROUTE_CATALOG_VERSION.to_string(),
-        route_catalog_digest: graph_read_route_catalog_digest(),
-        route_coverage_ready: route_coverage.ready,
-        route_coverage_blocker_codes: route_coverage.blocker_codes,
-        blocker_codes,
-        probes: probe_reports,
-    }
-}
-
-fn nowledge_query_runtime_probe_report(
-    db: &mut Database,
-    probe: &NowledgeQueryRuntimePreflightProbe,
-) -> NowledgeQueryRuntimePreflightProbeReport {
-    match db.explain_analyze_query_with_params(&probe.cypher, &probe.parameters) {
-        Ok(output) => {
-            let scan_pruning_report_count = output.execution_profile.scan_pruning_reports.len();
-            let pruned_scan_count = output
-                .execution_profile
-                .scan_pruning_reports
-                .iter()
-                .filter(|report| report.pruned)
-                .count();
-            let output_row_count = output.output.rows.len();
-            let blocker_codes = query_runtime_probe_blocker_codes(
-                probe,
-                scan_pruning_report_count,
-                pruned_scan_count,
-                output_row_count,
-            );
-            let plan_cache_lookup = output.plan_cache_lookup;
-            let plan_cache = plan_cache_report(Some(plan_cache_lookup));
-            NowledgeQueryRuntimePreflightProbeReport {
-                name: probe.name.clone(),
-                route: probe.route.clone(),
-                query_family: probe.query_family.clone(),
-                ready: blocker_codes.is_empty(),
-                success: true,
-                output_row_count,
-                selected_plan_fingerprint: Some(output.trace.selected_plan_fingerprint),
-                search_mode: Some(output.trace.search_mode.as_str().to_string()),
-                selected_plan_operator_counts: output.trace.selected_plan_operator_counts,
-                selected_plan_class_counts: output.trace.selected_plan_class_counts,
-                optimizer_decision_count: output.trace.decisions.len(),
-                optimizer_rule_event_count: output.trace.rule_events.len(),
-                plan_cache_lookup: Some(plan_cache_lookup.as_str().to_string()),
-                plan_cache_bypass_reason: plan_cache_lookup
-                    .bypass_reason()
-                    .map(|reason| reason.as_str().to_string()),
-                plan_cache_cacheable: plan_cache.cacheable,
-                plan_cache_hit: plan_cache.hit,
-                plan_cache_miss: plan_cache.miss,
-                plan_cache_bypassed: plan_cache.bypassed,
-                work_priority: Some(output.work_request.priority.as_str().to_string()),
-                work_class: Some(output.work_request.class.as_str().to_string()),
-                estimated_operations: Some(output.work_request.estimated_operations),
-                max_rows: output.execution_profile.max_rows,
-                detection_row_cap: output.execution_profile.detection_row_cap,
-                row_limit_enforced_before_output: output
-                    .execution_profile
-                    .row_limit_enforced_before_output,
-                operator_row_cap_enabled: output.execution_profile.operator_row_cap_enabled,
-                blocking_operator_kinds: output.execution_profile.blocking_operator_kinds,
-                scan_pruning_reports: output.execution_profile.scan_pruning_reports,
-                pruned_scan_count,
-                error_class: None,
-                blocker_codes,
-            }
-        }
-        Err(error) => NowledgeQueryRuntimePreflightProbeReport {
-            name: probe.name.clone(),
-            route: probe.route.clone(),
-            query_family: probe.query_family.clone(),
-            ready: false,
-            success: false,
-            output_row_count: 0,
-            selected_plan_fingerprint: None,
-            search_mode: None,
-            selected_plan_operator_counts: BTreeMap::new(),
-            selected_plan_class_counts: BTreeMap::new(),
-            optimizer_decision_count: 0,
-            optimizer_rule_event_count: 0,
-            plan_cache_lookup: None,
-            plan_cache_bypass_reason: None,
-            plan_cache_cacheable: false,
-            plan_cache_hit: false,
-            plan_cache_miss: false,
-            plan_cache_bypassed: false,
-            work_priority: None,
-            work_class: None,
-            estimated_operations: None,
-            max_rows: None,
-            detection_row_cap: None,
-            row_limit_enforced_before_output: false,
-            operator_row_cap_enabled: false,
-            blocking_operator_kinds: Vec::new(),
-            scan_pruning_reports: Vec::new(),
-            pruned_scan_count: 0,
-            error_class: Some(hawdb_error_class(&error).to_string()),
-            blocker_codes: vec!["query_runtime_failed".to_string()],
-        },
-    }
-}
-
-fn missing_search_projection_evidence_json() -> serde_json::Value {
-    serde_json::json!({
-        "protocol": "hawdb-nowledge-search-projection-evidence",
-        "present": false,
-        "ready": false,
-        "blocker_codes": ["search_projection_not_configured"],
-    })
-}
-
-fn missing_search_projection_shadow_evidence_json() -> serde_json::Value {
-    serde_json::json!({
-        "protocol": "hawdb-nowledge-search-projection-shadow-evidence",
-        "present": false,
-        "ready": false,
-        "blocker_codes": ["search_projection_not_configured"],
-    })
-}
-
-fn missing_primary_search_projection_probe_json() -> serde_json::Value {
-    serde_json::json!({
-        "protocol": "hawdb-nowledge-search-projection-shadow-evidence",
-        "present": false,
-        "ready": false,
-        "blocker_codes": ["primary_search_projection_probe_missing"],
-    })
-}
-
-fn missing_search_candidate_shadow_evidence_json() -> serde_json::Value {
-    serde_json::json!({
-        "protocol": SEARCH_CANDIDATE_SHADOW_EVIDENCE_PROTOCOL,
-        "route": SEARCH_CANDIDATE_EVIDENCE_ROUTE,
-        "evidence_source": SEARCH_CANDIDATE_EVIDENCE_SOURCE,
-        "present": false,
-        "ready": false,
-        "candidate_primary_engine": SEARCH_CANDIDATE_PRIMARY_ENGINE,
-        "request_count": null,
-        "primary_candidate_count": null,
-        "shadow_candidate_count": null,
-        "matched_candidate_count": null,
-        "primary_only_candidate_count": null,
-        "candidate_identity": {
-            "ready": false,
-            "parity": false,
-        },
-        "filter_pushdown_ready": false,
-        "filter_pushdown": {
-            "ready": false,
-            "required_fields": NOWLEDGE_SEARCH_PROJECTION_SCAN_FILTER_FIELDS,
-            "missing_required_fields": NOWLEDGE_SEARCH_PROJECTION_SCAN_FILTER_FIELDS,
-            "field_summary_count": 0,
-            "field_summaries": [],
-            "blocker_codes": ["search_candidate_shadow_evidence_missing"],
-        },
-        "blocker_codes": ["search_candidate_shadow_evidence_missing"],
-    })
-}
-
-fn missing_workload_fixture_evidence_json() -> serde_json::Value {
-    serde_json::json!({
-        "protocol": NOWLEDGE_GRAPH_ROUTE_WORKLOAD_FIXTURE_PROTOCOL,
-        "present": false,
-        "ready": false,
-        "route_count": null,
-        "query_count": null,
-        "failed_query_count": null,
-        "bounded_expansion_probe_count": null,
-        "failed_bounded_expansion_probe_count": null,
-        "search_metadata_probe_count": null,
-        "failed_search_metadata_probe_count": null,
-        "blocker_codes": ["workload_fixture_evidence_missing"],
-    })
-}
-
-fn missing_production_resource_profile_json() -> serde_json::Value {
-    serde_json::json!({
-        "protocol": STORAGE_RESOURCE_PROFILE_PROTOCOL,
-        "protocol_version": 2,
-        "present": false,
-        "resource_ready": false,
-        "ready": false,
-        "blocker_codes": ["production_resource_profile_missing"],
-    })
-}
-
-fn query_family_replacement_evidence_json(
-    replacement_readiness_by_query_family: Option<&serde_json::Value>,
-) -> serde_json::Value {
-    let Some(families) =
-        query_family_replacement_readiness_array(replacement_readiness_by_query_family)
-    else {
-        return serde_json::json!({
-            "protocol": "hawdb-nowledge-query-family-evidence-v1",
-            "present": false,
-            "ready": false,
-            "required_query_families": REQUIRED_NOWLEDGE_REPLACEMENT_QUERY_FAMILIES,
-            "missing_required_query_families": REQUIRED_NOWLEDGE_REPLACEMENT_QUERY_FAMILIES,
-            "blocker_codes": ["query_family_evidence_missing"],
-        });
-    };
-    let health = replacement_readiness_family_evidence_health(Some(families));
-    let blocker_codes = query_family_replacement_blocker_codes(&health);
-    serde_json::json!({
-        "protocol": "hawdb-nowledge-query-family-evidence-v1",
-        "present": health.present,
-        "ready": health.ready,
-        "min_replacement_readiness_per_million": health.min_replacement_readiness_per_million,
-        "invalid_family_count": health.invalid_family_count,
-        "blocked_query_families": health.blocked_query_families,
-        "required_query_families": REQUIRED_NOWLEDGE_REPLACEMENT_QUERY_FAMILIES,
-        "missing_required_query_families": health.missing_required_query_families,
-        "blocker_codes": blocker_codes,
-        "blockers": health.blockers,
-        "replacement_readiness_by_query_family": families,
-    })
-}
-
-fn query_family_replacement_readiness_array(
-    value: Option<&serde_json::Value>,
-) -> Option<&serde_json::Value> {
-    let value = value?;
-    if value.is_array() {
-        return Some(value);
-    }
-    value
-        .get("replacement_readiness_by_query_family")
-        .filter(|families| families.is_array())
-}
-
-fn query_family_replacement_blocker_codes(
-    health: &crate::nowledge_inventory::ReplacementReadinessFamilyEvidenceHealth,
-) -> Vec<&'static str> {
-    let mut blockers = Vec::new();
-    if health.invalid_family_count > 0 {
-        blockers.push("invalid_family_entries");
-    }
-    if !health.blocked_query_families.is_empty() {
-        blockers.push("blocked_query_families");
-    }
-    if !health.missing_required_query_families.is_empty() {
-        blockers.push("missing_required_query_families");
-    }
-    blockers
-}
-
-fn graph_route_readiness_json(
-    route_readiness: Option<&RouteReadinessSummary>,
-) -> serde_json::Value {
-    let Some(summary) = route_readiness else {
-        return serde_json::json!({
-            "protocol": NMEM_GRAPH_ROUTE_READINESS_PROTOCOL,
-            "present": false,
-            "ready": false,
-            "required_route_count": REQUIRED_BOUNDED_READ_ROUTES.len(),
-            "primary_ready_route_count": 0,
-            "primary_ready_routes": [],
-            "missing_required_routes": REQUIRED_BOUNDED_READ_ROUTES,
-            "route_catalog_version": GRAPH_READ_ROUTE_CATALOG_VERSION,
-            "route_catalog_digest": graph_read_route_catalog_digest(),
-            "route_primary_ready": null,
-            "route_query_plan_evidence_ready": null,
-            "route_query_profile_evidence_ready": null,
-            "route_query_api_behavior_evidence_ready": null,
-            "relationship_property_pruning_required_count": null,
-            "relationship_property_pruning_report_count": null,
-            "route_relationship_property_pruning_evidence_ready": null,
-            "blocker_codes": ["graph_route_readiness_missing"],
-        });
-    };
-
-    let missing_required_routes =
-        hawdb_readiness::bounded_read_evidence::missing_bounded_read_routes(
-            &summary.primary_ready_routes,
-        );
-    let relationship_property_pruning_count_matches = summary
-        .relationship_property_pruning_required_count
-        == summary.relationship_property_pruning_report_count;
-    let mut blocker_codes = Vec::new();
-    if !summary.route_primary_ready || !missing_required_routes.is_empty() {
-        blocker_codes.push("route_primary_not_ready");
-    }
-    if !summary.route_query_plan_evidence_ready {
-        blocker_codes.push("route_query_plan_evidence_not_ready");
-    }
-    if !summary.route_query_profile_evidence_ready {
-        blocker_codes.push("route_query_profile_evidence_not_ready");
-    }
-    if !summary.route_query_api_behavior_evidence_ready {
-        blocker_codes.push("route_query_api_behavior_evidence_not_ready");
-    }
-    if !summary.route_relationship_property_pruning_evidence_ready
-        || !relationship_property_pruning_count_matches
-    {
-        blocker_codes.push("route_relationship_property_pruning_not_ready");
-    }
-
-    serde_json::json!({
-        "protocol": NMEM_GRAPH_ROUTE_READINESS_PROTOCOL,
-        "present": true,
-        "ready": blocker_codes.is_empty(),
-        "required_route_count": REQUIRED_BOUNDED_READ_ROUTES.len(),
-        "primary_ready_route_count": summary.primary_ready_routes.len(),
-        "primary_ready_routes": summary.primary_ready_routes,
-        "missing_required_routes": missing_required_routes,
-        "route_catalog_version": GRAPH_READ_ROUTE_CATALOG_VERSION,
-        "route_catalog_digest": graph_read_route_catalog_digest(),
-        "route_primary_ready": summary.route_primary_ready,
-        "route_query_plan_evidence_ready": summary.route_query_plan_evidence_ready,
-        "route_query_profile_evidence_ready": summary.route_query_profile_evidence_ready,
-        "route_query_api_behavior_evidence_ready": summary.route_query_api_behavior_evidence_ready,
-        "relationship_property_pruning_required_count": summary.relationship_property_pruning_required_count,
-        "relationship_property_pruning_report_count": summary.relationship_property_pruning_report_count,
-        "route_relationship_property_pruning_evidence_ready": summary.route_relationship_property_pruning_evidence_ready,
-        "blocker_codes": blocker_codes,
-    })
-}
-
-fn missing_search_route_ownership_json() -> serde_json::Value {
-    serde_json::json!({
-        "protocol": SEARCH_ROUTE_OWNERSHIP_PROTOCOL,
-        "ready": false,
-        "production_cutover_ready": false,
-        "require_all_hawdb": true,
-        "required_route_count": REQUIRED_SEARCH_ROUTES.len(),
-        "explicit_route_count": 0,
-        "hawdb_route_count": 0,
-        "lancedb_route_count": 0,
-        "routes": [],
-        "hawdb_routes": [],
-        "lancedb_routes": [],
-        "missing_required_routes": REQUIRED_SEARCH_ROUTES,
-        "unknown_routes": [],
-        "duplicate_routes": [],
-        "conflicting_routes": [],
-        "blocker_codes": ["search_route_ownership_missing"],
-    })
-}
-
-fn missing_active_search_route_ownership_json() -> serde_json::Value {
-    serde_json::json!({
-        "protocol": SEARCH_ROUTE_OWNERSHIP_PROTOCOL,
-        "ready": false,
-        "production_cutover_ready": false,
-        "require_all_hawdb": true,
-        "required_route_count": REQUIRED_ACTIVE_SEARCH_ROUTES.len(),
-        "explicit_route_count": 0,
-        "hawdb_route_count": 0,
-        "lancedb_route_count": 0,
-        "routes": [],
-        "hawdb_routes": [],
-        "lancedb_routes": [],
-        "missing_required_routes": REQUIRED_ACTIVE_SEARCH_ROUTES,
-        "unknown_routes": [],
-        "duplicate_routes": [],
-        "invalid_projection_routes": [],
-        "blocker_codes": ["active_search_route_ownership_missing"],
-    })
-}
-
-fn missing_active_search_route_readiness_json() -> serde_json::Value {
-    serde_json::json!({
-        "protocol": ACTIVE_SEARCH_ROUTE_READINESS_PROTOCOL,
-        "ready": false,
-        "production_cutover_ready": false,
-        "require_all_hawdb": true,
-        "required_route_count": REQUIRED_ACTIVE_SEARCH_ROUTES.len(),
-        "evidence_route_count": 0,
-        "ready_route_count": 0,
-        "hawdb_route_count": 0,
-        "lancedb_handle_required_route_count": 0,
-        "routes": [],
-        "ready_routes": [],
-        "missing_required_routes": REQUIRED_ACTIVE_SEARCH_ROUTES,
-        "unknown_routes": [],
-        "duplicate_routes": [],
-        "invalid_projection_routes": [],
-        "non_hawdb_routes": [],
-        "lancedb_handle_required_routes": [],
-        "candidate_not_ready_routes": [],
-        "candidate_identity_not_ready_routes": [],
-        "metadata_pushdown_not_ready_routes": [],
-        "ranking_not_ready_routes": [],
-        "fail_soft_not_ready_routes": [],
-        "blocker_codes": ["active_search_route_readiness_missing"],
-    })
-}
-
-fn retrieval_report(
-    mode: GraphMode,
-    compressed_vector_search_mode: CompressedVectorSearchMode,
-    output: &KnowledgeRetrievalOutput,
-) -> RetrievalReport {
-    let vector_backend = output
-        .search
-        .retrievers
-        .iter()
-        .find(|retriever| retriever.name == "vector")
-        .map(|retriever| retriever.backend.clone());
-    let text_backend = output
-        .search
-        .retrievers
-        .iter()
-        .find(|retriever| retriever.name == "text")
-        .map(|retriever| retriever.backend.clone());
-    let search_backend = vector_backend
-        .clone()
-        .or_else(|| text_backend.clone())
-        .or_else(|| {
-            output
-                .search
-                .retrievers
-                .first()
-                .map(|retriever| retriever.backend.clone())
-        });
-    let knowledge_fallback_reason_codes = output
-        .diagnostics
-        .graph_context_fallback_reason_codes
-        .iter()
-        .map(|code| code.as_str().to_string())
-        .collect::<Vec<_>>();
-    let retriever_fallback_reason_codes = output
-        .retrievers
-        .iter()
-        .flat_map(|retriever| retriever.fallback_reason_codes.iter())
-        .map(|code| code.as_str().to_string())
-        .collect::<Vec<_>>();
-    let truncation_reason_codes = output
-        .diagnostics
-        .search_truncation_reason_codes
-        .iter()
-        .map(|code| code.as_str().to_string())
-        .chain(
-            output
-                .diagnostics
-                .graph_seed_truncation_reason_codes
-                .iter()
-                .map(|code| code.as_str().to_string()),
-        )
-        .chain(
-            output
-                .diagnostics
-                .graph_context_truncation_reason_codes
-                .iter()
-                .map(|code| code.as_str().to_string()),
-        )
-        .chain(
-            output
-                .diagnostics
-                .candidate_truncation_reason_codes
-                .iter()
-                .map(|code| code.as_str().to_string()),
-        )
-        .collect::<Vec<_>>();
-    RetrievalReport {
-        protocol: RETRIEVAL_REPORT_PROTOCOL.to_string(),
-        mode,
-        compressed_vector_search_mode,
-        graph_commit_epoch: output.graph_commit_epoch,
-        projection_source_graph_commit_epoch: output.projection_freshness.source_graph_commit_epoch,
-        projection_commit_lag: output.diagnostics.projection_commit_lag,
-        projection_stale: output.diagnostics.projection_stale,
-        search_document_count: output.search.document_count,
-        search_filtered_document_count: output.search.filtered_document_count,
-        search_total_hits: output.search.total_hits,
-        candidate_count: output.candidates.len(),
-        candidate_total_count: output.diagnostics.candidate_total_count,
-        evidence_count: output.evidence.len(),
-        graph_seed_count: output.graph_seeds.len(),
-        graph_context_path_count: output.graph_context_paths.len(),
-        search_backend,
-        vector_backend,
-        text_backend,
-        search_fallback_reason_codes: output
-            .diagnostics
-            .search_fallback_reason_codes
-            .iter()
-            .map(|code| code.as_str().to_string())
-            .collect(),
-        retriever_fallback_reason_codes,
-        knowledge_fallback_reason_codes,
-        truncation_reason_codes,
-        warning_count: output.diagnostics.warnings.len(),
-        warnings: output.diagnostics.warnings.clone(),
-    }
-}
-
-fn embedded_read_report(
-    mode: GraphMode,
-    output: &QueryOutput,
-    options: &EmbeddedReadOptions,
-    execution_profile: &ReadExecutionProfile,
-) -> EmbeddedReadReport {
-    let estimated_payload_bytes = estimate_query_output_payload_bytes(output);
-    EmbeddedReadReport {
-        protocol: READ_REPORT_PROTOCOL.to_string(),
-        mode,
-        row_count: output.rows.len(),
-        max_rows: options.max_rows,
-        execution_row_cap: execution_profile.detection_row_cap,
-        estimated_payload_bytes,
-        max_estimated_payload_bytes: options.max_estimated_payload_bytes,
-        row_budget_exceeded: options
-            .max_rows
-            .is_some_and(|max_rows| output.rows.len() > max_rows),
-        payload_budget_exceeded: options
-            .max_estimated_payload_bytes
-            .is_some_and(|max_bytes| estimated_payload_bytes > max_bytes),
-        row_limit_enforced_before_output: execution_profile.row_limit_enforced_before_output,
-        operator_row_cap_enabled: execution_profile.operator_row_cap_enabled,
-        blocking_operator_count: execution_profile.blocking_operator_count(),
-        blocking_operator_kinds: execution_profile.blocking_operator_kinds.clone(),
-        blocking_operator_memory_reports: execution_profile
-            .blocking_operator_memory_reports
-            .clone(),
-        intermediate_rows: execution_profile.pipeline_memory_report.intermediate_rows,
-        intermediate_payload_bytes: execution_profile
-            .pipeline_memory_report
-            .intermediate_payload_bytes,
-        output_payload_bytes: execution_profile
-            .pipeline_memory_report
-            .output_payload_bytes,
-        steady_resident_bytes: execution_profile
-            .pipeline_memory_report
-            .steady_resident_bytes,
-        peak_resident_bytes: execution_profile.pipeline_memory_report.peak_resident_bytes,
-        total_page_faults: execution_profile.pipeline_memory_report.total_page_faults,
-        minor_page_faults: execution_profile.pipeline_memory_report.minor_page_faults,
-        major_page_faults: execution_profile.pipeline_memory_report.major_page_faults,
-        streaming: false,
-    }
-}
-
-fn bounded_embedded_read_output(
-    mode: GraphMode,
-    bounded: BoundedReadQueryOutput,
-    options: &EmbeddedReadOptions,
-) -> Result<EmbeddedReadOutput> {
-    let report = embedded_read_report(mode, &bounded.output, options, &bounded.execution_profile);
-    if report.row_budget_exceeded {
-        return Err(HawDBError::read_budget_exceeded(
-            ReadBudgetResource::Rows,
-            report.max_rows.unwrap_or_default(),
-            format!(
-                "nowledge mem read query returned {} rows, exceeding max_rows {}",
-                report.row_count,
-                report.max_rows.unwrap_or_default()
-            ),
-        ));
-    }
-    if report.payload_budget_exceeded {
-        return Err(HawDBError::read_budget_exceeded(ReadBudgetResource::PayloadBytes, report.max_estimated_payload_bytes.unwrap_or_default(), format!(
-            "nowledge mem read query estimated {} payload bytes, exceeding max_estimated_payload_bytes {}",
-            report.estimated_payload_bytes,
-            report.max_estimated_payload_bytes.unwrap_or_default()
-        )));
-    }
-    Ok(EmbeddedReadOutput {
-        output: bounded.output,
-        report,
-    })
-}
-
-fn legacy_embedded_read_error(error: HawDBError, options: &EmbeddedReadOptions) -> HawDBError {
-    let Some(max_payload_bytes) = options.max_estimated_payload_bytes else {
-        return error;
-    };
-    if matches!(
-        &error,
-        HawDBError::ReadBudgetExceeded(cause)
-            if cause.resource == ReadBudgetResource::PayloadBytes && cause.limit == max_payload_bytes
-    ) {
-        return HawDBError::read_budget_exceeded(ReadBudgetResource::PayloadBytes, max_payload_bytes, format!(
-            "nowledge mem read query payload exceeding max_estimated_payload_bytes {max_payload_bytes}"
-        ));
-    }
-    error
-}
-
-fn estimate_query_output_payload_bytes(output: &QueryOutput) -> usize {
-    output
-        .rows
-        .iter()
-        .map(|row| {
-            row.iter()
-                .map(|(key, value)| key.len() + estimate_value_payload_bytes(value))
-                .sum::<usize>()
-        })
-        .sum()
-}
-
-fn estimate_value_payload_bytes(value: &Value) -> usize {
-    match value {
-        Value::Null => 0,
-        Value::Bool(_) => 1,
-        Value::Int(_) | Value::Float(_) => std::mem::size_of::<i64>(),
-        Value::String(value) => value.len(),
-        Value::Binary(value) => value.len(),
-        Value::Vector(value) => value.encoded().len(),
-        Value::Uuid(_) => 16,
-        Value::Decimal(_) => 17,
-        Value::Date(_)
-        | Value::LocalTime(_)
-        | Value::LocalDateTime(_)
-        | Value::DateTime(_)
-        | Value::Duration(_) => 28,
-        Value::List(values) => values.iter().map(estimate_value_payload_bytes).sum(),
-        Value::Map(values) => values
-            .iter()
-            .map(|(key, value)| key.len() + estimate_value_payload_bytes(value))
-            .sum(),
-    }
 }
 
 #[cfg(test)]

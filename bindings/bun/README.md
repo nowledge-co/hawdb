@@ -11,9 +11,12 @@ bun add @nowledge/hawdb-bun
 ```
 
 Stable releases are published under `latest`; development prereleases are
-available as `@nowledge/hawdb-bun@dev` (or `@nightly`). HawDB's on-disk format
-carries no compatibility promise until HawDB declares one, so a database may
-need to be recreated after an upgrade.
+available as `@nowledge/hawdb-bun@dev` (or `@nightly`).
+
+Starting with v0.56.0, HawDB guarantees backward compatibility for supported
+public APIs, bindings, query behavior and stored data. New releases must read
+existing databases directly or provide a lossless migration. See the
+[compatibility policy](https://github.com/nowledge-co/hawdb/blob/main/docs/COMPATIBILITY.md).
 
 The package installs the prebuilt HawDB C ABI library for the current host
 through one optional `@nowledge/hawdb-ffi-<platform>` dependency: macOS arm64
@@ -74,7 +77,7 @@ packages from that library, packs them, installs the tarballs into a fresh
 
 The [Native Release workflow](../../.github/workflows/native-release.yml)
 publishes `@nowledge/hawdb-bun` and the platform packages with npm trusted
-publishing for every release, at the release version: stable releases under
+publishing when manually dispatched for a release, at the release version: stable releases under
 `latest`, development prereleases under `dev` or `nightly` (see
 [release modes](../../docs/PREBUILT_LIBRARIES.md#release-modes)).
 [`scripts/assemble-npm.ts`](scripts/assemble-npm.ts) derives the publishable
@@ -91,6 +94,10 @@ trusted-publisher setup are described in
 - `library.open(path, options)` and `library.openInMemory()` return a
   database handle. `options` mirrors the C ABI `hawdb_open` options; omitted
   or `undefined` keys keep the native defaults:
+  - `deploymentProfile?: "shared_host" | "mobile_embedded"` (default
+    `"shared_host"`; applied first so explicit sibling options override it);
+  - `namespaceDurabilityAnchor?: string | null` (default `null`; existing
+    ancestor directory where namespace durability sync stops);
   - `readOnly?: boolean` (default `false`);
   - `durability?: "sync_on_every_write" | "sync_on_checkpoint"` (default
     `"sync_on_every_write"`, power-loss safe; `"sync_on_checkpoint"` may lose
@@ -99,7 +106,10 @@ trusted-publisher setup are described in
     means no row ceiling);
   - `maxReadResultPayloadBytes?: number | bigint` (default 64 MiB; must be
     positive);
-  - `relationalMonotonicAppendFastPath?: boolean` (default `false`).
+  - `relationalIndexMode?: "materialized" | "shadow" | "demand_paged" | "authoritative"` (default `"materialized"`)
+  - `storageResidencyMode?: "auto" | "materialized" | "out_of_core"` (default `"auto"`)
+  - `relationalMonotonicAppendFastPath?: boolean` (default `false`);
+  - `releaseMappedPagesAfterSearch?: boolean` (default `false`).
 
   Unknown keys throw `HawDBError` with kind `invalid_argument`; the native
   library validates values with the same kind. Reads over a budget throw
@@ -187,3 +197,66 @@ documents `bun:ffi` itself as experimental and recommends Node-API for the most
 stable production native integration. This adapter is consequently an explicit
 Bun host layer; it does not expand the HawDB C ABI compatibility promise or
 cover the experimental retained/native-column exports.
+
+## Reusable SQL statements and Drizzle ORM
+
+`database.prepareSQL(sql)` (and `transaction.prepareSQL(sql)`) returns a
+reusable `SQLStatement` with `.run(params)`, `.all(params)`, `.get(params)`,
+`.values(params)`, and `.pluck(params)`.
+
+For Drizzle ORM (`drizzle-orm/pg-proxy`), pass `createDrizzlePgProxy(raw)` as
+the `RemoteCallback` to `drizzle(callback, { schema })`. Use
+`createDrizzlePgProxyBatch(raw)` separately to run multiple parameterized SQL
+steps atomically inside one synchronous `raw.transaction`:
+
+```ts
+import { drizzle } from "drizzle-orm/pg-proxy";
+import {
+  loadHawDB,
+  createDrizzlePgProxy,
+  createDrizzlePgProxyBatch,
+} from "@nowledge/hawdb-bun";
+
+const hawdb = loadHawDB();
+const raw = hawdb.open("./app.hawdb");
+const db = drizzle(createDrizzlePgProxy(raw), { schema });
+
+// Optional atomic multi-statement batch helper (runs inside raw.transaction):
+const runBatch = createDrizzlePgProxyBatch(raw);
+await runBatch([
+  { sql: "INSERT INTO threads (id, title) VALUES ($1, $2)", params: [1, "hello"], method: "execute" },
+  { sql: "SELECT id, title FROM threads WHERE id = $1", params: [1], method: "all" },
+]);
+```
+
+### Persistent relational indexes
+
+To convert an existing logical dump into a new indexed database, use a fresh
+destination. Keep the source until you have verified the new database.
+
+```ts
+library.import(dump, destination, { relationalIndexMode: "authoritative" });
+const db = library.open(destination, {
+  relationalIndexMode: "authoritative",
+  storageResidencyMode: "out_of_core",
+});
+```
+
+Import accepts only `relationalIndexMode`. Each persistent mode builds index
+files in the staging directory and verifies that an authoritative reader can
+open the checkpoint before publishing the database. This adds import time and
+disk usage. A library without the new import symbol still supports the
+two-argument call and rejects explicit import modes.
+
+Select the read mode on each open. `shadow` publishes persistent indexes while
+serving resident reads. `demand_paged` can use published indexes for eligible
+queries. Pair `authoritative` with `out_of_core` for page-backed rows.
+On an older checkpoint without index files, writable authoritative recovery
+can build a new checkpoint on first access. Read-only recovery can use resident
+indexes instead. For a separate copy, export and import as above. Opening with the default mode
+again can produce future checkpoints without persistent indexes.
+
+Explicit transactions in authoritative mode share an index read budget across
+statements (4,096 visited index rows by default, plus page and byte limits).
+A large series of reads can fail admission even when each result is small.
+Use separate autocommit reads only when the queries may see different snapshots.

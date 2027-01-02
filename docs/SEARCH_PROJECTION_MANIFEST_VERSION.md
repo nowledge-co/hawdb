@@ -35,13 +35,39 @@ Both are omitted when `min_reader_version` is 1, and an absent field reads as
 | 2 | `content_source_graph_commit_epoch` (#1756), and the version fields themselves. |
 | 3 | `content_encoding: "blocks1"` on a content segment entry (#1917): its payload frames each descriptor segment as checksummed blocks of binary document records, block layout 2 ([SEARCH_CONTENT_BLOCKS.md](SEARCH_CONTENT_BLOCKS.md)). |
 | 4 | A segment's `descriptor_version` (#1746). It names a V4 segment descriptor, which can omit a field's value set. |
+| 5 | `metadata_encoding: "blocks1"` on a content segment entry: its metadata sidecar frames binary records in independently checksummed `HDMBLK01` blocks with compact `HDPOST03` postings. |
+| 6 | `vector_storage: "deduplicated"` (`CompactDeduplicated`): `HDCBLK01` sets `FLAG_EXTERNAL_EMBEDDINGS` and `HDVSEG03` stores only the ordinal-to-ID head when `HDANN002` holds canonical raw vectors. |
+| 7 | `vector_quantization: "float16_diskann_rabitq"` (#2493): requires `CompactDeduplicated`; writes `HDANN003` separating DiskANN graph adjacency and an embedded 4-bit `SKRQBF01` section (mapped prefix) from IEEE-754 `f16` raw vectors (unmapped, read on demand via `pread`). |
+| 8 | `vector_quantization: "rabitq_4bit_only"` (#2493): requires `CompactDeduplicated`; stores only 4-bit `SKRQBF01` with ID-only `HDVSEG03` and drops all raw `f32`/`f16` vectors. |
+| 9 | `lexical_analyzer_mode: "unicode_fold"` (#2532): opts into the v4 Unicode diacritic/ligature folding and NFD combining-mark continuation analyzer. Absent means `legacy` (v3). |
+| 10 | Opt-in V5 segment descriptors (`HAWDB_SEARCH_SEGMENTS_V5`, `descriptor_version: 5`) carrying exact `i64` and timestamp-millis typed metadata synopses (`typed\t` lines) for interval-overlap and bitemporal segment pruning (#2564). Default writers omit `typed\t` lines and stay at V3/V4 (`min_reader_version <= 9`). |
+| 11 | `analyzer_language` (#2532): opts into a per-language Snowball analyzer (`"english"`, `"german"`, `"french"`, `"spanish"`, `"italian"`, `"portuguese"`, `"dutch"`, `"swedish"`) with v5 digest prefix; requires `lexical_analyzer_mode: "unicode_fold"`. Absent preserves v3/v4 digests and selectors (and keeps typed-only V5 synopsis selectors at v10). |
+| 12 | Language projections use the shared SQL scanner and v6 digest. The index emits one stem per word and CJK unigrams and bigrams. Queries use bigrams for multi-character runs. |
+| 13 | Optional `compound_splitting: true` on the selector manifest for deterministic opt-in German/Dutch/Swedish compound splitting (#2532). Requires `analyzer_language` and stamps `compound_splitting` into the analyzer digest. |
+| 14 | Opt-in CJK language analyzers (`analyzer_language`: `"chinese"`, `"japanese"`, `"korean"`) (#2532). Uses the shared SQL scanner and v6 digest. European language analyzers stay at version 12 and compound-splitting analyzers stay at version 13. `compound_splitting: true` is refused for CJK languages. |
+| 15 | Opt-in Indic language analyzers (`analyzer_language`: `"malayalam"`, `"tamil"`) (#2826). Uses the shared SQL scanner (preserving Indic `Mc`/`Mn` marks and context-sensitive `ZWJ`/`ZWNJ`) and v6 digest. European analyzers stay at version 12, compound-splitting analyzers stay at version 13, and CJK analyzers stay at version 14. `compound_splitting: true` is refused for Indic languages. |
+| 16 | Opt-in Hindi (Devanagari) language analyzer (`analyzer_language`: `"hindi"`) (#2826). Uses the shared SQL scanner (preserving Devanagari `Mc`/`Mn` marks and context-sensitive `ZWJ`/`ZWNJ` without altering frozen v15 `"malayalam"`/`"tamil"` tokenization) and v6 digest. Malayalam/Tamil analyzers stay at version 15, CJK analyzers at version 14, compound-splitting analyzers at version 13, and European analyzers at version 12. `compound_splitting: true` is refused for Hindi. |
 
-This reader supports version 4. New out-of-core content artifacts use
-`blocks1`, requiring at least reader version 3. A V4 descriptor raises the
-minimum to 4, including when combined with block-framed content. Selectors
-with only legacy artifacts retain minimum reader version 1 or 2. The writer
-stamps `format_version: 4` on every selector above the base version; the
-minimum reader version controls compatibility.
+Version 11 language projections retain expanded terms. Normal opens refuse a
+v11 language projection before serving queries. Keep the old generation for
+rollback by rebuilding in a separate directory, or explicitly authorize a
+one-way startup migration with the same storage and vector profiles.
+Migration reads the old v5 digest and reindexes source documents before
+publishing v12. A failed pre-publication attempt leaves the old selector
+intact and can be retried. Older binaries cannot open v12 language indexes.
+SQL catalog tags and postings are unchanged.
+
+This reader supports version 16. New out-of-core content artifacts use
+`blocks1`, `HDMBLK01`, and `CompactDeduplicated` (`Float32` precision at
+minimum reader version 6 unless upgraded to v7/v8 via explicit quantization
+mode, v9 via opt-in `unicode_fold` lexical analyzer mode/migration, v10 via
+opt-in `with_typed_metadata_synopsis(true)`, v12 via opt-in European
+`analyzer_language`, v13 via opt-in `compound_splitting`, v14 via opt-in CJK
+`analyzer_language`, v15 via opt-in Malayalam/Tamil `analyzer_language`, or
+v16 via opt-in Hindi `analyzer_language`).
+Selectors with only legacy artifacts retain minimum reader version 1..5. The
+writer stamps `format_version: 16` on every selector above the base version;
+the minimum reader version controls compatibility.
 
 ## Reading
 
@@ -263,3 +289,24 @@ Local replay:
 and
 `cargo test --locked -p hawdb-search --lib value_summar -- --test-threads=4`, plus
 `cargo test --locked -p hawdb-search --lib descriptor -- --test-threads=4`.
+
+## Typed metadata synopses (version 10 / V5 descriptors)
+
+Opting into `SearchOutOfCoreGenerationWriter::with_typed_metadata_synopsis(true)`
+or `SearchIndex::with_typed_metadata_synopsis(true)` writes segment descriptor
+header `HAWDB_SEARCH_SEGMENTS_V5` and stamps `descriptor_version: 5` on each
+segment manifest entry. Because `descriptor_version: 5` requires V5 `typed\t`
+line decoding, `required_reader_version()` returns `10`.
+
+Each `typed\t` line carries nine tab-separated columns:
+`typed\t<hex_field>\t<I|T>\t<non_null_count>\t<has_null>\t<has_malformed>\t<valid_count>\t<min_or_empty>\t<max_or_empty>`.
+Readers reject unknown kinds, duplicate `(field, kind)` entries within a
+segment, `typed\t` lines before V5, invalid `0|1` flags, inconsistent
+`non_null_count`/`valid_count`/`has_null`/`has_malformed` invariants, non-empty
+bounds when `valid_count == 0`, `min > max`, checksum mismatches, and any
+mismatch between `manifest.descriptor_version` and the descriptor header.
+
+Default writers keep `typed_metadata_synopsis = false`, emit V3/V4
+descriptors, and keep `min_reader_version <= 9`. Existing V1-V4 segments remain
+readable without migration and evaluate typed predicates by scanning metadata
+directly without synopsis pruning.

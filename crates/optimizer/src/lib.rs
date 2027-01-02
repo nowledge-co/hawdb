@@ -14,6 +14,8 @@
 
 //! Compatibility facade over the framework and domain-owned optimizer families.
 
+#![cfg_attr(not(test), warn(clippy::print_stdout, clippy::print_stderr))]
+
 pub use hawdb_cascades::{context, cost, memo, properties, rule, stage};
 pub use hawdb_optimizer_graph::{graph, logical, operator, search, trace};
 pub use hawdb_optimizer_predicate::predicate;
@@ -32,8 +34,9 @@ pub use cost::{
 };
 pub use graph::{
     CascadesOptimizer, FastPathPhysicalPhase, FastPathPhysicalPlanRoot, LogicalPhase,
-    LogicalPlanRoot, LoweringReadyLogicalPlanRoot, LoweringReadyPhase, OptimizerCatalog,
-    OptimizerCatalogIndexes, OptimizerCatalogStatistics, OptimizerIndexStatistics, PhysicalPhase,
+    LogicalPlanRoot, LoweringReadyLogicalPlanRoot, LoweringReadyPhase,
+    NoopPhysicalPlanPostProcessor, OptimizerCatalog, OptimizerCatalogIndexes,
+    OptimizerCatalogStatistics, OptimizerIndexStatistics, PhysicalPhase, PhysicalPlanPostProcessor,
     PhysicalPlanRoot, PlanPhase, PlanPhaseKind,
 };
 pub use hawdb_optimizer_graph::PhysicalPlanNode as PlanNode;
@@ -61,9 +64,10 @@ pub use properties::{
 };
 pub use relational::{
     estimate_relational_nested_loop_join_cost, select_relational_access_path,
-    select_relational_access_path_with_context, skyline_prune_relational_access_paths,
-    skyline_prune_relational_access_paths_with_context, RelationalAccessPathDescriptor,
-    RelationalAccessPathKind, RelationalNestedLoopJoinCost, RelationalRangeAccess,
+    select_relational_access_path_index_with_context, select_relational_access_path_with_context,
+    skyline_prune_relational_access_paths, skyline_prune_relational_access_paths_with_context,
+    RelationalAccessPathDescriptor, RelationalAccessPathKind, RelationalNestedLoopJoinCost,
+    RelationalRangeAccess,
 };
 pub use relational_join::{
     enumerate_relational_inner_joins, enumerate_relational_inner_joins_with_cost_contexts,
@@ -124,3 +128,23 @@ pub use hawdb_cascades::qualification::{
 pub use hawdb_cascades::qualification::{
     verify_optimizer_rule_assertions, OptimizerRuleAssertion, OptimizerRuleAssertionError,
 };
+
+#[cfg(test)]
+mod tests {
+    use super::{PlanCost, PlanCostBreakdown, PlanCostWeights, DEFAULT_PLAN_COST_WEIGHTS};
+
+    #[test]
+    fn facade_preserves_cardinality_and_raw_work_when_rescoring() {
+        let work = PlanCostBreakdown::new(0, 3, 5, 7, 11);
+        let alternate = work.score_with_weights(PlanCostWeights::new(1, 4, 2, 1));
+        assert_eq!(alternate.estimated_rows, 1);
+        assert_eq!(alternate.cost, 48);
+
+        let baseline = PlanCost {
+            estimated_rows: 1,
+            cost: 31,
+        };
+        assert_eq!(work.score_with_weights(DEFAULT_PLAN_COST_WEIGHTS), baseline);
+        assert_eq!(PlanCostBreakdown::from_scalar(baseline).cost, baseline.cost);
+    }
+}

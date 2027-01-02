@@ -12,9 +12,18 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+#![cfg_attr(not(test), warn(clippy::print_stdout, clippy::print_stderr))]
+
+mod adaptive_fusion;
+pub use adaptive_fusion::{
+    fuse_adaptive, AdaptiveFusionOptions, AdaptiveFusionOutput, AdaptiveFusionStats,
+    AdaptiveFusionStatus, HybridFusionSemantics, RankedFusionItem, RankedFusionSource,
+    RankedSourceBatch, RankedSourceStatus, VecRankedFusionSource, DEFAULT_ADAPTIVE_RRF_K,
+};
 mod projection_scan;
 pub use projection_scan::{SearchProjectionScanBudget, SearchProjectionScanReport};
 mod projection_id_page;
+mod typed_predicates;
 pub use projection_id_page::{
     SearchProjectionIdBatch, SearchProjectionIdPage, SearchProjectionPageGeneration,
 };
@@ -36,23 +45,35 @@ use hawdb_optimizer_predicate::{
     normalize_search_enum_value, search_field_is_enum_like, SearchPredicate, SearchPredicateOp,
     SearchPredicateSet, SearchScalarValue,
 };
+pub use hawdb_optimizer_predicate::{
+    IntervalBoundMode, MissingStartPolicy, TypedScalarOp, TypedSearchPredicate,
+    TypedSearchPredicateSet, TypedSearchValue,
+};
 use hawdb_qos::{
     BackgroundWorkHint, BackgroundWorkPlan, LocalQosPolicy, LocalQosScheduler, LocalQosState,
     WorkClass, WorkRequest,
 };
 use hawdb_storage::file_io::{self as fs, File};
-use hawdb_storage::{
-    durability::durable_replace_file,
-    scan::{
-        EnumDictionaryStats, FieldSummary, RangeBound, ScanPredicate, SegmentPruner,
-        SegmentReadRange, SegmentSummary,
-    },
+#[cfg(test)]
+use hawdb_storage::scan::{
+    EnumDictionaryStats, FieldSummary, RangeBound, ScanPredicate, SegmentPruner, SegmentSummary,
 };
+use hawdb_storage::{durability::durable_replace_file, scan::SegmentReadRange};
 use hawdb_storage::{NodeId, NodeRecord};
 use hawdb_telemetry::{KernelTelemetry, KernelTelemetryOperation, TelemetrySink};
+pub use hawdb_vector_planning::{
+    plan_hybrid_vector_search, ExcludedHybridVectorPlan, HybridVectorCostInput,
+    HybridVectorCostModel, HybridVectorPlanCostBreakdown, HybridVectorPlanDecision,
+    HybridVectorPlanError, HybridVectorPlanExclusionReason, HybridVectorPlanKind,
+    HybridVectorPlanOverride,
+};
 use hawdb_vector_planning::{
     select_adaptive_vector_backend, AdaptiveVectorBackend, AdaptiveVectorBackendDecision,
     AdaptiveVectorBackendInput, AdaptiveVectorBackendPolicy, VectorCompressionPreference,
+};
+pub use hawdb_vector_planning::{
+    LiveBatchObservation, LocalPassRateConfig, LocalPassRateEstimate, LocalPassRateEstimator,
+    LocalPassRateFallbackReason, LocalPassRateQuery,
 };
 use hawdb_vector_planning::{VectorBackendSelectionReason, VectorCandidateSource};
 use std::borrow::Cow;
@@ -64,6 +85,10 @@ use std::path::{Path, PathBuf};
 use std::str::FromStr;
 use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
 use std::sync::{Arc, Mutex};
+pub use typed_predicates::{
+    TypedSearchOutOfCoreOutput, TypedSearchPredicateReport, TypedSearchQueryOptions,
+    TypedSearchResultSet,
+};
 
 mod analyzer_lexicon;
 mod analyzer_memory;
@@ -76,6 +101,7 @@ mod build_term;
 #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
 mod cjk_dictionary;
 mod cjk_tokenizer;
+pub use cjk_tokenizer::{SearchLanguage, SearchLexicalAnalyzerMode};
 #[cfg(test)]
 mod compression_tests;
 /// Internal assembly support for the embedded database facade.
@@ -90,8 +116,6 @@ mod document_set_digest;
 pub use document_set_digest::SearchDocumentSetDigest;
 mod generation_cleanup;
 mod identifier;
-#[doc(hidden)]
-pub mod knowledge_retrieval_pipeline;
 mod lexical_projection;
 #[cfg(test)]
 mod resident_checkpoint_atomicity_tests;
@@ -108,6 +132,24 @@ mod out_of_core;
 pub use out_of_core::manifest_limit::test_override::{
     override_out_of_core_manifest_limit_for_tests, SearchManifestLimitOverride,
 };
+#[cfg(feature = "test-support")]
+#[doc(hidden)]
+pub use out_of_core::{
+    inject_migration_fail_before_publish_for_tests, set_migration_before_publish_hook_for_tests,
+};
+#[doc(hidden)]
+pub mod __startup_migration_internal {
+    pub use crate::out_of_core::{
+        adopt_legacy_graph_binding, preflight_startup_storage_migration,
+        preflight_startup_storage_migration_with_term_policy, StartupMigrationOwnership,
+        StartupSearchStorageMigration,
+    };
+}
+pub use out_of_core::{
+    ResumableVectorBatch, ResumableVectorCandidate, ResumableVectorCursorOptions,
+    ResumableVectorCursorStats, ResumableVectorCursorStatus, ResumableVectorFilterResult,
+    ResumableVectorScanMode, SearchOutOfCoreResumableVectorCursor,
+};
 mod projection_catch_up;
 mod projection_delta_contracts;
 #[doc(hidden)]
@@ -115,6 +157,19 @@ pub mod projection_evidence;
 #[doc(hidden)]
 pub mod projection_evidence_cli;
 pub mod projection_ownership;
+/// Open-time verification and previous-generation fallback for out-of-core
+/// search projections.
+pub mod projection_recovery {
+    pub use crate::out_of_core::recovery::{
+        mark_clean_shutdown, previous_generation_retention, recover_out_of_core_projection,
+        sync_projection_checkpoint, take_clean_shutdown_marker,
+        verify_current_and_reclaim_previous, verify_current_and_reclaim_previous_with_task,
+        PreviousKept, PreviousReclaim, PreviousRetention, ProjectionCheckpointReport,
+        ProjectionDefect, ProjectionRecovery, ProjectionRecoveryOptions, ProjectionVerification,
+        CLEAN_SHUTDOWN_MARKER_FILE, DEFAULT_VERIFY_BUDGET_BYTES, PREVIOUS_SELECTOR_FILE,
+        SYNCED_SELECTOR_FILE,
+    };
+}
 mod query_control;
 mod query_matches;
 mod resident_bm25;
@@ -129,7 +184,7 @@ pub mod rabitq_projection;
 mod range_io;
 mod resident_documents;
 mod resident_snapshot;
-use resident_documents::{DocumentView, ResidentDocuments};
+use resident_documents::{CandidateDocuments, DocumentView, FilteredDocuments, ResidentDocuments};
 pub use resident_snapshot::{
     SearchIndexPublishedSnapshot, SearchIndexReadLease, SearchIndexReadSnapshot,
 };
@@ -222,7 +277,7 @@ mod compiled_capabilities {
 #[cfg(test)]
 mod fallible_wrapper_proof;
 use analyzer_lexicon::{CORE_SEMANTIC_ALIAS_RULES, NOWLEDGE_MEMORY_SEMANTIC_ALIAS_RULES};
-use analyzer_stream::{document_token_fields, visit_token_list, TokenOccurrence};
+use analyzer_stream::{document_token_fields, TokenOccurrence};
 #[cfg(test)]
 use cjk_tokenizer::is_cjk_search_char;
 use generation_cleanup::SearchProjectionCleanupState;
@@ -230,7 +285,6 @@ pub use generation_cleanup::{
     SearchProjectionCleanupOptions, SearchProjectionCleanupOutcome, SearchProjectionCleanupReport,
     SEARCH_PROJECTION_CLEANUP_PROTOCOL,
 };
-pub use knowledge_retrieval_pipeline::{KnowledgeRetrievalPipelineReport, KnowledgeRetrievalStage};
 use lexical_projection::{
     analyzer_digest as lexical_analyzer_digest, documents_digest as lexical_documents_digest,
     LexicalMiniDelta, LexicalProjectionConfig, LexicalProjectionReader, LexicalProjectionWriter,
@@ -242,30 +296,38 @@ pub use lexical_readiness::{
     SEARCH_LEXICAL_QUALIFICATION_PROTOCOL_VERSION,
 };
 pub use lexical_source_policy::SearchLexicalSourcePolicy;
-pub use lexical_term_policy::SearchLexicalTermPolicy;
+pub use lexical_term_policy::{SearchLexicalOversizedTermPolicy, SearchLexicalTermPolicy};
+pub use out_of_core::SearchStagingCleanupDetails;
 pub use out_of_core::{
-    GovernedSearchGenerationUpdate, GovernedSearchGenerationWriter, PreparedSearchPublication,
-    ScheduledSearchOutOfCoreSegmentCompactionReport, SearchAdmittedConsumerDocuments,
-    SearchBaselineComparisonLimits, SearchBaselineComparisonReport, SearchBodyReadOptions,
-    SearchComparedConsumerDocuments, SearchContentVerificationReport, SearchGenerationAdmission,
-    SearchMatchedBaseline, SearchMutationInspectionInput, SearchMutationInspectionStep,
+    GovernedSearchGenerationUpdate, GovernedSearchGenerationWriter, OverlayApplyReport,
+    PreparedSearchPublication, ScheduledSearchOutOfCoreSegmentCompactionReport,
+    SearchAdmittedConsumerDocuments, SearchBaselineComparisonLimits,
+    SearchBaselineComparisonReport, SearchBodyReadOptions, SearchComparedConsumerDocuments,
+    SearchContentVerificationReport, SearchDocumentMetadata, SearchGenerationAdmission,
+    SearchMatchedBaseline, SearchMetadataInspection, SearchMetadataInspectionLimits,
+    SearchMetadataInspectionReport, SearchMutationInspectionInput, SearchMutationInspectionStep,
     SearchMutationSortStep, SearchMutationSortStepLimits, SearchMutationSortStepUsage,
     SearchOutOfCoreBaselineComparison, SearchOutOfCoreCandidate, SearchOutOfCoreConfig,
-    SearchOutOfCoreDeltaComparison, SearchOutOfCoreDocumentLookup, SearchOutOfCoreExecutionContext,
-    SearchOutOfCoreGenerationBuildOptions, SearchOutOfCoreGenerationBuildReport,
-    SearchOutOfCoreGenerationUpdate, SearchOutOfCoreGenerationWriter,
-    SearchOutOfCoreHydrationOutput, SearchOutOfCoreMetrics, SearchOutOfCoreMutationWriter,
-    SearchOutOfCoreOutput, SearchOutOfCorePreparedGeneration, SearchOutOfCorePreparedUpdate,
-    SearchOutOfCoreReader, SearchOutOfCoreRefreshReport, SearchOutOfCoreSegmentCompaction,
+    SearchOutOfCoreDeltaComparison, SearchOutOfCoreDeltaOverlay, SearchOutOfCoreDocumentLookup,
+    SearchOutOfCoreExecutionContext, SearchOutOfCoreGenerationBuildOptions,
+    SearchOutOfCoreGenerationBuildReport, SearchOutOfCoreGenerationUpdate,
+    SearchOutOfCoreGenerationWriter, SearchOutOfCoreHydrationOutput, SearchOutOfCoreMetadataLookup,
+    SearchOutOfCoreMetrics, SearchOutOfCoreMutationWriter, SearchOutOfCoreOutput,
+    SearchOutOfCorePreparedGeneration, SearchOutOfCorePreparedUpdate, SearchOutOfCoreReader,
+    SearchOutOfCoreRefreshReport, SearchOutOfCoreSegmentCompaction,
     SearchOutOfCoreSegmentCompactionPolicy, SearchOutOfCoreSegmentCompactionReport,
-    SearchOutOfCoreSegmentCompactionStopReason, SearchOutOfCoreUnorderedMutationWriter,
-    SearchOutOfCoreUnorderedReplacementWriter, SearchProjectionEpochAdvanceReport,
-    SearchProjectionSegmentCounts, SearchQueryError, SearchQueryResult, SearchRetainedOutput,
-    SearchStagingCleanupReport, SearchTextSeedOutput, SearchTextSeedReport,
-    SearchUnorderedMutationLimits, SearchUnorderedMutationReport, SearchVerifiedBody,
+    SearchOutOfCoreSegmentCompactionStopReason, SearchOutOfCoreStorageFormat,
+    SearchOutOfCoreUnorderedMutationWriter, SearchOutOfCoreUnorderedReplacementWriter,
+    SearchProjectionEpochAdvanceReport, SearchProjectionSegmentCounts, SearchQueryError,
+    SearchQueryResult, SearchRetainedOutput, SearchStagingCleanupReport,
+    SearchStorageMigrationOptions, SearchStorageMigrationReport, SearchTextSeedOutput,
+    SearchTextSeedReport, SearchUnorderedMutationLimits, SearchUnorderedMutationReport,
+    SearchVectorQuantizationMode, SearchVerifiedBody,
 };
 pub use resident_text_seed::SearchResidentTextSeedOutput;
 // These are internal ownership seams. Hosts continue to use the embedded facade.
+#[doc(hidden)]
+pub use build_memory::HostAdmissionSlot;
 #[doc(hidden)]
 pub use projection_catch_up::{
     run_scheduled_search_projection_catch_up, run_search_projection_catch_up,
@@ -291,7 +353,7 @@ pub use recall_validation::{
     MAX_VECTOR_RECALL_VALIDATION_TOP_K, MINIMUM_VECTOR_QUALIFICATION_DOCUMENT_COUNT,
     VECTOR_RECALL_PRODUCTION_QUALIFICATION_PROTOCOL, VECTOR_RECALL_VALIDATION_PROTOCOL,
 };
-pub use snapshot_writer::SearchCheckpointReport;
+pub use snapshot_writer::{SearchCheckpointReport, SEARCH_STALE_SPILL_SWEEP_FAILED_CODE};
 use vector_execution::{execute_search_vector_plan, SearchVectorExecutionRequest};
 
 #[cfg(feature = "vector-search")]
@@ -575,6 +637,15 @@ pub struct SearchResultSet<H = SearchHit> {
     pub projection_freshness: SearchProjectionFreshness,
 }
 
+impl<H> SearchResultSet<H> {
+    /// Whether the lexical query exceeded `max_query_terms` and was reduced
+    /// to its most selective terms.
+    pub fn text_query_terms_reduced(&self) -> bool {
+        self.fallback_reason_codes
+            .contains(&SearchFallbackReasonCode::TextQueryTermsReduced)
+    }
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct SearchScoredCandidate {
     pub id: String,
@@ -619,6 +690,9 @@ pub enum SearchFallbackReasonCode {
     CompressedVectorProjectionUnavailable,
     CompressedVectorBudgetExceeded,
     DiskAnnCacheBudgetExceeded,
+    /// The persisted vector generation has no DiskANN graph, so the default
+    /// vector search used the exact scalar scan instead of graph navigation.
+    DiskAnnGraphUnavailable,
     QueryEmbeddingMissing,
     TextQueryEmpty,
     /// The analyzed text query exceeded the scored-term cap; only its most
@@ -638,6 +712,7 @@ impl SearchFallbackReasonCode {
                 "compressed_vector_budget_exceeded"
             }
             SearchFallbackReasonCode::DiskAnnCacheBudgetExceeded => "diskann_cache_budget_exceeded",
+            SearchFallbackReasonCode::DiskAnnGraphUnavailable => "diskann_graph_unavailable",
             SearchFallbackReasonCode::QueryEmbeddingMissing => "query_embedding_missing",
             SearchFallbackReasonCode::TextQueryEmpty => "text_query_empty",
             SearchFallbackReasonCode::TextQueryTermsReduced => "text_query_terms_reduced",
@@ -661,6 +736,7 @@ impl FromStr for SearchFallbackReasonCode {
             "diskann_cache_budget_exceeded" => {
                 Ok(SearchFallbackReasonCode::DiskAnnCacheBudgetExceeded)
             }
+            "diskann_graph_unavailable" => Ok(SearchFallbackReasonCode::DiskAnnGraphUnavailable),
             "query_embedding_missing" => Ok(SearchFallbackReasonCode::QueryEmbeddingMissing),
             "text_query_empty" => Ok(SearchFallbackReasonCode::TextQueryEmpty),
             "text_query_terms_reduced" => Ok(SearchFallbackReasonCode::TextQueryTermsReduced),
@@ -854,6 +930,17 @@ pub struct SearchQueryOptions {
     pub fusion_weights: SearchFusionWeights,
     pub metadata_filters: BTreeMap<String, String>,
     pub policy_epoch: Option<u64>,
+}
+
+impl SearchQueryOptions {
+    /// Attaches typed scalar, interval-overlap, or bitemporal predicates
+    /// without altering [`SearchQueryOptions`]'s public struct layout.
+    pub fn with_typed_predicates(
+        self,
+        typed_predicates: TypedSearchPredicateSet,
+    ) -> TypedSearchQueryOptions {
+        TypedSearchQueryOptions::new(self, typed_predicates)
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1054,6 +1141,9 @@ pub struct VectorSearchExecutionOptions<'a> {
     exact: bool,
     navigation_beam: Option<NonZeroUsize>,
     candidate_window: Option<NonZeroUsize>,
+    #[cfg_attr(not(feature = "vector-search"), allow(dead_code))]
+    release_mapped_pages: bool,
+    hybrid_plan_override: HybridVectorPlanOverride,
 }
 
 impl<'a> VectorSearchExecutionOptions<'a> {
@@ -1071,6 +1161,8 @@ impl<'a> VectorSearchExecutionOptions<'a> {
             exact: false,
             navigation_beam: None,
             candidate_window: None,
+            release_mapped_pages: false,
+            hybrid_plan_override: HybridVectorPlanOverride::Default,
         }
     }
 
@@ -1151,6 +1243,28 @@ impl<'a> VectorSearchExecutionOptions<'a> {
         self.candidate_window()
             .unwrap_or(hawdb_vector_projection::diskann::DiskAnnSearchOptions::default().beam_width)
     }
+
+    /// Advise the OS to drop clean read-only mapped vector artifact pages after
+    /// query completion (`MADV_DONTNEED` on Unix). Default `false`.
+    pub fn with_release_mapped_pages(mut self, release_mapped_pages: bool) -> Self {
+        self.release_mapped_pages = release_mapped_pages;
+        self
+    }
+
+    #[cfg(feature = "vector-search")]
+    pub(crate) fn releases_mapped_pages(&self) -> bool {
+        self.release_mapped_pages
+    }
+
+    /// Selects or overrides the hybrid vector cost-model plan policy (#2963).
+    pub fn with_hybrid_plan_override(mut self, plan_override: HybridVectorPlanOverride) -> Self {
+        self.hybrid_plan_override = plan_override;
+        self
+    }
+
+    pub fn hybrid_plan_override(&self) -> HybridVectorPlanOverride {
+        self.hybrid_plan_override
+    }
 }
 
 impl Default for VectorSearchExecutionOptions<'_> {
@@ -1164,6 +1278,8 @@ impl Default for VectorSearchExecutionOptions<'_> {
             exact: false,
             navigation_beam: None,
             candidate_window: None,
+            release_mapped_pages: false,
+            hybrid_plan_override: HybridVectorPlanOverride::Default,
         }
     }
 }
@@ -1173,6 +1289,7 @@ pub struct AdaptiveVectorSearchOptions {
     pub compression_mode: CompressedVectorSearchMode,
     pub backend_policy: AdaptiveVectorBackendPolicy,
     pub recall_validation_probe: bool,
+    pub release_mapped_pages_after_search: bool,
 }
 
 impl AdaptiveVectorSearchOptions {
@@ -1181,6 +1298,7 @@ impl AdaptiveVectorSearchOptions {
             compression_mode,
             backend_policy: AdaptiveVectorBackendPolicy::default(),
             recall_validation_probe: false,
+            release_mapped_pages_after_search: false,
         }
     }
 
@@ -1191,6 +1309,16 @@ impl AdaptiveVectorSearchOptions {
 
     pub fn as_recall_validation_probe(mut self) -> Self {
         self.recall_validation_probe = true;
+        self
+    }
+
+    /// Advise the OS to drop clean read-only mapped vector artifact pages after
+    /// query completion (`MADV_DONTNEED` on Unix). Default `false`.
+    pub fn with_release_mapped_pages_after_search(
+        mut self,
+        release_mapped_pages_after_search: bool,
+    ) -> Self {
+        self.release_mapped_pages_after_search = release_mapped_pages_after_search;
         self
     }
 }
@@ -1308,6 +1436,8 @@ impl<'a> AdaptiveVectorExecutionControls<'a> {
             exact: false,
             navigation_beam: None,
             candidate_window: None,
+            release_mapped_pages: false,
+            hybrid_plan_override: HybridVectorPlanOverride::Default,
         },
     };
     const PERSISTED: Self = Self {
@@ -1322,6 +1452,8 @@ impl<'a> AdaptiveVectorExecutionControls<'a> {
             exact: false,
             navigation_beam: None,
             candidate_window: None,
+            release_mapped_pages: false,
+            hybrid_plan_override: HybridVectorPlanOverride::Default,
         },
     };
     const RECALL_CANDIDATES: Self = Self {
@@ -1336,6 +1468,8 @@ impl<'a> AdaptiveVectorExecutionControls<'a> {
             exact: false,
             navigation_beam: None,
             candidate_window: None,
+            release_mapped_pages: false,
+            hybrid_plan_override: HybridVectorPlanOverride::Default,
         },
     };
 
@@ -1481,7 +1615,7 @@ impl VectorSearchBackend<'_> {
         }
     }
 
-    fn index_coverage(self, documents: &[&SearchDocument]) -> (usize, usize) {
+    fn index_coverage(self, documents: CandidateDocuments<'_>) -> (usize, usize) {
         let candidate_count = documents
             .iter()
             .filter(|document| document.embedding.is_some())
@@ -1521,6 +1655,12 @@ impl VectorSearchBackend<'_> {
 pub struct SearchAnalyzerLexicon {
     alias_rules: Vec<SearchAnalyzerAliasRule>,
     stopwords: BTreeSet<String>,
+    lexical_analyzer_mode: SearchLexicalAnalyzerMode,
+    analyzer_language: Option<SearchLanguage>,
+    // Only migration may open pre-unification projections with v5 semantics.
+    legacy_language: bool,
+    // Opt-in deterministic compound splitting for German/Dutch/Swedish (#2532).
+    compound_splitting: bool,
 }
 
 impl SearchAnalyzerLexicon {
@@ -1537,7 +1677,90 @@ impl SearchAnalyzerLexicon {
         Self {
             alias_rules: Vec::new(),
             stopwords: BTreeSet::new(),
+            lexical_analyzer_mode: SearchLexicalAnalyzerMode::Legacy,
+            analyzer_language: None,
+            legacy_language: false,
+            compound_splitting: false,
         }
+    }
+
+    /// Selects the lexical analyzer mode (`Legacy` v3 by default, or opt-in
+    /// `UnicodeFold` v4). Selecting `Legacy` clears any language stemmer and
+    /// compound splitting.
+    pub fn with_lexical_analyzer_mode(mut self, mode: SearchLexicalAnalyzerMode) -> Self {
+        self.lexical_analyzer_mode = mode;
+        if mode == SearchLexicalAnalyzerMode::Legacy {
+            self.analyzer_language = None;
+            self.compound_splitting = false;
+        }
+        self
+    }
+
+    /// Selects an opt-in Snowball language analyzer (automatically enabling
+    /// `UnicodeFold`).
+    pub fn with_analyzer_language(mut self, language: SearchLanguage) -> Self {
+        self.lexical_analyzer_mode = SearchLexicalAnalyzerMode::UnicodeFold;
+        self.legacy_language = false;
+        self.analyzer_language = Some(language);
+        self
+    }
+
+    fn shared_language(&self) -> Option<SearchLanguage> {
+        self.analyzer_language.filter(|_| !self.legacy_language)
+    }
+
+    /// Sets or clears the optional Snowball language analyzer.
+    pub fn with_optional_analyzer_language(self, language: Option<SearchLanguage>) -> Self {
+        match language {
+            Some(language) => self.with_analyzer_language(language),
+            None => self.without_analyzer_language(),
+        }
+    }
+
+    /// Clears any configured Snowball language analyzer and compound splitting.
+    pub fn without_analyzer_language(mut self) -> Self {
+        self.analyzer_language = None;
+        self.compound_splitting = false;
+        self
+    }
+
+    /// Returns the configured Snowball language analyzer, if any.
+    pub fn analyzer_language(&self) -> Option<SearchLanguage> {
+        self.analyzer_language
+    }
+
+    /// Opts into or out of deterministic compound splitting for German, Dutch,
+    /// and Swedish. Disabled by default so existing projection digests are
+    /// unaffected.
+    pub fn with_compound_splitting(mut self, enabled: bool) -> Self {
+        self.compound_splitting = enabled;
+        self
+    }
+
+    /// Returns whether opt-in compound splitting is enabled.
+    pub fn compound_splitting(&self) -> bool {
+        self.compound_splitting
+    }
+
+    /// Convenience builder to opt into or out of the v4 `UnicodeFold` analyzer.
+    pub fn with_unicode_folding(self, enabled: bool) -> Self {
+        self.with_lexical_analyzer_mode(if enabled {
+            SearchLexicalAnalyzerMode::UnicodeFold
+        } else {
+            SearchLexicalAnalyzerMode::Legacy
+        })
+    }
+
+    pub fn lexical_analyzer_mode(&self) -> SearchLexicalAnalyzerMode {
+        self.lexical_analyzer_mode
+    }
+
+    pub fn unicode_folding(&self) -> bool {
+        self.lexical_analyzer_mode == SearchLexicalAnalyzerMode::UnicodeFold
+    }
+
+    pub(crate) fn format_version_bytes(&self) -> &'static [u8] {
+        self.lexical_analyzer_mode.format_version_bytes()
     }
 
     pub fn with_alias_rule<I, A, S, T>(mut self, inputs: I, aliases: A) -> Self
@@ -1624,6 +1847,14 @@ impl SearchAnalyzerLexicon {
             .iter()
             .filter(move |rule| rule.inputs.iter().any(|input| input == token))
             .flat_map(|rule| rule.aliases.iter().map(String::as_str))
+    }
+
+    pub(crate) fn max_alias_input_bytes(&self) -> usize {
+        self.alias_rules
+            .iter()
+            .flat_map(|rule| rule.inputs.iter().map(String::len))
+            .max()
+            .unwrap_or(0)
     }
 }
 
@@ -1778,6 +2009,25 @@ pub struct SearchIndex {
     /// Kinds whose documents only the host writes (#1814). Runtime policy,
     /// never persisted here; see [`Self::set_externally_owned_kinds`].
     externally_owned_kinds: BTreeSet<SearchProjectionKind>,
+    /// Opt-in flag to emit V5 descriptors with typed `i64`/timestamp synopses.
+    typed_metadata_synopsis: bool,
+}
+
+/// Rejects delta requests that would move a projection's
+/// `source_graph_commit_epoch` backwards (#2138). Equal epochs are accepted
+/// idempotently, and `None` leaves the existing epoch unchanged.
+pub(crate) fn validate_delta_source_epoch(
+    current: Option<u64>,
+    requested: Option<u64>,
+) -> Result<()> {
+    if let (Some(current), Some(target)) = (current, requested)
+        && target < current
+    {
+        return Err(HawDBError::Semantic(format!(
+            "search projection delta source_graph_commit_epoch {target} is below current source epoch {current}"
+        )));
+    }
+    Ok(())
 }
 
 impl SearchIndex {
@@ -1789,7 +2039,32 @@ impl SearchIndex {
         self.path.is_some()
     }
 
+    /// Opts this resident index into persisting V5 segment descriptors with
+    /// exact `i64` / timestamp-millis typed metadata synopses.
+    pub fn with_typed_metadata_synopsis(mut self, enabled: bool) -> Self {
+        self.typed_metadata_synopsis = enabled;
+        self
+    }
+
+    /// Sets whether resident descriptor builds emit V5 typed metadata synopses.
+    pub fn set_typed_metadata_synopsis(&mut self, enabled: bool) {
+        self.typed_metadata_synopsis = enabled;
+    }
+
+    /// Returns the backing directory path if this index is persisted on disk.
+    pub fn path(&self) -> Option<&Path> {
+        self.path.as_deref()
+    }
+
     pub fn open(path: impl AsRef<Path>) -> Result<Self> {
+        Self::open_with_term_policy(path, SearchLexicalTermPolicy::default())
+    }
+
+    /// Opens a resident search index under a host-selected lexical term policy.
+    pub fn open_with_term_policy(
+        path: impl AsRef<Path>,
+        lexical_term_policy: SearchLexicalTermPolicy,
+    ) -> Result<Self> {
         let project_files =
             hawdb_storage::file_descriptors::ProjectFileDescriptors::acquire_component(
                 path.as_ref(),
@@ -1797,7 +2072,12 @@ impl SearchIndex {
             )?;
         fs::create_dir_all(path.as_ref())?;
         let _lease = out_of_core::SearchProjectionPublishLease::acquire(path.as_ref())?;
-        let mut index = Self::open_under_lease(path.as_ref(), false, &_lease)?;
+        let mut index = Self::open_under_lease_with_term_policy(
+            path.as_ref(),
+            false,
+            &_lease,
+            lexical_term_policy,
+        )?;
         index._project_files = Some(project_files);
         Ok(index)
     }
@@ -1806,6 +2086,20 @@ impl SearchIndex {
         path: &Path,
         registered: bool,
         publication: &out_of_core::SearchProjectionPublishLease,
+    ) -> Result<Self> {
+        Self::open_under_lease_with_term_policy(
+            path,
+            registered,
+            publication,
+            SearchLexicalTermPolicy::default(),
+        )
+    }
+
+    fn open_under_lease_with_term_policy(
+        path: &Path,
+        registered: bool,
+        publication: &out_of_core::SearchProjectionPublishLease,
+        lexical_term_policy: SearchLexicalTermPolicy,
     ) -> Result<Self> {
         let mut index = Self {
             path: Some(path.to_path_buf()),
@@ -1822,6 +2116,8 @@ impl SearchIndex {
             }),
             ..Self::default()
         };
+        index.lexical_config.max_term_bytes = lexical_term_policy.max_term_bytes();
+        index.lexical_config.oversized_term_policy = lexical_term_policy.oversized_term_policy();
         let loaded = if registered {
             index.load_snapshot_from_publication(publication)
         } else {
@@ -1893,6 +2189,7 @@ impl SearchIndex {
     /// snapshot-free search scores every analyzed term. Not persisted.
     pub fn with_lexical_query_term_policy(mut self, policy: LexicalQueryTermPolicy) -> Self {
         self.lexical_config.query_term_policy = policy;
+        self.sync_lexical_projection_query_config();
         self
     }
 
@@ -1900,11 +2197,82 @@ impl SearchIndex {
     /// it is not persisted: a reopened index starts at `Exact`.
     pub fn set_lexical_query_term_policy(&mut self, policy: LexicalQueryTermPolicy) {
         self.lexical_config.query_term_policy = policy;
+        self.sync_lexical_projection_query_config();
+    }
+
+    /// Maximum scored lexical terms per query on this resident index (`64` by default).
+    pub fn max_lexical_query_terms(&self) -> NonZeroUsize {
+        self.lexical_config.max_query_terms
+    }
+
+    /// Active lexical query-term reduction policy on this resident index.
+    pub fn lexical_query_term_policy(&self) -> LexicalQueryTermPolicy {
+        self.lexical_config.query_term_policy
+    }
+
+    /// Overrides the maximum scored lexical terms per query (`64` by default).
+    ///
+    /// When set above the default distinct analyzed-term cap (`1024`), the
+    /// analyzed-term bound scales up to `max(1024, max_terms)` so larger caps
+    /// are reachable without a separate analyzed-term knob; queries exceeding
+    /// that analyzed bound remain refused. Not persisted.
+    pub fn with_max_lexical_query_terms(mut self, max_terms: NonZeroUsize) -> Self {
+        self.lexical_config.max_query_terms = max_terms;
+        self.sync_lexical_projection_query_config();
+        self
+    }
+
+    /// Sets [`Self::with_max_lexical_query_terms`] in place. Not persisted.
+    pub fn set_max_lexical_query_terms(&mut self, max_terms: NonZeroUsize) {
+        self.lexical_config.max_query_terms = max_terms;
+        self.sync_lexical_projection_query_config();
+    }
+
+    /// Sets the lexical term policy on this resident index. Not persisted.
+    pub fn with_lexical_term_policy(mut self, policy: SearchLexicalTermPolicy) -> Result<Self> {
+        self.set_lexical_term_policy(policy)?;
+        Ok(self)
+    }
+
+    /// Sets the lexical term policy in place, validating any active projection.
+    pub fn set_lexical_term_policy(&mut self, policy: SearchLexicalTermPolicy) -> Result<()> {
+        {
+            let projection = self
+                .lexical_projection
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if let Some(reader) = projection.as_ref() {
+                reader.validate_term_limit(policy.max_term_bytes())?;
+            }
+        }
+        self.lexical_config.max_term_bytes = policy.max_term_bytes();
+        self.lexical_config.oversized_term_policy = policy.oversized_term_policy();
+        self.documents.bump_state_id();
+        self.sync_lexical_projection_query_config();
+        Ok(())
+    }
+
+    /// Active lexical term policy on this resident index.
+    pub fn lexical_term_policy(&self) -> SearchLexicalTermPolicy {
+        SearchLexicalTermPolicy::new(self.lexical_config.max_term_bytes)
+            .expect("resident lexical max_term_bytes must fit v1 u32 bounds")
+            .with_oversized_term_policy(self.lexical_config.oversized_term_policy)
+    }
+
+    fn sync_lexical_projection_query_config(&self) {
+        let projection = self
+            .lexical_projection
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some(reader) = projection.as_ref() {
+            reader.set_query_term_config(self.lexical_config);
+        }
     }
 
     pub fn with_analyzer_lexicon(mut self, analyzer_lexicon: SearchAnalyzerLexicon) -> Self {
         let _consumer_mutation = self.mark_untracked_consumer_mutation();
         self.analyzer_lexicon = Arc::new(analyzer_lexicon);
+        self.documents.bump_state_id();
         self.invalidate_lexical_projection();
         self
     }
@@ -1912,6 +2280,7 @@ impl SearchIndex {
     pub fn set_analyzer_lexicon(&mut self, analyzer_lexicon: SearchAnalyzerLexicon) {
         let _consumer_mutation = self.mark_untracked_consumer_mutation();
         self.analyzer_lexicon = Arc::new(analyzer_lexicon);
+        self.documents.bump_state_id();
         self.invalidate_lexical_projection();
     }
 
@@ -1921,6 +2290,7 @@ impl SearchIndex {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         let reader = projection.as_ref()?;
+        reader.set_query_term_config(self.lexical_config);
         // Keep the reader locked until its delta is captured: checkpoint replaces both.
         let delta = self
             .lexical_delta
@@ -2353,6 +2723,10 @@ impl SearchIndex {
                 limit,
             });
         }
+        validate_delta_source_epoch(
+            self.source_graph_commit_epoch,
+            delta.source_graph_commit_epoch,
+        )?;
 
         let mut next_embedding_dimension = self.embedding_dimension;
         for row in &delta.upserts {
@@ -2476,19 +2850,16 @@ impl SearchIndex {
     /// resident index under `working_bytes` is guaranteed to serve, for
     /// eligible document IDs of at most `max_document_id_bytes` bytes. Raw
     /// candidates retain a geometrically grown vector (at most two slots per
-    /// candidate) plus their IDs; a raw rerank also keeps a lookup over every
-    /// indexed document and two ID copies per candidate. A larger read may be
-    /// refused; it is never truncated.
+    /// candidate) plus their IDs; a raw rerank resolves candidates via binary
+    /// search over the sorted resident documents (no corpus map rebuild) and
+    /// retains two ID copies per candidate. A larger read may be refused; it is
+    /// never truncated.
     pub fn exact_vector_search_capacity(
         &self,
         working_bytes: usize,
         max_document_id_bytes: usize,
     ) -> usize {
-        resident_exact_vector_search_capacity(
-            self.document_count(),
-            working_bytes,
-            max_document_id_bytes,
-        )
+        resident_exact_vector_search_capacity(working_bytes, max_document_id_bytes)
     }
 
     /// Returns vector-bearing document IDs accepted by HawDB's metadata
@@ -3084,9 +3455,80 @@ impl SearchIndex {
         self.checkpoint_with_report().map(|_| ())
     }
 
+    /// Whether the latest persisted vector artifact is a graph-less RaBitQ
+    /// projection that an ordinary (unbound, non-explicit) checkpoint would now
+    /// replace with a DiskANN graph. True for stores written before graphs were
+    /// built at every scale: their default vector queries scan exactly and
+    /// report `diskann_graph_unavailable`. An explicit RaBitQ choice or a bound
+    /// vector index descriptor is never reported.
+    #[cfg(feature = "vector-search")]
+    pub fn vector_graph_repair_needed(&self) -> Result<bool> {
+        let Some(path) = &self.path else {
+            return Ok(false);
+        };
+        if self.vector_index_descriptor.is_some()
+            || self.rabitq_checkpoint.is_some()
+            || self.documents.values().all(|row| row.embedding.is_none())
+        {
+            return Ok(false);
+        }
+        let Some((_, artifact)) = latest_rabitq_artifact(path)? else {
+            return Ok(false);
+        };
+        let mut magic = [0u8; 8];
+        let mut file = fs::File::open(artifact)?;
+        match std::io::Read::read_exact(&mut file, &mut magic) {
+            Ok(()) => Ok(&magic != b"HDANN002"),
+            // A file shorter than the magic cannot be a graph artifact.
+            Err(error) if error.kind() == std::io::ErrorKind::UnexpectedEof => Ok(true),
+            Err(error) => Err(error.into()),
+        }
+    }
+
+    /// Governed repair of [`Self::vector_graph_repair_needed`]: publishes one
+    /// checkpoint that builds the missing DiskANN graph under the task's CPU,
+    /// memory and cancellation budget. A stopped task publishes nothing and
+    /// removes its spill file; the repair restarts from scratch on the next
+    /// call (it is interruptible, not resumable). Returns `None` when no repair
+    /// is needed.
+    #[cfg(feature = "vector-search")]
+    pub fn repair_vector_graph_with_context(
+        &self,
+        task: &RuntimeTaskContext,
+    ) -> Result<Option<SearchCheckpointReport>> {
+        if !self.vector_graph_repair_needed()? {
+            return Ok(None);
+        }
+        self.require_unregistered_publication()?;
+        self.checkpoint_with_task(None, task).map(Some)
+    }
+
     pub fn checkpoint_with_report(&self) -> Result<SearchCheckpointReport> {
         self.require_unregistered_publication()?;
         self.checkpoint_with_lease(None)
+    }
+
+    /// Acquires the publication lease before mutating the resident index so
+    /// lease contention ([`HawDBError::ProjectionBusy`]) fails cleanly without
+    /// leaving an uncheckpointed delta or advanced source epoch in memory
+    /// (#2150). Post-lease checkpoint failures leave the applied delta resident
+    /// so the caller can retry checkpointing or reopen the durable generation.
+    pub fn apply_projection_delta_and_checkpoint(
+        &mut self,
+        delta: SearchProjectionDelta,
+    ) -> Result<SearchProjectionDeltaReport> {
+        self.require_unregistered_publication()?;
+        self.vector_scoring
+            .validate(self.vector_index_descriptor.is_some())?;
+        let publication = match self.path.as_deref() {
+            Some(path) => Some(out_of_core::SearchProjectionPublishLease::acquire(path)?),
+            None => None,
+        };
+        let mut report = self.apply_projection_delta(delta)?;
+        report.projection_cleanup = self
+            .checkpoint_with_lease(publication.as_ref())?
+            .projection_cleanup;
+        Ok(report)
     }
 
     fn checkpoint_with_lease(
@@ -3158,6 +3600,11 @@ impl SearchIndex {
             };
             let generation =
                 out_of_core::next_generation(path, self.lexical_config.max_manifest_bytes.get())?;
+            // The exclusive publication lease is held: a spill left by a killed
+            // checkpoint is stale whatever this checkpoint builds. A failed
+            // sweep is only a disk leak: it is reported, never fatal.
+            #[cfg(feature = "vector-search")]
+            let spill_sweep = resident_diskann::artifact::sweep_stale_spills(publication_lease);
             #[cfg(feature = "vector-search")]
             let (generation, rabitq_bytes_written, rabitq) =
                 self.write_rabitq_projection(path, generation, task, publication_lease)?;
@@ -3215,11 +3662,18 @@ impl SearchIndex {
                         sha256: snapshot.encoded_sha256.to_string(),
                     });
             }
-            Ok(snapshot.finish(
+            #[cfg_attr(not(feature = "vector-search"), allow(unused_mut))]
+            let mut report = snapshot.finish(
                 publication.generation,
                 projection_bytes_written,
                 Some(SearchProjectionCleanupOutcome::from(&cleanup)),
-            ))
+            );
+            #[cfg(feature = "vector-search")]
+            {
+                report.stale_spills_removed = spill_sweep.removed;
+                report.stale_spill_sweep_failures = spill_sweep.failures;
+            }
+            Ok(report)
         })();
         if let Some(telemetry) = &self.telemetry {
             let (byte_count, generation) = result
@@ -3448,6 +3902,81 @@ impl SearchIndex {
             query_embedding,
             mode,
             options,
+            SearchExecutionStrategy::default_vector(true, VectorSearchExecutionOptions::default()),
+            Some(&access_control),
+        )
+    }
+
+    /// Searches resident documents with additive typed predicates.
+    pub fn search_with_typed_options(
+        &self,
+        query_text: &str,
+        query_embedding: Option<&[f32]>,
+        mode: SearchMode,
+        options: TypedSearchQueryOptions,
+    ) -> Result<SearchResultSet> {
+        Ok(self
+            .search_with_typed_options_detailed(query_text, query_embedding, mode, options)?
+            .into_result())
+    }
+
+    /// Searches resident documents with additive typed predicates and reports diagnostics.
+    pub fn search_with_typed_options_detailed(
+        &self,
+        query_text: &str,
+        query_embedding: Option<&[f32]>,
+        mode: SearchMode,
+        options: TypedSearchQueryOptions,
+    ) -> Result<TypedSearchResultSet> {
+        let (options, typed_predicates) = options.into_parts();
+        self.try_search_with_options_using_vector_backend_typed(
+            query_text,
+            query_embedding,
+            mode,
+            options,
+            &typed_predicates,
+            SearchExecutionStrategy::default_vector(false, VectorSearchExecutionOptions::default()),
+            None,
+        )
+    }
+
+    /// Searches resident documents with typed predicates under caller execution limits.
+    pub fn try_search_with_typed_options_context(
+        &self,
+        query_text: &str,
+        query_embedding: Option<&[f32]>,
+        mode: SearchMode,
+        options: TypedSearchQueryOptions,
+        vector_options: VectorSearchExecutionOptions<'_>,
+    ) -> Result<TypedSearchResultSet> {
+        let (options, typed_predicates) = options.into_parts();
+        self.try_search_with_options_using_vector_backend_typed(
+            query_text,
+            query_embedding,
+            mode,
+            options,
+            &typed_predicates,
+            SearchExecutionStrategy::default_vector(true, vector_options),
+            None,
+        )
+    }
+
+    /// Searches resident documents with typed predicates and mandatory access control.
+    pub fn try_search_with_typed_options_access_control(
+        &self,
+        query_text: &str,
+        query_embedding: Option<&[f32]>,
+        mode: SearchMode,
+        options: TypedSearchQueryOptions,
+        access_control: SearchAccessControlContext,
+    ) -> Result<TypedSearchResultSet> {
+        let (options, typed_predicates) = options.into_parts();
+        self.try_search_with_options_using_vector_backend_typed(
+            query_text,
+            query_embedding,
+            mode,
+            options,
+            &typed_predicates,
             SearchExecutionStrategy::default_vector(true, VectorSearchExecutionOptions::default()),
             Some(&access_control),
         )
@@ -3893,8 +4422,13 @@ impl SearchIndex {
         mode: SearchMode,
         options: SearchQueryOptions,
         adaptive_options: AdaptiveVectorSearchOptions,
-        controls: AdaptiveVectorExecutionControls,
+        mut controls: AdaptiveVectorExecutionControls,
     ) -> Result<SearchResultSet> {
+        if adaptive_options.release_mapped_pages_after_search {
+            controls.vector_execution_options = controls
+                .vector_execution_options
+                .with_release_mapped_pages(true);
+        }
         self.try_search_with_options_using_vector_backend(
             query_text,
             query_embedding,
@@ -3913,7 +4447,7 @@ impl SearchIndex {
     fn prepare_adaptive_vector_backend(
         &self,
         request: AdaptiveVectorSearchRequest,
-        filtered_documents: &[&SearchDocument],
+        filtered_documents: CandidateDocuments<'_>,
         embedding_dimension: usize,
         execution: VectorSearchExecutionOptions<'_>,
     ) -> Result<PreparedAdaptiveVectorBackend> {
@@ -4048,6 +4582,31 @@ impl SearchIndex {
         strategy: SearchExecutionStrategy<'_>,
         access_control: Option<&SearchAccessControlContext>,
     ) -> Result<SearchResultSet> {
+        let empty = TypedSearchPredicateSet::empty();
+        Ok(self
+            .try_search_with_options_using_vector_backend_typed(
+                query_text,
+                query_embedding,
+                mode,
+                options,
+                &empty,
+                strategy,
+                access_control,
+            )?
+            .into_result())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn try_search_with_options_using_vector_backend_typed(
+        &self,
+        query_text: &str,
+        query_embedding: Option<&[f32]>,
+        mode: SearchMode,
+        options: SearchQueryOptions,
+        typed_predicates: &TypedSearchPredicateSet,
+        strategy: SearchExecutionStrategy<'_>,
+        access_control: Option<&SearchAccessControlContext>,
+    ) -> Result<TypedSearchResultSet> {
         if access_control.is_some() {
             self.runtime_capabilities
                 .require(RuntimeCapability::AccessControl)?;
@@ -4082,32 +4641,54 @@ impl SearchIndex {
         let limit = options.limit;
         let document_count = self.documents.len();
         let metadata_filters = match access_control {
-            Some(access_control) => access_control.effective_query_filters(&options)?,
-            None => options.metadata_filters.clone(),
+            Some(access_control) => {
+                std::borrow::Cow::Owned(access_control.effective_query_filters(&options)?)
+            }
+            None => std::borrow::Cow::Borrowed(&options.metadata_filters),
         };
         let policy_epoch = access_control
             .map(|access_control| access_control.policy_epoch)
             .or(options.policy_epoch);
-        let mut predicate_pushdown = search_metadata_predicate_pushdown(&metadata_filters);
+        let mut predicate_pushdown = search_metadata_predicate_pushdown(metadata_filters.as_ref());
+        let mut typed_report = TypedSearchPredicateReport::for_predicates(typed_predicates);
         let range_read = if matches!(payload_access, SearchPayloadAccess::PrunedRanges) {
-            self.read_pruned_search_segments(&predicate_pushdown.predicates)?
+            self.read_pruned_search_segments_typed(
+                &predicate_pushdown.predicates,
+                typed_predicates,
+            )?
         } else {
             None
         };
         let filtered = match &range_read {
-            Some(range_read) => filter_search_documents_with_persisted_segments(
+            Some(range_read) => filter_search_documents_with_persisted_segments_typed(
                 &range_read.documents,
                 &predicate_pushdown.predicates,
+                typed_predicates,
                 self.segment_descriptor
                     .as_ref()
                     .expect("range reads require a persisted segment descriptor"),
+                &mut typed_report,
             ),
-            None => filter_search_documents_with_segment_pruning(
+            None => filter_search_documents_with_segment_pruning_typed(
                 &self.documents,
                 &predicate_pushdown.predicates,
+                typed_predicates,
                 self.segment_descriptor.as_deref(),
+                &mut typed_report,
             ),
         };
+        if !typed_predicates.is_empty() || typed_predicates.is_unsatisfiable() {
+            let typed_count = typed_predicates.predicates().len();
+            predicate_pushdown.report.input_predicate_count = predicate_pushdown
+                .report
+                .input_predicate_count
+                .saturating_add(typed_count);
+            predicate_pushdown.report.pushed_predicate_count = predicate_pushdown
+                .report
+                .pushed_predicate_count
+                .saturating_add(typed_count);
+            predicate_pushdown.report.unsatisfiable |= typed_predicates.is_unsatisfiable();
+        }
         predicate_pushdown.report.segment_count = filtered.segment_count;
         predicate_pushdown.report.pruned_segment_count = filtered.pruned_segment_count;
         predicate_pushdown.report.scanned_segment_count = filtered.scanned_segment_count;
@@ -4126,8 +4707,14 @@ impl SearchIndex {
             predicate_pushdown.report.physical_bytes_read = range_read.bytes_read;
         }
         predicate_pushdown.report.field_summaries = filtered.field_summaries;
-        let mut filtered_documents = filtered.documents;
-        filtered_documents.sort_unstable_by(|left, right| left.id.cmp(&right.id));
+        let mut filtered_storage = filtered.documents;
+        if let FilteredDocuments::Subset(docs) = &mut filtered_storage {
+            docs.sort_unstable_by(|left, right| left.id.cmp(&right.id));
+        }
+        let filtered_documents = match &filtered_storage {
+            FilteredDocuments::All => CandidateDocuments::All(&self.documents),
+            FilteredDocuments::Subset(docs) => CandidateDocuments::Filtered(docs.as_slice()),
+        };
         let filtered_document_count = filtered_documents.len();
         let mut prepared_adaptive_backend = None;
         self.vector_scoring
@@ -4190,7 +4777,7 @@ impl SearchIndex {
                                 .max(vector_execution_options.resident_candidate_window());
                             if self.resident_diskann.admits_default_search(
                                 self,
-                                &filtered_documents,
+                                filtered_documents,
                                 query_embedding.expect("valid query").len(),
                                 candidate_limit,
                                 vector_execution_options,
@@ -4219,7 +4806,7 @@ impl SearchIndex {
                 prepared_adaptive_backend = Some(
                     self.prepare_adaptive_vector_backend(
                         request,
-                        &filtered_documents,
+                        filtered_documents,
                         self.embedding_dimension
                             .unwrap_or_else(|| query_embedding.map_or(0, <[f32]>::len)),
                         vector_execution_options,
@@ -4314,6 +4901,7 @@ impl SearchIndex {
                 &mut query_terms,
                 delta,
                 self.lexical_config.max_term_bytes,
+                self.lexical_config.max_query_terms,
                 self.lexical_config.query_term_policy,
                 None,
             )?;
@@ -4327,7 +4915,7 @@ impl SearchIndex {
         if text_available && mode != SearchMode::Vector && lexical_snapshot.is_none() {
             let selection = resident_bm25::select_query_terms(
                 &mut query_terms,
-                filtered_documents.iter().copied(),
+                filtered_documents.iter(),
                 &self.analyzer_lexicon,
                 &self.lexical_config,
             )?;
@@ -4338,29 +4926,45 @@ impl SearchIndex {
         }
         let mut text_corpus =
             if text_available && mode != SearchMode::Vector && lexical_snapshot.is_none() {
-                Some(resident_bm25::Scorer::from_documents(
+                Some(resident_bm25::Scorer::from_documents_with_control(
                     &query_terms,
-                    filtered_documents.iter().copied(),
+                    filtered_documents.iter(),
                     &self.analyzer_lexicon,
+                    analyzer_stream::Control {
+                        skip_term_bytes_above: self.lexical_config.skip_term_bytes_above(),
+                        ..analyzer_stream::Control::default()
+                    },
                 )?)
             } else {
                 None
             };
         let projection_freshness = self.projection_freshness();
         let (vector_index_covered_document_count, vector_index_candidate_document_count) =
-            vector_backend.index_coverage(&filtered_documents);
+            vector_backend.index_coverage(filtered_documents);
 
+        let materialize_limit = if mode == SearchMode::Vector
+            && !capture_candidate_ids
+            && options.rank_window.is_none()
+        {
+            options
+                .offset
+                .checked_add(limit)
+                .filter(|&page_end| page_end <= TOP_RANKED_BOUNDED_LIMIT)
+        } else {
+            None
+        };
         let mut vector_execution = if vector_available && mode != SearchMode::Text {
             Some(execute_search_vector_plan(SearchVectorExecutionRequest {
                 query_embedding: query_embedding
                     .expect("vector_available requires query embedding"),
                 metric: self.vector_metric(),
                 scoring: self.vector_scoring,
-                documents: &filtered_documents,
+                documents: filtered_documents,
                 backend: vector_backend,
                 filter_fields: vector_filter_fields,
                 limit: options.offset.saturating_add(limit),
                 rank_window: options.rank_window,
+                materialize_limit,
                 capture_candidate_ids,
                 vector_execution_options,
                 fallback_reason_codes: &mut vector_fallback_reason_codes,
@@ -4369,9 +4973,9 @@ impl SearchIndex {
         } else {
             None
         };
-        let vector_scores = vector_execution
-            .as_ref()
-            .map(|execution| execution.scores.clone())
+        let mut vector_raw_scores = vector_execution
+            .as_mut()
+            .map(|execution| std::mem::take(&mut execution.scores))
             .unwrap_or_default();
         let retained_text_score_limit = match mode {
             SearchMode::Text => Some(options.offset.saturating_add(limit)),
@@ -4385,11 +4989,7 @@ impl SearchIndex {
                     &query_terms,
                     delta,
                     retained_text_score_limit,
-                    |id| {
-                        Ok(filtered_documents
-                            .binary_search_by(|document| document.id.as_str().cmp(id))
-                            .is_ok())
-                    },
+                    |id| Ok(filtered_documents.get(id).is_some()),
                 )
             })
             .transpose()?;
@@ -4411,7 +5011,7 @@ impl SearchIndex {
             (BTreeMap::new(), 0, 0, 0, 0)
         };
         if let Some(corpus) = &mut text_corpus {
-            for document in &filtered_documents {
+            for document in filtered_documents.iter() {
                 let text_score = corpus.score(document, &self.analyzer_lexicon)?;
                 if text_score > 0.0 {
                     text_scores.insert(document.id.clone(), text_score);
@@ -4429,10 +5029,91 @@ impl SearchIndex {
         let mut fallback_reasons = vector_fallback_reasons.clone();
         fallback_reasons.extend(text_fallback_reasons.iter().cloned());
 
-        let vector_ranks = ranked_scores(&vector_scores);
-        let text_ranks = ranked_scores(&text_scores);
-        let vector_window_ranks = window_ranks(&vector_ranks, options.rank_window);
-        let text_window_ranks = window_ranks(&text_ranks, options.rank_window);
+        let vector_score_count = vector_execution
+            .as_ref()
+            .map_or(vector_raw_scores.len(), |execution| execution.score_count);
+        let bounded_vector_top = if mode == SearchMode::Vector && text_scores.is_empty() {
+            options.offset.checked_add(limit).and_then(|page_end| {
+                bounded_positive_vector_top_indices(&vector_raw_scores, page_end)
+            })
+        } else {
+            None
+        };
+        // Materialize a BTreeMap only on Hybrid or non-bounded paths.
+        let vector_scores: BTreeMap<String, f64> = if bounded_vector_top.is_some() {
+            BTreeMap::new()
+        } else {
+            std::mem::take(&mut vector_raw_scores)
+                .into_iter()
+                .map(|score| (score.id, score.score))
+                .collect()
+        };
+        let (
+            vector_ranks,
+            text_ranks,
+            vector_window_len,
+            text_window_len,
+            vector_top_hit_ids,
+            vector_top_candidates,
+            text_top_hit_ids,
+            text_top_candidates,
+        ) = if let Some(vector_top) = bounded_vector_top.as_deref() {
+            let vector_window_len = options
+                .rank_window
+                .map_or(vector_score_count, |window| window.min(vector_score_count));
+            let retriever_top_len = limit.min(vector_window_len).min(vector_top.len());
+            let top_hit_ids = vector_top[..retriever_top_len]
+                .iter()
+                .map(|&score_index| vector_raw_scores[score_index].id.clone())
+                .collect();
+            let top_candidates = vector_top[..retriever_top_len]
+                .iter()
+                .enumerate()
+                .map(|(index, &score_index)| {
+                    let score = &vector_raw_scores[score_index];
+                    SearchRetrieverCandidate {
+                        id: score.id.clone(),
+                        rank: index + 1,
+                        score: score.score,
+                    }
+                })
+                .collect();
+            (
+                BTreeMap::new(),
+                BTreeMap::new(),
+                vector_window_len,
+                0,
+                top_hit_ids,
+                top_candidates,
+                Vec::new(),
+                Vec::new(),
+            )
+        } else {
+            let vector_ranks = ranked_scores(&vector_scores);
+            let text_ranks = ranked_scores(&text_scores);
+            let vector_window_ranks = window_ranks(&vector_ranks, options.rank_window);
+            let text_window_ranks = window_ranks(&text_ranks, options.rank_window);
+            let vector_window_len = vector_window_ranks.len();
+            let text_window_len = text_window_ranks.len();
+            let vector_top_hit_ids = top_ranked_ids(vector_window_ranks.as_ref(), limit);
+            let vector_top_candidates =
+                top_ranked_candidates(vector_window_ranks.as_ref(), &vector_scores, limit);
+            let text_top_hit_ids = top_ranked_ids(text_window_ranks.as_ref(), limit);
+            let text_top_candidates =
+                top_ranked_candidates(text_window_ranks.as_ref(), &text_scores, limit);
+            drop(vector_window_ranks);
+            drop(text_window_ranks);
+            (
+                vector_ranks,
+                text_ranks,
+                vector_window_len,
+                text_window_len,
+                vector_top_hit_ids,
+                vector_top_candidates,
+                text_top_hit_ids,
+                text_top_candidates,
+            )
+        };
         let mut retrievers = vec![
             SearchRetrieverReport {
                 name: "vector".to_string(),
@@ -4552,9 +5233,9 @@ impl SearchIndex {
                 index_candidate_document_count: vector_index_candidate_document_count,
                 index_coverage_complete: vector_index_covered_document_count
                     == vector_index_candidate_document_count,
-                candidate_count: vector_scores.len(),
+                candidate_count: vector_score_count,
                 candidate_set: retriever_candidate_set_report(
-                    vector_window_ranks.len(),
+                    vector_window_len,
                     self.source_graph_commit_epoch,
                     options.policy_epoch,
                     vector_execution.as_ref().is_some_and(|execution| {
@@ -4568,8 +5249,8 @@ impl SearchIndex {
                     .as_mut()
                     .map(|execution| std::mem::take(&mut execution.candidate_ids))
                     .unwrap_or_default(),
-                top_hit_ids: top_ranked_ids(&vector_window_ranks, limit),
-                top_candidates: top_ranked_candidates(&vector_window_ranks, &vector_scores, limit),
+                top_hit_ids: vector_top_hit_ids,
+                top_candidates: vector_top_candidates,
             },
             SearchRetrieverReport {
                 name: "text".to_string(),
@@ -4637,7 +5318,7 @@ impl SearchIndex {
                 index_coverage_complete: true,
                 candidate_count: text_candidate_count,
                 candidate_set: retriever_candidate_set_report(
-                    text_window_ranks.len(),
+                    text_window_len,
                     self.source_graph_commit_epoch,
                     options.policy_epoch,
                     true,
@@ -4645,8 +5326,8 @@ impl SearchIndex {
                 fallback_reason_codes: text_fallback_reason_codes,
                 fallback_reasons: text_fallback_reasons,
                 candidate_top_ids: Vec::new(),
-                top_hit_ids: top_ranked_ids(&text_window_ranks, limit),
-                top_candidates: top_ranked_candidates(&text_window_ranks, &text_scores, limit),
+                top_hit_ids: text_top_hit_ids,
+                top_candidates: text_top_candidates,
             },
         ];
         for retriever in &mut retrievers {
@@ -4656,33 +5337,49 @@ impl SearchIndex {
                 }
             }
         }
-        let mut scored_candidates = vector_scores
-            .keys()
-            .chain(text_scores.keys())
-            .cloned()
-            .collect::<BTreeSet<_>>()
-            .into_iter()
-            .filter_map(|id| {
-                let vector_score = vector_scores.get(&id).copied().unwrap_or(0.0);
-                let text_score = text_scores.get(&id).copied().unwrap_or(0.0);
-                let vector_rank = match mode {
-                    SearchMode::Hybrid => vector_window_ranks.get(&id).copied(),
-                    SearchMode::Vector | SearchMode::Text => vector_ranks.get(&id).copied(),
+        struct BorrowedScoredCandidate<'a> {
+            id: &'a str,
+            score: f64,
+            vector_score: f64,
+            text_score: f64,
+            rrf_score: f64,
+            vector_rrf_score: f64,
+            text_rrf_score: f64,
+            vector_rank: Option<usize>,
+            text_rank: Option<usize>,
+        }
+        struct CandidateScoringContext<'a> {
+            mode: SearchMode,
+            fusion_weights: SearchFusionWeights,
+            vector_scores: &'a BTreeMap<String, f64>,
+            text_scores: &'a BTreeMap<String, f64>,
+            vector_ranks: &'a BTreeMap<&'a str, usize>,
+            text_ranks: &'a BTreeMap<&'a str, usize>,
+            vector_window_ranks: &'a BTreeMap<&'a str, usize>,
+            text_window_ranks: &'a BTreeMap<&'a str, usize>,
+        }
+        impl CandidateScoringContext<'_> {
+            fn score<'id>(&self, id: &'id str) -> Option<BorrowedScoredCandidate<'id>> {
+                let vector_score = self.vector_scores.get(id).copied().unwrap_or(0.0);
+                let text_score = self.text_scores.get(id).copied().unwrap_or(0.0);
+                let vector_rank = match self.mode {
+                    SearchMode::Hybrid => self.vector_window_ranks.get(id).copied(),
+                    SearchMode::Vector | SearchMode::Text => self.vector_ranks.get(id).copied(),
                 };
-                let text_rank = match mode {
-                    SearchMode::Hybrid => text_window_ranks.get(&id).copied(),
-                    SearchMode::Vector | SearchMode::Text => text_ranks.get(&id).copied(),
+                let text_rank = match self.mode {
+                    SearchMode::Hybrid => self.text_window_ranks.get(id).copied(),
+                    SearchMode::Vector | SearchMode::Text => self.text_ranks.get(id).copied(),
                 };
                 let vector_rrf_score = rrf_child_score(vector_rank);
                 let text_rrf_score = rrf_child_score(text_rank);
                 let rrf_score =
-                    weighted_rrf_score(vector_rrf_score, text_rrf_score, options.fusion_weights);
-                let score = match mode {
+                    weighted_rrf_score(vector_rrf_score, text_rrf_score, self.fusion_weights);
+                let score = match self.mode {
                     SearchMode::Hybrid => rrf_score,
                     SearchMode::Vector => vector_score,
                     SearchMode::Text => text_score,
                 };
-                (score > 0.0).then_some(SearchScoredCandidate {
+                (score > 0.0).then_some(BorrowedScoredCandidate {
                     id,
                     score,
                     vector_score,
@@ -4693,71 +5390,150 @@ impl SearchIndex {
                     vector_rank,
                     text_rank,
                 })
-            })
-            .collect::<Vec<_>>();
-        scored_candidates.sort_by(|left, right| {
-            right
-                .score
-                .partial_cmp(&left.score)
-                .unwrap_or(Ordering::Equal)
-                .then_with(|| left.id.cmp(&right.id))
-        });
-        let total_hits = if mode == SearchMode::Text && segmented_lexical_projection_used {
-            lexical_matching_document_count
-        } else {
-            scored_candidates.len()
-        };
-        let page_end = options.offset.saturating_add(limit);
-        let truncated = total_hits > page_end;
-        let mut hits = Vec::with_capacity(limit.min(scored_candidates.len()));
-        for candidate in scored_candidates
-            .into_iter()
-            .skip(options.offset)
-            .take(limit)
-        {
-            let document = filtered_documents
-                .binary_search_by(|document| document.id.cmp(&candidate.id))
-                .ok()
-                .and_then(|index| filtered_documents.get(index).copied())
-                .ok_or_else(|| {
+            }
+        }
+        let push_hit =
+            |hits: &mut Vec<SearchHit>, candidate: BorrowedScoredCandidate<'_>| -> Result<()> {
+                let document = filtered_documents.get(candidate.id).ok_or_else(|| {
                     HawDBError::Storage(format!(
                         "search candidate {} is missing from the filtered document set",
                         candidate.id
                     ))
                 })?;
-            let (matched_terms, matched_spans) = query_matches_bounded(
-                &query_terms,
-                document,
-                &self.analyzer_lexicon,
-                usize::MAX,
-                u64::MAX,
-                0,
-            )
-            .expect("unbounded matched-span collection cannot exhaust its admission limit");
-            hits.push(SearchHit {
-                id: candidate.id,
-                score: if mode == SearchMode::Vector {
-                    self.vector_scoring.exposed(candidate.score)
-                } else {
-                    candidate.score
-                },
-                vector_score: self.vector_scoring.exposed(candidate.vector_score),
-                text_score: candidate.text_score,
-                rrf_score: candidate.rrf_score,
-                vector_rrf_score: candidate.vector_rrf_score,
-                text_rrf_score: candidate.text_rrf_score,
-                vector_rank: candidate.vector_rank,
-                text_rank: candidate.text_rank,
-                kind: document.metadata.get("kind").cloned(),
-                external_id: document.metadata.get("external_id").cloned(),
-                source_id: document.metadata.get("source_id").cloned(),
-                matched_terms,
-                matched_spans,
-                fallback_reason_codes: fallback_reason_codes.clone(),
-                fallback_reasons: fallback_reasons.clone(),
-                projection_freshness: projection_freshness.clone(),
+                let (matched_terms, matched_spans) = query_matches_bounded_with_control(
+                    &query_terms,
+                    document,
+                    &self.analyzer_lexicon,
+                    usize::MAX,
+                    u64::MAX,
+                    0,
+                    analyzer_stream::Control {
+                        skip_term_bytes_above: self.lexical_config.skip_term_bytes_above(),
+                        ..analyzer_stream::Control::default()
+                    },
+                )
+                .expect("unbounded matched-span collection cannot exhaust its admission limit");
+                hits.push(SearchHit {
+                    id: candidate.id.to_owned(),
+                    score: if mode == SearchMode::Vector {
+                        self.vector_scoring.exposed(candidate.score)
+                    } else {
+                        candidate.score
+                    },
+                    vector_score: self.vector_scoring.exposed(candidate.vector_score),
+                    text_score: candidate.text_score,
+                    rrf_score: candidate.rrf_score,
+                    vector_rrf_score: candidate.vector_rrf_score,
+                    text_rrf_score: candidate.text_rrf_score,
+                    vector_rank: candidate.vector_rank,
+                    text_rank: candidate.text_rank,
+                    kind: document.metadata.get("kind").cloned(),
+                    external_id: document.metadata.get("external_id").cloned(),
+                    source_id: document.metadata.get("source_id").cloned(),
+                    matched_terms,
+                    matched_spans,
+                    fallback_reason_codes: fallback_reason_codes.clone(),
+                    fallback_reasons: fallback_reasons.clone(),
+                    projection_freshness: projection_freshness.clone(),
+                });
+                Ok(())
+            };
+        let page_end = options.offset.saturating_add(limit);
+        let (total_hits, truncated, hits) = if let Some(vector_top) = bounded_vector_top.as_deref()
+        {
+            let total_hits = vector_score_count;
+            let truncated = total_hits > page_end;
+            let mut hits = Vec::with_capacity(limit.min(vector_top.len()));
+            for (index, &score_index) in vector_top
+                .iter()
+                .enumerate()
+                .skip(options.offset)
+                .take(limit)
+            {
+                let score = &vector_raw_scores[score_index];
+                let vector_rank = Some(index + 1);
+                let vector_rrf_score = rrf_child_score(vector_rank);
+                let rrf_score = weighted_rrf_score(vector_rrf_score, 0.0, options.fusion_weights);
+                push_hit(
+                    &mut hits,
+                    BorrowedScoredCandidate {
+                        id: score.id.as_str(),
+                        score: score.score,
+                        vector_score: score.score,
+                        text_score: 0.0,
+                        rrf_score,
+                        vector_rrf_score,
+                        text_rrf_score: 0.0,
+                        vector_rank,
+                        text_rank: None,
+                    },
+                )?;
+            }
+            (total_hits, truncated, hits)
+        } else {
+            let vector_window_ranks = window_ranks(&vector_ranks, options.rank_window);
+            let text_window_ranks = window_ranks(&text_ranks, options.rank_window);
+            let scoring = CandidateScoringContext {
+                mode,
+                fusion_weights: options.fusion_weights,
+                vector_scores: &vector_scores,
+                text_scores: &text_scores,
+                vector_ranks: &vector_ranks,
+                text_ranks: &text_ranks,
+                vector_window_ranks: vector_window_ranks.as_ref(),
+                text_window_ranks: text_window_ranks.as_ref(),
+            };
+            let mut scored_candidates = if text_scores.is_empty() {
+                let mut candidates =
+                    Vec::with_capacity(vector_scores.len().min(filtered_documents.len()));
+                candidates.extend(
+                    vector_scores
+                        .keys()
+                        .filter_map(|id| scoring.score(id.as_str())),
+                );
+                candidates
+            } else if vector_scores.is_empty() {
+                let mut candidates =
+                    Vec::with_capacity(text_scores.len().min(filtered_documents.len()));
+                candidates.extend(
+                    text_scores
+                        .keys()
+                        .filter_map(|id| scoring.score(id.as_str())),
+                );
+                candidates
+            } else {
+                let ids: BTreeSet<&str> = vector_scores
+                    .keys()
+                    .chain(text_scores.keys())
+                    .map(String::as_str)
+                    .collect();
+                let mut candidates = Vec::with_capacity(ids.len().min(filtered_documents.len()));
+                candidates.extend(ids.into_iter().filter_map(|id| scoring.score(id)));
+                candidates
+            };
+            scored_candidates.sort_by(|left, right| {
+                right
+                    .score
+                    .partial_cmp(&left.score)
+                    .unwrap_or(Ordering::Equal)
+                    .then_with(|| left.id.cmp(right.id))
             });
-        }
+            let total_hits = if mode == SearchMode::Text && segmented_lexical_projection_used {
+                lexical_matching_document_count
+            } else {
+                scored_candidates.len()
+            };
+            let truncated = total_hits > page_end;
+            let mut hits = Vec::with_capacity(limit.min(scored_candidates.len()));
+            for candidate in scored_candidates
+                .into_iter()
+                .skip(options.offset)
+                .take(limit)
+            {
+                push_hit(&mut hits, candidate)?;
+            }
+            (total_hits, truncated, hits)
+        };
         let truncation_reasons = if truncated && options.offset > 0 {
             vec![format!(
                 "offset {} limit {limit} returned from {total_hits} matching hits",
@@ -4793,26 +5569,29 @@ impl SearchIndex {
             filtered_document_count,
             total_hits,
         );
-        Ok(SearchResultSet {
-            hits,
-            total_hits,
-            limit,
-            offset: options.offset,
-            truncated,
-            truncation_reason_codes,
-            truncation_reasons,
-            empty_reason_codes,
-            empty_reasons,
-            fallback_reason_codes,
-            fallback_reasons,
-            retrievers,
-            candidate_set,
-            rank_window: options.rank_window,
-            fusion_weights: options.fusion_weights,
-            document_count,
-            filtered_document_count,
-            projection_freshness,
-        })
+        Ok(TypedSearchResultSet::new(
+            SearchResultSet {
+                hits,
+                total_hits,
+                limit,
+                offset: options.offset,
+                truncated,
+                truncation_reason_codes,
+                truncation_reasons,
+                empty_reason_codes,
+                empty_reasons,
+                fallback_reason_codes,
+                fallback_reasons,
+                retrievers,
+                candidate_set,
+                rank_window: options.rank_window,
+                fusion_weights: options.fusion_weights,
+                document_count,
+                filtered_document_count,
+                projection_freshness,
+            },
+            typed_report,
+        ))
     }
 
     fn require_search_capabilities(&self, mode: SearchMode) -> Result<()> {
@@ -5121,11 +5900,17 @@ impl SearchIndex {
             {
                 Some(descriptor)
             }
-            Ok(None) => Some(SearchSegmentDescriptor::build(&self.documents)),
+            Ok(None) => Some(SearchSegmentDescriptor::build_with_typed_synopsis(
+                &self.documents,
+                self.typed_metadata_synopsis,
+            )),
             Err(error @ HawDBError::FileDescriptors(_)) => return Err(error),
             Ok(Some(_)) | Err(_) => {
                 quarantine_rebuildable_artifact(path, SEARCH_SEGMENT_DESCRIPTOR_FILE);
-                let descriptor = SearchSegmentDescriptor::build(&self.documents);
+                let descriptor = SearchSegmentDescriptor::build_with_typed_synopsis(
+                    &self.documents,
+                    self.typed_metadata_synopsis,
+                );
                 let _ = write_search_segment_descriptor(path, &descriptor);
                 Some(descriptor)
             }
@@ -5140,42 +5925,37 @@ impl SearchIndex {
 
     fn append_marker(&self, name: &str, reason: &str) -> Result<()> {
         let _marker_authority = self.require_marker_mutation()?;
-        {
-            let mut marker_lines = self
-                .marker_lines
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            let lines = marker_lines.entry(name.to_string()).or_default();
-            if !lines.iter().any(|line| line == reason) {
-                lines.push(reason.to_string());
+        if let Some(path) = self.marker_path(name) {
+            let existing = fs::read_to_string(&path).unwrap_or_default();
+            if !existing.lines().any(|line| line == reason) {
+                let next = if existing.trim().is_empty() {
+                    reason.to_string()
+                } else {
+                    format!("{}\n{reason}", existing.trim())
+                };
+                write_marker_file_durably(&path, &next)?;
             }
         }
-        let Some(path) = self.marker_path(name) else {
-            return Ok(());
-        };
-        let existing = fs::read_to_string(&path).unwrap_or_default();
-        if existing.lines().any(|line| line == reason) {
-            return Ok(());
+        let mut marker_lines = self
+            .marker_lines
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let lines = marker_lines.entry(name.to_string()).or_default();
+        if !lines.iter().any(|line| line == reason) {
+            lines.push(reason.to_string());
         }
-        let next = if existing.trim().is_empty() {
-            reason.to_string()
-        } else {
-            format!("{}\n{reason}", existing.trim())
-        };
-        fs::write(path, next)?;
         Ok(())
     }
 
     fn write_marker(&self, name: &str, reason: &str) -> Result<()> {
         let _marker_authority = self.require_marker_mutation()?;
+        if let Some(path) = self.marker_path(name) {
+            write_marker_file_durably(&path, reason)?;
+        }
         self.marker_lines
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .insert(name.to_string(), vec![reason.to_string()]);
-        let Some(path) = self.marker_path(name) else {
-            return Ok(());
-        };
-        fs::write(path, reason)?;
         Ok(())
     }
 
@@ -5259,6 +6039,7 @@ impl Default for SearchIndex {
             runtime_capabilities: crate::compiled_runtime_capabilities(),
             telemetry: None,
             externally_owned_kinds: BTreeSet::new(),
+            typed_metadata_synopsis: false,
         }
     }
 }
@@ -5723,7 +6504,7 @@ fn explain_search_segments_with_persisted_descriptor(
     }
 
     FilteredSearchDocuments {
-        documents: Vec::new(),
+        documents: FilteredDocuments::Subset(Vec::new()),
         segment_count: descriptor.segments.len(),
         pruned_segment_count,
         scanned_segment_count,
@@ -6215,10 +6996,10 @@ fn value_to_projection_string(value: &Value) -> String {
     }
 }
 
-fn ranked_scores(scores: &BTreeMap<String, f64>) -> BTreeMap<String, usize> {
+fn ranked_scores(scores: &BTreeMap<String, f64>) -> BTreeMap<&str, usize> {
     let mut ranked = scores
         .iter()
-        .map(|(id, score)| (id.clone(), *score))
+        .map(|(id, score)| (id.as_str(), *score))
         .collect::<Vec<_>>();
     ranked.sort_by(|(left_id, left_score), (right_id, right_score)| {
         right_score
@@ -6233,7 +7014,89 @@ fn ranked_scores(scores: &BTreeMap<String, f64>) -> BTreeMap<String, usize> {
         .collect()
 }
 
-fn search_empty_reason_codes(
+/// Returns indexes into `scores` ordered by descending score then ascending
+/// `id`, bounded to `cap`. Callers pass deduplicated scores from
+/// `execute_vector_plan`; falls back to `None` when `cap` exceeds the bound or
+/// any score is non-finite or non-positive.
+fn bounded_positive_vector_top_indices(
+    scores: &[hawdb_executor::VectorRawScore],
+    cap: usize,
+) -> Option<Vec<usize>> {
+    if cap > TOP_RANKED_BOUNDED_LIMIT {
+        return None;
+    }
+    let cmp = |left: &(&str, f64), right: &(&str, f64)| {
+        right.1.total_cmp(&left.1).then_with(|| left.0.cmp(right.0))
+    };
+    let capacity = cap.min(scores.len());
+    let mut top: Vec<usize> = Vec::with_capacity(capacity);
+    for (index, item) in scores.iter().enumerate() {
+        if !item.score.is_finite() || item.score <= 0.0 {
+            return None;
+        }
+        if capacity == 0 {
+            continue;
+        }
+        let entry = (item.id.as_str(), item.score);
+        if top.len() == capacity {
+            let last = &scores[top[capacity - 1]];
+            if cmp(&entry, &(last.id.as_str(), last.score)).is_ge() {
+                continue;
+            }
+            let pos = top.partition_point(|&i| {
+                let current = &scores[i];
+                cmp(&(current.id.as_str(), current.score), &entry).is_lt()
+            });
+            top.pop();
+            top.insert(pos, index);
+        } else {
+            let pos = top.partition_point(|&i| {
+                let current = &scores[i];
+                cmp(&(current.id.as_str(), current.score), &entry).is_lt()
+            });
+            top.insert(pos, index);
+        }
+    }
+    Some(top)
+}
+
+#[cfg(test)]
+fn bounded_positive_vector_top(
+    scores: &BTreeMap<String, f64>,
+    cap: usize,
+) -> Option<Vec<(&str, f64)>> {
+    if cap > TOP_RANKED_BOUNDED_LIMIT {
+        return None;
+    }
+    let cmp = |left: &(&str, f64), right: &(&str, f64)| {
+        right.1.total_cmp(&left.1).then_with(|| left.0.cmp(right.0))
+    };
+    let capacity = cap.min(scores.len());
+    let mut top = Vec::with_capacity(capacity);
+    for (id, &score) in scores {
+        if !score.is_finite() || score <= 0.0 {
+            return None;
+        }
+        if capacity == 0 {
+            continue;
+        }
+        let entry = (id.as_str(), score);
+        if top.len() == capacity {
+            if cmp(&entry, &top[capacity - 1]).is_ge() {
+                continue;
+            }
+            let pos = top.partition_point(|item| cmp(item, &entry).is_lt());
+            top.pop();
+            top.insert(pos, entry);
+        } else {
+            let pos = top.partition_point(|item| cmp(item, &entry).is_lt());
+            top.insert(pos, entry);
+        }
+    }
+    Some(top)
+}
+
+pub(crate) fn search_empty_reason_codes(
     returned_empty: bool,
     document_count: usize,
     filtered_document_count: usize,
@@ -6255,12 +7118,12 @@ fn search_empty_reason_codes(
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct SearchPageWindow {
-    offset: usize,
-    limit: usize,
+pub(crate) struct SearchPageWindow {
+    pub(crate) offset: usize,
+    pub(crate) limit: usize,
 }
 
-fn search_empty_reasons(
+pub(crate) fn search_empty_reasons(
     returned_empty: bool,
     document_count: usize,
     filtered_document_count: usize,
@@ -6293,33 +7156,61 @@ fn search_empty_reasons(
     truncation_reasons.to_vec()
 }
 
-fn window_ranks(
-    ranks: &BTreeMap<String, usize>,
+fn window_ranks<'a>(
+    ranks: &'a BTreeMap<&'a str, usize>,
     rank_window: Option<usize>,
-) -> BTreeMap<String, usize> {
+) -> std::borrow::Cow<'a, BTreeMap<&'a str, usize>> {
     let Some(rank_window) = rank_window else {
-        return ranks.clone();
+        return std::borrow::Cow::Borrowed(ranks);
     };
-    ranks
-        .iter()
-        .filter_map(|(id, rank)| (*rank <= rank_window).then_some((id.clone(), *rank)))
-        .collect()
+    std::borrow::Cow::Owned(
+        ranks
+            .iter()
+            .filter_map(|(&id, &rank)| (rank <= rank_window).then_some((id, rank)))
+            .collect(),
+    )
 }
 
+const TOP_RANKED_BOUNDED_LIMIT: usize = 64;
+
 fn top_ranked_ids<K: AsRef<str> + Ord>(ranks: &BTreeMap<K, usize>, limit: usize) -> Vec<String> {
-    let mut ranked = ranks
-        .iter()
-        .map(|(id, rank)| (id.as_ref().to_owned(), *rank))
-        .collect::<Vec<_>>();
-    ranked.sort_by(|(left_id, left_rank), (right_id, right_rank)| {
-        left_rank
-            .cmp(right_rank)
-            .then_with(|| left_id.cmp(right_id))
-    });
+    if limit == 0 || ranks.is_empty() {
+        return Vec::new();
+    }
+    let cmp = |left: &(&str, usize), right: &(&str, usize)| {
+        left.1.cmp(&right.1).then_with(|| left.0.cmp(right.0))
+    };
+    let cap = limit.min(ranks.len());
+    let ranked = if cap <= TOP_RANKED_BOUNDED_LIMIT {
+        let mut top = Vec::with_capacity(cap);
+        for (id, &rank) in ranks {
+            let entry = (id.as_ref(), rank);
+            if top.len() == cap {
+                if cmp(&entry, &top[cap - 1]).is_ge() {
+                    continue;
+                }
+                let pos = top.partition_point(|item| cmp(item, &entry).is_lt());
+                top.pop();
+                top.insert(pos, entry);
+            } else {
+                let pos = top.partition_point(|item| cmp(item, &entry).is_lt());
+                top.insert(pos, entry);
+            }
+        }
+        top
+    } else {
+        let mut ranked = Vec::with_capacity(ranks.len());
+        ranked.extend(ranks.iter().map(|(id, &rank)| (id.as_ref(), rank)));
+        if limit < ranked.len() {
+            ranked.select_nth_unstable_by(limit, cmp);
+            ranked.truncate(limit);
+        }
+        ranked.sort_by(cmp);
+        ranked
+    };
     ranked
         .into_iter()
-        .take(limit)
-        .map(|(id, _rank)| id)
+        .map(|(id, _rank)| id.to_owned())
         .collect()
 }
 
@@ -6328,25 +7219,67 @@ fn top_ranked_candidates<K: AsRef<str> + Ord>(
     scores: &BTreeMap<String, f64>,
     limit: usize,
 ) -> Vec<SearchRetrieverCandidate> {
-    let mut ranked = ranks
-        .iter()
-        .filter_map(|(id, rank)| {
-            scores
-                .get(id.as_ref())
-                .map(|score| SearchRetrieverCandidate {
-                    id: id.as_ref().to_owned(),
-                    rank: *rank,
-                    score: *score,
-                })
-        })
-        .collect::<Vec<_>>();
-    ranked.sort_by(|left, right| {
-        left.rank
-            .cmp(&right.rank)
-            .then_with(|| left.id.cmp(&right.id))
-    });
-    ranked.truncate(limit);
+    if limit == 0 || ranks.is_empty() || scores.is_empty() {
+        return Vec::new();
+    }
+    let cmp = |left: &(&str, usize, f64), right: &(&str, usize, f64)| {
+        left.1.cmp(&right.1).then_with(|| left.0.cmp(right.0))
+    };
+    let upper = ranks.len().min(scores.len());
+    let cap = limit.min(upper);
+    if cap <= TOP_RANKED_BOUNDED_LIMIT {
+        // Keep bounded top-k on the stack because `(&str, usize, f64)` (32 B)
+        // cannot be reused in place as `SearchRetrieverCandidate` (40 B).
+        let mut top = [("", 0usize, 0.0f64); TOP_RANKED_BOUNDED_LIMIT];
+        let mut len = 0usize;
+        for (id, &rank) in ranks {
+            let id = id.as_ref();
+            let Some(&score) = scores.get(id) else {
+                continue;
+            };
+            let entry = (id, rank, score);
+            if len == cap {
+                if cmp(&entry, &top[cap - 1]).is_ge() {
+                    continue;
+                }
+                let pos = top[..cap].partition_point(|item| cmp(item, &entry).is_lt());
+                top.copy_within(pos..cap - 1, pos + 1);
+                top[pos] = entry;
+            } else {
+                let pos = top[..len].partition_point(|item| cmp(item, &entry).is_lt());
+                top.copy_within(pos..len, pos + 1);
+                top[pos] = entry;
+                len += 1;
+            }
+        }
+        return top[..len]
+            .iter()
+            .map(|&(id, rank, score)| SearchRetrieverCandidate {
+                id: id.to_owned(),
+                rank,
+                score,
+            })
+            .collect();
+    }
+    let mut ranked = Vec::with_capacity(upper);
+    ranked.extend(ranks.iter().filter_map(|(id, &rank)| {
+        scores
+            .get(id.as_ref())
+            .map(|&score| (id.as_ref(), rank, score))
+    }));
+    if limit < ranked.len() {
+        ranked.select_nth_unstable_by(limit, cmp);
+        ranked.truncate(limit);
+    }
+    ranked.sort_by(cmp);
     ranked
+        .into_iter()
+        .map(|(id, rank, score)| SearchRetrieverCandidate {
+            id: id.to_owned(),
+            rank,
+            score,
+        })
+        .collect()
 }
 
 fn retriever_candidate_set_report(
@@ -6433,7 +7366,7 @@ fn metadata_predicate_pushdown(
     SearchMetadataPredicatePushdown { predicates, report }
 }
 
-fn search_document_matches_predicates(
+pub(crate) fn search_document_matches_predicates(
     document: &SearchDocument,
     predicates: &SearchPredicateSet,
 ) -> bool {
@@ -6469,7 +7402,7 @@ fn search_metadata_matches_predicates(
 }
 
 struct FilteredSearchDocuments<'a> {
-    documents: Vec<&'a SearchDocument>,
+    documents: FilteredDocuments<'a>,
     segment_count: usize,
     pruned_segment_count: usize,
     scanned_segment_count: usize,
@@ -6492,13 +7425,256 @@ struct SearchTimestampRange {
     max_epoch_millis: i64,
 }
 
+#[cfg(test)]
 #[derive(Debug, Clone, PartialEq)]
-struct SearchFilterSegmentSummary {
+struct SearchFilterSegmentSummary<'a> {
     document_count: usize,
-    present_counts: BTreeMap<String, usize>,
-    values: BTreeMap<String, BTreeSet<String>>,
-    numeric_ranges: BTreeMap<String, SearchNumericRange>,
-    timestamp_ranges: BTreeMap<String, SearchTimestampRange>,
+    present_counts: BTreeMap<&'a str, usize>,
+    values: BTreeMap<&'a str, BTreeSet<Cow<'a, str>>>,
+    numeric_ranges: BTreeMap<&'a str, SearchNumericRange>,
+    timestamp_ranges: BTreeMap<&'a str, SearchTimestampRange>,
+}
+
+const IN_MEMORY_SUMMARY_LINEAR_DEDUP_LIMIT: usize = 32;
+
+/// Query-scoped, reusable scratch buffer for in-memory segment pruning summaries.
+///
+/// Mirrors [`SearchFilterSegmentSummary`] semantics while reusing per-field
+/// value vectors across segments instead of allocating per-segment maps/sets.
+struct InMemorySegmentSummaryScratch<'f, 'd> {
+    document_count: usize,
+    fields: Vec<FieldSummaryScratch<'f, 'd>>,
+}
+
+struct FieldSummaryScratch<'f, 'd> {
+    field: &'f str,
+    list_field: bool,
+    present_count: usize,
+    values: Vec<Cow<'d, str>>,
+    values_may_have_duplicates: bool,
+    numeric_range: Option<SearchNumericRange>,
+    timestamp_range: Option<SearchTimestampRange>,
+}
+
+impl<'f, 'd> FieldSummaryScratch<'f, 'd> {
+    fn new(field: &'f str) -> Self {
+        Self {
+            field,
+            list_field: field == "labels" || field.starts_with("metadata."),
+            present_count: 0,
+            values: Vec::new(),
+            values_may_have_duplicates: false,
+            numeric_range: None,
+            timestamp_range: None,
+        }
+    }
+
+    fn reset(&mut self) {
+        self.present_count = 0;
+        self.values.clear();
+        self.values_may_have_duplicates = false;
+        self.numeric_range = None;
+        self.timestamp_range = None;
+    }
+
+    fn observe_ranges(&mut self, raw: &str) {
+        if let Some(number) = metadata_numeric_value(raw) {
+            self.numeric_range = Some(match self.numeric_range {
+                Some(range) => range.with_value(number),
+                None => SearchNumericRange::point(number),
+            });
+        }
+        if let Some(timestamp) = metadata_timestamp_value(raw) {
+            self.timestamp_range = Some(match self.timestamp_range {
+                Some(range) => range.with_value(timestamp),
+                None => SearchTimestampRange::point(timestamp),
+            });
+        }
+    }
+
+    fn observe_borrowed_value(&mut self, normalized: Cow<'d, str>, raw: &str) {
+        if self.values.len() < IN_MEMORY_SUMMARY_LINEAR_DEDUP_LIMIT {
+            if !self
+                .values
+                .iter()
+                .any(|existing| existing.as_ref() == normalized.as_ref())
+            {
+                self.values.push(normalized);
+            }
+        } else {
+            self.values.push(normalized);
+            self.values_may_have_duplicates = true;
+        }
+        self.observe_ranges(raw);
+    }
+
+    fn observe_owned_value(&mut self, normalized: Cow<'_, str>, raw: &str) {
+        if self.values.len() < IN_MEMORY_SUMMARY_LINEAR_DEDUP_LIMIT {
+            if !self
+                .values
+                .iter()
+                .any(|existing| existing.as_ref() == normalized.as_ref())
+            {
+                self.values.push(Cow::Owned(normalized.into_owned()));
+            }
+        } else {
+            self.values.push(Cow::Owned(normalized.into_owned()));
+            self.values_may_have_duplicates = true;
+        }
+        self.observe_ranges(raw);
+    }
+
+    fn finish(&mut self) {
+        if self.values_may_have_duplicates {
+            self.values.sort_unstable();
+            self.values.dedup();
+            self.values_may_have_duplicates = false;
+        }
+    }
+}
+
+impl<'f, 'd> InMemorySegmentSummaryScratch<'f, 'd> {
+    fn new(fields: &'f BTreeSet<String>) -> Self {
+        Self {
+            document_count: 0,
+            fields: fields
+                .iter()
+                .map(|field| FieldSummaryScratch::new(field.as_str()))
+                .collect(),
+        }
+    }
+
+    fn populate(&mut self, documents: &[&'d SearchDocument]) {
+        self.document_count = documents.len();
+        for entry in &mut self.fields {
+            entry.reset();
+            let field_name = entry.field;
+            if entry.list_field {
+                for document in documents {
+                    let mut has_value = false;
+                    visit_document_field_values(document, field_name, |value| {
+                        has_value = true;
+                        let normalized = search_segment_summary_value_cow(field_name, value);
+                        entry.observe_owned_value(normalized, value);
+                    });
+                    if has_value {
+                        entry.present_count += 1;
+                    }
+                }
+            } else {
+                use crate::document_encoding::HeaderSource;
+                for &document in documents {
+                    if let Some(value) = document.header().field(field_name) {
+                        entry.present_count += 1;
+                        let normalized = search_segment_summary_value_cow(field_name, value);
+                        entry.observe_borrowed_value(normalized, value);
+                    }
+                }
+            }
+            entry.finish();
+        }
+    }
+
+    fn field(&self, name: &str) -> Option<&FieldSummaryScratch<'f, 'd>> {
+        self.fields
+            .binary_search_by_key(&name, |entry| entry.field)
+            .ok()
+            .map(|idx| &self.fields[idx])
+    }
+
+    fn may_match_predicates(&self, predicates: &SearchPredicateSet) -> bool {
+        if predicates.is_unsatisfiable() {
+            return false;
+        }
+        predicates
+            .predicates()
+            .iter()
+            .all(|predicate| self.may_match_predicate(predicate))
+    }
+
+    fn may_match_predicate(&self, predicate: &SearchPredicate) -> bool {
+        match predicate.op() {
+            SearchPredicateOp::Eq(expected) => self
+                .values_may_match_any(predicate.field().name(), std::iter::once(expected.as_str())),
+            SearchPredicateOp::In(expected_values) => self.values_may_match_any(
+                predicate.field().name(),
+                expected_values.iter().map(|value| value.as_str()),
+            ),
+            SearchPredicateOp::NotIn(excluded_values) => {
+                self.values_may_match_not_in(predicate.field().name(), excluded_values)
+            }
+            SearchPredicateOp::Gt(expected)
+            | SearchPredicateOp::Gte(expected)
+            | SearchPredicateOp::Lt(expected)
+            | SearchPredicateOp::Lte(expected) => self.numeric_range_may_match(
+                predicate.field().name(),
+                predicate.op(),
+                expected.as_str(),
+            ),
+            SearchPredicateOp::Exists => self.field_may_exist(predicate.field().name()),
+            SearchPredicateOp::IsMissing => self.field_may_be_missing(predicate.field().name()),
+        }
+    }
+
+    fn field_may_exist(&self, field: &str) -> bool {
+        self.field(field)
+            .map(|entry| entry.present_count)
+            .unwrap_or_default()
+            > 0
+    }
+
+    fn field_may_be_missing(&self, field: &str) -> bool {
+        self.field(field)
+            .map(|entry| entry.present_count)
+            .unwrap_or_default()
+            < self.document_count
+    }
+
+    fn values_may_match_any<'e>(
+        &self,
+        field: &str,
+        expected_values: impl Iterator<Item = &'e str>,
+    ) -> bool {
+        let Some(entry) = self.field(field).filter(|entry| entry.present_count > 0) else {
+            return false;
+        };
+        expected_values.into_iter().any(|expected| {
+            entry
+                .values
+                .iter()
+                .any(|actual| metadata_value_matches(field, actual, expected))
+        })
+    }
+
+    fn values_may_match_not_in(
+        &self,
+        field: &str,
+        excluded_values: &BTreeSet<hawdb_optimizer_predicate::SearchScalarValue>,
+    ) -> bool {
+        let entry = self.field(field);
+        let present_count = entry.map(|entry| entry.present_count).unwrap_or_default();
+        if present_count < self.document_count {
+            return true;
+        }
+        let Some(entry) = entry.filter(|entry| entry.present_count > 0) else {
+            return true;
+        };
+        entry.values.iter().any(|actual| {
+            excluded_values
+                .iter()
+                .all(|excluded| !metadata_value_matches(field, actual, excluded.as_str()))
+        })
+    }
+
+    fn numeric_range_may_match(&self, field: &str, op: &SearchPredicateOp, expected: &str) -> bool {
+        let entry = self.field(field).filter(|entry| entry.present_count > 0);
+        metadata_range_may_match(
+            entry.and_then(|entry| entry.numeric_range),
+            entry.and_then(|entry| entry.timestamp_range),
+            op,
+            expected,
+        )
+    }
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -6506,6 +7682,13 @@ struct SearchSegmentDescriptor {
     target_documents: usize,
     document_count: usize,
     segments: Vec<SearchSegmentDescriptorEntry>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum DescriptorHeaderVersion {
+    Legacy,
+    V4,
+    V5,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -6516,6 +7699,8 @@ struct SearchSegmentDescriptorEntry {
     document_count: usize,
     payload_range: Option<SearchSegmentPayloadRange>,
     metadata: BTreeMap<String, SearchSegmentFieldSummary>,
+    has_typed_synopsis: bool,
+    typed_synopsis: BTreeMap<String, typed_predicates::TypedFieldSynopsis>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -6556,14 +7741,20 @@ const SEARCH_SEGMENT_VALUE_SUMMARY_MAX_VALUE_BYTES: usize = 256;
 /// bytes per document per field, independent of document size.
 const SEARCH_SEGMENT_VALUE_SUMMARY_MAX_FIELD_BYTES: usize = 8 * 1024;
 
-fn filter_search_documents_with_segment_pruning<'a>(
+fn filter_search_documents_with_segment_pruning_typed<'a>(
     documents: &'a impl DocumentView,
     predicates: &SearchPredicateSet,
+    typed_predicates: &TypedSearchPredicateSet,
     descriptor: Option<&'a SearchSegmentDescriptor>,
+    typed_report: &mut TypedSearchPredicateReport,
 ) -> FilteredSearchDocuments<'a> {
-    if predicates.is_empty() {
+    if !predicates.is_unsatisfiable()
+        && !typed_predicates.is_unsatisfiable()
+        && predicates.is_empty()
+        && typed_predicates.is_empty()
+    {
         return FilteredSearchDocuments {
-            documents: documents.values().collect(),
+            documents: FilteredDocuments::All,
             segment_count: 0,
             pruned_segment_count: 0,
             scanned_segment_count: 0,
@@ -6578,40 +7769,64 @@ fn filter_search_documents_with_segment_pruning<'a>(
     if let Some(descriptor) =
         descriptor.filter(|descriptor| descriptor.matches_documents(documents))
     {
-        return filter_search_documents_with_persisted_segments(documents, predicates, descriptor);
+        return filter_search_documents_with_persisted_segments_typed(
+            documents,
+            predicates,
+            typed_predicates,
+            descriptor,
+            typed_report,
+        );
     }
 
     let predicate_fields = search_predicate_fields(predicates);
+    let typed_fields = typed_predicates.referenced_fields();
+    let total_documents = documents.len();
     let mut filtered_documents = Vec::new();
+    let mut speculative_reserved = false;
     let mut segment_documents = Vec::with_capacity(SEARCH_FILTER_SEGMENT_TARGET_DOCUMENTS);
+    let mut summary_scratch = InMemorySegmentSummaryScratch::new(&predicate_fields);
     let mut pruning = SearchSegmentPruningState::new(predicates);
 
     for document in documents.values() {
         segment_documents.push(document);
         if segment_documents.len() == SEARCH_FILTER_SEGMENT_TARGET_DOCUMENTS {
-            filter_search_document_segment(
+            let before_len = filtered_documents.len();
+            filter_search_document_segment_typed(
                 &mut filtered_documents,
                 &mut pruning,
+                &mut summary_scratch,
                 &segment_documents,
-                &predicate_fields,
+                &typed_fields,
                 predicates,
+                typed_predicates,
+                typed_report,
             );
             segment_documents.clear();
+            reserve_filtered_documents_once(
+                &mut filtered_documents,
+                &mut speculative_reserved,
+                before_len,
+                pruning.segment_pruning_candidate_document_count,
+                total_documents,
+            );
         }
     }
 
     if !segment_documents.is_empty() {
-        filter_search_document_segment(
+        filter_search_document_segment_typed(
             &mut filtered_documents,
             &mut pruning,
+            &mut summary_scratch,
             &segment_documents,
-            &predicate_fields,
+            &typed_fields,
             predicates,
+            typed_predicates,
+            typed_report,
         );
     }
 
     FilteredSearchDocuments {
-        documents: filtered_documents,
+        documents: FilteredDocuments::Subset(filtered_documents),
         segment_count: pruning.segment_count,
         pruned_segment_count: pruning.pruned_segment_count,
         scanned_segment_count: pruning.scanned_segment_count,
@@ -6623,10 +7838,12 @@ fn filter_search_documents_with_segment_pruning<'a>(
     }
 }
 
-fn filter_search_documents_with_persisted_segments<'a>(
+fn filter_search_documents_with_persisted_segments_typed<'a>(
     documents: &'a impl DocumentView,
     predicates: &SearchPredicateSet,
+    typed_predicates: &TypedSearchPredicateSet,
     descriptor: &'a SearchSegmentDescriptor,
+    typed_report: &mut TypedSearchPredicateReport,
 ) -> FilteredSearchDocuments<'a> {
     let mut filtered_documents = Vec::new();
     let mut pruned_segment_count = 0;
@@ -6637,9 +7854,26 @@ fn filter_search_documents_with_persisted_segments<'a>(
 
     for segment in &descriptor.segments {
         field_pruning.observe_persisted_segment(segment, predicates);
-        if !segment.may_match_predicates(predicates) {
+        let legacy_match = segment.may_match_predicates(predicates);
+        if legacy_match
+            && segment.has_typed_synopsis
+            && !typed_predicates.is_empty()
+            && !typed_predicates.is_unsatisfiable()
+        {
+            typed_report.typed_synopsis_used = true;
+        }
+        let typed_match = if legacy_match {
+            segment.may_match_typed_predicates(typed_predicates)
+        } else {
+            true
+        };
+        if !legacy_match || !typed_match {
             pruned_segment_count += 1;
             pruned_document_count += segment.document_count;
+            if legacy_match && !typed_match && !typed_predicates.is_unsatisfiable() {
+                typed_report.typed_pruned_segment_count =
+                    typed_report.typed_pruned_segment_count.saturating_add(1);
+            }
             continue;
         }
         scanned_segment_count += 1;
@@ -6648,12 +7882,20 @@ fn filter_search_documents_with_persisted_segments<'a>(
             documents
                 .range_documents(&segment.first_document_id, &segment.last_document_id)
                 .map(|(_, document)| document)
-                .filter(|document| search_document_matches_predicates(document, predicates)),
+                .filter(|document| {
+                    search_document_matches_predicates(document, predicates)
+                        && typed_predicates::evaluate_typed_predicates(
+                            &document.id,
+                            &document.metadata,
+                            typed_predicates,
+                            &mut typed_report.malformed_typed_metadata_count,
+                        )
+                }),
         );
     }
 
     FilteredSearchDocuments {
-        documents: filtered_documents,
+        documents: FilteredDocuments::Subset(filtered_documents),
         segment_count: descriptor.segments.len(),
         pruned_segment_count,
         scanned_segment_count,
@@ -6665,32 +7907,63 @@ fn filter_search_documents_with_persisted_segments<'a>(
     }
 }
 
-fn filter_search_document_segment<'a>(
+#[allow(clippy::too_many_arguments)]
+fn filter_search_document_segment_typed<'a>(
     output: &mut Vec<&'a SearchDocument>,
     pruning: &mut SearchSegmentPruningState,
+    summary: &mut InMemorySegmentSummaryScratch<'_, 'a>,
     segment_documents: &[&'a SearchDocument],
-    predicate_fields: &BTreeSet<String>,
+    typed_fields: &BTreeSet<&str>,
     predicates: &SearchPredicateSet,
+    typed_predicates: &TypedSearchPredicateSet,
+    typed_report: &mut TypedSearchPredicateReport,
 ) {
     pruning.segment_count += 1;
-    let summary = SearchFilterSegmentSummary::from_documents(segment_documents, predicate_fields);
+    summary.populate(segment_documents);
     pruning.segment_pruning_candidate_document_count += summary.document_count;
     pruning
         .field_pruning
-        .observe_in_memory_segment(&summary, predicates);
-    if !summary.may_match_predicates(predicates) {
+        .observe_in_memory_segment(summary, predicates);
+    let legacy_match = summary.may_match_predicates(predicates);
+    let typed_match = if legacy_match && typed_predicates.is_unsatisfiable() {
+        false
+    } else if legacy_match && !typed_predicates.is_empty() {
+        let (doc_count, synopses) = typed_predicates::build_in_memory_typed_synopses(
+            segment_documents
+                .iter()
+                .map(|document| (document.id.as_str(), &document.metadata)),
+            typed_fields,
+        );
+        typed_report.typed_synopsis_used = true;
+        typed_predicates::segment_may_match_typed_predicates(
+            doc_count,
+            &synopses,
+            true,
+            typed_predicates,
+        )
+    } else {
+        true
+    };
+    if !legacy_match || !typed_match {
         pruning.pruned_segment_count += 1;
         pruning.segment_pruned_document_count += summary.document_count;
+        if legacy_match && !typed_match && !typed_predicates.is_unsatisfiable() {
+            typed_report.typed_pruned_segment_count =
+                typed_report.typed_pruned_segment_count.saturating_add(1);
+        }
         return;
     }
     pruning.scanned_segment_count += 1;
     pruning.segment_scanned_document_count += summary.document_count;
-    output.extend(
-        segment_documents
-            .iter()
-            .copied()
-            .filter(|document| search_document_matches_predicates(document, predicates)),
-    );
+    output.extend(segment_documents.iter().copied().filter(|document| {
+        search_document_matches_predicates(document, predicates)
+            && typed_predicates::evaluate_typed_predicates(
+                &document.id,
+                &document.metadata,
+                typed_predicates,
+                &mut typed_report.malformed_typed_metadata_count,
+            )
+    }));
 }
 
 fn search_predicate_fields(predicates: &SearchPredicateSet) -> BTreeSet<String> {
@@ -6699,6 +7972,43 @@ fn search_predicate_fields(predicates: &SearchPredicateSet) -> BTreeSet<String> 
         .iter()
         .map(|predicate| predicate.field().name().to_string())
         .collect()
+}
+
+const FILTER_RESERVE_MIN_MATCHED: usize = 64;
+const FILTER_RESERVE_MIN_SCANNED: usize = 512;
+const FILTER_RESERVE_MAX_MULTIPLIER: usize = 8;
+
+fn reserve_filtered_documents_once<T>(
+    output: &mut Vec<T>,
+    speculative_reserved: &mut bool,
+    before_len: usize,
+    scanned_documents: usize,
+    total_documents: usize,
+) {
+    let matched = output.len();
+    let last_matched = matched - before_len;
+    if *speculative_reserved
+        || last_matched == 0
+        || matched < FILTER_RESERVE_MIN_MATCHED
+        || scanned_documents < FILTER_RESERVE_MIN_SCANNED
+    {
+        return;
+    }
+    *speculative_reserved = true;
+    let remaining = total_documents.saturating_sub(scanned_documents);
+    if remaining == 0 {
+        return;
+    }
+    let estimated = remaining.saturating_mul(matched) / scanned_documents;
+    let headroom = estimated / 16;
+    let bounded = estimated
+        .saturating_add(headroom)
+        .min(remaining)
+        .min(matched.saturating_mul(FILTER_RESERVE_MAX_MULTIPLIER));
+    let spare = output.capacity().saturating_sub(matched);
+    if bounded > spare {
+        output.reserve(bounded);
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -6726,15 +8036,84 @@ impl SearchSegmentPruningState {
     }
 }
 
+// Sorted in exact ASCII lexicographical order so `into_vec` matches `BTreeSet<String>` output.
+const PRUNING_OP_KINDS: [(&str, u16); 9] = [
+    ("eq", 1 << 0),
+    ("exists", 1 << 1),
+    ("gt", 1 << 2),
+    ("gte", 1 << 3),
+    ("in", 1 << 4),
+    ("lt", 1 << 5),
+    ("lte", 1 << 6),
+    ("missing", 1 << 7),
+    ("not_in", 1 << 8),
+];
+
+#[derive(Debug, Clone, Copy, Default)]
+struct PruningOpKinds(u16);
+
+impl PruningOpKinds {
+    fn insert(&mut self, op: &SearchPredicateOp) {
+        let bit = match op {
+            SearchPredicateOp::Eq(_) => 1 << 0,
+            SearchPredicateOp::Exists => 1 << 1,
+            SearchPredicateOp::Gt(_) => 1 << 2,
+            SearchPredicateOp::Gte(_) => 1 << 3,
+            SearchPredicateOp::In(_) => 1 << 4,
+            SearchPredicateOp::Lt(_) => 1 << 5,
+            SearchPredicateOp::Lte(_) => 1 << 6,
+            SearchPredicateOp::IsMissing => 1 << 7,
+            SearchPredicateOp::NotIn(_) => 1 << 8,
+        };
+        self.0 |= bit;
+    }
+
+    fn into_vec(self) -> Vec<String> {
+        let mut out = Vec::with_capacity(self.0.count_ones() as usize);
+        for (kind, bit) in PRUNING_OP_KINDS {
+            if self.0 & bit != 0 {
+                out.push(kind.to_string());
+            }
+        }
+        out
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default)]
+enum PruningValueKind {
+    #[default]
+    Empty,
+    Single(&'static str),
+    Mixed,
+}
+
+impl PruningValueKind {
+    fn insert(&mut self, kind: &'static str) {
+        match *self {
+            Self::Empty => *self = Self::Single(kind),
+            Self::Single(existing) if existing == kind => {}
+            Self::Single(_) | Self::Mixed => *self = Self::Mixed,
+        }
+    }
+
+    fn into_string(self) -> String {
+        match self {
+            Self::Empty => "unknown".to_string(),
+            Self::Single(kind) => kind.to_string(),
+            Self::Mixed => "mixed".to_string(),
+        }
+    }
+}
+
 #[derive(Debug, Clone, Default)]
 struct SearchFieldPruningAccumulator {
-    fields: BTreeMap<String, SearchFieldPruningStats>,
+    fields: Vec<(String, SearchFieldPruningStats)>,
 }
 
 #[derive(Debug, Clone, Default)]
 struct SearchFieldPruningStats {
-    value_kinds: BTreeSet<String>,
-    operation_kinds: BTreeSet<String>,
+    value_kinds: PruningValueKind,
+    operation_kinds: PruningOpKinds,
     segment_count: usize,
     pruned_segment_count: usize,
     scanned_segment_count: usize,
@@ -6745,17 +8124,26 @@ struct SearchFieldPruningStats {
 
 impl SearchFieldPruningAccumulator {
     fn new(predicates: &SearchPredicateSet) -> Self {
-        let mut fields = BTreeMap::<String, SearchFieldPruningStats>::new();
-        for predicate in predicates.predicates() {
-            let stats = fields
-                .entry(predicate.field().name().to_string())
-                .or_default();
-            stats
-                .operation_kinds
-                .insert(search_predicate_op_kind(predicate.op()).to_string());
+        let preds = predicates.predicates();
+        let mut fields =
+            Vec::<(String, SearchFieldPruningStats)>::with_capacity(preds.len().min(8));
+        for predicate in preds {
+            let name = predicate.field().name();
+            let stats = match fields.binary_search_by_key(&name, |(existing, _)| existing.as_str())
+            {
+                Ok(index) => &mut fields[index].1,
+                Err(index) => {
+                    fields.insert(
+                        index,
+                        (name.to_string(), SearchFieldPruningStats::default()),
+                    );
+                    &mut fields[index].1
+                }
+            };
+            stats.operation_kinds.insert(predicate.op());
             stats
                 .value_kinds
-                .insert(search_predicate_value_kind(predicate).to_string());
+                .insert(search_predicate_value_kind(predicate));
             match predicate.op() {
                 SearchPredicateOp::Eq(_)
                 | SearchPredicateOp::In(_)
@@ -6779,13 +8167,11 @@ impl SearchFieldPruningAccumulator {
 
     fn observe_in_memory_segment(
         &mut self,
-        summary: &SearchFilterSegmentSummary,
+        summary: &InMemorySegmentSummaryScratch<'_, '_>,
         predicates: &SearchPredicateSet,
     ) {
-        self.observe_segment(predicates, |field_predicates| {
-            field_predicates
-                .iter()
-                .all(|predicate| summary.may_match_predicate(predicate))
+        self.observe_segment(predicates, |predicate| {
+            summary.may_match_predicate(predicate)
         });
     }
 
@@ -6794,29 +8180,24 @@ impl SearchFieldPruningAccumulator {
         segment: &SearchSegmentDescriptorEntry,
         predicates: &SearchPredicateSet,
     ) {
-        self.observe_segment(predicates, |field_predicates| {
-            field_predicates
-                .iter()
-                .all(|predicate| segment.may_match_predicate(predicate))
+        self.observe_segment(predicates, |predicate| {
+            segment.may_match_predicate(predicate)
         });
     }
 
     fn observe_segment(
         &mut self,
         predicates: &SearchPredicateSet,
-        mut may_match: impl FnMut(&[&SearchPredicate]) -> bool,
+        mut may_match: impl FnMut(&SearchPredicate) -> bool,
     ) {
-        let mut predicates_by_field = BTreeMap::<String, Vec<&SearchPredicate>>::new();
-        for predicate in predicates.predicates() {
-            predicates_by_field
-                .entry(predicate.field().name().to_string())
-                .or_default()
-                .push(predicate);
-        }
-        for (field, field_predicates) in predicates_by_field {
-            let stats = self.fields.entry(field).or_default();
+        for (field, stats) in &mut self.fields {
             stats.segment_count += 1;
-            if may_match(&field_predicates) {
+            if predicates
+                .predicates()
+                .iter()
+                .filter(|predicate| predicate.field().name() == field.as_str())
+                .all(&mut may_match)
+            {
                 stats.scanned_segment_count += 1;
             } else {
                 stats.pruned_segment_count += 1;
@@ -6829,8 +8210,8 @@ impl SearchFieldPruningAccumulator {
             .into_iter()
             .map(|(field, stats)| SearchPredicateFieldPruningReport {
                 field,
-                value_kind: search_pruning_value_kind(&stats.value_kinds),
-                operation_kinds: stats.operation_kinds.into_iter().collect(),
+                value_kind: stats.value_kinds.into_string(),
+                operation_kinds: stats.operation_kinds.into_vec(),
                 segment_count: stats.segment_count,
                 pruned_segment_count: stats.pruned_segment_count,
                 scanned_segment_count: stats.scanned_segment_count,
@@ -6839,17 +8220,6 @@ impl SearchFieldPruningAccumulator {
                 value_summary_used: stats.value_summary_used,
             })
             .collect()
-    }
-}
-
-fn search_pruning_value_kind(value_kinds: &BTreeSet<String>) -> String {
-    match value_kinds.len() {
-        0 => "unknown".to_string(),
-        1 => value_kinds
-            .first()
-            .cloned()
-            .unwrap_or_else(|| "unknown".to_string()),
-        _ => "mixed".to_string(),
     }
 }
 
@@ -6900,36 +8270,69 @@ fn range_predicate_expects_timestamp(predicate: &SearchPredicate) -> bool {
     }
 }
 
-impl SearchFilterSegmentSummary {
-    fn from_documents(documents: &[&SearchDocument], fields: &BTreeSet<String>) -> Self {
+#[cfg(test)]
+impl<'a> SearchFilterSegmentSummary<'a> {
+    fn from_documents(documents: &[&'a SearchDocument], fields: &'a BTreeSet<String>) -> Self {
         let mut present_counts = BTreeMap::new();
-        let mut values = BTreeMap::<String, BTreeSet<String>>::new();
-        let mut numeric_ranges = BTreeMap::<String, SearchNumericRange>::new();
-        let mut timestamp_ranges = BTreeMap::<String, SearchTimestampRange>::new();
-        for document in documents {
-            for field in fields {
-                let actual_values = search_document_field_values(document, field);
-                if actual_values.is_empty() {
-                    continue;
+        let mut values = BTreeMap::<&'a str, BTreeSet<Cow<'a, str>>>::new();
+        let mut numeric_ranges = BTreeMap::<&'a str, SearchNumericRange>::new();
+        let mut timestamp_ranges = BTreeMap::<&'a str, SearchTimestampRange>::new();
+        // Loop fields outside documents so each field key is looked up in the
+        // output maps at most once and single-value metadata borrows directly.
+        for field in fields {
+            let field_name = field.as_str();
+            let list_field = field_name == "labels" || field_name.starts_with("metadata.");
+            let mut present_count = 0usize;
+            let mut field_values = BTreeSet::<Cow<'a, str>>::new();
+            let mut numeric_range: Option<SearchNumericRange> = None;
+            let mut timestamp_range: Option<SearchTimestampRange> = None;
+            let mut observe_value = |normalized: Cow<'a, str>, raw: &str| {
+                if !field_values.contains(normalized.as_ref()) {
+                    field_values.insert(normalized);
                 }
-                *present_counts.entry(field.clone()).or_insert(0) += 1;
-                for value in actual_values {
-                    values
-                        .entry(field.clone())
-                        .or_default()
-                        .insert(search_segment_summary_value(field, value.as_ref()));
-                    if let Some(number) = metadata_numeric_value(value.as_ref()) {
-                        numeric_ranges
-                            .entry(field.clone())
-                            .and_modify(|range| *range = range.with_value(number))
-                            .or_insert_with(|| SearchNumericRange::point(number));
+                if let Some(number) = metadata_numeric_value(raw) {
+                    numeric_range = Some(match numeric_range {
+                        Some(range) => range.with_value(number),
+                        None => SearchNumericRange::point(number),
+                    });
+                }
+                if let Some(timestamp) = metadata_timestamp_value(raw) {
+                    timestamp_range = Some(match timestamp_range {
+                        Some(range) => range.with_value(timestamp),
+                        None => SearchTimestampRange::point(timestamp),
+                    });
+                }
+            };
+            if list_field {
+                for document in documents {
+                    let mut has_value = false;
+                    visit_document_field_values(document, field_name, |value| {
+                        has_value = true;
+                        let normalized = search_segment_summary_value_cow(field_name, value);
+                        observe_value(Cow::Owned(normalized.into_owned()), value);
+                    });
+                    if has_value {
+                        present_count += 1;
                     }
-                    if let Some(timestamp) = metadata_timestamp_value(value.as_ref()) {
-                        timestamp_ranges
-                            .entry(field.clone())
-                            .and_modify(|range| *range = range.with_value(timestamp))
-                            .or_insert_with(|| SearchTimestampRange::point(timestamp));
+                }
+            } else {
+                use crate::document_encoding::HeaderSource;
+                for &document in documents {
+                    if let Some(value) = document.header().field(field_name) {
+                        present_count += 1;
+                        let normalized = search_segment_summary_value_cow(field_name, value);
+                        observe_value(normalized, value);
                     }
+                }
+            }
+            if present_count > 0 {
+                present_counts.insert(field_name, present_count);
+                values.insert(field_name, field_values);
+                if let Some(range) = numeric_range {
+                    numeric_ranges.insert(field_name, range);
+                }
+                if let Some(range) = timestamp_range {
+                    timestamp_ranges.insert(field_name, range);
                 }
             }
         }
@@ -6946,24 +8349,13 @@ impl SearchFilterSegmentSummary {
         if predicates.is_unsatisfiable() {
             return false;
         }
-        // Each predicate is pruned on its own field, so only those fields
-        // are summarized (#1613).
-        let summary = self.storage_summary_for(predicates);
-        predicates.predicates().iter().all(|predicate| {
-            if !self.may_match_predicate(predicate) {
-                return false;
-            }
-            search_storage_scan_predicate(predicate).map_or_else(
-                || true,
-                |predicate| {
-                    SegmentPruner::new(&summary)
-                        .evaluate(&predicate)
-                        .should_open_payload()
-                },
-            )
-        })
+        predicates
+            .predicates()
+            .iter()
+            .all(|predicate| self.may_match_predicate(predicate))
     }
 
+    #[cfg(test)]
     fn storage_summary_for(&self, predicates: &SearchPredicateSet) -> SegmentSummary {
         let fields = predicates
             .predicates()
@@ -6973,6 +8365,7 @@ impl SearchFilterSegmentSummary {
         self.storage_summary_fields(|field| fields.contains(field))
     }
 
+    #[cfg(test)]
     fn storage_summary_fields(&self, include: impl Fn(&str) -> bool) -> SegmentSummary {
         let mut segment = SegmentSummary::new(0, self.document_count as u64);
         for field in self
@@ -6981,6 +8374,7 @@ impl SearchFilterSegmentSummary {
             .chain(self.values.keys())
             .chain(self.numeric_ranges.keys())
             .chain(self.timestamp_ranges.keys())
+            .copied()
             .filter(|field| include(field))
         {
             if segment.field(field).is_some() {
@@ -7004,11 +8398,11 @@ impl SearchFilterSegmentSummary {
                 summary = summary.with_enum_dictionary(EnumDictionaryStats::complete(
                     values
                         .iter()
-                        .map(|value| search_segment_summary_value(field, value))
+                        .map(|value| search_segment_summary_value(field, value.as_ref()))
                         .map(Value::String),
                 ));
             }
-            segment.insert_field(field.clone(), summary);
+            segment.insert_field(field.to_string(), summary);
         }
         segment
     }
@@ -7045,10 +8439,10 @@ impl SearchFilterSegmentSummary {
         self.present_counts.get(field).copied().unwrap_or_default() < self.document_count
     }
 
-    fn values_may_match_any<'a>(
+    fn values_may_match_any<'e>(
         &self,
         field: &str,
-        expected_values: impl Iterator<Item = &'a str>,
+        expected_values: impl Iterator<Item = &'e str>,
     ) -> bool {
         let Some(actual_values) = self.values.get(field) else {
             return false;
@@ -7129,27 +8523,47 @@ impl SearchSegmentDescriptor {
             .any(SearchSegmentDescriptorEntry::omits_value_summaries)
     }
 
+    /// Whether any segment carries V5 typed `i64` / timestamp synopses.
+    fn has_typed_synopses(&self) -> bool {
+        self.segments
+            .iter()
+            .any(|segment| segment.has_typed_synopsis)
+    }
+
     fn build(documents: &impl DocumentView) -> Self {
+        Self::build_with_typed_synopsis(documents, false)
+    }
+
+    fn build_with_typed_synopsis(
+        documents: &impl DocumentView,
+        typed_metadata_synopsis: bool,
+    ) -> Self {
         let fields = search_segment_descriptor_fields(documents);
         let mut segments = Vec::new();
         let mut segment_documents = Vec::with_capacity(SEARCH_FILTER_SEGMENT_TARGET_DOCUMENTS);
         for document in documents.values() {
             segment_documents.push(document);
             if segment_documents.len() == SEARCH_FILTER_SEGMENT_TARGET_DOCUMENTS {
-                segments.push(SearchSegmentDescriptorEntry::from_documents(
-                    segments.len() as u64,
-                    &segment_documents,
-                    &fields,
-                ));
+                segments.push(
+                    SearchSegmentDescriptorEntry::from_documents_with_typed_synopsis(
+                        segments.len() as u64,
+                        &segment_documents,
+                        &fields,
+                        typed_metadata_synopsis,
+                    ),
+                );
                 segment_documents.clear();
             }
         }
         if !segment_documents.is_empty() {
-            segments.push(SearchSegmentDescriptorEntry::from_documents(
-                segments.len() as u64,
-                &segment_documents,
-                &fields,
-            ));
+            segments.push(
+                SearchSegmentDescriptorEntry::from_documents_with_typed_synopsis(
+                    segments.len() as u64,
+                    &segment_documents,
+                    &fields,
+                    typed_metadata_synopsis,
+                ),
+            );
         }
         Self {
             target_documents: SEARCH_FILTER_SEGMENT_TARGET_DOCUMENTS,
@@ -7234,10 +8648,20 @@ impl SearchSegmentDescriptorEntry {
         self.metadata.values().any(|summary| summary.values_omitted)
     }
 
+    #[cfg(test)]
     fn from_documents(
         segment_id: u64,
         documents: &[&SearchDocument],
         fields: &BTreeSet<String>,
+    ) -> Self {
+        Self::from_documents_with_typed_synopsis(segment_id, documents, fields, false)
+    }
+
+    fn from_documents_with_typed_synopsis(
+        segment_id: u64,
+        documents: &[&SearchDocument],
+        fields: &BTreeSet<String>,
+        has_typed_synopsis: bool,
     ) -> Self {
         let first_document_id = documents
             .first()
@@ -7247,24 +8671,42 @@ impl SearchSegmentDescriptorEntry {
             .last()
             .map(|document| document.id.clone())
             .unwrap_or_default();
-        let mut metadata = fields
-            .iter()
-            .map(|field| (field.clone(), SearchSegmentFieldSummary::default()))
-            .collect::<BTreeMap<_, _>>();
-        for document in documents {
-            for field in fields {
-                let values = search_document_field_values(document, field);
-                if values.is_empty() {
-                    continue;
+        let mut metadata = BTreeMap::new();
+        let mut typed_synopsis = BTreeMap::<String, typed_predicates::TypedFieldSynopsis>::new();
+        // Loop fields outside documents so each field key is cloned and
+        // inserted once instead of looked up via `entry(field.clone())` on
+        // every document.
+        for field in fields {
+            let observe_typed = has_typed_synopsis
+                && !matches!(field.as_str(), SEARCH_DOCUMENT_ID_FIELD | "space_id");
+            let mut field_synopsis =
+                observe_typed.then(typed_predicates::TypedFieldSynopsis::default);
+            let mut observed_typed = false;
+            let mut summary = SearchSegmentFieldSummary::default();
+            for document in documents {
+                if let Some(synopsis) = field_synopsis.as_mut()
+                    && let Some(raw) = document.metadata.get(field)
+                {
+                    observed_typed = true;
+                    synopsis.observe_raw(raw);
                 }
-                let summary = metadata.entry(field.clone()).or_default();
-                summary.present_count += 1;
-                for value in values {
-                    summary
-                        .values
-                        .insert(search_segment_summary_value(field, value.as_ref()));
-                    summary.update_range_summaries(value.as_ref());
+                let mut has_value = false;
+                visit_document_field_values(document, field, |value| {
+                    has_value = true;
+                    let normalized = search_segment_summary_value_cow(field, value);
+                    if !summary.values.contains(normalized.as_ref()) {
+                        summary.values.insert(normalized.into_owned());
+                    }
+                    summary.update_range_summaries(value);
+                });
+                if has_value {
+                    summary.present_count += 1;
                 }
+            }
+            metadata.insert(field.clone(), summary);
+            if observed_typed && let Some(mut synopsis) = field_synopsis {
+                synopsis.finalize_document_count(documents.len());
+                typed_synopsis.insert(field.clone(), synopsis);
             }
         }
         Self {
@@ -7274,31 +8716,31 @@ impl SearchSegmentDescriptorEntry {
             document_count: documents.len(),
             payload_range: None,
             metadata,
+            has_typed_synopsis,
+            typed_synopsis,
         }
+    }
+
+    fn may_match_typed_predicates(&self, predicates: &TypedSearchPredicateSet) -> bool {
+        typed_predicates::segment_may_match_typed_predicates(
+            self.document_count,
+            &self.typed_synopsis,
+            self.has_typed_synopsis,
+            predicates,
+        )
     }
 
     fn may_match_predicates(&self, predicates: &SearchPredicateSet) -> bool {
         if predicates.is_unsatisfiable() {
             return false;
         }
-        // Each predicate is pruned on its own field, so only those fields
-        // are summarized (#1613).
-        let summary = self.storage_summary_for(predicates);
-        predicates.predicates().iter().all(|predicate| {
-            if !self.may_match_predicate(predicate) {
-                return false;
-            }
-            search_storage_scan_predicate(predicate).map_or_else(
-                || true,
-                |predicate| {
-                    SegmentPruner::new(&summary)
-                        .evaluate(&predicate)
-                        .should_open_payload()
-                },
-            )
-        })
+        predicates
+            .predicates()
+            .iter()
+            .all(|predicate| self.may_match_predicate(predicate))
     }
 
+    #[cfg(test)]
     fn storage_summary_for(&self, predicates: &SearchPredicateSet) -> SegmentSummary {
         let fields = predicates
             .predicates()
@@ -7379,10 +8821,10 @@ impl SearchSegmentDescriptorEntry {
             .is_none_or(|summary| summary.present_count < self.document_count)
     }
 
-    fn values_may_match_any<'a>(
+    fn values_may_match_any<'e>(
         &self,
         field: &str,
-        expected_values: impl Iterator<Item = &'a str>,
+        expected_values: impl Iterator<Item = &'e str>,
     ) -> bool {
         let Some(summary) = self.metadata.get(field) else {
             return false;
@@ -7430,6 +8872,7 @@ impl SearchSegmentDescriptorEntry {
     }
 }
 
+#[cfg(test)]
 fn search_storage_scan_predicate(predicate: &SearchPredicate) -> Option<ScanPredicate> {
     let property = predicate.field().name().to_string();
     let summary_value = |value: &SearchScalarValue| {
@@ -7473,6 +8916,7 @@ fn search_storage_scan_predicate(predicate: &SearchPredicate) -> Option<ScanPred
     }
 }
 
+#[cfg(test)]
 fn search_range_summary_value(value: &SearchScalarValue) -> Value {
     metadata_numeric_value(value.as_str())
         .map(Value::Float)
@@ -7520,47 +8964,113 @@ fn search_header_matches_predicate(
     header: crate::document_encoding::Header<'_>,
     predicate: &SearchPredicate,
 ) -> bool {
-    let actual_values = search_header_field_values(header, predicate.field().name());
+    let key = predicate.field().name();
     match predicate.op() {
-        SearchPredicateOp::Eq(expected) => actual_values.iter().any(|actual| {
-            metadata_value_matches(predicate.field().name(), actual.as_ref(), expected.as_str())
+        SearchPredicateOp::Eq(expected) => header_any_field_value(header, key, |actual| {
+            metadata_value_matches(key, actual, expected.as_str())
         }),
-        SearchPredicateOp::In(expected_values) => actual_values.iter().any(|actual| {
-            expected_values.iter().any(|expected| {
-                metadata_value_matches(predicate.field().name(), actual.as_ref(), expected.as_str())
+        SearchPredicateOp::In(expected_values) => header_any_field_value(header, key, |actual| {
+            expected_values
+                .iter()
+                .any(|expected| metadata_value_matches(key, actual, expected.as_str()))
+        }),
+        SearchPredicateOp::NotIn(excluded_values) => {
+            !header_any_field_value(header, key, |actual| {
+                excluded_values
+                    .iter()
+                    .any(|excluded| metadata_value_matches(key, actual, excluded.as_str()))
             })
+        }
+        SearchPredicateOp::Gt(expected) => header_any_field_value(header, key, |actual| {
+            metadata_range_gt(actual, expected.as_str())
         }),
-        SearchPredicateOp::NotIn(excluded_values) => actual_values.iter().all(|actual| {
-            excluded_values.iter().all(|excluded| {
-                !metadata_value_matches(
-                    predicate.field().name(),
-                    actual.as_ref(),
-                    excluded.as_str(),
-                )
-            })
+        SearchPredicateOp::Gte(expected) => header_any_field_value(header, key, |actual| {
+            metadata_range_gte(actual, expected.as_str())
         }),
-        SearchPredicateOp::Gt(expected) => actual_values
-            .iter()
-            .any(|actual| metadata_range_gt(actual.as_ref(), expected.as_str())),
-        SearchPredicateOp::Gte(expected) => actual_values
-            .iter()
-            .any(|actual| metadata_range_gte(actual.as_ref(), expected.as_str())),
-        SearchPredicateOp::Lt(expected) => actual_values
-            .iter()
-            .any(|actual| metadata_range_lt(actual.as_ref(), expected.as_str())),
-        SearchPredicateOp::Lte(expected) => actual_values
-            .iter()
-            .any(|actual| metadata_range_lte(actual.as_ref(), expected.as_str())),
-        SearchPredicateOp::Exists => !actual_values.is_empty(),
-        SearchPredicateOp::IsMissing => actual_values.is_empty(),
+        SearchPredicateOp::Lt(expected) => header_any_field_value(header, key, |actual| {
+            metadata_range_lt(actual, expected.as_str())
+        }),
+        SearchPredicateOp::Lte(expected) => header_any_field_value(header, key, |actual| {
+            metadata_range_lte(actual, expected.as_str())
+        }),
+        SearchPredicateOp::Exists => header_any_field_value(header, key, |_| true),
+        SearchPredicateOp::IsMissing => !header_any_field_value(header, key, |_| true),
     }
 }
 
+fn header_any_field_value(
+    header: crate::document_encoding::Header<'_>,
+    key: &str,
+    mut check: impl FnMut(&str) -> bool,
+) -> bool {
+    if key == "labels" || key.starts_with("metadata.") {
+        let Some(raw) = header.metadata.get(key) else {
+            return false;
+        };
+        if raw.as_bytes().iter().find(|b| !b.is_ascii_whitespace()) == Some(&b'[')
+            && let Ok(values) = serde_json::from_str::<Vec<String>>(raw)
+        {
+            return values
+                .iter()
+                .map(|value| value.trim())
+                .filter(|value| !value.is_empty())
+                .any(&mut check);
+        }
+        return raw
+            .split(',')
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .any(check);
+    }
+    header.field(key).is_some_and(check)
+}
+
+fn visit_document_field_values(document: &SearchDocument, key: &str, visit: impl FnMut(&str)) {
+    use crate::document_encoding::HeaderSource;
+    visit_header_field_values(document.header(), key, visit);
+}
+
+fn visit_header_field_values(
+    header: crate::document_encoding::Header<'_>,
+    key: &str,
+    mut visit: impl FnMut(&str),
+) {
+    if key == "labels" || key.starts_with("metadata.") {
+        let Some(raw) = header.metadata.get(key) else {
+            return;
+        };
+        if raw.as_bytes().iter().find(|b| !b.is_ascii_whitespace()) == Some(&b'[')
+            && let Ok(values) = serde_json::from_str::<Vec<String>>(raw)
+        {
+            for value in values {
+                let trimmed = value.trim();
+                if !trimmed.is_empty() {
+                    visit(trimmed);
+                }
+            }
+            return;
+        }
+        for value in raw
+            .split(',')
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+        {
+            visit(value);
+        }
+        return;
+    }
+    if let Some(value) = header.field(key) {
+        visit(value);
+    }
+}
+
+#[cfg(test)]
 fn search_document_field_values<'a>(document: &'a SearchDocument, key: &str) -> Vec<Cow<'a, str>> {
     use crate::document_encoding::HeaderSource;
     search_header_field_values(document.header(), key)
 }
 
+#[cfg(test)]
 fn search_header_field_values<'a>(
     header: crate::document_encoding::Header<'a>,
     key: &str,
@@ -7575,6 +9085,7 @@ fn search_header_field_values<'a>(
     header.field(key).map(Cow::Borrowed).into_iter().collect()
 }
 
+#[cfg(test)]
 fn parse_label_metadata_values(value: &str) -> Vec<Cow<'_, str>> {
     if let Ok(values) = serde_json::from_str::<Vec<String>>(value) {
         return values
@@ -7592,7 +9103,21 @@ fn parse_label_metadata_values(value: &str) -> Vec<Cow<'_, str>> {
 }
 
 fn metadata_value_matches(key: &str, actual: &str, expected: &str) -> bool {
-    normalize_metadata_posting_value(key, actual) == normalize_metadata_posting_value(key, expected)
+    match key {
+        "kind" => {
+            normalized_projection_kind(actual).unwrap_or(actual)
+                == normalized_projection_kind(expected).unwrap_or(expected)
+        }
+        _ => {
+            let actual = actual.trim();
+            let expected = expected.trim();
+            if actual.is_ascii() && expected.is_ascii() {
+                actual.eq_ignore_ascii_case(expected)
+            } else {
+                actual.to_lowercase() == expected.to_lowercase()
+            }
+        }
+    }
 }
 
 /// Canonical value shared by metadata matching and persistent postings.
@@ -7605,18 +9130,32 @@ fn normalize_metadata_posting_value(key: &str, value: &str) -> String {
     }
 }
 
-fn search_segment_summary_value(key: &str, value: &str) -> String {
+fn search_segment_summary_value_cow<'a>(key: &str, value: &'a str) -> Cow<'a, str> {
     match key {
         "kind" => normalized_projection_kind(value)
-            .map(str::to_string)
-            .unwrap_or_else(|| normalize_search_enum_value(value)),
-        key if search_field_is_enum_like(key) => normalize_search_enum_value(value),
-        _ => normalize_metadata_filter_value(value),
+            .map(Cow::Borrowed)
+            .unwrap_or_else(|| Cow::Owned(normalize_search_enum_value(value))),
+        key if search_field_is_enum_like(key) => Cow::Owned(normalize_search_enum_value(value)),
+        _ => normalize_metadata_filter_value_cow(value),
+    }
+}
+
+#[cfg(test)]
+fn search_segment_summary_value(key: &str, value: &str) -> String {
+    search_segment_summary_value_cow(key, value).into_owned()
+}
+
+fn normalize_metadata_filter_value_cow(value: &str) -> Cow<'_, str> {
+    let trimmed = value.trim();
+    if trimmed.is_ascii() && !trimmed.bytes().any(|byte| byte.is_ascii_uppercase()) {
+        Cow::Borrowed(trimmed)
+    } else {
+        Cow::Owned(trimmed.to_lowercase())
     }
 }
 
 fn normalize_metadata_filter_value(value: &str) -> String {
-    value.trim().to_lowercase()
+    normalize_metadata_filter_value_cow(value).into_owned()
 }
 
 fn metadata_numeric_value(value: &str) -> Option<f64> {
@@ -7800,10 +9339,9 @@ fn bm25_score(
         if document_frequency == 0 {
             continue;
         }
-        let idf = (1.0
-            + (corpus.document_count as f64 - document_frequency as f64 + 0.5)
-                / (document_frequency as f64 + 0.5))
-            .ln();
+        let idf = ((corpus.document_count as f64 - document_frequency as f64 + 0.5)
+            / (document_frequency as f64 + 0.5))
+            .ln_1p();
         let frequency = frequency as f64;
         let denominator =
             frequency + BM25_K1 * (1.0 - BM25_B + BM25_B * document_len / average_document_len);
@@ -7849,8 +9387,11 @@ fn matched_query_spans(
     .expect("unbounded matched-span collection cannot exhaust its admission limit")
 }
 
-/// Matched terms and spans of one hit without query memory accounting. The
-/// span count and byte limits behave like the reference collector's.
+/// Matched terms and spans of one hit without query memory accounting.
+///
+/// Up to `max_spans` spans are kept while still collecting every matched term;
+/// admitted spans remain bounded by `max_bytes` minus `used_bytes`.
+#[cfg(test)]
 fn query_matches_bounded(
     query_terms: &BTreeSet<String>,
     document: &SearchDocument,
@@ -7859,6 +9400,29 @@ fn query_matches_bounded(
     max_bytes: u64,
     used_bytes: u64,
 ) -> Result<(Vec<String>, Vec<SearchMatchedSpan>)> {
+    query_matches_bounded_with_control(
+        query_terms,
+        document,
+        analyzer_lexicon,
+        max_spans,
+        max_bytes,
+        used_bytes,
+        analyzer_stream::Control::default(),
+    )
+}
+
+fn query_matches_bounded_with_control(
+    query_terms: &BTreeSet<String>,
+    document: &SearchDocument,
+    analyzer_lexicon: &SearchAnalyzerLexicon,
+    max_spans: usize,
+    max_bytes: u64,
+    used_bytes: u64,
+    control: analyzer_stream::Control<'_>,
+) -> Result<(Vec<String>, Vec<SearchMatchedSpan>)> {
+    if query_terms.is_empty() {
+        return Ok((Vec::new(), Vec::new()));
+    }
     let mut terms = BTreeSet::new();
     let mut spans = Vec::new();
     let mut span_bytes = 0u64;
@@ -7866,7 +9430,7 @@ fn query_matches_bounded(
         query_terms,
         document,
         analyzer_lexicon,
-        analyzer_stream::Control::default(),
+        control,
         |term| {
             terms.insert(term);
             Ok(())
@@ -7874,9 +9438,7 @@ fn query_matches_bounded(
         || Ok(()),
         |span| {
             if spans.len() >= max_spans {
-                return Err(HawDBError::Storage(format!(
-                    "search matched-span hydration exceeded {max_spans} spans"
-                )));
+                return Ok(());
             }
             let required = (span.field.len() as u64)
                 .saturating_add(span.text.len() as u64)
@@ -7894,7 +9456,7 @@ fn query_matches_bounded(
                     requested: required,
                     used: used_bytes.saturating_add(previous_bytes),
                     budget: max_bytes,
-                    budget_option: "SearchOutOfCoreConfig.max_matched_span_bytes",
+                    budget_option: hawdb_core::ResourceBudgetOption::SearchOutOfCoreConfigMaxMatchedSpanBytes,
                     message: format!(
                         "search matched-span hydration requires {span_bytes} bytes, exceeding {remaining_bytes}"
                     ),
@@ -7956,18 +9518,10 @@ struct MatchedSpanCollector<'a> {
 #[cfg(test)]
 impl MatchedSpanCollector<'_> {
     fn collect(&mut self, field: &str, text: &str) -> Result<()> {
-        let mut run_start = None::<usize>;
-        for (index, ch) in text.char_indices() {
-            if ch.is_alphanumeric() || ch == '_' {
-                run_start.get_or_insert(index);
-            } else if let Some(start) = run_start.take() {
-                self.push(field, text, start, index)?;
-            }
-        }
-        if let Some(start) = run_start {
-            self.push(field, text, start, text.len())?;
-        }
-        Ok(())
+        let unicode_folding = self.analyzer_lexicon.unicode_folding();
+        crate::analyzer_stream::visit_raw_words(text, unicode_folding, |start, raw| {
+            self.push(field, text, start, start + raw.len())
+        })
     }
 
     fn push(&mut self, field: &str, text: &str, start_byte: usize, end_byte: usize) -> Result<()> {
@@ -7978,10 +9532,7 @@ impl MatchedSpanCollector<'_> {
             .collect::<BTreeSet<_>>();
         for term in matching_terms {
             if self.spans.len() >= self.max_spans {
-                return Err(HawDBError::Storage(format!(
-                    "search matched-span hydration exceeded {} spans",
-                    self.max_spans
-                )));
+                return Ok(());
             }
             let required = (field.len() as u64)
                 .saturating_add(raw.len() as u64)
@@ -7999,7 +9550,7 @@ impl MatchedSpanCollector<'_> {
                     requested: required,
                     used: self.used_bytes.saturating_add(previous_bytes),
                     budget: self.max_bytes,
-                    budget_option: "SearchOutOfCoreConfig.max_matched_span_bytes",
+                    budget_option: hawdb_core::ResourceBudgetOption::SearchOutOfCoreConfigMaxMatchedSpanBytes,
                     message: format!(
                         "search matched-span hydration requires {} bytes, exceeding {remaining_bytes}",
                         self.span_bytes
@@ -8046,6 +9597,23 @@ fn token_frequencies(tokens: impl Iterator<Item = String>) -> BTreeMap<String, u
 }
 
 fn tokenize(text: &str, analyzer_lexicon: &SearchAnalyzerLexicon) -> BTreeSet<String> {
+    if analyzer_lexicon.shared_language().is_some() {
+        let mut terms = BTreeSet::new();
+        analyzer_stream::visit_token_list_with_control(
+            text,
+            analyzer_lexicon,
+            analyzer_stream::Control {
+                query: true,
+                ..Default::default()
+            },
+            |term, _| {
+                terms.insert(term);
+                Ok(())
+            },
+        )
+        .expect("unbudgeted query analysis");
+        return terms;
+    }
     tokenize_list(text, analyzer_lexicon).into_iter().collect()
 }
 
@@ -8058,8 +9626,17 @@ fn tokenize_query_bounded(
     config: &LexicalProjectionConfig,
 ) -> Result<BTreeSet<String>> {
     let limit = config.analyzed_query_term_limit();
+    let skip_above = config.skip_term_bytes_above();
+    let control = analyzer_stream::Control {
+        query: true,
+        skip_term_bytes_above: skip_above,
+        ..analyzer_stream::Control::default()
+    };
     let mut terms = BTreeSet::new();
-    analyzer_stream::visit_token_list(text, analyzer_lexicon, |term, _| {
+    analyzer_stream::visit_token_list_with_control(text, analyzer_lexicon, control, |term, _| {
+        if skip_above.is_some_and(|bound| term.len() as u64 > bound.get()) {
+            return Ok(());
+        }
         if !terms.contains(&term) {
             if terms.len() >= limit {
                 return Err(config.analyzed_query_term_error());
@@ -8135,17 +9712,45 @@ fn push_unique_token(
 }
 
 #[cfg(test)]
+fn push_token_with_expansions(
+    tokens: &mut TokenSequence,
+    token: &str,
+    analyzer_lexicon: &SearchAnalyzerLexicon,
+) {
+    push_unique_token(tokens, token.to_owned(), analyzer_lexicon);
+    if analyzer_lexicon.analyzer_language().is_none() {
+        for normalized in normalize_english_suffixes(token) {
+            push_unique_token(tokens, normalized, analyzer_lexicon);
+        }
+    }
+    for alias in analyzer_lexicon.semantic_aliases(token) {
+        push_unique_token(tokens, alias, analyzer_lexicon);
+    }
+}
+
+#[cfg(test)]
 fn push_analyzed_token(
     tokens: &mut TokenSequence,
     token: String,
     analyzer_lexicon: &SearchAnalyzerLexicon,
 ) {
-    push_unique_token(tokens, token.clone(), analyzer_lexicon);
-    for normalized in normalize_english_suffixes(&token) {
-        push_unique_token(tokens, normalized, analyzer_lexicon);
+    push_token_with_expansions(tokens, &token, analyzer_lexicon);
+    if analyzer_lexicon.unicode_folding()
+        && !hawdb_core::text_analysis::folded_lowercased_is_identity(&token)
+    {
+        let folded = hawdb_core::text_analysis::fold_lowercased_word(&token);
+        if !folded.is_empty() {
+            push_token_with_expansions(tokens, &folded, analyzer_lexicon);
+        }
     }
-    for alias in analyzer_lexicon.semantic_aliases(&token) {
-        push_unique_token(tokens, alias, analyzer_lexicon);
+    if let Some(language) = analyzer_lexicon.analyzer_language()
+        && !token.contains('_')
+        && !token.chars().any(|ch| ch.is_ascii_digit())
+    {
+        let stemmed = hawdb_core::text_analysis::stem_lowercased_word(language, &token);
+        if !stemmed.is_empty() && stemmed != token {
+            push_token_with_expansions(tokens, &stemmed, analyzer_lexicon);
+        }
     }
 }
 
@@ -8340,7 +9945,7 @@ mod vector_metric_tests;
 /// One prepared query shared by a scoring phase. Keep legacy nonfinite behavior
 /// at this private boundary; public projection distances validate finite inputs.
 #[derive(Clone, Copy)]
-struct VectorRelevanceQuery<'a> {
+pub(crate) struct VectorRelevanceQuery<'a> {
     query: &'a [f32],
     metric: hawdb_core::VectorDistance,
     scoring: SearchVectorScoring,
@@ -8360,7 +9965,7 @@ impl<'a> VectorRelevanceQuery<'a> {
         }
     }
 
-    fn with_work(
+    pub(crate) fn with_work(
         query: &'a [f32],
         metric: hawdb_core::VectorDistance,
         mut checkpoint: impl FnMut() -> Result<()>,
@@ -8402,7 +10007,7 @@ impl<'a> VectorRelevanceQuery<'a> {
         }
     }
 
-    fn with_scoring(mut self, scoring: SearchVectorScoring) -> Self {
+    pub(crate) fn with_scoring(mut self, scoring: SearchVectorScoring) -> Self {
         self.scoring = scoring;
         self
     }
@@ -8425,7 +10030,7 @@ impl<'a> VectorRelevanceQuery<'a> {
     }
 
     /// Facade relevance in [0, 1]; `None` when the pair has no defined score.
-    fn score(&self, embedding: &[f32]) -> Option<f64> {
+    pub(crate) fn score(&self, embedding: &[f32]) -> Option<f64> {
         if self.scoring == SearchVectorScoring::LinearSquaredL2 {
             return self.scoring.ranking_score(self.query, embedding);
         }
@@ -8523,11 +10128,18 @@ fn encode_metadata(metadata: &BTreeMap<String, String>) -> String {
 /// The metadata keys a candidate filter reads, hex-encoded as stored, so a
 /// record's other pairs are skipped without being decoded (#1613).
 #[derive(Debug, Clone, Default)]
-pub(crate) struct MetadataKeys(BTreeSet<String>);
+pub(crate) struct MetadataKeys {
+    encoded: BTreeSet<String>,
+    plain: BTreeSet<String>,
+}
 
 impl MetadataKeys {
     pub(crate) fn contains(&self, encoded_key: &str) -> bool {
-        self.0.contains(encoded_key)
+        self.encoded.contains(encoded_key)
+    }
+
+    pub(crate) fn contains_plain(&self, key: &str) -> bool {
+        self.plain.contains(key)
     }
 
     /// Every key `predicates` read: a predicate reads the metadata entry of
@@ -8536,15 +10148,41 @@ impl MetadataKeys {
         Self::for_predicate_iter(predicates.predicates())
     }
 
+    pub(crate) fn for_predicates_and_typed(
+        predicates: &SearchPredicateSet,
+        typed_predicates: &TypedSearchPredicateSet,
+    ) -> Self {
+        let mut keys = Self::for_predicates(predicates);
+        for field in typed_predicates.referenced_fields() {
+            keys.encoded.insert(encode_string(field));
+            keys.plain.insert(field.to_owned());
+        }
+        keys
+    }
+
+    pub(crate) fn for_predicate_iter_and_typed<'a>(
+        predicates: impl IntoIterator<Item = &'a SearchPredicate>,
+        typed_predicates: &TypedSearchPredicateSet,
+    ) -> Self {
+        let mut keys = Self::for_predicate_iter(predicates);
+        for field in typed_predicates.referenced_fields() {
+            keys.encoded.insert(encode_string(field));
+            keys.plain.insert(field.to_owned());
+        }
+        keys
+    }
+
     pub(crate) fn for_predicate_iter<'a>(
         predicates: impl IntoIterator<Item = &'a SearchPredicate>,
     ) -> Self {
-        Self(
-            predicates
-                .into_iter()
-                .map(|predicate| encode_string(predicate.field().name()))
-                .collect(),
-        )
+        let mut encoded = BTreeSet::new();
+        let mut plain = BTreeSet::new();
+        for predicate in predicates {
+            let name = predicate.field().name();
+            encoded.insert(encode_string(name));
+            plain.insert(name.to_owned());
+        }
+        Self { encoded, plain }
     }
 }
 
@@ -8567,7 +10205,7 @@ pub(crate) fn decode_metadata_keys(
                 "invalid metadata pair: {pair}"
             )));
         };
-        if keys.0.contains(key) {
+        if keys.contains(key) {
             metadata.insert(decode_string(key)?, decode_string(value)?);
         }
     }
@@ -8721,6 +10359,66 @@ fn write_search_segment_descriptor_output<T>(
     Ok((encoding.len() as u64, reference))
 }
 
+/// Atomically writes a resident control marker (`.reindex_needed` or
+/// `.metadata_repair_needed`) via an exclusively created temporary file,
+/// forced file sync, and forced durable replace so it survives power loss even
+/// under a live `DeferredSyncScope` (#2720 follow-up).
+fn write_marker_file_durably(path: &Path, content: &str) -> Result<()> {
+    const MAX_TEMP_ATTEMPTS: usize = 64;
+    static MARKER_TEMP_SEQUENCE: std::sync::atomic::AtomicU64 =
+        std::sync::atomic::AtomicU64::new(0);
+
+    let parent = path.parent().ok_or_else(|| {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "search marker path has no parent directory",
+        )
+    })?;
+    let name = path.file_name().ok_or_else(|| {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "search marker path has no file name",
+        )
+    })?;
+    let pid = std::process::id();
+    let mut last_exists: Option<std::io::Error> = None;
+    for _ in 0..MAX_TEMP_ATTEMPTS {
+        let sequence = MARKER_TEMP_SEQUENCE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let temporary = parent.join(format!("{}.tmp.{pid}.{sequence}", name.to_string_lossy()));
+        match fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&temporary)
+        {
+            Ok(mut file) => {
+                let result = (|| -> std::io::Result<()> {
+                    file.write_all(content.as_bytes())?;
+                    file.sync_all_forced()?;
+                    drop(file);
+                    hawdb_storage::durability::durable_replace_file_now(&temporary, path)
+                })();
+                if let Err(error) = result {
+                    let _ = fs::remove_file(&temporary);
+                    return Err(error.into());
+                }
+                return Ok(());
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+                last_exists = Some(error);
+            }
+            Err(error) => return Err(error.into()),
+        }
+    }
+    Err(last_exists
+        .unwrap_or_else(|| {
+            std::io::Error::new(
+                std::io::ErrorKind::AlreadyExists,
+                "exhausted exclusive temporary names for resident search marker",
+            )
+        })
+        .into())
+}
+
 fn read_search_segment_descriptor(path: &Path) -> Result<Option<SearchSegmentDescriptor>> {
     let descriptor_path = path.join(SEARCH_SEGMENT_DESCRIPTOR_FILE);
     if !fs::try_exists(&descriptor_path)? {
@@ -8746,7 +10444,9 @@ fn read_captured_search_segment_descriptor(
 #[cfg(test)]
 fn encode_search_segment_descriptor_body(descriptor: &SearchSegmentDescriptor) -> String {
     let mut body = String::new();
-    body.push_str(if descriptor.omits_value_summaries() {
+    body.push_str(if descriptor.has_typed_synopses() {
+        "HAWDB_SEARCH_SEGMENTS_V5\n"
+    } else if descriptor.omits_value_summaries() {
         "HAWDB_SEARCH_SEGMENTS_V4\n"
     } else {
         "HAWDB_SEARCH_SEGMENTS_V3\n"
@@ -8793,6 +10493,28 @@ fn encode_search_segment_descriptor_body(descriptor: &SearchSegmentDescriptor) -
                 timestamp_max
             ));
         }
+        if segment.has_typed_synopsis {
+            for (field, syn) in &segment.typed_synopsis {
+                for (kind, range) in [("I", syn.int64), ("T", syn.timestamp_millis)] {
+                    let Some(range) = range else {
+                        continue;
+                    };
+                    let (min_text, max_text) = if range.valid_count > 0 {
+                        (range.min_val.to_string(), range.max_val.to_string())
+                    } else {
+                        (String::new(), String::new())
+                    };
+                    body.push_str(&format!(
+                        "typed\t{}\t{kind}\t{}\t{}\t{}\t{}\t{min_text}\t{max_text}\n",
+                        encode_string(field),
+                        syn.non_null_count,
+                        u8::from(syn.has_null),
+                        u8::from(range.has_malformed),
+                        range.valid_count,
+                    ));
+                }
+            }
+        }
     }
     body
 }
@@ -8801,45 +10523,86 @@ fn decode_search_segment_descriptor_text(text: &str) -> Result<SearchSegmentDesc
     decode_search_segment_descriptor_with_context(text, None, false)
 }
 
-/// Decode a segment descriptor. With `bound_value_summaries`, a value set
-/// above the segment value-summary bounds is omitted while it is decoded, so
-/// a descriptor written before #1746 does not keep document bodies resident.
-fn decode_search_segment_descriptor_with_context(
-    text: &str,
-    task: Option<&hawdb_core::RuntimeTaskContext>,
+/// Incremental line decoder and CRC32C body verifier for segment descriptors.
+pub(crate) struct SearchSegmentDescriptorStreamDecoder {
     bound_value_summaries: bool,
-) -> Result<SearchSegmentDescriptor> {
-    let (body, checksum) = split_checksum(text)?;
-    let mut hasher = hawdb_integrity::Crc32cHasher::new();
-    for chunk in body.as_bytes().chunks(8192) {
-        task.map_or(Ok(()), build_control::checkpoint)?;
-        hasher.update(chunk);
-    }
-    let actual = hasher.finish();
-    if checksum != actual {
-        return Err(HawDBError::Storage(format!(
-            "search segment descriptor checksum mismatch: expected {checksum}, got {actual}"
-        )));
+    retain_metadata: bool,
+    target_documents: Option<usize>,
+    document_count: Option<usize>,
+    segments: Vec<SearchSegmentDescriptorEntry>,
+    current_segment: Option<SearchSegmentDescriptorEntry>,
+    omitted_values_allowed: bool,
+    typed_synopses_allowed: bool,
+    saw_line: bool,
+    seen_typed_meta: BTreeMap<String, (u32, bool, u8)>,
+    // Full decodes precharge the map in Plan::inspect. Streaming validation
+    // instead owns only the current segment's duplicate-detection keys.
+    typed_scratch: Option<hawdb_executor::QueryMemoryLease>,
+    hasher: hawdb_integrity::Crc32cHasher,
+}
+
+impl SearchSegmentDescriptorStreamDecoder {
+    pub(crate) fn new(bound_value_summaries: bool, retain_metadata: bool) -> Self {
+        Self {
+            bound_value_summaries,
+            retain_metadata,
+            target_documents: None,
+            document_count: None,
+            segments: Vec::new(),
+            current_segment: None,
+            omitted_values_allowed: false,
+            typed_synopses_allowed: false,
+            saw_line: false,
+            seen_typed_meta: BTreeMap::new(),
+            typed_scratch: None,
+            hasher: hawdb_integrity::Crc32cHasher::new(),
+        }
     }
 
-    let mut target_documents = None;
-    let mut document_count = None;
-    let mut segments = Vec::new();
-    let mut current_segment = None::<SearchSegmentDescriptorEntry>;
-    // Only a V4 descriptor may mark a value set as omitted.
-    let mut omitted_values_allowed = false;
+    pub(crate) fn streaming(scratch: hawdb_executor::QueryMemoryLease) -> Self {
+        Self {
+            typed_scratch: Some(scratch),
+            ..Self::new(true, false)
+        }
+    }
 
-    for line in body.lines() {
+    fn clear_typed_metadata(&mut self) {
+        self.seen_typed_meta.clear();
+        if let Some(scratch) = &mut self.typed_scratch {
+            scratch.reset();
+        }
+    }
+
+    pub(crate) fn hash_body_bytes(&mut self, bytes: &[u8]) {
+        self.hasher.update(bytes);
+    }
+
+    pub(crate) fn feed_line(
+        &mut self,
+        line: &str,
+        task: Option<&hawdb_core::RuntimeTaskContext>,
+    ) -> Result<()> {
         task.map_or(Ok(()), build_control::checkpoint)?;
+        let is_first_line = !self.saw_line;
+        self.saw_line = true;
         if line == "HAWDB_SEARCH_SEGMENTS_V1"
             || line == "HAWDB_SEARCH_SEGMENTS_V2"
             || line == "HAWDB_SEARCH_SEGMENTS_V3"
+            || line == SEARCH_SEGMENT_DESCRIPTOR_V4_HEADER
+            || line == SEARCH_SEGMENT_DESCRIPTOR_V5_HEADER
         {
-            continue;
-        }
-        if line == SEARCH_SEGMENT_DESCRIPTOR_V4_HEADER {
-            omitted_values_allowed = true;
-            continue;
+            if !is_first_line {
+                return Err(HawDBError::Storage(format!(
+                    "search segment descriptor header appeared after first line: {line}"
+                )));
+            }
+            if line == SEARCH_SEGMENT_DESCRIPTOR_V4_HEADER {
+                self.omitted_values_allowed = true;
+            } else if line == SEARCH_SEGMENT_DESCRIPTOR_V5_HEADER {
+                self.omitted_values_allowed = true;
+                self.typed_synopses_allowed = true;
+            }
+            return Ok(());
         }
         // The longest descriptor production has nine fields. Keep the field
         // table on the stack: rejected input may contain a tab per byte, and
@@ -8857,31 +10620,35 @@ fn decode_search_segment_descriptor_with_context(
         }
         match &fields[..count] {
             ["target_documents", raw] => {
-                target_documents = Some(parse_usize(raw, "search segment target documents")?);
+                self.target_documents = Some(parse_usize(raw, "search segment target documents")?);
             }
             ["document_count", raw] => {
-                document_count = Some(parse_usize(raw, "search segment document count")?);
+                self.document_count = Some(parse_usize(raw, "search segment document count")?);
             }
             ["segment", raw_first, raw_last, raw_count] => {
-                if let Some(segment) = current_segment.take() {
-                    segments.push(segment);
+                if let Some(segment) = self.current_segment.take() {
+                    self.segments.push(segment);
                 }
-                current_segment = Some(SearchSegmentDescriptorEntry {
-                    segment_id: segments.len() as u64,
+                self.clear_typed_metadata();
+                self.current_segment = Some(SearchSegmentDescriptorEntry {
+                    segment_id: self.segments.len() as u64,
                     first_document_id: decode_string(raw_first)?,
                     last_document_id: decode_string(raw_last)?,
                     document_count: parse_usize(raw_count, "search segment document count")?,
                     payload_range: None,
                     metadata: BTreeMap::new(),
+                    has_typed_synopsis: self.typed_synopses_allowed,
+                    typed_synopsis: BTreeMap::new(),
                 });
             }
             ["segment", raw_segment_id, raw_first, raw_last, raw_count, raw_artifact_id, raw_offset, raw_length, raw_checksum] =>
             {
-                if let Some(segment) = current_segment.take() {
-                    segments.push(segment);
+                if let Some(segment) = self.current_segment.take() {
+                    self.segments.push(segment);
                 }
+                self.clear_typed_metadata();
                 let length = parse_u64(raw_length, "search segment payload length")?;
-                current_segment = Some(SearchSegmentDescriptorEntry {
+                self.current_segment = Some(SearchSegmentDescriptorEntry {
                     segment_id: parse_u64(raw_segment_id, "search segment id")?,
                     first_document_id: decode_string(raw_first)?,
                     last_document_id: decode_string(raw_last)?,
@@ -8896,44 +10663,164 @@ fn decode_search_segment_descriptor_with_context(
                         checksum: parse_u64(raw_checksum, "search segment payload checksum")?,
                     }),
                     metadata: BTreeMap::new(),
+                    has_typed_synopsis: self.typed_synopses_allowed,
+                    typed_synopsis: BTreeMap::new(),
                 });
+            }
+            ["typed", raw_field, raw_kind, raw_non_null, raw_has_null, raw_has_malformed, raw_valid_count, raw_min, raw_max] =>
+            {
+                if !self.typed_synopses_allowed {
+                    return Err(HawDBError::Storage(
+                        "search segment descriptor typed synopsis appeared before V5".to_string(),
+                    ));
+                }
+                let Some(segment) = self.current_segment.as_mut() else {
+                    return Err(HawDBError::Storage(
+                        "search segment descriptor typed synopsis appeared before segment"
+                            .to_string(),
+                    ));
+                };
+                let kind_bit = match *raw_kind {
+                    "I" => 1u8,
+                    "T" => 2u8,
+                    other => {
+                        return Err(HawDBError::Storage(format!(
+                            "unknown search segment descriptor typed synopsis kind: {other}"
+                        )));
+                    }
+                };
+                let field_name = decode_string(raw_field)?;
+                let parse_flag = |raw: &str, label: &str| -> Result<bool> {
+                    match raw {
+                        "0" => Ok(false),
+                        "1" => Ok(true),
+                        _ => Err(HawDBError::Storage(format!(
+                            "invalid typed synopsis {label} flag: {raw}"
+                        ))),
+                    }
+                };
+                let non_null_count = raw_non_null.parse::<u32>().map_err(|_| {
+                    HawDBError::Storage(format!(
+                        "invalid typed synopsis non_null_count: {raw_non_null}"
+                    ))
+                })?;
+                let has_null = parse_flag(raw_has_null, "has_null")?;
+                let has_malformed = parse_flag(raw_has_malformed, "has_malformed")?;
+                let valid_count = raw_valid_count.parse::<u32>().map_err(|_| {
+                    HawDBError::Storage(format!(
+                        "invalid typed synopsis valid_count: {raw_valid_count}"
+                    ))
+                })?;
+                let (min_val, max_val) = if valid_count == 0 {
+                    if !raw_min.is_empty() || !raw_max.is_empty() {
+                        return Err(HawDBError::Storage(
+                            "typed synopsis with valid_count=0 must have empty min/max".to_string(),
+                        ));
+                    }
+                    (0, 0)
+                } else {
+                    let min_val = raw_min.parse::<i64>().map_err(|_| {
+                        HawDBError::Storage(format!("invalid typed synopsis min: {raw_min}"))
+                    })?;
+                    let max_val = raw_max.parse::<i64>().map_err(|_| {
+                        HawDBError::Storage(format!("invalid typed synopsis max: {raw_max}"))
+                    })?;
+                    (min_val, max_val)
+                };
+                let range = typed_predicates::TypedI64RangeSynopsis {
+                    min_val,
+                    max_val,
+                    valid_count,
+                    has_malformed,
+                };
+                range.validate(segment.document_count, non_null_count, has_null)?;
+                match self.seen_typed_meta.get_mut(&field_name) {
+                    Some((prev_non_null, prev_has_null, kinds)) => {
+                        if (*kinds & kind_bit) != 0 {
+                            return Err(HawDBError::Storage(format!(
+                                "duplicate typed synopsis entry for field {field_name} kind {raw_kind}"
+                            )));
+                        }
+                        if *prev_non_null != non_null_count || *prev_has_null != has_null {
+                            return Err(HawDBError::Storage(
+                                "typed synopsis kinds disagree on non_null_count or has_null"
+                                    .to_string(),
+                            ));
+                        }
+                        *kinds |= kind_bit;
+                    }
+                    None => {
+                        if let Some(scratch) = &mut self.typed_scratch {
+                            scratch.grow(build_memory::checked_add(
+                                build_memory::MAP_ENTRY_BYTES,
+                                build_memory::checked_add(
+                                    field_name.len(),
+                                    std::mem::size_of::<(u32, bool, u8)>(),
+                                )?,
+                            )?)?;
+                        }
+                        self.seen_typed_meta
+                            .insert(field_name.clone(), (non_null_count, has_null, kind_bit));
+                    }
+                }
+                if self.retain_metadata {
+                    let entry = segment.typed_synopsis.entry(field_name).or_default();
+                    entry.non_null_count = non_null_count;
+                    entry.has_null = has_null;
+                    match kind_bit {
+                        1 => entry.int64 = Some(range),
+                        2 => entry.timestamp_millis = Some(range),
+                        _ => unreachable!("validated kind"),
+                    }
+                    entry.validate_for_segment(segment.document_count)?;
+                }
             }
             ["field", raw_field, raw_present_count, raw_values, ranges @ ..]
                 if matches!(ranges.len(), 0 | 2 | 4) =>
             {
-                let Some(segment) = current_segment.as_mut() else {
+                let Some(segment) = self.current_segment.as_mut() else {
                     return Err(HawDBError::Storage(
                         "search segment descriptor field appeared before segment".to_string(),
                     ));
                 };
-                let (values, values_omitted) = decode_segment_value_summary(
-                    raw_values,
-                    omitted_values_allowed,
-                    bound_value_summaries,
-                )?;
-                segment.metadata.insert(
-                    decode_string(raw_field)?,
-                    SearchSegmentFieldSummary {
-                        present_count: parse_usize(
-                            raw_present_count,
-                            "search segment field present count",
-                        )?,
-                        values,
-                        values_omitted,
-                        numeric_range: match ranges {
-                            [raw_numeric_min, raw_numeric_max, ..] => {
-                                decode_search_numeric_range(raw_numeric_min, raw_numeric_max)?
-                            }
-                            _ => None,
+                let present_count =
+                    parse_usize(raw_present_count, "search segment field present count")?;
+                let numeric_range = match ranges {
+                    [raw_numeric_min, raw_numeric_max, ..] => {
+                        decode_search_numeric_range(raw_numeric_min, raw_numeric_max)?
+                    }
+                    _ => None,
+                };
+                let timestamp_range = match ranges {
+                    [_, _, raw_timestamp_min, raw_timestamp_max] => {
+                        decode_search_timestamp_range(raw_timestamp_min, raw_timestamp_max)?
+                    }
+                    _ => None,
+                };
+                if self.retain_metadata {
+                    let (values, values_omitted) = decode_segment_value_summary(
+                        raw_values,
+                        self.omitted_values_allowed,
+                        self.bound_value_summaries,
+                    )?;
+                    segment.metadata.insert(
+                        decode_string(raw_field)?,
+                        SearchSegmentFieldSummary {
+                            present_count,
+                            values,
+                            values_omitted,
+                            numeric_range,
+                            timestamp_range,
                         },
-                        timestamp_range: match ranges {
-                            [_, _, raw_timestamp_min, raw_timestamp_max] => {
-                                decode_search_timestamp_range(raw_timestamp_min, raw_timestamp_max)?
-                            }
-                            _ => None,
-                        },
-                    },
-                );
+                    );
+                } else {
+                    let _ = decode_string(raw_field)?;
+                    validate_segment_value_summary(
+                        raw_values,
+                        self.omitted_values_allowed,
+                        self.bound_value_summaries,
+                    )?;
+                }
             }
             [""] => {}
             _ => {
@@ -8942,21 +10829,97 @@ fn decode_search_segment_descriptor_with_context(
                 )));
             }
         }
+        Ok(())
     }
-    if let Some(segment) = current_segment.take() {
-        segments.push(segment);
-    }
-    validate_search_segment_payload_ranges(&segments)?;
 
-    Ok(SearchSegmentDescriptor {
-        target_documents: target_documents.ok_or_else(|| {
-            HawDBError::Storage("search segment descriptor missing target_documents".to_string())
-        })?,
-        document_count: document_count.ok_or_else(|| {
-            HawDBError::Storage("search segment descriptor missing document_count".to_string())
-        })?,
-        segments,
-    })
+    pub(crate) fn segment_count(&self) -> usize {
+        self.segments.len() + usize::from(self.current_segment.is_some())
+    }
+
+    pub(crate) fn segment_bytes_since(&self, accounted: usize) -> Result<usize> {
+        let mut total = 0usize;
+        for segment in self
+            .segments
+            .iter()
+            .chain(self.current_segment.iter())
+            .skip(accounted)
+        {
+            let typed_bytes = segment
+                .typed_synopsis
+                .iter()
+                .try_fold(0usize, |acc, (k, _)| {
+                    build_memory::checked_add(
+                        acc,
+                        build_memory::checked_add(
+                            build_memory::MAP_ENTRY_BYTES,
+                            build_memory::checked_add(
+                                k.capacity(),
+                                std::mem::size_of::<typed_predicates::TypedFieldSynopsis>(),
+                            )?,
+                        )?,
+                    )
+                })?;
+            total = build_memory::checked_add(
+                total,
+                build_memory::checked_add(
+                    std::mem::size_of::<SearchSegmentDescriptorEntry>(),
+                    build_memory::checked_add(
+                        typed_bytes,
+                        build_memory::checked_add(
+                            segment.first_document_id.capacity(),
+                            segment.last_document_id.capacity(),
+                        )?,
+                    )?,
+                )?,
+            )?;
+        }
+        Ok(total)
+    }
+
+    pub(crate) fn finish(mut self, expected_checksum: u64) -> Result<SearchSegmentDescriptor> {
+        let actual = self.hasher.finish();
+        if expected_checksum != actual {
+            return Err(HawDBError::Storage(format!(
+                "search segment descriptor checksum mismatch: expected {expected_checksum}, got {actual}"
+            )));
+        }
+        if let Some(segment) = self.current_segment.take() {
+            self.segments.push(segment);
+        }
+        validate_search_segment_payload_ranges(&self.segments)?;
+
+        Ok(SearchSegmentDescriptor {
+            target_documents: self.target_documents.ok_or_else(|| {
+                HawDBError::Storage(
+                    "search segment descriptor missing target_documents".to_string(),
+                )
+            })?,
+            document_count: self.document_count.ok_or_else(|| {
+                HawDBError::Storage("search segment descriptor missing document_count".to_string())
+            })?,
+            segments: self.segments,
+        })
+    }
+}
+
+/// Decode a segment descriptor. With `bound_value_summaries`, a value set
+/// above the segment value-summary bounds is omitted while it is decoded, so
+/// a descriptor written before #1746 does not keep document bodies resident.
+fn decode_search_segment_descriptor_with_context(
+    text: &str,
+    task: Option<&hawdb_core::RuntimeTaskContext>,
+    bound_value_summaries: bool,
+) -> Result<SearchSegmentDescriptor> {
+    let (body, checksum) = split_checksum(text)?;
+    let mut decoder = SearchSegmentDescriptorStreamDecoder::new(bound_value_summaries, true);
+    for chunk in body.as_bytes().chunks(8192) {
+        task.map_or(Ok(()), build_control::checkpoint)?;
+        decoder.hash_body_bytes(chunk);
+    }
+    for line in body.lines() {
+        decoder.feed_line(line, task)?;
+    }
+    decoder.finish(checksum)
 }
 
 fn validate_search_segment_payload_ranges(segments: &[SearchSegmentDescriptorEntry]) -> Result<()> {
@@ -9085,10 +11048,15 @@ const SEARCH_SEGMENT_OMITTED_VALUES: &str = "~";
 /// requires reader version 4 (`docs/SEARCH_PROJECTION_MANIFEST_VERSION.md`).
 const SEARCH_SEGMENT_DESCRIPTOR_V4_HEADER: &str = "HAWDB_SEARCH_SEGMENTS_V4";
 
-fn decode_segment_value_summary(
+/// Header of an opt-in descriptor carrying exact `i64` / timestamp-millis typed
+/// metadata synopses. Requires manifest reader version 10.
+const SEARCH_SEGMENT_DESCRIPTOR_V5_HEADER: &str = "HAWDB_SEARCH_SEGMENTS_V5";
+
+fn decode_segment_value_summary_inner(
     input: &str,
     omitted_values_allowed: bool,
     bound_value_summaries: bool,
+    retain: bool,
 ) -> Result<(BTreeSet<String>, bool)> {
     if input == SEARCH_SEGMENT_OMITTED_VALUES {
         if !omitted_values_allowed {
@@ -9098,11 +11066,15 @@ fn decode_segment_value_summary(
         }
         return Ok((BTreeSet::new(), true));
     }
+    if input.is_empty() {
+        return Ok((BTreeSet::new(), false));
+    }
     if bound_value_summaries && segment_values_exceed_summary_bounds(input) {
         // Each hex pair is one value byte. Validate the column without
         // materializing the values it would have retained.
         for value in input.split(',') {
-            if value.len() % 2 != 0 || !value.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+            if !value.len().is_multiple_of(2) || !value.bytes().all(|byte| byte.is_ascii_hexdigit())
+            {
                 return Err(HawDBError::Storage(format!(
                     "invalid search segment descriptor hex value of {} bytes",
                     value.len()
@@ -9111,7 +11083,31 @@ fn decode_segment_value_summary(
         }
         return Ok((BTreeSet::new(), true));
     }
-    Ok((decode_segment_values(input)?, false))
+    if retain {
+        Ok((decode_segment_values(input)?, false))
+    } else {
+        for value in input.split(',') {
+            let _ = decode_string(value)?;
+        }
+        Ok((BTreeSet::new(), false))
+    }
+}
+
+fn validate_segment_value_summary(
+    input: &str,
+    omitted_values_allowed: bool,
+    bound_value_summaries: bool,
+) -> Result<()> {
+    decode_segment_value_summary_inner(input, omitted_values_allowed, bound_value_summaries, false)
+        .map(|_| ())
+}
+
+fn decode_segment_value_summary(
+    input: &str,
+    omitted_values_allowed: bool,
+    bound_value_summaries: bool,
+) -> Result<(BTreeSet<String>, bool)> {
+    decode_segment_value_summary_inner(input, omitted_values_allowed, bound_value_summaries, true)
 }
 
 /// Whether a hex value column exceeds the segment value-summary bounds. Each
@@ -9235,7 +11231,7 @@ fn decode_string(input: &str) -> Result<String> {
     String::from_utf8(bytes).map_err(|error| HawDBError::Storage(error.to_string()))
 }
 
-fn split_checksum(text: &str) -> Result<(&str, u64)> {
+pub(crate) fn split_checksum(text: &str) -> Result<(&str, u64)> {
     let Some((body, footer)) = text.rsplit_once("checksum\t") else {
         return Err(HawDBError::Storage(
             "search projection missing checksum footer".to_string(),
@@ -9527,20 +11523,908 @@ fn test_temp_dir() -> PathBuf {
 }
 
 #[cfg(test)]
+mod borrowed_ranking_tests {
+    use super::*;
+    use std::borrow::Cow;
+
+    #[test]
+    fn ranked_scores_and_window_ranks_borrow_without_cloning_ids() {
+        let scores = BTreeMap::from([
+            ("c".to_string(), 1.0),
+            ("b".to_string(), 2.0),
+            ("a".to_string(), 2.0),
+            ("d".to_string(), 0.5),
+        ]);
+        let ranks = ranked_scores(&scores);
+        assert_eq!(
+            ranks,
+            BTreeMap::from([("a", 1usize), ("b", 2), ("c", 3), ("d", 4)])
+        );
+
+        let full = window_ranks(&ranks, None);
+        assert!(matches!(full, Cow::Borrowed(_)));
+        assert!(std::ptr::eq(full.as_ref(), &ranks));
+
+        let windowed = window_ranks(&ranks, Some(2));
+        assert!(matches!(windowed, Cow::Owned(_)));
+        assert_eq!(
+            windowed.as_ref(),
+            &BTreeMap::from([("a", 1usize), ("b", 2)])
+        );
+
+        assert_eq!(top_ranked_ids(full.as_ref(), 3), vec!["a", "b", "c"]);
+        let top = top_ranked_candidates(full.as_ref(), &scores, 2);
+        assert_eq!(top.len(), 2);
+        assert_eq!(top[0].id, "a");
+        assert_eq!(top[0].rank, 1);
+        assert_eq!(top[0].score, 2.0);
+        assert_eq!(top[1].id, "b");
+        assert_eq!(top[1].rank, 2);
+        assert_eq!(top[1].score, 2.0);
+
+        let tied = BTreeMap::from([("b", 1usize), ("a", 1usize), ("c", 2usize)]);
+        assert_eq!(top_ranked_ids(&tied, 2), vec!["a", "b"]);
+    }
+
+    #[test]
+    fn top_ranked_bounded_and_select_nth_match_full_sort_with_ties_and_missing_scores() {
+        let mut ranks = BTreeMap::new();
+        let mut scores = BTreeMap::new();
+        for i in 0..180usize {
+            let id = format!("doc_{i:03}");
+            // Deliberately create rank ties across non-monotonic IDs.
+            let rank = (i * 37) % 19 + 1;
+            ranks.insert(id.clone(), rank);
+            if i % 7 != 0 {
+                scores.insert(id, (rank as f64) * 0.5);
+            }
+        }
+        let mut expected_ids: Vec<(String, usize)> =
+            ranks.iter().map(|(k, &v)| (k.clone(), v)).collect();
+        expected_ids.sort_by(|a, b| a.1.cmp(&b.1).then_with(|| a.0.cmp(&b.0)));
+
+        let mut expected_cands: Vec<(String, usize, f64)> = ranks
+            .iter()
+            .filter_map(|(k, &r)| scores.get(k).map(|&s| (k.clone(), r, s)))
+            .collect();
+        expected_cands.sort_by(|a, b| a.1.cmp(&b.1).then_with(|| a.0.cmp(&b.0)));
+
+        for limit in [0, 1, 10, 64, 65, 80, 180, 250] {
+            let got_ids = top_ranked_ids(&ranks, limit);
+            let want_ids: Vec<String> = expected_ids
+                .iter()
+                .take(limit)
+                .map(|(id, _)| id.clone())
+                .collect();
+            assert_eq!(
+                got_ids, want_ids,
+                "top_ranked_ids mismatch at limit={limit}"
+            );
+
+            let got_cands = top_ranked_candidates(&ranks, &scores, limit);
+            let want_cands: Vec<SearchRetrieverCandidate> = expected_cands
+                .iter()
+                .take(limit)
+                .map(|(id, rank, score)| SearchRetrieverCandidate {
+                    id: id.clone(),
+                    rank: *rank,
+                    score: *score,
+                })
+                .collect();
+            assert_eq!(
+                got_cands, want_cands,
+                "top_ranked_candidates mismatch at limit={limit}"
+            );
+        }
+        assert!(top_ranked_ids(&BTreeMap::<&str, usize>::new(), 10).is_empty());
+        assert!(top_ranked_candidates(&ranks, &BTreeMap::new(), 10).is_empty());
+    }
+
+    #[test]
+    fn top_ranked_candidates_stack_buffer_handles_cap_boundaries_and_ties() {
+        for total in [TOP_RANKED_BOUNDED_LIMIT, TOP_RANKED_BOUNDED_LIMIT + 1] {
+            let mut ranks = BTreeMap::new();
+            let mut scores = BTreeMap::new();
+            for i in 0..total {
+                let id = format!("k_{:03}", total - i);
+                // Force ties across all ranks including the boundary slot.
+                let rank = (i % 8) + 1;
+                ranks.insert(id.clone(), rank);
+                scores.insert(id, (rank as f64) * 1.5);
+            }
+            let mut expected: Vec<(String, usize, f64)> = ranks
+                .iter()
+                .map(|(k, &r)| (k.clone(), r, scores[k]))
+                .collect();
+            expected.sort_by(|a, b| a.1.cmp(&b.1).then_with(|| a.0.cmp(&b.0)));
+            for limit in [0, 1, TOP_RANKED_BOUNDED_LIMIT, TOP_RANKED_BOUNDED_LIMIT + 1] {
+                let got = top_ranked_candidates(&ranks, &scores, limit);
+                let want: Vec<SearchRetrieverCandidate> = expected
+                    .iter()
+                    .take(limit)
+                    .map(|(id, rank, score)| SearchRetrieverCandidate {
+                        id: id.clone(),
+                        rank: *rank,
+                        score: *score,
+                    })
+                    .collect();
+                assert_eq!(got, want, "mismatch for total={total}, limit={limit}");
+            }
+        }
+        // Disjoint ranks/scores yields an empty result without panicking when
+        // `cap` stays within the stack buffer.
+        let ranks = BTreeMap::from([("a", 1usize), ("b", 2)]);
+        let scores = BTreeMap::from([("c".to_string(), 1.0)]);
+        assert!(top_ranked_candidates(&ranks, &scores, 2).is_empty());
+        // Partial overlap stops cleanly with `len < cap`.
+        let scores = BTreeMap::from([("b".to_string(), 3.0), ("c".to_string(), 1.0)]);
+        assert_eq!(
+            top_ranked_candidates(&ranks, &scores, TOP_RANKED_BOUNDED_LIMIT),
+            vec![SearchRetrieverCandidate {
+                id: "b".to_string(),
+                rank: 2,
+                score: 3.0,
+            }]
+        );
+    }
+
+    #[test]
+    fn bounded_positive_vector_top_matches_full_rank_and_falls_back_on_edge_cases() {
+        let mut scores = BTreeMap::new();
+        for i in 0..140usize {
+            let id = format!("doc_{i:03}");
+            let score = ((i * 29) % 17 + 1) as f64 * 0.25;
+            scores.insert(id, score);
+        }
+        let ranks = ranked_scores(&scores);
+        let mut full_order: Vec<(&str, f64, usize)> = scores
+            .iter()
+            .map(|(id, &score)| (id.as_str(), score, ranks[id.as_str()]))
+            .collect();
+        full_order.sort_by_key(|&(_, _, rank)| rank);
+
+        for cap in [0, 1, 10, 32, 64] {
+            let top = bounded_positive_vector_top(&scores, cap).expect("bounded fast path");
+            let expected: Vec<(&str, f64)> = full_order
+                .iter()
+                .take(cap)
+                .map(|&(id, score, _)| (id, score))
+                .collect();
+            assert_eq!(top, expected, "bounded top mismatch at cap={cap}");
+        }
+        assert!(bounded_positive_vector_top(&scores, 65).is_none());
+        assert_eq!(
+            bounded_positive_vector_top(&BTreeMap::new(), 10),
+            Some(Vec::new())
+        );
+
+        for bad in [0.0, -0.0, -1.0, f64::NAN, f64::INFINITY] {
+            let mut with_bad = scores.clone();
+            with_bad.insert("zzz".to_string(), bad);
+            assert!(
+                bounded_positive_vector_top(&with_bad, 10).is_none(),
+                "expected fallback for score={bad}"
+            );
+            assert!(
+                bounded_positive_vector_top(&with_bad, 0).is_none(),
+                "expected fallback at cap=0 for score={bad}"
+            );
+        }
+
+        for rank_window in [None, Some(0), Some(3), Some(10), Some(1000)] {
+            for (offset, limit) in [(0, 10), (2, 5), (0, 0), (5, 0), (138, 10), (200, 10)] {
+                let page_end = offset + limit;
+                let window_ranks = window_ranks(&ranks, rank_window);
+                let expected_top_ids = top_ranked_ids(window_ranks.as_ref(), limit);
+                let expected_top_cands =
+                    top_ranked_candidates(window_ranks.as_ref(), &scores, limit);
+                let expected_window_len = window_ranks.len();
+
+                let Some(top) = bounded_positive_vector_top(&scores, page_end) else {
+                    assert!(
+                        page_end > TOP_RANKED_BOUNDED_LIMIT,
+                        "unexpected fallback at page_end={page_end}"
+                    );
+                    continue;
+                };
+                let got_window_len = rank_window.map_or(scores.len(), |w| w.min(scores.len()));
+                let retriever_top_len = limit.min(got_window_len).min(top.len());
+                let got_top_ids: Vec<String> = top[..retriever_top_len]
+                    .iter()
+                    .map(|&(id, _)| id.to_owned())
+                    .collect();
+                let got_top_cands: Vec<SearchRetrieverCandidate> = top[..retriever_top_len]
+                    .iter()
+                    .enumerate()
+                    .map(|(index, &(id, score))| SearchRetrieverCandidate {
+                        id: id.to_owned(),
+                        rank: index + 1,
+                        score,
+                    })
+                    .collect();
+                assert_eq!(got_window_len, expected_window_len);
+                assert_eq!(got_top_ids, expected_top_ids);
+                assert_eq!(got_top_cands, expected_top_cands);
+
+                let expected_page: Vec<(&str, usize, f64)> = full_order
+                    .iter()
+                    .skip(offset)
+                    .take(limit)
+                    .map(|&(id, score, rank)| (id, rank, score))
+                    .collect();
+                let got_page: Vec<(&str, usize, f64)> = top
+                    .iter()
+                    .enumerate()
+                    .skip(offset)
+                    .take(limit)
+                    .map(|(index, &(id, score))| (id, index + 1, score))
+                    .collect();
+                assert_eq!(got_page, expected_page);
+            }
+        }
+    }
+
+    #[test]
+    fn bounded_positive_vector_top_indices_matches_btreemap_and_handles_edges() {
+        let mut map = BTreeMap::new();
+        let mut raw = Vec::new();
+        // Insert in reverse/mixed order with deliberate score ties.
+        for i in (0..140usize).rev() {
+            let id = format!("doc_{i:03}");
+            let score = ((i * 29) % 17 + 1) as f64 * 0.25;
+            map.insert(id.clone(), score);
+            raw.push(hawdb_executor::VectorRawScore { id, score });
+        }
+        for cap in [0, 1, 10, 32, 64] {
+            let expected = bounded_positive_vector_top(&map, cap).expect("bounded map");
+            let got: Vec<(&str, f64)> = bounded_positive_vector_top_indices(&raw, cap)
+                .expect("bounded slice")
+                .into_iter()
+                .map(|index| (raw[index].id.as_str(), raw[index].score))
+                .collect();
+            assert_eq!(got, expected, "mismatch at cap={cap}");
+        }
+        assert!(bounded_positive_vector_top_indices(&raw, 65).is_none());
+        assert_eq!(
+            bounded_positive_vector_top_indices(&[], 10),
+            Some(Vec::new())
+        );
+        for bad in [0.0, -0.0, -1.0, f64::NAN, f64::INFINITY] {
+            let mut with_bad = raw.clone();
+            with_bad.push(hawdb_executor::VectorRawScore {
+                id: "zzz".to_string(),
+                score: bad,
+            });
+            assert!(
+                bounded_positive_vector_top_indices(&with_bad, 10).is_none(),
+                "expected fallback for score={bad}"
+            );
+            assert!(
+                bounded_positive_vector_top_indices(&with_bad, 0).is_none(),
+                "expected fallback at cap=0 for score={bad}"
+            );
+        }
+        // Filtered Vector and Hybrid search exercise Cow::Borrowed metadata_filters
+        // and lazy BTreeMap conversion from Vec<VectorRawScore>.
+        #[cfg(feature = "vector-search")]
+        {
+            let mut index = SearchIndex::in_memory();
+            for (id, team, text, emb) in [
+                ("doc_b", "alpha", "rust vector search", vec![1.0, 0.0]),
+                ("doc_a", "alpha", "vector index rust", vec![1.0, 0.0]),
+                ("doc_c", "beta", "rust vector search", vec![1.0, 0.0]),
+            ] {
+                index
+                    .upsert(SearchDocument {
+                        id: id.to_string(),
+                        title: String::new(),
+                        content: text.to_string(),
+                        embedding: Some(emb),
+                        metadata: BTreeMap::from([("team".to_string(), team.to_string())]),
+                    })
+                    .expect("upsert doc");
+            }
+            let filters = BTreeMap::from([("team".to_string(), "alpha".to_string())]);
+            let opts = SearchQueryOptions {
+                limit: 10,
+                offset: 0,
+                rank_window: None,
+                fusion_weights: SearchFusionWeights {
+                    vector_weight: 0.7,
+                    text_weight: 0.3,
+                },
+                metadata_filters: filters.clone(),
+                policy_epoch: None,
+            };
+            let vector_res = index
+                .search_with_options("", Some(&[1.0, 0.0]), SearchMode::Vector, opts.clone())
+                .expect("filtered vector search");
+            assert_eq!(
+                vector_res
+                    .hits
+                    .iter()
+                    .map(|hit| hit.id.as_str())
+                    .collect::<Vec<_>>(),
+                vec!["doc_a", "doc_b"],
+                "tied scores must break by ascending doc id"
+            );
+            assert_eq!(
+                vector_res.retrievers[0]
+                    .input_candidate_set
+                    .metadata_filters,
+                filters
+            );
+            #[cfg(feature = "full-text-search")]
+            {
+                let hybrid_res = index
+                    .search_with_options("vector", Some(&[1.0, 0.0]), SearchMode::Hybrid, opts)
+                    .expect("filtered hybrid search");
+                assert_eq!(
+                    hybrid_res
+                        .hits
+                        .iter()
+                        .map(|hit| hit.id.as_str())
+                        .collect::<Vec<_>>(),
+                    vec!["doc_a", "doc_b"]
+                );
+            }
+        }
+    }
+
+    #[cfg(feature = "vector-search")]
+    #[test]
+    fn vector_mode_bounded_fast_path_matches_fallback_across_windows_and_offsets() {
+        let mut index = SearchIndex::in_memory();
+        for i in 0..80usize {
+            let angle = (i % 12) as f32 * 0.1;
+            index
+                .upsert(SearchDocument {
+                    id: format!("doc_{i:03}"),
+                    title: String::new(),
+                    content: String::new(),
+                    embedding: Some(vec![angle.cos(), angle.sin()]),
+                    metadata: BTreeMap::from([
+                        ("kind".to_string(), "note".to_string()),
+                        ("external_id".to_string(), format!("ext_{i:03}")),
+                        ("source_id".to_string(), format!("src_{i:03}")),
+                    ]),
+                })
+                .expect("upsert doc");
+        }
+        let query = [1.0f32, 0.0f32];
+        let fusion_weights = SearchFusionWeights {
+            vector_weight: 0.7,
+            text_weight: 0.3,
+        };
+
+        for (rank_window, offset, limit) in [
+            (None, 0, 10),
+            (Some(0), 0, 5),
+            (Some(3), 0, 10),
+            (Some(5), 2, 4),
+            (Some(20), 0, 0),
+            (None, 78, 10),
+            (None, 90, 10),
+            (Some(4), 0, 64),
+            (Some(4), 0, 65),
+        ] {
+            let options = SearchQueryOptions {
+                limit,
+                offset,
+                rank_window,
+                fusion_weights,
+                metadata_filters: BTreeMap::new(),
+                policy_epoch: None,
+            };
+            let result = index
+                .search_with_options("", Some(&query), SearchMode::Vector, options)
+                .expect("vector search");
+            assert_eq!(result.total_hits, 80);
+            assert_eq!(result.truncated, 80 > offset + limit);
+            let vec_ret = result
+                .retrievers
+                .iter()
+                .find(|r| r.name == "vector")
+                .expect("vector retriever");
+            let expected_win = rank_window.map_or(80, |w| w.min(80));
+            assert_eq!(vec_ret.candidate_set.cardinality, expected_win);
+            assert_eq!(vec_ret.top_hit_ids.len(), limit.min(expected_win));
+            assert_eq!(vec_ret.top_candidates.len(), limit.min(expected_win));
+            let expected_hit_len = 80usize.saturating_sub(offset).min(limit);
+            assert_eq!(result.hits.len(), expected_hit_len);
+            for (i, hit) in result.hits.iter().enumerate() {
+                let rank = offset + i + 1;
+                assert_eq!(hit.vector_rank, Some(rank));
+                assert_eq!(hit.text_rank, None);
+                assert_eq!(hit.text_score, 0.0);
+                let expected_vrrf = rrf_child_score(Some(rank));
+                assert!((hit.vector_rrf_score - expected_vrrf).abs() < 1e-15);
+                assert!(
+                    (hit.rrf_score - weighted_rrf_score(expected_vrrf, 0.0, fusion_weights)).abs()
+                        < 1e-15
+                );
+                if offset == 0 && i < vec_ret.top_candidates.len() {
+                    assert_eq!(hit.id, vec_ret.top_candidates[i].id);
+                    assert_eq!(vec_ret.top_candidates[i].rank, rank);
+                    assert_eq!(hit.score, vec_ret.top_candidates[i].score);
+                }
+            }
+            if offset == 0 && rank_window.is_none() && limit <= 64 {
+                assert_eq!(
+                    result
+                        .hits
+                        .iter()
+                        .map(|h| h.id.as_str())
+                        .collect::<Vec<_>>(),
+                    vec_ret
+                        .top_hit_ids
+                        .iter()
+                        .map(String::as_str)
+                        .collect::<Vec<_>>()
+                );
+            }
+        }
+
+        // Direct parity check against the limit=65 fallback path for the same rank_window.
+        let fallback_res = index
+            .search_with_options(
+                "",
+                Some(&query),
+                SearchMode::Vector,
+                SearchQueryOptions {
+                    limit: 65,
+                    offset: 0,
+                    rank_window: Some(12),
+                    fusion_weights,
+                    metadata_filters: BTreeMap::new(),
+                    policy_epoch: None,
+                },
+            )
+            .expect("fallback vector search");
+        let fast_res = index
+            .search_with_options(
+                "",
+                Some(&query),
+                SearchMode::Vector,
+                SearchQueryOptions {
+                    limit: 10,
+                    offset: 0,
+                    rank_window: Some(12),
+                    fusion_weights,
+                    metadata_filters: BTreeMap::new(),
+                    policy_epoch: None,
+                },
+            )
+            .expect("fast path vector search");
+        assert_eq!(fast_res.total_hits, fallback_res.total_hits);
+        assert_eq!(fast_res.hits, fallback_res.hits[..10]);
+        assert_eq!(
+            fast_res.retrievers[0].candidate_set.cardinality,
+            fallback_res.retrievers[0].candidate_set.cardinality
+        );
+        assert_eq!(
+            fast_res.retrievers[0].top_hit_ids,
+            fallback_res.retrievers[0].top_hit_ids[..10]
+        );
+        assert_eq!(
+            fast_res.retrievers[0].top_candidates,
+            fallback_res.retrievers[0].top_candidates[..10]
+        );
+    }
+}
+
+#[cfg(test)]
+mod filter_summary_tests {
+    use super::*;
+
+    fn doc(id: &str, meta: &[(&str, &str)]) -> SearchDocument {
+        SearchDocument {
+            id: id.into(),
+            title: String::new(),
+            content: String::new(),
+            embedding: None,
+            metadata: meta
+                .iter()
+                .map(|(k, v)| ((*k).to_string(), (*v).to_string()))
+                .collect(),
+        }
+    }
+
+    fn assert_pruner_parity(
+        summary: &SegmentSummary,
+        predicates: &SearchPredicateSet,
+        direct: bool,
+        mut legacy_single: impl FnMut(&SearchPredicate) -> bool,
+    ) {
+        let old_result = !predicates.is_unsatisfiable()
+            && predicates.predicates().iter().all(|predicate| {
+                legacy_single(predicate)
+                    && search_storage_scan_predicate(predicate).is_none_or(|scan_pred| {
+                        SegmentPruner::new(summary)
+                            .evaluate(&scan_pred)
+                            .should_open_payload()
+                    })
+            });
+        assert_eq!(
+            direct, old_result,
+            "parity mismatch with legacy SegmentPruner path on {predicates:?}"
+        );
+    }
+
+    #[test]
+    fn direct_may_match_predicates_matches_segment_pruner_and_borrows_values() {
+        let docs = [
+            doc(
+                "d1",
+                &[
+                    ("bucket", "b1"),
+                    ("kind", "NOTE"),
+                    ("score", "10"),
+                    ("ts", "2026-01-01T00:00:00Z"),
+                    ("title_tag", "Alpha"),
+                ],
+            ),
+            doc(
+                "d2",
+                &[
+                    ("bucket", "b2"),
+                    ("kind", "task"),
+                    ("score", "20"),
+                    ("ts", "2026-02-01T00:00:00Z"),
+                    ("title_tag", "beta"),
+                ],
+            ),
+        ];
+        let refs = docs.iter().collect::<Vec<_>>();
+        let fields = ["bucket", "kind", "score", "ts", "title_tag", "missing"]
+            .into_iter()
+            .map(str::to_string)
+            .collect::<BTreeSet<_>>();
+
+        let in_mem = SearchFilterSegmentSummary::from_documents(&refs, &fields);
+        assert!(in_mem.values["bucket"]
+            .iter()
+            .all(|value| matches!(value, Cow::Borrowed(_))));
+        let persisted = SearchSegmentDescriptorEntry::from_documents(1, &refs, &fields);
+
+        let mut omitted = persisted.clone();
+        if let Some(field) = omitted.metadata.get_mut("bucket") {
+            field.omit_values();
+        }
+
+        let cases = [
+            SearchPredicateSet::new(vec![SearchPredicate::eq("bucket", "b1")]),
+            SearchPredicateSet::new(vec![SearchPredicate::eq("bucket", "b9")]),
+            SearchPredicateSet::new(vec![SearchPredicate::eq("kind", "note")]),
+            SearchPredicateSet::new(vec![SearchPredicate::eq("kind", "missing")]),
+            SearchPredicateSet::new(vec![SearchPredicate::eq("title_tag", "alpha")]),
+            SearchPredicateSet::new(vec![SearchPredicate::eq("title_tag", "ALPHA")]),
+            SearchPredicateSet::new(vec![SearchPredicate::gte("score", "15")]),
+            SearchPredicateSet::new(vec![SearchPredicate::gt("score", "25")]),
+            SearchPredicateSet::new(vec![SearchPredicate::lte("score", "10")]),
+            SearchPredicateSet::new(vec![SearchPredicate::lt("score", "5")]),
+            SearchPredicateSet::new(vec![SearchPredicate::exists("bucket")]),
+            SearchPredicateSet::new(vec![SearchPredicate::exists("missing")]),
+            SearchPredicateSet::new(vec![SearchPredicate::is_missing("missing")]),
+            SearchPredicateSet::new(vec![SearchPredicate::is_missing("bucket")]),
+            SearchPredicateSet::new(vec![SearchPredicate::in_list(
+                "bucket",
+                ["b2".to_string(), "b3".to_string()],
+            )]),
+            SearchPredicateSet::new(vec![SearchPredicate::in_list(
+                "bucket",
+                Vec::<String>::new(),
+            )]),
+            SearchPredicateSet::new(vec![SearchPredicate::not_in_list(
+                "bucket",
+                ["b1".to_string(), "b2".to_string()],
+            )]),
+            SearchPredicateSet::new(vec![SearchPredicate::not_in_list(
+                "bucket",
+                Vec::<String>::new(),
+            )]),
+            // Multi-predicate conjunctions (both matching and mixed match/miss).
+            SearchPredicateSet::new(vec![
+                SearchPredicate::eq("bucket", "b1"),
+                SearchPredicate::gte("score", "10"),
+            ]),
+            SearchPredicateSet::new(vec![
+                SearchPredicate::eq("bucket", "b1"),
+                SearchPredicate::gt("score", "25"),
+            ]),
+            SearchPredicateSet::unsatisfiable(),
+        ];
+
+        for preds in &cases {
+            let mem_match = in_mem.may_match_predicates(preds);
+            let mem_summary = in_mem.storage_summary_for(preds);
+            assert_pruner_parity(&mem_summary, preds, mem_match, |p| {
+                in_mem.may_match_predicate(p)
+            });
+
+            let disk_match = persisted.may_match_predicates(preds);
+            let disk_summary = persisted.storage_summary_for(preds);
+            assert_pruner_parity(&disk_summary, preds, disk_match, |p| {
+                persisted.may_match_predicate(p)
+            });
+            assert_eq!(mem_match, disk_match, "parity mismatch on {preds:?}");
+
+            if !preds.is_unsatisfiable()
+                && preds
+                    .predicates()
+                    .iter()
+                    .all(|p| p.field().name() == "bucket")
+                && matches!(preds.predicates()[0].op(), SearchPredicateOp::Eq(_))
+            {
+                assert!(omitted.may_match_predicates(preds));
+            }
+        }
+    }
+
+    #[test]
+    fn in_memory_segment_summary_scratch_parity_and_reuse() {
+        let mut owned_docs = Vec::new();
+        for i in 0..48usize {
+            owned_docs.push(doc(
+                &format!("seg1-{i}"),
+                &[
+                    ("bucket", &format!("b{i}")),
+                    ("kind", if i % 2 == 0 { "NOTE" } else { "task" }),
+                    ("score", &format!("{i}")),
+                    ("ts", &format!("2026-01-{:02}T00:00:00Z", (i % 28) + 1)),
+                    ("metadata.tag", &format!("Tag{}", i % 40)),
+                ],
+            ));
+        }
+        let seg1_refs = owned_docs.iter().collect::<Vec<_>>();
+        let seg2_docs = [
+            doc(
+                "seg2-0",
+                &[
+                    ("bucket", "z0"),
+                    ("score", "100"),
+                    ("ts", "2026-05-01T00:00:00Z"),
+                ],
+            ),
+            doc("seg2-1", &[("bucket", "z1")]),
+        ];
+        let seg2_refs = seg2_docs.iter().collect::<Vec<_>>();
+        let empty_refs: Vec<&SearchDocument> = Vec::new();
+        let seg3_docs = [doc(
+            "seg3-0",
+            &[("bucket", "q0"), ("score", "2"), ("metadata.tag", "only")],
+        )];
+        let seg3_refs = seg3_docs.iter().collect::<Vec<_>>();
+
+        let fields = [
+            "bucket",
+            "kind",
+            "score",
+            "ts",
+            "metadata.tag",
+            "missing",
+            "labels",
+        ]
+        .into_iter()
+        .map(str::to_string)
+        .collect::<BTreeSet<_>>();
+
+        let cases = [
+            SearchPredicateSet::new(vec![SearchPredicate::eq("bucket", "b1")]),
+            SearchPredicateSet::new(vec![SearchPredicate::eq("bucket", "b47")]),
+            SearchPredicateSet::new(vec![SearchPredicate::eq("bucket", "z0")]),
+            SearchPredicateSet::new(vec![SearchPredicate::eq("bucket", "q0")]),
+            SearchPredicateSet::new(vec![SearchPredicate::eq("kind", "note")]),
+            SearchPredicateSet::new(vec![SearchPredicate::eq("metadata.tag", "tag39")]),
+            SearchPredicateSet::new(vec![SearchPredicate::eq("metadata.tag", "only")]),
+            SearchPredicateSet::new(vec![SearchPredicate::eq("labels", "any")]),
+            SearchPredicateSet::new(vec![SearchPredicate::gte("score", "40")]),
+            SearchPredicateSet::new(vec![SearchPredicate::gt("score", "99")]),
+            SearchPredicateSet::new(vec![SearchPredicate::lte("score", "3")]),
+            SearchPredicateSet::new(vec![SearchPredicate::lt("score", "2")]),
+            SearchPredicateSet::new(vec![SearchPredicate::gte("ts", "2026-04-01T00:00:00Z")]),
+            SearchPredicateSet::new(vec![SearchPredicate::lt("ts", "2026-01-10T00:00:00Z")]),
+            SearchPredicateSet::new(vec![SearchPredicate::exists("bucket")]),
+            SearchPredicateSet::new(vec![SearchPredicate::exists("kind")]),
+            SearchPredicateSet::new(vec![SearchPredicate::exists("missing")]),
+            SearchPredicateSet::new(vec![SearchPredicate::is_missing("bucket")]),
+            SearchPredicateSet::new(vec![SearchPredicate::is_missing("score")]),
+            SearchPredicateSet::new(vec![SearchPredicate::is_missing("missing")]),
+            SearchPredicateSet::new(vec![SearchPredicate::in_list(
+                "bucket",
+                ["b3".to_string(), "z1".to_string()],
+            )]),
+            SearchPredicateSet::new(vec![SearchPredicate::not_in_list(
+                "bucket",
+                ["q0".to_string()],
+            )]),
+            SearchPredicateSet::new(vec![SearchPredicate::not_in_list(
+                "bucket",
+                ["z0".to_string(), "z1".to_string()],
+            )]),
+            SearchPredicateSet::new(vec![SearchPredicate::not_in_list(
+                "score",
+                ["2".to_string()],
+            )]),
+            SearchPredicateSet::unsatisfiable(),
+        ];
+
+        let mut scratch = InMemorySegmentSummaryScratch::new(&fields);
+        let mut bucket_ptr = None;
+        let mut bucket_cap = 0usize;
+
+        for (seg_name, refs) in [
+            ("seg1_overflow_dedup", seg1_refs.as_slice()),
+            ("seg2_partial_missing_reset", seg2_refs.as_slice()),
+            ("seg_empty", empty_refs.as_slice()),
+            ("seg3_post_empty_reuse", seg3_refs.as_slice()),
+        ] {
+            let expected = SearchFilterSegmentSummary::from_documents(refs, &fields);
+            scratch.populate(refs);
+            assert_eq!(
+                scratch.document_count, expected.document_count,
+                "{seg_name}"
+            );
+            let bucket = scratch.field("bucket").expect("bucket entry");
+            if seg_name == "seg1_overflow_dedup" {
+                assert_eq!(bucket.values.len(), 48);
+                assert!(bucket
+                    .values
+                    .iter()
+                    .all(|value| matches!(value, Cow::Borrowed(_))));
+                assert!(!bucket.values_may_have_duplicates);
+                bucket_ptr = Some(bucket.values.as_ptr());
+                bucket_cap = bucket.values.capacity();
+            } else {
+                assert_eq!(bucket.values.as_ptr(), bucket_ptr.unwrap(), "{seg_name}");
+                assert_eq!(bucket.values.capacity(), bucket_cap, "{seg_name}");
+            }
+            if seg_name == "seg_empty" {
+                for entry in &scratch.fields {
+                    assert_eq!(entry.present_count, 0);
+                    assert!(entry.values.is_empty());
+                    assert!(!entry.values_may_have_duplicates);
+                    assert!(entry.numeric_range.is_none());
+                    assert!(entry.timestamp_range.is_none());
+                }
+            }
+            for preds in &cases {
+                assert_eq!(
+                    scratch.may_match_predicates(preds),
+                    expected.may_match_predicates(preds),
+                    "segment={seg_name} preds={preds:?}"
+                );
+                for pred in preds.predicates() {
+                    assert_eq!(
+                        scratch.may_match_predicate(pred),
+                        expected.may_match_predicate(pred),
+                        "segment={seg_name} pred={pred:?}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn pruning_accumulator_preserves_order_and_kinds_without_inner_sets() {
+        let parsed = SearchPredicateSet::new(vec![
+            SearchPredicate::eq("z_field", "v1"),
+            SearchPredicate::exists("a_field"),
+        ]);
+        let mut acc = SearchFieldPruningAccumulator::new(&parsed);
+        acc.observe_segment(&parsed, |_| true);
+        acc.observe_segment(&parsed, |p| p.field().name() == "z_field");
+        let reports = acc.into_reports();
+        assert_eq!(reports.len(), 2);
+        assert_eq!(reports[0].field, "a_field");
+        assert_eq!(reports[0].value_kind, "presence");
+        assert_eq!(reports[0].operation_kinds, vec!["exists"]);
+        assert_eq!(reports[0].segment_count, 2);
+        assert_eq!(reports[0].scanned_segment_count, 1);
+        assert_eq!(reports[0].pruned_segment_count, 1);
+        assert!(reports[0].value_summary_used);
+        assert_eq!(reports[1].field, "z_field");
+        assert_eq!(reports[1].value_kind, "numeric_or_string");
+        assert_eq!(reports[1].operation_kinds, vec!["eq"]);
+        assert_eq!(reports[1].segment_count, 2);
+        assert_eq!(reports[1].scanned_segment_count, 2);
+        assert_eq!(reports[1].pruned_segment_count, 0);
+        assert!(reports[1].value_summary_used);
+
+        // Verify all 9 operation kinds emit in exact ASCII lexicographical order matching BTreeSet.
+        let mut ops = PruningOpKinds::default();
+        let all_ops = [
+            SearchPredicateOp::NotIn(BTreeSet::new()),
+            SearchPredicateOp::IsMissing,
+            SearchPredicateOp::Lte(SearchScalarValue::String("1".into())),
+            SearchPredicateOp::Lt(SearchScalarValue::String("1".into())),
+            SearchPredicateOp::In(BTreeSet::new()),
+            SearchPredicateOp::Gte(SearchScalarValue::String("1".into())),
+            SearchPredicateOp::Gt(SearchScalarValue::String("1".into())),
+            SearchPredicateOp::Exists,
+            SearchPredicateOp::Eq(SearchScalarValue::String("1".into())),
+        ];
+        for op in &all_ops {
+            ops.insert(op);
+        }
+        assert_eq!(
+            ops.into_vec(),
+            vec!["eq", "exists", "gt", "gte", "in", "lt", "lte", "missing", "not_in"]
+        );
+
+        let mut vk = PruningValueKind::default();
+        assert_eq!(vk.into_string(), "unknown");
+        vk.insert("enum");
+        vk.insert("enum");
+        assert_eq!(vk.into_string(), "enum");
+        vk.insert("numeric_or_string");
+        assert_eq!(vk.into_string(), "mixed");
+    }
+
+    #[test]
+    fn filtered_document_reserve_guards_empty_low_and_skewed_filters() {
+        // 1. Empty filter: 0 allocations.
+        let mut empty = Vec::<usize>::new();
+        let mut reserved = false;
+        reserve_filtered_documents_once(&mut empty, &mut reserved, 0, 512, 4_000);
+        assert!(!reserved);
+        assert_eq!(empty.capacity(), 0);
+
+        // 2. Low selectivity (10 matches): no speculative reserve.
+        let mut low: Vec<usize> = (0..10).collect();
+        let cap_before = low.capacity();
+        let mut reserved = false;
+        reserve_filtered_documents_once(&mut low, &mut reserved, 0, 1_024, 4_000);
+        assert!(!reserved);
+        assert_eq!(low.capacity(), cap_before);
+
+        // 3. Front-loaded skew (64 matches earlier, 0 in current segment): no speculative reserve.
+        let mut skewed: Vec<usize> = (0..64).collect();
+        let cap_before = skewed.capacity();
+        let mut reserved = false;
+        reserve_filtered_documents_once(&mut skewed, &mut reserved, 64, 512, 4_000);
+        assert!(!reserved);
+        assert_eq!(skewed.capacity(), cap_before);
+
+        // 4. Uniform 12.5% (64/512 matched, 3,488 remaining): reserves once with bounded headroom.
+        let mut uniform: Vec<usize> = (0..64).collect();
+        let mut reserved = false;
+        reserve_filtered_documents_once(&mut uniform, &mut reserved, 48, 512, 4_000);
+        assert!(reserved);
+        assert!(uniform.capacity() >= 500, "cap={}", uniform.capacity());
+        assert!(
+            uniform.capacity() <= 64 + 64 * FILTER_RESERVE_MAX_MULTIPLIER,
+            "cap={}",
+            uniform.capacity()
+        );
+        // Subsequent call is a no-op once speculative_reserved is true.
+        let cap_after = uniform.capacity();
+        reserve_filtered_documents_once(&mut uniform, &mut reserved, 48, 640, 4_000);
+        assert_eq!(uniform.capacity(), cap_after);
+
+        // 5. Remaining == 0: marks reserved without allocating.
+        let mut done: Vec<usize> = (0..64).collect();
+        let cap_before = done.capacity();
+        let mut reserved = false;
+        reserve_filtered_documents_once(&mut done, &mut reserved, 48, 512, 512);
+        assert!(reserved);
+        assert_eq!(done.capacity(), cap_before);
+    }
+}
+
+#[cfg(test)]
 mod tests;
 
 mod graph_store_adapter;
 
 fn resident_exact_vector_search_capacity(
-    document_count: usize,
     working_bytes: usize,
     max_document_id_bytes: usize,
 ) -> usize {
     use hawdb_executor::{VectorCandidate, VectorRawScore};
     let id = max_document_id_bytes;
     let candidates = working_bytes / (2 * size_of::<VectorCandidate>()).saturating_add(id).max(1);
-    let lookup = document_count.saturating_mul(3 * size_of::<(&str, &SearchDocument)>());
-    let rerank = working_bytes.saturating_sub(lookup)
+    let rerank = working_bytes
         / size_of::<VectorCandidate>()
             .saturating_add(size_of::<VectorRawScore>())
             .saturating_add(id.saturating_mul(2))

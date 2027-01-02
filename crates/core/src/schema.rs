@@ -450,33 +450,117 @@ mod snapshot;
 #[cfg(test)]
 mod snapshot_tests;
 
-#[derive(Debug, Default, Clone, PartialEq, Eq)]
+use std::sync::atomic::{AtomicU64, Ordering};
+
+static NEXT_CATALOG_REVISION: AtomicU64 = AtomicU64::new(1);
+
+fn next_catalog_revision() -> u64 {
+    NEXT_CATALOG_REVISION.fetch_add(1, Ordering::Relaxed)
+}
+
+#[inline]
+const fn table_kind_bucket(kind: TableKind) -> usize {
+    match kind {
+        TableKind::Node => 0,
+        TableKind::Relationship => 1,
+    }
+}
+
+#[derive(Debug, Default, Clone)]
 pub struct Catalog {
     labels_by_name: snapshot::CatalogSnapshot<BTreeMap<LabelNameKey, LabelId>>,
     labels: snapshot::CatalogSnapshot<Vec<Arc<Label>>>,
     rel_types_by_name: snapshot::CatalogSnapshot<BTreeMap<String, RelTypeId>>,
     rel_types: snapshot::CatalogSnapshot<Vec<RelType>>,
-    tables_by_key: snapshot::CatalogSnapshot<BTreeMap<(TableKind, String), TableId>>,
+    tables_by_key: snapshot::CatalogSnapshot<[BTreeMap<String, TableId>; 2]>,
     tables: snapshot::CatalogSnapshot<Vec<TableDescriptor>>,
-    properties_by_key: snapshot::CatalogSnapshot<BTreeMap<(TableId, String), PropertyId>>,
+    properties_by_key: snapshot::CatalogSnapshot<BTreeMap<TableId, BTreeMap<String, PropertyId>>>,
     properties: snapshot::CatalogSnapshot<Vec<PropertyDescriptor>>,
+    /// Durable resume cursor (`last_record_id`) for in-progress property
+    /// `DEFAULT` backfills. Present only while a property is in `Backfill`.
+    property_backfill_cursors: snapshot::CatalogSnapshot<BTreeMap<PropertyId, u64>>,
     property_indexes_by_key:
-        snapshot::CatalogSnapshot<BTreeMap<(LabelId, String, IndexKind), IndexId>>,
+        snapshot::CatalogSnapshot<BTreeMap<(LabelId, IndexKind), BTreeMap<String, IndexId>>>,
     property_indexes: snapshot::CatalogSnapshot<Vec<IndexDescriptor>>,
     composite_property_indexes_by_key:
         snapshot::CatalogSnapshot<BTreeMap<(LabelId, Vec<String>), IndexId>>,
     composite_property_indexes: snapshot::CatalogSnapshot<Vec<CompositeIndexDescriptor>>,
+    composite_property_index_schemas: snapshot::CatalogSnapshot<Vec<Arc<[String]>>>,
     constraints_by_key: snapshot::CatalogSnapshot<
-        BTreeMap<(ConstraintSubject, String, ConstraintKind), ConstraintId>,
+        BTreeMap<(ConstraintSubject, ConstraintKind), BTreeMap<String, ConstraintId>>,
     >,
     constraints: snapshot::CatalogSnapshot<Vec<ConstraintDescriptor>>,
+    schema_revision: u64,
+    lifecycle_revision: u64,
 }
 
+impl PartialEq for Catalog {
+    fn eq(&self, other: &Self) -> bool {
+        self.eq_excluding_indexes_and_constraints(other)
+            && self.property_backfill_cursors == other.property_backfill_cursors
+            && self.indexes_eq(other)
+            && self.constraints_by_key == other.constraints_by_key
+            && self.constraints == other.constraints
+    }
+}
+
+impl Eq for Catalog {}
+
 impl Catalog {
+    /// Compares graph schema identity (labels, relationship types, tables, and
+    /// property descriptors) while ignoring secondary property indexes and
+    /// constraints. Canonical records, property spill, and adjacency depend
+    /// only on this portion of the catalog.
+    pub fn eq_excluding_indexes_and_constraints(&self, other: &Self) -> bool {
+        self.labels_by_name == other.labels_by_name
+            && self.labels == other.labels
+            && self.rel_types_by_name == other.rel_types_by_name
+            && self.rel_types == other.rel_types
+            && self.tables_by_key == other.tables_by_key
+            && self.tables == other.tables
+            && self.properties_by_key == other.properties_by_key
+            && self.properties == other.properties
+    }
+
+    /// Compares property index definitions (single-property and composite).
+    pub fn indexes_eq(&self, other: &Self) -> bool {
+        self.property_indexes_by_key == other.property_indexes_by_key
+            && self.property_indexes == other.property_indexes
+            && self.composite_property_indexes_by_key == other.composite_property_indexes_by_key
+            && self.composite_property_indexes == other.composite_property_indexes
+    }
+
+    /// Compares graph schema and index definitions while ignoring constraints.
+    /// Persistent property projections depend on indexes but not constraints.
+    pub fn eq_excluding_constraints(&self, other: &Self) -> bool {
+        self.eq_excluding_indexes_and_constraints(other) && self.indexes_eq(other)
+    }
+
+    /// Monotonic process-local revision incremented on structural catalog
+    /// mutations (labels, relationship types, tables, property descriptors,
+    /// indexes, and constraints). Preserved across `Clone` and unchanged by
+    /// descriptor lifecycle-state transitions.
+    pub fn schema_revision(&self) -> u64 {
+        self.schema_revision
+    }
+
+    /// Monotonic process-local revision incremented when descriptor lifecycle
+    /// states or defaults change without modifying structural schema identity.
+    pub fn lifecycle_revision(&self) -> u64 {
+        self.lifecycle_revision
+    }
+
+    fn bump_schema_revision(&mut self) {
+        self.schema_revision = next_catalog_revision();
+    }
+
+    fn bump_lifecycle_revision(&mut self) {
+        self.lifecycle_revision = next_catalog_revision();
+    }
     pub fn is_empty(&self) -> bool {
         self.labels_by_name.is_empty()
             && self.rel_types_by_name.is_empty()
-            && self.tables_by_key.is_empty()
+            && self.tables_by_key.iter().all(BTreeMap::is_empty)
             && self.properties_by_key.is_empty()
             && self.property_indexes_by_key.is_empty()
             && self.composite_property_indexes_by_key.is_empty()
@@ -495,6 +579,7 @@ impl Catalog {
         self.labels_by_name
             .insert(LabelNameKey(Arc::clone(&label)), id);
         self.labels.push(label);
+        self.bump_schema_revision();
         id
     }
 
@@ -567,6 +652,7 @@ impl Catalog {
             name: name.to_string(),
         });
         self.rel_types_by_name.insert(name.to_string(), id);
+        self.bump_schema_revision();
         id
     }
 
@@ -585,23 +671,27 @@ impl Catalog {
     }
 
     pub fn get_or_create_table(&mut self, kind: TableKind, name: &str) -> TableId {
-        let key = (kind, name.to_string());
-        if let Some(id) = self.tables_by_key.get(&key) {
+        let bucket = table_kind_bucket(kind);
+        if let Some(id) = self.tables_by_key[bucket].get(name) {
             return *id;
         }
         let id = TableId(self.tables.len() as u32);
+        let owned_name = name.to_string();
         self.tables.push(TableDescriptor {
             id,
-            name: name.to_string(),
+            name: owned_name.clone(),
             kind,
             state: SchemaObjectState::Public,
         });
-        self.tables_by_key.insert(key, id);
+        self.tables_by_key[bucket].insert(owned_name, id);
+        self.bump_schema_revision();
         id
     }
 
     pub fn table_id(&self, kind: TableKind, name: &str) -> Option<TableId> {
-        self.tables_by_key.get(&(kind, name.to_string())).copied()
+        self.tables_by_key[table_kind_bucket(kind)]
+            .get(name)
+            .copied()
     }
 
     pub fn table_descriptor(&self, id: TableId) -> Option<&TableDescriptor> {
@@ -617,7 +707,10 @@ impl Catalog {
         if table.name.is_empty() {
             return false;
         }
-        table.state = state;
+        if table.state != state {
+            table.state = state;
+            self.bump_lifecycle_revision();
+        }
         true
     }
 
@@ -628,9 +721,9 @@ impl Catalog {
         if table.name.is_empty() {
             return false;
         }
-        let key = (table.kind, table.name.clone());
-        table.name.clear();
-        self.tables_by_key.remove(&key);
+        let bucket = table_kind_bucket(table.kind);
+        let name = std::mem::take(&mut table.name);
+        self.tables_by_key[bucket].remove(&name);
 
         let property_ids = self
             .properties
@@ -641,6 +734,7 @@ impl Catalog {
         for property_id in property_ids {
             self.remove_property_descriptor(property_id);
         }
+        self.bump_schema_revision();
         true
     }
 
@@ -667,7 +761,8 @@ impl Catalog {
             kind,
             state,
         };
-        self.tables_by_key.insert((kind, name), id);
+        self.tables_by_key[table_kind_bucket(kind)].insert(name, id);
+        self.bump_schema_revision();
     }
 
     pub fn table_descriptors(&self) -> impl Iterator<Item = &TableDescriptor> {
@@ -693,6 +788,11 @@ impl Catalog {
 
     /// Creates a descriptor with an optional creation-time default in the
     /// given initial state, or returns the existing descriptor unchanged.
+    ///
+    /// This is a low-level idempotent catalog insertion primitive used by WAL
+    /// replay and tests; DDL entry points must validate conflicting
+    /// re-declarations of `value_type`, `nullable`, or `default` before
+    /// calling it.
     pub fn get_or_create_property_with_default(
         &mut self,
         table_id: TableId,
@@ -702,27 +802,36 @@ impl Catalog {
         default: Option<DeclaredPropertyDefault>,
         state: SchemaObjectState,
     ) -> PropertyId {
-        let key = (table_id, name.to_string());
-        if let Some(id) = self.properties_by_key.get(&key) {
+        if let Some(id) = self
+            .properties_by_key
+            .get(&table_id)
+            .and_then(|props| props.get(name))
+        {
             return *id;
         }
         let id = PropertyId(self.properties.len() as u32);
+        let owned_name = name.to_string();
         self.properties.push(PropertyDescriptor {
             id,
             table_id,
-            name: name.to_string(),
+            name: owned_name.clone(),
             value_type,
             nullable,
             state,
             default,
         });
-        self.properties_by_key.insert(key, id);
+        self.properties_by_key
+            .entry(table_id)
+            .or_default()
+            .insert(owned_name, id);
+        self.bump_schema_revision();
         id
     }
 
     pub fn property_descriptor_id(&self, table_id: TableId, name: &str) -> Option<PropertyId> {
         self.properties_by_key
-            .get(&(table_id, name.to_string()))
+            .get(&table_id)
+            .and_then(|props| props.get(name))
             .copied()
     }
 
@@ -757,7 +866,11 @@ impl Catalog {
             state,
             default: None,
         };
-        self.properties_by_key.insert((table_id, name), id);
+        self.properties_by_key
+            .entry(table_id)
+            .or_default()
+            .insert(name, id);
+        self.bump_schema_revision();
     }
 
     pub fn property_descriptors(&self) -> impl Iterator<Item = &PropertyDescriptor> {
@@ -775,9 +888,10 @@ impl Catalog {
         table_id: TableId,
     ) -> impl Iterator<Item = &PropertyDescriptor> {
         self.properties_by_key
-            .range((table_id, String::new())..)
-            .take_while(move |((candidate, _), _)| *candidate == table_id)
-            .filter_map(|(_, id)| self.property_descriptor(*id))
+            .get(&table_id)
+            .into_iter()
+            .flat_map(BTreeMap::values)
+            .filter_map(|id| self.property_descriptor(*id))
     }
 
     pub fn property_descriptor(&self, id: PropertyId) -> Option<&PropertyDescriptor> {
@@ -799,6 +913,48 @@ impl Catalog {
             return false;
         }
         property.default = default;
+        self.bump_lifecycle_revision();
+        true
+    }
+
+    /// Returns the durable resume cursor (`last_record_id`) for an in-progress
+    /// property `DEFAULT` backfill, if one has been persisted.
+    pub fn property_backfill_cursor(&self, id: PropertyId) -> Option<u64> {
+        self.property_backfill_cursors.get(&id).copied()
+    }
+
+    /// Iterates persisted backfill resume cursors in deterministic `PropertyId` order.
+    pub fn property_backfill_cursors(&self) -> impl Iterator<Item = (PropertyId, u64)> + '_ {
+        self.property_backfill_cursors
+            .iter()
+            .map(|(id, cursor)| (*id, *cursor))
+    }
+
+    /// Sets or clears the backfill resume cursor for a live descriptor.
+    /// Non-`None` cursors are accepted only while the descriptor is in `Backfill`.
+    pub fn set_property_backfill_cursor(&mut self, id: PropertyId, cursor: Option<u64>) -> bool {
+        let Some(property) = self.properties.get(id.0 as usize) else {
+            return false;
+        };
+        if property.name.is_empty() {
+            return false;
+        }
+        match cursor {
+            Some(last_record_id) => {
+                if property.state != SchemaObjectState::Backfill {
+                    return false;
+                }
+                if self.property_backfill_cursors.get(&id) != Some(&last_record_id) {
+                    self.property_backfill_cursors.insert(id, last_record_id);
+                    self.bump_lifecycle_revision();
+                }
+            }
+            None => {
+                if self.property_backfill_cursors.remove(&id).is_some() {
+                    self.bump_lifecycle_revision();
+                }
+            }
+        }
         true
     }
 
@@ -878,7 +1034,19 @@ impl Catalog {
         if property.name.is_empty() {
             return false;
         }
-        property.state = state;
+        let mut changed = false;
+        if property.state != state {
+            property.state = state;
+            changed = true;
+        }
+        if state != SchemaObjectState::Backfill
+            && self.property_backfill_cursors.remove(&id).is_some()
+        {
+            changed = true;
+        }
+        if changed {
+            self.bump_lifecycle_revision();
+        }
         true
     }
 
@@ -889,9 +1057,16 @@ impl Catalog {
         if property.name.is_empty() {
             return false;
         }
-        let key = (property.table_id, property.name.clone());
-        property.name.clear();
-        self.properties_by_key.remove(&key);
+        let table_id = property.table_id;
+        let name = std::mem::take(&mut property.name);
+        if let Some(props) = self.properties_by_key.get_mut(&table_id) {
+            props.remove(&name);
+            if props.is_empty() {
+                self.properties_by_key.remove(&table_id);
+            }
+        }
+        self.property_backfill_cursors.remove(&id);
+        self.bump_schema_revision();
         true
     }
 
@@ -905,19 +1080,26 @@ impl Catalog {
         property: &str,
         kind: IndexKind,
     ) -> IndexId {
-        let key = (label_id, property.to_string());
-        let key = (key.0, key.1, kind);
-        if let Some(id) = self.property_indexes_by_key.get(&key) {
+        if let Some(id) = self
+            .property_indexes_by_key
+            .get(&(label_id, kind))
+            .and_then(|props| props.get(property))
+        {
             return *id;
         }
         let id = self.next_index_id();
+        let owned_property = property.to_string();
         self.property_indexes.push(IndexDescriptor {
             id,
             label_id,
-            property: property.to_string(),
+            property: owned_property.clone(),
             kind,
         });
-        self.property_indexes_by_key.insert(key, id);
+        self.property_indexes_by_key
+            .entry((label_id, kind))
+            .or_default()
+            .insert(owned_property, id);
+        self.bump_schema_revision();
         id
     }
 
@@ -932,7 +1114,8 @@ impl Catalog {
         kind: IndexKind,
     ) -> Option<IndexId> {
         self.property_indexes_by_key
-            .get(&(label_id, property.to_string(), kind))
+            .get(&(label_id, kind))
+            .and_then(|props| props.get(property))
             .copied()
     }
 
@@ -964,7 +1147,10 @@ impl Catalog {
             kind,
         };
         self.property_indexes_by_key
-            .insert((label_id, property, kind), id);
+            .entry((label_id, kind))
+            .or_default()
+            .insert(property, id);
+        self.bump_schema_revision();
     }
 
     pub fn property_indexes(&self) -> impl Iterator<Item = &IndexDescriptor> {
@@ -993,7 +1179,10 @@ impl Catalog {
                 label_id,
                 properties: properties.to_vec(),
             });
+        self.composite_property_index_schemas
+            .push(Arc::<[String]>::from(properties));
         self.composite_property_indexes_by_key.insert(key, id);
+        self.bump_schema_revision();
         id
     }
 
@@ -1013,6 +1202,8 @@ impl Catalog {
         label_id: LabelId,
         properties: Vec<String>,
     ) {
+        self.composite_property_index_schemas
+            .push(Arc::<[String]>::from(properties.as_slice()));
         self.composite_property_indexes
             .push(CompositeIndexDescriptor {
                 id,
@@ -1021,12 +1212,22 @@ impl Catalog {
             });
         self.composite_property_indexes_by_key
             .insert((label_id, properties), id);
+        self.bump_schema_revision();
     }
 
     pub fn composite_property_indexes(&self) -> impl Iterator<Item = &CompositeIndexDescriptor> {
         self.composite_property_indexes
             .iter()
             .filter(|index| !index.properties.is_empty())
+    }
+
+    pub fn composite_property_indexes_with_schemas(
+        &self,
+    ) -> impl Iterator<Item = (&CompositeIndexDescriptor, &Arc<[String]>)> {
+        self.composite_property_indexes
+            .iter()
+            .zip(self.composite_property_index_schemas.iter())
+            .filter(|(index, _)| !index.properties.is_empty())
     }
 
     pub fn composite_property_index_descriptor(
@@ -1224,18 +1425,26 @@ impl Catalog {
         property: &str,
         kind: ConstraintKind,
     ) -> ConstraintId {
-        let key = (subject, property.to_string(), kind);
-        if let Some(id) = self.constraints_by_key.get(&key) {
+        if let Some(id) = self
+            .constraints_by_key
+            .get(&(subject, kind))
+            .and_then(|props| props.get(property))
+        {
             return *id;
         }
         let id = ConstraintId(self.constraints.len() as u32);
+        let owned_property = property.to_string();
         self.constraints.push(ConstraintDescriptor {
             id,
             subject,
-            property: property.to_string(),
+            property: owned_property.clone(),
             kind,
         });
-        self.constraints_by_key.insert(key, id);
+        self.constraints_by_key
+            .entry((subject, kind))
+            .or_default()
+            .insert(owned_property, id);
+        self.bump_schema_revision();
         id
     }
 
@@ -1246,7 +1455,8 @@ impl Catalog {
         kind: ConstraintKind,
     ) -> Option<ConstraintId> {
         self.constraints_by_key
-            .get(&(subject, property.to_string(), kind))
+            .get(&(subject, kind))
+            .and_then(|props| props.get(property))
             .copied()
     }
 
@@ -1274,7 +1484,10 @@ impl Catalog {
             kind,
         };
         self.constraints_by_key
-            .insert((subject, property, kind), id);
+            .entry((subject, kind))
+            .or_default()
+            .insert(property, id);
+        self.bump_schema_revision();
     }
 
     pub fn unique_constraints(&self) -> impl Iterator<Item = &ConstraintDescriptor> {
@@ -1323,6 +1536,7 @@ impl Catalog {
         self.labels_by_name
             .insert(LabelNameKey(Arc::clone(&label)), id);
         self.labels[index] = label;
+        self.bump_schema_revision();
     }
 
     pub fn import_rel_type(&mut self, id: RelTypeId, name: String) {
@@ -1339,6 +1553,7 @@ impl Catalog {
             name: name.clone(),
         };
         self.rel_types_by_name.insert(name, id);
+        self.bump_schema_revision();
     }
 }
 
@@ -1639,5 +1854,129 @@ mod tests {
         };
         assert!(!invalid.is_valid());
         assert_eq!(invalid.estimated_unique_values(), None);
+    }
+
+    #[test]
+    fn catalog_revisions_distinguish_structural_and_lifecycle_mutations() {
+        let mut catalog = Catalog::default();
+        assert_eq!(catalog.schema_revision(), 0);
+        assert_eq!(catalog.lifecycle_revision(), 0);
+
+        let label = catalog.get_or_create_label("Memory");
+        let after_label = catalog.schema_revision();
+        assert_ne!(after_label, 0);
+        assert_eq!(catalog.lifecycle_revision(), 0);
+
+        // Idempotent get_or_create does not advance revisions.
+        assert_eq!(catalog.get_or_create_label("Memory"), label);
+        assert_eq!(catalog.schema_revision(), after_label);
+
+        let table = catalog.get_or_create_table(TableKind::Node, "Memory");
+        let property = catalog.get_or_create_property(table, "body", PropertyType::String, true);
+        let after_schema = catalog.schema_revision();
+        assert_ne!(after_schema, after_label);
+
+        // Clone preserves both revisions; lifecycle transition advances only lifecycle_revision.
+        let mut cloned = catalog.clone();
+        assert_eq!(cloned.schema_revision(), after_schema);
+        assert_eq!(cloned.lifecycle_revision(), 0);
+        assert!(cloned.set_property_state(property, SchemaObjectState::Backfill));
+        assert_eq!(cloned.schema_revision(), after_schema);
+        assert_ne!(cloned.lifecycle_revision(), 0);
+
+        // Semantic PartialEq ignores revision stamps.
+        let mut independent = Catalog::default();
+        independent.get_or_create_label("Memory");
+        let t2 = independent.get_or_create_table(TableKind::Node, "Memory");
+        independent.get_or_create_property(t2, "body", PropertyType::String, true);
+        assert_eq!(catalog, independent);
+        assert_ne!(catalog.schema_revision(), independent.schema_revision());
+    }
+
+    #[test]
+    fn catalog_lookup_bucket_equality_pruning_and_cow_snapshots() {
+        let mut catalog = Catalog::default();
+        assert!(catalog.is_empty());
+
+        let node_label = catalog.get_or_create_label("User");
+        let node_table = catalog.get_or_create_table(TableKind::Node, "User");
+        let rel_table = catalog.get_or_create_table(TableKind::Relationship, "KNOWS");
+        let prop_a = catalog.get_or_create_property(node_table, "alpha", PropertyType::Int, true);
+        let prop_b = catalog.get_or_create_property(node_table, "beta", PropertyType::String, true);
+        let rel_prop = catalog.get_or_create_property(rel_table, "w", PropertyType::Int, true);
+        let idx_eq = catalog.get_or_create_property_index(node_label, "alpha");
+        let idx_vec =
+            catalog.get_or_create_property_index_with_kind(node_label, "beta", IndexKind::Range);
+        let c_unique = catalog.get_or_create_unique_constraint(node_label, "alpha");
+
+        assert_eq!(catalog.table_id(TableKind::Node, "User"), Some(node_table));
+        assert_eq!(
+            catalog.table_id(TableKind::Relationship, "KNOWS"),
+            Some(rel_table)
+        );
+        assert_eq!(catalog.table_id(TableKind::Relationship, "User"), None);
+        assert_eq!(
+            catalog.property_descriptor_id(node_table, "alpha"),
+            Some(prop_a)
+        );
+        assert_eq!(
+            catalog.property_descriptor_id(rel_table, "w"),
+            Some(rel_prop)
+        );
+        assert_eq!(catalog.property_descriptor_id(rel_table, "alpha"), None);
+        assert_eq!(catalog.property_index_id(node_label, "alpha"), Some(idx_eq));
+        assert_eq!(
+            catalog.property_index_id_with_kind(node_label, "beta", IndexKind::Range),
+            Some(idx_vec)
+        );
+        assert_eq!(
+            catalog.constraint_id(
+                ConstraintSubject::Node(node_label),
+                "alpha",
+                ConstraintKind::NodePropertyUnique
+            ),
+            Some(c_unique)
+        );
+
+        let desc_names: Vec<&str> = catalog
+            .table_property_descriptors(node_table)
+            .map(|d| d.name.as_str())
+            .collect();
+        assert_eq!(desc_names, vec!["alpha", "beta"]);
+
+        // Snapshot CoW isolation + empty inner-map pruning on removal.
+        let snapshot = catalog.clone();
+        assert_eq!(catalog, snapshot);
+        assert!(catalog.remove_property_descriptor(rel_prop));
+        assert!(
+            !catalog.properties_by_key.contains_key(&rel_table),
+            "removing the last property of a table must prune its empty inner map"
+        );
+        assert!(catalog.remove_property_descriptor(prop_b));
+        assert_ne!(catalog, snapshot);
+        assert_eq!(
+            snapshot.property_descriptor_id(rel_table, "w"),
+            Some(rel_prop)
+        );
+        assert_eq!(catalog.property_descriptor_id(rel_table, "w"), None);
+        assert!(catalog.remove_table_descriptor(rel_table));
+        assert!(catalog.tables_by_key[table_kind_bucket(TableKind::Relationship)].is_empty());
+        assert_eq!(
+            snapshot.table_id(TableKind::Relationship, "KNOWS"),
+            Some(rel_table)
+        );
+
+        // Removing remaining properties leaves `properties_by_key` empty and
+        // preserves `eq_excluding_indexes_and_constraints` and `indexes_eq`.
+        assert!(catalog.remove_property_descriptor(prop_a));
+        assert!(catalog.properties_by_key.is_empty());
+        assert!(catalog.remove_table_descriptor(node_table));
+        assert!(catalog.tables_by_key.iter().all(BTreeMap::is_empty));
+        let mut rebuilt = Catalog::default();
+        rebuilt.get_or_create_label("User");
+        assert_eq!(catalog.tables_by_key, rebuilt.tables_by_key);
+        assert_eq!(catalog.properties_by_key, rebuilt.properties_by_key);
+        assert!(catalog.indexes_eq(&snapshot));
+        assert!(!catalog.is_empty()); // label + index + constraint still live
     }
 }

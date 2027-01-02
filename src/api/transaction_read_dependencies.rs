@@ -31,6 +31,7 @@ pub struct TransactionReadDependencyUsage {
     pub estimated_bytes: usize,
     pub refused: bool,
     pub exact_relational_rows: usize,
+    /// Distinct primary-key prefix scopes and declared secondary index prefixes.
     pub relational_index_prefixes: usize,
     pub relational_table_domains: usize,
     pub whole_database_barrier: bool,
@@ -138,6 +139,27 @@ impl TransactionReadDependencies {
         Ok(())
     }
 
+    pub(super) fn admit_sql_parameters_only(
+        &mut self,
+        text: &str,
+        parameters: &[Value],
+    ) -> Result<()> {
+        self.ensure_complete()?;
+        super::dependency_read::relational::admit_transaction_input_parameters_only(
+            text, parameters,
+        )
+        .map_err(|e| refusal(e.to_string()))?;
+        Ok(())
+    }
+
+    pub(super) fn source_epoch(&self) -> u64 {
+        self.graph.source_epoch()
+    }
+
+    pub(super) fn shares_source(&self, store: &GraphStore) -> bool {
+        store.shares_read_dependency_source(&self.graph)
+    }
+
     pub(super) fn ensure_complete(&self) -> Result<()> {
         if self.refused {
             return Err(refusal(
@@ -200,24 +222,42 @@ impl TransactionReadDependencies {
         result
     }
 
-    pub(super) fn validate(&self, db: &Database) -> Result<()> {
+    fn check_source(&self, db: &Database) -> Result<()> {
         self.ensure_complete()?;
         if self.source != db.instance_identity()? {
             return Err(refusal("transaction source instance or branch changed"));
         }
+        Ok(())
+    }
+
+    pub(super) fn validate(&self, db: &Database) -> Result<()> {
+        self.check_source(db)?;
         db.runtime
             .get()?
             .store
             .validate_read_dependencies(&self.graph)
-            .map_err(|e| match e {
-                GraphReadDependencyError::Conflict(conflict) => HawDBError::TransactionConflict {
-                    read_epoch: self.graph.source_epoch(),
-                    committed_epoch: conflict.committed_epoch,
-                    key: format!("read dependency {:?}", conflict.key),
-                },
-                GraphReadDependencyError::Unavailable(error) => error,
-                other => refusal(other.to_string()),
-            })
+            .map_err(|e| self.validation_error(e))
+    }
+
+    pub(super) fn advance(&mut self, db: &Database) -> Result<()> {
+        self.check_source(db)?;
+        db.runtime
+            .get()?
+            .store
+            .advance_read_dependencies(&mut self.graph)
+            .map_err(|e| self.validation_error(e))
+    }
+
+    fn validation_error(&self, error: GraphReadDependencyError) -> HawDBError {
+        match error {
+            GraphReadDependencyError::Conflict(conflict) => HawDBError::TransactionConflict {
+                read_epoch: self.graph.source_epoch(),
+                committed_epoch: conflict.committed_epoch,
+                key: format!("read dependency {:?}", conflict.key),
+            },
+            GraphReadDependencyError::Unavailable(error) => error,
+            other => refusal(other.to_string()),
+        }
     }
 }
 
@@ -269,8 +309,9 @@ fn qualified_cypher(statement: &cypher::Statement) -> bool {
                         && qualified_sets(on_create)
                         && qualified_sets(on_match)
                 }
+                C::CorrelatedCall { .. } => false,
                 C::Set(sets) => qualified_sets(sets),
-                C::Unwind { source, .. } => value_is_deterministic(source),
+                C::For { source, .. } | C::Unwind { source, .. } => value_is_deterministic(source),
                 C::UnwindExpression { source, .. } => {
                     super::plan_cache::determinism::scalar_is_deterministic(source)
                 }
@@ -295,10 +336,12 @@ fn qualified_cypher(statement: &cypher::Statement) -> bool {
         S::CreateNodeLabel(_)
         | S::CreateRelationshipType(_)
         | S::CreateNodeTable(_)
+        | S::CreateNodeTableWithSchema(_)
         | S::CreateRelationshipTable(_)
         | S::CreateProperty(_)
         | S::AlterTableState(_)
         | S::AlterPropertyState(_)
+        | S::AlterPropertyDefault(_)
         | S::CreateIndex(_)
         | S::CreateCompositeIndex(_)
         | S::CreateRangeIndex(_)

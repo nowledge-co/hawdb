@@ -16,10 +16,133 @@ use super::*;
 use crate::graph_index::RelIdPropertyPostingList;
 use crate::read_view::{AdmittedKeySet, GraphReadAllocation};
 
-pub(super) struct AdmittedRelationshipCandidates {
-    pub(super) ids: AdmittedKeySet<RelId>,
+pub(super) trait CandidatePermit {
+    fn bytes(&self) -> usize;
+    fn grow(&mut self, bytes: usize) -> Result<()>;
+}
+
+impl CandidatePermit for Box<dyn GraphReadAllocation> {
+    fn bytes(&self) -> usize {
+        self.as_ref().bytes()
+    }
+    fn grow(&mut self, bytes: usize) -> Result<()> {
+        self.as_mut().grow(bytes)
+    }
+}
+
+pub(super) struct StackPermit<P>(P);
+
+impl<P: GraphReadAllocation> CandidatePermit for StackPermit<P> {
+    fn bytes(&self) -> usize {
+        self.0.bytes()
+    }
+    fn grow(&mut self, bytes: usize) -> Result<()> {
+        self.0.grow(bytes)
+    }
+}
+
+pub(super) enum CandidateKeys<P> {
+    Boxed(AdmittedKeySet<RelId>),
+    Permit {
+        keys: BTreeSet<RelId>,
+        checked: Option<P>,
+        allocation: Option<P>,
+    },
+}
+
+impl<P> CandidateKeys<P> {
+    pub(super) fn len(&self) -> usize {
+        match self {
+            Self::Boxed(keys) => keys.len(),
+            Self::Permit { keys, .. } => keys.len(),
+        }
+    }
+
+    pub(super) fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    pub(super) fn contains(&self, id: &RelId) -> bool {
+        match self {
+            Self::Boxed(keys) => keys.contains(id),
+            Self::Permit { keys, .. } => keys.contains(id),
+        }
+    }
+
+    pub(super) fn iter(&self) -> std::collections::btree_set::Iter<'_, RelId> {
+        match self {
+            Self::Boxed(keys) => keys.iter(),
+            Self::Permit { keys, .. } => keys.iter(),
+        }
+    }
+}
+
+impl<P: CandidatePermit> CandidateKeys<P> {
+    fn try_insert(
+        &mut self,
+        key: RelId,
+        task_context: Option<&hawdb_core::RuntimeTaskContext>,
+        admit_retained: &mut Option<&mut dyn FnMut(usize) -> Result<Option<P>>>,
+    ) -> Result<Option<bool>> {
+        match self {
+            Self::Boxed(keys) => keys.try_insert(key).map(Some),
+            Self::Permit {
+                keys,
+                checked,
+                allocation,
+            } => {
+                if let Some(task) = task_context {
+                    task.checkpoint().map_err(HawDBError::RuntimeTaskStopped)?;
+                }
+                if keys.contains(&key) {
+                    return Ok(Some(false));
+                }
+                let key_bytes = std::mem::size_of::<RelId>();
+                let bytes = keys
+                    .len()
+                    .saturating_add(1)
+                    .saturating_mul(64usize.saturating_add(key_bytes.saturating_mul(2)))
+                    .saturating_add(128usize.saturating_add(key_bytes.saturating_mul(11)));
+                if let Some(permit) = allocation.as_mut() {
+                    let additional = bytes.saturating_sub(permit.bytes());
+                    permit.grow(additional)?;
+                    if permit.bytes() < bytes {
+                        return Err(HawDBError::Execution(
+                            "graph read admission did not grow its allocation permit".into(),
+                        ));
+                    }
+                } else {
+                    let admit_retained = admit_retained.as_mut().ok_or_else(|| {
+                        HawDBError::Execution("missing retained candidate key allocator".into())
+                    })?;
+                    let Some(permit) = admit_retained(bytes)? else {
+                        return Ok(None);
+                    };
+                    if permit.bytes() < bytes {
+                        return Err(HawDBError::Execution(
+                            "graph read admission did not grow its allocation permit".into(),
+                        ));
+                    }
+                    *allocation = Some(permit);
+                    *checked = None;
+                }
+                Ok(Some(keys.insert(key)))
+            }
+        }
+    }
+}
+
+pub(super) struct AdmittedRelationshipCandidates<P = Box<dyn GraphReadAllocation>> {
+    pub(super) ids: CandidateKeys<P>,
     pub(super) strategy: ScanPruningStrategy,
-    _descriptor: Box<dyn GraphReadAllocation>,
+    _descriptor: P,
+}
+
+struct PruningContext<'a, P: CandidatePermit> {
+    task_context: Option<&'a hawdb_core::RuntimeTaskContext>,
+    admit: &'a mut dyn FnMut(usize) -> Result<Option<P>>,
+    admit_retained: Option<&'a mut dyn FnMut(usize) -> Result<Option<P>>>,
+    wrap_keys: &'a mut dyn FnMut(P) -> CandidateKeys<P>,
 }
 
 impl GraphStore {
@@ -32,8 +155,54 @@ impl GraphStore {
         max_keys: usize,
         admit: &mut dyn FnMut(usize) -> Result<Option<Box<dyn GraphReadAllocation>>>,
     ) -> Result<Option<AdmittedRelationshipCandidates>> {
+        let mut wrap_keys =
+            |allocation| CandidateKeys::Boxed(AdmittedKeySet::with_allocation(allocation));
+        let mut ctx = PruningContext {
+            task_context: None,
+            admit,
+            admit_retained: None,
+            wrap_keys: &mut wrap_keys,
+        };
+        self.prune_resident_relationships_selected(rel_type, filter, max_keys, &mut ctx)
+    }
+
+    /// Like [`Self::prune_resident_relationships_admitted`], keeping probe,
+    /// key, and candidate-set permits in stack `P` values without boxing
+    /// `Box<dyn GraphReadAllocation>` (#2341).
+    pub(super) fn prune_resident_relationships_with_permit<P: GraphReadAllocation>(
+        &self,
+        rel_type: RelTypeId,
+        filter: &PropertyFilter,
+        max_keys: usize,
+        task_context: Option<&hawdb_core::RuntimeTaskContext>,
+        admit: &mut dyn FnMut(usize) -> Result<Option<P>>,
+        admit_retained: &mut dyn FnMut(usize) -> Result<Option<P>>,
+    ) -> Result<Option<AdmittedRelationshipCandidates<StackPermit<P>>>> {
+        let mut admit_wrapped = |bytes| Ok(admit(bytes)?.map(StackPermit));
+        let mut admit_retained_wrapped = |bytes| Ok(admit_retained(bytes)?.map(StackPermit));
+        let mut wrap_keys = |checked| CandidateKeys::Permit {
+            keys: BTreeSet::new(),
+            checked: Some(checked),
+            allocation: None,
+        };
+        let mut ctx = PruningContext {
+            task_context,
+            admit: &mut admit_wrapped,
+            admit_retained: Some(&mut admit_retained_wrapped),
+            wrap_keys: &mut wrap_keys,
+        };
+        self.prune_resident_relationships_selected(rel_type, filter, max_keys, &mut ctx)
+    }
+
+    fn prune_resident_relationships_selected<P: CandidatePermit>(
+        &self,
+        rel_type: RelTypeId,
+        filter: &PropertyFilter,
+        max_keys: usize,
+        ctx: &mut PruningContext<'_, P>,
+    ) -> Result<Option<AdmittedRelationshipCandidates<P>>> {
         if let PropertyFilter::And(filters) = filter {
-            let mut best: Option<AdmittedRelationshipCandidates> = None;
+            let mut best: Option<AdmittedRelationshipCandidates<P>> = None;
             for child in filters {
                 // A child no smaller than the best candidate cannot replace it,
                 // so it may stop building at that size.
@@ -41,7 +210,7 @@ impl GraphStore {
                     .as_ref()
                     .map_or(max_keys, |best| best.ids.len().min(max_keys));
                 if let Some(candidate) =
-                    self.prune_resident_relationships_admitted(rel_type, child, cap, admit)?
+                    self.prune_resident_relationships_selected(rel_type, child, cap, ctx)?
                 {
                     if candidate.ids.is_empty() {
                         return Ok(Some(candidate));
@@ -57,7 +226,7 @@ impl GraphStore {
             return Ok(best);
         }
         if let PropertyFilter::Or(filters) = filter {
-            let Some(descriptor) = admit(128)? else {
+            let Some(descriptor) = (ctx.admit)(128)? else {
                 return Ok(None);
             };
             if descriptor.bytes() < 128 {
@@ -66,13 +235,13 @@ impl GraphStore {
                         .into(),
                 ));
             }
-            let Some(allocation) = admit(0)? else {
+            let Some(allocation) = (ctx.admit)(0)? else {
                 return Ok(None);
             };
-            let mut ids = AdmittedKeySet::with_allocation(allocation);
+            let mut ids = (ctx.wrap_keys)(allocation);
             for child in filters {
                 let Some(candidate) =
-                    self.prune_resident_relationships_admitted(rel_type, child, max_keys, admit)?
+                    self.prune_resident_relationships_selected(rel_type, child, max_keys, ctx)?
                 else {
                     return Ok(None);
                 };
@@ -80,7 +249,12 @@ impl GraphStore {
                     if !ids.contains(id) && ids.len() == max_keys {
                         return Ok(None);
                     }
-                    ids.try_insert(*id)?;
+                    if ids
+                        .try_insert(*id, ctx.task_context, &mut ctx.admit_retained)?
+                        .is_none()
+                    {
+                        return Ok(None);
+                    }
                 }
             }
             return Ok(Some(AdmittedRelationshipCandidates {
@@ -111,7 +285,7 @@ impl GraphStore {
         };
         let descriptor_bytes =
             128usize.saturating_add(property.map_or(0, |property| property.len()));
-        let Some(mut descriptor) = admit(descriptor_bytes)? else {
+        let Some(mut descriptor) = (ctx.admit)(descriptor_bytes)? else {
             return Ok(None);
         };
         if descriptor.bytes() < descriptor_bytes {
@@ -119,17 +293,23 @@ impl GraphStore {
                 "relationship probe admission returned an insufficient allocation permit".into(),
             ));
         }
-        let Some(allocation) = admit(0)? else {
+        let Some(allocation) = (ctx.admit)(0)? else {
             return Ok(None);
         };
-        let mut ids = AdmittedKeySet::with_allocation(allocation);
-        let mut insert = |id| {
-            if !ids.contains(&id) && ids.len() == max_keys {
-                return Ok(false);
-            }
-            ids.try_insert(id)?;
-            Ok::<_, HawDBError>(true)
-        };
+        let task_context = ctx.task_context;
+        let mut ids = (ctx.wrap_keys)(allocation);
+        let mut insert =
+            |id,
+             admit_retained: &mut Option<&mut dyn FnMut(usize) -> Result<Option<P>>>|
+             -> Result<Option<bool>> {
+                if !ids.contains(&id) && ids.len() == max_keys {
+                    return Ok(Some(false));
+                }
+                match ids.try_insert(id, task_context, admit_retained)? {
+                    Some(_) => Ok(Some(true)),
+                    None => Ok(None),
+                }
+            };
         if property.is_none()
             || matches!(
                 filter,
@@ -137,6 +317,9 @@ impl GraphStore {
             )
         {
             for record in self.relationships.values() {
+                if let Some(task) = task_context {
+                    task.checkpoint().map_err(HawDBError::RuntimeTaskStopped)?;
+                }
                 descriptor.grow(0)?;
                 if record.rel_type == rel_type
                     && match filter {
@@ -144,9 +327,11 @@ impl GraphStore {
                         PropertyFilter::IdIn { values } => values.iter().any(|value| matches!(value, Value::Int(value) if u64::try_from(*value).ok() == Some(record.id.0))),
                         _ => property_filter_matches(filter, record.id.0, &record.properties),
                     }
-                    && !insert(record.id)?
                 {
-                    return Ok(None);
+                    match insert(record.id, &mut ctx.admit_retained)? {
+                        Some(true) => {}
+                        Some(false) | None => return Ok(None),
+                    }
                 }
             }
         } else if let Some(property) = property {
@@ -161,16 +346,17 @@ impl GraphStore {
             };
             if let Some(values) = exact {
                 for value in values {
+                    if let Some(task) = task_context {
+                        task.checkpoint().map_err(HawDBError::RuntimeTaskStopped)?;
+                    }
                     descriptor.grow(0)?;
-                    let Some(_key) = admit_key_copy(admit, property, value)? else {
+                    let Some(_key) = admit_key_copy_with_permit(ctx.admit, property, value)? else {
                         return Ok(None);
                     };
                     record_index_entry_visit();
-                    let Some(posting) = self.relationship_property_index.get(&(
-                        rel_type,
-                        property.clone(),
-                        value.clone(),
-                    )) else {
+                    let Some(posting) =
+                        self.get_relationship_property_posting(rel_type, property, value)
+                    else {
                         continue;
                     };
                     // A posting larger than the cap cannot prune; reject it
@@ -179,26 +365,28 @@ impl GraphStore {
                         return Ok(None);
                     }
                     for id in posting.iter() {
-                        if !insert(*id)? {
-                            return Ok(None);
+                        match insert(*id, &mut ctx.admit_retained)? {
+                            Some(true) => {}
+                            Some(false) | None => return Ok(None),
                         }
                     }
                 }
             } else {
-                let Some(_key) = admit_key_copy(admit, property, &Value::Null)? else {
+                let Some(_key) = admit_key_copy_with_permit(ctx.admit, property, &Value::Null)?
+                else {
                     return Ok(None);
                 };
-                // `property` followed by NUL is the least greater string, so the
-                // interval covers exactly this property's keys (and possibly a
-                // NULL key of that successor, which the property check skips).
-                let first = (rel_type, property.clone(), Value::Null);
-                let last = (rel_type, format!("{property}\u{0}"), Value::Null);
                 for ((candidate_type, candidate_property, value), posting) in
-                    self.relationship_property_index.range(&first, &last)
+                    self.relationship_property_postings(rel_type, property)
                 {
+                    if let Some(task) = task_context {
+                        task.checkpoint().map_err(HawDBError::RuntimeTaskStopped)?;
+                    }
                     descriptor.grow(0)?;
                     record_index_entry_visit();
-                    if *candidate_type != rel_type || candidate_property != property {
+                    if *candidate_type != rel_type
+                        || candidate_property.as_ref() != property.as_str()
+                    {
                         continue;
                     }
                     let matches = match filter {
@@ -213,8 +401,9 @@ impl GraphStore {
                     };
                     if matches {
                         for id in posting.iter() {
-                            if !insert(*id)? {
-                                return Ok(None);
+                            match insert(*id, &mut ctx.admit_retained)? {
+                                Some(true) => {}
+                                Some(false) | None => return Ok(None),
                             }
                         }
                     }
@@ -273,16 +462,16 @@ impl GraphStore {
     }
 }
 
-/// The relationship constraints a seed must satisfy: every entry of
-/// `properties` is equal and, with `property_in`, the property is one of
-/// the listed values (NULL elements never match).
-#[derive(Debug, Clone, Copy)]
-pub struct RelationshipSeedConstraints<'a> {
-    pub properties: &'a BTreeMap<String, Value>,
-    pub property_in: Option<(&'a str, &'a [Value])>,
+pub use hawdb_storage_contracts::scan::{
+    EndpointCandidates, RelationshipEndpoints, RelationshipSeedConstraints,
+};
+
+trait RelationshipSeedConstraintsExt {
+    fn matches(&self, record: &RelRecord, rel_type: RelTypeId) -> bool;
+    fn probes(&self) -> Vec<(&str, Vec<&Value>)>;
 }
 
-impl RelationshipSeedConstraints<'_> {
+impl RelationshipSeedConstraintsExt for RelationshipSeedConstraints<'_> {
     fn matches(&self, record: &RelRecord, rel_type: RelTypeId) -> bool {
         record.rel_type == rel_type
             && self
@@ -366,15 +555,13 @@ impl GraphStore {
             let mut postings = Vec::with_capacity(values.len());
             let mut len = 0usize;
             for value in values {
-                let Some(_key) = admit_key_copy(admit, property, value)? else {
+                let Some(_key) = admit_key_copy_with_permit(admit, property, value)? else {
                     return Ok(None);
                 };
                 record_index_entry_visit();
-                if let Some(posting) = self.relationship_property_index.get(&(
-                    rel_type,
-                    property.to_string(),
-                    value.clone(),
-                )) {
+                if let Some(posting) =
+                    self.get_relationship_property_posting(rel_type, property, value)
+                {
                     len = len.saturating_add(posting.len());
                     postings.push(posting);
                 }
@@ -473,11 +660,7 @@ impl GraphStore {
             let delta = values
                 .iter()
                 .filter_map(|value| {
-                    self.relationship_property_index.get(&(
-                        rel_type,
-                        property.to_string(),
-                        (*value).clone(),
-                    ))
+                    self.get_relationship_property_posting(rel_type, property, value)
                 })
                 .collect::<Vec<_>>();
             let delta_len = delta
@@ -660,23 +843,11 @@ fn push_matching_endpoints(
     }
 }
 
-/// Sorted distinct endpoint ids, the relationship property whose posting
-/// supplied them, and the permit that admitted them.
-pub struct EndpointCandidates {
-    pub ids: Vec<NodeId>,
-    pub probed_property: String,
-    pub allocation: Box<dyn GraphReadAllocation>,
+trait RelationshipEndpointsExt {
+    fn per_relationship(self) -> usize;
 }
 
-/// Which endpoints of the matching relationships a caller seeds from.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum RelationshipEndpoints {
-    Sources,
-    Targets,
-    Both,
-}
-
-impl RelationshipEndpoints {
+impl RelationshipEndpointsExt for RelationshipEndpoints {
     fn per_relationship(self) -> usize {
         match self {
             Self::Both => 2,
@@ -697,11 +868,11 @@ fn record_index_entry_visit() {
 }
 
 /// Admits the owned copy of one probe key (property name and value).
-fn admit_key_copy(
-    admit: &mut dyn FnMut(usize) -> Result<Option<Box<dyn GraphReadAllocation>>>,
+fn admit_key_copy_with_permit<P: CandidatePermit>(
+    admit: &mut dyn FnMut(usize) -> Result<Option<P>>,
     property: &str,
     value: &Value,
-) -> Result<Option<Box<dyn GraphReadAllocation>>> {
+) -> Result<Option<P>> {
     let bytes = std::mem::size_of::<(RelTypeId, String, Value)>()
         .saturating_add(property.len() + 1)
         .saturating_add(
@@ -1045,5 +1216,175 @@ mod tests {
                 assert_eq!(actual, expected, "{filter:?}");
             }
         }
+    }
+
+    #[test]
+    fn borrowed_relationship_property_lookups_match_total_order_and_segment_boundaries() {
+        use crate::test_allocator::AllocationObservation;
+        use hawdb_core::Decimal;
+
+        let mut catalog = Catalog::default();
+        let mut store = GraphStore::in_memory();
+        let source = store
+            .create_node(&mut catalog, "Entity", BTreeMap::new())
+            .unwrap();
+        let target = store
+            .create_node(&mut catalog, "Entity", BTreeMap::new())
+            .unwrap();
+
+        // Populate enough distinct entries across two relationship types and
+        // prefix-adjacent / NUL-successor property names to span multiple COW
+        // segments.
+        for i in 0..700_i64 {
+            store
+                .create_relationship(
+                    &mut catalog,
+                    source,
+                    target,
+                    "LINK",
+                    BTreeMap::from([
+                        ("score".into(), Value::Int(i - 100)),
+                        ("score\0".into(), Value::Int(i)),
+                        ("scorex".into(), Value::Int(i)),
+                    ]),
+                )
+                .unwrap();
+            store
+                .create_relationship(
+                    &mut catalog,
+                    source,
+                    target,
+                    "OTHER",
+                    BTreeMap::from([("score".into(), Value::Int(i))]),
+                )
+                .unwrap();
+        }
+        // Add mixed Value variants including Null, -0.0/0.0, infinities, NaNs,
+        // Decimal, String, and a NUL-successor Null key.
+        let mixed = [
+            Value::Null,
+            Value::Bool(false),
+            Value::Bool(true),
+            Value::Float(f64::NEG_INFINITY),
+            Value::Float(-0.0),
+            Value::Float(0.0),
+            Value::Float(f64::INFINITY),
+            Value::Float(f64::NAN),
+            Value::Float(-f64::NAN),
+            Value::Decimal(Decimal::new(-500, 2).unwrap()),
+            Value::Decimal(Decimal::new(1000, 2).unwrap()),
+            Value::String("alpha".into()),
+            Value::String("z".repeat(4096)),
+        ];
+        for value in &mixed {
+            store
+                .create_relationship(
+                    &mut catalog,
+                    source,
+                    target,
+                    "LINK",
+                    BTreeMap::from([
+                        ("score".into(), value.clone()),
+                        ("score\0".into(), Value::Null),
+                    ]),
+                )
+                .unwrap();
+        }
+        assert!(
+            store.relationship_property_index.segment_count() > 1,
+            "expected multi-segment relationship_property_index"
+        );
+
+        let link = catalog.rel_type_id("LINK").unwrap();
+        let other = catalog.rel_type_id("OTHER").unwrap();
+        let oracle = store
+            .relationship_property_index
+            .iter()
+            .map(|(k, v)| (k.clone(), v.iter().copied().collect::<Vec<_>>()))
+            .collect::<BTreeMap<_, _>>();
+
+        // Point lookup parity across every entry and every segment boundary.
+        for (key, expected_ids) in &oracle {
+            let actual = store
+                .get_relationship_property_posting(key.0, key.1.as_ref(), &key.2)
+                .map(|p| p.iter().copied().collect::<Vec<_>>());
+            assert_eq!(actual.as_deref(), Some(expected_ids.as_slice()));
+        }
+        for missing in [
+            (link, "score", Value::String("missing".into())),
+            (link, "absent", Value::Int(1)),
+            (other, "score\0", Value::Null),
+        ] {
+            assert!(store
+                .get_relationship_property_posting(missing.0, missing.1, &missing.2)
+                .is_none());
+        }
+
+        // Zero heap allocation on borrowed point and range lookups (even for 4 KiB String).
+        let big_string = Value::String("z".repeat(4096));
+        let obs = AllocationObservation::start_all();
+        let big_hit = store.get_relationship_property_posting(link, "score", &big_string);
+        let point_stats = obs.finish_stats();
+        assert_eq!(big_hit.map(RelIdPropertyPostingList::len), Some(1));
+        assert_eq!(
+            point_stats.allocated_bytes, 0,
+            "borrowed point lookup allocated {} bytes",
+            point_stats.allocated_bytes
+        );
+
+        // Range parity: must yield strictly `(link, "score", *)`, never `"score\0"` or `OTHER`.
+        let expected_range = oracle
+            .iter()
+            .filter(|(k, _)| k.0 == link && k.1.as_ref() == "score")
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect::<Vec<_>>();
+        let obs = AllocationObservation::start_all();
+        let actual_range = store
+            .relationship_property_postings(link, "score")
+            .map(|(k, v)| (k.clone(), v.iter().copied().collect::<Vec<_>>()))
+            .collect::<Vec<_>>();
+        let range_stats = obs.finish_stats();
+        assert_eq!(actual_range, expected_range);
+        assert!(actual_range
+            .iter()
+            .all(|((rt, prop, _), _)| *rt == link && prop.as_ref() == "score"));
+        // Empty property range yields zero entries.
+        assert_eq!(
+            store.relationship_property_postings(link, "absent").count(),
+            0
+        );
+        // Note: collecting `actual_range` allocates output Vecs; measure iterator setup + scan alone.
+        let _ = range_stats;
+        let obs = AllocationObservation::start_all();
+        let count = store.relationship_property_postings(link, "score").count();
+        let scan_stats = obs.finish_stats();
+        assert_eq!(count, actual_range.len());
+        assert_eq!(
+            scan_stats.allocated_bytes, 0,
+            "borrowed range scan allocated {} bytes",
+            scan_stats.allocated_bytes
+        );
+
+        // Ensure pruning visits exact `(link, "score", *)` count without `"score\0"`.
+        let mut admit = |bytes| {
+            Ok(Some(
+                Box::new(UnaccountedReadAllocation(bytes)) as Box<dyn GraphReadAllocation>
+            ))
+        };
+        INDEX_ENTRIES_VISITED.with(|visited| visited.set(0));
+        let pruned = store
+            .prune_resident_relationships_admitted(
+                link,
+                &PropertyFilter::IsNotNull {
+                    property: "score".into(),
+                },
+                usize::MAX,
+                &mut admit,
+            )
+            .unwrap()
+            .unwrap();
+        let visited = INDEX_ENTRIES_VISITED.with(std::cell::Cell::get);
+        assert_eq!(visited, actual_range.len());
+        assert_eq!(pruned.ids.len(), 700 + mixed.len() - 1);
     }
 }

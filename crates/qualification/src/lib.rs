@@ -15,6 +15,7 @@
 //! Typed revision-bound qualification workloads for CI and production replicas.
 
 #![forbid(unsafe_code)]
+#![cfg_attr(not(test), warn(clippy::print_stdout, clippy::print_stderr))]
 
 mod content_store_memory_profile;
 mod content_store_row_pages;
@@ -92,7 +93,8 @@ pub fn explicit_checkpoint_refusal_is_retryable(error: &hawdb::HawDBError) -> bo
     match error {
         hawdb::HawDBError::RuntimeAdmissionRefused(refusal) => refusal.retryable,
         hawdb::HawDBError::ResourceBudgetExceeded(budget) => {
-            budget.memory_class == Some("checkpoint_working_memory") && budget.retryable
+            budget.memory_class == Some(hawdb::MemoryClass::CheckpointWorkingMemory)
+                && budget.retryable
         }
         _ => false,
     }
@@ -477,13 +479,7 @@ pub fn run_mixed_soak(config: &MixedSoakConfig) -> Result<MixedSoakReport, Mixed
     if !process.total_page_faults_supported {
         blocker_codes.push("total_page_fault_metric_unavailable".to_string());
     }
-    if runtime.final_active_foreground_tasks != 0
-        || runtime.final_active_background_tasks != 0
-        || runtime.final_active_blocking_tasks != 0
-        || runtime.final_admitted_memory_bytes != 0
-    {
-        blocker_codes.push("runtime_permit_leak".to_string());
-    }
+    append_runtime_leak_blocker(&runtime, &mut blocker_codes);
     if runtime.final_overcommitted {
         blocker_codes.push("runtime_overcommitted".to_string());
     }
@@ -1005,6 +1001,16 @@ fn process_report(profile: ProcessMemoryProfile) -> MixedSoakProcessReport {
     }
 }
 
+fn append_runtime_leak_blocker(runtime: &MixedSoakRuntimeReport, blocker_codes: &mut Vec<String>) {
+    if runtime.final_active_foreground_tasks != 0
+        || runtime.final_active_background_tasks != 0
+        || runtime.final_active_blocking_tasks != 0
+        || runtime.final_admitted_memory_bytes != 0
+    {
+        blocker_codes.push("runtime_permit_leak".to_string());
+    }
+}
+
 pub(crate) fn runtime_report(
     before: hawdb::RuntimeGovernorSnapshot,
     after: hawdb::RuntimeGovernorSnapshot,
@@ -1133,13 +1139,13 @@ impl CheckpointRetries {
 /// except the one candidate a prepared owner keeps staged while it waits for
 /// the frontend to adopt it (a refused explicit checkpoint and that owner
 /// candidate would claim the same generation, so they cannot both exist).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 struct CheckpointState {
     commit_epoch: u64,
     checkpoint_epoch: Option<u64>,
     automatic_completed: u64,
     automatic_preparing: bool,
-    automatic_handoff: bool,
+    automatic_staged_candidate_dir: Option<PathBuf>,
 }
 
 fn checkpoint_state(database: &hawdb::Database) -> Result<CheckpointState, MixedSoakError> {
@@ -1154,9 +1160,7 @@ fn checkpoint_state(database: &hawdb::Database) -> Result<CheckpointState, Mixed
             .as_ref()
             .map_or(0, |report| report.completed_checkpoints),
         automatic_preparing: automatic.as_ref().is_some_and(|report| report.preparing),
-        automatic_handoff: automatic
-            .as_ref()
-            .is_some_and(|report| report.waiting_for_handoff),
+        automatic_staged_candidate_dir: automatic.and_then(|report| report.staged_candidate_dir),
     })
 }
 
@@ -1180,7 +1184,7 @@ fn verify_clean_after_refusal(
         std::thread::sleep(Duration::from_millis(10));
         after = checkpoint_state(database)?;
     }
-    refused_checkpoint_published_nothing(before, after)?;
+    refused_checkpoint_published_nothing(&before, &after)?;
     if after.commit_epoch < before.commit_epoch {
         return Err(MixedSoakError::new(format!(
             "a refused checkpoint lost committed work: {before:?} -> {after:?}"
@@ -1191,12 +1195,50 @@ fn verify_clean_after_refusal(
             "a refused checkpoint poisoned the handle",
         ));
     }
-    let staged = checkpoint_candidate_artifacts(root)?;
-    let owner_staged = usize::from(after.automatic_handoff);
-    if staged.len() > owner_staged {
+    verify_staged_candidates_clean(
+        after.automatic_staged_candidate_dir,
+        || checkpoint_candidate_artifacts(root),
+        || Ok(checkpoint_state(database)?.automatic_staged_candidate_dir),
+    )
+}
+
+/// Checks that no refused explicit checkpoint left a `.checkpoint.*.prepare`
+/// directory behind by matching scanned paths against the exact directory path
+/// owned by the concurrent automatic checkpoint owner (#2070, #2274).
+///
+/// The directory scan is bracketed by exact owner-path snapshots before and
+/// after the walk. Any directory not matching the owner's actual path triggers
+/// one immediate re-check so a transient automatic candidate that started and
+/// finished strictly inside the first walk is distinguished from a persistent
+/// leaked explicit-checkpoint directory (even if the automatic owner is in
+/// `Phase::Preparing` with no directory yet or owns a different generation).
+fn verify_staged_candidates_clean(
+    owner_dir_before: Option<PathBuf>,
+    mut scan_staged: impl FnMut() -> Result<Vec<PathBuf>, MixedSoakError>,
+    mut sample_owner_dir: impl FnMut() -> Result<Option<PathBuf>, MixedSoakError>,
+) -> Result<(), MixedSoakError> {
+    let unaccounted_in = |scanned: Vec<PathBuf>,
+                          first: &Option<PathBuf>,
+                          second: &Option<PathBuf>|
+     -> Vec<PathBuf> {
+        scanned
+            .into_iter()
+            .filter(|path| first.as_ref() != Some(path) && second.as_ref() != Some(path))
+            .collect()
+    };
+    let staged = scan_staged()?;
+    let owner_dir_after = sample_owner_dir()?;
+    if unaccounted_in(staged, &owner_dir_before, &owner_dir_after).is_empty() {
+        return Ok(());
+    }
+    let rechecked = scan_staged()?;
+    let owner_dir_recheck = sample_owner_dir()?;
+    let unaccounted = unaccounted_in(rechecked, &owner_dir_after, &owner_dir_recheck);
+    if !unaccounted.is_empty() {
         return Err(MixedSoakError::new(format!(
-            "a refused checkpoint left a candidate artifact: {staged:?} \
-             (the automatic owner accounts for {owner_staged})"
+            "a refused checkpoint left an unaccounted candidate artifact: {unaccounted:?} \
+             (automatic owner holds {:?} -> {:?})",
+            owner_dir_after, owner_dir_recheck
         )));
     }
     Ok(())
@@ -1206,8 +1248,8 @@ fn verify_clean_after_refusal(
 /// explicit checkpoint it must advance by exactly the number of checkpoints
 /// the automatic owner completed meanwhile.
 fn refused_checkpoint_published_nothing(
-    before: CheckpointState,
-    after: CheckpointState,
+    before: &CheckpointState,
+    after: &CheckpointState,
 ) -> Result<(), MixedSoakError> {
     let published = after
         .checkpoint_epoch
@@ -1233,7 +1275,8 @@ const MIXED_SOAK_OWNER_SETTLE_TIMEOUT: Duration = Duration::from_secs(30);
 /// under `root`.
 fn checkpoint_candidate_artifacts(root: &std::path::Path) -> Result<Vec<PathBuf>, MixedSoakError> {
     let mut found = Vec::new();
-    let mut pending = vec![root.to_path_buf()];
+    let canonical_root = std::fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
+    let mut pending = vec![canonical_root];
     while let Some(directory) = pending.pop() {
         let entries = match std::fs::read_dir(&directory) {
             Ok(entries) => entries,
@@ -1389,20 +1432,20 @@ mod tests {
             checkpoint_epoch: Some(checkpoint_epoch),
             automatic_completed,
             automatic_preparing: false,
-            automatic_handoff: false,
+            automatic_staged_candidate_dir: None,
         };
         // Nothing published, or exactly the owner's publications: clean.
-        assert!(refused_checkpoint_published_nothing(state(3, 7), state(3, 7)).is_ok());
-        assert!(refused_checkpoint_published_nothing(state(3, 7), state(4, 8)).is_ok());
-        assert!(refused_checkpoint_published_nothing(state(3, 7), state(5, 9)).is_ok());
+        assert!(refused_checkpoint_published_nothing(&state(3, 7), &state(3, 7)).is_ok());
+        assert!(refused_checkpoint_published_nothing(&state(3, 7), &state(4, 8)).is_ok());
+        assert!(refused_checkpoint_published_nothing(&state(3, 7), &state(5, 9)).is_ok());
         // One publication more than the owner completed: the refused
         // explicit checkpoint published.
-        assert!(refused_checkpoint_published_nothing(state(3, 7), state(4, 7)).is_err());
-        assert!(refused_checkpoint_published_nothing(state(3, 7), state(5, 8)).is_err());
+        assert!(refused_checkpoint_published_nothing(&state(3, 7), &state(4, 7)).is_err());
+        assert!(refused_checkpoint_published_nothing(&state(3, 7), &state(5, 8)).is_err());
         // The owner completed one but nothing was published, or the epoch
         // went backwards.
-        assert!(refused_checkpoint_published_nothing(state(3, 7), state(3, 8)).is_err());
-        assert!(refused_checkpoint_published_nothing(state(3, 7), state(2, 7)).is_err());
+        assert!(refused_checkpoint_published_nothing(&state(3, 7), &state(3, 8)).is_err());
+        assert!(refused_checkpoint_published_nothing(&state(3, 7), &state(2, 7)).is_err());
     }
 
     #[test]
@@ -1460,8 +1503,8 @@ mod tests {
         let mut config = MixedSoakConfig::scheduled(root.join("database"), "test-revision");
         config.dataset_id = "test-dataset".to_string();
         // Larger payloads keep the node count, and with it the background
-        // DISTINCT result, within the 64 KiB result budget.
-        config.payload_bytes = 32 * 1024;
+        // DISTINCT result, within the 128 KiB result budget.
+        config.payload_bytes = 64 * 1024;
         config.foreground_workers = 2;
         config.foreground_rounds_per_worker = 2;
         config.background_rounds = 1;
@@ -1476,7 +1519,7 @@ mod tests {
         config.node_count = usize::try_from(2 * config.runtime_memory_budget_bytes)
             .unwrap()
             .div_ceil(config.payload_bytes);
-        config.result_budget_bytes = 64 * 1024;
+        config.result_budget_bytes = 128 * 1024;
         config.blocking_operator_bytes = 32 * 1024;
         // Avoid treating shared-runner scheduling delays as workload failures.
         config.task_timeout = Duration::from_secs(120);
@@ -1546,33 +1589,161 @@ mod tests {
         let _ = std::fs::remove_dir_all(config.database_path.with_extension("spill"));
     }
 
-    /// Tasks that exceed their deadline release their permits: a soak whose
-    /// tasks time out ends with no task and no memory admitted (#2124).
     #[test]
-    fn mixed_soak_task_timeouts_release_runtime_permits() {
-        let (root, mut config) = small_soak_config();
-        config.task_timeout = Duration::from_millis(1);
-        let report = run_mixed_soak(&config);
-        let _ = std::fs::remove_dir_all(&root);
-        let _ = std::fs::remove_dir_all(config.database_path.with_extension("spill"));
-        let report = report.unwrap();
+    fn admitted_query_deadline_releases_qualification_reservations() {
+        let (root, config) = small_soak_config();
+        let mut database_config = DatabaseConfig::default();
+        database_config.execution_memory.batch_rows = NonZeroUsize::MIN;
+        let database = HawDBTokioEmbedded::open_owned(
+            HawDBEmbeddedOpenOptions::new(&config.database_path).with_config(database_config),
+        )
+        .unwrap();
+        database.with_embedded_mut(|embedded| {
+            for id in 0..16 {
+                embedded
+                    .database_mut()
+                    .query(&format!("CREATE (:Probe {{id: {id}}})"))
+                    .unwrap();
+            }
+            embedded.database_mut().checkpoint().unwrap();
+        });
+        let before = database.runtime_snapshot();
+        database
+            .runtime()
+            .block_on(async {
+                // Fixture preparation has no short deadline. A bounded channel keeps
+                // the real producer admitted until the consumer resumes after expiry.
+                let context = RuntimeTaskContext::with_timeout(Duration::from_secs(10));
+                let deadline = context.deadline().unwrap();
+                let mut stream = database
+                    .query_stream_with_options(
+                        "MATCH (p:Probe) RETURN p.id AS id",
+                        hawdb::TokioQueryStreamOptions {
+                            channel_capacity: NonZeroUsize::MIN,
+                        },
+                        context,
+                    )
+                    .await
+                    .unwrap();
+                assert_eq!(stream.next_batch().await.unwrap().unwrap().len(), 1);
+                let admitted = database.runtime_snapshot();
+                assert!(admitted.active_blocking_tasks > 0);
+                assert!(admitted.admitted_memory_bytes > 0);
+                tokio::time::sleep_until(tokio::time::Instant::from_std(deadline)).await;
+                let failure = tokio::time::timeout(Duration::from_secs(30), async {
+                    loop {
+                        match stream.next_batch().await {
+                            Ok(Some(_)) => {}
+                            Ok(None) => {
+                                panic!("query completed despite blocked delivery past deadline")
+                            }
+                            Err(error) => break error,
+                        }
+                    }
+                })
+                .await
+                .unwrap();
+                assert!(
+                    matches!(
+                        failure,
+                        hawdb::HawDBTokioEmbeddedError::Task(hawdb::TokioTaskError::Stopped(
+                            hawdb::RuntimeCancellationReason::DeadlineExceeded
+                        ))
+                    ),
+                    "{failure:?}"
+                );
+                assert!(stream.report().is_none());
+            })
+            .unwrap();
+        let report = runtime_report(before, database.runtime_snapshot());
+        assert!(report.deadline_exceeded_delta > 0);
+        assert_eq!(report.final_active_foreground_tasks, 0);
+        assert_eq!(report.final_active_background_tasks, 0);
+        assert_eq!(report.final_active_blocking_tasks, 0);
+        assert_eq!(report.final_admitted_memory_bytes, 0);
+        let mut blockers = Vec::new();
+        append_runtime_leak_blocker(&report, &mut blockers);
+        assert!(blockers.is_empty());
+        let mut leaked = report;
+        leaked.final_admitted_memory_bytes = 1;
+        append_runtime_leak_blocker(&leaked, &mut blockers);
+        assert_eq!(blockers, ["runtime_permit_leak"]);
+        drop(database);
+        let _ = std::fs::remove_dir_all(root);
+    }
 
-        assert!(
-            report.runtime.deadline_exceeded_delta > 0,
-            "{:?}",
-            report.runtime
-        );
-        assert_eq!(report.runtime.final_active_foreground_tasks, 0);
-        assert_eq!(report.runtime.final_active_background_tasks, 0);
-        assert_eq!(report.runtime.final_active_blocking_tasks, 0);
-        assert_eq!(report.runtime.final_admitted_memory_bytes, 0);
-        assert!(
-            !report
-                .blocker_codes
-                .iter()
-                .any(|code| code == "runtime_permit_leak"),
-            "{:?}",
-            report.blocker_codes
-        );
+    #[test]
+    fn verify_staged_candidates_accounts_for_exact_owner_dir_and_rejects_leaks() {
+        let cand_a = PathBuf::from("/db/data/.checkpoint.9.prepare");
+        let cand_b = PathBuf::from("/db/data/.checkpoint.10.prepare");
+
+        // Persistent leaked explicit artifact while owner is idle or Preparing
+        // with no created directory (None) fails closed even after recheck.
+        let mut scans = [vec![cand_a.clone()], vec![cand_a.clone()]].into_iter();
+        let mut samples = [None, None].into_iter();
+        let err = verify_staged_candidates_clean(
+            None,
+            || Ok(scans.next().unwrap()),
+            || Ok(samples.next().unwrap()),
+        )
+        .unwrap_err();
+        assert!(err.message.contains(".checkpoint.9.prepare"), "{err}");
+
+        // Leaked explicit `.checkpoint.9.prepare` while owner genuinely holds a
+        // DIFFERENT directory `.checkpoint.10.prepare` fails closed by path identity.
+        let mut scans = [vec![cand_a.clone()], vec![cand_a.clone()]].into_iter();
+        let mut samples = [Some(cand_b.clone()), Some(cand_b.clone())].into_iter();
+        let err = verify_staged_candidates_clean(
+            Some(cand_b.clone()),
+            || Ok(scans.next().unwrap()),
+            || Ok(samples.next().unwrap()),
+        )
+        .unwrap_err();
+        assert!(err.message.contains(".checkpoint.9.prepare"), "{err}");
+
+        // Leaked explicit artifact alongside the owner's own directory fails closed.
+        let mut scans = [
+            vec![cand_a.clone(), cand_b.clone()],
+            vec![cand_a.clone(), cand_b.clone()],
+        ]
+        .into_iter();
+        let mut samples = [Some(cand_b.clone()), Some(cand_b.clone())].into_iter();
+        let err = verify_staged_candidates_clean(
+            Some(cand_b.clone()),
+            || Ok(scans.next().unwrap()),
+            || Ok(samples.next().unwrap()),
+        )
+        .unwrap_err();
+        assert!(err.message.contains(".checkpoint.9.prepare"), "{err}");
+        assert!(!err
+            .message
+            .contains("unaccounted candidate artifact: [\"/db/data/.checkpoint.10.prepare\"]"));
+
+        // Exact directory held by the owner across Preparing/Discarding passes.
+        assert!(verify_staged_candidates_clean(
+            Some(cand_a.clone()),
+            || Ok(vec![cand_a.clone()]),
+            || Ok(None),
+        )
+        .is_ok());
+
+        // Directory created by the owner mid-scan is accounted for by `after` snapshot.
+        assert!(verify_staged_candidates_clean(
+            None,
+            || Ok(vec![cand_b.clone()]),
+            || Ok(Some(cand_b.clone())),
+        )
+        .is_ok());
+
+        // Transient owner directory created and removed strictly inside the first
+        // scan window clears on the immediate re-check.
+        let mut scans = [vec![cand_b], Vec::new()].into_iter();
+        let mut samples = [None, None].into_iter();
+        assert!(verify_staged_candidates_clean(
+            None,
+            || Ok(scans.next().unwrap()),
+            || Ok(samples.next().unwrap()),
+        )
+        .is_ok());
     }
 }

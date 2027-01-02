@@ -95,6 +95,7 @@ where
     /// The type an expression has after coercion. A literal beside DOUBLE
     /// PRECISION already counts as DOUBLE PRECISION, so types do not change
     /// while `apply` rewrites children before parents.
+    #[cfg_attr(not(target_arch = "wasm32"), stacksafe::stacksafe)]
     fn static_type(&self, expression: &Expr) -> Option<LogicalType> {
         match &expression.kind {
             ExprKind::Column(column) => (self.column_type)(column),
@@ -176,6 +177,7 @@ fn is_decimal_literal(expression: &Expr) -> bool {
     literal_type(expression) == Some(LogicalType::Decimal)
 }
 
+#[cfg_attr(not(target_arch = "wasm32"), stacksafe::stacksafe)]
 fn literal_type(expression: &Expr) -> Option<LogicalType> {
     match &expression.kind {
         ExprKind::Value(SqlValue::Literal(Value::Int(_))) => Some(LogicalType::Int64),

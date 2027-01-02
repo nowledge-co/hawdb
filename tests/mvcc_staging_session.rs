@@ -52,7 +52,7 @@ fn governor() -> RuntimeGovernor {
     RuntimeGovernor::new(
         RuntimeGovernorConfig {
             background_task_limit: Some(nz(1)),
-            memory_budget_bytes: Some(128 * 1024 * 1024),
+            memory_budget_bytes: Some(256 * 1024 * 1024),
             ..RuntimeGovernorConfig::shared_host()
         },
         resources,
@@ -185,6 +185,9 @@ fn fanout(
         }
         ProjectionMappingInput::DeleteDocument { document_id, .. } => {
             context.delete(document_id)?
+        }
+        ProjectionMappingInput::GraphRelationship { .. } => {
+            panic!("unexpected relationship input in node/relational session")
         }
         ProjectionMappingInput::End { source_epoch } => {
             assert_eq!(source_epoch, context.source_epoch())
@@ -467,6 +470,9 @@ fn final_e(
             ctx.upsert(doc("record:a", "at-E"))?;
         }
         ProjectionMappingInput::DeleteDocument { document_id, .. } => ctx.delete(document_id)?,
+        ProjectionMappingInput::GraphRelationship { .. } => {
+            panic!("unexpected relationship input in node/relational session")
+        }
         ProjectionMappingInput::End { .. } => {}
     }
     Ok(ProjectionMappingStatus::Done)

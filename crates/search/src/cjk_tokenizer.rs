@@ -15,7 +15,83 @@
 #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
 use jieba_rs::Jieba;
 #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
-use std::sync::LazyLock;
+use std::sync::{Mutex, OnceLock};
+
+use serde::{Deserialize, Serialize};
+
+pub use hawdb_core::text_analysis::SearchLanguage;
+
+pub(crate) mod serde_option_search_language {
+    use super::SearchLanguage;
+    use serde::{de::Error as _, Deserialize, Deserializer, Serializer};
+
+    pub(crate) fn serialize<S>(
+        language: &Option<SearchLanguage>,
+        serializer: S,
+    ) -> Result<S::Ok, S::Error>
+    where
+        S: Serializer,
+    {
+        match language {
+            Some(language) => serializer.serialize_some(language.as_str()),
+            None => serializer.serialize_none(),
+        }
+    }
+
+    pub(crate) fn deserialize<'de, D>(deserializer: D) -> Result<Option<SearchLanguage>, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        let raw = Option::<String>::deserialize(deserializer)?;
+        match raw {
+            None => Ok(None),
+            Some(name) => SearchLanguage::parse_exact(&name)
+                .map(Some)
+                .ok_or_else(|| D::Error::custom(format!("unknown search language {name:?}"))),
+        }
+    }
+}
+
+/// Lexical analysis profile persisted in out-of-core search projection selectors.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SearchLexicalAnalyzerMode {
+    /// Default v3 analyzer (preserves existing out-of-core projections byte-for-byte).
+    #[default]
+    Legacy,
+    /// Opt-in v4 analyzer with universal Unicode diacritic/ligature folding and
+    /// NFD combining-mark word continuation.
+    UnicodeFold,
+}
+
+impl SearchLexicalAnalyzerMode {
+    pub fn is_default(&self) -> bool {
+        *self == Self::Legacy
+    }
+
+    pub fn rank(self) -> u8 {
+        match self {
+            Self::Legacy => 0,
+            Self::UnicodeFold => 1,
+        }
+    }
+
+    pub(crate) fn min_reader_version(self) -> Option<u16> {
+        match self {
+            Self::Legacy => None,
+            Self::UnicodeFold => {
+                Some(crate::out_of_core::manifest_version::UNICODE_FOLD_ANALYZER_VERSION)
+            }
+        }
+    }
+
+    pub(crate) fn format_version_bytes(self) -> &'static [u8] {
+        match self {
+            Self::Legacy => ANALYZER_FORMAT_VERSION,
+            Self::UnicodeFold => UNICODE_FOLD_ANALYZER_FORMAT_VERSION,
+        }
+    }
+}
 
 #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
 pub(super) const ANALYZER_FORMAT_VERSION: &[u8] =
@@ -26,14 +102,53 @@ pub(super) const ANALYZER_FORMAT_VERSION: &[u8] =
     b"hawdb-search-analyzer-v3-no-jieba-search-han-ngrams";
 
 #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
-static CHINESE_TOKENIZER: LazyLock<Jieba> = LazyLock::new(crate::cjk_dictionary::load);
+pub(super) const UNICODE_FOLD_ANALYZER_FORMAT_VERSION: &[u8] =
+    b"hawdb-search-analyzer-v4-jieba-0.11.0-search-han-ngrams-unicode-fold";
+
+#[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
+pub(super) const UNICODE_FOLD_ANALYZER_FORMAT_VERSION: &[u8] =
+    b"hawdb-search-analyzer-v4-no-jieba-search-han-ngrams-unicode-fold";
+
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+pub(super) const LANGUAGE_ANALYZER_FORMAT_VERSION_PREFIX: &[u8] =
+    b"hawdb-search-analyzer-v5-jieba-0.11.0-search-han-ngrams-unicode-fold-lang:";
+
+#[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
+pub(super) const LANGUAGE_ANALYZER_FORMAT_VERSION_PREFIX: &[u8] =
+    b"hawdb-search-analyzer-v5-no-jieba-search-han-ngrams-unicode-fold-lang:";
+
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+static CHINESE_TOKENIZER: OnceLock<Jieba> = OnceLock::new();
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+static DICTIONARY_INITIALIZATION: Mutex<()> = Mutex::new(());
+
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+fn chinese_tokenizer() -> super::Result<&'static Jieba> {
+    if let Some(tokenizer) = CHINESE_TOKENIZER.get() {
+        return Ok(tokenizer);
+    }
+    let _initialization = DICTIONARY_INITIALIZATION.lock().map_err(|_| {
+        super::HawDBError::Execution("search dictionary initialization lock poisoned".into())
+    })?;
+    if let Some(tokenizer) = CHINESE_TOKENIZER.get() {
+        return Ok(tokenizer);
+    }
+    // A missing provider or decode refusal must not poison the process cache.
+    // Serialize the large dictionary allocation; publish only a complete load.
+    let tokenizer = crate::cjk_dictionary::load()?;
+    let _ = CHINESE_TOKENIZER.set(tokenizer);
+    Ok(CHINESE_TOKENIZER
+        .get()
+        .expect("dictionary was published under its initialization lock"))
+}
 
 #[cfg(all(test, not(all(target_arch = "wasm32", target_os = "unknown"))))]
 pub(super) fn chinese_search_tokens(text: &str) -> Vec<String> {
     if !text.chars().any(is_han_search_char) {
         return Vec::new();
     }
-    CHINESE_TOKENIZER
+    chinese_tokenizer()
+        .unwrap()
         .cut_for_search(text, true)
         .into_iter()
         .filter(|token| token.word.chars().any(is_han_search_char))
@@ -58,7 +173,7 @@ pub(super) fn visit_chinese_search_tokens_with_workspace<'a>(
     let _scratch = workspace
         .map(|workspace| workspace.admit(text))
         .transpose()?;
-    let tokens = CHINESE_TOKENIZER.cut_for_search(text, true);
+    let tokens = chinese_tokenizer()?.cut_for_search(text, true);
     for (index, token) in tokens.into_iter().enumerate() {
         if index.is_multiple_of(1024)
             && let Some(workspace) = workspace
@@ -89,12 +204,13 @@ pub(super) fn prime_workspace(text: &str) -> super::Result<()> {
     // An unknown two-Han word forces the pinned analyzer TLS to initialize on
     // this worker. The private dictionary is immutable; fail closed if a future
     // dictionary invalidates the dependency qualification fixture.
-    if CHINESE_TOKENIZER.has_word(text) {
+    let tokenizer = chinese_tokenizer()?;
+    if tokenizer.has_word(text) {
         return Err(super::HawDBError::Execution(
             "search analyzer dictionary invalidated workspace initialization".into(),
         ));
     }
-    drop(CHINESE_TOKENIZER.cut_for_search(text, true));
+    drop(tokenizer.cut_for_search(text, true));
     Ok(())
 }
 
@@ -166,6 +282,10 @@ mod tests {
         assert_eq!(
             ANALYZER_FORMAT_VERSION,
             &b"hawdb-search-analyzer-v3-no-jieba-search-han-ngrams"[..]
+        );
+        assert_eq!(
+            UNICODE_FOLD_ANALYZER_FORMAT_VERSION,
+            &b"hawdb-search-analyzer-v4-no-jieba-search-han-ngrams-unicode-fold"[..]
         );
         let mut tokens = crate::TokenSequence::default();
         crate::push_cjk_ngram_tokens(

@@ -20,6 +20,8 @@
 //! the test-only publication override so the cases stay a few thousand rows;
 //! the 131k/300k-row production cases are measured with the release harness.
 
+#![cfg(feature = "test-support")]
+
 use super::*;
 use hawdb_storage::config::{RelationalIndexMode, StorageResidencyMode};
 use hawdb_storage::relational::RelationalRowPagePublicationConfig;

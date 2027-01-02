@@ -42,6 +42,7 @@ impl Database {
             })
     }
 
+    #[cfg(any(test, feature = "nowledge-integration"))]
     pub(crate) fn search_projection_changefeed_status(
         &self,
     ) -> Result<hawdb_storage::projection::SearchProjectionChangefeedStatus> {
@@ -51,6 +52,32 @@ impl Database {
                 .store
                 .search_projection_changefeed_status()
         })
+    }
+
+    pub fn search_projection_relationship_changefeed_status(
+        &self,
+    ) -> Result<hawdb_storage::projection::SearchProjectionRelationshipChangefeedStatus> {
+        Ok(self
+            .runtime
+            .get()?
+            .store
+            .search_projection_relationship_changefeed_status())
+    }
+
+    pub fn search_projection_relationship_changes_after(
+        &self,
+        after_commit_epoch: u64,
+    ) -> Result<Option<Vec<hawdb_storage::projection::SearchProjectionRelationshipChange>>> {
+        let runtime = self.runtime.get()?;
+        let current_epoch = runtime.store.commit_epoch();
+        if after_commit_epoch > current_epoch {
+            return Err(HawDBError::Semantic(format!(
+                "relationship search changefeed cursor {after_commit_epoch} is ahead of current commit epoch {current_epoch}"
+            )));
+        }
+        Ok(runtime
+            .store
+            .search_projection_relationship_changes_after(after_commit_epoch))
     }
 
     pub fn search_projection_changefeed_readiness(
@@ -326,6 +353,25 @@ impl Database {
         target_commit_epoch: u64,
         non_projection_tables: &BTreeSet<String>,
     ) -> Result<SearchProjectionEpochAdvanceVerification> {
+        self.verify_search_projection_epoch_advance_excluding(
+            source_commit_epoch,
+            target_commit_epoch,
+            non_projection_tables,
+            &BTreeSet::new(),
+        )
+    }
+
+    /// Like [`Self::verify_search_projection_epoch_advance`], skipping upserted
+    /// nodes whose projected kind is in `externally_owned` (#1814). Document
+    /// deletions are unaffected and still refuse the advance because catch-up
+    /// still removes externally owned documents on node deletion.
+    pub(crate) fn verify_search_projection_epoch_advance_excluding(
+        &self,
+        source_commit_epoch: u64,
+        target_commit_epoch: u64,
+        non_projection_tables: &BTreeSet<String>,
+        externally_owned: &BTreeSet<SearchProjectionKind>,
+    ) -> Result<SearchProjectionEpochAdvanceVerification> {
         use hawdb_core::SearchProjectionEpochAdvanceRefusal as Refusal;
         let refused = |reason, message: String| HawDBError::SearchProjectionEpochAdvanceRefused {
             reason,
@@ -411,6 +457,12 @@ impl Database {
                     &runtime.catalog,
                     &node,
                 ) {
+                    if let Some(kind_name) = document.split(':').next()
+                        && let Some(kind) = SearchProjectionKind::from_name(kind_name)
+                        && externally_owned.contains(&kind)
+                    {
+                        continue;
+                    }
                     return Err(changed(format!(
                         "changed node {node_id}, projected as search document {document}"
                     )));

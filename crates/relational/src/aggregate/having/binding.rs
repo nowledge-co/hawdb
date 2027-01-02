@@ -175,7 +175,11 @@ impl<'a> HavingBindings<'a> {
         Ok(first)
     }
 
-    fn column_type(&self, column: &SqlColumnRef, grouped: bool) -> Result<RelationalScalarType> {
+    pub(super) fn column_type(
+        &self,
+        column: &SqlColumnRef,
+        grouped: bool,
+    ) -> Result<RelationalScalarType> {
         let (binding, position) = self.column(column)?;
         let schema = self.relations[binding].1;
         let determined_by_key = !schema.primary_key.is_empty()
@@ -358,6 +362,46 @@ impl<'a> HavingBindings<'a> {
                     ));
                 }
                 Ok(Some(RelationalScalarType::BigInt))
+            }
+            ExprKind::JsonExtract {
+                left,
+                right,
+                as_text,
+            } => {
+                let left_type = self.aggregate_input_type(left)?;
+                let right_type = self.aggregate_input_type(right)?;
+                crate::json_extract::validate_operator_operand_types(
+                    *as_text,
+                    left_type.map(RelationalScalarType::logical_type),
+                    right_type.map(RelationalScalarType::logical_type),
+                )?;
+                Ok(Some(RelationalScalarType::Text))
+            }
+            ExprKind::Function {
+                name,
+                arguments,
+                distinct: false,
+                filter: None,
+            } if crate::json_extract::JsonFunctionKind::from_name(name).is_some() => {
+                let kind = crate::json_extract::JsonFunctionKind::from_name(name)
+                    .expect("recognized JSON function");
+                let (document, path_elems) =
+                    crate::json_extract::extract_function_arguments(kind, arguments)?;
+                let doc_type = self.aggregate_input_type(document)?;
+                crate::json_extract::validate_text_argument_type(
+                    kind.sql_name(),
+                    "document",
+                    doc_type.map(RelationalScalarType::logical_type),
+                )?;
+                for elem in path_elems {
+                    let elem_type = self.aggregate_input_type(elem)?;
+                    crate::json_extract::validate_text_argument_type(
+                        kind.sql_name(),
+                        "path",
+                        elem_type.map(RelationalScalarType::logical_type),
+                    )?;
+                }
+                Ok(Some(kind.return_scalar_type()))
             }
             _ => Err(HawDBError::Semantic(
                 "nested or unsupported aggregate input expression".into(),

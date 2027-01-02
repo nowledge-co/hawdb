@@ -211,9 +211,9 @@ impl SpillingAnalysis {
 }
 
 pub(super) enum AnalyzedDocument<'a> {
-    Resident(DocumentAnalysis<'a>),
+    Resident(Box<DocumentAnalysis<'a>>),
     Spilled {
-        run: FrequencyRun,
+        run: Box<FrequencyRun>,
         document_len: u32,
         read_memory_bytes: u64,
     },
@@ -260,10 +260,21 @@ impl AnalyzedDocument<'_> {
 
 fn admit_document_len(length: u64, config: LexicalProjectionConfig) -> Result<u32> {
     if length > config.max_document_tokens.get() as u64 {
-        return Err(HawDBError::Storage(format!(
-            "lexical document produced at least {length} tokens, exceeding {}",
-            config.max_document_tokens
-        )));
+        return Err(crate::build_control::ConfiguredBudgetRefusal {
+            resource: hawdb_core::ResourceBudgetKind::WorkUnits,
+            scope: hawdb_core::ResourceBudgetScope::Operator,
+            owner: "lexical document tokens",
+            requested: length,
+            used: 0,
+            budget: config.max_document_tokens.get() as u64,
+            budget_option:
+                hawdb_core::ResourceBudgetOption::LexicalProjectionConfigMaxDocumentTokens,
+            message: format!(
+                "lexical document produced at least {length} tokens, exceeding {}",
+                config.max_document_tokens
+            ),
+        }
+        .into_error());
     }
     u32::try_from(length)
         .map_err(|_| HawDBError::Storage("lexical document length exceeds u32".into()))
@@ -347,16 +358,16 @@ pub(super) fn analyze_with_control<'a>(
     let mut spilled: Option<SpillingAnalysis> = None;
     let mut ordinal = 0u64;
     let mut consume = |field, weight, term: Term, occurrence| {
+        if !admit_or_skip_term_bytes(
+            term.len() as u64,
+            config.max_term_bytes,
+            config.oversized_term_policy,
+        )? {
+            return Ok(());
+        }
         ordinal = ordinal
             .checked_add(1)
             .ok_or_else(|| HawDBError::Storage("document token ordinal overflow".into()))?;
-        if term.len() as u64 > config.max_term_bytes.get() {
-            return Err(HawDBError::Storage(format!(
-                "lexical term uses {} bytes, exceeding {}",
-                term.len(),
-                config.max_term_bytes
-            )));
-        }
         pool.prepare(term.len(), document_id.len())?;
         if let Some(analysis) = resident.as_ref() {
             let new_term = !analysis.frequencies.contains_key(&term);
@@ -450,7 +461,7 @@ pub(super) fn analyze_with_control<'a>(
     };
     document.visit_tokens(analyzer, control, &mut consume)?;
     if let Some(analysis) = resident {
-        return Ok(AnalyzedDocument::Resident(analysis));
+        return Ok(AnalyzedDocument::Resident(Box::new(analysis)));
     }
     let run = spilled.expect("spilling accumulator").finish(pool)?;
     let mut document_len = 0u64;
@@ -462,7 +473,7 @@ pub(super) fn analyze_with_control<'a>(
         Ok(())
     })?;
     Ok(AnalyzedDocument::Spilled {
-        run,
+        run: Box::new(run),
         document_len: admit_document_len(document_len, config)?,
         read_memory_bytes: progress,
     })

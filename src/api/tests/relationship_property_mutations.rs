@@ -280,16 +280,30 @@ fn relationship_mutation_rejects_mixed_variable_or_predicates() {
 }
 
 #[test]
-fn bounded_relationship_pattern_properties_are_rejected() {
-    let db = Database::new();
-    let error = db
+fn bounded_relationship_pattern_properties_are_supported() {
+    let mut db = Database::new();
+    db.query(
+        "CREATE (:Memory {id: 1, title: 'One'})-[:MENTIONS {weight: 1}]->(:Entity {id: 10, name: 'Match'})",
+    )
+    .unwrap();
+    db.query(
+        "CREATE (:Memory {id: 2, title: 'Two'})-[:MENTIONS {weight: 9}]->(:Entity {id: 11, name: 'Skip'})",
+    )
+    .unwrap();
+    let explain = db
         .explain_query(
             "MATCH (m:Memory)-[:MENTIONS*1..2 {weight: 1}]->(e:Entity) RETURN e.name AS entity",
         )
-        .unwrap_err();
-    assert!(error
-        .to_string()
-        .contains("relationship property patterns are supported only for one-hop patterns"));
+        .unwrap();
+    assert!(explain.trace.selected_plan.contains("GraphMatchExec"));
+    let output = db
+        .query("MATCH (m:Memory)-[:MENTIONS*1..2 {weight: 1}]->(e:Entity) RETURN e.name AS entity")
+        .unwrap();
+    assert_eq!(output.rows.len(), 1);
+    assert_eq!(
+        output.rows[0].get("entity"),
+        Some(&Value::String("Match".into()))
+    );
 }
 
 #[test]

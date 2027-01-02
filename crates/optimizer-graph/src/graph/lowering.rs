@@ -66,6 +66,40 @@ struct GroupExpr {
     children: Vec<GroupId>,
 }
 
+/// Extension hook invoked after [`CascadesOptimizer`] lowers and finalizes a
+/// physical plan, allowing upper layers to apply custom physical rewrites while
+/// keeping trace and fingerprint metadata synchronized (#2262).
+pub trait PhysicalPlanPostProcessor {
+    /// Optionally rewrites `plan`. Return `true` when `plan` was modified so
+    /// [`CascadesOptimizer::optimize_root_with_post_processor`] refreshes the
+    /// trace and fingerprint; return `false` to preserve them byte-for-byte.
+    fn post_process(
+        &self,
+        plan: &mut PhysicalPlan,
+        catalog: &OptimizerCatalog,
+        context: &OptimizerContext,
+        trace: &mut OptimizerTrace,
+    ) -> bool;
+}
+
+/// Default no-op [`PhysicalPlanPostProcessor`] that leaves the lowered plan,
+/// trace, and fingerprint untouched.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct NoopPhysicalPlanPostProcessor;
+
+impl PhysicalPlanPostProcessor for NoopPhysicalPlanPostProcessor {
+    #[inline]
+    fn post_process(
+        &self,
+        _plan: &mut PhysicalPlan,
+        _catalog: &OptimizerCatalog,
+        _context: &OptimizerContext,
+        _trace: &mut OptimizerTrace,
+    ) -> bool {
+        false
+    }
+}
+
 #[derive(Debug, Default, Clone)]
 pub struct CascadesOptimizer {
     context: OptimizerContext,
@@ -138,6 +172,28 @@ impl CascadesOptimizer {
         .expect("automatic optimizer search cannot reject its directive")
     }
 
+    /// Optimizes `root` with `catalog` and invokes `post_processor` on the
+    /// finalized physical plan. Under [`NoopPhysicalPlanPostProcessor`] the
+    /// returned plan, trace, and fingerprint are identical to
+    /// [`Self::optimize_root_with_catalog`]. When `post_processor` returns
+    /// `true`, trace metadata and fingerprint are refreshed via
+    /// [`Self::refresh_trace_for_physical_plan`].
+    pub fn optimize_root_with_post_processor<P>(
+        &self,
+        root: &LogicalPlanRoot,
+        catalog: &OptimizerCatalog,
+        post_processor: &P,
+    ) -> PhysicalPlanRoot
+    where
+        P: PhysicalPlanPostProcessor + ?Sized,
+    {
+        let (mut plan, mut trace) = self.optimize_root_with_catalog(root, catalog).into_parts();
+        if post_processor.post_process(&mut plan, catalog, &self.context, &mut trace) {
+            self.refresh_trace_for_physical_plan(&mut trace, &plan, catalog);
+        }
+        PhysicalPlanRoot::new(plan, trace)
+    }
+
     pub fn optimize_lowering_ready_root_with_catalog(
         &self,
         root: &LoweringReadyLogicalPlanRoot,
@@ -170,11 +226,14 @@ impl CascadesOptimizer {
         catalog: &OptimizerCatalog,
         directive: OptimizerSearchDirective,
     ) -> Result<PhysicalPlanRoot, OptimizerSearchDirectiveError> {
-        let rewrite = rewrite_logical_plan_with_catalog(
-            root.plan(),
-            catalog,
-            self.context.qualification_options(),
-        );
+        let rewrite_options = if directive == OptimizerSearchDirective::DirectFallback {
+            self.context
+                .qualification_options()
+                .without_rule(crate::OptionalOptimizerRule::PushPathQuantifierIntoExpand)
+        } else {
+            self.context.qualification_options()
+        };
+        let rewrite = rewrite_logical_plan_with_catalog(root.plan(), catalog, rewrite_options);
         let logical = rewrite.plan();
         let required_groups = logical_group_count(logical);
         let max_groups = self.context.optimizer_config().max_groups;
@@ -572,10 +631,12 @@ impl GroupExpr {
             LogicalPlan::CreateNodeLabel { .. }
             | LogicalPlan::CreateRelationshipType { .. }
             | LogicalPlan::CreateNodeTable { .. }
+            | LogicalPlan::CreateNodeTableWithSchema { .. }
             | LogicalPlan::CreateRelationshipTable { .. }
             | LogicalPlan::CreateProperty { .. }
             | LogicalPlan::AlterTableState { .. }
             | LogicalPlan::AlterPropertyState { .. }
+        | LogicalPlan::AlterPropertyDefault { .. }
             | LogicalPlan::CreateIndex { .. }
             | LogicalPlan::CreateCompositeIndex { .. }
             | LogicalPlan::CreateRangeIndex { .. }
@@ -626,7 +687,8 @@ impl GroupExpr {
                 logical: logical.clone(),
                 children: Vec::new(),
             },
-            LogicalPlan::NodeCartesianProduct { left, right } => Self {
+            LogicalPlan::UnionAll { left, right }
+            | LogicalPlan::NodeCartesianProduct { left, right } => Self {
                 logical: logical.clone(),
                 children: vec![
                     insert_logical_group(memo, left),
@@ -861,6 +923,7 @@ fn vector_plan_top_k(plan: &hawdb_plan_cypher::VectorPhysicalPlan) -> Option<usi
     }
 }
 
+#[cfg_attr(not(target_arch = "wasm32"), stacksafe::stacksafe)]
 fn logical_group_count(logical: &LogicalPlan) -> usize {
     match logical {
         LogicalPlan::VectorIndexSearch(scan) => {
@@ -897,10 +960,12 @@ fn logical_group_count(logical: &LogicalPlan) -> usize {
         LogicalPlan::CreateNodeLabel { .. }
         | LogicalPlan::CreateRelationshipType { .. }
         | LogicalPlan::CreateNodeTable { .. }
+        | LogicalPlan::CreateNodeTableWithSchema { .. }
         | LogicalPlan::CreateRelationshipTable { .. }
         | LogicalPlan::CreateProperty { .. }
         | LogicalPlan::AlterTableState { .. }
         | LogicalPlan::AlterPropertyState { .. }
+        | LogicalPlan::AlterPropertyDefault { .. }
         | LogicalPlan::CreateIndex { .. }
         | LogicalPlan::CreateCompositeIndex { .. }
         | LogicalPlan::CreateRangeIndex { .. }
@@ -940,7 +1005,8 @@ fn logical_group_count(logical: &LogicalPlan) -> usize {
         | LogicalPlan::DeleteRelationshipTargetNodes { .. }
         | LogicalPlan::CreateRelationship { .. }
         | LogicalPlan::NodeScan { .. } => 1,
-        LogicalPlan::NodeCartesianProduct { left, right } => {
+        LogicalPlan::UnionAll { left, right }
+        | LogicalPlan::NodeCartesianProduct { left, right } => {
             1 + logical_group_count(left) + logical_group_count(right)
         }
     }
@@ -1058,6 +1124,24 @@ fn lower_logical(
                 input,
             }
         }
+        LogicalPlan::UnionAll { left, right } => PhysicalPlan::UnionAllExec {
+            left: Box::new(children.lower(
+                left,
+                0,
+                catalog,
+                optimizer_context,
+                decisions,
+                stage_events,
+            )),
+            right: Box::new(children.lower(
+                right,
+                1,
+                catalog,
+                optimizer_context,
+                decisions,
+                stage_events,
+            )),
+        },
         LogicalPlan::NodeCartesianProduct { left, right } => {
             let left = children.lower(left, 0, catalog, optimizer_context, decisions, stage_events);
             let right = children.lower(
@@ -1613,6 +1697,7 @@ fn finalize_physical_plan(
     finalized
 }
 
+#[cfg_attr(not(target_arch = "wasm32"), stacksafe::stacksafe)]
 fn finalize_required_node_properties(
     plan: PhysicalPlan,
     decisions: &mut Vec<String>,
@@ -1945,6 +2030,7 @@ fn collect_access_properties(access: &NodeProjectionAccess, required: &mut BTree
     }
 }
 
+#[cfg_attr(not(target_arch = "wasm32"), stacksafe::stacksafe)]
 fn collect_predicate_properties(
     predicate: &Predicate,
     variable: &str,
@@ -2054,6 +2140,7 @@ fn collect_predicate_properties(
     }
 }
 
+#[cfg_attr(not(target_arch = "wasm32"), stacksafe::stacksafe)]
 fn collect_projection_properties(
     expression: &ProjectionExpression,
     variable: &str,
@@ -2068,6 +2155,7 @@ fn collect_projection_properties(
         | ProjectionExpression::ListFunction { .. }
         | ProjectionExpression::StringFunction { .. }
         | ProjectionExpression::ListComprehension(_)
+        | ProjectionExpression::ListQuantifier(_)
         | ProjectionExpression::List(_)
         | ProjectionExpression::ListIndex { .. }
         | ProjectionExpression::Conversion { .. }

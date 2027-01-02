@@ -163,7 +163,7 @@ impl VectorIndexReadTransaction {
     ) -> std::result::Result<VectorIndexRetainedOutput, VectorIndexReadError> {
         self.require_query_permit(permit)?;
         self.pin
-            .query_vector_index(
+            .query_vector_index_with_release_mapped_pages(
                 permit,
                 task,
                 VectorIndexQuery {
@@ -174,6 +174,7 @@ impl VectorIndexReadTransaction {
                     mode: hawdb_core::VectorIndexQueryMode::AnnWindow,
                     eligible: None,
                 },
+                self.source.config.release_mapped_pages_after_search,
             )
             .map_err(Into::into)
     }

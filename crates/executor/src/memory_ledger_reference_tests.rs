@@ -39,7 +39,7 @@ fn outcome(result: Result<()>) -> Outcome {
             assert_eq!(error.resource, ResourceBudgetKind::MemoryBytes);
             Outcome::Budget {
                 scope: error.scope,
-                class: error.memory_class,
+                class: error.memory_class.map(hawdb_core::MemoryClass::as_str),
                 requested: error.requested,
                 used: error.used,
                 budget: error.budget,

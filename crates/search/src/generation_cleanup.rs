@@ -26,7 +26,10 @@ pub const SEARCH_PROJECTION_CLEANUP_PROTOCOL: &str =
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SearchProjectionCleanupOptions {
+    /// Maximum deferred candidate names retained across sweeps in
+    /// `SearchProjectionCleanupState` when deletion fails or is pinned.
     pub max_pending_files: NonZeroUsize,
+    /// Maximum unlink attempts performed in a single cleanup pass.
     pub max_delete_attempts: NonZeroUsize,
     /// Active-closure bytes one pass may re-hash before any unlink, per file
     /// and in total. Re-hashing streams; raising this does not let a pass
@@ -37,17 +40,22 @@ pub struct SearchProjectionCleanupOptions {
     /// a pass re-hashes is admitted at any size. Every completed hash is
     /// remembered, so a closure above this ceiling is still verified over
     /// successive passes; a pass that cannot finish deletes nothing.
+    ///
+    /// Defaults to [`NonZeroU64::MAX`] so large (>128 MiB) multi-segment
+    /// closures stream-verify and converge across restarts instead of stalling
+    /// permanently when `PUBLISHED` is cold.
     pub max_verification_bytes: NonZeroU64,
+    /// Maximum active-closure artifacts inspected in a single cleanup pass.
     pub max_verification_files: NonZeroUsize,
 }
 
 impl Default for SearchProjectionCleanupOptions {
     fn default() -> Self {
         Self {
-            max_pending_files: NonZeroUsize::new(256).expect("cleanup capacity is non-zero"),
-            max_delete_attempts: NonZeroUsize::new(256).expect("cleanup delete budget is non-zero"),
-            max_verification_bytes: NonZeroU64::new(128 * 1024 * 1024).unwrap(),
-            max_verification_files: NonZeroUsize::new(4096).unwrap(),
+            max_pending_files: NonZeroUsize::new(4096).expect("cleanup capacity is non-zero"),
+            max_delete_attempts: NonZeroUsize::MAX,
+            max_verification_bytes: NonZeroU64::MAX,
+            max_verification_files: NonZeroUsize::MAX,
         }
     }
 }
@@ -214,6 +222,14 @@ pub(super) struct SearchProjectionGenerations {
     pub rabitq_remove_all: bool,
     pub out_of_core_discovery_failed: bool,
     pub rabitq_discovery_failed: bool,
+    /// True only when all active and retained selectors prove no unnumbered v1
+    /// compatibility alias is referenced or needed and no readers are attached.
+    pub unnumbered_resident_aliases_obsolete: bool,
+    /// True only for a verified pure out-of-core projection whose previous
+    /// selector is confirmed absent (`NotFound`) and whose synced selector is
+    /// either absent or cleanly decoded and merged into `retained_*`.
+    /// Defaults to `false` (fail closed: keep `current - 1`).
+    pub reclaim_unreferenced_previous: bool,
 }
 
 #[derive(Debug, Default)]
@@ -380,27 +396,40 @@ impl SearchProjectionCleanupState {
         let mut pending = VecDeque::new();
         for candidate in previous {
             known.insert(candidate.name.clone());
-            if !candidate.is_obsolete(&generations) {
+            if !candidate.is_obsolete_with_previous_retention(
+                &generations,
+                !generations.reclaim_unreferenced_previous,
+            ) {
                 continue;
             }
             report.eligible_files = report.eligible_files.saturating_add(1);
-            if source.is_some_and(|source| source.protects(&candidate)) {
-                defer_candidate(candidate, capacity, &mut pending, &mut report);
-                continue;
-            }
             process_candidate(
                 candidate,
                 capacity,
                 delete_limit,
+                source,
                 &mut pending,
                 &mut report,
                 &mut remove,
             );
         }
 
+        let mut deferred_aliases = 0usize;
         let scan = source::visit_names(root, source, &mut |name| {
             report.scanned_entries = report.scanned_entries.saturating_add(1);
             let Some(candidate) = CleanupCandidate::parse(name.to_string()) else {
+                if is_obsolete_unnumbered_alias(name, &generations) {
+                    report.eligible_files = report.eligible_files.saturating_add(1);
+                    if !process_unnumbered_alias(
+                        name,
+                        delete_limit,
+                        source,
+                        &mut report,
+                        &mut remove,
+                    ) {
+                        deferred_aliases = deferred_aliases.saturating_add(1);
+                    }
+                }
                 return Ok(());
             };
             if generations.rabitq_discovery_failed
@@ -413,18 +442,20 @@ impl SearchProjectionCleanupState {
                     report.generation_discovery_failures.saturating_add(1);
                 record_failure(&mut report, "rabitq_retention_unverified");
             }
-            if known.contains(&candidate.name) || !candidate.is_obsolete(&generations) {
+            if known.contains(&candidate.name)
+                || !candidate.is_obsolete_with_previous_retention(
+                    &generations,
+                    !generations.reclaim_unreferenced_previous,
+                )
+            {
                 return Ok(());
             }
             report.eligible_files = report.eligible_files.saturating_add(1);
-            if source.is_some_and(|source| source.protects(&candidate)) {
-                defer_candidate(candidate, capacity, &mut pending, &mut report);
-                return Ok(());
-            }
             process_candidate(
                 candidate,
                 capacity,
                 delete_limit,
+                source,
                 &mut pending,
                 &mut report,
                 &mut remove,
@@ -439,9 +470,11 @@ impl SearchProjectionCleanupState {
         report.pending_after = pending.len();
         report.deferred_files = report
             .pending_after
-            .saturating_add(report.queue_overflow_files);
+            .saturating_add(report.queue_overflow_files)
+            .saturating_add(deferred_aliases);
         report.retry_required = report.pending_after > 0
             || report.queue_overflow_files > 0
+            || deferred_aliases > 0
             || report.generation_discovery_failures > 0
             || report.scan_failures > 0;
         self.pending = pending;
@@ -498,7 +531,16 @@ impl<S: AsRef<str>> CleanupCandidate<S> {
         })
     }
 
+    #[cfg(test)]
     fn is_obsolete(&self, generations: &SearchProjectionGenerations) -> bool {
+        self.is_obsolete_with_previous_retention(generations, true)
+    }
+
+    pub(super) fn is_obsolete_with_previous_retention(
+        &self,
+        generations: &SearchProjectionGenerations,
+        keep_previous: bool,
+    ) -> bool {
         // Without a validated active closure, its retained generations are
         // unknown. A current generation number alone cannot prove obsolescence.
         if generations.out_of_core_discovery_failed {
@@ -517,11 +559,13 @@ impl<S: AsRef<str>> CleanupCandidate<S> {
                 self.generation,
                 generations.lexical,
                 &generations.retained_lexical,
+                keep_previous,
             ),
             CleanupArtifactKind::OutOfCore => obsolete_generation(
                 self.generation,
                 generations.out_of_core,
                 &generations.retained_out_of_core,
+                keep_previous,
             ),
             // Judged against the same active generation as content, so the
             // current and previous generations (including a run being
@@ -531,6 +575,7 @@ impl<S: AsRef<str>> CleanupCandidate<S> {
                 self.generation,
                 generations.out_of_core,
                 &generations.retained_mutation_runs,
+                keep_previous,
             ),
             CleanupArtifactKind::RaBitQ
                 if generations.retained_rabitq.contains(&self.generation) =>
@@ -542,6 +587,7 @@ impl<S: AsRef<str>> CleanupCandidate<S> {
                 self.generation,
                 generations.rabitq,
                 &generations.retained_rabitq,
+                keep_previous,
             ),
         }
     }
@@ -550,10 +596,20 @@ impl<S: AsRef<str>> CleanupCandidate<S> {
 fn quarantined_artifact_name(name: &str) -> Option<&str> {
     let (artifact_name, quarantine_id) = name.split_once(".corrupt.")?;
     let mut parts = quarantine_id.split('.');
-    parts.next()?.parse::<u32>().ok()?;
-    parts.next()?.parse::<u64>().ok()?;
-    if parts.next().is_some() {
-        return None;
+    let first = parts.next()?;
+    match parts.next() {
+        Some(second) => {
+            first.parse::<u32>().ok()?;
+            second.parse::<u64>().ok()?;
+            if parts.next().is_some() {
+                return None;
+            }
+        }
+        None => {
+            // Accept legacy single-stamp `.corrupt.<unix_millis>` files from
+            // earlier recovery quarantines so they can still be reclaimed.
+            first.parse::<u128>().ok()?;
+        }
     }
     Some(artifact_name)
 }
@@ -562,6 +618,7 @@ fn process_candidate<F>(
     candidate: CleanupCandidate,
     capacity: usize,
     delete_limit: usize,
+    source: Option<source::CleanupSource<'_>>,
     pending: &mut VecDeque<CleanupCandidate>,
     report: &mut SearchProjectionCleanupReport,
     remove: &mut F,
@@ -572,8 +629,20 @@ fn process_candidate<F>(
         defer_candidate(candidate, capacity, pending, report);
         return;
     }
+    let outcome = match source {
+        Some(source) => {
+            match source.try_remove_if_unprotected(&candidate, || remove(&candidate.name)) {
+                Some(outcome) => outcome,
+                None => {
+                    defer_candidate(candidate, capacity, pending, report);
+                    return;
+                }
+            }
+        }
+        None => remove(&candidate.name),
+    };
     report.delete_attempts = report.delete_attempts.saturating_add(1);
-    match remove(&candidate.name) {
+    match outcome {
         Ok(()) => report.deleted_files = report.deleted_files.saturating_add(1),
         Err(error) if error.kind() == io::ErrorKind::NotFound => {
             report.already_absent_files = report.already_absent_files.saturating_add(1);
@@ -582,6 +651,53 @@ fn process_candidate<F>(
             report.delete_failures = report.delete_failures.saturating_add(1);
             record_failure(report, io_error_code(&error));
             defer_candidate(candidate, capacity, pending, report);
+        }
+    }
+}
+
+pub(super) fn is_obsolete_unnumbered_alias(
+    name: &str,
+    generations: &SearchProjectionGenerations,
+) -> bool {
+    !generations.out_of_core_discovery_failed
+        && generations.unnumbered_resident_aliases_obsolete
+        && crate::out_of_core::is_resident_compatibility_alias(name)
+}
+
+fn process_unnumbered_alias<F>(
+    name: &str,
+    delete_limit: usize,
+    source: Option<source::CleanupSource<'_>>,
+    report: &mut SearchProjectionCleanupReport,
+    remove: &mut F,
+) -> bool
+where
+    F: FnMut(&str) -> io::Result<()>,
+{
+    if report.delete_attempts >= delete_limit {
+        return false;
+    }
+    let outcome = match source {
+        Some(source) => match source.try_remove_unnumbered_alias(|| remove(name)) {
+            Some(outcome) => outcome,
+            None => return false,
+        },
+        None => remove(name),
+    };
+    report.delete_attempts = report.delete_attempts.saturating_add(1);
+    match outcome {
+        Ok(()) => {
+            report.deleted_files = report.deleted_files.saturating_add(1);
+            true
+        }
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            report.already_absent_files = report.already_absent_files.saturating_add(1);
+            true
+        }
+        Err(error) => {
+            report.delete_failures = report.delete_failures.saturating_add(1);
+            record_failure(report, io_error_code(&error));
+            false
         }
     }
 }
@@ -599,12 +715,23 @@ fn defer_candidate(
     }
 }
 
-fn older_than_previous(generation: u64, current: Option<u64>) -> bool {
-    current.is_some_and(|current| generation < current.saturating_sub(1))
+fn older_than_previous(generation: u64, current: Option<u64>, keep_previous: bool) -> bool {
+    current.is_some_and(|current| {
+        if keep_previous {
+            generation < current.saturating_sub(1)
+        } else {
+            generation < current
+        }
+    })
 }
 
-fn obsolete_generation(generation: u64, current: Option<u64>, retained: &BTreeSet<u64>) -> bool {
-    !retained.contains(&generation) && older_than_previous(generation, current)
+fn obsolete_generation(
+    generation: u64,
+    current: Option<u64>,
+    retained: &BTreeSet<u64>,
+    keep_previous: bool,
+) -> bool {
+    !retained.contains(&generation) && older_than_previous(generation, current, keep_previous)
 }
 
 fn record_failure(report: &mut SearchProjectionCleanupReport, kind: &str) {

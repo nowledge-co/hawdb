@@ -35,6 +35,7 @@ use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 
 #[cfg(test)]
 mod concurrency_tests;
+pub(crate) mod elastic;
 use crate::embedded_concurrent::owner::{ConcurrentRuntime, EmbeddedOwner};
 
 const DEFAULT_STREAM_CHANNEL_CAPACITY: usize = 2;
@@ -92,6 +93,15 @@ impl RuntimeQueryInput {
                 planning.prepare(self.request.as_request().with_task_context(context))?
             }
         };
+        Self::validate_admission(&prepared, admitted, scheduling_fast)?;
+        Ok(prepared)
+    }
+
+    fn validate_admission(
+        prepared: &crate::api::PreparedRuntimeQuery,
+        admitted: &crate::api::RuntimeAdmissionPlan,
+        scheduling_fast: Option<bool>,
+    ) -> Result<(), HawDBError> {
         if prepared.admission() != admitted
             || scheduling_fast.is_some_and(|fast| prepared.scheduling_fast() != fast)
         {
@@ -99,7 +109,7 @@ impl RuntimeQueryInput {
                 "query admission changed during preparation; retry the query".to_string(),
             ));
         }
-        Ok(prepared)
+        Ok(())
     }
 }
 
@@ -108,6 +118,9 @@ pub struct HawDBTokioEmbedded {
     embedded: Arc<EmbeddedOwner>,
     concurrent: Arc<Mutex<Option<ConcurrentRuntime>>>,
     runtime: TokioRuntimeAdapter,
+    elastic_planning: hawdb_runtime_tokio::ElasticPlanningGate,
+    #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+    elastic_v2: Arc<crate::elastic_query::ElasticV2SlotBinding>,
 }
 
 #[derive(Debug)]
@@ -261,6 +274,65 @@ impl HawDBTokioEmbedded {
         Self::from_owned(embedded, config)
     }
 
+    /// Opens an owned Tokio embedded engine with the unified V2 elastic memory
+    /// domain active before any query executes (automatically attaching the
+    /// persistent segment cache, benefit policy, and external graph spill).
+    #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+    pub fn open_owned_with_elastic_v2(
+        options: HawDBEmbeddedOpenOptions,
+        elastic: crate::elastic_query::ElasticV2Config,
+    ) -> Result<Self, crate::embedded_tokio::elastic::ElasticTokioQueryError> {
+        let embedded = HawDBEmbedded::open_with_elastic_v2(options, elastic)
+            .map_err(crate::embedded_tokio::elastic::ElasticTokioQueryError::Query)?;
+        let config = TokioRuntimeConfig::from_governor(embedded.runtime_governor());
+        Self::from_owned(embedded, config)
+            .map_err(crate::embedded_tokio::elastic::ElasticTokioQueryError::Preparation)
+    }
+
+    /// Opens a borrowed-runtime Tokio embedded engine with the unified V2
+    /// elastic memory domain active before any query executes.
+    #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+    pub fn open_borrowed_with_elastic_v2(
+        options: HawDBEmbeddedOpenOptions,
+        handle: TokioHandle,
+        elastic: crate::elastic_query::ElasticV2Config,
+    ) -> Result<Self, crate::embedded_tokio::elastic::ElasticTokioQueryError> {
+        let embedded = HawDBEmbedded::open_with_elastic_v2(options, elastic)
+            .map_err(crate::embedded_tokio::elastic::ElasticTokioQueryError::Query)?;
+        let config = TokioRuntimeConfig::from_governor(embedded.runtime_governor());
+        Ok(Self::from_borrowed(embedded, handle, config))
+    }
+
+    /// Activates the unified V2 elastic memory domain at an exclusive
+    /// administration boundary. Subsequent eligible read queries through
+    /// [`Self::query`], [`Self::query_with_params`], and [`Self::query_request`]
+    /// transparently route through V2 while mutations and unsupported plans
+    /// retain fixed admission.
+    #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+    pub fn enable_elastic_v2(
+        &self,
+        config: crate::elastic_query::ElasticV2Config,
+    ) -> Result<hawdb_qos::unstable::ElasticMemoryPool, crate::elastic_query::ElasticQueryError>
+    {
+        self.with_embedded_mut(|embedded| embedded.enable_elastic_v2(config))
+    }
+
+    /// Non-blocking live rollback to fixed admission: subsequent queries
+    /// immediately route through fixed admission while in-flight elastic
+    /// queries and retained results drain cleanly under their original grants.
+    /// Note: persistent segment cache attachment is one-shot per `Database`
+    /// lifetime and remains attached to the retired pool until closed.
+    #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+    pub fn disable_elastic_v2(&self) -> Option<hawdb_qos::unstable::ElasticMemoryPool> {
+        self.elastic_v2.clear().map(|domain| domain.pool.clone())
+    }
+
+    /// Returns the active unified V2 elastic pool, if enabled.
+    #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+    pub fn elastic_v2_pool(&self) -> Option<hawdb_qos::unstable::ElasticMemoryPool> {
+        self.elastic_v2.active().map(|domain| domain.pool.clone())
+    }
+
     pub fn open_owned_with_config(
         options: HawDBEmbeddedOpenOptions,
         config: TokioRuntimeConfig,
@@ -291,10 +363,18 @@ impl HawDBTokioEmbedded {
         config: TokioRuntimeConfig,
     ) -> Result<Self, HawDBTokioEmbeddedError> {
         let runtime = TokioRuntimeAdapter::owned(embedded.runtime_governor().clone(), config)?;
+        let embedded = Arc::new(EmbeddedOwner::new(embedded));
+        #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+        let elastic_v2 = Arc::clone(embedded.elastic_v2_binding());
         Ok(Self {
-            embedded: Arc::new(EmbeddedOwner::new(embedded)),
+            embedded,
             concurrent: Arc::new(Mutex::new(None)),
+            elastic_planning: hawdb_runtime_tokio::ElasticPlanningGate::for_governor(
+                &runtime.governor_snapshot().limits,
+            ),
             runtime,
+            #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+            elastic_v2,
         })
     }
 
@@ -305,10 +385,18 @@ impl HawDBTokioEmbedded {
     ) -> Self {
         let runtime =
             TokioRuntimeAdapter::borrowed(handle, embedded.runtime_governor().clone(), config);
+        let embedded = Arc::new(EmbeddedOwner::new(embedded));
+        #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+        let elastic_v2 = Arc::clone(embedded.elastic_v2_binding());
         Self {
-            embedded: Arc::new(EmbeddedOwner::new(embedded)),
+            embedded,
             concurrent: Arc::new(Mutex::new(None)),
+            elastic_planning: hawdb_runtime_tokio::ElasticPlanningGate::for_governor(
+                &runtime.governor_snapshot().limits,
+            ),
             runtime,
+            #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+            elastic_v2,
         }
     }
 
@@ -372,6 +460,31 @@ impl HawDBTokioEmbedded {
     ) -> Result<QueryOutput, HawDBTokioEmbeddedError> {
         let task_context = query.as_request().task_context.cloned().unwrap_or_default();
         let input = Arc::new(RuntimeQueryInput::new(query));
+        #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+        let prepared = if !task_context.has_resource_controllers()
+            && task_context.memory_reservation().is_none()
+            && let Some(domain) = self.elastic_v2.active()
+        {
+            match elastic::query_request_elastic_v2_or_fallback(
+                self,
+                Arc::clone(&input),
+                &domain,
+                task_context.clone(),
+            )
+            .await?
+            {
+                elastic::ElasticV2RouteOutcome::Executed(output) => return Ok(output),
+                elastic::ElasticV2RouteOutcome::Fallback(prepared) => *prepared,
+            }
+        } else {
+            self.prepare_query(
+                Arc::clone(&input),
+                RuntimeWorkPriority::Foreground,
+                task_context.clone(),
+            )
+            .await?
+        };
+        #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
         let prepared = self
             .prepare_query(
                 Arc::clone(&input),
@@ -532,7 +645,7 @@ impl HawDBTokioEmbedded {
                         let view = engine.embedded.view()?;
                         let (prepared, _planning_memory) = prepared.into_statement_for(
                             &view.sql_planning.identity,
-                            view.snapshot.config(),
+                            &view.sql_planning.config,
                         )?;
                         engine.embedded.finish_read(view.query_sql(query, prepared))
                     } else {
@@ -782,6 +895,18 @@ impl HawDBTokioEmbedded {
         priority: RuntimeWorkPriority,
         task_context: RuntimeTaskContext,
     ) -> Result<crate::api::PreparedRuntimeQuery, HawDBTokioEmbeddedError> {
+        self.prepare_query_mapped(input, priority, task_context, std::convert::identity)
+            .await
+            .map(|(prepared, memory)| prepared.with_planning_memory(memory))
+    }
+
+    async fn prepare_query_mapped<T: Send + 'static>(
+        &self,
+        input: Arc<RuntimeQueryInput>,
+        priority: RuntimeWorkPriority,
+        task_context: RuntimeTaskContext,
+        map: impl FnOnce(crate::api::PreparedRuntimeQuery) -> T + Send + 'static,
+    ) -> Result<(T, hawdb_qos::RuntimeRetainedMemory), HawDBTokioEmbeddedError> {
         let embedded = Arc::clone(&self.embedded);
         self.runtime
             .prepare_blocking(
@@ -794,11 +919,12 @@ impl HawDBTokioEmbedded {
                     context
                         .checkpoint()
                         .map_err(HawDBError::RuntimeTaskStopped)?;
-                    planning.prepare(input.request.as_request().with_task_context(context))
+                    planning
+                        .prepare(input.request.as_request().with_task_context(context))
+                        .map(map)
                 },
             )
             .await
-            .map(|(prepared, memory)| prepared.with_planning_memory(memory))
             .map_err(HawDBTokioEmbeddedError::Task)
     }
 
@@ -847,83 +973,81 @@ impl HawDBTokioEmbedded {
                     )
             };
         if request.kind == RuntimeWorkKind::Mutation {
-            self.runtime
-                .execute_scheduled_with_reusable_state(
-                    prepared,
-                    request_for_snapshot,
-                    task_context,
-                    (key, priority),
-                    HawDBError::Execution,
-                    move |prepared, task_context| {
-                        execute_live_query(
-                            &embedded,
-                            &concurrent,
-                            &input,
-                            prepared,
-                            &admission,
-                            Some(prepared_fast),
-                            task_context,
-                        )
-                    },
-                )
-                .await
-                .map_err(HawDBTokioEmbeddedError::Task)
+            Box::pin(self.runtime.execute_scheduled_with_reusable_state(
+                prepared,
+                request_for_snapshot,
+                task_context,
+                (key, priority),
+                HawDBError::Execution,
+                move |prepared, task_context| {
+                    execute_live_query(
+                        &embedded,
+                        &concurrent,
+                        &input,
+                        prepared,
+                        &admission,
+                        Some(prepared_fast),
+                        task_context,
+                    )
+                },
+            ))
+            .await
+            .map_err(HawDBTokioEmbeddedError::Task)
         } else {
             let max_rows = self.embedded.sql_planning()?.config.read_result_row_limit();
             let max_payload_bytes = usize::try_from(request.result_bytes).unwrap_or(usize::MAX);
-            self.runtime
-                .execute_scheduled_with_reusable_state(
-                    prepared,
-                    request_for_snapshot,
-                    task_context,
-                    (key, priority),
-                    HawDBError::Execution,
-                    move |prepared, task_context| {
-                        let planning = embedded.view()?;
-                        input.validate_source(&planning.sql_planning.identity)?;
-                        let mut read_transaction =
-                            planning.begin_read_transaction_with_context(task_context)?;
-                        let prepared = input.prepare_for_execution(
-                            &planning,
-                            prepared,
+            Box::pin(self.runtime.execute_scheduled_with_reusable_state(
+                prepared,
+                request_for_snapshot,
+                task_context,
+                (key, priority),
+                HawDBError::Execution,
+                move |prepared, task_context| {
+                    let planning = embedded.view()?;
+                    input.validate_source(&planning.sql_planning.identity)?;
+                    let mut read_transaction =
+                        planning.begin_read_transaction_with_context(task_context)?;
+                    let prepared = input.prepare_for_execution(
+                        &planning,
+                        prepared,
+                        &admission,
+                        Some(prepared_fast),
+                        task_context,
+                    )?;
+                    drop(planning);
+                    if !prepared.uses_read_snapshot() {
+                        // Procedures such as project_graph return rows but
+                        // append WAL. Use the guarded live runtime while
+                        // retaining their query admission/result budget.
+                        drop(read_transaction);
+                        return execute_live_query(
+                            &embedded,
+                            &concurrent,
+                            &input,
+                            Some(prepared),
                             &admission,
                             Some(prepared_fast),
                             task_context,
-                        )?;
-                        drop(planning);
-                        if !prepared.uses_read_snapshot() {
-                            // Procedures such as project_graph return rows but
-                            // append WAL. Use the guarded live runtime while
-                            // retaining their query admission/result budget.
-                            drop(read_transaction);
-                            return execute_live_query(
-                                &embedded,
-                                &concurrent,
-                                &input,
-                                Some(prepared),
-                                &admission,
-                                Some(prepared_fast),
-                                task_context,
-                            );
-                        }
-                        let result = read_transaction
-                            .query_prepared_request(
-                                prepared,
-                                input
-                                    .request
-                                    .as_request()
-                                    .with_task_context(task_context)
-                                    .with_restrictive_output_limits(QueryStreamOptions {
-                                        max_rows,
-                                        max_payload_bytes: Some(max_payload_bytes),
-                                    }),
-                            )
-                            .map(|profiled| profiled.output);
-                        embedded.finish_read(result)
-                    },
-                )
-                .await
-                .map_err(HawDBTokioEmbeddedError::Task)
+                        );
+                    }
+                    let result = read_transaction
+                        .query_prepared_request(
+                            prepared,
+                            input
+                                .request
+                                .as_request()
+                                .with_task_context(task_context)
+                                .with_restrictive_output_limits(QueryStreamOptions {
+                                    max_rows,
+                                    max_payload_bytes: Some(max_payload_bytes),
+                                }),
+                        )
+                        .map(|profiled| profiled.output);
+                    embedded.finish_read(result)
+                },
+            ))
+            .await
+            .map_err(HawDBTokioEmbeddedError::Task)
         }
     }
 }
@@ -1034,895 +1158,7 @@ fn lock_embedded(embedded: &EmbeddedOwner) -> MutexGuard<'_, HawDBEmbedded> {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::EmbeddedDeploymentProfile;
-    use hawdb_core::RuntimeCancellationToken;
-    use hawdb_qos::{RuntimeTelemetryEvent, RuntimeTelemetryEventKind, RuntimeTelemetrySink};
-    use std::sync::atomic::{AtomicU64, Ordering};
-
-    static TEST_COUNTER: AtomicU64 = AtomicU64::new(0);
-
-    #[derive(Debug, Default)]
-    struct RuntimeEvents(Mutex<Vec<RuntimeTelemetryEvent>>);
-
-    impl RuntimeTelemetrySink for RuntimeEvents {
-        fn record_runtime(&self, event: RuntimeTelemetryEvent) {
-            self.0
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner())
-                .push(event);
-        }
-    }
-
-    #[test]
-    fn saturated_tokio_entrypoints_wait_before_parsing() {
-        let path = unique_test_path("planning-admission-gate");
-        let embedded =
-            HawDBTokioEmbedded::open_owned(HawDBEmbeddedOpenOptions::new(&path)).unwrap();
-        let governor = embedded.runtime().governor();
-        let busy = governor
-            .try_admit(
-                RuntimeWorkRequest::new(RuntimeWorkPriority::Foreground, RuntimeWorkKind::Control)
-                    .with_cpu_slots(governor.snapshot().limits.effective_cpu_slots.get()),
-            )
-            .unwrap();
-        embedded
-            .runtime()
-            .block_on(async {
-                for route in 0..4 {
-                    let context =
-                        RuntimeTaskContext::with_timeout(std::time::Duration::from_millis(20));
-                    let result = match route {
-                        0 => embedded.query("MATCH (", context).await.map(|_| ()),
-                        1 => embedded
-                            .query_with_request(
-                                "MATCH (",
-                                BTreeMap::new(),
-                                RuntimeWorkRequest::foreground_query(0, 0),
-                                context,
-                            )
-                            .await
-                            .map(|_| ()),
-                        2 => embedded.query_stream("MATCH (", context).await.map(|_| ()),
-                        _ => embedded
-                            .query_sql_request(
-                                crate::OwnedSqlQueryRequest::new("SELECT (")
-                                    .with_task_context(context),
-                            )
-                            .await
-                            .map(|_| ()),
-                    };
-                    assert!(matches!(
-                        result,
-                        Err(HawDBTokioEmbeddedError::Task(TokioTaskError::Stopped(
-                            hawdb_core::RuntimeCancellationReason::DeadlineExceeded
-                        )))
-                    ));
-                }
-            })
-            .unwrap();
-        assert_eq!(
-            governor.snapshot().admissions,
-            1,
-            "only the occupying task was admitted"
-        );
-        drop(busy);
-        let error = embedded
-            .runtime()
-            .block_on(embedded.query("MATCH (", RuntimeTaskContext::default()))
-            .unwrap()
-            .unwrap_err();
-        assert!(matches!(
-            error,
-            HawDBTokioEmbeddedError::Task(TokioTaskError::Operation(_))
-        ));
-        let snapshot = governor.snapshot();
-        assert_eq!(snapshot.admitted_memory_bytes, 0);
-        assert_eq!(snapshot.active_cpu_slots, 0);
-        assert_eq!(snapshot.active_blocking_tasks, 0);
-        assert_eq!(snapshot.admissions, snapshot.completions);
-    }
-
-    #[test]
-    fn custom_request_preserves_task_scope_without_segment_io() {
-        let request = RuntimeWorkRequest::io(hawdb_qos::RuntimeWorkPriority::Foreground, 1, 0);
-
-        let normalized = apply_segment_io_requirement(request, 0);
-
-        assert_eq!(normalized.io_slots, 1);
-        assert_eq!(
-            normalized.io_reservation_scope,
-            hawdb_qos::RuntimeIoReservationScope::Task
-        );
-    }
-
-    #[test]
-    fn custom_request_uses_wave_scope_for_segment_io() {
-        let request = RuntimeWorkRequest::io(hawdb_qos::RuntimeWorkPriority::Foreground, 1, 0);
-
-        let normalized = apply_segment_io_requirement(request, 2);
-
-        assert_eq!(normalized.io_slots, 2);
-        assert_eq!(
-            normalized.io_reservation_scope,
-            hawdb_qos::RuntimeIoReservationScope::Wave
-        );
-    }
-
-    #[test]
-    fn owned_facade_runs_queries_through_the_bounded_adapter() {
-        let path = unique_test_path("owned");
-        let embedded =
-            HawDBTokioEmbedded::open_owned(HawDBEmbeddedOpenOptions::new(&path)).unwrap();
-        assert_eq!(embedded.ownership(), TokioRuntimeOwnership::Owned);
-        let readiness = embedded.admitted_query_path_readiness();
-        assert_eq!(readiness.entrypoint, EmbeddedQueryEntrypoint::AdmittedTokio);
-        assert!(readiness.admission_safe);
-
-        embedded
-            .runtime()
-            .block_on(embedded.query(
-                "CREATE (:Memory {id: 'runtime'})",
-                RuntimeTaskContext::default(),
-            ))
-            .unwrap()
-            .unwrap();
-        let output = embedded
-            .runtime()
-            .block_on(embedded.query(
-                "MATCH (m:Memory) RETURN m.id AS id",
-                RuntimeTaskContext::default(),
-            ))
-            .unwrap()
-            .unwrap();
-        assert_eq!(
-            output.rows[0].get("id"),
-            Some(&Value::String("runtime".to_string()))
-        );
-        assert_eq!(embedded.runtime_snapshot().completions, 4);
-    }
-
-    #[test]
-    fn checkpointed_and_reopened_facade_accepts_mutations() {
-        use hawdb_storage::config::StorageResidencyMode;
-
-        for mode in [
-            StorageResidencyMode::Materialized,
-            StorageResidencyMode::OutOfCore,
-        ] {
-            let path = unique_test_path("checkpointed-mutation");
-            let options = HawDBEmbeddedOpenOptions::new(&path).with_config(crate::DatabaseConfig {
-                storage_residency_mode: mode,
-                ..crate::DatabaseConfig::default()
-            });
-            for round in 0..2 {
-                let embedded = HawDBTokioEmbedded::open_owned(options.clone()).unwrap();
-                embedded
-                    .runtime()
-                    .block_on(async {
-                        for query in [
-                            "CREATE (:Memory {id: 'before-checkpoint'})",
-                            "CHECKPOINT",
-                            "CREATE (:Memory {id: 'after-checkpoint'})",
-                        ] {
-                            embedded
-                                .query(query, RuntimeTaskContext::default())
-                                .await
-                                .unwrap();
-                        }
-                        let output = embedded
-                            .query(
-                                "MATCH (m:Memory) RETURN m.id AS id",
-                                RuntimeTaskContext::default(),
-                            )
-                            .await
-                            .unwrap();
-                        assert_eq!(output.rows.len(), 2 * (round + 1));
-                    })
-                    .unwrap();
-                let snapshot = embedded.runtime_snapshot();
-                assert_eq!(snapshot.admissions, 8);
-                assert_eq!(snapshot.completions, 8);
-                assert_eq!(snapshot.admitted_memory_bytes, 0);
-                drop(embedded);
-            }
-            std::fs::remove_dir_all(&path).unwrap();
-        }
-    }
-
-    #[test]
-    fn projection_procedures_use_the_live_runtime_and_remain_durable() {
-        use hawdb_storage::config::StorageResidencyMode;
-
-        for mode in [
-            StorageResidencyMode::Materialized,
-            StorageResidencyMode::OutOfCore,
-        ] {
-            let path = unique_test_path("projection-procedure");
-            let options = HawDBEmbeddedOpenOptions::new(&path).with_config(crate::DatabaseConfig {
-                storage_residency_mode: mode,
-                ..crate::DatabaseConfig::default()
-            });
-            let embedded = HawDBTokioEmbedded::open_owned(options).unwrap();
-            embedded
-                .runtime()
-                .block_on(async {
-                    embedded
-                        .query("CREATE (:Memory {id: 37})", RuntimeTaskContext::default())
-                        .await
-                        .unwrap();
-                    let output = embedded
-                        .query(
-                            "CALL project_graph('ordinary', ['Memory'], [])",
-                            RuntimeTaskContext::default(),
-                        )
-                        .await
-                        .unwrap();
-                    assert_eq!(output.rows.len(), 1);
-                    let output = embedded
-                        .query_with_request(
-                            "CALL project_graph('custom', ['Memory'], [])",
-                            BTreeMap::new(),
-                            RuntimeWorkRequest::foreground_query(0, 2048),
-                            RuntimeTaskContext::default(),
-                        )
-                        .await
-                        .unwrap();
-                    assert_eq!(output.rows.len(), 1);
-                    let streaming = embedded
-                        .query_stream(
-                            "CALL project_graph('blocked', ['Memory'], [])",
-                            RuntimeTaskContext::default(),
-                        )
-                        .await;
-                    assert!(matches!(
-                        streaming,
-                        Err(HawDBTokioEmbeddedError::StreamingUnsupported)
-                    ));
-                    embedded
-                        .query("CHECKPOINT", RuntimeTaskContext::default())
-                        .await
-                        .unwrap();
-                })
-                .unwrap();
-            let snapshot = embedded.runtime_snapshot();
-            assert_eq!(snapshot.admitted_memory_bytes, 0);
-            assert_eq!(snapshot.admissions, snapshot.completions);
-            drop(embedded);
-
-            let mut reopened = crate::Database::open_with_config(
-                &path,
-                crate::DatabaseConfig {
-                    storage_residency_mode: mode,
-                    ..crate::DatabaseConfig::default()
-                },
-            )
-            .unwrap();
-            let rows = reopened
-                .query("MATCH (m:Memory) RETURN m.id AS id")
-                .unwrap()
-                .rows;
-            assert_eq!(rows.len(), 1);
-            assert_eq!(rows[0].get("id"), Some(&Value::Int(37)));
-            let projections = reopened.projected_graph_statuses().unwrap();
-            assert_eq!(projections.len(), 2);
-            for name in ["ordinary", "custom"] {
-                let definition = projections.iter().find(|entry| entry.name == name).unwrap();
-                assert_eq!(definition.node_labels, ["Memory"]);
-                assert!(definition.rel_types.is_empty());
-            }
-            assert!(projections.iter().all(|entry| entry.name != "blocked"));
-            drop(reopened);
-            std::fs::remove_dir_all(&path).unwrap();
-        }
-    }
-
-    #[test]
-    fn borrowed_facade_keeps_the_host_runtime_alive() {
-        let path = unique_test_path("borrowed");
-        let host = tokio_runtime();
-        let embedded = HawDBTokioEmbedded::open_borrowed(
-            HawDBEmbeddedOpenOptions::mobile(&path),
-            host.handle().clone(),
-        )
-        .unwrap();
-        assert_eq!(embedded.ownership(), TokioRuntimeOwnership::Borrowed);
-        assert_eq!(
-            embedded.with_embedded(HawDBEmbedded::deployment_profile),
-            EmbeddedDeploymentProfile::MobileEmbedded
-        );
-        host.block_on(embedded.query("CREATE (:Probe {value: 1})", RuntimeTaskContext::default()))
-            .unwrap();
-        let output = host
-            .block_on(embedded.query(
-                "MATCH (p:Probe) RETURN p.value AS probe",
-                RuntimeTaskContext::default(),
-            ))
-            .unwrap();
-        assert_eq!(output.rows[0].get("probe"), Some(&Value::Int(1)));
-        drop(embedded);
-        assert_eq!(host.block_on(async { 9 }), 9);
-    }
-
-    #[test]
-    fn admission_uses_physical_mutation_semantics() {
-        let path = unique_test_path("admission-semantics");
-        let mut embedded = HawDBEmbedded::open(&path).unwrap();
-        let create = embedded
-            .database_mut()
-            .runtime_admission_plan("CREATE (:Probe {value: 1})", &BTreeMap::new())
-            .unwrap();
-        let read = embedded
-            .database_mut()
-            .runtime_admission_plan("MATCH (p:Probe) RETURN p.value AS value", &BTreeMap::new())
-            .unwrap();
-
-        assert_eq!(create.work_request.class, hawdb_qos::WorkClass::Query);
-        assert!(create.is_mutation);
-        assert!(!read.is_mutation);
-        assert!(create.estimated_memory_bytes > 0);
-        assert!(read.estimated_memory_bytes > 0);
-        assert!(read.streaming_eligible);
-    }
-
-    #[test]
-    fn admission_uses_database_execution_and_mutation_limits() {
-        let path = unique_test_path("admission-config");
-        let mut config = crate::DatabaseConfig::default();
-        config.execution_memory.batch_payload_bytes = std::num::NonZeroUsize::new(1024).unwrap();
-        config.execution_memory.blocking_operator_bytes =
-            std::num::NonZeroUsize::new(4096).unwrap();
-        config.max_wal_record_bytes = Some(1024);
-        config.mutation_limits = hawdb_storage::mutation::MutationLimits {
-            max_affected_rows: std::num::NonZeroUsize::new(3).unwrap(),
-            max_operations: std::num::NonZeroUsize::new(2).unwrap(),
-            max_result_rows: std::num::NonZeroUsize::new(4).unwrap(),
-            max_result_payload_bytes: std::num::NonZeroUsize::new(5).unwrap(),
-        };
-        let mut embedded = HawDBEmbedded::open_with_options(
-            HawDBEmbeddedOpenOptions::new(&path).with_config(config),
-        )
-        .unwrap();
-
-        let read = embedded
-            .database_mut()
-            .runtime_admission_plan("MATCH (p:Probe) RETURN p.value AS value", &BTreeMap::new())
-            .unwrap();
-        let mutation = embedded
-            .database_mut()
-            .runtime_admission_plan("CREATE (:Probe {value: 1})", &BTreeMap::new())
-            .unwrap();
-
-        assert_eq!(
-            read.estimated_memory_bytes, 1024,
-            "the fused projection scan owns one admitted pipeline batch"
-        );
-        assert_eq!(
-            mutation.estimated_memory_bytes,
-            2 * 1024 + 2 * 64 + 3 * 16 + 4 * 64 + 5
-        );
-    }
-
-    #[test]
-    fn cancelled_query_is_rejected_before_database_execution() {
-        let path = unique_test_path("cancelled-before-start");
-        let embedded =
-            HawDBTokioEmbedded::open_owned(HawDBEmbeddedOpenOptions::new(&path)).unwrap();
-        let token = RuntimeCancellationToken::new();
-        token.cancel();
-        let result = embedded
-            .runtime()
-            .block_on(embedded.query(
-                "CREATE (:Probe {value: 1})",
-                RuntimeTaskContext::without_deadline(token),
-            ))
-            .unwrap();
-
-        assert!(matches!(
-            result,
-            Err(HawDBTokioEmbeddedError::Task(TokioTaskError::Stopped(
-                hawdb_core::RuntimeCancellationReason::Cancelled
-            )))
-        ));
-        let count = embedded
-            .runtime()
-            .block_on(embedded.query(
-                "MATCH (p:Probe) RETURN p.value AS value",
-                RuntimeTaskContext::default(),
-            ))
-            .unwrap()
-            .unwrap();
-        assert!(count.rows.is_empty());
-    }
-
-    #[test]
-    fn custom_request_cannot_override_mutation_semantics() {
-        let path = unique_test_path("custom-request-mutation");
-        let embedded =
-            HawDBTokioEmbedded::open_owned(HawDBEmbeddedOpenOptions::new(&path)).unwrap();
-        let events = Arc::new(RuntimeEvents::default());
-        embedded
-            .runtime()
-            .governor()
-            .set_telemetry_sink(Some(events.clone()));
-        embedded
-            .runtime()
-            .block_on(embedded.query_with_request(
-                "CREATE (:Probe {value: 1})",
-                BTreeMap::new(),
-                RuntimeWorkRequest::foreground_query(0, 1024),
-                RuntimeTaskContext::default(),
-            ))
-            .unwrap()
-            .unwrap();
-
-        assert_eq!(embedded.runtime_snapshot().completions, 2);
-        let phases: Vec<_> = events
-            .0
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .iter()
-            .filter(|event| {
-                matches!(
-                    event.kind,
-                    RuntimeTelemetryEventKind::Admitted | RuntimeTelemetryEventKind::Completed
-                )
-            })
-            .map(|event| (event.kind, event.work_kind))
-            .collect();
-        assert_eq!(
-            phases,
-            vec![
-                (
-                    RuntimeTelemetryEventKind::Admitted,
-                    Some(RuntimeWorkKind::Control)
-                ),
-                (
-                    RuntimeTelemetryEventKind::Completed,
-                    Some(RuntimeWorkKind::Control)
-                ),
-                (
-                    RuntimeTelemetryEventKind::Admitted,
-                    Some(RuntimeWorkKind::Mutation)
-                ),
-                (
-                    RuntimeTelemetryEventKind::Completed,
-                    Some(RuntimeWorkKind::Mutation)
-                ),
-            ]
-        );
-    }
-
-    #[test]
-    fn default_query_enforces_the_governor_result_byte_budget() {
-        let path = unique_test_path("result-byte-budget");
-        let options = HawDBEmbeddedOpenOptions::new(&path).with_runtime_governor_config(
-            hawdb_qos::RuntimeGovernorConfig {
-                result_budget_bytes: 64,
-                ..hawdb_qos::RuntimeGovernorConfig::shared_host()
-            },
-        );
-        let embedded = HawDBTokioEmbedded::open_owned(options).unwrap();
-        embedded
-            .runtime()
-            .block_on(embedded.query(
-                format!("CREATE (:Probe {{value: '{}'}})", "x".repeat(256)),
-                RuntimeTaskContext::default(),
-            ))
-            .unwrap()
-            .unwrap();
-
-        let error = embedded
-            .runtime()
-            .block_on(embedded.query(
-                "MATCH (p:Probe) RETURN p.value AS value",
-                RuntimeTaskContext::default(),
-            ))
-            .unwrap()
-            .unwrap_err();
-        // Compact results reserve their owner before producing the first row.
-        // A budget below that owner must retain the governor's typed origin.
-        let HawDBTokioEmbeddedError::Task(TokioTaskError::Operation(
-            HawDBError::ResourceBudgetExceeded(cause),
-        )) = error
-        else {
-            panic!("expected a result-memory refusal, got {error:?}");
-        };
-        assert_eq!(cause.budget, 64);
-        assert_eq!(cause.owner, "query result");
-        assert_eq!(cause.memory_class, Some("result_materialization"));
-        assert_eq!(
-            cause.budget_option,
-            "RuntimeTaskContext.memory_reservation.result_bytes"
-        );
-        assert_eq!(embedded.runtime_snapshot().active_foreground_tasks, 0);
-        assert_eq!(embedded.runtime_snapshot().admitted_memory_bytes, 0);
-    }
-
-    #[test]
-    fn asynchronous_row_stream_delivers_bounded_batches_and_a_report() {
-        let path = unique_test_path("bounded-row-stream");
-        let mut config = crate::DatabaseConfig::default();
-        config.execution_memory.batch_rows = NonZeroUsize::new(2).unwrap();
-        config.execution_memory.batch_payload_bytes = NonZeroUsize::new(1024).unwrap();
-        let embedded = HawDBTokioEmbedded::open_owned(
-            HawDBEmbeddedOpenOptions::new(&path).with_config(config),
-        )
-        .unwrap();
-        embedded.with_embedded_mut(|embedded| {
-            for value in 0..7 {
-                embedded
-                    .database_mut()
-                    .query(&format!("CREATE (:Probe {{value: {value}}})"))
-                    .unwrap();
-            }
-        });
-        let admitted_executor_bytes = embedded.with_embedded_mut(|embedded| {
-            let admission = embedded
-                .database_mut()
-                .runtime_admission_plan(
-                    "MATCH (p:Probe) RETURN p.value AS value ORDER BY value",
-                    &BTreeMap::new(),
-                )
-                .unwrap();
-            admission
-                .runtime_work_request_for_snapshot(
-                    embedded.admitted_result_budget_bytes(),
-                    embedded.runtime_governor().snapshot(),
-                )
-                .memory_bytes
-        });
-
-        let (rows, batch_sizes, report) = embedded
-            .runtime()
-            .block_on(async {
-                let mut stream = embedded
-                    .query_stream_with_options(
-                        "MATCH (p:Probe) RETURN p.value AS value ORDER BY value",
-                        TokioQueryStreamOptions {
-                            channel_capacity: NonZeroUsize::new(1).unwrap(),
-                        },
-                        RuntimeTaskContext::default(),
-                    )
-                    .await
-                    .unwrap();
-                let mut rows = Vec::new();
-                let mut batch_sizes = Vec::new();
-                while let Some(batch) = stream.next_batch().await.unwrap() {
-                    batch_sizes.push(batch.len());
-                    rows.extend(batch);
-                }
-                (rows, batch_sizes, stream.report().cloned().unwrap())
-            })
-            .unwrap();
-
-        assert_eq!(rows.len(), 7);
-        assert!(batch_sizes.iter().all(|size| *size <= 2));
-        assert!(batch_sizes.len() > 1);
-        assert_eq!(report.output_rows, 7);
-        assert!(report.output_payload_bytes > 0);
-        assert_eq!(
-            report
-                .execution_profile
-                .pipeline_memory_report
-                .query_memory_budget_bytes,
-            usize::try_from(admitted_executor_bytes).unwrap()
-        );
-        assert_eq!(embedded.runtime_snapshot().completions, 2);
-    }
-
-    #[test]
-    fn asynchronous_row_stream_surfaces_a_terminal_limit_after_prior_batches() {
-        let path = unique_test_path("terminal-row-limit");
-        let mut config = crate::DatabaseConfig {
-            max_read_result_rows: Some(2),
-            ..crate::DatabaseConfig::default()
-        };
-        config.execution_memory.batch_rows = NonZeroUsize::new(1).unwrap();
-        config.execution_memory.batch_payload_bytes = NonZeroUsize::new(1024).unwrap();
-        let embedded = HawDBTokioEmbedded::open_owned(
-            HawDBEmbeddedOpenOptions::new(&path).with_config(config),
-        )
-        .unwrap();
-        embedded.with_embedded_mut(|embedded| {
-            for value in 0..3 {
-                embedded
-                    .database_mut()
-                    .query(&format!("CREATE (:Probe {{value: {value}}})"))
-                    .unwrap();
-            }
-        });
-
-        let mut stream = embedded
-            .runtime()
-            .block_on(embedded.query_stream_with_options(
-                "MATCH (p:Probe) RETURN p.value AS value ORDER BY value",
-                TokioQueryStreamOptions {
-                    channel_capacity: NonZeroUsize::new(1).unwrap(),
-                },
-                RuntimeTaskContext::default(),
-            ))
-            .unwrap()
-            .unwrap();
-        let first_batch = embedded
-            .runtime()
-            .block_on(stream.next_batch())
-            .unwrap()
-            .unwrap()
-            .unwrap();
-        assert_eq!(first_batch.len(), 1);
-
-        let error = embedded
-            .runtime()
-            .block_on(stream.next_batch())
-            .unwrap()
-            .unwrap_err();
-        assert!(error.to_string().contains("max_read_result_rows 2"));
-        assert!(stream.report().is_none());
-    }
-
-    #[test]
-    fn dropping_an_async_row_stream_cancels_its_admitted_producer() {
-        let path = unique_test_path("cancel-row-stream");
-        let mut config = crate::DatabaseConfig::default();
-        config.execution_memory.batch_rows = NonZeroUsize::new(1).unwrap();
-        config.execution_memory.batch_payload_bytes = NonZeroUsize::new(4 * 1024).unwrap();
-        let embedded = HawDBTokioEmbedded::open_owned(
-            HawDBEmbeddedOpenOptions::new(&path).with_config(config),
-        )
-        .unwrap();
-        embedded.with_embedded_mut(|embedded| {
-            for value in 0..128 {
-                embedded
-                    .database_mut()
-                    .query(&format!("CREATE (:Probe {{value: {value}}})"))
-                    .unwrap();
-            }
-        });
-
-        let mut stream = embedded
-            .runtime()
-            .block_on(embedded.query_stream_with_options(
-                "MATCH (p:Probe) RETURN p.value AS value",
-                TokioQueryStreamOptions {
-                    channel_capacity: NonZeroUsize::new(1).unwrap(),
-                },
-                RuntimeTaskContext::default(),
-            ))
-            .unwrap()
-            .unwrap();
-        let first_batch = embedded
-            .runtime()
-            .block_on(stream.next_batch())
-            .unwrap()
-            .expect("producer failed before backpressure")
-            .expect("producer ended before backpressure");
-        assert_eq!(first_batch.len(), 1);
-        for _ in 0..100 {
-            if embedded.runtime_snapshot().active_blocking_tasks == 1 {
-                break;
-            }
-            std::thread::sleep(std::time::Duration::from_millis(1));
-        }
-        assert_eq!(embedded.runtime_snapshot().active_blocking_tasks, 1);
-        drop(stream);
-        for _ in 0..100 {
-            let snapshot = embedded.runtime_snapshot();
-            if snapshot.active_blocking_tasks == 0 && snapshot.cancellations == 1 {
-                break;
-            }
-            std::thread::sleep(std::time::Duration::from_millis(1));
-        }
-        let snapshot = embedded.runtime_snapshot();
-        assert_eq!(snapshot.active_blocking_tasks, 0);
-        assert_eq!(snapshot.cancellations, 1);
-    }
-
-    #[test]
-    fn async_row_batch_retry_observes_deadlines_and_cancellation() {
-        use hawdb_core::RuntimeCancellationReason;
-        use std::cell::Cell;
-
-        let runtime = hawdb_runtime_tokio::TokioRuntimeBuilder::new_current_thread()
-            .build()
-            .unwrap();
-        for reason in [
-            RuntimeCancellationReason::DeadlineExceeded,
-            RuntimeCancellationReason::Cancelled,
-        ] {
-            for retry_limit in [1, 2, 16, 64] {
-                let (sender, mut receiver) = tokio_bounded_channel(NonZeroUsize::MIN);
-                let buffered = vec![Row::from([("value".to_string(), Value::Int(1))])];
-                sender
-                    .try_send(TokioQueryStreamEvent::Batch(buffered.clone()))
-                    .unwrap();
-                let mut pending = vec![Row::from([("value".to_string(), Value::Int(2))])];
-                let retries = Cell::new(0);
-                let checks = Cell::new(0);
-
-                // Expire only after observing a full channel. No scheduler or
-                // wall-clock assumption is needed to exercise the retry path.
-                let error = send_async_query_batch_with_retry(
-                    &sender,
-                    &mut pending,
-                    || {
-                        checks.set(checks.get() + 1);
-                        if retries.get() == retry_limit {
-                            Err(reason)
-                        } else {
-                            Ok(())
-                        }
-                    },
-                    || {
-                        assert!(retries.get() < retry_limit, "retry ignored its stop check");
-                        retries.set(retries.get() + 1);
-                    },
-                )
-                .unwrap_err();
-                assert_eq!(retries.get(), retry_limit);
-                assert_eq!(checks.get(), retry_limit + 1);
-                assert!(matches!(error, HawDBError::RuntimeTaskStopped(stopped)
-                    if stopped == reason));
-                assert!(pending.is_empty());
-                drop(sender);
-                assert!(matches!(runtime.block_on(receiver.recv()),
-                    Some(TokioQueryStreamEvent::Batch(batch)) if batch == buffered));
-                assert!(runtime.block_on(receiver.recv()).is_none());
-            }
-        }
-    }
-
-    #[test]
-    fn async_row_batch_retry_delivers_after_backpressure_is_released() {
-        let runtime = hawdb_runtime_tokio::TokioRuntimeBuilder::new_current_thread()
-            .build()
-            .unwrap();
-        let (sender, mut receiver) = tokio_bounded_channel(NonZeroUsize::MIN);
-        let buffered = vec![Row::from([("value".to_string(), Value::Int(1))])];
-        let expected = vec![Row::from([("value".to_string(), Value::Int(2))])];
-        sender
-            .try_send(TokioQueryStreamEvent::Batch(buffered.clone()))
-            .unwrap();
-        let mut pending = expected.clone();
-        let mut retries = 0;
-        let context = RuntimeTaskContext::default();
-        send_async_query_batch_with_retry(
-            &sender,
-            &mut pending,
-            || context.checkpoint(),
-            || {
-                retries += 1;
-                assert_eq!(retries, 1);
-                assert!(matches!(runtime.block_on(receiver.recv()),
-                    Some(TokioQueryStreamEvent::Batch(batch)) if batch == buffered));
-            },
-        )
-        .unwrap();
-        assert_eq!(retries, 1);
-        assert!(pending.is_empty());
-        drop(sender);
-        assert!(matches!(runtime.block_on(receiver.recv()),
-            Some(TokioQueryStreamEvent::Batch(batch)) if batch == expected));
-        assert!(runtime.block_on(receiver.recv()).is_none());
-    }
-
-    #[test]
-    fn async_row_stream_deadline_surfaces_terminal_error_and_releases_resources() {
-        let path = unique_test_path("deadline-row-stream");
-        let mut config = crate::DatabaseConfig::default();
-        config.execution_memory.batch_rows = NonZeroUsize::new(1).unwrap();
-        config.execution_memory.batch_payload_bytes = NonZeroUsize::new(4 * 1024).unwrap();
-        let embedded = HawDBTokioEmbedded::open_owned(
-            HawDBEmbeddedOpenOptions::new(&path).with_config(config),
-        )
-        .unwrap();
-        embedded.with_embedded_mut(|embedded| {
-            for value in 0..32 {
-                embedded
-                    .database_mut()
-                    .query(&format!("CREATE (:Probe {{value: {value}}})"))
-                    .unwrap();
-            }
-        });
-
-        for (index, timeout_ms) in [0, 10].into_iter().enumerate() {
-            let result = embedded
-                .runtime()
-                .block_on(embedded.query_stream_with_options(
-                    "MATCH (p:Probe) RETURN p.value AS value",
-                    TokioQueryStreamOptions {
-                        channel_capacity: NonZeroUsize::MIN,
-                    },
-                    RuntimeTaskContext::with_timeout(std::time::Duration::from_millis(timeout_ms)),
-                ))
-                .unwrap();
-            let error = match result {
-                Err(error) => error,
-                Ok(mut stream) => {
-                    // Do not drain until the producer has stopped: freeing a
-                    // slot could let a send already past its checkpoint finish.
-                    let watchdog = std::time::Instant::now() + std::time::Duration::from_secs(5);
-                    while embedded.runtime_snapshot().deadline_exceeded != index as u64 + 1 {
-                        assert!(
-                            std::time::Instant::now() < watchdog,
-                            "producer did not stop"
-                        );
-                        std::thread::sleep(std::time::Duration::from_millis(1));
-                    }
-                    let mut batches = 0;
-                    let error = loop {
-                        match embedded.runtime().block_on(stream.next_batch()).unwrap() {
-                            Ok(Some(batch)) => {
-                                batches += 1;
-                                assert_eq!(batch.len(), 1);
-                                assert!(batches <= 1, "only one batch fits before the deadline");
-                            }
-                            Ok(None) => panic!("the deadline must not produce a success report"),
-                            Err(error) => break error,
-                        }
-                    };
-                    assert!(stream.report().is_none());
-                    assert!(embedded
-                        .runtime()
-                        .block_on(stream.next_batch())
-                        .unwrap()
-                        .unwrap()
-                        .is_none());
-                    error
-                }
-            };
-            assert!(matches!(
-                error,
-                HawDBTokioEmbeddedError::Task(TokioTaskError::Stopped(
-                    hawdb_core::RuntimeCancellationReason::DeadlineExceeded
-                ))
-            ));
-            let snapshot = embedded.runtime_snapshot();
-            assert_eq!(snapshot.deadline_exceeded, index as u64 + 1);
-            assert_eq!(snapshot.active_blocking_tasks, 0);
-            assert_eq!(snapshot.admitted_memory_bytes, 0);
-            assert_eq!(snapshot.active_cpu_slots, 0);
-            assert_eq!(snapshot.active_foreground_tasks, 0);
-            assert_eq!(snapshot.cancellations, 0);
-        }
-    }
-
-    #[test]
-    fn asynchronous_row_stream_rejects_mutations() {
-        let path = unique_test_path("mutation-row-stream");
-        let embedded =
-            HawDBTokioEmbedded::open_owned(HawDBEmbeddedOpenOptions::new(&path)).unwrap();
-        let error = embedded
-            .runtime()
-            .block_on(
-                embedded.query_stream("CREATE (:Probe {value: 1})", RuntimeTaskContext::default()),
-            )
-            .unwrap()
-            .unwrap_err();
-
-        assert!(matches!(error, HawDBTokioEmbeddedError::StreamingMutation));
-        // Classification requires an admitted parse, but execution never starts.
-        assert_eq!(embedded.runtime_snapshot().admissions, 1);
-        assert_eq!(embedded.runtime_snapshot().completions, 1);
-        assert_eq!(embedded.runtime_snapshot().admitted_memory_bytes, 0);
-    }
-
-    fn tokio_runtime() -> hawdb_runtime_tokio::TokioRuntime {
-        hawdb_runtime_tokio::TokioRuntimeBuilder::new_multi_thread()
-            .enable_time()
-            .build()
-            .unwrap()
-    }
-
-    fn unique_test_path(prefix: &str) -> std::path::PathBuf {
-        let id = TEST_COUNTER.fetch_add(1, Ordering::SeqCst);
-        std::env::temp_dir().join(format!(
-            "hawdb-tokio-embedded-{prefix}-{}-{id}",
-            std::process::id()
-        ))
-    }
-}
+mod tests;
 
 #[cfg(test)]
 #[path = "embedded_tokio/request_tests.rs"]

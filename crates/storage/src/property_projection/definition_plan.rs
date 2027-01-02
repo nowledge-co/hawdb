@@ -34,8 +34,17 @@ impl std::ops::Deref for DefinitionPlan {
     }
 }
 
+#[cfg(test)]
 pub(super) fn prepare(
     definitions: &[PersistentPropertyProjectionDefinition],
+    work: &CheckpointWorkContext,
+) -> Result<DefinitionPlan, PersistentPropertyProjectionError> {
+    prepare_filtered(definitions, &BTreeSet::new(), work)
+}
+
+pub(super) fn prepare_filtered(
+    definitions: &[PersistentPropertyProjectionDefinition],
+    skip_indices: &BTreeSet<usize>,
     work: &CheckpointWorkContext,
 ) -> Result<DefinitionPlan, PersistentPropertyProjectionError> {
     // Shared vector helpers preserve typed work errors through classify once
@@ -54,6 +63,9 @@ pub(super) fn prepare(
             Vec<PreparedProjectionDefinition>,
         >::default();
         for (index, definition) in definitions.iter().enumerate() {
+            if skip_indices.contains(&index) {
+                continue;
+            }
             let value_source =
                 if definition.kind == PersistentPropertyProjectionKind::CompositeEquality {
                     ProjectionValueSource::Composite(decode_composite_property_identity_inner(

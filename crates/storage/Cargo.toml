@@ -9,6 +9,9 @@ repository.workspace = true
 homepage.workspace = true
 
 [features]
+default = []
+# Test fixtures only; deliberately absent from default library dependencies.
+test-zstd = ["dep:zstd"]
 test-support = []
 # Optional bridge for counted native artifact mappings; portable hosts omit it.
 artifact-mmap = ["dep:memmap2"]
@@ -18,12 +21,14 @@ rayon = "1.11"
 roaring = "0.11"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
-hawdb-core = { path = "../core", version = "0.43.1" }
-hawdb-integrity = { path = "../integrity", version = "0.43.1" }
-hawdb-analytics = { path = "../analytics", version = "0.43.1" }
-hawdb-telemetry = { path = "../telemetry", version = "0.43.1" }
-hawdb-qos = { path = "../qos", version = "0.43.1" }
-zstd = "0.14.3"
+hawdb-core = { path = "../core", version = "0.59.0" }
+hawdb-integrity = { path = "../integrity", version = "0.59.0" }
+hawdb-storage-codec = { path = "../storage-codec", version = "0.59.0" }
+hawdb-storage-contracts = { path = "../storage-contracts", version = "0.59.0" }
+hawdb-analytics = { path = "../analytics", version = "0.59.0" }
+hawdb-telemetry = { path = "../telemetry", version = "0.59.0" }
+hawdb-qos = { path = "../qos", version = "0.59.0" }
+zstd = { version = "0.14.3", optional = true }
 memmap2 = { version = "0.9.11", optional = true }
 
 [target.'cfg(not(all(target_arch = "wasm32", target_os = "unknown")))'.dependencies]
@@ -47,3 +52,33 @@ harness = false
 [[bench]]
 name = "wal_batch_encode"
 harness = false
+
+[dev-dependencies]
+zstd = "0.14.3"
+
+[[bench]]
+name = "wal_write_and_apply"
+harness = false
+
+[[bench]]
+name = "segment_cache_hotpath"
+harness = false
+
+[[bench]]
+name = "ooc_resident_index_probe"
+harness = false
+
+[[bench]]
+name = "relational_row_and_overflow_read"
+harness = false
+
+[[bench]]
+name = "storage_projection_overlay_cache"
+harness = false
+
+[[bench]]
+name = "relational_index_shadow_read"
+harness = false
+
+[lints]
+workspace = true

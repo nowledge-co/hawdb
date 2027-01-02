@@ -389,6 +389,7 @@ impl RelationalRowDeltaBuilder {
         drop(key);
         drop(key_allocations);
         super::reader::lookup_runs_with_allocations(
+            None,
             RowDeltaRunContext {
                 directory: &self.directory,
                 base: self.base,
@@ -398,6 +399,7 @@ impl RelationalRowDeltaBuilder {
                 config: self.config,
             },
             &self.runs,
+            None,
             table,
             primary_key,
             allocations,
@@ -409,10 +411,20 @@ impl RelationalRowDeltaBuilder {
         epoch: u64,
         capture: RelationalRowChangeCapture,
     ) -> Result<(), RelationalRowDeltaError> {
-        self.record_with_work_context(epoch, capture, &Default::default())
+        // Only this private default context has no external cancellation or unit accounting.
+        self.record_impl::<false>(epoch, capture, &Default::default())
     }
 
     pub(crate) fn record_with_work_context(
+        &mut self,
+        epoch: u64,
+        capture: RelationalRowChangeCapture,
+        work: &crate::background::CheckpointWorkContext,
+    ) -> Result<(), RelationalRowDeltaError> {
+        self.record_impl::<true>(epoch, capture, work)
+    }
+
+    fn record_impl<const CONTROLLED: bool>(
         &mut self,
         epoch: u64,
         capture: RelationalRowChangeCapture,
@@ -422,7 +434,7 @@ impl RelationalRowDeltaBuilder {
             .map_err(super::super::checkpoint::work_error)?;
         self.require_available()?;
         self.private_prefix = None;
-        let result = self.record_inner(epoch, capture, work);
+        let result = self.record_inner::<CONTROLLED>(epoch, capture, work);
         if let Err(error) = &result {
             self.invalidated = Some(match error {
                 RelationalRowDeltaError::Stopped(reason) => RowDeltaInvalidation::Stopped(*reason),
@@ -458,6 +470,73 @@ impl RelationalRowDeltaBuilder {
             overflow_root,
             None,
         )
+    }
+
+    // Reuse only a complete single run with no spill or private prefix.
+    pub(crate) fn verified_replay_generation(
+        &self,
+        epoch: u64,
+        source: RelationalRecoverySourceIdentity,
+        state: &RelationalState,
+    ) -> Result<Option<(RelationalRowDeltaGeneration, usize, usize)>, RelationalRowDeltaError> {
+        let Some(previous) = self.expected_previous else {
+            return Ok(None);
+        };
+        if previous.base_generation != self.base.generation
+            || self.visible_commit_epoch != epoch
+            || !self.runs.is_empty()
+            || self.dirty.is_empty()
+            || self.private_prefix.is_some()
+        {
+            return Ok(None);
+        }
+        self.require_available()?;
+        let _row_lock = super::super::publication::acquire_publication_lock(&self.directory)?;
+        let _delta_lock = acquire_publication_lock(&self.directory)?;
+        let manifest = codec::read_manifest(
+            &self.directory.join(RELATIONAL_ROW_DELTA_MANIFEST_FILE),
+            self.config,
+        )?;
+        if manifest.generation() != previous
+            || manifest.base != self.base
+            || manifest.visible_commit_epoch != epoch
+            || manifest.recovery_source != source
+            || manifest.runs.len() != 1
+            || manifest.overflow_root.is_some()
+        {
+            return Ok(None);
+        }
+        let tables = table_metadata_for_state(
+            state,
+            self.tables
+                .iter()
+                .map(|t| (t.table.as_str(), t.schema_digest)),
+        )?;
+        if manifest.schema_set_digest != self.schema_set_digest
+            || manifest.tables != tables
+            || manifest.total_entries != self.dirty.len() as u64
+        {
+            return Err(RelationalRowDeltaError::Corrupt(
+                "published row metadata differs from WAL replay".into(),
+            ));
+        }
+        let path = self
+            .directory
+            .join(relational_row_delta_manifest_generation_file(
+                previous.base_generation,
+                previous.delta_generation,
+            ));
+        if codec::read_manifest(&path, self.config)? != manifest {
+            return Err(RelationalRowDeltaError::Corrupt(
+                "row delta selector differs from generation".into(),
+            ));
+        }
+        super::reader::verify_replayed_run(&self.directory, &manifest, self.config, &self.dirty)?;
+        Ok(Some((
+            previous,
+            self.recorded_resident_bytes,
+            self.peak_dirty_bytes,
+        )))
     }
 
     /// Publishes a recovery delta with exact final row counts bound to the
@@ -845,7 +924,7 @@ impl RelationalRowDeltaBuilder {
         })
     }
 
-    fn record_inner(
+    fn record_inner<const CONTROLLED: bool>(
         &mut self,
         epoch: u64,
         capture: RelationalRowChangeCapture,
@@ -886,7 +965,7 @@ impl RelationalRowDeltaBuilder {
                         )
                     })?;
             let (key, value) = self.encode_change(epoch, change, work)?;
-            self.insert_change(key, value, work)?;
+            self.insert_change::<CONTROLLED>(key, value, work)?;
         }
         if advances_epoch {
             self.replayed_batches = self.replayed_batches.checked_add(1).ok_or_else(|| {
@@ -992,7 +1071,7 @@ impl RelationalRowDeltaBuilder {
         ))
     }
 
-    fn insert_change(
+    fn insert_change<const CONTROLLED: bool>(
         &mut self,
         key: RowDeltaKey,
         value: RowDeltaValue,
@@ -1033,7 +1112,7 @@ impl RelationalRowDeltaBuilder {
         {
             self.flush_with_work_context(work)?;
         }
-        let replaced = self.dirty.insert(key, value, work)?;
+        let replaced = self.dirty.insert::<CONTROLLED>(key, value, work)?;
         if let Some(replaced) = replaced {
             self.dirty_bytes = self
                 .dirty_bytes

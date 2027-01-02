@@ -231,6 +231,15 @@ impl SearchCandidateRequest {
         self
     }
 
+    /// Attaches typed scalar, interval-overlap, or bitemporal predicates
+    /// without altering [`SearchCandidateRequest`]'s public struct layout.
+    pub fn with_typed_predicates(
+        self,
+        typed_predicates: hawdb_optimizer_predicate::TypedSearchPredicateSet,
+    ) -> TypedSearchCandidateRequest {
+        TypedSearchCandidateRequest::new(self, typed_predicates)
+    }
+
     /// Applies this request's exact-search choice to the caller's admitted
     /// vector execution options. Exact search cannot be combined with an
     /// effective compressed (quantized) candidate mode; that combination is
@@ -310,6 +319,10 @@ pub struct SearchCandidateReport {
     pub retriever_candidate_score_sources: BTreeMap<String, String>,
     pub retriever_final_score_sources: BTreeMap<String, String>,
     pub fallback_reason_codes: Vec<String>,
+    /// Whether the lexical query exceeded the scored-term cap and was reduced to
+    /// its most selective terms (`"text_query_terms_reduced"` in
+    /// `fallback_reason_codes`), distinct from hit-list `truncated`.
+    pub text_query_terms_reduced: bool,
     pub empty_reason_codes: Vec<String>,
     pub truncation_reason_codes: Vec<String>,
     pub projection_full_reindex_needed: bool,
@@ -428,6 +441,10 @@ impl SearchCandidateReport {
             "retriever_final_score_sources".to_string(),
             serde_json::json!(self.retriever_final_score_sources),
         );
+        object.insert(
+            "text_query_terms_reduced".to_string(),
+            serde_json::json!(self.text_query_terms_reduced),
+        );
         value
     }
 }
@@ -463,6 +480,61 @@ pub struct SearchCandidateOutput {
     pub(super) result: SearchResultSet,
     pub(super) report: SearchCandidateReport,
     pub(super) out_of_core_metrics: Option<SearchOutOfCoreMetrics>,
+    pub(super) typed_predicate_report: Option<crate::TypedSearchPredicateReport>,
+    pub(super) hybrid_vector_plan_decision: Option<crate::HybridVectorPlanDecision>,
+}
+
+/// Opt-in candidate request carrying typed predicates without altering
+/// [`SearchCandidateRequest`]'s public struct layout.
+#[derive(Debug, Clone, PartialEq)]
+pub struct TypedSearchCandidateRequest {
+    request: SearchCandidateRequest,
+    typed_predicates: hawdb_optimizer_predicate::TypedSearchPredicateSet,
+}
+
+impl TypedSearchCandidateRequest {
+    pub fn new(
+        request: SearchCandidateRequest,
+        typed_predicates: hawdb_optimizer_predicate::TypedSearchPredicateSet,
+    ) -> Self {
+        Self {
+            request,
+            typed_predicates,
+        }
+    }
+
+    pub fn request(&self) -> &SearchCandidateRequest {
+        &self.request
+    }
+
+    pub fn typed_predicates(&self) -> &hawdb_optimizer_predicate::TypedSearchPredicateSet {
+        &self.typed_predicates
+    }
+
+    pub fn with_metadata_filters(mut self, metadata_filters: BTreeMap<String, String>) -> Self {
+        self.request = self.request.with_metadata_filters(metadata_filters);
+        self
+    }
+
+    pub fn with_exact_vector_search(mut self) -> Self {
+        self.request = self.request.with_exact_vector_search();
+        self
+    }
+
+    pub fn with_offset(mut self, offset: usize) -> Self {
+        self.request = self.request.with_offset(offset);
+        self
+    }
+
+    pub fn with_rank_window(mut self, rank_window: Option<usize>) -> Self {
+        self.request = self.request.with_rank_window(rank_window);
+        self
+    }
+
+    pub fn with_fusion_weights(mut self, fusion_weights: SearchFusionWeights) -> Self {
+        self.request = self.request.with_fusion_weights(fusion_weights);
+        self
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -607,15 +679,17 @@ impl SearchCandidateReadinessReport {
         let blocker_codes = search_candidate_readiness_blocker_codes(
             &candidate_report,
             options,
-            metadata_pushdown_ready,
-            segment_descriptor_ready,
-            text_retriever_ready,
-            vector_retriever_ready,
-            source_chunk_identity_ready,
-            fail_soft_observed,
-            projection_marker_status_visible,
-            projection_watermark_ready,
-            embedding_identity_ready,
+            SearchCandidateReadinessChecks {
+                metadata_pushdown_ready,
+                segment_descriptor_ready,
+                text_retriever_ready,
+                vector_retriever_ready,
+                source_chunk_identity_ready,
+                fail_soft_observed,
+                projection_marker_status_visible,
+                projection_watermark_ready,
+                embedding_identity_ready,
+            },
         );
 
         Self {
@@ -664,6 +738,42 @@ impl SearchCandidateOutput {
         options: &SearchCandidateReadinessOptions,
     ) -> SearchCandidateReadinessReport {
         SearchCandidateReadinessReport::from_candidate_report(self.report.clone(), options)
+    }
+
+    /// Returns typed predicate execution diagnostics when the request carried
+    /// typed predicates.
+    pub fn typed_predicate_report(&self) -> Option<&crate::TypedSearchPredicateReport> {
+        self.typed_predicate_report.as_ref()
+    }
+
+    /// Returns the analytical hybrid vector plan decision when vector
+    /// retrieval executed (#2963).
+    pub fn hybrid_vector_plan_decision(&self) -> Option<&crate::HybridVectorPlanDecision> {
+        self.hybrid_vector_plan_decision.as_ref()
+    }
+
+    pub(super) fn with_hybrid_vector_plan_decision(
+        mut self,
+        decision: Option<crate::HybridVectorPlanDecision>,
+    ) -> Self {
+        self.hybrid_vector_plan_decision = decision;
+        self
+    }
+
+    /// Renders `report().json()` and appends `"typed_predicate_pushdown"` only
+    /// when typed predicate diagnostics are present (keeping legacy JSON
+    /// byte-identical).
+    pub fn report_json(&self) -> serde_json::Value {
+        let mut value = self.report.json();
+        if let (Some(typed), Some(object)) =
+            (self.typed_predicate_report.as_ref(), value.as_object_mut())
+        {
+            object.insert(
+                "typed_predicate_pushdown".to_string(),
+                typed.to_json_value(),
+            );
+        }
+        value
     }
 }
 
@@ -787,6 +897,7 @@ pub fn search_candidate_report(
             .iter()
             .map(|code| code.as_str().to_string())
             .collect(),
+        text_query_terms_reduced: result.text_query_terms_reduced(),
         empty_reason_codes: result
             .empty_reason_codes
             .iter()
@@ -809,10 +920,7 @@ pub fn search_candidate_report(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-fn search_candidate_readiness_blocker_codes(
-    candidate_report: &SearchCandidateReport,
-    options: &SearchCandidateReadinessOptions,
+struct SearchCandidateReadinessChecks {
     metadata_pushdown_ready: bool,
     segment_descriptor_ready: bool,
     text_retriever_ready: bool,
@@ -822,6 +930,12 @@ fn search_candidate_readiness_blocker_codes(
     projection_marker_status_visible: bool,
     projection_watermark_ready: bool,
     embedding_identity_ready: bool,
+}
+
+fn search_candidate_readiness_blocker_codes(
+    candidate_report: &SearchCandidateReport,
+    options: &SearchCandidateReadinessOptions,
+    checks: SearchCandidateReadinessChecks,
 ) -> Vec<String> {
     let mut blockers = BTreeSet::new();
 
@@ -835,35 +949,35 @@ fn search_candidate_readiness_blocker_codes(
         if candidate_report.metadata_filter_count == 0 {
             blockers.insert("search_candidate_metadata_filter_missing");
         }
-        if !metadata_pushdown_ready {
+        if !checks.metadata_pushdown_ready {
             blockers.insert("search_candidate_metadata_filter_not_fully_pushed");
         }
     }
     if candidate_report.residual_predicate_count > 0 {
         blockers.insert("search_candidate_metadata_filter_residual");
     }
-    if options.require_segment_descriptor && !segment_descriptor_ready {
+    if options.require_segment_descriptor && !checks.segment_descriptor_ready {
         blockers.insert("search_candidate_segment_descriptor_not_used");
     }
-    if options.require_text_retriever && !text_retriever_ready {
+    if options.require_text_retriever && !checks.text_retriever_ready {
         blockers.insert("search_candidate_text_retriever_unavailable");
     }
-    if options.require_vector_retriever && !vector_retriever_ready {
+    if options.require_vector_retriever && !checks.vector_retriever_ready {
         blockers.insert("search_candidate_vector_retriever_unavailable");
     }
-    if options.require_source_chunk_identity && !source_chunk_identity_ready {
+    if options.require_source_chunk_identity && !checks.source_chunk_identity_ready {
         blockers.insert("search_candidate_source_chunk_identity_missing");
     }
-    if options.require_fail_soft_observation && !fail_soft_observed {
+    if options.require_fail_soft_observation && !checks.fail_soft_observed {
         blockers.insert("search_candidate_fail_soft_not_observed");
     }
-    if options.require_projection_marker_status && !projection_marker_status_visible {
+    if options.require_projection_marker_status && !checks.projection_marker_status_visible {
         blockers.insert("search_candidate_projection_marker_status_missing");
     }
-    if options.require_projection_watermark && !projection_watermark_ready {
+    if options.require_projection_watermark && !checks.projection_watermark_ready {
         blockers.insert("search_candidate_projection_watermark_missing");
     }
-    if options.require_embedding_identity && !embedding_identity_ready {
+    if options.require_embedding_identity && !checks.embedding_identity_ready {
         blockers.insert("search_candidate_embedding_identity_not_ready");
     }
 

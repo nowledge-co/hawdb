@@ -84,6 +84,20 @@ pub(super) fn prepare(
     if active.generation != expected {
         return Err(generation_changed(expected, active.generation));
     }
+    if active.lexical_analyzer_mode != prepared.manifest.lexical_analyzer_mode
+        || active.analyzer_language != prepared.manifest.analyzer_language
+        || active.compound_splitting != prepared.manifest.compound_splitting
+    {
+        return Err(HawDBError::Semantic(format!(
+            "search generation update lexical analyzer ({:?}, {:?}, compound={}) disagrees with active generation ({:?}, {:?}, compound={})",
+            prepared.manifest.lexical_analyzer_mode,
+            prepared.manifest.analyzer_language,
+            prepared.manifest.compound_splitting,
+            active.lexical_analyzer_mode,
+            active.analyzer_language,
+            active.compound_splitting
+        )));
+    }
     let manifest = &mut prepared.manifest;
     let old_segments = active.segments.len();
     let count = checked_add(old_segments, manifest.segments.len())?.max(active.segments.capacity());
@@ -227,8 +241,9 @@ pub(super) fn prepare(
         })
         .transpose()?;
     // The joined closure can reference descriptors that need a newer reader
-    // than the new content alone (#1746).
-    manifest.stamp_reader_version();
+    // than the new content alone (#1746), and migrations preserve a reader
+    // version floor so rewrites never downgrade required reader versions.
+    manifest.stamp_reader_version_with_floor(writer.options.min_reader_version_floor());
     prepared.old_segments = old_segments;
     prepared.mutation = mutation;
     Ok(prepared)

@@ -198,6 +198,9 @@ fn schema_copy(
             Some(RelationalColumnDefault::CurrentTimestamp(kind)) => {
                 Some(RelationalColumnDefault::CurrentTimestamp(*kind))
             }
+            Some(RelationalColumnDefault::Identity(spec)) => {
+                Some(RelationalColumnDefault::Identity(*spec))
+            }
             None => None,
         };
         work.push(

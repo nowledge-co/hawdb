@@ -41,7 +41,7 @@ impl Transformer<'_> {
     ) -> Result<NodePattern> {
         let explicit = self.tree.child(node, rule_id!("p_variable"));
         let variable = if let Some(id) = explicit {
-            self.text(id).to_owned()
+            self.ident(id).into_owned()
         } else {
             let name = format!("__anon{anonymous}");
             *anonymous += 1;
@@ -74,6 +74,16 @@ impl Transformer<'_> {
         depth: usize,
         anonymous: &mut usize,
     ) -> Result<MatchPattern> {
+        self.pattern_with_groups(node, depth, anonymous, false)
+    }
+
+    fn pattern_with_groups(
+        &mut self,
+        node: NodeId,
+        depth: usize,
+        anonymous: &mut usize,
+        allow_groups: bool,
+    ) -> Result<MatchPattern> {
         let function = self.tree.child(node, rule_id!("p_function")).map(|id| {
             if self.text(id).eq_ignore_ascii_case("shortestPath") {
                 PathSearch::AnyShortest
@@ -82,8 +92,8 @@ impl Transformer<'_> {
             }
         });
         let variable = self.tree.child(node, rule_id!("p_binding")).map(|id| {
-            self.text(self.tree.required(id, rule_id!("v_identifier")))
-                .to_owned()
+            self.ident(self.tree.required(id, rule_id!("v_identifier")))
+                .into_owned()
         });
         let chain = self.tree.required(node, rule_id!("p_chain"));
         let first = self.pattern_node(
@@ -106,12 +116,12 @@ impl Transformer<'_> {
             let variable = self
                 .tree
                 .child(body, rule_id!("p_variable"))
-                .map(|id| self.text(id).to_owned());
+                .map(|id| self.ident(id).into_owned());
             let mut rel_types = Vec::<String>::new();
             if let Some(id) = self.tree.child(body, rule_id!("p_rel_type")) {
                 for &child in self.tree.children(id) {
                     if self.tree.rule_id(child) == rule_id!("v_identifier") {
-                        let name = self.text(child).to_owned();
+                        let name = self.ident(child).into_owned();
                         if !rel_types.contains(&name) {
                             rel_types.push(name);
                         }
@@ -126,7 +136,40 @@ impl Transformer<'_> {
             };
             let mut search = PathSearch::All;
             let (mut min_hops, mut max_hops) = (1, 1);
-            if let Some(hops) = self.tree.child(body, rule_id!("p_hops")) {
+            let hops = self.tree.child(body, rule_id!("p_hops"));
+            if let Some(lower) = self.tree.child(step, rule_id!("p_min")) {
+                // Anonymous inner nodes add no bindings or constraints. Only
+                // this shape can reuse one variable-length trail unchanged.
+                if !allow_groups
+                    || function.is_some()
+                    || variable.is_some()
+                    || hops.is_some()
+                    || rel_type.is_empty()
+                    || self.tree.child(body, rule_id!("v_properties")).is_some()
+                {
+                    return Err(
+                        self.error(step, "quantified MATCH requires an anonymous typed edge")
+                    );
+                }
+                let bound = |id| {
+                    self.text(id)
+                        .parse::<usize>()
+                        .map_err(|_| self.error(id, "invalid path bound"))
+                };
+                min_hops = bound(lower)?;
+                max_hops = self
+                    .tree
+                    .child(step, rule_id!("p_max"))
+                    .map(bound)
+                    .transpose()?
+                    .unwrap_or(min_hops);
+                if min_hops > max_hops || !(1..=256).contains(&max_hops) {
+                    return Err(self.error(
+                        step,
+                        "quantified edge requires 0 <= min <= max and 1 <= max <= 256",
+                    ));
+                }
+            } else if let Some(hops) = hops {
                 if let Some(selector) = self.tree.child(hops, rule_id!("p_selector")) {
                     search = if self.tokens[self.tree.node(selector).start]
                         .is_keyword(self.input, "ANY")
@@ -184,6 +227,10 @@ impl Transformer<'_> {
                 .map(|id| self.properties(id, depth))
                 .transpose()?
                 .unwrap_or_default();
+            let predicate = self.fold_where(body, depth, anonymous)?.map(Box::new);
+            if predicate.is_some() && self.tree.child(step, rule_id!("p_min")).is_some() {
+                return Err(self.error(step, "quantified edges do not support inline predicates"));
+            }
             let relationship = self.source(
                 edge,
                 RelationshipPatternKind {
@@ -195,6 +242,7 @@ impl Transformer<'_> {
                     min_hops,
                     max_hops,
                     search,
+                    predicate,
                 },
             );
             let target = self.pattern_node(
@@ -241,7 +289,12 @@ impl Transformer<'_> {
                     .min(4);
                 let mut result = Vec::new();
                 for pattern in self.iter_named_children(patterns, rule_id!("p_pattern")) {
-                    let pattern = self.pattern(pattern, depth, anonymous)?;
+                    let pattern = self.pattern_with_groups(
+                        pattern,
+                        depth,
+                        anonymous,
+                        name == "match_clause",
+                    )?;
                     if result.is_empty() {
                         result.reserve_exact(initial_capacity);
                     }
@@ -290,15 +343,47 @@ impl Transformer<'_> {
                         .is_keyword(self.input, "WITH"),
                     source,
                     variable: self
-                        .text(self.tree.required(node, rule_id!("v_identifier")))
-                        .to_owned(),
+                        .ident(self.tree.required(node, rule_id!("v_identifier")))
+                        .into_owned(),
                     field_terminator,
                 })
             }
+            "unwind_clause"
+                if self.tokens[self.tree.node(node).start].is_keyword(self.input, "FOR") =>
+            {
+                let [item, source, index] = self.tree.children(node) else {
+                    unreachable!("FOR captures item, list and position")
+                };
+                let variable = self.ident(*item).into_owned();
+                let position = ListPosition {
+                    variable: self.ident(*index).into_owned(),
+                    one_based: self.tokens[self.tree.node(*index).start - 1]
+                        .is_keyword(self.input, "ORDINALITY"),
+                };
+                if position.variable == variable {
+                    return Err(self.error(node, "FOR item and position must have different names"));
+                }
+                let source = self.value(*source, depth)?;
+                if !matches!(
+                    source.kind,
+                    ValueExpressionKind::Parameter(_)
+                        | ValueExpressionKind::List(_)
+                        | ValueExpressionKind::Literal(Value::Null)
+                ) {
+                    return Err(
+                        self.error(node, "FOR requires a list literal, list parameter or NULL")
+                    );
+                }
+                ClauseKind::For {
+                    variable,
+                    source,
+                    position,
+                }
+            }
             "unwind_clause" => {
                 let variable = self
-                    .text(self.tree.required(node, rule_id!("v_identifier")))
-                    .to_owned();
+                    .ident(self.tree.required(node, rule_id!("v_identifier")))
+                    .into_owned();
                 if let Some(value) = self.tree.child(node, rule_id!("v_value")) {
                     let source = self.value(value, depth)?;
                     if matches!(

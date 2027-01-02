@@ -57,7 +57,15 @@ fn oracle(db: &mut Database, query: &str, top_k: usize) -> Vec<(i64, f64)> {
 /// Every matching document in rank order (score descending, then id), scored
 /// with the whole corpus's statistics, keeping only rows of `stream` if set.
 fn ranked_oracle(db: &mut Database, query: &str, stream: Option<&str>) -> Vec<(i64, f64)> {
-    let analyzer = SearchIndexAnalyzer::CjkNgram;
+    ranked_oracle_with_analyzer(db, SearchIndexAnalyzer::CjkNgram, query, stream)
+}
+
+fn ranked_oracle_with_analyzer(
+    db: &mut Database,
+    analyzer: SearchIndexAnalyzer,
+    query: &str,
+    stream: Option<&str>,
+) -> Vec<(i64, f64)> {
     let rows = db.query_sql("SELECT id, stream, text FROM events").unwrap();
     let mut streams = BTreeMap::new();
     let documents = rows
@@ -94,7 +102,7 @@ fn ranked_oracle(db: &mut Database, query: &str, stream: Option<&str>) -> Vec<(i
         if containing == 0.0 {
             continue;
         }
-        let idf = (1.0 + (n - containing + 0.5) / (containing + 0.5)).ln();
+        let idf = ((n - containing + 0.5) / (containing + 0.5)).ln_1p();
         for (id, tokens) in &documents {
             let tf = tokens.iter().filter(|token| *token == term).count() as f64;
             if tf > 0.0 {
@@ -295,7 +303,7 @@ fn search_results_filter_before_top_k_and_compose_with_sql() {
         all.rows.schema().columns(),
         ["id", "stream", "seq", "text", "score"].map(String::from)
     );
-    // LIMIT/OFFSET page the top_k window; aggregation over it is refused.
+    // LIMIT/OFFSET page the top_k window; locking clauses remain refused.
     let page = db
         .query_sql_with_params(
             "SELECT id FROM text_search('events_text', 'deploy', top_k => 10) ORDER BY score DESC, id LIMIT 2 OFFSET 1",
@@ -304,15 +312,26 @@ fn search_results_filter_before_top_k_and_compose_with_sql() {
         .unwrap();
     assert_eq!(page.rows.len(), 2);
     for (sql, message) in [
-        ("SELECT id FROM text_search('events_text', 'x', top_k => 0)", "top_k"),
-        ("SELECT id FROM text_search('events_text', 'x')", "top_k"),
-        ("SELECT id FROM text_search('events_text', 1, top_k => 3)", "query must be a string"),
-        ("SELECT id FROM text_search('nope', 'x', top_k => 3)", "unknown search index"),
-        ("SELECT id FROM text_search('events', 'x', top_k => 3)", "not a search index"),
-        ("SELECT COUNT(*) FROM text_search('events_text', 'x', top_k => 3)", "single source"),
         (
-            "SELECT e.id FROM text_search('events_text', 'x', top_k => 3) AS e JOIN events o ON o.id = e.id",
-            "single source",
+            "SELECT id FROM text_search('events_text', 'x', top_k => 0)",
+            "top_k",
+        ),
+        ("SELECT id FROM text_search('events_text', 'x')", "top_k"),
+        (
+            "SELECT id FROM text_search('events_text', 1, top_k => 3)",
+            "query must be a string",
+        ),
+        (
+            "SELECT id FROM text_search('nope', 'x', top_k => 3)",
+            "unknown search index",
+        ),
+        (
+            "SELECT id FROM text_search('events', 'x', top_k => 3)",
+            "not a search index",
+        ),
+        (
+            "SELECT id FROM text_search('events_text', 'x', top_k => 3) FOR UPDATE",
+            "FOR UPDATE",
         ),
     ] {
         let error = db.query_sql(sql).unwrap_err().to_string();
@@ -639,9 +658,8 @@ fn search_index_persistent_index_and_residency_modes_reopen_consistently() {
         drop(db);
         std::fs::remove_dir_all(path).unwrap();
     }
-    // Authoritative relational indexes require out-of-core rows, which the
-    // synchronous derived-relation kernel does not maintain: refuse, never
-    // serve stale postings.
+    // RelationalIndexMode::Authoritative + OutOfCore supports search indexes
+    // natively via sparse hydration and exact WAL replay-access recovery.
     let path = unique_test_dir("search_index_authoritative");
     {
         let mut db = Database::open(&path).unwrap();
@@ -649,17 +667,193 @@ fn search_index_persistent_index_and_residency_modes_reopen_consistently() {
         db.query_sql(INDEX).unwrap();
         db.checkpoint().unwrap();
     }
-    let error = Database::open_with_config(
-        &path,
-        DatabaseConfig {
-            relational_index_mode: RelationalIndexMode::Authoritative,
-            ..DatabaseConfig::default()
+    let authoritative_config = |read_only: bool| DatabaseConfig {
+        relational_index_mode: RelationalIndexMode::Authoritative,
+        storage_residency_mode: StorageResidencyMode::OutOfCore,
+        read_only,
+        recovery_mode: if read_only {
+            crate::RecoveryMode::Strict
+        } else {
+            DatabaseConfig::default().recovery_mode
         },
-    )
-    .and_then(|mut db| db.query_sql("SELECT id FROM events"))
-    .unwrap_err();
-    assert!(error.to_string().contains("materialized views"), "{error}");
-    std::fs::remove_dir_all(path).unwrap();
+        ..DatabaseConfig::default()
+    };
+    {
+        let mut db = Database::open_with_config(&path, authoritative_config(false)).unwrap();
+        assert!(
+            db.runtime
+                .get()
+                .unwrap()
+                .store
+                .relational_state()
+                .canonical_row_metadata_only(),
+            "authoritative search index database must stay out-of-core metadata-only"
+        );
+        for query in QUERIES {
+            assert_matches_oracle(&mut db, query);
+        }
+        // Bulk insert > 300 rows so term posting tails flush into multiple sealed blocks.
+        let filler = "common ".repeat(4);
+        for chunk_start in (100..420i64).step_by(50) {
+            let chunk_end = (chunk_start + 50).min(420);
+            let values = (chunk_start..chunk_end)
+                .map(|id| format!("({id}, 's{}', {id}, 'deploy {filler} authdoc{id}')", id % 3))
+                .collect::<Vec<_>>()
+                .join(", ");
+            db.query_sql(&format!(
+                "INSERT INTO events (id, stream, seq, text) VALUES {values}"
+            ))
+            .unwrap();
+        }
+        db.checkpoint().unwrap();
+        assert!(db
+            .runtime
+            .get()
+            .unwrap()
+            .store
+            .relational_state()
+            .canonical_row_metadata_only());
+        // Live writes on checkpointed out-of-core sealed blocks: UPDATE (shortening),
+        // UPSERT, DELETE (triggering compaction), and explicit multi-statement tx.
+        db.query_sql("UPDATE events SET text = 'deploy short' WHERE id = 105")
+            .unwrap();
+        db.query_sql(
+            "INSERT INTO events (id, stream, seq, text) VALUES (106, 's1', 106, 'upsert replaced') \
+             ON CONFLICT (id) DO UPDATE SET text = EXCLUDED.text",
+        )
+        .unwrap();
+        for chunk_start in (200..320i64).step_by(25) {
+            let chunk_end = (chunk_start + 25).min(320);
+            db.query_sql(&format!(
+                "DELETE FROM events WHERE id >= {chunk_start} AND id < {chunk_end}"
+            ))
+            .unwrap();
+        }
+        {
+            let mut tx = db.begin_transaction().unwrap();
+            tx.query_sql(
+                "INSERT INTO events (id, stream, seq, text) VALUES (900, 's0', 900, 'tx staged auth')",
+            )
+            .unwrap();
+            let staged = tx
+                .query_sql("SELECT id FROM text_search('events_text', 'tx staged', top_k => 5)")
+                .unwrap();
+            assert_eq!(staged.rows.len(), 1);
+            tx.commit().unwrap();
+        }
+        for query in
+            QUERIES
+                .iter()
+                .chain(&["deploy", "deploy short", "upsert replaced", "tx staged"])
+        {
+            assert_matches_oracle(&mut db, query);
+        }
+    }
+    // Reopen from uncheckpointed Authoritative WAL tail (sparse replay recovery).
+    {
+        let mut recovered = Database::open_with_config(&path, authoritative_config(false)).unwrap();
+        assert!(recovered
+            .runtime
+            .get()
+            .unwrap()
+            .store
+            .relational_state()
+            .canonical_row_metadata_only());
+        for query in
+            QUERIES
+                .iter()
+                .chain(&["deploy", "deploy short", "upsert replaced", "tx staged"])
+        {
+            assert_matches_oracle(&mut recovered, query);
+        }
+        // Supported DDL path under OutOfCore + Authoritative: SchemaMigrationRegistry
+        // creating and dropping a search index.
+        let v1 = crate::SchemaMigrationRegistry::new(
+            "test.search_index_auth",
+            [crate::SchemaMigration::new(
+                1,
+                "add_second_search_index",
+                ["CREATE SEARCH INDEX events_text_v2 ON events (text)"],
+            )],
+        );
+        recovered.apply_schema_migration_registry(&v1).unwrap();
+        assert_eq!(
+            recovered
+                .query_sql("SELECT id FROM text_search('events_text_v2', 'tx staged', top_k => 5)")
+                .unwrap()
+                .rows
+                .len(),
+            1
+        );
+        let v2 = crate::SchemaMigrationRegistry::new(
+            "test.search_index_auth",
+            [
+                crate::SchemaMigration::new(
+                    1,
+                    "add_second_search_index",
+                    ["CREATE SEARCH INDEX events_text_v2 ON events (text)"],
+                ),
+                crate::SchemaMigration::new(
+                    2,
+                    "drop_second_search_index",
+                    ["DROP SEARCH INDEX events_text_v2"],
+                ),
+            ],
+        );
+        recovered.apply_schema_migration_registry(&v2).unwrap();
+        recovered.checkpoint().unwrap();
+    }
+    // Read-only Authoritative + OutOfCore open serves the checkpointed search index.
+    {
+        let mut ro = Database::open_with_config(&path, authoritative_config(true)).unwrap();
+        for query in
+            QUERIES
+                .iter()
+                .chain(&["deploy", "deploy short", "upsert replaced", "tx staged"])
+        {
+            assert_matches_oracle(&mut ro, query);
+        }
+    }
+    // Deleting all rows empties the search index under Authoritative + OutOfCore.
+    {
+        let mut db = Database::open_with_config(&path, authoritative_config(false)).unwrap();
+        for chunk_start in (0..925i64).step_by(25) {
+            let chunk_end = chunk_start + 25;
+            db.query_sql(&format!(
+                "DELETE FROM events WHERE id >= {chunk_start} AND id < {chunk_end}"
+            ))
+            .unwrap();
+        }
+        assert!(search(&mut db, "deploy", 10).is_empty());
+        assert_eq!(
+            db.runtime
+                .get()
+                .unwrap()
+                .store
+                .relational_state()
+                .row_count("events_text"),
+            0
+        );
+    }
+    std::fs::remove_dir_all(&path).unwrap();
+
+    // Non-search materialized views remain refused under Authoritative mode.
+    let mv_path = unique_test_dir("search_index_authoritative_mv_guard");
+    {
+        let mut db = Database::open(&mv_path).unwrap();
+        corpus(&mut db);
+        db.query_sql("CREATE MATERIALIZED VIEW events_mv AS SELECT id, stream FROM events")
+            .unwrap();
+        db.checkpoint().unwrap();
+    }
+    let mv_error = Database::open_with_config(&mv_path, authoritative_config(false))
+        .and_then(|mut db| db.query_sql("SELECT id FROM events"))
+        .unwrap_err();
+    assert!(
+        mv_error.to_string().contains("materialized views"),
+        "{mv_error}"
+    );
+    std::fs::remove_dir_all(&mv_path).unwrap();
 }
 
 #[test]
@@ -1160,4 +1354,1849 @@ fn search_index_compacts_a_populated_block_into_an_empty_first_block() {
     assert_matches_oracle(&mut db, "foo");
 }
 
+#[test]
+fn search_index_chunked_backfill_handles_oversized_corpus_beyond_single_tx_budget() {
+    let mut db = Database::new();
+    db.query_sql(SCHEMA).unwrap();
+    // 2,600 documents x 100 distinct terms exceed the single-transaction
+    // 250,000-row work budget for atomic CREATE SEARCH INDEX.
+    let mut tx = db.begin_transaction().unwrap();
+    for id in 0..2_600i64 {
+        let text = (0..100)
+            .map(|term| format!("t{id}x{term}"))
+            .collect::<Vec<_>>()
+            .join(" ");
+        tx.query_sql_with_params(
+            "INSERT INTO events (id, stream, seq, text) VALUES ($1, 's', $1, $2)",
+            &[Value::Int(id), Value::String(text)],
+        )
+        .unwrap();
+    }
+    tx.commit().unwrap();
+    // Single-transaction CREATE SEARCH INDEX is still atomically refused.
+    assert!(db
+        .query_sql(INDEX)
+        .unwrap_err()
+        .to_string()
+        .contains("budget"));
+
+    // Chunked backfill completes cleanly across bounded transactions.
+    let progress = db
+        .create_search_index_chunked(
+            INDEX,
+            crate::SearchIndexBackfillOptions {
+                chunk_rows: 500,
+                chunk_work_units: 40_000,
+            },
+        )
+        .unwrap();
+    assert_eq!(progress.index, "events_text");
+    assert_eq!(progress.rows_backfilled, 2_600);
+    assert!(progress.chunks_committed > 5, "{progress:?}");
+    assert!(progress.completed);
+    assert!(!db.search_index_backfill_pending("events_text").unwrap());
+    assert_eq!(ids(&search(&mut db, "t0x0", 5)), [0]);
+    assert_eq!(ids(&search(&mut db, "t1337x55", 5)), [1337]);
+    assert_eq!(ids(&search(&mut db, "t2599x99", 5)), [2599]);
+}
+
+#[test]
+fn search_index_deferred_backfill_handles_live_writes_crash_resume_and_drop() {
+    let path = unique_test_dir("search_index_deferred_backfill");
+    {
+        let mut db = Database::open(&path).unwrap();
+        db.query_sql(SCHEMA).unwrap();
+        for id in 1..=60i64 {
+            let text = if id % 15 == 0 {
+                None
+            } else {
+                Some(format!(
+                    "deploy chunkdoc{id} {} 数据库",
+                    if id % 2 == 0 { "even" } else { "odd" }
+                ))
+            };
+            insert(&mut db, id, "s0", text.as_deref());
+        }
+        // Deferred creation succeeds in O(1) and marks backfill pending.
+        let name = db
+            .create_search_index_deferred(
+                "CREATE SEARCH INDEX IF NOT EXISTS events_text ON events (text) WITH (analyzer = 'cjk_ngram')",
+            )
+            .unwrap();
+        assert_eq!(name, "events_text");
+        assert!(db.search_index_backfill_pending("events_text").unwrap());
+        // IF NOT EXISTS is idempotent while backfill is pending.
+        db.create_search_index_deferred(
+            "CREATE SEARCH INDEX IF NOT EXISTS events_text ON events (text)",
+        )
+        .unwrap();
+        // Querying while backfill is incomplete is refused, never partial.
+        let err = db
+            .query_sql("SELECT id FROM text_search('events_text', 'deploy', top_k => 5)")
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("backfill is still in progress"), "{err}");
+
+        // Advance one chunk of 20 rows (ids 1..=20).
+        let step1 = db
+            .backfill_search_index_chunk(
+                "events_text",
+                crate::SearchIndexBackfillOptions {
+                    chunk_rows: 20,
+                    chunk_work_units: 10_000,
+                },
+            )
+            .unwrap();
+        assert_eq!(step1.rows_backfilled, 20);
+        assert!(!step1.completed);
+        assert!(db.search_index_backfill_pending("events_text").unwrap());
+
+        // Interleave live writes BOTH behind the cursor (<= 20) and ahead (> 20):
+        // - Behind cursor: INSERT gap id 0, UPDATE id 5, DELETE id 10, UPDATE id 20 (exact cursor key)
+        // - Ahead of cursor: INSERT id 100, UPDATE id 45, DELETE id 50
+        insert(&mut db, 0, "s0", Some("deploy behind_insert 数据库"));
+        db.query_sql("UPDATE events SET text = 'deploy behind_update' WHERE id = 5")
+            .unwrap();
+        db.query_sql("DELETE FROM events WHERE id = 10").unwrap();
+        db.query_sql("UPDATE events SET text = 'deploy cursor_edge' WHERE id = 20")
+            .unwrap();
+        insert(&mut db, 100, "s0", Some("deploy ahead_insert 数据库"));
+        db.query_sql("UPDATE events SET text = 'deploy ahead_update' WHERE id = 45")
+            .unwrap();
+        db.query_sql("DELETE FROM events WHERE id = 50").unwrap();
+    }
+    // Reopen mid-backfill from WAL replay, advance another chunk, then checkpoint & reopen.
+    {
+        let mut reopened = Database::open(&path).unwrap();
+        assert!(reopened
+            .search_index_backfill_pending("events_text")
+            .unwrap());
+        assert!(reopened
+            .query_sql("SELECT id FROM text_search('events_text', 'deploy', top_k => 5)")
+            .is_err());
+        let step2 = reopened
+            .backfill_search_index_chunk(
+                "events_text",
+                crate::SearchIndexBackfillOptions {
+                    chunk_rows: 20,
+                    chunk_work_units: 10_000,
+                },
+            )
+            .unwrap();
+        assert_eq!(step2.rows_backfilled, 20);
+        assert!(!step2.completed);
+        reopened.checkpoint().unwrap();
+    }
+    // Reopen after checkpoint mid-backfill and finish remaining chunks.
+    {
+        let mut resumed = Database::open(&path).unwrap();
+        assert!(resumed
+            .search_index_backfill_pending("events_text")
+            .unwrap());
+        while resumed
+            .search_index_backfill_pending("events_text")
+            .unwrap()
+        {
+            resumed
+                .backfill_search_index_chunk(
+                    "events_text",
+                    crate::SearchIndexBackfillOptions {
+                        chunk_rows: 15,
+                        chunk_work_units: 10_000,
+                    },
+                )
+                .unwrap();
+        }
+        assert!(!resumed
+            .search_index_backfill_pending("events_text")
+            .unwrap());
+        // Calling backfill_search_index_chunk on a completed index is a clean no-op.
+        let noop = resumed
+            .backfill_search_index_chunk("events_text", Default::default())
+            .unwrap();
+        assert!(noop.completed);
+        assert_eq!(noop.rows_backfilled, 0);
+        assert_eq!(noop.chunks_committed, 0);
+
+        // Every query must match the brute-force oracle bit-for-bit.
+        for query in [
+            "deploy",
+            "even",
+            "odd",
+            "数据库",
+            "behind_insert",
+            "behind_update",
+            "cursor_edge",
+            "ahead_insert",
+            "ahead_update",
+            "chunkdoc10",
+            "chunkdoc50",
+        ] {
+            assert_matches_oracle(&mut resumed, query);
+        }
+
+        // DROP SEARCH INDEX works cleanly while another deferred backfill is in progress.
+        resumed
+            .create_search_index_deferred("CREATE SEARCH INDEX events_drop_mid ON events (text)")
+            .unwrap();
+        assert!(resumed
+            .search_index_backfill_pending("events_drop_mid")
+            .unwrap());
+        resumed
+            .query_sql("DROP SEARCH INDEX events_drop_mid")
+            .unwrap();
+        assert!(resumed
+            .search_index_backfill_pending("events_drop_mid")
+            .is_err());
+
+        // Deleting every row leaves the finished index relation empty.
+        resumed
+            .query_sql("DELETE FROM events WHERE id >= 0")
+            .unwrap();
+        assert_eq!(
+            resumed
+                .runtime
+                .get()
+                .unwrap()
+                .store
+                .relational_state()
+                .row_count("events_text"),
+            0
+        );
+    }
+    std::fs::remove_dir_all(&path).unwrap();
+}
+
+#[test]
+fn search_index_chunked_backfill_validates_zero_limits_and_refuses_oversized_first_row() {
+    let mut db = Database::new();
+    db.query_sql(SCHEMA).unwrap();
+    for id in 1..=10i64 {
+        insert(&mut db, id, "s0", Some(&format!("deploy alpha{id}")));
+    }
+
+    // Zero limits must be rejected BEFORE committing deferred DDL.
+    for bad in [
+        crate::SearchIndexBackfillOptions {
+            chunk_rows: 0,
+            chunk_work_units: 100,
+        },
+        crate::SearchIndexBackfillOptions {
+            chunk_rows: 10,
+            chunk_work_units: 0,
+        },
+    ] {
+        let error = db
+            .create_search_index_chunked(INDEX, bad)
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("must be positive"), "{bad:?}: {error}");
+        assert!(
+            db.runtime
+                .get()
+                .unwrap()
+                .store
+                .relational_state()
+                .table_schema("events_text")
+                .is_none(),
+            "zero-limit refusal must not commit deferred DDL for {bad:?}"
+        );
+    }
+
+    // Seed deferred index, then attempt a chunk whose work budget (1) cannot fit
+    // even the first document (2 terms => 3 + 2 * 2 = 7 work units).
+    db.create_search_index_deferred(INDEX).unwrap();
+    assert!(db.search_index_backfill_pending("events_text").unwrap());
+    let oversized_err = db
+        .backfill_search_index_chunk(
+            "events_text",
+            crate::SearchIndexBackfillOptions {
+                chunk_rows: 10,
+                chunk_work_units: 1,
+            },
+        )
+        .unwrap_err()
+        .to_string();
+    assert!(
+        oversized_err.contains("chunk_work_units"),
+        "oversized first row must be refused: {oversized_err}"
+    );
+    // Cursor must not have advanced and no partial postings may exist.
+    assert!(db.search_index_backfill_pending("events_text").unwrap());
+    assert_eq!(
+        db.runtime
+            .get()
+            .unwrap()
+            .store
+            .relational_state()
+            .row_count("events_text"),
+        1,
+        "only the initial backfill cursor row should remain after refusal"
+    );
+
+    // Retrying with a larger budget that still caps below max_rows succeeds in
+    // bounded chunks (14 work units fits 2 documents of cost 7 each, even with
+    // chunk_rows = 10_000) and reaches bit-exact parity.
+    let mut chunks = 0usize;
+    let mut total_rows = 0usize;
+    while db.search_index_backfill_pending("events_text").unwrap() {
+        let step = db
+            .backfill_search_index_chunk(
+                "events_text",
+                crate::SearchIndexBackfillOptions {
+                    chunk_rows: 10_000,
+                    chunk_work_units: 14,
+                },
+            )
+            .unwrap();
+        assert!(step.rows_backfilled <= 2, "{step:?}");
+        chunks += step.chunks_committed;
+        total_rows += step.rows_backfilled;
+    }
+    assert_eq!(total_rows, 10);
+    assert!(
+        chunks >= 5,
+        "expected multiple work-bounded chunks: {chunks}"
+    );
+    assert_matches_oracle(&mut db, "deploy");
+    assert_matches_oracle(&mut db, "alpha1");
+    assert_matches_oracle(&mut db, "alpha10");
+}
+
+#[test]
+fn search_index_pending_checkpoint_retires_wal_gates_older_readers_and_resumes_to_parity() {
+    use hawdb_storage::relational::encode_relational_checkpoint;
+    let path = unique_test_dir("search_index_pending_checkpoint_gate");
+    {
+        let mut db = Database::open(&path).unwrap();
+        db.query_sql(SCHEMA).unwrap();
+        for id in 1..=30i64 {
+            insert(
+                &mut db,
+                id,
+                "s0",
+                Some(&format!("deploy checkpoint_doc{id} 数据库")),
+            );
+        }
+        db.create_search_index_deferred(INDEX).unwrap();
+        let step1 = db
+            .backfill_search_index_chunk(
+                "events_text",
+                crate::SearchIndexBackfillOptions {
+                    chunk_rows: 10,
+                    chunk_work_units: 10_000,
+                },
+            )
+            .unwrap();
+        assert_eq!(step1.rows_backfilled, 10);
+        assert!(!step1.completed);
+        // Checkpoint retires backfill WAL while the index is still pending.
+        db.checkpoint().unwrap();
+
+        // The persisted checkpoint schema must carry pending layout tag 5 (never
+        // ordinary layout tag 3) so older readers refuse the incomplete index
+        // even with no outstanding backfill WAL.
+        let runtime = db.runtime.get().unwrap();
+        let state = runtime.store.relational_state();
+        assert!(
+            state
+                .table_schema("events_text")
+                .unwrap()
+                .search_index()
+                .unwrap()
+                .backfill_pending
+        );
+        let encoded = encode_relational_checkpoint(1, state).unwrap();
+        let col = b"text";
+        let layout_offset = encoded
+            .windows(col.len())
+            .rposition(|bytes| bytes == col)
+            .unwrap()
+            + col.len()
+            + 1;
+        assert_eq!(encoded[layout_offset], 5);
+    }
+
+    // Reopen from checkpoint (no backfill WAL), confirm query refusal, resume
+    // to completion, and checkpoint the completed layout (tag 3).
+    {
+        let mut reopened = Database::open(&path).unwrap();
+        assert!(reopened
+            .search_index_backfill_pending("events_text")
+            .unwrap());
+        let err = reopened
+            .query_sql("SELECT id FROM text_search('events_text', 'deploy', top_k => 10)")
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("backfill is still in progress"), "{err}");
+
+        while reopened
+            .search_index_backfill_pending("events_text")
+            .unwrap()
+        {
+            reopened
+                .backfill_search_index_chunk(
+                    "events_text",
+                    crate::SearchIndexBackfillOptions {
+                        chunk_rows: 12,
+                        chunk_work_units: 10_000,
+                    },
+                )
+                .unwrap();
+        }
+        reopened.checkpoint().unwrap();
+        let runtime = reopened.runtime.get().unwrap();
+        let state = runtime.store.relational_state();
+        assert!(
+            !state
+                .table_schema("events_text")
+                .unwrap()
+                .search_index()
+                .unwrap()
+                .backfill_pending
+        );
+        let encoded = encode_relational_checkpoint(2, state).unwrap();
+        let col = b"text";
+        let layout_offset = encoded
+            .windows(col.len())
+            .rposition(|bytes| bytes == col)
+            .unwrap()
+            + col.len()
+            + 1;
+        assert_eq!(encoded[layout_offset], 3);
+    }
+
+    // Final reopen from completed checkpoint verifies full-result parity.
+    {
+        let mut final_db = Database::open(&path).unwrap();
+        assert!(!final_db
+            .search_index_backfill_pending("events_text")
+            .unwrap());
+        assert_matches_oracle(&mut final_db, "deploy");
+        assert_matches_oracle(&mut final_db, "数据库");
+        assert_matches_oracle(&mut final_db, "checkpoint_doc1");
+        assert_matches_oracle(&mut final_db, "checkpoint_doc30");
+    }
+    std::fs::remove_dir_all(&path).unwrap();
+}
+
+#[test]
+fn search_index_chunked_backfill_read_only_refuses_writes_without_advancing() {
+    let path = unique_test_dir("search_backfill_read_only");
+    let options = crate::SearchIndexBackfillOptions {
+        chunk_rows: 1,
+        ..Default::default()
+    };
+    let key = hawdb_storage::relational::search_index_backfill_key();
+    let mut db = Database::open(&path).unwrap();
+    db.query_sql(SCHEMA).unwrap();
+    for id in 1..=3 {
+        insert(&mut db, id, "s", Some("deploy"));
+    }
+    db.create_search_index_deferred(INDEX).unwrap();
+    db.backfill_search_index_chunk("events_text", options)
+        .unwrap();
+    db.checkpoint().unwrap();
+    let epoch = db.commit_epoch().unwrap();
+    let cursor = row_data(&db, &key).unwrap();
+    drop(db);
+
+    let mut db = Database::open_with_config(
+        &path,
+        DatabaseConfig {
+            read_only: true,
+            recovery_mode: crate::RecoveryMode::Strict,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert!(db.search_index_backfill_pending("events_text").unwrap());
+    for err in [
+        db.create_search_index_deferred(&INDEX.replace("events_text", "deferred_idx"))
+            .unwrap_err(),
+        db.create_search_index_chunked(&INDEX.replace("events_text", "chunked_idx"), options)
+            .unwrap_err(),
+        db.backfill_search_index_chunk("events_text", options)
+            .unwrap_err(),
+    ] {
+        assert!(
+            matches!(
+                &err,
+                crate::HawDBError::ReadOnly { operation } if *operation == "database_write"
+            ),
+            "{err:?}"
+        );
+        assert!(err.to_string().contains("read-only"), "{err}");
+    }
+    assert_eq!(db.commit_epoch().unwrap(), epoch);
+    drop(db);
+
+    let mut db = Database::open(&path).unwrap();
+    assert_eq!(db.commit_epoch().unwrap(), epoch);
+    for name in ["deferred_idx", "chunked_idx"] {
+        assert!(db
+            .runtime
+            .get()
+            .unwrap()
+            .store
+            .relational_state()
+            .table_schema(name)
+            .is_none());
+    }
+    assert_eq!(row_data(&db, &key).unwrap(), cursor);
+    let resumed = db
+        .backfill_search_index_chunk("events_text", Default::default())
+        .unwrap();
+    assert_eq!(resumed.rows_backfilled, 2);
+    assert!(resumed.completed);
+    assert_matches_oracle(&mut db, "deploy");
+    drop(db);
+    std::fs::remove_dir_all(path).unwrap();
+}
+
+#[test]
+fn search_index_chunked_backfill_authoritative_out_of_core_maintains_live_writes_and_completes() {
+    use hawdb_storage::config::{RelationalIndexMode, StorageResidencyMode};
+    let path = unique_test_dir("search_index_chunked_backfill_authoritative_ooc");
+    let authoritative_config = |read_only: bool| DatabaseConfig {
+        relational_index_mode: RelationalIndexMode::Authoritative,
+        storage_residency_mode: StorageResidencyMode::OutOfCore,
+        read_only,
+        recovery_mode: if read_only {
+            crate::RecoveryMode::Strict
+        } else {
+            DatabaseConfig::default().recovery_mode
+        },
+        ..DatabaseConfig::default()
+    };
+    let cursor_key = hawdb_storage::relational::search_index_backfill_key();
+    let cursor;
+    {
+        let mut db = Database::open(&path).unwrap();
+        db.query_sql(SCHEMA).unwrap();
+        for id in 1..=40i64 {
+            insert(
+                &mut db,
+                id,
+                "s0",
+                Some(&format!("deploy authoritative_doc{id} 数据库")),
+            );
+        }
+        db.create_search_index_deferred(INDEX).unwrap();
+        let step1 = db
+            .backfill_search_index_chunk(
+                "events_text",
+                crate::SearchIndexBackfillOptions {
+                    chunk_rows: 15,
+                    chunk_work_units: 10_000,
+                },
+            )
+            .unwrap();
+        assert_eq!(step1.rows_backfilled, 15);
+        assert!(!step1.completed);
+        cursor = row_data(&db, &cursor_key).unwrap();
+        // Checkpoint so the database opens in sparse out-of-core metadata-only state
+        // while `backfill_pending` is still true.
+        db.checkpoint().unwrap();
+    }
+    {
+        let mut db = Database::open_with_config(&path, authoritative_config(false)).unwrap();
+        assert!(
+            db.runtime
+                .get()
+                .unwrap()
+                .store
+                .relational_state()
+                .canonical_row_metadata_only(),
+            "pending authoritative search index database must stay out-of-core metadata-only"
+        );
+        let epoch = db.commit_epoch().unwrap();
+        let error = db
+            .create_search_index_deferred(&INDEX.replace("events_text", "sparse_idx"))
+            .unwrap_err();
+        assert!(
+            error.to_string().contains("schema-changing transactions"),
+            "{error:?}"
+        );
+        // Schema-changing backfill chunks are cleanly rejected (never panic) on
+        // sparse metadata-only staging.
+        let err = db
+            .backfill_search_index_chunk(
+                "events_text",
+                crate::SearchIndexBackfillOptions {
+                    chunk_rows: 15,
+                    chunk_work_units: 10_000,
+                },
+            )
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("schema-changing transactions"),
+            "unexpected error for backfill chunk in sparse metadata-only mode: {err}"
+        );
+        assert_eq!(db.commit_epoch().unwrap(), epoch);
+        assert!(db.search_index_backfill_pending("events_text").unwrap());
+        // Live writes under Authoritative + OutOfCore while backfill is pending:
+        // - id = 5 (behind cursor): text changed -> maintained immediately
+        // - id = 6 (behind cursor): non-text column changed -> must still hydrate cursor cleanly
+        // - id = 35 (ahead of cursor): text changed -> deferred until backfill reaches it
+        // - id = 2 (behind cursor): deleted
+        // - id = 50 (ahead of cursor): inserted
+        db.query_sql("UPDATE events SET text = 'deploy updated_behind 数据库' WHERE id = 5")
+            .unwrap();
+        db.query_sql("UPDATE events SET seq = 999 WHERE id = 6")
+            .unwrap();
+        db.query_sql("UPDATE events SET text = 'deploy updated_ahead 数据库' WHERE id = 35")
+            .unwrap();
+        db.query_sql("DELETE FROM events WHERE id = 2").unwrap();
+        insert(&mut db, 50, "s1", Some("deploy inserted_ahead 数据库"));
+    }
+    {
+        // Reopen in Authoritative + OutOfCore to verify exact WAL replay-access
+        // recovery while backfill is pending, then checkpoint.
+        let mut db = Database::open_with_config(&path, authoritative_config(false)).unwrap();
+        assert!(db.search_index_backfill_pending("events_text").unwrap());
+        db.checkpoint().unwrap();
+    }
+    {
+        // Finish remaining chunks in materialized mode and checkpoint to layout tag 3.
+        let mut db = Database::open(&path).unwrap();
+        assert_eq!(row_data(&db, &cursor_key).unwrap(), cursor);
+        assert!(db
+            .runtime
+            .get()
+            .unwrap()
+            .store
+            .relational_state()
+            .table_schema("sparse_idx")
+            .is_none());
+        while db.search_index_backfill_pending("events_text").unwrap() {
+            db.backfill_search_index_chunk(
+                "events_text",
+                crate::SearchIndexBackfillOptions {
+                    chunk_rows: 15,
+                    chunk_work_units: 10_000,
+                },
+            )
+            .unwrap();
+        }
+        assert_matches_oracle(&mut db, "deploy");
+        assert_matches_oracle(&mut db, "updated_behind");
+        assert_matches_oracle(&mut db, "updated_ahead");
+        assert_matches_oracle(&mut db, "inserted_ahead");
+        assert_matches_oracle(&mut db, "数据库");
+        db.checkpoint().unwrap();
+    }
+    {
+        let mut db = Database::open_with_config(&path, authoritative_config(true)).unwrap();
+        assert!(!db.search_index_backfill_pending("events_text").unwrap());
+        assert_matches_oracle(&mut db, "deploy");
+        assert_matches_oracle(&mut db, "updated_behind");
+        assert_matches_oracle(&mut db, "updated_ahead");
+        assert_matches_oracle(&mut db, "inserted_ahead");
+    }
+    std::fs::remove_dir_all(&path).unwrap();
+}
+
+#[test]
+fn search_index_unicode_fold_oracle_persistence_and_logical_dump() {
+    let path = unique_test_dir("search_index_unicode_fold");
+    let expected_queries = [
+        "verlangern",
+        "verlängern",
+        "verla\u{0308}ngern",
+        "strasse",
+        "Straße",
+        "cafe",
+        "数据库",
+        "がっこう",
+    ];
+    let expected_by_query;
+    {
+        let mut db = Database::open(&path).unwrap();
+        db.query_sql(SCHEMA).unwrap();
+        db.query_sql(
+            "CREATE SEARCH INDEX events_text ON events (text) WITH (analyzer = 'unicode_fold')",
+        )
+        .unwrap();
+        let indexes = db
+            .query_sql("SELECT indexdef FROM pg_indexes WHERE indexname = 'events_text'")
+            .unwrap();
+        assert_eq!(
+            indexes.rows[0]["indexdef"],
+            Value::String(
+                "CREATE SEARCH INDEX \"events_text\" ON public.\"events\" (\"text\") WITH (analyzer = 'unicode_fold')"
+                    .into()
+            )
+        );
+        insert(&mut db, 1, "de", Some("Vertrag verlängern"));
+        insert(&mut db, 2, "de", Some("Frist verla\u{0308}ngern"));
+        insert(&mut db, 3, "de", Some("Berliner Straße 12"));
+        insert(&mut db, 4, "fr", Some("café au lait"));
+        insert(&mut db, 5, "cjk", Some("数据库的全文搜索 がっこう"));
+        // Exact BM25 oracle parity across every folded and ideographic query.
+        for query in expected_queries {
+            let actual = search(&mut db, query, 50);
+            let mut expected =
+                ranked_oracle_with_analyzer(&mut db, SearchIndexAnalyzer::UnicodeFold, query, None);
+            expected.truncate(50);
+            assert_eq!(ids(&actual), ids(&expected), "query={query}");
+            for ((_, a), (_, e)) in actual.iter().zip(&expected) {
+                assert_eq!(a.to_bits(), e.to_bits(), "query={query}: {a} != {e}");
+            }
+        }
+        assert_eq!(ids(&search(&mut db, "verlangern", 10)), [1, 2]);
+        assert_eq!(ids(&search(&mut db, "strasse", 10)), [3]);
+        assert_eq!(ids(&search(&mut db, "cafe", 10)), [4]);
+        assert_eq!(ids(&search(&mut db, "数据库", 10)), [5]);
+        assert_eq!(ids(&search(&mut db, "がっこう", 10)), [5]);
+        expected_by_query = expected_queries
+            .iter()
+            .map(|query| search(&mut db, query, 50))
+            .collect::<Vec<_>>();
+    }
+    // WAL replay then checkpoint reopen preserve exact rankings and analyzer.
+    for checkpoint in [false, true] {
+        let mut db = Database::open(&path).unwrap();
+        let actual = expected_queries
+            .iter()
+            .map(|query| search(&mut db, query, 50))
+            .collect::<Vec<_>>();
+        assert_eq!(actual, expected_by_query, "checkpoint={checkpoint}");
+        if !checkpoint {
+            db.checkpoint().unwrap();
+        }
+    }
+    // Logical dump archive preserves analyzer = 'unicode_fold' and rankings.
+    let db = Database::open(&path).unwrap();
+    let (archive, _) = db.export_logical_dump_archive().unwrap();
+    drop(db);
+    let (mut imported, _) = Database::import_logical_dump_archive_with_config(
+        &archive,
+        crate::DatabaseConfig::default(),
+    )
+    .unwrap();
+    let imported_actual = expected_queries
+        .iter()
+        .map(|query| search(&mut imported, query, 50))
+        .collect::<Vec<_>>();
+    assert_eq!(imported_actual, expected_by_query);
+    let indexes = imported
+        .query_sql("SELECT indexdef FROM pg_indexes WHERE indexname = 'events_text'")
+        .unwrap();
+    assert_eq!(
+        indexes.rows[0]["indexdef"],
+        Value::String(
+            "CREATE SEARCH INDEX \"events_text\" ON public.\"events\" (\"text\") WITH (analyzer = 'unicode_fold')"
+                .into()
+        )
+    );
+    drop(imported);
+    std::fs::remove_dir_all(path).unwrap();
+}
+
+#[test]
+fn search_index_language_analyzers_stem_oracle_and_dump() {
+    let path = unique_test_dir("language-analyzers");
+    let expected_queries = [
+        "Rechnung",
+        "Rechnungen",
+        "verlangern",
+        "verlaengern",
+        "verlängern",
+        "verla\u{0308}ngern",
+        "strasse",
+        "Straße",
+        "Quelle",
+        "数据库",
+    ];
+    let expected_by_query;
+    {
+        let mut db = Database::open(&path).unwrap();
+        db.query_sql(SCHEMA).unwrap();
+        db.query_sql("CREATE SEARCH INDEX events_text ON events (text) WITH (analyzer = 'german')")
+            .unwrap();
+        db.query_sql("CREATE TABLE en_docs (id BIGINT PRIMARY KEY, body TEXT)")
+            .unwrap();
+        db.query_sql("CREATE SEARCH INDEX en_idx ON en_docs (body) WITH (analyzer = 'english')")
+            .unwrap();
+        db.query_sql("INSERT INTO en_docs (id, body) VALUES (1, 'Monthly invoices arrived')")
+            .unwrap();
+        let en_hits = db
+            .query_sql("SELECT id FROM text_search('en_idx', 'invoice', top_k => 5)")
+            .unwrap();
+        assert_eq!(en_hits.rows.len(), 1);
+        assert_eq!(en_hits.rows[0]["id"], Value::Int(1));
+
+        insert(&mut db, 1, "de", Some("Rechnungen für März"));
+        insert(&mut db, 2, "de", Some("Vertrag verlängern"));
+        insert(&mut db, 3, "de", Some("Frist verla\u{0308}ngern"));
+        insert(&mut db, 4, "de", Some("Berliner Straße 12"));
+        insert(&mut db, 5, "de", Some("Quelle und 数据库"));
+        for query in expected_queries {
+            let actual = search(&mut db, query, 50);
+            let mut expected =
+                ranked_oracle_with_analyzer(&mut db, SearchIndexAnalyzer::German, query, None);
+            expected.truncate(50);
+            assert_eq!(ids(&actual), ids(&expected), "query={query}");
+            for ((_, a), (_, e)) in actual.iter().zip(&expected) {
+                assert_eq!(a.to_bits(), e.to_bits(), "query={query}: {a} != {e}");
+            }
+        }
+        assert_eq!(ids(&search(&mut db, "Rechnung", 10)), [1]);
+        assert_eq!(ids(&search(&mut db, "verlaengern", 10)), [2, 3]);
+        assert_eq!(ids(&search(&mut db, "strasse", 10)), [4]);
+        assert_eq!(ids(&search(&mut db, "Quelle", 10)), [5]);
+        assert_eq!(ids(&search(&mut db, "数据库", 10)), [5]);
+        expected_by_query = expected_queries
+            .iter()
+            .map(|query| search(&mut db, query, 50))
+            .collect::<Vec<_>>();
+    }
+    for checkpoint in [false, true] {
+        let mut db = Database::open(&path).unwrap();
+        let actual = expected_queries
+            .iter()
+            .map(|query| search(&mut db, query, 50))
+            .collect::<Vec<_>>();
+        assert_eq!(actual, expected_by_query, "checkpoint={checkpoint}");
+        if !checkpoint {
+            db.checkpoint().unwrap();
+        }
+    }
+    let db = Database::open(&path).unwrap();
+    let (archive, _) = db.export_logical_dump_archive().unwrap();
+    drop(db);
+    let (mut imported, _) = Database::import_logical_dump_archive_with_config(
+        &archive,
+        crate::DatabaseConfig::default(),
+    )
+    .unwrap();
+    let imported_actual = expected_queries
+        .iter()
+        .map(|query| search(&mut imported, query, 50))
+        .collect::<Vec<_>>();
+    assert_eq!(imported_actual, expected_by_query);
+    let indexes = imported
+        .query_sql("SELECT indexdef FROM pg_indexes WHERE indexname = 'events_text'")
+        .unwrap();
+    assert_eq!(
+        indexes.rows[0]["indexdef"],
+        Value::String(
+            "CREATE SEARCH INDEX \"events_text\" ON public.\"events\" (\"text\") WITH (analyzer = 'german')"
+                .into()
+        )
+    );
+    let en_indexes = imported
+        .query_sql("SELECT indexdef FROM pg_indexes WHERE indexname = 'en_idx'")
+        .unwrap();
+    assert_eq!(
+        en_indexes.rows[0]["indexdef"],
+        Value::String(
+            "CREATE SEARCH INDEX \"en_idx\" ON public.\"en_docs\" (\"body\") WITH (analyzer = 'english')"
+                .into()
+        )
+    );
+    // Verify remaining 6 language analyzers are selectable via SQL DDL and match inflections.
+    for (lang, doc, query) in [
+        ("french", "factures mensuelles", "facture"),
+        ("spanish", "facturas mensuales", "factura"),
+        ("italian", "fatture mensili", "fattura"),
+        ("portuguese", "informações úteis", "informação"),
+        ("dutch", "maandelijkse rekeningen", "rekening"),
+        ("swedish", "nya räkningen", "räkning"),
+    ] {
+        let tbl = format!("t_{lang}");
+        let idx = format!("i_{lang}");
+        imported
+            .query_sql(&format!(
+                "CREATE TABLE {tbl} (id BIGINT PRIMARY KEY, body TEXT)"
+            ))
+            .unwrap();
+        imported
+            .query_sql(&format!(
+                "CREATE SEARCH INDEX {idx} ON {tbl} (body) WITH (analyzer = '{lang}')"
+            ))
+            .unwrap();
+        imported
+            .query_sql(&format!("INSERT INTO {tbl} (id, body) VALUES (1, '{doc}')"))
+            .unwrap();
+        let res = imported
+            .query_sql(&format!(
+                "SELECT id FROM text_search('{idx}', '{query}', top_k => 5)"
+            ))
+            .unwrap();
+        assert_eq!(res.rows.len(), 1, "lang={lang} doc={doc} query={query}");
+        assert_eq!(res.rows[0]["id"], Value::Int(1));
+    }
+    drop(imported);
+    std::fs::remove_dir_all(path).unwrap();
+}
+
+#[test]
+fn search_index_compound_splitting_bm25_and_logical_dump_round_trip() {
+    let path = unique_test_dir("search-index-compound-splitting");
+    let cases = [
+        (
+            "german_compound",
+            "Stromrechnung für März",
+            "Rechnung",
+            "Nur ein Haus",
+        ),
+        (
+            "dutch_compound",
+            "stroomrekening januari",
+            "rekening",
+            "Alleen een huis",
+        ),
+        (
+            "swedish_compound",
+            "ny arbetsplats idag",
+            "plats",
+            "Bara ett hus",
+        ),
+    ];
+    let expected_scores: Vec<(String, Vec<(i64, u64)>)>;
+    {
+        let mut db = Database::open(&path).unwrap();
+        let mut collected = Vec::new();
+        for (analyzer, doc_match, query, doc_miss) in cases {
+            let tbl = format!("t_{analyzer}");
+            let idx = format!("i_{analyzer}");
+            db.query_sql(&format!(
+                "CREATE TABLE {tbl} (id BIGINT PRIMARY KEY, body TEXT)"
+            ))
+            .unwrap();
+            db.query_sql(&format!(
+                "CREATE SEARCH INDEX {idx} ON {tbl} (body) WITH (analyzer = '{analyzer}')"
+            ))
+            .unwrap();
+            db.query_sql(&format!(
+                "INSERT INTO {tbl} (id, body) VALUES (1, '{doc_match}'), (2, '{doc_miss}')"
+            ))
+            .unwrap();
+            let res = db
+                .query_sql(&format!(
+                    "SELECT id, score FROM text_search('{idx}', '{query}', top_k => 5) ORDER BY score DESC, id ASC"
+                ))
+                .unwrap();
+            assert_eq!(res.rows.len(), 1, "analyzer={analyzer} query={query}");
+            assert_eq!(res.rows[0]["id"], Value::Int(1));
+            let rows = res
+                .rows
+                .iter()
+                .map(|row| {
+                    let id = match row["id"] {
+                        Value::Int(v) => v,
+                        ref other => panic!("unexpected id: {other:?}"),
+                    };
+                    let bits = match row["score"] {
+                        Value::Float(v) => v.to_bits(),
+                        ref other => panic!("unexpected score: {other:?}"),
+                    };
+                    assert!(f64::from_bits(bits) > 0.0);
+                    (id, bits)
+                })
+                .collect::<Vec<_>>();
+            collected.push((analyzer.to_owned(), rows));
+        }
+        db.checkpoint().unwrap();
+        expected_scores = collected;
+    }
+    let db = Database::open(&path).unwrap();
+    let (archive, _) = db.export_logical_dump_archive().unwrap();
+    drop(db);
+    let (mut imported, _) = Database::import_logical_dump_archive_with_config(
+        &archive,
+        crate::DatabaseConfig::default(),
+    )
+    .unwrap();
+    for (i, (analyzer, _, query, _)) in cases.iter().enumerate() {
+        let idx = format!("i_{analyzer}");
+        let res = imported
+            .query_sql(&format!(
+                "SELECT id, score FROM text_search('{idx}', '{query}', top_k => 5) ORDER BY score DESC, id ASC"
+            ))
+            .unwrap();
+        let actual = res
+            .rows
+            .iter()
+            .map(|row| {
+                let id = match row["id"] {
+                    Value::Int(v) => v,
+                    ref other => panic!("unexpected id: {other:?}"),
+                };
+                let bits = match row["score"] {
+                    Value::Float(v) => v.to_bits(),
+                    ref other => panic!("unexpected score: {other:?}"),
+                };
+                (id, bits)
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(
+            actual, expected_scores[i].1,
+            "logical dump round-trip mismatch for {analyzer}"
+        );
+        let indexes = imported
+            .query_sql(&format!(
+                "SELECT indexdef FROM pg_indexes WHERE indexname = '{idx}'"
+            ))
+            .unwrap();
+        assert_eq!(
+            indexes.rows[0]["indexdef"],
+            Value::String(
+                format!(
+                    "CREATE SEARCH INDEX \"{idx}\" ON public.\"t_{analyzer}\" (\"body\") WITH (analyzer = '{analyzer}')"
+                )
+            )
+        );
+    }
+    drop(imported);
+    std::fs::remove_dir_all(path).unwrap();
+}
+
 mod scan;
+
+#[test]
+fn search_graph_join_batches_bm25_and_preserves_limits() {
+    use crate::{QueryRequest, ReadSnapshotBudget, SqlQueryRequest};
+    let mut db = Database::new();
+    db.query_sql(SCHEMA).unwrap();
+    for id in 1..=3 {
+        insert(&mut db, id, "public", Some("deploy"));
+    }
+    db.query_sql(INDEX).unwrap();
+    for id in [1, 1, 3] {
+        db.query(&format!("CREATE (:Message {{id:{id}, space:'public'}})"))
+            .unwrap();
+    }
+    let params = [Value::String("deploy".into()), Value::Int(3)];
+    let source = SqlQueryRequest::new(SEARCH).with_params(&params);
+    let graph_params =
+        std::collections::BTreeMap::from([("space".into(), Value::String("public".into()))]);
+    let graph = QueryRequest::new("UNWIND $search_hits AS hit WITH hit.id AS key, hit.score AS score MATCH (m:Message {id:key}) WHERE m.space = $space RETURN m.id AS id, score ORDER BY id").with_params(&graph_params);
+    let snapshot = |max_rows| ReadSnapshotBudget {
+        max_rows,
+        max_payload_bytes: 4096,
+    };
+    let mut read = db
+        .begin_read_transaction()
+        .unwrap()
+        .into_bounded(snapshot(6));
+    let expected = search(&mut db, "deploy", 3);
+    db.query("CREATE (:Message {id:2, space:'public'})")
+        .unwrap();
+    let out = read.query_search_graph_join(source, graph).unwrap().output;
+    assert_eq!(out.rows.len(), 3);
+    for (row, id) in out.rows.iter().zip([1, 1, 3]) {
+        assert_eq!(row["id"], Value::Int(id));
+        assert_eq!(
+            row["score"],
+            Value::Float(expected.iter().find(|(key, _)| *key == id).unwrap().1)
+        );
+    }
+    assert_eq!(read.usage().sql_statement_count, 1);
+    assert_eq!(read.usage().cypher_statement_count, 1);
+    assert_eq!(read.usage().output_rows, 6);
+    let mut short = db
+        .begin_read_transaction()
+        .unwrap()
+        .into_bounded(snapshot(6));
+    assert!(short.query_search_graph_join(source, graph).is_err());
+    assert_eq!(short.usage().output_rows, 3);
+    let conflict = std::collections::BTreeMap::from([("search_hits".into(), Value::Null)]);
+    assert!(short
+        .query_search_graph_join(source, graph.with_params(&conflict))
+        .is_err());
+    assert_eq!(short.usage().sql_statement_count, 1);
+    let absent = [Value::String("absent".into()), Value::Int(3)];
+    let empty = short
+        .query_search_graph_join(SqlQueryRequest::new(SEARCH).with_params(&absent), graph)
+        .unwrap();
+    assert!(empty.output.rows.is_empty());
+    assert_eq!(empty.output.schema().columns(), ["id", "score"]);
+    let mut tiny = db
+        .begin_read_transaction()
+        .unwrap()
+        .into_bounded(ReadSnapshotBudget {
+            max_rows: 8,
+            max_payload_bytes: 1,
+        });
+    assert!(tiny.query_search_graph_join(source, graph).is_err());
+    assert_eq!(tiny.usage().output_rows, 0);
+}
+
+#[test]
+fn search_index_cjk_analyzers_oracle_persistence_and_dump() {
+    let path = unique_test_dir("search-index-cjk-analyzers");
+    let cases = [
+        (
+            "chinese",
+            SearchIndexAnalyzer::Chinese,
+            vec![
+                (1i64, "資料庫 與 廣東話 講嘢"),
+                (2i64, "數據庫 和 Běijīng 旅遊"),
+                (3i64, "無關文件"),
+            ],
+            vec![
+                ("资料库", vec![1]),
+                ("广东话", vec![1]),
+                ("beijing", vec![2]),
+            ],
+        ),
+        (
+            "japanese",
+            SearchIndexAnalyzer::Japanese,
+            vec![
+                (1i64, "ｻｰﾊﾞｰ の 設定"),
+                (2i64, "か\u{3099}っこう と 猫がいる"),
+                (3i64, "関係ない文書"),
+            ],
+            vec![
+                ("サーバー", vec![1]),
+                ("サーバ", vec![1]),
+                ("がっこう", vec![2]),
+                ("猫を見る", vec![2]),
+            ],
+        ),
+        (
+            "korean",
+            SearchIndexAnalyzer::Korean,
+            vec![
+                (1i64, "한국어를 공부하다"),
+                (2i64, "집에서 책을 읽고 전기요금에서 확인"),
+                (3i64, "사과 나무"),
+            ],
+            vec![
+                ("한국어", vec![1]),
+                ("집", vec![2]),
+                ("책", vec![2]),
+                ("요금", vec![2]),
+                ("사과", vec![3]),
+            ],
+        ),
+    ];
+    type QueryScores = Vec<(String, Vec<(i64, f64)>)>;
+    let expected_by_case: Vec<QueryScores> = {
+        let mut db = Database::open(&path).unwrap();
+        let mut collected = Vec::new();
+        for (lang, analyzer, docs, queries) in &cases {
+            let tbl = format!("cjk_{lang}");
+            let idx = format!("idx_{lang}");
+            db.query_sql(&format!(
+                "CREATE TABLE {tbl} (id BIGINT PRIMARY KEY, body TEXT)"
+            ))
+            .unwrap();
+            db.query_sql(&format!(
+                "CREATE SEARCH INDEX {idx} ON {tbl} (body) WITH (analyzer = '{lang}')"
+            ))
+            .unwrap();
+            for (id, body) in docs {
+                db.query_sql(&format!(
+                    "INSERT INTO {tbl} (id, body) VALUES ({id}, '{body}')"
+                ))
+                .unwrap();
+            }
+            let mut per_query = Vec::new();
+            for (query, want_ids) in queries {
+                let res = db
+                    .query_sql(&format!(
+                        "SELECT id, score FROM text_search('{idx}', '{query}', top_k => 10)"
+                    ))
+                    .unwrap();
+                let actual: Vec<(i64, f64)> = res
+                    .rows
+                    .iter()
+                    .map(|row| {
+                        let (Value::Int(id), Value::Float(score)) = (&row["id"], &row["score"])
+                        else {
+                            panic!("unexpected row {row:?}");
+                        };
+                        (*id, *score)
+                    })
+                    .collect();
+                assert_eq!(ids(&actual), *want_ids, "lang={lang} query={query}");
+                // Exact BM25 oracle parity for the same analyzer.
+                let mut oracle = Vec::new();
+                let qterms = analyzer.query_terms(query);
+                let mut doc_terms = Vec::new();
+                let mut df = std::collections::BTreeMap::<String, usize>::new();
+                let mut total_len = 0_u64;
+                for (id, body) in docs {
+                    let (terms, len) = analyzer.document_terms::<()>(body, |_| Ok(())).unwrap();
+                    total_len += len;
+                    for term in terms.keys() {
+                        *df.entry(term.clone()).or_default() += 1;
+                    }
+                    doc_terms.push((*id, terms, len));
+                }
+                let n = docs.len() as f64;
+                let avgdl = total_len as f64 / n;
+                for (id, terms, len) in doc_terms {
+                    let mut score = 0.0;
+                    for q in &qterms {
+                        if let Some(&tf) = terms.get(q) {
+                            let d = df.get(q).copied().unwrap_or(0) as f64;
+                            let idf = ((n - d + 0.5) / (d + 0.5)).ln_1p();
+                            let tf = tf as f64;
+                            let norm = 1.2 * (1.0 - 0.75 + 0.75 * len as f64 / avgdl);
+                            score += idf * (tf * (1.2 + 1.0)) / (tf + norm);
+                        }
+                    }
+                    if score > 0.0 {
+                        oracle.push((id, score));
+                    }
+                }
+                oracle.sort_by(|a, b| b.1.total_cmp(&a.1).then(a.0.cmp(&b.0)));
+                assert_eq!(ids(&actual), ids(&oracle), "lang={lang} query={query}");
+                for ((_, a), (_, e)) in actual.iter().zip(&oracle) {
+                    assert_eq!(a.to_bits(), e.to_bits(), "lang={lang} query={query}");
+                }
+                per_query.push(((*query).to_owned(), actual));
+            }
+            collected.push(per_query);
+        }
+        collected
+    };
+
+    for checkpoint in [false, true] {
+        let mut db = Database::open(&path).unwrap();
+        for (case_idx, (lang, _, _, _)) in cases.iter().enumerate() {
+            let idx = format!("idx_{lang}");
+            for (query, expected) in &expected_by_case[case_idx] {
+                let res = db
+                    .query_sql(&format!(
+                        "SELECT id, score FROM text_search('{idx}', '{query}', top_k => 10)"
+                    ))
+                    .unwrap();
+                let actual: Vec<(i64, f64)> = res
+                    .rows
+                    .iter()
+                    .map(|row| {
+                        let (Value::Int(id), Value::Float(score)) = (&row["id"], &row["score"])
+                        else {
+                            panic!("unexpected row {row:?}");
+                        };
+                        (*id, *score)
+                    })
+                    .collect();
+                assert_eq!(
+                    &actual, expected,
+                    "checkpoint={checkpoint} lang={lang} query={query}"
+                );
+            }
+        }
+        if !checkpoint {
+            db.checkpoint().unwrap();
+        }
+    }
+
+    let db = Database::open(&path).unwrap();
+    let (archive, _) = db.export_logical_dump_archive().unwrap();
+    drop(db);
+    let (mut imported, _) = Database::import_logical_dump_archive_with_config(
+        &archive,
+        crate::DatabaseConfig::default(),
+    )
+    .unwrap();
+    for (case_idx, (lang, _, _, _)) in cases.iter().enumerate() {
+        let idx = format!("idx_{lang}");
+        let defs = imported
+            .query_sql(&format!(
+                "SELECT indexdef FROM pg_indexes WHERE indexname = '{idx}'"
+            ))
+            .unwrap();
+        assert_eq!(
+            defs.rows[0]["indexdef"],
+            Value::String(format!(
+                "CREATE SEARCH INDEX \"{idx}\" ON public.\"cjk_{lang}\" (\"body\") WITH (analyzer = '{lang}')"
+            ))
+        );
+        for (query, expected) in &expected_by_case[case_idx] {
+            let res = imported
+                .query_sql(&format!(
+                    "SELECT id, score FROM text_search('{idx}', '{query}', top_k => 10)"
+                ))
+                .unwrap();
+            let actual: Vec<(i64, f64)> = res
+                .rows
+                .iter()
+                .map(|row| {
+                    let (Value::Int(id), Value::Float(score)) = (&row["id"], &row["score"]) else {
+                        panic!("unexpected row {row:?}");
+                    };
+                    (*id, *score)
+                })
+                .collect();
+            assert_eq!(&actual, expected, "dump lang={lang} query={query}");
+        }
+    }
+    drop(imported);
+    std::fs::remove_dir_all(path).unwrap();
+}
+
+#[test]
+fn text_search_supports_join_group_by_having_distinct_aggregates_and_cte() {
+    let mut db = Database::new();
+    db.query_sql(SCHEMA).unwrap();
+    for (id, stream, text) in [
+        (1, "a", Some("deploy canary service")),
+        (2, "a", Some("deploy rollback plan")),
+        (3, "b", Some("deploy metrics dashboard")),
+        (4, "b", Some("unrelated log line")),
+    ] {
+        insert(&mut db, id, stream, text);
+    }
+    db.query_sql("CREATE SEARCH INDEX events_filtered ON events (text) INCLUDE (stream)")
+        .unwrap();
+    db.query_sql(
+        "CREATE TABLE streams (
+            name TEXT PRIMARY KEY,
+            owner TEXT NOT NULL,
+            active BOOLEAN NOT NULL
+        )",
+    )
+    .unwrap();
+    db.query_sql(
+        "INSERT INTO streams (name, owner, active) VALUES
+            ('a', 'alice', true),
+            ('b', 'bob', false)",
+    )
+    .unwrap();
+
+    // INNER JOIN + INCLUDE filter pushdown on search source + joined-table predicate
+    let joined = db
+        .query_sql(
+            "SELECT e.id, e.score, s.owner \
+             FROM text_search('events_filtered', 'deploy', top_k => 10) AS e \
+             JOIN streams AS s ON e.stream = s.name \
+             WHERE e.stream = 'a' AND s.active = true \
+             ORDER BY e.score DESC, e.id ASC",
+        )
+        .unwrap();
+    assert_eq!(joined.rows.len(), 2);
+    assert_eq!(joined.rows[0]["owner"], Value::String("alice".into()));
+    assert_eq!(joined.rows[1]["owner"], Value::String("alice".into()));
+    let joined_analyze = db
+        .query_sql(
+            "EXPLAIN ANALYZE SELECT e.id, e.score, s.owner \
+             FROM text_search('events_filtered', 'deploy', top_k => 10) AS e \
+             JOIN streams AS s ON e.stream = s.name \
+             WHERE e.stream = 'a' AND s.active = true \
+             ORDER BY e.score DESC, e.id ASC",
+        )
+        .unwrap();
+    assert!(
+        joined_analyze.rows.iter().any(|row| {
+            matches!(row.get("execution info"), Some(Value::String(info)) if info.contains("pushed_filters=1"))
+        }),
+        "expected pushed INCLUDE filter in joined text_search EXPLAIN ANALYZE: {:?}",
+        joined_analyze.rows
+    );
+
+    // Self-join with underlying source table
+    let self_join = db
+        .query_sql(
+            "SELECT e.id, o.seq \
+             FROM text_search('events_filtered', 'deploy', top_k => 10) AS e \
+             JOIN events AS o ON o.id = e.id \
+             ORDER BY e.id ASC",
+        )
+        .unwrap();
+    assert_eq!(self_join.rows.len(), 3);
+
+    // LEFT JOIN preserving unmatched search rows + cross-table OR predicate
+    db.query_sql(
+        "INSERT INTO events (id, stream, seq, text) VALUES (99, 'orphan', 1, 'deploy canary')",
+    )
+    .unwrap();
+    let left_join = db
+        .query_sql(
+            "SELECT e.id, s.owner \
+             FROM text_search('events_filtered', 'deploy', top_k => 10) AS e \
+             LEFT JOIN streams AS s ON e.stream = s.name \
+             WHERE e.stream = 'orphan' OR s.active = true \
+             ORDER BY e.id ASC",
+        )
+        .unwrap();
+    assert_eq!(left_join.rows.len(), 3);
+    assert_eq!(left_join.rows[2]["id"], Value::Int(99));
+    assert_eq!(left_join.rows[2]["owner"], Value::Null);
+
+    // Unaliased text_search with COUNT(*), GROUP BY, HAVING, MAX(score)
+    let count_all = db
+        .query_sql(
+            "SELECT COUNT(*) AS hits FROM text_search('events_filtered', 'deploy', top_k => 10)",
+        )
+        .unwrap();
+    assert_eq!(count_all.rows.len(), 1);
+    assert_eq!(count_all.rows[0]["hits"], Value::Int(4));
+
+    let grouped = db
+        .query_sql(
+            "SELECT stream, COUNT(*) AS hits, MAX(score) AS best_score \
+             FROM text_search('events_filtered', 'deploy', top_k => 10) \
+             GROUP BY stream \
+             HAVING COUNT(*) >= 2",
+        )
+        .unwrap();
+    assert_eq!(grouped.rows.len(), 1);
+    assert_eq!(grouped.rows[0]["stream"], Value::String("a".into()));
+    assert_eq!(grouped.rows[0]["hits"], Value::Int(2));
+
+    // JOIN + GROUP BY + LIMIT
+    let joined_grouped = db
+        .query_sql(
+            "SELECT s.owner, COUNT(*) AS hits \
+             FROM text_search('events_filtered', 'deploy', top_k => 10) AS e \
+             JOIN streams AS s ON e.stream = s.name \
+             GROUP BY s.owner \
+             LIMIT 1",
+        )
+        .unwrap();
+    assert_eq!(joined_grouped.rows.len(), 1);
+    assert_eq!(
+        joined_grouped.rows[0]["owner"],
+        Value::String("alice".into())
+    );
+    assert_eq!(joined_grouped.rows[0]["hits"], Value::Int(2));
+
+    // DISTINCT over text_search
+    let distinct = db
+        .query_sql(
+            "SELECT DISTINCT stream \
+             FROM text_search('events_filtered', 'deploy', top_k => 10) \
+             ORDER BY stream ASC",
+        )
+        .unwrap();
+    let streams: Vec<String> = distinct
+        .rows
+        .iter()
+        .map(|row| match &row["stream"] {
+            Value::String(value) => value.clone(),
+            other => panic!("expected string stream, got {other:?}"),
+        })
+        .collect();
+    assert_eq!(streams, vec!["a", "b", "orphan"]);
+
+    // CTE over composed text_search
+    let cte = db
+        .query_sql(
+            "WITH hits AS ( \
+                SELECT e.id, e.score, s.owner \
+                FROM text_search('events_filtered', 'deploy', top_k => 10) AS e \
+                JOIN streams AS s ON e.stream = s.name \
+             ) \
+             SELECT owner, COUNT(*) AS n FROM hits GROUP BY owner",
+        )
+        .unwrap();
+    assert_eq!(cte.rows.len(), 2);
+    assert_eq!(cte.rows[0]["owner"], Value::String("alice".into()));
+    assert_eq!(cte.rows[0]["n"], Value::Int(2));
+    assert_eq!(cte.rows[1]["owner"], Value::String("bob".into()));
+    assert_eq!(cte.rows[1]["n"], Value::Int(1));
+
+    // Transaction read-dependency tracking for joined text_search
+    let mut tx = db.begin_transaction().unwrap();
+    let tx_rows = tx
+        .query_sql(
+            "SELECT e.id, s.owner \
+             FROM text_search('events_filtered', 'deploy', top_k => 10) AS e \
+             JOIN streams AS s ON e.stream = s.name \
+             WHERE s.active = true \
+             ORDER BY e.id ASC",
+        )
+        .unwrap();
+    assert_eq!(tx_rows.rows.len(), 2);
+    tx.commit().unwrap();
+
+    // EXPLAIN and EXPLAIN ANALYZE on composed text_search
+    let explain = db
+        .query_sql(
+            "EXPLAIN SELECT s.owner, COUNT(*) AS hits \
+             FROM text_search('events_filtered', 'deploy', top_k => 10) AS e \
+             JOIN streams AS s ON e.stream = s.name \
+             WHERE e.stream = 'a' AND s.active = true \
+             GROUP BY s.owner",
+        )
+        .unwrap();
+    assert!(explain.rows.iter().any(|row| {
+        matches!(row.get("id"), Some(Value::String(id)) if id.contains("JoinExec"))
+    }));
+    assert!(explain.rows.iter().any(|row| {
+        matches!(row.get("id"), Some(Value::String(id)) if id.contains("AggregateExec"))
+    }));
+    assert!(explain.rows.iter().any(|row| {
+        matches!(row.get("access object"), Some(Value::String(obj)) if obj.contains("events_filtered"))
+    }));
+
+    let analyze = db
+        .query_sql(
+            "EXPLAIN ANALYZE SELECT DISTINCT e.stream \
+             FROM text_search('events_filtered', 'deploy', top_k => 10) AS e \
+             JOIN streams AS s ON e.stream = s.name",
+        )
+        .unwrap();
+    assert!(analyze.rows.iter().any(|row| {
+        matches!(row.get("id"), Some(Value::String(id)) if id.contains("DistinctExec"))
+    }));
+    assert!(analyze.rows.iter().any(|row| {
+        matches!(row.get("execution info"), Some(Value::String(info)) if info.contains("postings_visited="))
+    }));
+
+    // EXPLAIN still rejects unknown joined tables and unknown columns without scanning
+    let bad_table = db
+        .query_sql(
+            "EXPLAIN SELECT e.id FROM text_search('events_filtered', 'deploy', top_k => 5) AS e \
+             JOIN nonexistent AS n ON e.id = n.id",
+        )
+        .unwrap_err()
+        .to_string();
+    assert!(bad_table.contains("nonexistent"), "{bad_table}");
+}
+
+#[test]
+fn search_index_korean_jeju_bidirectional_ranking_and_reopen() {
+    let path = unique_test_dir("search-index-korean-jeju");
+    let analyzer = SearchIndexAnalyzer::Korean;
+    let docs = [(1i64, "제주"), (2, "제주도"), (3, "제주도를")];
+    let queries = ["제주", "제주도", "제주도를"];
+
+    type QueryScores = Vec<(String, Vec<(i64, f64)>)>;
+    let expected: QueryScores = {
+        let mut db = Database::open(&path).unwrap();
+        db.query_sql("CREATE TABLE kr_jeju (id BIGINT PRIMARY KEY, body TEXT)")
+            .unwrap();
+        db.query_sql(
+            "CREATE SEARCH INDEX idx_kr_jeju ON kr_jeju (body) WITH (analyzer = 'korean')",
+        )
+        .unwrap();
+        for (id, body) in docs {
+            db.query_sql(&format!(
+                "INSERT INTO kr_jeju (id, body) VALUES ({id}, '{body}')"
+            ))
+            .unwrap();
+        }
+        let mut collected = Vec::new();
+        for query in queries {
+            let res = db
+                .query_sql(&format!(
+                    "SELECT id, score FROM text_search('idx_kr_jeju', '{query}', top_k => 10)"
+                ))
+                .unwrap();
+            let actual: Vec<(i64, f64)> = res
+                .rows
+                .iter()
+                .map(|row| {
+                    let (Value::Int(id), Value::Float(score)) = (&row["id"], &row["score"]) else {
+                        panic!("unexpected row {row:?}");
+                    };
+                    (*id, *score)
+                })
+                .collect();
+
+            // Exact BM25 oracle for frozen tag 16 Korean analyzer.
+            let qterms = analyzer.query_terms(query);
+            let mut doc_terms = Vec::new();
+            let mut df = std::collections::BTreeMap::<String, usize>::new();
+            let mut total_len = 0_u64;
+            for (id, body) in docs {
+                let (terms, len) = analyzer.document_terms::<()>(body, |_| Ok(())).unwrap();
+                total_len += len;
+                for term in terms.keys() {
+                    *df.entry(term.clone()).or_default() += 1;
+                }
+                doc_terms.push((id, terms, len));
+            }
+            let n = docs.len() as f64;
+            let avgdl = total_len as f64 / n;
+            let mut oracle = Vec::new();
+            for (id, terms, len) in doc_terms {
+                let mut score = 0.0;
+                for q in &qterms {
+                    if let Some(&tf) = terms.get(q) {
+                        let d = df.get(q).copied().unwrap_or(0) as f64;
+                        let idf = ((n - d + 0.5) / (d + 0.5)).ln_1p();
+                        let tf = tf as f64;
+                        let norm = 1.2 * (1.0 - 0.75 + 0.75 * len as f64 / avgdl);
+                        score += idf * (tf * (1.2 + 1.0)) / (tf + norm);
+                    }
+                }
+                if score > 0.0 {
+                    oracle.push((id, score));
+                }
+            }
+            oracle.sort_by(|a, b| b.1.total_cmp(&a.1).then(a.0.cmp(&b.0)));
+            assert_eq!(ids(&actual), ids(&oracle), "query={query}");
+            for ((_, a), (_, e)) in actual.iter().zip(&oracle) {
+                assert_eq!(a.to_bits(), e.to_bits(), "query={query}");
+            }
+
+            // Lock frozen v14 asymmetry: bare "제주도" (doc 2) drops "주도", so it ties
+            // control "제주" (doc 1) on every query while "제주도를" (doc 3) leads on "제주도를".
+            let score_of = |target: i64| actual.iter().find(|(id, _)| *id == target).unwrap().1;
+            assert_eq!(
+                score_of(1).to_bits(),
+                score_of(2).to_bits(),
+                "frozen v14 strips '-도' from bare '제주도'; query={query}"
+            );
+            if query == "제주도를" {
+                assert_eq!(ids(&actual), vec![3, 1, 2], "query={query}");
+            } else {
+                assert_eq!(ids(&actual), vec![1, 2, 3], "query={query}");
+            }
+            collected.push((query.to_owned(), actual));
+        }
+        collected
+    };
+
+    for checkpoint in [false, true] {
+        let mut db = Database::open(&path).unwrap();
+        for (query, want) in &expected {
+            let res = db
+                .query_sql(&format!(
+                    "SELECT id, score FROM text_search('idx_kr_jeju', '{query}', top_k => 10)"
+                ))
+                .unwrap();
+            let actual: Vec<(i64, f64)> = res
+                .rows
+                .iter()
+                .map(|row| {
+                    let (Value::Int(id), Value::Float(score)) = (&row["id"], &row["score"]) else {
+                        panic!("unexpected row {row:?}");
+                    };
+                    (*id, *score)
+                })
+                .collect();
+            assert_eq!(
+                ids(&actual),
+                ids(want),
+                "checkpoint={checkpoint} query={query}"
+            );
+            for ((_, a), (_, e)) in actual.iter().zip(want) {
+                assert_eq!(
+                    a.to_bits(),
+                    e.to_bits(),
+                    "checkpoint={checkpoint} query={query}"
+                );
+            }
+        }
+        if !checkpoint {
+            db.checkpoint().unwrap();
+        }
+    }
+    std::fs::remove_dir_all(path).unwrap();
+}
+
+#[test]
+fn search_index_indic_analyzers_oracle_persistence_and_dump() {
+    let path = unique_test_dir("indic-analyzers");
+    let cases = [
+        (
+            "malayalam",
+            SearchIndexAnalyzer::Malayalam,
+            vec![
+                (1i64, "കേരളം മനോഹരമാണ്"),
+                (2, "അവന\u{0D4D}\u{200D} കൊച്ചി സന്ദർശിച്ചു"),
+                (3, "വീടുകളിൽ വിഷയങ്ങൾ"),
+            ],
+            vec![
+                ("കേരളത്തിൽ", vec![1]),
+                ("കേരളത്തിന്റെ", vec![1]),
+                ("അവൻ", vec![2]),
+                ("ക\u{0D46}\u{0D3E}ച്ചി", vec![2]),
+                ("വീട്", vec![3]),
+                ("വിഷയം", vec![3]),
+            ],
+        ),
+        (
+            "tamil",
+            SearchIndexAnalyzer::Tamil,
+            vec![
+                (1i64, "தமிழ்நாடு அழகானது"),
+                (2, "ஶ்ரீ புத்தகங்கள்"),
+                (3, "மலை மற்றும் தலை"),
+            ],
+            vec![
+                ("தமிழ்நாட்டில்", vec![1]),
+                ("ஸ்ரீ", vec![2]),
+                ("புத்தகம்", vec![2]),
+                ("மலை", vec![3]),
+                ("தலை", vec![3]),
+            ],
+        ),
+        (
+            "hindi",
+            SearchIndexAnalyzer::Hindi,
+            vec![
+                (1i64, "किताबें और फ़ाइलें"),
+                (2, "चाँद और डॉक्टरों"),
+                (3, "विद्यार्थी घर में"),
+            ],
+            vec![
+                ("किताब", vec![1]),
+                ("फाइल", vec![1]),
+                ("चांद", vec![2]),
+                ("डोक्टर", vec![2]),
+                ("विद्यार्थियों", vec![3]),
+                ("घर", vec![3]),
+            ],
+        ),
+    ];
+    type QueryScores = Vec<(String, Vec<(i64, f64)>)>;
+    let expected_by_case: Vec<QueryScores> = {
+        let mut db = Database::open(&path).unwrap();
+        let mut collected = Vec::new();
+        for (lang, analyzer, docs, queries) in &cases {
+            let tbl = format!("indic_{lang}");
+            let idx = format!("idx_{lang}");
+            db.query_sql(&format!(
+                "CREATE TABLE {tbl} (id BIGINT PRIMARY KEY, body TEXT)"
+            ))
+            .unwrap();
+            db.query_sql(&format!(
+                "CREATE SEARCH INDEX {idx} ON {tbl} (body) WITH (analyzer = '{lang}')"
+            ))
+            .unwrap();
+            for (id, body) in docs {
+                db.query_sql(&format!(
+                    "INSERT INTO {tbl} (id, body) VALUES ({id}, '{body}')"
+                ))
+                .unwrap();
+            }
+            let mut per_query = Vec::new();
+            for (query, want_ids) in queries {
+                let res = db
+                    .query_sql(&format!(
+                        "SELECT id, score FROM text_search('{idx}', '{query}', top_k => 10)"
+                    ))
+                    .unwrap();
+                let actual: Vec<(i64, f64)> = res
+                    .rows
+                    .iter()
+                    .map(|row| {
+                        let (Value::Int(id), Value::Float(score)) = (&row["id"], &row["score"])
+                        else {
+                            panic!("unexpected row {row:?}");
+                        };
+                        (*id, *score)
+                    })
+                    .collect();
+                assert_eq!(ids(&actual), *want_ids, "lang={lang} query={query}");
+                let mut oracle = Vec::new();
+                let qterms = analyzer.query_terms(query);
+                let mut doc_terms = Vec::new();
+                let mut df = std::collections::BTreeMap::<String, usize>::new();
+                let mut total_len = 0_u64;
+                for (id, body) in docs {
+                    let (terms, len) = analyzer.document_terms::<()>(body, |_| Ok(())).unwrap();
+                    total_len += len;
+                    for term in terms.keys() {
+                        *df.entry(term.clone()).or_default() += 1;
+                    }
+                    doc_terms.push((*id, terms, len));
+                }
+                let n = docs.len() as f64;
+                let avgdl = total_len as f64 / n;
+                for (id, terms, len) in doc_terms {
+                    let mut score = 0.0;
+                    for q in &qterms {
+                        if let Some(&tf) = terms.get(q) {
+                            let d = df.get(q).copied().unwrap_or(0) as f64;
+                            let idf = ((n - d + 0.5) / (d + 0.5)).ln_1p();
+                            let tf = tf as f64;
+                            let norm = 1.2 * (1.0 - 0.75 + 0.75 * len as f64 / avgdl);
+                            score += idf * (tf * (1.2 + 1.0)) / (tf + norm);
+                        }
+                    }
+                    if score > 0.0 {
+                        oracle.push((id, score));
+                    }
+                }
+                oracle.sort_by(|a, b| b.1.total_cmp(&a.1).then(a.0.cmp(&b.0)));
+                assert_eq!(ids(&actual), ids(&oracle), "lang={lang} query={query}");
+                for ((_, a), (_, e)) in actual.iter().zip(&oracle) {
+                    assert_eq!(a.to_bits(), e.to_bits(), "lang={lang} query={query}");
+                }
+                per_query.push(((*query).to_owned(), actual));
+            }
+            collected.push(per_query);
+        }
+        collected
+    };
+
+    for checkpoint in [false, true] {
+        let mut db = Database::open(&path).unwrap();
+        for (case_idx, (lang, _, _, _)) in cases.iter().enumerate() {
+            let idx = format!("idx_{lang}");
+            for (query, expected) in &expected_by_case[case_idx] {
+                let res = db
+                    .query_sql(&format!(
+                        "SELECT id, score FROM text_search('{idx}', '{query}', top_k => 10)"
+                    ))
+                    .unwrap();
+                let actual: Vec<(i64, f64)> = res
+                    .rows
+                    .iter()
+                    .map(|row| {
+                        let (Value::Int(id), Value::Float(score)) = (&row["id"], &row["score"])
+                        else {
+                            panic!("unexpected row {row:?}");
+                        };
+                        (*id, *score)
+                    })
+                    .collect();
+                assert_eq!(
+                    &actual, expected,
+                    "checkpoint={checkpoint} lang={lang} query={query}"
+                );
+            }
+        }
+        if !checkpoint {
+            db.checkpoint().unwrap();
+        }
+    }
+
+    let db = Database::open(&path).unwrap();
+    let (archive, _) = db.export_logical_dump_archive().unwrap();
+    drop(db);
+    let (mut imported, _) = Database::import_logical_dump_archive_with_config(
+        &archive,
+        crate::DatabaseConfig::default(),
+    )
+    .unwrap();
+    for (case_idx, (lang, _, _, _)) in cases.iter().enumerate() {
+        let idx = format!("idx_{lang}");
+        let defs = imported
+            .query_sql(&format!(
+                "SELECT indexdef FROM pg_indexes WHERE indexname = '{idx}'"
+            ))
+            .unwrap();
+        assert_eq!(
+            defs.rows[0]["indexdef"],
+            Value::String(format!(
+                "CREATE SEARCH INDEX \"{idx}\" ON public.\"indic_{lang}\" (\"body\") WITH (analyzer = '{lang}')"
+            ))
+        );
+        for (query, expected) in &expected_by_case[case_idx] {
+            let res = imported
+                .query_sql(&format!(
+                    "SELECT id, score FROM text_search('{idx}', '{query}', top_k => 10)"
+                ))
+                .unwrap();
+            let actual: Vec<(i64, f64)> = res
+                .rows
+                .iter()
+                .map(|row| {
+                    let (Value::Int(id), Value::Float(score)) = (&row["id"], &row["score"]) else {
+                        panic!("unexpected row {row:?}");
+                    };
+                    (*id, *score)
+                })
+                .collect();
+            assert_eq!(&actual, expected, "dump lang={lang} query={query}");
+        }
+    }
+    drop(imported);
+    std::fs::remove_dir_all(path).unwrap();
+}

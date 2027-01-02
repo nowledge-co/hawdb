@@ -28,17 +28,28 @@ use std::io::{self, BufRead, BufReader, Read};
 
 const INPUT_BYTES: usize = 8192;
 
-#[allow(clippy::too_many_arguments)]
-fn read_segment(
-    input: impl Read,
+struct SegmentReadContext<'a> {
     length: u64,
     checksum: u64,
-    segment: &SearchSegmentDescriptorEntry,
+    segment: &'a SearchSegmentDescriptorEntry,
     max_uncompressed: u64,
-    memory: &BuildMemory,
-    task: &RuntimeTaskContext,
+    memory: &'a BuildMemory,
+    task: &'a RuntimeTaskContext,
+}
+
+fn read_segment(
+    input: impl Read,
+    context: SegmentReadContext<'_>,
     consumer: &mut dyn FnMut(AdmittedDocument) -> Result<()>,
 ) -> Result<u64> {
+    let SegmentReadContext {
+        length,
+        checksum,
+        segment,
+        max_uncompressed,
+        memory,
+        task,
+    } = context;
     let _scratch = memory.spool.reserve(4 * INPUT_BYTES)?;
     let mut range = CheckedReader::new(Controlled {
         inner: input.take(length),

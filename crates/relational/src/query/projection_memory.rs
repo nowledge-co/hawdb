@@ -19,11 +19,10 @@ use super::*;
 use hawdb_sql::ExprKind;
 
 pub(super) fn copy_account(ledger: &QueryMemoryLedger) -> hawdb_executor::QueryMemoryAccount {
-    ledger.account(
+    ledger.account_static(
         QueryMemoryClass::PipelineBatch,
         "relational projection copies",
-        std::num::NonZeroUsize::new(ledger.snapshot().budget_bytes)
-            .expect("query budget is non-zero"),
+        ledger.query_budget_bytes(),
     )
 }
 
@@ -56,7 +55,7 @@ pub(super) fn admit_ordinary(
         match item {
             SelectProjection::Wildcard => {
                 for binding in &row.bindings {
-                    for (ordinal, column) in binding.schema.columns.iter().enumerate() {
+                    for (ordinal, column) in binding.schema().columns.iter().enumerate() {
                         let payload = binding.value(ordinal)?.estimated_payload_bytes();
                         binding_bytes =
                             binding_bytes.saturating_add(entry_bytes(column.name.len(), payload));
@@ -98,7 +97,7 @@ pub(super) fn admit_ordinary(
                 }
             };
             let name_bytes =
-                projection::RELATIONAL_SORT_COLUMN_PREFIX.len() + ordinal.to_string().len();
+                projection::RELATIONAL_SORT_COLUMN_PREFIX.len() + decimal_digits(ordinal);
             let sort_bytes = std::mem::size_of::<Vec<Value>>() + 2 * std::mem::size_of::<Value>();
             binding_bytes = binding_bytes
                 .saturating_add(entry_bytes(name_bytes, sort_bytes.saturating_add(payload)));
@@ -114,6 +113,15 @@ pub(super) fn admit_ordinary(
     // and ordering-key copies. This shared working charge is separate from the
     // final batch's retained charge, and is acquired before any payload copy.
     account.reserve(workspace.saturating_mul(4).saturating_add(binding_bytes))
+}
+
+fn decimal_digits(mut value: usize) -> usize {
+    let mut digits = 1;
+    while value >= 10 {
+        value /= 10;
+        digits += 1;
+    }
+    digits
 }
 
 fn entry_bytes(name_bytes: usize, payload: usize) -> usize {
@@ -180,7 +188,7 @@ pub(super) fn admit_projected_order_keys(
         let payload = hawdb_executor::binding::value_memory_bytes(value)
             .saturating_sub(std::mem::size_of::<Value>());
         growth = growth.saturating_add(entry_bytes(
-            projection::RELATIONAL_SORT_COLUMN_PREFIX.len() + ordinal.to_string().len(),
+            projection::RELATIONAL_SORT_COLUMN_PREFIX.len() + decimal_digits(ordinal),
             std::mem::size_of::<Vec<Value>>()
                 .saturating_add(2 * std::mem::size_of::<Value>())
                 .saturating_add(payload),
@@ -214,6 +222,7 @@ fn output_payload_bytes(
             target: hawdb_core::sql_timestamp::TimestampCast::Text,
         } => Ok(output_payload_bytes(expression, row, parameters)?.max(32)),
         ExprKind::TimestampCast { .. } => Ok(32),
+        ExprKind::JsonExtract { left, .. } => output_payload_bytes(left, row, parameters),
         ExprKind::Value(value) => {
             let value = match value {
                 SqlValue::Literal(value) => Some(value),
@@ -243,6 +252,22 @@ fn output_payload_bytes(
         {
             Ok(8)
         }
+        ExprKind::Function {
+            name, arguments, ..
+        } if matches!(
+            name.as_str(),
+            "json_extract_path" | "json_extract_path_text"
+        ) =>
+        {
+            match arguments.first() {
+                Some(SqlFunctionArgument::Expression(doc)) => {
+                    output_payload_bytes(doc, row, parameters)
+                }
+                _ => Ok(0),
+            }
+        }
+        ExprKind::Function { name, .. } if name == "json_typeof" => Ok(16),
+        ExprKind::Function { name, .. } if name == "json_array_length" => Ok(8),
         // Unsupported shapes still fail during scalar evaluation; metadata
         // traversal here must not allocate or evaluate volatile expressions.
         _ => Ok(0),
@@ -274,7 +299,7 @@ pub(super) fn admit(
         match projection {
             SelectProjection::Wildcard => {
                 for binding in &row.bindings {
-                    for (ordinal, column) in binding.schema.columns.iter().enumerate() {
+                    for (ordinal, column) in binding.schema().columns.iter().enumerate() {
                         bytes = bytes
                             .saturating_add(512)
                             .saturating_add(column.name.len())
@@ -345,7 +370,8 @@ fn expression_bytes(
             ExprKind::Arithmetic { .. }
             | ExprKind::Negate(_)
             | ExprKind::Cast { .. }
-            | ExprKind::TimestampCast { .. } => Ok(1024),
+            | ExprKind::TimestampCast { .. }
+            | ExprKind::JsonExtract { .. } => Ok(1024),
             _ => Ok(0),
         };
         match payload {

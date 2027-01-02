@@ -406,7 +406,7 @@ impl TextSeedExecutionOutput {
                         requested,
                         self.reservation.bytes(),
                         self.budget.max_memory_bytes.get(),
-                        "ExternalReadResultBudget.max_memory_bytes",
+                        hawdb_core::ResourceBudgetOption::ExternalReadResultBudgetMaxMemoryBytes,
                         "text seed result growth exceeds its memory budget".into(),
                     )
                 } else {

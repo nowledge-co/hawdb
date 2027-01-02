@@ -107,6 +107,33 @@ fn write_time(time: Time, out: &mut Vec<u8>) {
     out.extend_from_slice(&time_nanos(time).to_le_bytes());
 }
 
+/// Canonical `(ce_days)` key used by per-tag `Date` segment zone maps.
+pub fn date_ce_days(date: Date) -> i32 {
+    date_days(date)
+}
+
+/// Canonical nanoseconds-of-day key used by per-tag `LocalTime` segment zone maps.
+pub fn local_time_nanos(time: Time) -> u64 {
+    time_nanos(time)
+}
+
+/// Canonical `(ce_days, nanos_of_day)` key used by per-tag `LocalDateTime` zone maps.
+pub fn local_datetime_key(value: PlainDateTime) -> (i32, u64) {
+    (date_days(value.date()), time_nanos(value.time()))
+}
+
+/// Canonical UTC `(ce_days, nanos_of_day)` key used by `DateTime` encoding and
+/// per-tag UTC zone maps. Offset is intentionally excluded; zone-map pruners
+/// must treat equal-UTC boundary blocks as potential matches.
+pub fn datetime_utc_key(value: OffsetDateTime) -> (i32, u64) {
+    // OffsetDateTime guarantees the local date's range. Its UTC date may be
+    // just outside that range at an extreme fixed offset.
+    let nanos = value.unix_timestamp_nanos();
+    let day = (nanos.div_euclid(super::NANOS_PER_DAY) + 719_163) as i32;
+    let sub = nanos.rem_euclid(super::NANOS_PER_DAY) as u64;
+    (day, sub)
+}
+
 /// Appends the payload of a temporal value and returns its kind, or returns
 /// `None` (writing nothing) for any other value.
 pub fn encode_payload(value: &Value, out: &mut Vec<u8>) -> Option<TemporalValueKind> {
@@ -118,12 +145,9 @@ pub fn encode_payload(value: &Value, out: &mut Vec<u8>) -> Option<TemporalValueK
             write_time(value.time(), out);
         }
         Value::DateTime(value) => {
-            // OffsetDateTime guarantees the local date's range. Its UTC date
-            // may be just outside that range at an extreme fixed offset.
-            let nanos = value.unix_timestamp_nanos();
-            let day = (nanos.div_euclid(super::NANOS_PER_DAY) + 719_163) as i32;
+            let (day, sub) = datetime_utc_key(*value);
             out.extend_from_slice(&day.to_le_bytes());
-            out.extend_from_slice(&(nanos.rem_euclid(super::NANOS_PER_DAY) as u64).to_le_bytes());
+            out.extend_from_slice(&sub.to_le_bytes());
             out.extend_from_slice(&value.offset().whole_seconds().to_le_bytes());
         }
         Value::Duration(duration) => {
@@ -221,6 +245,61 @@ pub fn decode_payload(kind: TemporalValueKind, bytes: &[u8]) -> TemporalResult<V
             )
         }
     })
+}
+
+const UNIX_EPOCH_JULIAN_DAY: i32 = 2_440_588;
+
+/// Days since 1970-01-01 for compact varint encoding.
+pub fn unix_days(date: Date) -> i32 {
+    date.to_julian_day() - UNIX_EPOCH_JULIAN_DAY
+}
+
+/// Validates and reconstructs a `Date` from days since 1970-01-01.
+pub fn date_from_unix_days(days: i32) -> TemporalResult<Date> {
+    days.checked_add(UNIX_EPOCH_JULIAN_DAY)
+        .and_then(|julian| Date::from_julian_day(julian).ok())
+        .ok_or_else(|| corrupt(TemporalValueKind::Date, "day number is out of range"))
+}
+
+/// Splits a zoned `OffsetDateTime` into `(epoch_micros, sub_micro_nanos, offset_seconds)`
+/// where `sub_micro_nanos` is always in `0..1000`.
+pub fn datetime_parts(value: OffsetDateTime) -> (i64, u32, i32) {
+    let nanos = value.unix_timestamp_nanos();
+    let epoch_micros = nanos.div_euclid(1_000) as i64;
+    let sub_micro_nanos = nanos.rem_euclid(1_000) as u32;
+    (
+        epoch_micros,
+        sub_micro_nanos,
+        value.offset().whole_seconds(),
+    )
+}
+
+/// Validates and reconstructs a zoned `OffsetDateTime` from `(epoch_micros, sub_micro_nanos, offset_seconds)`.
+pub fn datetime_from_parts(
+    epoch_micros: i64,
+    sub_micro_nanos: u32,
+    offset_seconds: i32,
+) -> TemporalResult<OffsetDateTime> {
+    if sub_micro_nanos >= 1_000 {
+        return Err(corrupt(
+            TemporalValueKind::DateTime,
+            "sub-microsecond nanoseconds are out of range",
+        ));
+    }
+    let offset = offset_from_seconds(offset_seconds)
+        .ok_or_else(|| corrupt(TemporalValueKind::DateTime, "offset is out of range"))?;
+    let utc_nanos = i128::from(epoch_micros) * 1_000 + i128::from(sub_micro_nanos);
+    let local_nanos = utc_nanos + i128::from(offset.whole_seconds()) * super::NANOS_PER_SECOND;
+    let local = OffsetDateTime::from_unix_timestamp_nanos(local_nanos)
+        .ok()
+        .map(local_datetime)
+        .ok_or_else(|| {
+            corrupt(
+                TemporalValueKind::DateTime,
+                "local datetime is out of range",
+            )
+        })?;
+    Ok(local.assume_offset(offset))
 }
 
 #[cfg(test)]

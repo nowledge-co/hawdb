@@ -1,31 +1,6 @@
 name: Swift Apple
 
 on:
-  pull_request:
-    paths:
-      - "src/**"
-      - "crates/**"
-      - "Cargo.toml"
-      - "Cargo.lock"
-      - "rust-toolchain.toml"
-      - ".cargo/**"
-      - "bindings/ffi/**"
-      - "bindings/swift/**"
-      - "Package.swift"
-      - ".github/workflows/swift-apple.yml"
-  push:
-    branches: [main]
-    paths:
-      - "src/**"
-      - "crates/**"
-      - "Cargo.toml"
-      - "Cargo.lock"
-      - "rust-toolchain.toml"
-      - ".cargo/**"
-      - "bindings/ffi/**"
-      - "bindings/swift/**"
-      - "Package.swift"
-      - ".github/workflows/swift-apple.yml"
   workflow_dispatch:
 
 permissions:
@@ -37,6 +12,8 @@ concurrency:
 
 jobs:
   ios:
+    permissions:
+      contents: read
     name: iOS XCFramework and simulator
     runs-on: macos-26
     timeout-minutes: 150
@@ -50,10 +27,14 @@ jobs:
       - uses: actions/setup-python@v7
         with:
           python-version: "3.12"
+      - uses: ./.github/actions/native-bazel
+      - uses: ./.github/actions/native-cargo-cache
+        with:
+          scope: ios-clippy
       - name: Test Apple packaging contracts
         run: python3 bindings/swift/test_build_apple.py
       - name: Build the iOS XCFramework and Swift package
-        run: python3 bindings/swift/build-apple.py
+        run: python3 bindings/swift/build-apple.py --backend bazel
       - name: Strict iOS C ABI Clippy
         run: |
           export IPHONEOS_DEPLOYMENT_TARGET=15.0
@@ -97,5 +78,7 @@ jobs:
           name: hawdb-ios-evidence-${{ github.sha }}
           path: |
             target/swift-apple/package/build/*.log
+            target/swift-apple/package/build/*.bep.json
+            target/swift-apple/package/build/*.rustc.json
             ${{ runner.temp }}/hawdb-ios-tests.xcresult
           if-no-files-found: warn

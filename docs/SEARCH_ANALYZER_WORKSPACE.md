@@ -61,7 +61,7 @@ call is not internally interruptible.
 ## Qualified dependency envelope
 
 The workspace bounds are qualified on Rust 1.99.1 with Jieba 0.11.0,
-regex 1.13.1, regex-automata 0.4.19 and regex-syntax 0.8.12.
+regex 1.13.2, regex-automata 0.4.19 and regex-syntax 0.8.12.
 Exact dependency requirements prevent
 a downstream compatible-version update from silently changing the opaque layout
 or algorithm. Requalify the model when updating these requirements. Bounds use

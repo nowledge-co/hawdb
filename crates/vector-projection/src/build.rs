@@ -18,6 +18,7 @@ use crate::model::{
     InMemoryProjection, ProjectionBuildConfig, ProjectionBuildReport, ProjectionManifest,
     QuantizedSegment, SegmentDescriptor, ValidatedBuildConfig,
 };
+use crate::rabitq::RaBitQScratch;
 
 const DIGEST_OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
 const DIGEST_PRIME: u64 = 0x0000_0100_0000_01b3;
@@ -105,6 +106,7 @@ pub(crate) struct BuildState {
     pub pending: QuantizedSegment,
     pub transformed: Vec<f32>,
     pub packed: Vec<u8>,
+    pub rabitq_scratch: RaBitQScratch,
     pub last_id: Option<u64>,
     pub document_count: usize,
     pub raw_vector_bytes: u64,
@@ -117,6 +119,7 @@ impl BuildState {
             pending: QuantizedSegment::with_capacity(&config, 0),
             transformed: vec![0.0; config.dimension],
             packed: Vec::with_capacity(config.bytes_per_vector),
+            rabitq_scratch: RaBitQScratch::with_capacity(config.dimension, config.bit_width),
             last_id: None,
             document_count: 0,
             raw_vector_bytes: 0,
@@ -148,6 +151,7 @@ impl BuildState {
             self.config.bit_width,
             &mut self.transformed,
             &mut self.packed,
+            &mut self.rabitq_scratch,
         )?;
         self.pending.ids.push(id);
         self.pending
@@ -166,6 +170,63 @@ impl BuildState {
         for value in vector {
             digest_bytes(&mut self.source_digest, &value.to_bits().to_le_bytes());
         }
+        Ok(())
+    }
+
+    pub fn push_raw_quantized(
+        &mut self,
+        id: u64,
+        scale: f32,
+        offset: f32,
+        original_norm: f64,
+        codes: &[u8],
+    ) -> Result<()> {
+        if codes.len() != self.config.bytes_per_vector {
+            return Err(ProjectionError::InvalidVector(format!(
+                "expected {} quantized code bytes, got {} for id {id}",
+                self.config.bytes_per_vector,
+                codes.len()
+            )));
+        }
+        if !scale.is_finite()
+            || scale < 0.0
+            || !offset.is_finite()
+            || !original_norm.is_finite()
+            || original_norm < 0.0
+        {
+            return Err(ProjectionError::InvalidVector(format!(
+                "invalid quantized calibration factors for id {id}"
+            )));
+        }
+        if let Some(previous) = self.last_id {
+            if id == previous {
+                return Err(ProjectionError::DuplicateId(id));
+            }
+            if id < previous {
+                return Err(ProjectionError::NonMonotonicId { previous, next: id });
+            }
+        }
+        self.last_id = Some(id);
+        self.pending.ids.push(id);
+        self.pending.reconstruction_scales.push(scale);
+        self.pending.reconstruction_offsets.push(offset);
+        self.pending.original_norms.push(original_norm);
+        self.pending.codes.extend_from_slice(codes);
+        self.document_count = self.document_count.saturating_add(1);
+        self.raw_vector_bytes = self.raw_vector_bytes.saturating_add(
+            (self
+                .config
+                .dimension
+                .saturating_mul(std::mem::size_of::<f32>())) as u64,
+        );
+        digest_bytes(&mut self.source_digest, &id.to_le_bytes());
+        digest_bytes(&mut self.source_digest, &scale.to_bits().to_le_bytes());
+        digest_bytes(&mut self.source_digest, &offset.to_bits().to_le_bytes());
+        digest_bytes(
+            &mut self.source_digest,
+            &original_norm.to_bits().to_le_bytes(),
+        );
+        digest_bytes(&mut self.source_digest, codes);
         Ok(())
     }
 

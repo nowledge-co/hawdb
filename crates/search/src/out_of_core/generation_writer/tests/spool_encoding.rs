@@ -28,7 +28,9 @@ fn public_generation_spools_without_record_materialization_and_reopens() {
             document
         })
         .collect::<Vec<_>>();
-    let mut writer = SearchOutOfCoreGenerationWriter::create(&root, Default::default()).unwrap();
+    let mut writer = SearchOutOfCoreGenerationWriter::create(&root, Default::default())
+        .unwrap()
+        .with_storage_format(crate::out_of_core::SearchOutOfCoreStorageFormat::Compatible);
     let mut expected = SPOOL_HEADER.to_vec();
     let mut digest = DocumentsDigest::default();
     let mut largest_record = 0;
@@ -84,6 +86,9 @@ fn spool_write_and_deferred_flush_failures_preserve_the_active_generation() {
     let mut initial = SearchOutOfCoreGenerationWriter::create(&root, Default::default()).unwrap();
     initial.push(original.clone()).unwrap();
     let generation = initial.finish().unwrap().generation;
+    // Establish the serving reader's coordination state before comparing the
+    // full root byte-for-byte across writer failures.
+    drop(crate::SearchOutOfCoreReader::open(&root).unwrap());
     let before = published_files(&root);
     for deferred in [false, true] {
         let mut writer =

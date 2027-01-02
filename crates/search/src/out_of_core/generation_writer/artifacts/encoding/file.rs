@@ -37,6 +37,7 @@ pub(in super::super) fn append_block_segment<T: RecordSource>(
     encoding: &SegmentEncoding<'_, T>,
     max_uncompressed_bytes: u64,
     max_compressed_bytes: u64,
+    omit_embeddings: bool,
     memory: &BuildMemory,
     task: &RuntimeTaskContext,
 ) -> Result<(u64, u64)> {
@@ -67,7 +68,8 @@ pub(in super::super) fn append_block_segment<T: RecordSource>(
     for (position, document) in documents.iter().enumerate() {
         checkpoint(task)?;
         let content = records::content_len(document, Some(task))?;
-        let bytes = records::record_len(document.header(), content)?;
+        let bytes =
+            records::record_len_with_embeddings(document.header(), content, !omit_embeddings)?;
         total_bytes = total_bytes
             .checked_add(bytes)
             .filter(|total| *total <= max_uncompressed_bytes)
@@ -110,8 +112,9 @@ pub(in super::super) fn append_block_segment<T: RecordSource>(
     reserve_capacity(&mut index, HEADER_BYTES + index_len, &mut index_memory)?;
     index.resize(HEADER_BYTES, 0);
 
-    crate::build_memory::compression::require_qualified_zstd("workspace admission")?;
-    let workspace = memory.retained.reserve(COMPRESSION_WORKSPACE_BYTES)?;
+    let workspace = memory
+        .retained
+        .reserve(crate::build_memory::compression::workspace_bytes()?)?;
     let _scratch = memory.spool.reserve(
         2 * HEX_BUFFER_BYTES + hawdb_storage::compression::FrameEncoder::staging_bytes(),
     )?;
@@ -155,7 +158,12 @@ pub(in super::super) fn append_block_segment<T: RecordSource>(
             let mut writer = CheckedWriter::new(&mut digested, Some(task));
             for document in &documents[*first..*end] {
                 let content = records::content_len(document, Some(task))?;
-                records::write_record(&mut writer, document, content)?;
+                records::write_record_with_embeddings(
+                    &mut writer,
+                    document,
+                    content,
+                    !omit_embeddings,
+                )?;
             }
         }
         if counted.bytes != *bytes {
@@ -180,7 +188,7 @@ pub(in super::super) fn append_block_segment<T: RecordSource>(
             },
         )?;
     }
-    drop(encoder);
+    encoder.close()?;
     drop(workspace);
     checkpoint(task)?;
     if index.len() != HEADER_BYTES + index_len {

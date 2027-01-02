@@ -29,7 +29,36 @@ pub(crate) fn encode_verified_view(
     epoch: u64,
     mut encoded: Vec<u8>,
     limits: GraphDescriptorPageLimits,
-) -> Result<Vec<u8>, GraphDescriptorPageError> {
+    cache: &crate::cache::SegmentCache,
+) -> Result<(Vec<u8>, Option<hawdb_qos::unstable::ElasticMemoryLease>), GraphDescriptorPageError> {
+    // Invalid headers still go through decode_bound's original integrity/error
+    // ordering. The decoder rejects excessive counts before allocating entries.
+    let count = encoded.get(36..40).map(read_u32).unwrap_or(0) as usize;
+    let count = count.min(limits.max_entries.get());
+    let overflow = || GraphDescriptorPageError::Admission("verified view memory overflow".into());
+    let offsets_bytes = count.checked_mul(OFFSET_BYTES).ok_or_else(overflow)?;
+    let extra = offsets_bytes
+        .checked_add(MAXIMA_BYTES)
+        .ok_or_else(overflow)?;
+    let output_bytes = encoded.len().checked_add(extra).ok_or_else(overflow)?;
+    // The decoded entry vector has exact declared capacity; overdeclared fields
+    // are rejected before pushing. Nested key/value bytes are disjoint ranges
+    // of the encoded image. Offset construction has a separate exact capacity.
+    let decoded_bytes = count
+        .checked_mul(
+            std::mem::size_of::<GraphDescriptorInteriorEntry>()
+                .max(std::mem::size_of::<GraphDescriptorLeafEntry>()),
+        )
+        .and_then(|bytes| bytes.checked_add(encoded.len()))
+        .and_then(|bytes| bytes.checked_add(offsets_bytes))
+        .ok_or_else(overflow)?;
+    let reserve = |bytes| {
+        cache
+            .reserve_read_buffer(bytes)
+            .map_err(|error| GraphDescriptorPageError::Admission(error.to_string()))
+    };
+    let _decoded_memory = reserve(decoded_bytes)?;
+    let output_memory = reserve(output_bytes)?;
     let page =
         ImmutableGraphDescriptorPage::decode_bound(reference, kind, epoch, &encoded, limits)?;
     let (tag, max_key, max_value, max_child_bytes) = match &page.body {
@@ -69,6 +98,9 @@ pub(crate) fn encode_verified_view(
         ),
     };
     let mut offsets = Vec::new();
+    offsets.try_reserve_exact(offsets_bytes).map_err(|_| {
+        GraphDescriptorPageError::Admission("verified view offset allocation failed".into())
+    })?;
     let mut offset = PAGE_HEADER_BYTES;
     for field in Fields::new(&encoded[PAGE_HEADER_BYTES..]) {
         let (field_tag, payload) = field?;
@@ -79,11 +111,14 @@ pub(crate) fn encode_verified_view(
     }
     // Keep opaque extension fields in the authenticated image, but index only
     // the declared entries, just like the full page codec.
+    encoded.try_reserve_exact(extra).map_err(|_| {
+        GraphDescriptorPageError::Admission("verified view allocation failed".into())
+    })?;
     encoded.extend_from_slice(&offsets);
     encoded.extend_from_slice(&(max_key as u64).to_le_bytes());
     encoded.extend_from_slice(&(max_value as u64).to_le_bytes());
     encoded.extend_from_slice(&max_child_bytes.to_le_bytes());
-    Ok(encoded)
+    Ok((encoded, output_memory))
 }
 
 #[derive(Clone)]
@@ -99,14 +134,15 @@ impl GraphDescriptorPageView {
     /// checksum, identity, framing, ordering and bounds validation. Warm reads
     /// recheck the selecting reference and current codec limits without hashing
     /// or allocating all the other entries again.
-    pub(crate) fn from_verified_cache(
+    /// Same as a full verified-cache check when the caller already validated
+    /// `reference` against `limits` immediately before lookup.
+    pub(crate) fn from_verified_cache_validated(
         bytes: SegmentBytes,
-        reference: &GraphDescriptorPageRef,
+        reference: &GraphDescriptorPageRefView<'_>,
         kind: GraphDescriptorKind,
         epoch: u64,
         limits: GraphDescriptorPageLimits,
     ) -> Result<Self, GraphDescriptorPageError> {
-        reference.validate(limits)?;
         let physical_len = usize::try_from(reference.length.get()).map_err(|_| {
             GraphDescriptorPageError::Admission(
                 "descriptor page length exceeds address space".into(),
@@ -157,9 +193,12 @@ impl GraphDescriptorPageView {
             leaf,
         };
         let (lower, upper) = if leaf {
-            (page.leaf_entry(0)?.0, page.leaf_entry(count - 1)?.0)
+            (page.leaf_key(0)?, page.leaf_key(count - 1)?)
         } else {
-            (page.child_bounds(0)?.0, page.child_bounds(count - 1)?.1)
+            (
+                page.child_lower_bound(0)?,
+                page.child_upper_bound(count - 1)?,
+            )
         };
         if lower != reference.lower_bound || upper != reference.upper_bound {
             return Err(corrupt(
@@ -193,18 +232,25 @@ impl GraphDescriptorPageView {
         let mut low = 0;
         let mut high = self.count;
         let mut comparisons = 0;
-        while low < high {
-            comparisons += 1;
-            let middle = low + (high - low) / 2;
-            let key = if self.leaf {
-                self.leaf_entry(middle)?.0
-            } else {
-                self.child_bounds(middle)?.1
-            };
-            if key < target {
-                low = middle + 1;
-            } else {
-                high = middle;
+        if self.leaf {
+            while low < high {
+                comparisons += 1;
+                let middle = low + (high - low) / 2;
+                if self.leaf_key(middle)? < target {
+                    low = middle + 1;
+                } else {
+                    high = middle;
+                }
+            }
+        } else {
+            while low < high {
+                comparisons += 1;
+                let middle = low + (high - low) / 2;
+                if self.child_upper_bound(middle)? < target {
+                    low = middle + 1;
+                } else {
+                    high = middle;
+                }
             }
         }
         Ok((low, comparisons))
@@ -218,21 +264,34 @@ impl GraphDescriptorPageView {
         let mut low = 0;
         let mut high = self.count;
         let mut comparisons = 0;
-        while low < high {
-            comparisons += 1;
-            let middle = low + (high - low) / 2;
-            let key = if self.leaf {
-                self.leaf_entry(middle)?.0
-            } else {
-                self.child_bounds(middle)?.0
-            };
-            if key <= target {
-                low = middle + 1;
-            } else {
-                high = middle;
+        if self.leaf {
+            while low < high {
+                comparisons += 1;
+                let middle = low + (high - low) / 2;
+                if self.leaf_key(middle)? <= target {
+                    low = middle + 1;
+                } else {
+                    high = middle;
+                }
+            }
+        } else {
+            while low < high {
+                comparisons += 1;
+                let middle = low + (high - low) / 2;
+                if self.child_lower_bound(middle)? <= target {
+                    low = middle + 1;
+                } else {
+                    high = middle;
+                }
             }
         }
         Ok((low, comparisons))
+    }
+
+    pub(crate) fn leaf_key(&self, index: usize) -> Result<&[u8], GraphDescriptorPageError> {
+        let entry = self.entry(index)?;
+        let (key, _) = decode_bytes(entry, 0, usize::MAX, "verified leaf key")?;
+        Ok(key)
     }
 
     pub(crate) fn leaf_entry(
@@ -245,22 +304,31 @@ impl GraphDescriptorPageView {
         Ok((key, value))
     }
 
-    pub(crate) fn child_bounds(
-        &self,
-        index: usize,
-    ) -> Result<(&[u8], &[u8]), GraphDescriptorPageError> {
+    fn child_lower_bound(&self, index: usize) -> Result<&[u8], GraphDescriptorPageError> {
         let entry = self.entry(index)?;
-        let (lower, offset) = decode_bytes(entry, 76, usize::MAX, "verified child lower bound")?;
-        let (upper, _) = decode_bytes(entry, offset, usize::MAX, "verified child upper bound")?;
-        Ok((lower, upper))
+        let (lower, _) = decode_bytes(entry, 76, usize::MAX, "verified child lower bound")?;
+        Ok(lower)
     }
 
-    pub(crate) fn child(
+    fn child_upper_bound(&self, index: usize) -> Result<&[u8], GraphDescriptorPageError> {
+        let entry = self.entry(index)?;
+        let len_bytes = entry
+            .get(76..80)
+            .ok_or_else(|| corrupt("truncated verified child lower bound length"))?;
+        let lower_len = read_u32(len_bytes) as usize;
+        let offset = 80usize
+            .checked_add(lower_len)
+            .ok_or_else(|| corrupt("verified child lower bound length overflow"))?;
+        let (upper, _) = decode_bytes(entry, offset, usize::MAX, "verified child upper bound")?;
+        Ok(upper)
+    }
+
+    pub(crate) fn child_view(
         &self,
         index: usize,
         limits: GraphDescriptorPageLimits,
-    ) -> Result<GraphDescriptorPageRef, GraphDescriptorPageError> {
-        decode_page_ref(self.entry(index)?, limits)
+    ) -> Result<GraphDescriptorPageRefView<'_>, GraphDescriptorPageError> {
+        decode_page_ref_view(self.entry(index)?, limits)
     }
 
     fn entry(&self, index: usize) -> Result<&[u8], GraphDescriptorPageError> {

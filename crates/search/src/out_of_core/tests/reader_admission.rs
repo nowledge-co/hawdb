@@ -37,6 +37,8 @@ fn segment_constructor_admits_descriptor_before_decoding_rejected_field_maps() {
             last_document_id: "z".into(),
             document_count: 1,
             payload_range: None,
+            has_typed_synopsis: false,
+            typed_synopsis: BTreeMap::new(),
             metadata: (0..8192)
                 .map(|field| {
                     (
@@ -121,6 +123,8 @@ fn assert_segment_refused_before_expansion(
                 lexical_term_policy: reader.lexical_term_policy,
                 active_manifest: &reader.manifest,
                 admission: Some(&admission),
+                fd_pool: None,
+                verify_vector_only: false,
                 max_artifact_read_bytes: 32 << 20,
             },
             selected,
@@ -288,6 +292,8 @@ fn assert_admitted_segment_lifetime(with_vectors: bool) {
                 lexical_term_policy: ordinary.lexical_term_policy,
                 active_manifest: &ordinary.manifest,
                 admission: Some(&admission),
+                fd_pool: None,
+                verify_vector_only: false,
                 max_artifact_read_bytes: 32 << 20,
             },
             &ordinary.manifest.segments[0],
@@ -322,6 +328,7 @@ fn assert_admitted_segment_lifetime(with_vectors: bool) {
     #[cfg(feature = "vector-search")]
     if let Some(projection) = reader.rabitq_projection.as_ref() {
         let task = next.bind_task_context(Default::default());
+        let mut scratch = hawdb_vector_projection::diskann::DiskAnnSearchScratch::default();
         let result = projection
             .search(
                 &[1.0; 8],
@@ -329,6 +336,7 @@ fn assert_admitted_segment_lifetime(with_vectors: bool) {
                 hawdb_vector_projection::ProjectionSearchOptions::new().with_task_context(&task),
                 1024,
                 None,
+                &mut scratch,
             )
             .unwrap();
         assert_eq!(result.hits.len(), 1);

@@ -109,6 +109,89 @@ impl GraphStore {
         }
         Ok(())
     }
+
+    /// Collects exact dependencies for a relationship-ID-rooted single-hop
+    /// `MATCH (s)-[r]->(t) WHERE id(r) = $id` prepared read without decoding
+    /// relationship property payloads.
+    #[doc(hidden)]
+    pub fn collect_prepared_relationship_dependencies(
+        &self,
+        captured: &mut GraphReadDependencies,
+        rel_id: RelId,
+        record_relationship: bool,
+        record_source: bool,
+        record_target: bool,
+        remaining_work: &mut usize,
+    ) -> Result<()> {
+        let result = self.collect_relationship_dependencies_inner(
+            captured,
+            rel_id,
+            record_relationship,
+            record_source,
+            record_target,
+            remaining_work,
+        );
+        captured.refused |= result.is_err();
+        self.poison_on_storage_error(&result);
+        result
+    }
+
+    fn collect_relationship_dependencies_inner(
+        &self,
+        captured: &mut GraphReadDependencies,
+        rel_id: RelId,
+        record_relationship: bool,
+        record_source: bool,
+        record_target: bool,
+        remaining_work: &mut usize,
+    ) -> Result<()> {
+        self.ensure_usable()?;
+        if !Arc::ptr_eq(&self.read_dependency_readers, &captured.readers)
+            || self.commit_epoch != captured.source_epoch
+        {
+            return Err(HawDBError::Execution(
+                "relationship dependency lookup requires the captured source snapshot".into(),
+            ));
+        }
+        charge(remaining_work)?;
+        if record_relationship {
+            record(captured, VersionKey::GraphRelationship(rel_id))?;
+        }
+        if !record_source && !record_target {
+            return Ok(());
+        }
+        if self.relationship_tombstones.contains(&rel_id) {
+            return Ok(());
+        }
+        let endpoints = if let Some(rel) = self.relationships.get(&rel_id) {
+            Some((rel.source, rel.target))
+        } else if let Some(reader) = self.canonical_base.as_ref() {
+            let empty = BTreeSet::new();
+            let mut found = None;
+            let scan = reader
+                .visit_relationship_payload(rel_id, Some(&empty), |_layout, payload| {
+                    let rel =
+                        reader.decode_scanned_projected_relationship(rel_id, payload, &empty)?;
+                    found = Some((rel.source, rel.target));
+                    Ok(())
+                })
+                .map_err(|error| HawDBError::StorageIntegrity(error.to_string()));
+            self.poison_on_storage_error(&scan);
+            scan?;
+            found
+        } else {
+            None
+        };
+        if let Some((source, target)) = endpoints {
+            if record_source {
+                record(captured, VersionKey::GraphNode(source))?;
+            }
+            if record_target {
+                record(captured, VersionKey::GraphNode(target))?;
+            }
+        }
+        Ok(())
+    }
 }
 
 fn charge(remaining: &mut usize) -> Result<()> {

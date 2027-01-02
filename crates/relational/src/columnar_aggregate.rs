@@ -17,20 +17,22 @@
 use crate::query_value::expression_name;
 use hawdb_core::{HawDBError, LogicalType, Result, Value};
 use hawdb_executor::{
-    BindingSchema, ColumnVector, ColumnarBatch, QueryMemoryClass, QueryMemoryLease,
-    QueryMemoryLedger, SlotDescriptor, SlotId, SlotType, ValidityBuilder,
+    BindingSchema, QueryMemoryClass, QueryMemoryLease, QueryMemoryLedger, SlotDescriptor, SlotId,
+    SlotType, ValidityBuilder, ValidityView,
 };
+#[cfg(test)]
+use hawdb_executor::{ColumnVector, ColumnarBatch};
 use hawdb_sql::{
     Expr, ExprKind, SelectProjection, SelectStatement, SqlColumnRef, SqlExpression,
     SqlFunctionArgument, SqlValue,
 };
 use hawdb_storage::relational::{RelationalScalarType, RelationalTableSchema, RelationalValue};
 use std::num::NonZeroUsize;
+#[cfg(test)]
 use std::sync::Arc;
 
 pub struct ColumnarAggregateExecutor {
     projections: Vec<ColumnarAggregateProjection>,
-    schema: Arc<BindingSchema>,
     buffers: Vec<ColumnBuffer>,
     batch_rows: usize,
     row_count: usize,
@@ -97,7 +99,7 @@ impl ColumnarAggregateExecutor {
         else {
             return Ok(None);
         };
-        let schema = Arc::new(BindingSchema::try_new(
+        let schema = BindingSchema::try_new(
             projections
                 .iter()
                 .enumerate()
@@ -113,7 +115,7 @@ impl ColumnarAggregateExecutor {
                     }),
                 })
                 .collect(),
-        )?);
+        )?;
         let batch_rows = admitted_batch_rows(
             requested_batch_rows.max(1),
             &projections,
@@ -136,7 +138,6 @@ impl ColumnarAggregateExecutor {
         let buffers = create_buffers(&projections, batch_rows);
         Ok(Some(Self {
             projections,
-            schema,
             buffers,
             batch_rows,
             row_count: 0,
@@ -272,54 +273,52 @@ impl ColumnarAggregateExecutor {
         if self.row_count == 0 {
             return Ok(());
         }
-        let buffers = std::mem::take(&mut self.buffers);
-        let columns = buffers
-            .into_iter()
-            .map(|buffer| match buffer {
-                ColumnBuffer::Bool { values, validity } => {
-                    ColumnVector::boolean_bytes(values, validity.finish())
-                }
-                ColumnBuffer::Int64 { values, validity } => {
-                    ColumnVector::int64(values, validity.finish())
-                }
-            })
-            .map(|column| column.map(Arc::new))
-            .collect::<Result<Vec<_>>>()?;
-        let batch = ColumnarBatch::try_new(Arc::clone(&self.schema), columns)?;
-        for (index, projection) in self.projections.iter_mut().enumerate() {
-            let slot = SlotId(index as u32);
-            match (&projection.kind, &mut projection.accumulator) {
-                (ColumnarAggregateKind::CountAll, ColumnarAggregateAccumulator::Count(count)) => {
-                    *count = count.saturating_add(batch.count_selected());
+        // Accumulate directly from the pre-reserved column buffers and clear
+        // them in place to avoid per-batch `Vec`/`Arc`/`ColumnarBatch` churn (#2163).
+        for (projection, buffer) in self.projections.iter_mut().zip(&mut self.buffers) {
+            match (&projection.kind, &mut projection.accumulator, buffer) {
+                (
+                    ColumnarAggregateKind::CountAll,
+                    ColumnarAggregateAccumulator::Count(count),
+                    ColumnBuffer::Bool { values, validity },
+                ) => {
+                    *count = count.saturating_add(self.row_count);
+                    values.clear();
+                    validity.clear();
                 }
                 (
                     ColumnarAggregateKind::CountColumn(_),
                     ColumnarAggregateAccumulator::Count(count),
+                    ColumnBuffer::Bool { values, validity },
                 ) => {
-                    *count = count.saturating_add(batch.count_valid(slot)?);
+                    *count = count.saturating_add(validity.view().valid_count());
+                    values.clear();
+                    validity.clear();
                 }
                 (
                     ColumnarAggregateKind::SumInt64(_) | ColumnarAggregateKind::SumOctetLength(_),
                     ColumnarAggregateAccumulator::SumInt64(sum),
+                    ColumnBuffer::Int64 { values, validity },
                 ) => {
-                    let partial = batch.sum_int64(slot).map_err(|error| {
-                        if error.to_string().contains("SUM overflow") {
-                            HawDBError::Execution("BIGINT SUM overflow".to_string())
-                        } else {
-                            error
+                    let view = validity.view();
+                    let overflow = || HawDBError::Execution("BIGINT SUM overflow".to_string());
+                    let partial = match view {
+                        ValidityView::All { .. } => hawdb_executor::columnar::sum_i64_slice(values)
+                            .map_err(|_| overflow())?,
+                        ValidityView::Bitmap { len, words } => {
+                            hawdb_executor::columnar::sum_i64_bitmap(values, words, len)
+                                .map_err(|_| overflow())?
                         }
-                    })?;
+                    };
                     if let Some(partial) = partial {
-                        *sum = Some(sum.unwrap_or(0).checked_add(partial).ok_or_else(|| {
-                            HawDBError::Execution("BIGINT SUM overflow".to_string())
-                        })?);
+                        *sum = Some(sum.unwrap_or(0).checked_add(partial).ok_or_else(overflow)?);
                     }
+                    values.clear();
+                    validity.clear();
                 }
                 _ => unreachable!("columnar aggregate kind and accumulator are aligned"),
             }
         }
-        drop(batch);
-        self.buffers = create_buffers(&self.projections, self.batch_rows);
         self.row_count = 0;
         Ok(())
     }
@@ -531,12 +530,10 @@ fn estimated_batch_bytes(
         );
     projections.iter().fold(
         schema_bytes
-            .saturating_add(std::mem::size_of::<ColumnarBatch>())
-            .saturating_add(
-                projections
-                    .len()
-                    .saturating_mul(std::mem::size_of::<Arc<ColumnVector>>()),
-            ),
+            .saturating_add(std::mem::size_of::<hawdb_executor::ColumnarBatch>())
+            .saturating_add(projections.len().saturating_mul(std::mem::size_of::<
+                std::sync::Arc<hawdb_executor::ColumnVector>,
+            >())),
         |total, projection| {
             let values = match projection.kind {
                 ColumnarAggregateKind::CountAll | ColumnarAggregateKind::CountColumn(_) => rows,
@@ -553,7 +550,7 @@ fn estimated_batch_bytes(
                     .saturating_mul(std::mem::size_of::<u64>()),
             };
             total
-                .saturating_add(std::mem::size_of::<ColumnVector>())
+                .saturating_add(std::mem::size_of::<hawdb_executor::ColumnVector>())
                 .saturating_add(values)
                 .saturating_add(validity)
         },

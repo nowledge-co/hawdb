@@ -6,6 +6,7 @@
 
 use super::*;
 use crate::background::{CheckpointWorkContext, CheckpointWorkError};
+use hawdb_integrity::IntegrityHasher;
 
 pub(crate) struct TablePreparation {
     entries: Vec<CheckpointBlockEntry>,
@@ -123,29 +124,8 @@ impl TablePreparation {
             .extend_from_slice(self.hasher.clone().finish().sha256.as_bytes());
         self.finished = true;
         Ok((
-            CheckpointBlockTable {
-                entries: std::mem::take(&mut self.entries),
-            },
+            CheckpointBlockTable::from_validated_entries(std::mem::take(&mut self.entries)),
             std::mem::take(&mut self.encoded),
         ))
     }
-}
-
-pub(super) fn append_entry(entry: &CheckpointBlockEntry, encoded: &mut Vec<u8>) {
-    encoded.push(entry.kind as u8);
-    encoded.push(u8::from(entry.spill_namespace.is_some()) * FLAG_SPILL_NAMESPACE);
-    encoded.extend_from_slice(&entry.bucket_start.to_le_bytes());
-    encoded.extend_from_slice(&entry.bucket_end.to_le_bytes());
-    encoded.extend_from_slice(&entry.first_key.to_le_bytes());
-    encoded.extend_from_slice(&entry.last_key.to_le_bytes());
-    encoded.extend_from_slice(&entry.part.to_le_bytes());
-    encoded.extend_from_slice(&entry.record_count.to_le_bytes());
-    encoded.extend_from_slice(&entry.block.format_version.to_le_bytes());
-    encoded.extend_from_slice(&entry.block.byte_length.to_le_bytes());
-    encoded.extend_from_slice(entry.block.sha256.as_bytes());
-    encoded.extend_from_slice(
-        &entry
-            .spill_namespace
-            .map_or([0; SHA256_BYTES], |digest| *digest.as_bytes()),
-    );
 }

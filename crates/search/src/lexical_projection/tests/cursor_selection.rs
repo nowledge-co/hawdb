@@ -85,11 +85,13 @@ fn cursor_selection_preserves_scores_counts_and_callback_order() {
             let report = reader
                 .score_with_term_limit_and_statistics(
                     &terms,
-                    &LexicalMiniDelta::default(),
-                    config.max_term_bytes,
-                    limit,
-                    None,
-                    prune,
+                    ScoreTestOptions {
+                        delta: &LexicalMiniDelta::default(),
+                        max_term_bytes: config.max_term_bytes,
+                        retained_score_limit: limit,
+                        global_statistics: None,
+                        prune_blocks: prune,
+                    },
                     |id| {
                         calls.push(id.to_owned());
                         Ok(allowed(id))

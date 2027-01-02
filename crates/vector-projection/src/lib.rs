@@ -39,13 +39,19 @@
 //! for [issue #228](https://github.com/nowledge-co/hawdb/issues/228).
 //! This is not approval to wire them into production or auto-apply advice.
 
+#![cfg_attr(not(test), warn(clippy::print_stdout, clippy::print_stderr))]
+
 mod advisor;
 mod artifact;
+#[cfg(feature = "storage-io")]
+#[doc(hidden)]
+pub mod block_reader;
 mod build;
 mod codec;
 mod delta;
 pub mod diskann;
 mod error;
+pub mod f16;
 mod hnsw;
 mod kernel;
 mod model;
@@ -59,7 +65,7 @@ pub use advisor::{
 };
 #[doc(hidden)]
 pub use artifact::ProjectionReadAdmission;
-pub use artifact::{FileProjection, ProjectionWriter};
+pub use artifact::{EmbeddedRaBitQ, FileProjection, ProjectionWriter, RawQuantizedVector};
 pub use build::{source_digest, ProjectionBuilder};
 pub use delta::{search_with_delta, DeltaBuffer, DeltaMergedSearchOutput};
 pub use error::{ProjectionError, Result};
@@ -77,9 +83,48 @@ pub use model::{
     PROJECTION_FORMAT_VERSION, PROJECTION_PROTOCOL, PROJECTION_QUANTIZER, PROJECTION_TRANSFORM,
 };
 pub use scan::{
-    CandidateSet, ProjectionHit, ProjectionSearchOptions, ProjectionSearchOutput,
-    ProjectionSearchReport,
+    CandidateSet, PreparedRaBitQQuery, ProjectionHit, ProjectionSearchOptions,
+    ProjectionSearchOutput, ProjectionSearchReport,
 };
 
 #[cfg(test)]
 mod metric_tests;
+
+/// Advises the OS to drop clean page-cache pages mapped by an immutable
+/// read-only [`memmap2::Mmap`] (`MADV_DONTNEED` on Unix).
+///
+/// # Safety premise
+///
+/// This helper MUST only be called on an immutable, shared read-only file
+/// mapping (`memmap2::Mmap` created via `Mmap::map` over a published artifact
+/// file). It must NEVER be used on a writable mapping (`MmapMut`) or a private
+/// copy-on-write mapping (`MAP_PRIVATE` with dirty pages), where
+/// `MADV_DONTNEED` can silently discard uncommitted writes or zero anonymous
+/// pages. Requiring `&memmap2::Mmap` enforces read-only immutability at the
+/// type level.
+pub(crate) fn release_read_only_mapped_pages(mmap: &memmap2::Mmap) {
+    #[cfg(unix)]
+    if !mmap.is_empty() {
+        // SAFETY: `mmap` is an immutable, read-only file mapping
+        // (`memmap2::Mmap`, `MAP_SHARED` + `PROT_READ`) backed by a published
+        // artifact. Advising `MADV_DONTNEED` unmaps clean resident page-table
+        // entries from this process while leaving the underlying file and shared
+        // OS page cache intact.
+        let _ = unsafe { mmap.unchecked_advise(memmap2::UncheckedAdvice::DontNeed) };
+    }
+    #[cfg(not(unix))]
+    let _ = mmap;
+}
+
+/// Advises the OS to disable speculative sequential readahead on an immutable
+/// read-only [`memmap2::Mmap`] (`MADV_RANDOM` on Unix). Avoids multi-megabyte
+/// readahead faults on devices with large `read_ahead_kb` during lazy open and
+/// random graph traversal.
+pub(crate) fn advise_random_read_only(mmap: &memmap2::Mmap) {
+    #[cfg(unix)]
+    if !mmap.is_empty() {
+        let _ = mmap.advise(memmap2::Advice::Random);
+    }
+    #[cfg(not(unix))]
+    let _ = mmap;
+}

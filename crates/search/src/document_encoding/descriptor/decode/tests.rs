@@ -31,6 +31,8 @@ fn encoded(fields: usize, values: usize) -> String {
             last_document_id: "z".into(),
             document_count: 1,
             payload_range: None,
+            has_typed_synopsis: false,
+            typed_synopsis: BTreeMap::new(),
             metadata: (0..fields)
                 .map(|field| {
                     (
@@ -121,6 +123,12 @@ fn descriptor_refuses_map_expansion_before_owned_metadata_allocation() {
     let task = permit.bind_task_context(Default::default());
     let memory = BuildMemory::new(&task).unwrap();
     warm(&memory);
+    // A refusal first locks the reclaimer list. On macOS the mutex allocates
+    // its backing storage lazily and keeps it for the ledger's lifetime.
+    assert!(matches!(
+        memory.retained.reserve((2 << 20) + 1),
+        Err(HawDBError::ResourceBudgetExceeded(_))
+    ));
     let baseline = memory.ledger.snapshot().used_bytes;
     let host = governor.snapshot().admitted_memory_bytes;
     let (_, peak) = allocation::measure(|| {
@@ -196,6 +204,8 @@ fn body_descriptor(documents: usize, body_bytes: usize) -> String {
             last_document_id: "z".into(),
             document_count: documents,
             payload_range: None,
+            has_typed_synopsis: false,
+            typed_synopsis: BTreeMap::new(),
             metadata: BTreeMap::from([
                 (
                     "content".to_string(),
@@ -306,6 +316,8 @@ fn bounded_decode_keeps_value_sets_at_the_exact_bounds() {
                 last_document_id: "z".into(),
                 document_count: 1,
                 payload_range: None,
+                has_typed_synopsis: false,
+                typed_synopsis: BTreeMap::new(),
                 metadata: BTreeMap::from([(
                     "note".to_string(),
                     SearchSegmentFieldSummary {
@@ -344,4 +356,263 @@ fn bounded_decode_keeps_value_sets_at_the_exact_bounds() {
     over.insert("x".into());
     let over = field(over);
     assert!(over.values_omitted && over.values.is_empty());
+}
+
+#[test]
+fn streaming_descriptor_validation_succeeds_under_tight_budget_and_rejects_corruption() {
+    let _serial = allocation::serial();
+    assert_eq!(allocation::live(), 0);
+    // 128 fields * 128 value set entries exceed 1 MiB under full metadata Plan::inspect,
+    // while streaming validation without metadata stays well within a 1 MiB budget.
+    let text = encoded(128, 128);
+    let raw_bytes = text.as_bytes();
+    let checksum = crate::checksum_bytes(raw_bytes);
+    let dir = crate::test_temp_dir().join(format!(
+        "hawdb-stream-desc-{}",
+        hawdb_core::generate_uuidv7().unwrap()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("search_projection_segments.1.hawdb");
+    std::fs::write(&path, raw_bytes).unwrap();
+
+    let governor = governor();
+    let request = RuntimeWorkRequest::background_maintenance(1 << 20).with_io_wave_slots(1);
+    let permit = governor.try_admit(request).unwrap();
+    let task = permit.bind_task_context(RuntimeTaskContext::default());
+    let memory = BuildMemory::new(&task).unwrap();
+    warm(&memory);
+    let admission = ReadAdmission {
+        memory: &memory,
+        task: &task,
+        permit: crate::build_memory::read::ReadPermit::Governed(&permit),
+    };
+    // Full metadata decode refuses under 1 MiB budget.
+    assert!(DecodedDescriptor::decode(&text, Some(&admission)).is_err());
+
+    let file = hawdb_storage::file_io::File::open(&path).unwrap();
+    let (decoded, header_version) = DecodedDescriptor::decode_admitted_file_without_metadata(
+        &file,
+        raw_bytes.len() as u64,
+        checksum,
+        64 << 20,
+        &admission,
+    )
+    .unwrap();
+    assert_eq!(header_version, crate::DescriptorHeaderVersion::Legacy);
+    assert_eq!(decoded.document_count, 1);
+    assert_eq!(decoded.segments.len(), 1);
+    assert!(decoded.segments[0].metadata.is_empty());
+    drop(decoded);
+    drop(file);
+
+    // Checksum mismatch fails closed.
+    let file = hawdb_storage::file_io::File::open(&path).unwrap();
+    assert!(DecodedDescriptor::decode_admitted_file_without_metadata(
+        &file,
+        raw_bytes.len() as u64,
+        checksum ^ 1,
+        64 << 20,
+        &admission,
+    )
+    .is_err());
+    drop(file);
+
+    // Corrupt body line fails closed.
+    let corrupt_path = dir.join("search_projection_segments.2.hawdb");
+    let mut bad = raw_bytes.to_vec();
+    bad[0] ^= 0xff;
+    std::fs::write(&corrupt_path, &bad).unwrap();
+    let bad_crc = crate::checksum_bytes(&bad);
+    let bad_file = hawdb_storage::file_io::File::open(&corrupt_path).unwrap();
+    assert!(DecodedDescriptor::decode_admitted_file_without_metadata(
+        &bad_file,
+        bad.len() as u64,
+        bad_crc,
+        64 << 20,
+        &admission,
+    )
+    .is_err());
+    drop(bad_file);
+
+    drop(memory);
+    drop(task);
+    drop(permit);
+    assert_eq!(allocation::live(), 0);
+    assert_eq!(governor.snapshot().admitted_memory_bytes, 0);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn streaming_v5_charges_duplicate_tracking_only_for_the_current_segment() {
+    use std::fmt::Write as _;
+    let _serial = allocation::serial();
+    let governor = governor();
+    let request = RuntimeWorkRequest::background_maintenance(1 << 20).with_io_wave_slots(1);
+    let permit = governor.try_admit(request).unwrap();
+    let task = permit.bind_task_context(RuntimeTaskContext::default());
+    let memory = BuildMemory::new(&task).unwrap();
+    warm(&memory);
+    let admission = ReadAdmission {
+        memory: &memory,
+        task: &task,
+        permit: crate::build_memory::read::ReadPermit::Governed(&permit),
+    };
+    let path =
+        crate::test_temp_dir().join(format!("v5-{}", hawdb_core::generate_uuidv7().unwrap()));
+    let decode = |counts: &[usize]| {
+        let mut body = format!(
+            "HAWDB_SEARCH_SEGMENTS_V5\ntarget_documents\t1\ndocument_count\t{}\n",
+            counts.len()
+        );
+        for (id, count) in counts.iter().enumerate() {
+            let key = crate::encode_string(&id.to_string());
+            writeln!(body, "segment\t{id}\t{key}\t{key}\t1\t0\t0\t0\t0").unwrap();
+            for field in 0..*count {
+                let name = crate::encode_string(&format!("field-{field}"));
+                for kind in ["I", "T"] {
+                    writeln!(body, "typed\t{name}\t{kind}\t1\t0\t0\t1\t1\t1").unwrap();
+                }
+            }
+        }
+        let checksum = crate::checksum_bytes(body.as_bytes());
+        writeln!(body, "checksum\t{checksum}").unwrap();
+        std::fs::write(&path, &body).unwrap();
+        let file = hawdb_storage::file_io::File::open(&path).unwrap();
+        DecodedDescriptor::decode_admitted_file_without_metadata(
+            &file,
+            body.len() as u64,
+            crate::checksum_bytes(body.as_bytes()),
+            64 << 20,
+            &admission,
+        )
+    };
+    let baseline = memory.ledger.snapshot().used_bytes;
+    // A later empty segment must not hide an oversized earlier map.
+    let result = decode(&[520, 0]);
+    assert!(
+        matches!(result, Err(HawDBError::ResourceBudgetExceeded(ref cause))
+        if cause.resource == hawdb_core::ResourceBudgetKind::MemoryBytes)
+    );
+    assert_eq!(memory.ledger.snapshot().used_bytes, baseline);
+    // Both kinds share a key and consecutive segments reuse scratch.
+    let (decoded, header) = decode(&[300, 300, 300]).unwrap();
+    assert_eq!(header, crate::DescriptorHeaderVersion::V5);
+    assert_eq!(decoded.segments.len(), 3);
+    drop(decoded);
+    assert_eq!(memory.ledger.snapshot().used_bytes, baseline);
+    std::fs::remove_file(path).unwrap();
+}
+
+/// One segment shape of [`shaped_descriptor`].
+struct Shape {
+    name: &'static str,
+    segments: usize,
+    rows: usize,
+    fields: usize,
+    /// Distinct values of each of the first `filled` fields; the rest are empty.
+    values: usize,
+    filled: usize,
+    id_bytes: usize,
+}
+
+fn shaped_descriptor(shape: &Shape) -> String {
+    let id = |row: usize| format!("{row:0width$}", width = shape.id_bytes);
+    let descriptor = SearchSegmentDescriptor {
+        target_documents: 128,
+        document_count: shape.segments * shape.rows,
+        segments: (0..shape.segments)
+            .map(|segment| SearchSegmentDescriptorEntry {
+                segment_id: segment as u64,
+                first_document_id: id(segment * shape.rows),
+                last_document_id: id(segment * shape.rows + shape.rows - 1),
+                document_count: shape.rows,
+                payload_range: None,
+                has_typed_synopsis: false,
+                typed_synopsis: BTreeMap::new(),
+                metadata: (0..shape.fields)
+                    .map(|field| {
+                        let values = if field < shape.filled {
+                            shape.values
+                        } else {
+                            0
+                        };
+                        (
+                            format!("field-{field}"),
+                            SearchSegmentFieldSummary {
+                                present_count: values.min(shape.rows),
+                                values: (0..values).map(|v| id(segment * values + v)).collect(),
+                                ..Default::default()
+                            },
+                        )
+                    })
+                    .collect(),
+            })
+            .collect(),
+    };
+    let mut bytes = Vec::new();
+    crate::document_encoding::DescriptorEncoding::new(&descriptor, u64::MAX)
+        .unwrap()
+        .write_to(&mut bytes)
+        .unwrap();
+    String::from_utf8(bytes).unwrap()
+}
+
+#[test]
+fn descriptor_charge_covers_the_live_allocation_of_each_shape() {
+    let _serial = allocation::serial();
+    assert_eq!(allocation::live(), 0);
+    let shape = |name, segments, rows, fields, values, filled, id_bytes| Shape {
+        name,
+        segments,
+        rows,
+        fields,
+        values,
+        filled,
+        id_bytes,
+    };
+    let shapes = [
+        shape("vector index", 32, 128, 24, 128, 1, 18),
+        shape("many fields", 2, 1, 512, 1, 512, 8),
+        shape("empty columns", 64, 128, 64, 0, 0, 18),
+        shape("long string keys", 8, 32, 4, 32, 1, 250),
+        shape("many distinct values", 4, 512, 4, 512, 4, 12),
+        shape("one row per segment", 512, 1, 24, 1, 1, 18),
+        shape("sparse after deletes", 128, 3, 24, 3, 1, 18),
+        shape("one value per set", 128, 1, 24, 1, 24, 1),
+        // Just past one leaf node, where occupancy per node is lowest.
+        shape("split nodes", 64, 12, 12, 12, 12, 4),
+    ];
+    let governor = governor();
+    let permit = governor
+        .try_admit(RuntimeWorkRequest::background_maintenance(64 << 20).with_io_wave_slots(1))
+        .unwrap();
+    let task = permit.bind_task_context(RuntimeTaskContext::default());
+    let memory = BuildMemory::new(&task).unwrap();
+    warm(&memory);
+    for shape in shapes {
+        let text = shaped_descriptor(&shape);
+        let charged = Plan::inspect(
+            &text,
+            &ReadAdmission {
+                memory: &memory,
+                task: &task,
+                permit: crate::build_memory::read::ReadPermit::Governed(&permit),
+            },
+        )
+        .unwrap()
+        .retained;
+        let ((value, live), _) = allocation::measure(|| {
+            let before = allocation::live();
+            let value =
+                crate::decode_search_segment_descriptor_with_context(&text, None, true).unwrap();
+            let live = allocation::live() - before;
+            (value, live)
+        });
+        drop(value);
+        assert!(
+            live <= charged,
+            "{}: live={live} charged={charged}",
+            shape.name
+        );
+    }
 }

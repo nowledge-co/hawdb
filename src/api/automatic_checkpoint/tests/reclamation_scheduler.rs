@@ -40,9 +40,9 @@ fn fixture_retirement(fixture: &Fixture) -> (Database, Retired) {
     (
         db,
         Retired {
-            old,
-            selected,
-            candidate,
+            old: Box::new(old),
+            selected: Box::new(selected),
+            candidate: Box::new(candidate),
             admission: Admission { runtime },
         },
     )

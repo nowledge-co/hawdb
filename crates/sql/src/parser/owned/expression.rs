@@ -76,6 +76,23 @@ fn row_fields(value: &S) -> Option<&[S]> {
     }
 }
 impl Lowerer<'_> {
+    fn ident_contains_null(&self, ident: &syntax::Identifier) -> bool {
+        let raw = &self.input[ident.span.start..ident.span.end];
+        let body = if ident.quoted {
+            &raw[1..raw.len() - 1]
+        } else {
+            raw
+        };
+        body.contains('\0')
+    }
+    fn ident_matches_lower(&self, ident: &syntax::Identifier, expected_lower: &str) -> bool {
+        let raw = &self.input[ident.span.start..ident.span.end];
+        if ident.quoted {
+            &raw[1..raw.len() - 1] == expected_lower
+        } else {
+            raw.eq_ignore_ascii_case(expected_lower)
+        }
+    }
     pub(in crate::parser) fn ident(&self, ident: &syntax::Identifier) -> String {
         let raw = &self.input[ident.span.start..ident.span.end];
         if ident.quoted {
@@ -85,15 +102,14 @@ impl Lowerer<'_> {
         }
     }
     pub(in crate::parser) fn name(&self, name: &syntax::QualifiedName) -> Result<SqlTableName> {
-        let parts: Vec<_> = name.parts.iter().map(|part| self.ident(part)).collect();
-        match parts.as_slice() {
-            [name] => Ok(SqlTableName {
+        match name.parts.as_slice() {
+            [table] => Ok(SqlTableName {
                 schema: None,
-                name: name.clone(),
+                name: self.ident(table),
             }),
-            [schema, name] => Ok(SqlTableName {
-                schema: Some(schema.clone()),
-                name: name.clone(),
+            [schema, table] => Ok(SqlTableName {
+                schema: Some(self.ident(schema)),
+                name: self.ident(table),
             }),
             _ => Err(semantic(
                 "PostgreSQL SELECT currently supports one- or two-part table names",
@@ -104,15 +120,21 @@ impl Lowerer<'_> {
         let E::Column(name) = &value.kind else {
             return Err(semantic("expected a column reference"));
         };
-        let parts: Vec<_> = name.parts.iter().map(|part| self.ident(part)).collect();
-        match parts.as_slice() {
-            [name] => Ok(SqlColumnRef {
+        // Check for '\0' on the raw slice before arity matching so multi-part
+        // identifiers like a."b\0".c preserve the null-byte error precedence
+        // without allocating intermediate Vec/String buffers (`""` unescaping
+        // never adds or removes '\0').
+        if name.parts.iter().any(|part| self.ident_contains_null(part)) {
+            return Err(semantic("column references cannot contain a null byte"));
+        }
+        match name.parts.as_slice() {
+            [column] => Ok(SqlColumnRef {
                 qualifier: None,
-                name: name.clone(),
+                name: self.ident(column),
             }),
-            [qualifier, name] => Ok(SqlColumnRef {
-                qualifier: Some(qualifier.clone()),
-                name: name.clone(),
+            [qualifier, column] => Ok(SqlColumnRef {
+                qualifier: Some(self.ident(qualifier)),
+                name: self.ident(column),
             }),
             _ => Err(semantic(
                 "PostgreSQL SELECT currently supports one- or two-part column names",
@@ -182,18 +204,20 @@ impl Lowerer<'_> {
         if part.quoted {
             return Ok(None);
         }
-        let name = self.ident(part);
-        let zoned = match (name.as_str(), arguments) {
-            ("current_timestamp", _) | ("now", Some(_)) => true,
-            ("localtimestamp", _) => false,
+        let raw = &self.input[part.span.start..part.span.end];
+        let (zoned, display, is_now) = match raw.len() {
+            3 if arguments.is_some() && raw.eq_ignore_ascii_case("now") => (true, "NOW", true),
+            14 if raw.eq_ignore_ascii_case("localtimestamp") => (false, "LOCALTIMESTAMP", false),
+            17 if raw.eq_ignore_ascii_case("current_timestamp") => {
+                (true, "CURRENT_TIMESTAMP", false)
+            }
             _ => return Ok(None),
         };
         let precision = match arguments {
             None => hawdb_core::TimestampPrecision::DEFAULT,
-            Some([]) if name != "now" => {
+            Some([]) if !is_now => {
                 return Err(semantic(format!(
-                    "{} takes no parentheses without a precision",
-                    name.to_ascii_uppercase()
+                    "{display} takes no parentheses without a precision"
                 )))
             }
             Some([]) => hawdb_core::TimestampPrecision::DEFAULT,
@@ -202,21 +226,19 @@ impl Lowerer<'_> {
                     kind: E::Literal(L::Number(span)),
                     ..
                 }],
-            ) if name != "now" => self.input[span.start..span.end]
+            ) if !is_now => self.input[span.start..span.end]
                 .parse::<u8>()
                 .ok()
                 .and_then(hawdb_core::TimestampPrecision::new)
                 .ok_or_else(|| {
                     semantic(format!(
-                        "{} precision must be an integer between 0 and 6",
-                        name.to_ascii_uppercase()
+                        "{display} precision must be an integer between 0 and 6"
                     ))
                 })?,
-            Some(_) if name == "now" => return Err(semantic("now() takes no arguments")),
+            Some(_) if is_now => return Err(semantic("now() takes no arguments")),
             Some(_) => {
                 return Err(semantic(format!(
-                    "{} accepts only an integer precision",
-                    name.to_ascii_uppercase()
+                    "{display} accepts only an integer precision"
                 )))
             }
         };
@@ -234,14 +256,23 @@ impl Lowerer<'_> {
         time_zone: Option<syntax::TimeZoneSyntax>,
         value: syntax::Span,
     ) -> Result<Value> {
-        let name = if data_type.quoted {
-            String::new()
+        let raw = if data_type.quoted {
+            ""
         } else {
-            self.ident(data_type)
+            &self.input[data_type.span.start..data_type.span.end]
         };
-        let zoned = match (name.as_str(), time_zone) {
-            ("timestamp", None | Some(syntax::TimeZoneSyntax::Without)) => false,
-            ("timestamp", Some(syntax::TimeZoneSyntax::With)) | ("timestamptz", None) => true,
+        let zoned = match raw.len() {
+            9 if raw.eq_ignore_ascii_case("timestamp")
+                && matches!(time_zone, None | Some(syntax::TimeZoneSyntax::Without)) =>
+            {
+                false
+            }
+            9 if raw.eq_ignore_ascii_case("timestamp")
+                && time_zone == Some(syntax::TimeZoneSyntax::With) =>
+            {
+                true
+            }
+            11 if raw.eq_ignore_ascii_case("timestamptz") && time_zone.is_none() => true,
             _ => {
                 return Err(semantic(format!(
                     "unsupported PostgreSQL typed literal {}",
@@ -274,18 +305,22 @@ impl Lowerer<'_> {
         if part.quoted || self.input[part.span.start..part.span.end].contains(char::is_whitespace) {
             return Ok(None);
         }
-        let name = self.ident(part);
-        let zoned = match (name.as_str(), time_zone) {
-            ("text", None) if parameters.is_empty() => return Ok(Some(TimestampCast::Text)),
-            ("timestamp", None | Some(syntax::TimeZoneSyntax::Without)) => false,
-            ("timestamp", Some(syntax::TimeZoneSyntax::With)) | ("timestamptz", None) => true,
-            (_, Some(_)) => {
+        let raw = &self.input[part.span.start..part.span.end];
+        let is_text = raw.len() == 4 && raw.eq_ignore_ascii_case("text");
+        let is_timestamp = raw.len() == 9 && raw.eq_ignore_ascii_case("timestamp");
+        let is_timestamptz = raw.len() == 11 && raw.eq_ignore_ascii_case("timestamptz");
+        let zoned = match time_zone {
+            None if is_text && parameters.is_empty() => return Ok(Some(TimestampCast::Text)),
+            None | Some(syntax::TimeZoneSyntax::Without) if is_timestamp => false,
+            Some(syntax::TimeZoneSyntax::With) if is_timestamp => true,
+            None if is_timestamptz => true,
+            Some(_) => {
                 return Err(semantic(
                     "WITH or WITHOUT TIME ZONE requires the TIMESTAMP type",
                 ))
             }
-            ("text", None) => return Err(semantic("TEXT does not accept type modifiers")),
-            _ => return Ok(None),
+            None if is_text => return Err(semantic("TEXT does not accept type modifiers")),
+            None => return Ok(None),
         };
         let precision = match parameters {
             [] => hawdb_core::TimestampPrecision::DEFAULT,
@@ -473,6 +508,7 @@ impl Lowerer<'_> {
             )),
         }
     }
+    #[cfg_attr(not(target_arch = "wasm32"), stacksafe::stacksafe)]
     pub(in crate::parser) fn lower(&self, value: &S, position: P) -> Result<crate::Expr> {
         use P::{
             Column, Having, HavingScalar, Predicate, PredicateScalar, Scalar, Value as Literal,
@@ -538,6 +574,19 @@ impl Lowerer<'_> {
                 } => {
                     use hawdb_core::numeric::NumericBinaryOp as N;
                     use syntax::BinaryOperatorSyntax as B;
+                    if matches!(operator, B::JsonGet | B::JsonGetText) {
+                        let left = self.lower(left, position)?;
+                        let right = self.lower(right, position)?;
+                        let span = union(left.span, right.span);
+                        return Ok(expression(
+                            ExprKind::JsonExtract {
+                                left: Box::new(left),
+                                right: Box::new(right),
+                                as_text: *operator == B::JsonGetText,
+                            },
+                            span,
+                        ));
+                    }
                     let op = match operator {
                         B::Add => N::Add,
                         B::Subtract => N::Subtract,
@@ -597,6 +646,7 @@ impl Lowerer<'_> {
                     ))
                 }
                 E::Function { .. } | E::Filtered { .. } => self.function(value, position),
+                E::Over { function, window } => self.window_function(function, window, position),
                 _ => Err(semantic("unsupported PostgreSQL projection expression")),
             },
             Predicate | Having => match &value.kind {
@@ -750,6 +800,9 @@ impl Lowerer<'_> {
                         span,
                     ))
                 }
+                E::Over { .. } => Err(semantic(
+                    "window functions are not allowed in WHERE or HAVING",
+                )),
                 _ if having => self.lower(value, HavingScalar),
                 _ => Err(semantic("unsupported PostgreSQL predicate expression")),
             },
@@ -777,7 +830,16 @@ impl Lowerer<'_> {
             ));
         };
         let name = self.ident(identifier);
-        if matches!(position, P::PredicateScalar) && name != "octet_length" {
+        if matches!(position, P::PredicateScalar)
+            && !matches!(
+                name.as_str(),
+                "octet_length"
+                    | "json_extract_path"
+                    | "json_extract_path_text"
+                    | "json_typeof"
+                    | "json_array_length"
+            )
+        {
             return Err(semantic("unsupported PostgreSQL predicate function"));
         }
         let mut span = self.span(identifier.span);
@@ -814,12 +876,35 @@ impl Lowerer<'_> {
         } else {
             match name.as_str() {
                 "count" | "sum" => {}
-                "min" | "max" | "coalesce" | "octet_length" | "uuidv7" | "version"
+                "min"
+                | "max"
+                | "coalesce"
+                | "octet_length"
+                | "uuidv7"
+                | "version"
+                | "json_extract_path"
+                | "json_extract_path_text"
+                | "json_typeof"
+                | "json_array_length"
                     if filter.is_none() => {}
-                "min" | "max" | "coalesce" | "octet_length" | "uuidv7" | "version" => {
+                "min"
+                | "max"
+                | "coalesce"
+                | "octet_length"
+                | "uuidv7"
+                | "version"
+                | "json_extract_path"
+                | "json_extract_path_text"
+                | "json_typeof"
+                | "json_array_length" => {
                     return Err(semantic(
                         "FILTER is supported only for COUNT and SUM aggregates",
                     ))
+                }
+                _ if crate::SqlWindowFunctionKind::from_name(&name).is_some() => {
+                    return Err(semantic(format!(
+                        "window function {name} requires an OVER clause"
+                    )))
                 }
                 _ => return Err(semantic(format!("unsupported PostgreSQL function {name}"))),
             }
@@ -830,6 +915,136 @@ impl Lowerer<'_> {
                 arguments,
                 distinct: *distinct,
                 filter,
+            },
+            span,
+        ))
+    }
+
+    fn window_function(
+        &self,
+        function: &S,
+        window: &syntax::WindowSpecSyntax,
+        position: P,
+    ) -> Result<crate::Expr> {
+        if !matches!(position, P::Scalar) {
+            return Err(semantic(
+                "window functions are only allowed in SELECT projections",
+            ));
+        }
+        if matches!(function.kind, E::Filtered { .. }) {
+            return Err(semantic(
+                "FILTER is not implemented for non-aggregate window functions",
+            ));
+        }
+        let E::Function {
+            name,
+            arguments,
+            distinct,
+        } = &function.kind
+        else {
+            return Err(semantic("OVER requires a window function"));
+        };
+        if *distinct {
+            return Err(semantic("DISTINCT is not implemented for window functions"));
+        }
+        let [identifier] = name.parts.as_slice() else {
+            return Err(semantic(
+                "qualified PostgreSQL window function names are not supported",
+            ));
+        };
+        let fn_name = self.ident(identifier);
+        let Some(kind) = crate::SqlWindowFunctionKind::from_name(&fn_name) else {
+            return Err(semantic(format!(
+                "unsupported PostgreSQL window function {fn_name}"
+            )));
+        };
+        let mut lowered_args = Vec::with_capacity(arguments.len());
+        for arg in arguments {
+            if matches!(arg.kind, E::Wildcard(_)) {
+                return Err(semantic(format!(
+                    "window function {fn_name} does not accept wildcard arguments"
+                )));
+            }
+            let lowered = self.lower(arg, P::Scalar)?;
+            let mut nested = false;
+            lowered.visit(&mut |node| {
+                if matches!(node.kind, ExprKind::Window { .. }) {
+                    nested = true;
+                }
+            });
+            if nested {
+                return Err(semantic("window function calls cannot be nested"));
+            }
+            lowered_args.push(lowered);
+        }
+        match kind {
+            crate::SqlWindowFunctionKind::RowNumber
+            | crate::SqlWindowFunctionKind::Rank
+            | crate::SqlWindowFunctionKind::DenseRank => {
+                if !lowered_args.is_empty() {
+                    return Err(semantic(format!(
+                        "window function {fn_name} takes 0 arguments"
+                    )));
+                }
+            }
+            crate::SqlWindowFunctionKind::Lag | crate::SqlWindowFunctionKind::Lead => {
+                if lowered_args.is_empty() || lowered_args.len() > 3 {
+                    return Err(semantic(format!(
+                        "window function {fn_name} takes between 1 and 3 arguments"
+                    )));
+                }
+            }
+        }
+        let mut partition_by = Vec::with_capacity(window.partition_by.len());
+        for expr in &window.partition_by {
+            let lowered = self.lower(expr, P::Scalar)?;
+            let mut nested = false;
+            lowered.visit(&mut |node| {
+                if matches!(node.kind, ExprKind::Window { .. }) {
+                    nested = true;
+                }
+            });
+            if nested {
+                return Err(semantic("window function calls cannot be nested"));
+            }
+            partition_by.push(lowered);
+        }
+        let mut order_by = Vec::with_capacity(window.order_by.len());
+        for item in &window.order_by {
+            let lowered = self.lower(&item.expression, P::Scalar)?;
+            let mut nested = false;
+            lowered.visit(&mut |node| {
+                if matches!(node.kind, ExprKind::Window { .. }) {
+                    nested = true;
+                }
+            });
+            if nested {
+                return Err(semantic("window function calls cannot be nested"));
+            }
+            order_by.push(crate::SqlOrderItem {
+                expression: lowered,
+                direction: match item.direction {
+                    Some(syntax::OrderDirectionSyntax::Descending) => {
+                        crate::SqlOrderDirection::Desc
+                    }
+                    _ => crate::SqlOrderDirection::Asc,
+                },
+                nulls: match item.nulls {
+                    Some(syntax::NullOrderSyntax::First) => crate::SqlNullOrder::First,
+                    Some(syntax::NullOrderSyntax::Last) => crate::SqlNullOrder::Last,
+                    None => crate::SqlNullOrder::DialectDefault,
+                },
+            });
+        }
+        let span = union(self.span(function.span), self.span(window.span));
+        Ok(expression(
+            ExprKind::Window {
+                function: kind,
+                arguments: lowered_args,
+                window: Box::new(crate::SqlWindowSpec {
+                    partition_by,
+                    order_by,
+                }),
             },
             span,
         ))
@@ -971,9 +1186,10 @@ impl Lowerer<'_> {
             let Some(name) = &arg.name else {
                 return Err(semantic("text_search options must be named"));
             };
-            let slot = match self.ident(name).as_str() {
-                "top_k" => &mut top_k,
-                _ => return Err(semantic("unknown text_search option")),
+            let slot = if self.ident_matches_lower(name, "top_k") {
+                &mut top_k
+            } else {
+                return Err(semantic("unknown text_search option"));
             };
             if slot.replace(self.literal(&arg.expression)?).is_some() {
                 return Err(semantic("duplicate text_search option"));
@@ -991,8 +1207,10 @@ impl Lowerer<'_> {
         name: &syntax::QualifiedName,
         args: &[syntax::TableFunctionArgumentSyntax],
     ) -> Result<SqlVectorIndexSearch> {
-        let name = self.name(name)?;
-        if name.schema.is_some() || name.name != "vector_index_search" {
+        if !matches!(
+            name.parts.as_slice(),
+            [single] if self.ident_matches_lower(single, "vector_index_search")
+        ) {
             return Err(semantic("unsupported SQL table function"));
         }
         let [index, embedding, options @ ..] = args else {
@@ -1010,12 +1228,16 @@ impl Lowerer<'_> {
             let Some(name) = &arg.name else {
                 return Err(semantic("vector index options must be named"));
             };
-            let slot = match self.ident(name).as_str() {
-                "candidates" => &mut candidates,
-                "top_k" => &mut top_k,
-                "mode" => &mut mode,
-                "max_work" => &mut max_work,
-                _ => return Err(semantic("unknown vector index option")),
+            let slot = if self.ident_matches_lower(name, "candidates") {
+                &mut candidates
+            } else if self.ident_matches_lower(name, "top_k") {
+                &mut top_k
+            } else if self.ident_matches_lower(name, "mode") {
+                &mut mode
+            } else if self.ident_matches_lower(name, "max_work") {
+                &mut max_work
+            } else {
+                return Err(semantic("unknown vector index option"));
             };
             if slot.replace(self.literal(&arg.expression)?).is_some() {
                 return Err(semantic("duplicate vector index option"));
@@ -1054,5 +1276,53 @@ impl Lowerer<'_> {
             candidates,
             top_k: top_k.ok_or_else(required)?,
         })
+    }
+}
+
+#[cfg(test)]
+mod owned_expr_zero_clone_tests {
+    use crate::prepare_postgres_sql;
+
+    #[test]
+    fn name_column_and_keyword_lowering_preserve_semantics_and_errors() {
+        // 1. 1-part, 2-part, quoted with "" escape, and 3-part rejected table names.
+        assert!(prepare_postgres_sql("SELECT a FROM Users").is_ok());
+        assert!(prepare_postgres_sql("SELECT public.a FROM Public.Users").is_ok());
+        assert!(prepare_postgres_sql("SELECT \"my\"\"col\" FROM \"my\"\"tbl\"").is_ok());
+        let bad_tbl = prepare_postgres_sql("SELECT a FROM a.b.c").unwrap_err();
+        assert!(bad_tbl
+            .to_string()
+            .contains("PostgreSQL SELECT currently supports one- or two-part table names"));
+
+        // 2. 3-part column rejected, and 3-part column containing '\0' preserves null-byte error.
+        let bad_col = prepare_postgres_sql("SELECT a.b.c FROM t").unwrap_err();
+        assert!(bad_col
+            .to_string()
+            .contains("PostgreSQL SELECT currently supports one- or two-part column names"));
+        let nul_col = prepare_postgres_sql("SELECT a.\"b\0\".c FROM t").unwrap_err();
+        assert!(nul_col
+            .to_string()
+            .contains("column references cannot contain a null byte"));
+
+        // 3. Timestamp keywords, typed strings, and casts.
+        assert!(prepare_postgres_sql(
+            "SELECT Current_Timestamp, LocalTimestamp, NOW(), TIMESTAMP '2026-12-31 00:00:00', CAST(x AS TEXT), CAST(x AS TimeStampTz) FROM t"
+        )
+        .is_ok());
+        let bad_now = prepare_postgres_sql("SELECT now(1) FROM t").unwrap_err();
+        assert!(bad_now.to_string().contains("now() takes no arguments"));
+        let bad_ts = prepare_postgres_sql("SELECT CURRENT_TIMESTAMP() FROM t").unwrap_err();
+        assert!(bad_ts
+            .to_string()
+            .contains("CURRENT_TIMESTAMP takes no parentheses without a precision"));
+
+        // 4. Table-function option case rules: unquoted TOP_K / quoted "top_k" accepted, quoted "TOP_K" rejected.
+        assert!(prepare_postgres_sql("SELECT * FROM text_search('idx', 'q', TOP_K => 5)").is_ok());
+        assert!(
+            prepare_postgres_sql("SELECT * FROM text_search('idx', 'q', \"top_k\" => 5)").is_ok()
+        );
+        let bad_opt = prepare_postgres_sql("SELECT * FROM text_search('idx', 'q', \"TOP_K\" => 5)")
+            .unwrap_err();
+        assert!(bad_opt.to_string().contains("unknown text_search option"));
     }
 }

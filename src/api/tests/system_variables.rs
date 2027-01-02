@@ -358,7 +358,7 @@ fn cypher_system_hints_allow_query_parameters_but_require_literal_hint_values() 
 
 #[test]
 fn set_system_variables_reject_invalid_values_without_wal() {
-    let path = unique_test_dir("set_system_variables_invalid_without_wal");
+    let path = TestDir::new("set_system_variables_invalid_without_wal");
     let mut db = Database::open(&path).unwrap();
     db.query("CREATE (:Memory {id: 'stable'})").unwrap();
     let graph_commit_epoch = db.runtime.get().unwrap().store.commit_epoch();

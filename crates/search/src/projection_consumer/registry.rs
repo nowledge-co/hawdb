@@ -16,6 +16,7 @@ use super::{SearchProjectionConsumerId, SearchProjectionConsumerState};
 use hawdb_core::{HawDBError, Result, Uuid};
 use hawdb_integrity::IntegrityHasher;
 use hawdb_storage::file_io::{File, OpenOptions};
+use hawdb_storage::ports::{ObjectStorePort, ObjectVersion, PutCondition, StoragePortError};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::{Read, Write};
@@ -24,7 +25,20 @@ use std::path::{Path, PathBuf};
 pub const MAX_CONSUMERS: usize = 64;
 const MAX_REGISTRY_BYTES: usize = 64 * 1024;
 const REGISTRY_FILE: &str = "projection_consumers.meta";
+/// Logical object key matching the embedded [`REGISTRY_FILE`] envelope.
+pub const REGISTRY_OBJECT_KEY: &str = REGISTRY_FILE;
 const PROTOCOL: &str = "hawdb-projection-consumers-v2";
+
+/// Outcome of loading [`ConsumerRegistry`] through an [`ObjectStorePort`].
+///
+/// Preserves the object's conditional-write version token even when decoding
+/// fails closed so callers do not blindly overwrite an existing corrupt object
+/// with `PutCondition::IfAbsent`.
+#[derive(Debug)]
+pub struct LoadedConsumerRegistry {
+    pub registry: ConsumerRegistry,
+    pub version: Option<ObjectVersion>,
+}
 
 // Declaration order is lexicographic for canonical payload serialization.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -155,6 +169,87 @@ impl ConsumerRegistry {
         }
     }
 
+    /// Loads [`ConsumerRegistry`] from a storage-neutral [`ObjectStorePort`],
+    /// preserving fail-closed semantics identical to [`Self::load`].
+    pub fn load_from_port(
+        port: &dyn ObjectStorePort,
+        key: &str,
+        identity: Option<Uuid>,
+    ) -> LoadedConsumerRegistry {
+        match port.get(key) {
+            Ok(Some(value)) => {
+                let version = Some(value.metadata.version);
+                let byte_len = value.bytes.len() as u64;
+                if value.metadata.byte_length != byte_len
+                    || value.metadata.byte_length > MAX_REGISTRY_BYTES as u64
+                    || value.bytes.len() > MAX_REGISTRY_BYTES
+                {
+                    return LoadedConsumerRegistry {
+                        registry: Self {
+                            database_uuid: identity,
+                            unavailable: true,
+                            ..Self::default()
+                        },
+                        version,
+                    };
+                }
+                let registry = match decode(&value.bytes) {
+                    Ok(payload) => Self {
+                        database_uuid: payload.database_uuid.parse().ok(),
+                        records: payload
+                            .consumers
+                            .into_iter()
+                            .map(|record| (record.id.clone(), record))
+                            .collect(),
+                        ..Self::default()
+                    },
+                    Err(_) => Self {
+                        database_uuid: identity,
+                        unavailable: true,
+                        ..Self::default()
+                    },
+                };
+                LoadedConsumerRegistry { registry, version }
+            }
+            Ok(None) => LoadedConsumerRegistry {
+                registry: Self {
+                    database_uuid: identity,
+                    unavailable: identity.is_some(),
+                    ..Self::default()
+                },
+                version: None,
+            },
+            Err(_) => LoadedConsumerRegistry {
+                registry: Self {
+                    database_uuid: identity,
+                    unavailable: true,
+                    ..Self::default()
+                },
+                version: None,
+            },
+        }
+    }
+
+    /// Conditionally writes this registry envelope through `port`, using
+    /// `PutCondition::IfAbsent` when `expected_version` is `None` or
+    /// `PutCondition::IfVersionMatches(version)` when `Some(version)`.
+    pub fn publish_to_port(
+        &self,
+        port: &dyn ObjectStorePort,
+        key: &str,
+        expected_version: Option<ObjectVersion>,
+    ) -> Result<ObjectVersion> {
+        let bytes = self.encoded()?;
+        let condition = match expected_version {
+            Some(version) => PutCondition::IfVersionMatches(version),
+            None => PutCondition::IfAbsent,
+        };
+        let metadata = port
+            .put(key, &bytes, condition)
+            .map_err(port_error_to_hawdb)?;
+        Ok(metadata.version)
+    }
+
     fn encoded(&self) -> Result<Vec<u8>> {
         let identity = self
             .database_uuid
@@ -230,11 +325,13 @@ impl ConsumerRegistry {
                 .open(&temporary)?;
             let guard = Temporary(temporary.clone());
             file.write_all(&bytes)?;
-            file.sync_all()?;
+            // Consumer registry metadata must persist immediately even under a
+            // live DeferredSyncScope (#2720).
+            file.sync_all_forced()?;
             guard
         };
         before_replace()?;
-        hawdb_storage::durability::durable_replace_file(&temporary, &target)?;
+        hawdb_storage::durability::durable_replace_file_now(&temporary, &target)?;
         drop(guard);
         after_replace()?;
         Ok(())
@@ -352,6 +449,10 @@ fn digest(bytes: &[u8]) -> String {
 
 fn invalid(detail: &str) -> HawDBError {
     HawDBError::Storage(format!("invalid projection consumer registry: {detail}"))
+}
+
+fn port_error_to_hawdb(error: StoragePortError) -> HawDBError {
+    HawDBError::Storage(format!("projection consumer registry port error: {error}"))
 }
 
 fn bounded_records<'de, D: serde::Deserializer<'de>>(
@@ -488,5 +589,289 @@ mod tests {
         payload.consumers.truncate(2);
         payload.consumers[1].id = payload.consumers[0].id.clone();
         assert!(decode(&encode(payload)).is_err());
+    }
+
+    use hawdb_storage::ports::{ObjectMetadata, ObjectValue, StoragePortResult};
+    use std::sync::Mutex;
+
+    #[derive(Default)]
+    struct MemoryObjectStore {
+        state: Mutex<MemoryState>,
+    }
+
+    #[derive(Default)]
+    struct MemoryState {
+        next_version: u64,
+        objects: BTreeMap<String, ObjectValue>,
+        fail_get: Option<StoragePortError>,
+        fail_put: Option<StoragePortError>,
+    }
+
+    impl ObjectStorePort for MemoryObjectStore {
+        fn head(&self, key: &str) -> StoragePortResult<Option<ObjectMetadata>> {
+            let state = self.state.lock().unwrap();
+            Ok(state.objects.get(key).map(|v| v.metadata.clone()))
+        }
+
+        fn get(&self, key: &str) -> StoragePortResult<Option<ObjectValue>> {
+            let state = self.state.lock().unwrap();
+            if let Some(error) = &state.fail_get {
+                return Err(error.clone());
+            }
+            Ok(state.objects.get(key).cloned())
+        }
+
+        fn put(
+            &self,
+            key: &str,
+            bytes: &[u8],
+            condition: PutCondition,
+        ) -> StoragePortResult<ObjectMetadata> {
+            let mut state = self.state.lock().unwrap();
+            if let Some(error) = &state.fail_put {
+                return Err(error.clone());
+            }
+            let current = state.objects.get(key).map(|v| v.metadata.version.clone());
+            match condition {
+                PutCondition::Unconditional => {}
+                PutCondition::IfAbsent => {
+                    if current.is_some() {
+                        return Err(StoragePortError::AlreadyExists {
+                            key: key.to_owned(),
+                        });
+                    }
+                }
+                PutCondition::IfVersionMatches(expected) => {
+                    if current.as_ref() != Some(&expected) {
+                        return Err(StoragePortError::PreconditionFailed {
+                            key: key.to_owned(),
+                            expected: Some(expected),
+                            actual: current,
+                        });
+                    }
+                }
+            }
+            state.next_version += 1;
+            let metadata = ObjectMetadata {
+                key: key.to_owned(),
+                version: ObjectVersion::new(format!("v{}", state.next_version)),
+                byte_length: bytes.len() as u64,
+                sha256: None,
+            };
+            state.objects.insert(
+                key.to_owned(),
+                ObjectValue {
+                    metadata: metadata.clone(),
+                    bytes: bytes.to_vec(),
+                },
+            );
+            Ok(metadata)
+        }
+
+        fn delete(
+            &self,
+            key: &str,
+            expected_version: Option<&ObjectVersion>,
+        ) -> StoragePortResult<()> {
+            let mut state = self.state.lock().unwrap();
+            let current = state.objects.get(key).map(|v| v.metadata.version.clone());
+            if let Some(expected) = expected_version
+                && current.as_ref() != Some(expected)
+            {
+                return Err(StoragePortError::PreconditionFailed {
+                    key: key.to_owned(),
+                    expected: Some(expected.clone()),
+                    actual: current,
+                });
+            }
+            state.objects.remove(key);
+            Ok(())
+        }
+    }
+
+    fn sample_registry() -> ConsumerRegistry {
+        let p = payload();
+        ConsumerRegistry {
+            database_uuid: p.database_uuid.parse().ok(),
+            records: p.consumers.into_iter().map(|r| (r.id.clone(), r)).collect(),
+            ..ConsumerRegistry::default()
+        }
+    }
+
+    #[test]
+    fn port_round_trip_cas_and_fail_closed_errors() {
+        let store = MemoryObjectStore::default();
+        let mut reg = sample_registry();
+        let id = reg.database_uuid;
+
+        // Absent object matches embedded `load` semantics.
+        let empty = ConsumerRegistry::load_from_port(&store, REGISTRY_OBJECT_KEY, id);
+        assert!(empty.version.is_none());
+        assert!(empty.registry.unavailable);
+        assert!(empty.registry.records.is_empty());
+
+        let absent_no_id = ConsumerRegistry::load_from_port(&store, REGISTRY_OBJECT_KEY, None);
+        assert!(!absent_no_id.registry.unavailable);
+        assert!(absent_no_id.version.is_none());
+
+        // First publish uses IfAbsent.
+        let v1 = reg
+            .publish_to_port(&store, REGISTRY_OBJECT_KEY, None)
+            .expect("initial IfAbsent publish");
+        assert_eq!(v1, ObjectVersion::new("v1"));
+
+        // Second IfAbsent fails without overwriting.
+        let err = reg
+            .publish_to_port(&store, REGISTRY_OBJECT_KEY, None)
+            .unwrap_err();
+        assert!(err.to_string().contains("already exists"), "{err}");
+
+        // CAS update with current version advances to v2.
+        reg.records
+            .get_mut("main")
+            .unwrap()
+            .durable_complete_through_epoch = 4;
+        let v2 = reg
+            .publish_to_port(&store, REGISTRY_OBJECT_KEY, Some(v1.clone()))
+            .expect("CAS update");
+        assert_eq!(v2, ObjectVersion::new("v2"));
+
+        // Stale version fails with PreconditionFailed.
+        let stale = reg
+            .publish_to_port(&store, REGISTRY_OBJECT_KEY, Some(v1))
+            .unwrap_err();
+        assert!(
+            stale.to_string().contains("conditional write failed"),
+            "{stale}"
+        );
+
+        let loaded = ConsumerRegistry::load_from_port(&store, REGISTRY_OBJECT_KEY, id);
+        assert!(!loaded.registry.unavailable);
+        assert_eq!(loaded.version, Some(v2.clone()));
+        assert_eq!(
+            loaded.registry.records["main"].durable_complete_through_epoch,
+            4
+        );
+
+        // Tampered payload fails closed while keeping the existing version token.
+        {
+            let mut state = store.state.lock().unwrap();
+            let obj = state.objects.get_mut(REGISTRY_OBJECT_KEY).unwrap();
+            let tampered = String::from_utf8(obj.bytes.clone()).unwrap().replace(
+                "\"durable_complete_through_epoch\":4",
+                "\"durable_complete_through_epoch\":9",
+            );
+            obj.bytes = tampered.into_bytes();
+            obj.metadata.byte_length = obj.bytes.len() as u64;
+        }
+        let corrupt = ConsumerRegistry::load_from_port(&store, REGISTRY_OBJECT_KEY, id);
+        assert!(corrupt.registry.unavailable);
+        assert_eq!(corrupt.version, Some(v2.clone()));
+
+        // Metadata byte_length mismatch fails closed.
+        {
+            let mut state = store.state.lock().unwrap();
+            let obj = state.objects.get_mut(REGISTRY_OBJECT_KEY).unwrap();
+            obj.bytes = reg.encoded().unwrap();
+            obj.metadata.byte_length = obj.bytes.len() as u64 + 1;
+        }
+        let mismatch = ConsumerRegistry::load_from_port(&store, REGISTRY_OBJECT_KEY, id);
+        assert!(mismatch.registry.unavailable);
+        assert_eq!(mismatch.version, Some(v2.clone()));
+
+        // Oversize payload fails closed.
+        {
+            let mut state = store.state.lock().unwrap();
+            let obj = state.objects.get_mut(REGISTRY_OBJECT_KEY).unwrap();
+            obj.bytes = vec![b' '; MAX_REGISTRY_BYTES + 1];
+            obj.metadata.byte_length = obj.bytes.len() as u64;
+        }
+        let oversize = ConsumerRegistry::load_from_port(&store, REGISTRY_OBJECT_KEY, id);
+        assert!(oversize.registry.unavailable);
+        assert_eq!(oversize.version, Some(v2));
+
+        // Unavailable port fails closed on both get and put.
+        {
+            let mut state = store.state.lock().unwrap();
+            state.fail_get = Some(StoragePortError::Unavailable("backend down".into()));
+            state.fail_put = Some(StoragePortError::Unavailable("backend down".into()));
+        }
+        let down = ConsumerRegistry::load_from_port(&store, REGISTRY_OBJECT_KEY, id);
+        assert!(down.registry.unavailable);
+        assert!(down.version.is_none());
+        let put_err = reg
+            .publish_to_port(&store, REGISTRY_OBJECT_KEY, None)
+            .unwrap_err();
+        assert!(put_err.to_string().contains("unavailable"), "{put_err}");
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn local_object_store_port_matches_embedded_registry_bytes_and_cas() {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static SEQ: AtomicU64 = AtomicU64::new(0);
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!(
+            "hawdb_registry_port_parity_{}_{nanos}_{}",
+            std::process::id(),
+            SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let mut reg = sample_registry();
+        let id = reg.database_uuid;
+        let embedded_bytes = reg.encoded().unwrap();
+
+        // 1. Write via embedded publish, read via LocalObjectStorePort.
+        reg.publish(&dir, || Ok(()), || Ok(())).unwrap();
+        let disk_after_embedded = std::fs::read(dir.join(REGISTRY_FILE)).unwrap();
+        assert_eq!(disk_after_embedded, embedded_bytes);
+
+        let port = hawdb_storage::ports::LocalObjectStorePort::open(&dir).unwrap();
+        let loaded = ConsumerRegistry::load_from_port(&port, REGISTRY_OBJECT_KEY, id);
+        assert!(!loaded.registry.unavailable);
+        assert_eq!(loaded.registry.database_uuid, reg.database_uuid);
+        assert_eq!(loaded.registry.records, reg.records);
+        let v1 = loaded.version.expect("embedded file has local version");
+
+        // 2. Advance via publish_to_port, verify byte-for-byte parity & embedded load.
+        reg.records
+            .get_mut("main")
+            .unwrap()
+            .durable_complete_through_epoch = 6;
+        let expected_v2_bytes = reg.encoded().unwrap();
+        let v2 = reg
+            .publish_to_port(&port, REGISTRY_OBJECT_KEY, Some(v1.clone()))
+            .expect("LocalObjectStorePort CAS update");
+        assert_ne!(v1, v2);
+        let disk_after_port = std::fs::read(dir.join(REGISTRY_FILE)).unwrap();
+        assert_eq!(disk_after_port, expected_v2_bytes);
+
+        let reloaded_embedded = ConsumerRegistry::load(Some(&dir), id);
+        assert!(!reloaded_embedded.unavailable);
+        assert_eq!(reloaded_embedded.database_uuid, reg.database_uuid);
+        assert_eq!(reloaded_embedded.records, reg.records);
+
+        // 3. Stale CAS rejects without modifying disk bytes.
+        reg.records
+            .get_mut("main")
+            .unwrap()
+            .durable_complete_through_epoch = 8;
+        let err = reg
+            .publish_to_port(&port, REGISTRY_OBJECT_KEY, Some(v1))
+            .unwrap_err();
+        assert!(
+            err.to_string().contains("conditional write failed"),
+            "{err}"
+        );
+        assert_eq!(
+            std::fs::read(dir.join(REGISTRY_FILE)).unwrap(),
+            expected_v2_bytes
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -308,7 +308,8 @@ fn index_coverage_keeps_primary_keys_and_fails_closed() {
     let schema = state.table_schema("docs").unwrap();
     for required in 0..32 {
         let fields = expected_fields(&state, &[("docs", required)]);
-        let plan = RelationalFieldPlan::new(fields.clone(), fields.clone(), fields);
+        let fields = Arc::new(fields);
+        let plan = RelationalFieldPlan::new(Arc::clone(&fields), Arc::clone(&fields), fields);
         for indexed in 0..32 {
             let columns = COLUMNS
                 .iter()
@@ -477,4 +478,47 @@ fn field_planning_differential_campaign() {
     eprintln!(
         "field planning: 128 seeds, 8192 cases, 32768 exact map comparisons; shapes={exercised:?}"
     );
+}
+
+#[test]
+fn wide_table_over_64_columns_and_self_join_union_correctly() {
+    let mut state = RelationalState::default();
+    let cols = (0..65)
+        .map(|i| {
+            if i == 0 {
+                "c0 BIGINT PRIMARY KEY".to_string()
+            } else {
+                format!("c{i} BIGINT")
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(", ");
+    let ddl = crate::compile_relational_statement_sql(
+        &format!("CREATE TABLE wide ({cols})"),
+        &[],
+        &state,
+    )
+    .unwrap();
+    state = state
+        .stage_transaction(ddl, Default::default(), Default::default())
+        .unwrap();
+
+    let sel_cols = select("SELECT c0, c64 FROM wide WHERE c1 = 7");
+    let plan = plan_relational_execution_field_plan(&sel_cols, &state, false).unwrap();
+    assert_eq!(plan.scan_fields("wide").unwrap(), &[0, 1, 64]);
+    assert_eq!(plan.output_fields("wide").unwrap(), &[0, 1, 64]);
+    assert_eq!(plan.scan_hydration_fields("wide").unwrap(), &[0, 1, 64]);
+    assert_eq!(plan.output_hydration_fields("wide").unwrap(), &[0, 1, 64]);
+
+    let sel_all = select("SELECT * FROM wide");
+    let plan_all = plan_relational_execution_field_plan(&sel_all, &state, false).unwrap();
+    let expected: Vec<usize> = (0..65).collect();
+    assert_eq!(plan_all.scan_fields("wide").unwrap(), expected.as_slice());
+
+    let docs_state = state_with_order(&[0, 1, 2, 3, 4]);
+    let self_join = select("SELECT a.id, b.amount FROM docs a JOIN docs b ON a.id = b.id");
+    let join_plan = plan_relational_execution_field_plan(&self_join, &docs_state, false).unwrap();
+    assert_eq!(join_plan.scan_fields("docs").unwrap(), &[0, 2]);
+    assert_eq!(join_plan.output_fields("docs").unwrap(), &[0, 2]);
+    assert_eq!(join_plan.scan_hydration_fields("docs").unwrap(), &[0, 2]);
 }

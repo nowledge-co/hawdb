@@ -20,10 +20,10 @@
 use hawdb_core::{HawDBError, Result};
 use hawdb_ddl::{object_state_to_core, property_type_to_core, table_kind_to_core};
 use hawdb_plan_cypher::{PhysicalPlan, RelationshipOnCreateValue, SetValue};
-use hawdb_storage::mutation::{
+use hawdb_storage_contracts::mutation::{
     ConnectedNodesCreate, GraphMutation, MatchedRelationshipCopyMerge, MatchedRelationshipCreate,
     MatchedRelationshipMerge, MatchedRelationshipRetargetMerge,
-    MatchedRelationshipSourceRetargetMerge, NodeSetAssignment, NodeSetValue,
+    MatchedRelationshipSourceRetargetMerge, NodeSetAssignment, NodeSetValue, NodeTableColumnSpec,
     RelationshipOnCreatePropertyValue, RelationshipSetAssignment, RelationshipTargetNodeDelete,
 };
 
@@ -38,7 +38,8 @@ mod returns;
 mod staged;
 pub use match_set::{
     affected_rows_exceeded, match_set_account, match_set_row_bytes, resolve_match_set,
-    MatchSetOutcome, MatchSetRecord,
+    resolve_match_set_with_relationship_merge, MatchSetOutcome, MatchSetRecord,
+    RelationshipMergeReturnContext,
 };
 pub use preflight::{
     commit_staged_mutations, commit_staged_mutations_counted, commit_staged_mutations_with_output,
@@ -85,6 +86,25 @@ pub fn mutation_command(plan: &PhysicalPlan) -> Result<Option<GraphMutation>> {
         PhysicalPlan::CreateNodeTable { name } => {
             Ok(Some(GraphMutation::CreateNodeTable { name: name.clone() }))
         }
+        PhysicalPlan::CreateNodeTableWithSchema {
+            name,
+            if_not_exists,
+            columns,
+            primary_key,
+        } => Ok(Some(GraphMutation::CreateNodeTableWithSchema {
+            name: name.clone(),
+            if_not_exists: *if_not_exists,
+            columns: columns
+                .iter()
+                .map(|col| NodeTableColumnSpec {
+                    name: col.name.clone(),
+                    value_type: property_type_to_core(col.value_type),
+                    nullable: col.nullable,
+                    default: col.default.clone(),
+                })
+                .collect(),
+            primary_key: primary_key.clone(),
+        })),
         PhysicalPlan::CreateRelationshipTable { name } => {
             Ok(Some(GraphMutation::CreateRelationshipTable {
                 name: name.clone(),
@@ -124,6 +144,17 @@ pub fn mutation_command(plan: &PhysicalPlan) -> Result<Option<GraphMutation>> {
             table: table.clone(),
             property: property.clone(),
             state: object_state_to_core(*state),
+        })),
+        PhysicalPlan::AlterPropertyDefault {
+            table_kind,
+            table,
+            property,
+            default,
+        } => Ok(Some(GraphMutation::AlterPropertyDefault {
+            table_kind: table_kind_to_core(*table_kind),
+            table: table.clone(),
+            property: property.clone(),
+            default: default.clone(),
         })),
         PhysicalPlan::CreateIndex { label, property } => Ok(Some(GraphMutation::CreateIndex {
             label: label.clone(),
@@ -576,6 +607,7 @@ pub fn mutation_command(plan: &PhysicalPlan) -> Result<Option<GraphMutation>> {
         | PhysicalPlan::RelationshipSeededNodeScan { .. }
         | PhysicalPlan::NodeProjectionScanExec { .. }
         | PhysicalPlan::SourceSegmentScan { .. }
+        | PhysicalPlan::UnionAllExec { .. }
         | PhysicalPlan::NodeCartesianProductExec { .. }
         | PhysicalPlan::HashJoinExec { .. }
         | PhysicalPlan::NodeColumnLookupExec { .. }
@@ -611,6 +643,7 @@ pub fn mutation_command(plan: &PhysicalPlan) -> Result<Option<GraphMutation>> {
         | PhysicalPlan::TextSeedScan { .. }
         | PhysicalPlan::UnwindMutation { .. }
         | PhysicalPlan::UnwindExec { .. }
+        | PhysicalPlan::PositionedUnwindExec { .. }
         | PhysicalPlan::UnwindRowsExec { .. }
         | PhysicalPlan::LoadCsvMutation { .. }
         | PhysicalPlan::LoadCsvExec { .. }

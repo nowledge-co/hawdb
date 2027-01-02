@@ -67,6 +67,14 @@ unsafe extern "system" {
         bytes: u32,
         class: i32,
     ) -> i32;
+    #[link_name = "NtQueryVolumeInformationFile"]
+    fn nt_query_volume_information_file(
+        file: *mut c_void,
+        io_status: *mut IoStatusBlock,
+        information: *mut c_void,
+        bytes: u32,
+        class: i32,
+    ) -> i32;
 }
 #[link(name = "kernel32")]
 unsafe extern "system" {
@@ -89,6 +97,12 @@ const SYNCHRONOUS_NONALERT: u32 = 0x20;
 const OPEN_REPARSE_POINT: u32 = 0x0020_0000;
 const ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
 
+fn ntstatus_to_io_error(status: i32) -> io::Error {
+    // SAFETY: `RtlNtStatusToDosError` is a pure NTSTATUS-to-Win32 error translation taking only an integer.
+    let code = unsafe { status_to_error(status) } as i32;
+    io::Error::from_raw_os_error(code)
+}
+
 pub(super) fn link_child_new(
     source: &std::fs::File,
     source_name: ChildName<'_>,
@@ -96,7 +110,9 @@ pub(super) fn link_child_new(
     target: &std::fs::File,
     target_name: ChildName<'_>,
     context: &FileOpenContext,
-) -> io::Result<()> {
+    cancel: &mut dyn FnMut() -> io::Result<()>,
+) -> Result<bool, CopyChildError> {
+    cancel().map_err(CopyChildError::plain)?;
     #[repr(C)]
     struct FileLinkInformation {
         replace_if_exists: u8,
@@ -107,15 +123,17 @@ pub(super) fn link_child_new(
     // Modern Windows hard-link creation requires FILE_WRITE_ATTRIBUTES.
     // Open through the captured source directory and compare the fresh handle
     // before the first target effect; no saved path or reparse traversal.
-    let _permit = context.acquire(DescriptorKind::Transient)?;
-    let input = relative_open(source, source_name, 0x100, false)?;
-    if crate::native_file_identity::of_file(&input)?
-        != crate::native_file_identity::of_file(expected)?
+    let _permit = context
+        .acquire(DescriptorKind::Transient)
+        .map_err(CopyChildError::plain)?;
+    let input = relative_open(source, source_name, 0x100, false).map_err(CopyChildError::plain)?;
+    if crate::native_file_identity::of_file(&input).map_err(CopyChildError::plain)?
+        != crate::native_file_identity::of_file(expected).map_err(CopyChildError::plain)?
     {
-        return Err(io::Error::new(
+        return Err(CopyChildError::plain(io::Error::new(
             io::ErrorKind::InvalidData,
             "immutable link source binding changed",
-        ));
+        )));
     }
     let mut information = FileLinkInformation {
         replace_if_exists: 0,
@@ -145,12 +163,29 @@ pub(super) fn link_child_new(
         )
     };
     if result < 0 {
-        Err(io::Error::from_raw_os_error(
-            unsafe { status_to_error(result) } as i32,
-        ))
+        Err(CopyChildError::plain(ntstatus_to_io_error(result)))
     } else {
-        Ok(())
+        Ok(false)
     }
+}
+
+pub(super) fn remove_copied_child_staging(
+    _root: &std::fs::File,
+    _name: ChildName<'_>,
+    identity: &mut CopiedLinkIdentity,
+) -> io::Result<()> {
+    match *identity {}
+}
+
+pub(super) fn matches_copied_child_file(
+    _root: &std::fs::File,
+    _name: ChildName<'_>,
+    _file: &std::fs::File,
+) -> io::Result<bool> {
+    Err(io::Error::new(
+        io::ErrorKind::Unsupported,
+        "copied link verification is only used on Unix copy-fallback platforms",
+    ))
 }
 
 pub(super) fn create_directory(root: &std::fs::File, name: ChildName<'_>) -> io::Result<()> {
@@ -266,10 +301,7 @@ pub(super) fn replace_control(
         )
     };
     if result < 0 {
-        // SAFETY: converts the returned NTSTATUS without dereferencing pointers.
-        Err(io::Error::from_raw_os_error(
-            unsafe { status_to_error(result) } as i32,
-        ))
+        Err(ntstatus_to_io_error(result))
     } else {
         Ok(())
     }
@@ -428,10 +460,7 @@ fn relative_open_encoded_raw(
         )
     };
     if result < 0 {
-        // SAFETY: pure documented NTSTATUS-to-Win32 error conversion.
-        return Err(io::Error::from_raw_os_error(
-            unsafe { status_to_error(result) } as i32,
-        ));
+        return Err(ntstatus_to_io_error(result));
     }
     if handle.is_null() || handle == std::ptr::without_provenance_mut(usize::MAX) {
         return Err(io::Error::other(
@@ -595,11 +624,10 @@ fn visit_native_units(
             return Ok(());
         } // STATUS_NO_MORE_FILES
         if result != 0 {
-            // SAFETY: pure NTSTATUS translation; overflow/pending are errors,
-            // never a successfully truncated enumeration.
+            // Overflow/pending are errors, never a successfully truncated enumeration.
             return Err(report_cursor_error(
                 "query directory entries",
-                io::Error::from_raw_os_error(unsafe { status_to_error(result) } as i32),
+                ntstatus_to_io_error(result),
             ));
         }
         // SAFETY: fixed initialized scratch, borrowed only until next query.
@@ -722,4 +750,47 @@ pub(super) fn matches_child_file(
         crate::native_file_identity::of_file(file)?
             == crate::native_file_identity::of_file(&named)?,
     )
+}
+
+pub(super) fn volume_space(root: &std::fs::File) -> io::Result<(u64, u64)> {
+    const FILE_FS_FULL_SIZE_INFORMATION: i32 = 7;
+    #[repr(C)]
+    struct FileFsFullSizeInformation {
+        total_allocation_units: i64,
+        caller_available_allocation_units: i64,
+        actual_available_allocation_units: i64,
+        sectors_per_allocation_unit: u32,
+        bytes_per_sector: u32,
+    }
+    let mut io_status = IoStatusBlock {
+        status_or_pointer: 0,
+        information: 0,
+    };
+    let mut info = std::mem::MaybeUninit::<FileFsFullSizeInformation>::zeroed();
+    // SAFETY: `root` is a valid directory handle; `io_status` and `info` are
+    // writable buffers matching `FILE_FS_FULL_SIZE_INFORMATION` (class 7).
+    let status = unsafe {
+        nt_query_volume_information_file(
+            root.as_raw_handle(),
+            &mut io_status,
+            info.as_mut_ptr().cast(),
+            std::mem::size_of::<FileFsFullSizeInformation>() as u32,
+            FILE_FS_FULL_SIZE_INFORMATION,
+        )
+    };
+    if status < 0 {
+        return Err(ntstatus_to_io_error(status));
+    }
+    // SAFETY: `NtQueryVolumeInformationFile` succeeded and initialized `info`.
+    let info = unsafe { info.assume_init() };
+    let total_units = u64::try_from(info.total_allocation_units)
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "negative volume size"))?;
+    let available_units = u64::try_from(info.caller_available_allocation_units)
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "negative available size"))?;
+    let cluster = u64::from(info.sectors_per_allocation_unit)
+        .saturating_mul(u64::from(info.bytes_per_sector));
+    Ok((
+        available_units.saturating_mul(cluster),
+        total_units.saturating_mul(cluster),
+    ))
 }

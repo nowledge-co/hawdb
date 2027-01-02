@@ -177,17 +177,34 @@ fn vector_index_incremental_admission_is_typed_and_refuses_before_publication() 
         &fixture.0.join("database/branches"),
     )
     .unwrap();
+    let short_wait = std::time::Duration::from_millis(200);
+    let started = std::time::Instant::now();
     let error = db
-        .catch_up_vector_index(&mut consumer, Default::default())
+        .catch_up_vector_index(
+            &mut consumer,
+            VectorIndexBuildOptions {
+                task: RuntimeTaskContext::default().with_admission_wait(short_wait),
+                ..Default::default()
+            },
+        )
         .unwrap_err();
+    let elapsed = started.elapsed();
     assert!(
         matches!(
             error,
             VectorIndexBuildError::Consumer(crate::SearchProjectionConsumerError::Database(
-                crate::HawDBError::BranchBusy { .. }
+                crate::HawDBError::BranchBusy {
+                    resource: "branch catalog metadata",
+                    waited: Some(_),
+                    ..
+                }
             ))
         ),
         "expected typed metadata contention: {error:?}"
+    );
+    assert!(
+        elapsed >= short_wait && elapsed < std::time::Duration::from_secs(2),
+        "expected short catalog lock wait near {short_wait:?}, got {elapsed:?}"
     );
     assert_eq!(consumer.canonical_vector_source_epoch().unwrap(), before);
     assert_eq!(
@@ -677,7 +694,9 @@ fn vector_index_incremental_feed_refusal_preserves_the_completed_base_and_allows
     )
     .unwrap();
     let mut limited = VectorIndexBuildOptions::default();
-    limited.feed.work = NonZeroUsize::MIN;
+    let mut feed = limited.feed_limits();
+    feed.work = NonZeroUsize::MIN;
+    limited.feed = Some(feed);
     assert!(matches!(
         db.catch_up_vector_index(&mut consumer, limited),
         Err(VectorIndexBuildError::Source(
@@ -791,7 +810,10 @@ fn vector_index_canonical_completion_rejects_late_builder_mutation() {
         &fixture.0.join("late-failed"),
         registration(),
         Default::default(),
-        hawdb_search::consumer::RegisteredConsumerProjector::CanonicalVectorField,
+        crate::api::search_projection_consumer::ConsumerProducer {
+            projector: hawdb_search::consumer::RegisteredConsumerProjector::CanonicalVectorField,
+            limits: Default::default(),
+        },
         |source, index, _permit| {
             index.bind_vector_index(source.resolve_vector_index(
                 "late",
@@ -922,7 +944,7 @@ fn vector_index_incremental_admits_borrowed_keys_before_encoding_and_retries() {
     limited.source.key_bytes = NonZeroUsize::new(64).unwrap();
     let refusal = db.catch_up_vector_index(&mut consumer, limited);
     assert!(
-        matches!(refusal, Err(VectorIndexBuildError::Source(ProjectionFeedError::Callback(HawDBError::ResourceBudgetExceeded(ref error)))) if error.budget_option == "VectorIndexBuildOptions.source.key_bytes")
+        matches!(refusal, Err(VectorIndexBuildError::Source(ProjectionFeedError::Callback(HawDBError::ResourceBudgetExceeded(ref error)))) if error.budget_option == hawdb_core::ResourceBudgetOption::VectorIndexBuildOptionsSourceKeyBytes)
     );
     assert_eq!(consumer.canonical_vector_source_epoch().unwrap(), base);
     let report = db

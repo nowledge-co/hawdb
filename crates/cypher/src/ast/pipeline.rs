@@ -13,6 +13,17 @@ pub type PredicateExpression = AstNode<PropertyPredicate>;
 pub type ProcedureCall = AstNode<ProcedureCallKind>;
 pub type YieldItem = AstNode<YieldItemKind>;
 
+/// Position of the item in the input list, assigned before filtering.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ListPosition {
+    pub variable: String,
+    pub one_based: bool,
+}
+hawdb_core::impl_retained_heap_for_struct!(ListPosition {
+    variable,
+    one_based
+});
+
 /// Clauses retain their lexical order; binding determines their scopes.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct QueryPipelineKind {
@@ -21,6 +32,11 @@ pub struct QueryPipelineKind {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ClauseKind {
+    For {
+        variable: String,
+        source: ValueExpression,
+        position: ListPosition,
+    },
     Unwind {
         source: ValueExpression,
         variable: String,
@@ -42,6 +58,11 @@ pub enum ClauseKind {
     Call {
         procedure: ProcedureCall,
         yields: Vec<YieldItem>,
+    },
+    CorrelatedCall {
+        import: String,
+        pattern: Box<MatchPattern>,
+        projection: Box<ProjectionClause>,
     },
     Create(Vec<MatchPattern>),
     Merge {
@@ -138,6 +159,8 @@ pub struct RelationshipPatternKind {
     pub min_hops: usize,
     pub max_hops: usize,
     pub search: PathSearch,
+    /// Optional inline per-hop `WHERE` predicate inside `[...]`.
+    pub predicate: Option<Box<PredicateExpression>>,
 }
 
 // Written by hand so a pattern without a disjunction keeps the derived output:
@@ -156,8 +179,11 @@ impl std::fmt::Debug for RelationshipPatternKind {
             .field("direction", &self.direction)
             .field("min_hops", &self.min_hops)
             .field("max_hops", &self.max_hops)
-            .field("search", &self.search)
-            .finish()
+            .field("search", &self.search);
+        if let Some(predicate) = &self.predicate {
+            debug.field("predicate", predicate);
+        }
+        debug.finish()
     }
 }
 

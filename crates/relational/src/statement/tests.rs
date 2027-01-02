@@ -256,6 +256,63 @@ fn foreign_key_binding_ignores_partial_unique_indexes() {
 }
 
 #[test]
+fn named_pk_and_fk_constraints_report_names_in_ddl_errors_and_reject_duplicates() {
+    let state = state();
+    let tx = compile_relational_statement_sql(
+        "CREATE TABLE orders (
+            w_id BIGINT,
+            o_id BIGINT,
+            item_id BIGINT,
+            CONSTRAINT pk_orders PRIMARY KEY (w_id, o_id),
+            CONSTRAINT fk_orders_item FOREIGN KEY (item_id) REFERENCES items (id)
+        )",
+        &[],
+        &state,
+    )
+    .unwrap();
+    let [RelationalWrite::CreateTable(schema)] = tx.writes.as_slice() else {
+        panic!("expected CREATE TABLE")
+    };
+    assert_eq!(schema.primary_key, ["w_id", "o_id"]);
+    assert_eq!(schema.foreign_keys.len(), 1);
+    assert_eq!(schema.foreign_keys[0].referenced_table, "items");
+
+    for (sql, needle) in [
+        (
+            "CREATE TABLE t (a BIGINT, b BIGINT, CONSTRAINT pk_t PRIMARY KEY (a), CONSTRAINT pk_t FOREIGN KEY (b) REFERENCES items (id))",
+            "duplicate constraint name 'pk_t'",
+        ),
+        (
+            "CREATE TABLE t (a BIGINT, CONSTRAINT pk_bad PRIMARY KEY (missing))",
+            "primary key constraint 'pk_bad'",
+        ),
+        (
+            "CREATE TABLE t (a BIGINT CONSTRAINT pk_one PRIMARY KEY, b BIGINT, CONSTRAINT pk_two PRIMARY KEY (b))",
+            "constraint 'pk_two'",
+        ),
+        (
+            "CREATE TABLE t (a BIGINT PRIMARY KEY, b BIGINT, CONSTRAINT fk_missing FOREIGN KEY (b) REFERENCES nope (id))",
+            "foreign key constraint 'fk_missing'",
+        ),
+        (
+            "CREATE TABLE t (a BIGINT PRIMARY KEY, b BIGINT, CONSTRAINT fk_arity FOREIGN KEY (a, b) REFERENCES items (id))",
+            "foreign key constraint 'fk_arity'",
+        ),
+        (
+            "CREATE TABLE t (a BIGINT PRIMARY KEY, b BIGINT, CONSTRAINT fk_nonuniq FOREIGN KEY (b) REFERENCES items (name))",
+            "foreign key constraint 'fk_nonuniq'",
+        ),
+        (
+            "CREATE TABLE t (a BIGINT PRIMARY KEY, b BIGINT CONSTRAINT fk_col_missing REFERENCES nope (id))",
+            "foreign key constraint 'fk_col_missing'",
+        ),
+    ] {
+        let err = compile_relational_statement_sql(sql, &[], &state).unwrap_err();
+        assert!(err.to_string().contains(needle), "sql={sql}, err={err}");
+    }
+}
+
+#[test]
 fn returning_and_scalar_binding_stay_compilation_only() {
     let state = state();
     let id = hawdb_core::Uuid::parse_str("018f4e6a-7c1b-7cc8-8f4d-1234567890ab").unwrap();

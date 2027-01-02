@@ -645,10 +645,15 @@ fn overlapping_compaction_spool_budget_failure_preserves_the_manifest() {
     )
     .unwrap_err();
     assert!(
-        error
-            .to_string()
-            .contains("compaction input spool exceeds admission"),
-        "{error}"
+        matches!(
+            &error,
+            HawDBError::ResourceBudgetExceeded(budget)
+                if !budget.retryable
+                    && budget.resource == hawdb_core::ResourceBudgetKind::SpillBytes
+                    && budget.budget_option == hawdb_core::ResourceBudgetOption::SearchOutOfCoreGenerationBuildOptionsMaxSpoolBytes
+                    && budget.message == "compaction input spool exceeds admission"
+        ),
+        "expected typed ResourceBudgetExceeded, got {error:?}"
     );
     assert_eq!(
         fs::read(root.join(OUT_OF_CORE_MANIFEST_FILE)).unwrap(),
@@ -2356,4 +2361,455 @@ fn compaction_process_abort_worker() {
         policy(256 * 1024 * 1024),
         Default::default(),
     );
+}
+
+/// A scheduled merge that fails (here: cancelled) is not retried from scratch
+/// on every tick: the next rounds back off, do no work, and say why; the delay
+/// doubles with each consecutive failure and a completed merge clears it.
+#[test]
+#[cfg(feature = "background-maintenance")]
+fn failed_scheduled_merge_backs_off_instead_of_restarting_every_tick() {
+    use super::super::compaction::slices_for_tests::backoff;
+    use hawdb_core::time::Duration;
+
+    let root = append_only_root("scheduled_compaction_backoff", 4);
+    let reader = SearchOutOfCoreReader::open(&root).unwrap();
+    let scheduler = LocalQosScheduler::new(LocalQosPolicy::default());
+    let run = |task: RuntimeTaskContext| {
+        SearchOutOfCoreGenerationWriter::compact_scheduled_background_segments_with_context(
+            &reader,
+            &scheduler,
+            policy(256 * 1024 * 1024),
+            BackgroundWorkHint::default(),
+            Default::default(),
+            task,
+        )
+    };
+    // Large base so the first failure's window is visible; tests default to zero.
+    backoff::set_base_for_test(Some(Duration::from_secs(3600)));
+    let cancelled = || {
+        let token = RuntimeCancellationToken::new();
+        assert!(token.cancel());
+        RuntimeTaskContext::without_deadline(token)
+    };
+    assert!(run(cancelled()).is_err(), "first attempt fails");
+    // Inside the window: no merge work, no error, an explicit reason.
+    for expected_failures in [1u64, 1] {
+        let report = run(RuntimeTaskContext::default()).unwrap();
+        match report.stop_reason() {
+            SearchOutOfCoreSegmentCompactionStopReason::BackedOff {
+                failures,
+                retry_after,
+            } => {
+                assert_eq!(failures, expected_failures);
+                assert!(retry_after > Duration::from_secs(3000), "{retry_after:?}");
+            }
+            other => panic!("expected BackedOff, got {other:?}"),
+        }
+        assert!(report.compaction().is_none());
+    }
+    // The delay doubles with consecutive failures and is capped at four hours.
+    backoff::set_base_for_test(Some(Duration::ZERO));
+    assert!(run(cancelled()).is_err());
+    assert!(run(cancelled()).is_err());
+    backoff::set_base_for_test(Some(Duration::from_secs(3600)));
+    match run(RuntimeTaskContext::default()).unwrap().stop_reason() {
+        SearchOutOfCoreSegmentCompactionStopReason::BackedOff {
+            failures,
+            retry_after,
+        } => {
+            assert_eq!(failures, 3);
+            // 3600 s * 2^2 = 4 h = the cap.
+            assert!(
+                retry_after > Duration::from_secs(3 * 3600),
+                "{retry_after:?}"
+            );
+            assert!(retry_after <= Duration::from_secs(4 * 3600));
+        }
+        other => panic!("expected BackedOff, got {other:?}"),
+    }
+    // Once the window has passed, the next round runs and a completed merge
+    // clears the backoff.
+    backoff::set_base_for_test(Some(Duration::ZERO));
+    let report = run(RuntimeTaskContext::default()).unwrap();
+    assert_eq!(
+        report.stop_reason(),
+        SearchOutOfCoreSegmentCompactionStopReason::Completed
+    );
+    backoff::set_base_for_test(Some(Duration::from_secs(3600)));
+    assert!(backoff::remaining(&root).is_none());
+    backoff::set_base_for_test(Some(Duration::ZERO));
+    drop(reader);
+    fs::remove_dir_all(root).unwrap();
+}
+
+/// The production rule: a failed round that did no real work (here a
+/// pre-cancelled task) never starts a backoff, so it is retried at once.
+#[test]
+#[cfg(feature = "background-maintenance")]
+fn fast_failures_do_not_back_off_under_the_production_rule() {
+    use super::super::compaction::slices_for_tests::backoff;
+
+    let root = append_only_root("scheduled_compaction_fast_failure", 2);
+    let reader = SearchOutOfCoreReader::open(&root).unwrap();
+    let scheduler = LocalQosScheduler::new(LocalQosPolicy::default());
+    // `None` restores the real base and the real five-second minimum.
+    backoff::set_base_for_test(None);
+    for _ in 0..3 {
+        let token = RuntimeCancellationToken::new();
+        assert!(token.cancel());
+        assert!(
+            SearchOutOfCoreGenerationWriter::compact_scheduled_background_segments_with_context(
+                &reader,
+                &scheduler,
+                policy(256 * 1024 * 1024),
+                BackgroundWorkHint::default(),
+                Default::default(),
+                RuntimeTaskContext::without_deadline(token),
+            )
+            .is_err()
+        );
+        assert!(backoff::remaining(&root).is_none());
+    }
+    backoff::set_base_for_test(Some(hawdb_core::time::Duration::ZERO));
+    drop(reader);
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn compaction_rebases_cleanly_over_concurrent_append_and_epoch_advance() {
+    let root = test_dir("compaction_rebase_append_epoch");
+    let mut index = crate::SearchIndex::open(&root).unwrap();
+    index
+        .apply_projection_delta(SearchProjectionDelta {
+            upserts: vec![appended_row(0)],
+            source_graph_commit_epoch: Some(10),
+            ..Default::default()
+        })
+        .unwrap();
+    index.checkpoint().unwrap();
+    drop(index);
+    for number in 1..4 {
+        append(&root, number);
+    }
+    let reader = SearchOutOfCoreReader::open(&root).unwrap();
+    assert_eq!(reader.source_graph_commit_epoch(), Some(10));
+
+    let compaction = super::super::compaction::prepare(
+        &reader,
+        policy(256 * 1024 * 1024),
+        Default::default(),
+        RuntimeTaskContext::default(),
+        None,
+        None,
+    )
+    .unwrap()
+    .expect("two level-0 segments qualify for merge");
+    let prepared = compaction.into_prepared().unwrap();
+
+    // While compaction's build is already prepared with its stage generation,
+    // append a trailing segment and advance epoch so commit rebases above both.
+    append(&root, 4);
+    let mid = SearchOutOfCoreReader::open(&root).unwrap();
+    mid.advance_source_graph_commit_epoch(11).unwrap();
+    let active_after = SearchOutOfCoreReader::open(&root).unwrap().generation();
+    drop(mid);
+
+    let report = prepared.publish().unwrap();
+    assert_eq!(report.generation, active_after + 1);
+    assert!(report.lexical_generation < report.generation);
+    assert_eq!(report.source_graph_commit_epoch, Some(11));
+
+    // Reopen and verify recovery + cleanup both work cleanly when
+    // manifest.generation > segment.generation.
+    let reopened = SearchOutOfCoreReader::open(&root).unwrap();
+    assert_eq!(reopened.generation(), active_after + 1);
+    assert!(reopened.manifest.segments[0].generation < reopened.generation());
+    assert_eq!(reopened.source_graph_commit_epoch(), Some(11));
+    assert_eq!(reopened.document_count(), 5);
+    assert_eq!(
+        reopened.manifest.segments.len(),
+        4,
+        "compacted pair + 2 unmerged + 1 concurrent append"
+    );
+    for id in [
+        "memory:000000".to_string(),
+        "memory:000001".to_string(),
+        "memory:000002".to_string(),
+        "memory:000003".to_string(),
+        "memory:000004".to_string(),
+    ] {
+        assert_eq!(
+            reopened
+                .hydrate_documents(std::slice::from_ref(&id))
+                .unwrap()
+                .documents
+                .len(),
+            1,
+            "missing document {id} after rebased compaction"
+        );
+    }
+    drop(reopened);
+    drop(reader);
+    let recovered =
+        crate::out_of_core::recovery::recover_out_of_core_projection(&root, Default::default())
+            .unwrap();
+    assert!(
+        matches!(
+            recovered,
+            crate::out_of_core::recovery::ProjectionRecovery::Healthy { .. }
+        ),
+        "{recovered:?}"
+    );
+    let _reclaim =
+        crate::out_of_core::recovery::verify_current_and_reclaim_previous(&root).unwrap();
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn compaction_conflicts_without_resurrection_on_concurrent_update_and_delete_of_selected_docs() {
+    let root = append_only_root("compaction_conflict_update_delete", 4);
+    let reader = SearchOutOfCoreReader::open(&root).unwrap();
+    let compaction = super::super::compaction::prepare(
+        &reader,
+        policy(256 * 1024 * 1024),
+        Default::default(),
+        RuntimeTaskContext::default(),
+        None,
+        None,
+    )
+    .unwrap()
+    .expect("first pair of level-0 segments qualifies");
+
+    // Concurrently update `000001` and delete `document(0)` (both in [start..end]).
+    let mut updated = appended_row(1);
+    updated.title = "updated after prepare".into();
+    updated.body = "uniquesentineldeltaone".into();
+    let delta = SearchOutOfCoreGenerationWriter::prepare_delta(
+        &reader,
+        SearchProjectionDelta {
+            upserts: vec![updated.clone()],
+            deletes: vec![document(0).id.clone()],
+            ..Default::default()
+        },
+        Default::default(),
+    )
+    .unwrap();
+    delta.finish().unwrap();
+
+    // Compaction MUST return TransactionConflict rather than rebasing and
+    // resurrecting deleted `document(0)` or stale `000001`.
+    let conflict = compaction.finish().unwrap_err();
+    assert!(
+        matches!(conflict, HawDBError::TransactionConflict { .. }),
+        "expected TransactionConflict on concurrent mutation in compacted range, got {conflict:?}"
+    );
+
+    let after_conflict = SearchOutOfCoreReader::open(&root).unwrap();
+    assert_eq!(after_conflict.document_count(), 3);
+    let deleted_err = after_conflict
+        .hydrate_documents(std::slice::from_ref(&document(0).id))
+        .unwrap_err();
+    assert!(
+        matches!(deleted_err, HawDBError::Semantic(_)),
+        "expected Semantic missing-doc error for deleted document, got {deleted_err:?}"
+    );
+    let hydrated = after_conflict
+        .hydrate_documents(&["memory:000001".to_string()])
+        .unwrap();
+    assert_eq!(hydrated.documents.len(), 1);
+    assert_eq!(hydrated.documents[0].content, "uniquesentineldeltaone");
+
+    // Subsequent compaction on the updated manifest completes cleanly without resurrection.
+    let followup = SearchOutOfCoreGenerationWriter::compact_segments(
+        &after_conflict,
+        policy(256 * 1024 * 1024),
+        Default::default(),
+    )
+    .unwrap()
+    .expect("follow-up compaction succeeds");
+    assert!(followup.source_segment_count() >= 2);
+    let final_reader = SearchOutOfCoreReader::open(&root).unwrap();
+    assert_eq!(final_reader.document_count(), 3);
+    let deleted_final_err = final_reader
+        .hydrate_documents(std::slice::from_ref(&document(0).id))
+        .unwrap_err();
+    assert!(
+        matches!(deleted_final_err, HawDBError::Semantic(_)),
+        "deleted document resurrected: {deleted_final_err:?}"
+    );
+    let final_updated = final_reader
+        .hydrate_documents(&["memory:000001".to_string()])
+        .unwrap();
+    assert_eq!(final_updated.documents[0].content, "uniquesentineldeltaone");
+    #[cfg(feature = "full-text-search")]
+    {
+        let fresh = final_reader
+            .search_with_options(
+                "uniquesentineldeltaone",
+                None,
+                SearchMode::Text,
+                SearchQueryOptions {
+                    limit: 10,
+                    offset: 0,
+                    rank_window: None,
+                    fusion_weights: Default::default(),
+                    metadata_filters: Default::default(),
+                    policy_epoch: None,
+                },
+            )
+            .unwrap();
+        assert_eq!(fresh.result.hits.len(), 1);
+        assert_eq!(fresh.result.hits[0].id, "memory:000001");
+    }
+    drop(final_reader);
+    drop(after_conflict);
+    drop(reader);
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn allocation_initializes_above_residual_stage_generation_on_restart() {
+    let root = append_only_root("compaction_residual_stage_gen", 2);
+    let stage = root.join(".search-generation.999999.1.stage");
+    fs::create_dir_all(&stage).unwrap();
+    fs::write(stage.join("search_lexical.77.hawdb"), b"residual").unwrap();
+
+    append(&root, 2);
+    let reader = SearchOutOfCoreReader::open(&root).unwrap();
+    assert!(
+        reader.generation() >= 78,
+        "expected generation >= 78 above residual stage artifact, got {}",
+        reader.generation()
+    );
+    assert!(
+        reader.manifest.segments.last().unwrap().generation >= 78,
+        "expected segment generation >= 78"
+    );
+    drop(reader);
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn off_lease_cleanup_preserves_live_reader_pin_and_synced_selector_closure() {
+    let root = append_only_root("off_lease_cleanup_pins", 4);
+    let pinned_reader = SearchOutOfCoreReader::open(&root).unwrap();
+    let pinned_files: Vec<String> = pinned_reader
+        .manifest
+        .segments
+        .iter()
+        .map(|segment| segment.payload_file.clone())
+        .collect();
+    // Plant a SYNCED_SELECTOR_FILE pointing at the older pre-compaction closure (#2393).
+    let active_bytes = fs::read(root.join(OUT_OF_CORE_MANIFEST_FILE)).unwrap();
+    fs::write(
+        root.join(crate::out_of_core::recovery::SYNCED_SELECTOR_FILE),
+        &active_bytes,
+    )
+    .unwrap();
+
+    let report = SearchOutOfCoreGenerationWriter::compact_segments(
+        &pinned_reader,
+        policy(256 * 1024 * 1024),
+        Default::default(),
+    )
+    .unwrap()
+    .expect("compaction succeeds");
+    assert_eq!(report.source_segment_count(), 2);
+    for file in &pinned_files {
+        assert!(
+            root.join(file).exists(),
+            "off-lease cleanup deleted pinned/synced segment file {file}"
+        );
+    }
+    drop(pinned_reader);
+    fs::remove_file(root.join(crate::out_of_core::recovery::SYNCED_SELECTOR_FILE)).unwrap();
+    let reader = SearchOutOfCoreReader::open(&root).unwrap();
+    let retry = reader.retry_projection_cleanup(Default::default());
+    assert!(!retry.closure_unverified);
+    drop(reader);
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn tiered_size_ratio_cross_level_window_len_ge_3_publishes_cleanly() {
+    // Regression test for hawdb#2587: #2577 added choose_tiered_size_ratio_run
+    // which can select contiguous cross-level windows with len >= 3, while
+    // publication.rs still rejected cross-level selections whenever
+    // segment_count != 2.
+    let root = append_only_root("tiered_cross_level_pub_2587", 3);
+    let compact_fan3 = |root: &Path| {
+        let reader = SearchOutOfCoreReader::open(root).unwrap();
+        let p = SearchOutOfCoreSegmentCompactionPolicy::new(
+            NonZeroUsize::new(3).unwrap(),
+            NonZeroU64::new(256 * 1024 * 1024).unwrap(),
+        )
+        .unwrap()
+        .with_max_merge_segments(NonZeroUsize::new(3).unwrap())
+        .unwrap()
+        .with_crisis_segment_count(NonZeroUsize::new(64).unwrap());
+        SearchOutOfCoreGenerationWriter::compact_segments(&reader, p, Default::default())
+            .unwrap()
+            .unwrap();
+    };
+    let mut next_doc = 3usize;
+    let append_n = |next_doc: &mut usize, n: usize| {
+        for _ in 0..n {
+            append(&root, *next_doc);
+            *next_doc += 1;
+        }
+    };
+    // Build [L2, L1, L1, L0, L0, L0] using only real appends and fan-in-3 merges.
+    compact_fan3(&root); // [L1]
+    append_n(&mut next_doc, 3);
+    compact_fan3(&root); // [L1, L1]
+    append_n(&mut next_doc, 3);
+    compact_fan3(&root); // [L1, L1, L1]
+    compact_fan3(&root); // [L2]
+    append_n(&mut next_doc, 3);
+    compact_fan3(&root); // [L2, L1]
+    append_n(&mut next_doc, 3);
+    compact_fan3(&root); // [L2, L1, L1]
+    append_n(&mut next_doc, 3); // [L2, L1, L1, L0, L0, L0]
+
+    let reader = SearchOutOfCoreReader::open(&root).unwrap();
+    let levels: Vec<u32> = reader.manifest.segments.iter().map(|s| s.level).collect();
+    assert_eq!(levels, vec![2, 1, 1, 0, 0, 0]);
+    let before = reader.hydrate_documents(&ids(next_doc)).unwrap().documents;
+    let before_digest = reader.manifest.documents_digest;
+
+    // level_fan_in=4 ensures choose_run finds no run; tiered_trigger=6 matches.
+    let tiered_policy = SearchOutOfCoreSegmentCompactionPolicy::new(
+        NonZeroUsize::new(4).unwrap(),
+        NonZeroU64::new(256 * 1024 * 1024).unwrap(),
+    )
+    .unwrap()
+    .with_level_size_ratio(NonZeroU64::new(2).unwrap())
+    .unwrap()
+    .with_crisis_segment_count(NonZeroUsize::new(8).unwrap());
+    let report = SearchOutOfCoreGenerationWriter::compact_segments(
+        &reader,
+        tiered_policy,
+        Default::default(),
+    )
+    .unwrap()
+    .expect("tiered cross-level window should be selected");
+    assert!(
+        report.source_segment_count() >= 3,
+        "expected cross-level window len >= 3, got {}",
+        report.source_segment_count()
+    );
+    let compacted = SearchOutOfCoreReader::open(&root).unwrap();
+    assert_eq!(compacted.manifest.documents_digest, before_digest);
+    assert_eq!(
+        compacted
+            .hydrate_documents(&ids(next_doc))
+            .unwrap()
+            .documents,
+        before
+    );
+    assert_eq!(compacted.manifest.segments.len(), 1);
+    assert_eq!(compacted.manifest.segments[0].level, 3);
+    drop((reader, compacted));
+    fs::remove_dir_all(root).unwrap();
 }

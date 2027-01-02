@@ -184,6 +184,10 @@ fn vector_observability_codes_have_stable_strings() {
         VectorFallbackReasonCode::DiskAnnCacheBudgetExceeded.as_str(),
         "diskann_cache_budget_exceeded"
     );
+    assert_eq!(
+        VectorFallbackReasonCode::DiskAnnGraphUnavailable.as_str(),
+        "diskann_graph_unavailable"
+    );
 }
 
 #[test]
@@ -325,4 +329,275 @@ fn rejects_residual_filter_candidate_injection() {
         execute_vector_plan(&plan, &mut source),
         Err(VectorExecutionError::ResidualFilterAddedCandidate)
     );
+}
+
+#[test]
+fn validate_candidates_and_raw_scores_preserve_error_precedence_and_heap_fallback() {
+    let cand = |id: &str, score: f64| VectorCandidate {
+        id: id.to_string(),
+        score,
+    };
+    let raw = |id: &str, score: f64| VectorRawScore {
+        id: id.to_string(),
+        score,
+    };
+
+    // Duplicate before non-finite candidate still reports DuplicateCandidate.
+    assert_eq!(
+        validate_candidates::<&'static str>(&[cand("a", 0.9), cand("a", 0.8), cand("b", f64::NAN)]),
+        Err(VectorExecutionError::DuplicateCandidate)
+    );
+    // Non-finite before duplicate candidate still reports NonFiniteCandidateScore.
+    assert_eq!(
+        validate_candidates::<&'static str>(&[cand("a", f64::NAN), cand("b", 0.8), cand("b", 0.7)]),
+        Err(VectorExecutionError::NonFiniteCandidateScore)
+    );
+
+    let base = [cand("a", 0.9), cand("b", 0.8), cand("c", 0.7)];
+    assert_eq!(validate_raw_scores::<&'static str>(&base, &[]), Ok(()));
+    // Duplicate before NaN score reports DuplicateRawScore.
+    assert_eq!(
+        validate_raw_scores::<&'static str>(
+            &base,
+            &[raw("a", 0.9), raw("a", 0.8), raw("b", f64::NAN)]
+        ),
+        Err(VectorExecutionError::DuplicateRawScore)
+    );
+    // Duplicate before outside score reports DuplicateRawScore.
+    assert_eq!(
+        validate_raw_scores::<&'static str>(&base, &[raw("a", 0.9), raw("a", 0.8), raw("z", 0.7)]),
+        Err(VectorExecutionError::DuplicateRawScore)
+    );
+    // Non-finite checked before candidate membership.
+    assert_eq!(
+        validate_raw_scores::<&'static str>(&base, &[raw("a", 0.9), raw("z", f64::INFINITY)]),
+        Err(VectorExecutionError::NonFiniteRawScore)
+    );
+    // Outside checked before later duplicate.
+    assert_eq!(
+        validate_raw_scores::<&'static str>(&base, &[raw("a", 0.9), raw("z", 0.5), raw("a", 0.4)]),
+        Err(VectorExecutionError::RawScoreOutsideCandidateSet)
+    );
+    // All valid except final duplicate.
+    assert_eq!(
+        validate_raw_scores::<&'static str>(&base, &[raw("a", 0.9), raw("b", 0.8), raw("a", 0.7)]),
+        Err(VectorExecutionError::DuplicateRawScore)
+    );
+
+    // Exercise heap fallback (> STACK_VALIDATION_IDS).
+    let count = STACK_VALIDATION_IDS + 20;
+    let large_candidates = (0..count)
+        .rev()
+        .map(|i| cand(&format!("doc-{i:04}"), (i + 1) as f64 / count as f64))
+        .collect::<Vec<_>>();
+    let large_scores = (0..count)
+        .map(|i| raw(&format!("doc-{i:04}"), (i + 1) as f64 / count as f64))
+        .collect::<Vec<_>>();
+    assert_eq!(
+        validate_candidates::<&'static str>(&large_candidates),
+        Ok(())
+    );
+    assert_eq!(
+        validate_raw_scores::<&'static str>(&large_candidates, &large_scores),
+        Ok(())
+    );
+
+    let mut dup_candidates = large_candidates.clone();
+    dup_candidates[count - 1].id = dup_candidates[0].id.clone();
+    assert_eq!(
+        validate_candidates::<&'static str>(&dup_candidates),
+        Err(VectorExecutionError::DuplicateCandidate)
+    );
+    let mut dup_scores = large_scores.clone();
+    dup_scores[count - 1].id = dup_scores[0].id.clone();
+    assert_eq!(
+        validate_raw_scores::<&'static str>(&large_candidates, &dup_scores),
+        Err(VectorExecutionError::DuplicateRawScore)
+    );
+    let mut outside_scores = large_scores;
+    outside_scores[count - 1].id = "doc-missing".to_string();
+    assert_eq!(
+        validate_raw_scores::<&'static str>(&large_candidates, &outside_scores),
+        Err(VectorExecutionError::RawScoreOutsideCandidateSet)
+    );
+}
+
+#[test]
+fn forwarding_rerank_moves_ids_captures_candidates_and_resorts_after_residual_filter() {
+    #[derive(Debug)]
+    struct ForwardingSource {
+        candidates: Vec<VectorCandidate>,
+        rescore_residual: bool,
+        capture_ids: bool,
+        owned_calls: usize,
+        moved_ptrs: Vec<*const u8>,
+    }
+
+    impl VectorExecutionSource for ForwardingSource {
+        type Error = &'static str;
+
+        fn scan_candidates(
+            &mut self,
+            _request: VectorCandidateScanRequest<'_>,
+        ) -> Result<VectorCandidateBatch, Self::Error> {
+            Ok(VectorCandidateBatch {
+                score_source: VectorScoreSource::AnnApproximate,
+                candidates: self.candidates.clone(),
+            })
+        }
+
+        fn filter_residual(
+            &mut self,
+            mut request: VectorResidualFilterRequest<'_>,
+        ) -> Result<Vec<VectorCandidate>, Self::Error> {
+            if self.rescore_residual {
+                request.candidates.reverse();
+                for candidate in &mut request.candidates {
+                    if candidate.id == "c" {
+                        candidate.score = 0.99;
+                    }
+                }
+            }
+            Ok(request.candidates)
+        }
+
+        fn rerank_raw(
+            &mut self,
+            _request: VectorRawRerankRequest<'_>,
+        ) -> Result<Vec<VectorRawScore>, Self::Error> {
+            panic!("forwarding source must use rerank_raw_owned");
+        }
+
+        fn forwards_validated_candidates_in_rerank(&self) -> bool {
+            true
+        }
+
+        fn rerank_raw_owned(
+            &mut self,
+            _embedding_dimension: usize,
+            candidates: Vec<VectorCandidate>,
+        ) -> Result<Vec<VectorRawScore>, Self::Error> {
+            self.owned_calls += 1;
+            let mut out = Vec::with_capacity(candidates.len());
+            for candidate in candidates {
+                self.moved_ptrs.push(candidate.id.as_ptr());
+                out.push(VectorRawScore {
+                    id: candidate.id,
+                    score: candidate.score,
+                });
+            }
+            Ok(out)
+        }
+
+        fn capture_candidate_ids(&self) -> bool {
+            self.capture_ids
+        }
+    }
+
+    let plan = quantized_plan();
+    let base_candidates = vec![
+        VectorCandidate {
+            id: "a".to_string(),
+            score: 0.7,
+        },
+        VectorCandidate {
+            id: "b".to_string(),
+            score: 0.9,
+        },
+        VectorCandidate {
+            id: "c".to_string(),
+            score: 0.8,
+        },
+    ];
+    let mut source = ForwardingSource {
+        candidates: base_candidates.clone(),
+        rescore_residual: false,
+        capture_ids: true,
+        owned_calls: 0,
+        moved_ptrs: Vec::new(),
+    };
+    let output = execute_vector_plan(&plan, &mut source).unwrap();
+    assert_eq!(source.owned_calls, 1);
+    assert_eq!(output.report.reranked_candidate_count, 3);
+    assert_eq!(output.candidate_ids, vec!["b", "c", "a"]);
+    assert_eq!(
+        output
+            .scores
+            .iter()
+            .map(|score| score.id.as_str())
+            .collect::<Vec<_>>(),
+        vec!["b", "c"]
+    );
+    // Score IDs moved directly out of `batch.candidates` (no clone).
+    assert_eq!(
+        output
+            .scores
+            .iter()
+            .map(|score| score.id.as_ptr())
+            .collect::<Vec<_>>(),
+        source.moved_ptrs[..2].to_vec()
+    );
+
+    // Residual filter may reorder/rescore candidates; forwarding path must still re-sort.
+    let residual_plan = VectorPhysicalPlan::TopK {
+        limit: 2,
+        input: Box::new(VectorPhysicalPlan::RawVectorRerank {
+            embedding_dimension: 3,
+            input: Box::new(VectorPhysicalPlan::ResidualFilter {
+                fields: vec!["bucket".to_string()],
+                initial_candidate_limit: 3,
+                input: Box::new(VectorPhysicalPlan::VectorCandidateScan {
+                    source: VectorCandidateSource::Ann,
+                    embedding_dimension: 3,
+                    candidate_limit: 3,
+                    input: Box::new(VectorPhysicalPlan::Filter { fields: Vec::new() }),
+                }),
+            }),
+        }),
+    };
+    let mut residual_source = ForwardingSource {
+        candidates: base_candidates,
+        rescore_residual: true,
+        capture_ids: false,
+        owned_calls: 0,
+        moved_ptrs: Vec::new(),
+    };
+    let residual_output = execute_vector_plan(&residual_plan, &mut residual_source).unwrap();
+    assert_eq!(residual_source.owned_calls, 1);
+    assert_eq!(residual_output.report.reranked_candidate_count, 3);
+    assert_eq!(
+        residual_output
+            .scores
+            .iter()
+            .map(|score| score.id.as_str())
+            .collect::<Vec<_>>(),
+        vec!["c", "b"]
+    );
+
+    // Default `rerank_raw_owned` delegates cleanly to `rerank_raw`.
+    let mut delegating = TestSource {
+        candidate_batch: VectorCandidateBatch {
+            score_source: VectorScoreSource::AnnApproximate,
+            candidates: Vec::new(),
+        },
+        raw_scores: vec![VectorRawScore {
+            id: "x".to_string(),
+            score: 0.5,
+        }],
+        observed_filter_fields: Vec::new(),
+        residual_ids: BTreeSet::new(),
+        residual_adds_candidate: false,
+        scan_limits: Vec::new(),
+        capture_candidate_ids: false,
+    };
+    let delegated = delegating
+        .rerank_raw_owned(
+            3,
+            vec![VectorCandidate {
+                id: "x".to_string(),
+                score: 0.5,
+            }],
+        )
+        .unwrap();
+    assert_eq!(delegated, delegating.raw_scores);
 }

@@ -81,7 +81,8 @@ impl MutationRunBudget {
                 requested: additional,
                 used: self.retained,
                 budget: self.limit,
-                budget_option: "SearchOutOfCoreConfig.max_mutation_working_bytes",
+                budget_option:
+                    hawdb_core::ResourceBudgetOption::SearchOutOfCoreConfigMaxMutationWorkingBytes,
                 message: format!(
                     "search mutation-run working set requires {total} bytes, exceeding {}",
                     self.limit,
@@ -110,6 +111,19 @@ impl MutationRunBudget {
             )?,
         )?)?;
         Ok(())
+    }
+
+    pub(super) const fn limit(&self) -> u64 {
+        self.limit
+    }
+
+    pub(super) fn admit_existing_run(
+        &mut self,
+        open_working_bytes: u64,
+        retained_bytes: u64,
+    ) -> Result<()> {
+        self.check(open_working_bytes)?;
+        self.retain(retained_bytes)
     }
 
     fn retain(&mut self, additional: u64) -> Result<()> {
@@ -241,12 +255,259 @@ struct SearchMutationRunEnvelope {
     checksum: u64,
 }
 
+#[derive(Debug, Clone)]
+pub(super) struct SearchMutationRun(crate::build_memory::shared::Shared<SearchMutationRunContents>);
+
 #[derive(Debug)]
-pub(super) struct SearchMutationRun {
+struct SearchMutationRunContents {
     body: SearchMutationRunBody,
     vector_retraction_count: OnceLock<usize>,
     open_working_bytes: u64,
     _reader_memory: Option<crate::build_memory::read::ReaderMemory>,
+}
+
+impl SearchMutationRun {
+    fn from_contents(contents: SearchMutationRunContents) -> Self {
+        Self(crate::build_memory::shared::Shared::new(contents))
+    }
+
+    pub(super) fn retained_capacity(&self) -> Result<u64> {
+        self.0.body.retained_capacity()
+    }
+
+    pub(super) fn open_working_bytes(&self) -> u64 {
+        self.0.open_working_bytes
+    }
+
+    pub(super) fn has_reader_memory(&self) -> bool {
+        self.0._reader_memory.is_some()
+    }
+
+    pub(super) fn artifact_file(&self) -> Option<&hawdb_storage::file_io::File> {
+        self.entries()
+            .first()
+            .and_then(|entry| entry.retraction.unique_terms.stored_file())
+    }
+
+    pub(super) fn recorded_vector_retraction_count(&self) -> Option<usize> {
+        self.0.vector_retraction_count.get().copied()
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub(super) struct VerifiedTargetSegmentKey {
+    segment_id: u64,
+    descriptor: hawdb_storage::immutable_object::ObjectReference,
+    payload: hawdb_storage::immutable_object::ObjectReference,
+    lexical_manifest: hawdb_storage::immutable_object::ObjectReference,
+    lexical_payload: hawdb_storage::immutable_object::ObjectReference,
+    vector_payload: hawdb_storage::immutable_object::ObjectReference,
+}
+
+/// Cryptographic content-addressed key for an immutable mutation run validated
+/// against immutable target segments under a fixed analyzer and source policy.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub(super) struct VerifiedMutationTargetsKey {
+    run: hawdb_storage::immutable_object::ObjectReference,
+    analyzer_digest: u64,
+    max_document_source_bytes: u64,
+    max_document_tokens: usize,
+    targets: Vec<VerifiedTargetSegmentKey>,
+}
+
+static VERIFIED_MUTATION_TARGETS: std::sync::Mutex<
+    std::collections::BTreeMap<VerifiedMutationTargetsKey, usize>,
+> = std::sync::Mutex::new(std::collections::BTreeMap::new());
+const MAX_VERIFIED_MUTATION_TARGETS: usize = 2048;
+
+/// Per-entry cryptographically content-addressed validation key. Allows
+/// consolidated mutation runs produced by compaction to skip re-hydrating and
+/// re-tokenizing unchanged base-segment targets whose exact retraction terms
+/// were already validated in this process against the exact same unmodified
+/// target-segment inodes.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+struct VerifiedMutationEntryKey {
+    target: VerifiedTargetSegmentKey,
+    analyzer_digest: u64,
+    max_document_source_bytes: u64,
+    max_document_tokens: usize,
+    document_id: String,
+    documents_digest: u64,
+    lexical_document_len: u64,
+    terms_sha256: [u8; 32],
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum TargetValidationCacheMode {
+    Disabled,
+    Refresh,
+    Cleanup,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct VerifiedMutationEntryRecord {
+    has_embedding: bool,
+    validated_by_cleanup: bool,
+}
+
+static VERIFIED_MUTATION_ENTRIES: std::sync::Mutex<
+    std::collections::BTreeMap<VerifiedMutationEntryKey, VerifiedMutationEntryRecord>,
+> = std::sync::Mutex::new(std::collections::BTreeMap::new());
+const MAX_VERIFIED_MUTATION_ENTRIES: usize = 8192;
+
+fn known_verified_mutation_entry(
+    key: &VerifiedMutationEntryKey,
+    mode: TargetValidationCacheMode,
+) -> Option<bool> {
+    let record = VERIFIED_MUTATION_ENTRIES
+        .lock()
+        .unwrap_or_else(|error| error.into_inner())
+        .get(key)
+        .copied()?;
+    match mode {
+        TargetValidationCacheMode::Disabled => None,
+        TargetValidationCacheMode::Refresh => Some(record.has_embedding),
+        TargetValidationCacheMode::Cleanup => {
+            record.validated_by_cleanup.then_some(record.has_embedding)
+        }
+    }
+}
+
+fn remember_verified_mutation_entry(
+    key: VerifiedMutationEntryKey,
+    has_embedding: bool,
+    mode: TargetValidationCacheMode,
+) {
+    if mode == TargetValidationCacheMode::Disabled {
+        return;
+    }
+    let validated_by_cleanup = mode == TargetValidationCacheMode::Cleanup;
+    let mut cache = VERIFIED_MUTATION_ENTRIES
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
+    if let Some(existing) = cache.get_mut(&key) {
+        existing.has_embedding = has_embedding;
+        existing.validated_by_cleanup |= validated_by_cleanup;
+        return;
+    }
+    if cache.len() >= MAX_VERIFIED_MUTATION_ENTRIES {
+        cache.pop_first();
+    }
+    cache.insert(
+        key,
+        VerifiedMutationEntryRecord {
+            has_embedding,
+            validated_by_cleanup,
+        },
+    );
+}
+
+pub(super) fn verified_target_segment_key(
+    segment: &SearchOutOfCoreSegmentReader,
+    seg_manifest: &super::SearchOutOfCoreSegmentManifest,
+    max_artifact_read_bytes: u64,
+) -> Option<VerifiedTargetSegmentKey> {
+    if segment.payload_length > max_artifact_read_bytes {
+        return None;
+    }
+    let payload_ref = seg_manifest.objects.payload.reference();
+    let vector_ref = seg_manifest.objects.vector.reference();
+    let lexical_payload_ref = seg_manifest.objects.lexical_payload.reference();
+    if !hawdb_storage::immutable_object::verified_file_unchanged(payload_ref, &segment.payload)
+        || !hawdb_storage::immutable_object::verified_file_unchanged(
+            vector_ref,
+            &segment.vector_payload,
+        )
+        || !hawdb_storage::immutable_object::verified_file_unchanged(
+            lexical_payload_ref,
+            segment.lexical_projection.artifact_file(),
+        )
+    {
+        return None;
+    }
+    Some(VerifiedTargetSegmentKey {
+        segment_id: segment.content_segment_id,
+        descriptor: seg_manifest.objects.descriptor.reference(),
+        payload: payload_ref,
+        lexical_manifest: seg_manifest.objects.lexical_manifest.reference(),
+        lexical_payload: lexical_payload_ref,
+        vector_payload: vector_ref,
+    })
+}
+
+pub(super) fn known_verified_mutation_targets(key: &VerifiedMutationTargetsKey) -> Option<usize> {
+    VERIFIED_MUTATION_TARGETS
+        .lock()
+        .unwrap_or_else(|error| error.into_inner())
+        .get(key)
+        .copied()
+}
+
+pub(super) fn remember_verified_mutation_targets(
+    key: VerifiedMutationTargetsKey,
+    vector_retraction_count: usize,
+) {
+    let mut cache = VERIFIED_MUTATION_TARGETS
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
+    if !cache.contains_key(&key) && cache.len() >= MAX_VERIFIED_MUTATION_TARGETS {
+        cache.pop_first();
+    }
+    cache.insert(key, vector_retraction_count);
+}
+
+/// Builds a verified target-validation key only when the run's held file and
+/// every target segment's held content/lexical/vector files are still verified
+/// unmodified inodes matching their cryptographic manifest `ObjectReference`s.
+pub(super) fn build_verified_targets_key(
+    run: &SearchMutationRun,
+    run_manifest: &SearchOutOfCoreMutationRunManifest,
+    segments: &[SearchOutOfCoreSegmentReader],
+    segment_manifests: &[super::SearchOutOfCoreSegmentManifest],
+    analyzer_digest: u64,
+    source_policy: crate::SearchLexicalSourcePolicy,
+    max_artifact_read_bytes: u64,
+) -> Option<VerifiedMutationTargetsKey> {
+    build_verified_targets_key_with(
+        run,
+        run_manifest,
+        analyzer_digest,
+        source_policy,
+        |target_segment_id| {
+            let (segment, seg_manifest) = segments
+                .iter()
+                .zip(segment_manifests)
+                .find(|(segment, _)| segment.content_segment_id == target_segment_id)?;
+            verified_target_segment_key(segment, seg_manifest, max_artifact_read_bytes)
+        },
+    )
+}
+
+/// Like [`build_verified_targets_key`] using precomputed per-segment verification
+/// keys so streaming closure checks need not keep every segment reader alive.
+pub(super) fn build_verified_targets_key_with(
+    run: &SearchMutationRun,
+    run_manifest: &SearchOutOfCoreMutationRunManifest,
+    analyzer_digest: u64,
+    source_policy: crate::SearchLexicalSourcePolicy,
+    mut lookup_segment_key: impl FnMut(u64) -> Option<VerifiedTargetSegmentKey>,
+) -> Option<VerifiedMutationTargetsKey> {
+    let run_ref = run_manifest.object.reference();
+    let run_file = run.artifact_file()?;
+    if !hawdb_storage::immutable_object::verified_file_unchanged(run_ref, run_file) {
+        return None;
+    }
+    let mut targets = std::collections::BTreeSet::new();
+    for entry in run.entries() {
+        targets.insert(lookup_segment_key(entry.target_segment_id)?);
+    }
+    Some(VerifiedMutationTargetsKey {
+        run: run_ref,
+        analyzer_digest,
+        max_document_source_bytes: source_policy.max_document_source_bytes().get(),
+        max_document_tokens: source_policy.max_document_tokens().get(),
+        targets: targets.into_iter().collect(),
+    })
 }
 
 /// One target-bound predicate shared by every read path of a validated closure.
@@ -271,10 +532,10 @@ impl MutationVisibility {
             .ok_or_else(size_overflow)?;
         let mut budget = MutationRunBudget::new(limit, runs, content_segments)?;
         for run in &self.runs {
-            budget.check(run.open_working_bytes)?;
+            budget.check(run.open_working_bytes())?;
             budget.retain(add(
                 add(
-                    run.body.retained_capacity()?,
+                    run.retained_capacity()?,
                     (std::mem::size_of::<terms::TermFile>() + 2 * std::mem::size_of::<usize>())
                         as u64,
                 )?,
@@ -323,13 +584,22 @@ impl MutationVisibility {
     }
 
     pub(super) fn vector_retraction_count(&self, index: usize) -> Option<usize> {
-        self.runs.get(index)?.vector_retraction_count.get().copied()
+        self.runs
+            .get(index)?
+            .0
+            .vector_retraction_count
+            .get()
+            .copied()
+    }
+
+    pub(super) fn run(&self, index: usize) -> Option<&SearchMutationRun> {
+        self.runs.get(index)
     }
 
     #[cfg(feature = "vector-search")]
     pub(super) fn total_vector_retractions(&self) -> Option<usize> {
         self.runs.iter().try_fold(0usize, |total, run| {
-            total.checked_add(*run.vector_retraction_count.get()?)
+            total.checked_add(*run.0.vector_retraction_count.get()?)
         })
     }
 
@@ -442,6 +712,65 @@ impl SearchMutationRunBody {
 }
 
 impl SearchMutationRun {
+    pub(super) fn open_pooled(
+        root: &Path,
+        manifest: &SearchOutOfCoreMutationRunManifest,
+        max_bytes: u64,
+        expected_analyzer_digest: u64,
+        budget: &mut MutationRunBudget,
+        fd_pool: Option<(
+            &hawdb_storage::file_io::ReadOnlyFilePool,
+            Option<hawdb_storage::file_io::PooledEvictionPinFactory>,
+        )>,
+    ) -> Result<Self> {
+        if manifest.len > max_bytes {
+            return Err(HawDBError::Storage(
+                "search mutation-run artifact exceeds the configured read budget".to_string(),
+            ));
+        }
+        budget.check(8192)?;
+        let path = root.join(&manifest.file);
+        let file = match fd_pool {
+            Some((pool, pin_factory)) => {
+                hawdb_storage::file_io::File::open_pooled_read_only_with_pin(
+                    pool,
+                    &path,
+                    manifest.len,
+                    pin_factory,
+                )
+                .map_err(|error| {
+                    if error.kind() == std::io::ErrorKind::InvalidData {
+                        HawDBError::Storage(
+                            "search mutation-run artifact length or checksum mismatch".to_string(),
+                        )
+                    } else {
+                        HawDBError::from(error)
+                    }
+                })?
+            }
+            None => hawdb_storage::file_io::File::open(path)?,
+        };
+        Self::open_ordinary_file(file, manifest, max_bytes, expected_analyzer_digest, budget)
+    }
+
+    pub(super) fn retain_reused_in_budget(
+        &self,
+        manifest: &SearchOutOfCoreMutationRunManifest,
+        budget: &mut MutationRunBudget,
+    ) -> Result<()> {
+        budget.check(self.open_working_bytes())?;
+        let target_index_bytes = multiply(
+            manifest.entry_count as u64,
+            crate::build_memory::SET_ENTRY_BYTES,
+        )?;
+        let retained = add(
+            self.retained_capacity()?,
+            (std::mem::size_of::<terms::TermFile>() + 2 * std::mem::size_of::<usize>()) as u64,
+        )?;
+        budget.retain(add(retained, target_index_bytes)?)
+    }
+
+    #[cfg(test)]
     pub(super) fn open(
         root: &Path,
         manifest: &SearchOutOfCoreMutationRunManifest,
@@ -602,26 +931,80 @@ impl SearchMutationRun {
             (std::mem::size_of::<terms::TermFile>() + 2 * std::mem::size_of::<usize>()) as u64,
         )?;
         budget.retain(add(retained, target_index_bytes)?)?;
-        Ok(Self {
+        Ok(Self::from_contents(SearchMutationRunContents {
             body: envelope.body,
             vector_retraction_count: OnceLock::new(),
             open_working_bytes: working_bytes,
             _reader_memory: None,
-        })
+        }))
     }
 
     pub(super) fn entries(&self) -> &[SearchMutationRunEntry] {
-        &self.body.entries
+        &self.0.body.entries
     }
 
     pub(super) fn record_vector_retraction_count(&self, count: usize) -> Result<()> {
-        if *self.vector_retraction_count.get_or_init(|| count) != count {
+        if *self.0.vector_retraction_count.get_or_init(|| count) != count {
             return Err(HawDBError::StorageIntegrity(
                 "validated vector retraction count changed".into(),
             ));
         }
         Ok(())
     }
+}
+
+#[derive(Debug, Clone, Copy)]
+pub(super) struct RebasedRunInspection {
+    pub(super) targets_selected: bool,
+    pub(super) open_working_bytes: u64,
+    pub(super) retained_bytes: u64,
+}
+
+pub(super) fn inspect_rebased_run(
+    root: &Path,
+    manifest: &SearchOutOfCoreMutationRunManifest,
+    selected_segment_ids: &BTreeSet<u64>,
+    memory: &crate::build_memory::BuildMemory,
+    task: &hawdb_core::RuntimeTaskContext,
+) -> Result<RebasedRunInspection> {
+    let io = super::generation_writer::io::GenerationIo::new(memory, task);
+    let path = io.path(root, Path::new(&manifest.file))?;
+    let file = io.native(&[&path], || hawdb_storage::file_io::File::open(&path))??;
+    let scalar = streaming::preflight(&file, manifest)?;
+    let open_working_bytes = streaming::working_bytes(manifest.entry_count, scalar)?;
+    let working_bytes = usize::try_from(open_working_bytes.max(8192))
+        .map_err(|_| HawDBError::Storage("search mutation-run budget exceeds usize".into()))?;
+    let _lease = memory.spool.reserve(working_bytes)?;
+    let file = terms::TermFile::new(file, Some(memory))?;
+    let envelope = streaming::decode(file, manifest, scalar)?;
+    if crate::build_control::json::checksum_with_context(&envelope.body, Some(task))?
+        != envelope.checksum
+    {
+        return Err(HawDBError::Storage(
+            "search mutation-run envelope checksum mismatch".to_string(),
+        ));
+    }
+    let targets_selected = !selected_segment_ids.is_empty()
+        && envelope
+            .body
+            .entries
+            .iter()
+            .any(|entry| selected_segment_ids.contains(&entry.target_segment_id));
+    let retained_bytes = add(
+        add(
+            envelope.body.retained_capacity()?,
+            (std::mem::size_of::<terms::TermFile>() + 2 * std::mem::size_of::<usize>()) as u64,
+        )?,
+        multiply(
+            envelope.body.entries.len() as u64,
+            crate::build_memory::SET_ENTRY_BYTES,
+        )?,
+    )?;
+    Ok(RebasedRunInspection {
+        targets_selected,
+        open_working_bytes,
+        retained_bytes,
+    })
 }
 
 pub(super) fn validate_closure(
@@ -715,6 +1098,24 @@ pub(super) struct TargetValidationContext<'a, 'execution> {
     )>,
     pub(super) source: Option<&'a super::captured_cleanup::Source<'a>>,
     pub(super) capture: Option<&'a super::root_registry::PendingCapture<'a, 'execution>>,
+    pub(super) active_manifest: Option<&'a super::SearchOutOfCoreManifestBody>,
+    pub(super) segment_manifests: Option<&'a [super::SearchOutOfCoreSegmentManifest]>,
+    pub(super) cache_mode: TargetValidationCacheMode,
+}
+
+pub(super) type SegmentOpener<'a> = Box<
+    dyn FnMut(&super::SearchOutOfCoreSegmentManifest) -> Result<SearchOutOfCoreSegmentReader> + 'a,
+>;
+
+/// Supplies target segments to [`validate_targets_with_source`], either
+/// from an already-loaded slice or by opening at most one segment on demand so
+/// cleanup verification keeps `O(1)` segment memory.
+pub(super) enum SegmentTargetSource<'a> {
+    Loaded(&'a [SearchOutOfCoreSegmentReader]),
+    Streaming {
+        segments: &'a [super::SearchOutOfCoreSegmentManifest],
+        open_segment: SegmentOpener<'a>,
+    },
 }
 
 pub(super) fn validate_targets_with_admission<'a>(
@@ -726,11 +1127,36 @@ pub(super) fn validate_targets_with_admission<'a>(
     source_policy: crate::SearchLexicalSourcePolicy,
     context: TargetValidationContext<'_, '_>,
 ) -> Result<()> {
+    validate_targets_with_source(
+        root,
+        SegmentTargetSource::Loaded(segments),
+        runs,
+        config,
+        analyzer,
+        source_policy,
+        context,
+    )
+}
+
+pub(super) fn validate_targets_with_source<'a>(
+    root: &Path,
+    mut target_source: SegmentTargetSource<'_>,
+    runs: impl Iterator<Item = &'a SearchMutationRun>,
+    config: &SearchOutOfCoreConfig,
+    analyzer: &SearchAnalyzerLexicon,
+    source_policy: crate::SearchLexicalSourcePolicy,
+    context: TargetValidationContext<'_, '_>,
+) -> Result<()> {
     let TargetValidationContext {
         admission,
         source: cleanup_source,
         capture,
+        active_manifest,
+        segment_manifests,
+        cache_mode,
     } = context;
+    #[cfg(not(feature = "vector-search"))]
+    let _ = active_manifest;
     let mut runs = runs.peekable();
     if runs.peek().is_none() {
         return Ok(());
@@ -742,7 +1168,7 @@ pub(super) fn validate_targets_with_admission<'a>(
             "mutation validation admission differs from its capture".into(),
         ));
     }
-    if admission.is_none() && runs.peek().is_some_and(|run| run._reader_memory.is_some()) {
+    if admission.is_none() && runs.peek().is_some_and(|run| run.has_reader_memory()) {
         return Err(HawDBError::Execution(
             "admitted mutation validation requires borrowed execution".into(),
         ));
@@ -766,57 +1192,60 @@ pub(super) fn validate_targets_with_admission<'a>(
         crate::lexical_projection::QueryContext::from_read_admission(admission)
     });
     crate::build_control::checkpoint(task)?;
-    let mut stage = match cleanup_source {
-        Some(source) => source.validation_stage(
-            root,
-            memory,
-            task,
-            admission.map(|(admission, _)| admission),
-        )?,
-        None => match capture {
-            Some(capture) => capture.validation_stage(root)?,
-            None => super::generation_writer::StageDirectory::create(root, memory, task)?,
-        },
-    };
-    stage.reserve_disk(
-        config
-            .max_uncompressed_segment_bytes
-            .get()
-            .checked_add(config.max_reanalysis_spill_bytes.get())
-            .ok_or_else(size_overflow)?,
-    );
-    let path = crate::build_memory::path::OwnedPath::join(
-        &stage.path,
-        Path::new("validate-target.body"),
-        memory,
-        task,
-    )?;
-    let mut captured_body = if let Some(directory) = stage.scratch_directory() {
-        let _io = admission
-            .map(|(admission, _)| admission.io())
-            .transpose()
-            .map_err(HawDBError::from_execution_error)?;
-        Some(directory.create(&path)?)
-    } else {
-        None
-    };
+    let mut stage_state: Option<(
+        super::generation_writer::StageDirectory,
+        crate::build_memory::path::OwnedPath,
+        Option<hawdb_storage::file_io::File>,
+    )> = None;
+    let max_read_bytes = admission.map_or(u64::MAX, |(_, maximum)| maximum);
+    #[cfg(feature = "vector-search")]
+    let mut external_projections: std::collections::BTreeMap<
+        usize,
+        super::SegmentVectorProjection,
+    > = std::collections::BTreeMap::new();
+    let mut cached_streaming: Option<(usize, SearchOutOfCoreSegmentReader)> = None;
     for run in runs {
         let mut vector_retractions = 0usize;
+        let run_analyzer_digest = run.0.body.analyzer_digest;
         for entry in run.entries() {
             crate::build_control::checkpoint(task)?;
-            let mut terms = entry
-                .retraction
-                .unique_terms
-                .cursor_with_query_context(query)?;
             let missing = || {
                 HawDBError::Storage(
                     "search mutation-run target document is absent from its content segment".into(),
                 )
             };
-            let artifact = segments
-                .iter()
-                .find(|segment| segment.content_segment_id == entry.target_segment_id)
-                .ok_or_else(missing)?;
+            let (seg_index, artifact) = match &mut target_source {
+                SegmentTargetSource::Loaded(segments) => segments
+                    .iter()
+                    .enumerate()
+                    .find(|(_, segment)| segment.content_segment_id == entry.target_segment_id)
+                    .ok_or_else(missing)?,
+                SegmentTargetSource::Streaming {
+                    segments,
+                    open_segment,
+                } => {
+                    let (seg_index, seg_manifest) = segments
+                        .iter()
+                        .enumerate()
+                        .find(|(_, segment)| segment.segment_id == entry.target_segment_id)
+                        .ok_or_else(missing)?;
+                    if cached_streaming
+                        .as_ref()
+                        .is_none_or(|(cached_index, _)| *cached_index != seg_index)
+                    {
+                        // Drop the previous segment reader (and any external vector
+                        // projection) before opening the next one so validation keeps
+                        // O(1)-segment peak blocking memory.
+                        drop(cached_streaming.take());
+                        #[cfg(feature = "vector-search")]
+                        external_projections.clear();
+                        let opened = open_segment(seg_manifest)?;
+                        cached_streaming = Some((seg_index, opened));
+                    }
+                    let (_, artifact) = cached_streaming.as_ref().expect("cached above");
+                    (seg_index, artifact)
+                }
+            };
             let id = entry.document_id.as_str();
             let position = artifact
                 .descriptor
@@ -831,6 +1260,45 @@ pub(super) fn validate_targets_with_admission<'a>(
                     }
                 })
                 .map_err(|_| missing())?;
+            let verified_entry_key = if cache_mode != TargetValidationCacheMode::Disabled
+                && let Some(seg_manifests) = segment_manifests
+                && let Some(target_key) =
+                    verified_target_segment_key(artifact, &seg_manifests[seg_index], max_read_bytes)
+            {
+                let mut hash_terms = entry
+                    .retraction
+                    .unique_terms
+                    .cursor_with_query_context(query)?;
+                let mut hasher = hawdb_integrity::IntegrityHasher::new();
+                while let Some(term) = hash_terms.next()? {
+                    hasher.update(&(term.len() as u64).to_le_bytes());
+                    hasher.update(term.as_bytes());
+                }
+                let terms_sha256 = *hasher.finish().sha256.as_bytes();
+                let key = VerifiedMutationEntryKey {
+                    target: target_key,
+                    analyzer_digest: run_analyzer_digest,
+                    max_document_source_bytes: source_policy.max_document_source_bytes().get(),
+                    max_document_tokens: source_policy.max_document_tokens().get(),
+                    document_id: entry.document_id.clone(),
+                    documents_digest: entry.retraction.documents_digest,
+                    lexical_document_len: entry.retraction.lexical_document_len,
+                    terms_sha256,
+                };
+                if let Some(has_embedding) = known_verified_mutation_entry(&key, cache_mode) {
+                    vector_retractions = vector_retractions
+                        .checked_add(usize::from(has_embedding))
+                        .ok_or_else(size_overflow)?;
+                    continue;
+                }
+                Some(key)
+            } else {
+                None
+            };
+            let mut terms = entry
+                .retraction
+                .unique_terms
+                .cursor_with_query_context(query)?;
             if !artifact
                 .lexical_projection
                 .probe_document_id_with_admission(id, admission)?
@@ -838,12 +1306,52 @@ pub(super) fn validate_targets_with_admission<'a>(
             {
                 return Err(missing());
             }
+            if stage_state.is_none() {
+                let mut stage = match cleanup_source {
+                    Some(source) => source.validation_stage(
+                        root,
+                        memory,
+                        task,
+                        admission.map(|(admission, _)| admission),
+                    )?,
+                    None => match capture {
+                        Some(capture) => capture.validation_stage(root)?,
+                        None => {
+                            super::generation_writer::StageDirectory::create(root, memory, task)?
+                        }
+                    },
+                };
+                stage.reserve_disk(
+                    config
+                        .max_uncompressed_segment_bytes
+                        .get()
+                        .checked_add(config.max_reanalysis_spill_bytes.get())
+                        .ok_or_else(size_overflow)?,
+                );
+                let path = crate::build_memory::path::OwnedPath::join(
+                    &stage.path,
+                    Path::new("validate-target.body"),
+                    memory,
+                    task,
+                )?;
+                let captured_body = if let Some(directory) = stage.scratch_directory() {
+                    let _io = admission
+                        .map(|(admission, _)| admission.io())
+                        .transpose()
+                        .map_err(HawDBError::from_execution_error)?;
+                    Some(directory.create(&path)?)
+                } else {
+                    None
+                };
+                stage_state = Some((stage, path, captured_body));
+            }
+            let (stage, path, captured_body) = stage_state.as_mut().expect("initialized above");
             let file = {
                 let _io = admission
                     .map(|(admission, _)| admission.io())
                     .transpose()
                     .map_err(HawDBError::from_execution_error)?;
-                if let Some(body) = &mut captured_body {
+                if let Some(body) = captured_body {
                     use std::io::{Seek, SeekFrom};
                     body.set_len(0)?;
                     body.seek(SeekFrom::Start(0))?;
@@ -854,33 +1362,60 @@ pub(super) fn validate_targets_with_admission<'a>(
                         .write(true)
                         .create(true)
                         .truncate(true)
-                        .open(&*path)?
+                        .open(&**path)?
                 }
             };
             let limits = (
                 config.max_uncompressed_segment_bytes.get(),
                 config.max_document_header_bytes.get(),
             );
+            #[cfg(feature = "vector-search")]
+            let external_projection = {
+                if artifact.vector_storage.is_deduplicated()
+                    && artifact.rabitq_projection.is_none()
+                    && let (Some(active_manifest), Some(seg_manifests)) =
+                        (active_manifest, segment_manifests)
+                    && seg_manifests[seg_index].diskann_source_digest.is_some()
+                    && !external_projections.contains_key(&seg_index)
+                    && let Some(opened) = super::open_segment_vector_projection(
+                        root,
+                        capture,
+                        cleanup_source,
+                        active_manifest,
+                        &seg_manifests[seg_index],
+                        config.max_vector_search_working_bytes.get(),
+                        admission.map(|(admission, _)| admission),
+                        max_read_bytes,
+                        false,
+                    )?
+                {
+                    external_projections.insert(seg_index, opened);
+                }
+                external_projections.get(&seg_index)
+            };
+            #[cfg(not(feature = "vector-search"))]
+            let external_projection: Option<&super::SegmentVectorProjection> = None;
+            let target = super::hydration::source::CaptureTarget {
+                artifact,
+                segment: &artifact.descriptor.segments[position],
+                id,
+                output: file,
+                limits,
+            };
             let source = match admission {
                 Some((admission, maximum)) => {
-                    super::hydration::source::Source::capture_with_read_admission(
-                        artifact,
-                        &artifact.descriptor.segments[position],
-                        id,
-                        file,
-                        limits,
+                    super::hydration::source::Source::capture_with_read_admission_and_external(
+                        target,
                         admission,
                         maximum,
+                        external_projection,
                     )?
                 }
-                None => super::hydration::source::Source::capture(
-                    artifact,
-                    &artifact.descriptor.segments[position],
-                    id,
-                    file,
-                    limits,
+                None => super::hydration::source::Source::capture_with_external(
+                    target,
                     memory,
                     task,
+                    external_projection,
                 )?,
             };
             let length = artifact.lexical_projection.source_retraction(
@@ -912,8 +1447,24 @@ pub(super) fn validate_targets_with_admission<'a>(
                     "search mutation-run retraction does not match its target document".into(),
                 ));
             }
+            let has_embedding = if source.header.embedding.is_some() {
+                true
+            } else if artifact.vector_quantization.drops_raw_vectors() {
+                let (vec_index, _) = artifact.open_external_vector_index(
+                    &artifact.descriptor.segments[position],
+                    artifact.embedding_dimension,
+                    memory,
+                    task,
+                )?;
+                vec_index.lookup_ordinal(id)?.is_some()
+            } else {
+                false
+            };
+            if let Some(key) = verified_entry_key {
+                remember_verified_mutation_entry(key, has_embedding, cache_mode);
+            }
             vector_retractions = vector_retractions
-                .checked_add(usize::from(source.header.embedding.is_some()))
+                .checked_add(usize::from(has_embedding))
                 .ok_or_else(size_overflow)?;
         }
         run.record_vector_retraction_count(vector_retractions)?;
@@ -981,7 +1532,7 @@ mod tests {
         };
         let mut budget = MutationRunBudget::new(64 * 1024, 1, 1).unwrap();
         let run = SearchMutationRun::open(&root, &manifest, u64::MAX, 5, &mut budget).unwrap();
-        assert_eq!(run.body, body);
+        assert_eq!(run.0.body, body);
         // Alter a syntactically valid term after open without changing its size.
         let changed = text.replace("gr\\u0061ph", "gr\\u0061px");
         assert_ne!(changed, text);
@@ -1097,7 +1648,7 @@ mod tests {
                     && cause.requested == phases[0]
                     && cause.used == base
                     && cause.budget == first_limit - 1
-                    && cause.budget_option == "SearchOutOfCoreConfig.max_mutation_working_bytes"),
+                    && cause.budget_option == hawdb_core::ResourceBudgetOption::SearchOutOfCoreConfigMaxMutationWorkingBytes),
             "{error:?}"
         );
         assert_eq!(rejected.retained, base);
@@ -1130,7 +1681,7 @@ mod tests {
                     && cause.owner == "search mutation-run reader"
                     && cause.used == retained
                     && cause.budget == limit
-                    && cause.budget_option == "SearchOutOfCoreConfig.max_mutation_working_bytes"),
+                    && cause.budget_option == hawdb_core::ResourceBudgetOption::SearchOutOfCoreConfigMaxMutationWorkingBytes),
             "{error:?}"
         );
         assert!(peak as u64 <= limit);
@@ -1163,18 +1714,18 @@ mod tests {
         let mut second = first.clone();
         second.target_segment_id = 8;
         let visibility = MutationVisibility::from_validated_runs(vec![
-            SearchMutationRun {
+            SearchMutationRun::from_contents(SearchMutationRunContents {
                 vector_retraction_count: OnceLock::new(),
                 open_working_bytes: 0,
                 _reader_memory: None,
                 body: SearchMutationRunBody::new(3, 5, vec![first]).unwrap(),
-            },
-            SearchMutationRun {
+            }),
+            SearchMutationRun::from_contents(SearchMutationRunContents {
                 vector_retraction_count: OnceLock::new(),
                 open_working_bytes: 0,
                 _reader_memory: None,
                 body: SearchMutationRunBody::new(4, 5, vec![second]).unwrap(),
-            },
+            }),
         ]);
         for segment in [7, 8, 9] {
             assert_eq!(visibility.is_visible(segment, "memory:001"), segment == 9);
@@ -1183,13 +1734,15 @@ mod tests {
         let mut combined = entry("memory:001");
         combined.target_segment_id = 8;
         let combined_visibility =
-            MutationVisibility::from_validated_runs(vec![SearchMutationRun {
-                vector_retraction_count: OnceLock::new(),
-                open_working_bytes: 0,
-                _reader_memory: None,
-                body: SearchMutationRunBody::new(5, 5, vec![entry("memory:001"), combined])
-                    .unwrap(),
-            }]);
+            MutationVisibility::from_validated_runs(vec![SearchMutationRun::from_contents(
+                SearchMutationRunContents {
+                    vector_retraction_count: OnceLock::new(),
+                    open_working_bytes: 0,
+                    _reader_memory: None,
+                    body: SearchMutationRunBody::new(5, 5, vec![entry("memory:001"), combined])
+                        .unwrap(),
+                },
+            )]);
         assert!(!combined_visibility.is_visible(7, "memory:001"));
         assert!(!combined_visibility.is_visible(8, "memory:001"));
         assert!(combined_visibility.is_visible(9, "memory:001"));

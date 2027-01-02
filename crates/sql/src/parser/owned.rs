@@ -29,14 +29,22 @@ pub(super) fn parse(input: &str) -> Result<SqlStatement> {
             next = syntax::first_token(&input[offset..])
                 .map_err(|error| HawDBError::Parse(error.to_string()))?;
         }
+        let mut parenthesized = false;
+        while next.kind == syntax::TokenKind::LeftParen {
+            parenthesized = true;
+            offset += next.span.end;
+            next = syntax::first_token(&input[offset..])
+                .map_err(|error| HawDBError::Parse(error.to_string()))?;
+        }
         if !next.is_keyword(&input[offset..], "SELECT")
             && !next.is_keyword(&input[offset..], "WITH")
             && !next.is_keyword(&input[offset..], "VALUES")
         {
             return Err(HawDBError::Semantic(
-                if ["UPDATE", "DELETE", "INSERT", "CREATE", "ALTER", "DROP"]
-                    .iter()
-                    .any(|keyword| next.is_keyword(&input[offset..], keyword))
+                if !parenthesized
+                    && ["UPDATE", "DELETE", "INSERT", "CREATE", "ALTER", "DROP"]
+                        .iter()
+                        .any(|keyword| next.is_keyword(&input[offset..], keyword))
                 {
                     "EXPLAIN only supports relational SELECT"
                 } else {
@@ -186,8 +194,8 @@ impl<'a> Lowerer<'a> {
                     .alias
                     .columns
                     .iter()
-                    .map(|column| self.ident(column))
-                    .collect();
+                    .map(|column| super::user_column_name(self.ident(column)))
+                    .collect::<Result<_>>()?;
                 Ok((
                     SqlTableName {
                         schema: None,
@@ -210,22 +218,26 @@ impl<'a> Lowerer<'a> {
     }
 
     pub(super) fn select(&self, select: &syntax::PostgresSelectSyntax) -> Result<SqlStatement> {
-        let (select, with) = self.select_statement(select)?;
+        let (mut select, with) = self.select_statement(select)?;
         if with.is_empty() && select.subquery_predicate.is_none() {
             Ok(SqlStatement::Select(select))
         } else {
+            let order_by = std::mem::take(&mut select.order_by);
+            let limit = select.limit.take();
+            let offset = select.offset.take();
             Ok(SqlStatement::Query(SqlQueryStatement {
                 recursive: false,
                 with,
                 body: SqlQueryBody::Select(Box::new(select)),
-                order_by: Vec::new(),
-                limit: None,
-                offset: None,
+                order_by,
+                limit,
+                offset,
                 lock_strength: None,
             }))
         }
     }
 
+    #[cfg_attr(not(target_arch = "wasm32"), stacksafe::stacksafe)]
     fn query(&self, query: &syntax::PostgresQuerySyntax) -> Result<SqlQueryStatement> {
         if query.locking.as_ref().is_some_and(|lock| lock.nonblocking) {
             return Err(HawDBError::Semantic(
@@ -240,8 +252,8 @@ impl<'a> Lowerer<'a> {
                 let columns = cte
                     .columns
                     .iter()
-                    .map(|column| self.ident(column))
-                    .collect();
+                    .map(|column| super::user_column_name(self.ident(column)))
+                    .collect::<Result<_>>()?;
                 Ok(SqlCommonTableExpression {
                     name,
                     columns,
@@ -251,6 +263,7 @@ impl<'a> Lowerer<'a> {
             .collect::<Result<Vec<_>>>()?;
         let (body, derived) = self.query_body(&query.body)?;
         with.extend(derived);
+        let allow_positional_order = !with.is_empty() || !matches!(body, SqlQueryBody::Select(_));
         Ok(SqlQueryStatement {
             recursive: query.recursive,
             with,
@@ -258,7 +271,7 @@ impl<'a> Lowerer<'a> {
             order_by: query
                 .order_by
                 .iter()
-                .map(|item| self.order_item(item))
+                .map(|item| self.order_item(item, allow_positional_order))
                 .collect::<Result<_>>()?,
             limit: query
                 .limit
@@ -277,6 +290,7 @@ impl<'a> Lowerer<'a> {
         })
     }
 
+    #[cfg_attr(not(target_arch = "wasm32"), stacksafe::stacksafe)]
     fn query_body(
         &self,
         body: &syntax::PostgresQueryBodySyntax,
@@ -331,9 +345,22 @@ impl<'a> Lowerer<'a> {
         })
     }
 
-    fn order_item(&self, item: &syntax::OrderBySyntax) -> Result<SqlOrderItem> {
+    fn order_item(
+        &self,
+        item: &syntax::OrderBySyntax,
+        allow_positional: bool,
+    ) -> Result<SqlOrderItem> {
+        let expression = if allow_positional
+            && matches!(
+                item.expression.kind,
+                syntax::ExpressionKindSyntax::Literal(syntax::LiteralSyntax::Number(_))
+            ) {
+            self.lower(&item.expression, ExpressionPosition::Value)?
+        } else {
+            self.lower(&item.expression, ExpressionPosition::Column)?
+        };
         Ok(SqlOrderItem {
-            expression: self.lower(&item.expression, ExpressionPosition::Column)?,
+            expression,
             direction: match item.direction {
                 Some(syntax::OrderDirectionSyntax::Descending) => SqlOrderDirection::Desc,
                 _ => SqlOrderDirection::Asc,
@@ -367,7 +394,11 @@ impl<'a> Lowerer<'a> {
                 }
                 Ok(SelectProjection::Expression {
                     expression: self.lower(&item.expression, ExpressionPosition::Scalar)?,
-                    alias: item.alias.as_ref().map(|alias| self.ident(alias)),
+                    alias: item
+                        .alias
+                        .as_ref()
+                        .map(|alias| super::user_column_name(self.ident(alias)))
+                        .transpose()?,
                 })
             })
             .collect::<Result<_>>()?;
@@ -451,6 +482,7 @@ impl<'a> Lowerer<'a> {
             ),
             None => (None, None),
         };
+        let allow_positional_order = !derived.is_empty();
         let statement = SelectStatement {
             table_function,
             projection,
@@ -473,7 +505,21 @@ impl<'a> Lowerer<'a> {
             order_by: select
                 .order_by
                 .iter()
-                .map(|item| self.order_item(item))
+                .map(|item| {
+                    let lowered = self.order_item(item, allow_positional_order)?;
+                    let mut has_window = false;
+                    lowered.expression.visit(&mut |node| {
+                        if matches!(node.kind, ExprKind::Window { .. }) {
+                            has_window = true;
+                        }
+                    });
+                    if has_window {
+                        return Err(HawDBError::Semantic(
+                            "window functions are not supported in ORDER BY; reference a projection alias instead".into(),
+                        ));
+                    }
+                    Ok(lowered)
+                })
                 .collect::<Result<_>>()?,
             limit: select
                 .limit
@@ -505,6 +551,7 @@ impl<'a> Lowerer<'a> {
         Ok((statement, derived))
     }
 
+    #[cfg_attr(not(target_arch = "wasm32"), stacksafe::stacksafe)]
     fn contains_subquery(&self, expression: &syntax::ExpressionSyntax) -> bool {
         use syntax::ExpressionKindSyntax as E;
         match &expression.kind {
@@ -533,6 +580,17 @@ impl<'a> Lowerer<'a> {
                 function,
                 predicate,
             } => self.contains_subquery(function) || self.contains_subquery(predicate),
+            E::Over { function, window } => {
+                self.contains_subquery(function)
+                    || window
+                        .partition_by
+                        .iter()
+                        .any(|expr| self.contains_subquery(expr))
+                    || window
+                        .order_by
+                        .iter()
+                        .any(|item| self.contains_subquery(&item.expression))
+            }
             E::InList {
                 expression, values, ..
             } => {
@@ -561,6 +619,7 @@ impl<'a> Lowerer<'a> {
         }
     }
 
+    #[cfg_attr(not(target_arch = "wasm32"), stacksafe::stacksafe)]
     fn subquery_predicate(
         &self,
         expression: &syntax::ExpressionSyntax,
@@ -629,6 +688,7 @@ impl<'a> Lowerer<'a> {
         })
     }
 
+    #[cfg_attr(not(target_arch = "wasm32"), stacksafe::stacksafe)]
     fn pushdown_predicate(&self, predicate: &SqlSubqueryPredicate) -> Option<SqlPredicate> {
         match predicate {
             SqlSubqueryPredicate::Scalar(predicate) => Some(predicate.clone()),
@@ -721,6 +781,65 @@ mod tests {
                 ..
             }
         ));
+    }
+
+    #[test]
+    fn compound_queries_accept_positional_order_by_items() {
+        for sql in [
+            "SELECT 1 AS a, 2 AS b UNION ALL SELECT 3 AS a, 4 AS b ORDER BY 2 DESC, 1 ASC",
+            "SELECT u.a, u.b FROM (SELECT 1 AS a, 2 AS b UNION ALL SELECT 3 AS a, 4 AS b) AS u ORDER BY 2 DESC, 1 ASC LIMIT 1",
+        ] {
+            let SqlStatement::Query(query) =
+                parse_postgres_sql(sql).unwrap_or_else(|error| panic!("failed for {sql}: {error}"))
+            else {
+                panic!("expected Query statement for {sql}");
+            };
+            assert_eq!(query.order_by.len(), 2, "for {sql}");
+            assert!(matches!(
+                query.order_by[0].expression.kind,
+                ExprKind::Value(SqlValue::Literal(Value::Int(2)))
+            ));
+            assert!(matches!(
+                query.order_by[1].expression.kind,
+                ExprKind::Value(SqlValue::Literal(Value::Int(1)))
+            ));
+        }
+    }
+
+    #[test]
+    fn explain_accepts_parenthesized_compound_queries_and_rejects_options() {
+        for (sql, expected_analyze) in [
+            ("EXPLAIN (SELECT 1 AS v) UNION ALL (SELECT 2 AS v)", false),
+            (
+                "EXPLAIN ANALYZE ((SELECT 1 AS v) UNION ALL (SELECT 2 AS v)) UNION ALL (SELECT 3 AS v)",
+                true,
+            ),
+            (
+                "EXPLAIN (WITH c(v) AS (SELECT 1) SELECT v FROM c) UNION ALL (VALUES (2))",
+                false,
+            ),
+        ] {
+            let SqlStatement::Explain(explain) = parse_postgres_sql(sql)
+                .unwrap_or_else(|error| panic!("parenthesized EXPLAIN should parse: {sql}: {error}"))
+            else {
+                panic!("expected EXPLAIN statement for {sql}");
+            };
+            assert_eq!(explain.analyze, expected_analyze);
+            assert!(matches!(*explain.statement, SqlStatement::Query(_)));
+        }
+        for sql in [
+            "EXPLAIN VERBOSE SELECT 1",
+            "EXPLAIN (FORMAT JSON) SELECT 1",
+            "EXPLAIN (ANALYZE) SELECT 1",
+        ] {
+            let error = parse_postgres_sql(sql).expect_err("unsupported EXPLAIN option must fail");
+            assert!(
+                error
+                    .to_string()
+                    .contains("unsupported PostgreSQL EXPLAIN option"),
+                "unexpected error for {sql}: {error}"
+            );
+        }
     }
 
     #[test]
@@ -853,17 +972,52 @@ mod peg_baseline {
                 .collect();
         assert_eq!(changes.len(), 6);
         let mut replacements = 0;
+        let mut drop_table_upgrades = 0;
+        let mut drop_column_upgrades = 0;
         let mut count = 0;
         for line in include_str!("../../fixtures/frontend_generated_peg_baseline_v1.jsonl").lines()
         {
             let expected: serde_json::Value = serde_json::from_str(line).unwrap();
             let input = expected["sql"].as_str().unwrap();
-            if let Some(current) = changes.get(expected["id"].as_str().unwrap()) {
+            let id = expected["id"].as_str().unwrap();
+            if let Some(current) = changes.get(id) {
                 assert_eq!(current["sql"], expected["sql"]);
                 assert_eq!(current["previous_kind"], expected["kind"]);
                 assert_eq!(current["previous_ast_sha256"], expected["ast_sha256"]);
                 assert_case(input, current);
                 replacements += 1;
+            } else if matches!(id, "generated-0369" | "generated-0370" | "generated-0371") {
+                // Issue #2900 intentionally accepts single-column ALTER TABLE DROP COLUMN.
+                assert_eq!(expected["kind"], "Semantic");
+                assert_eq!(
+                    parse_postgres_sql(input).unwrap(),
+                    crate::SqlStatement::AlterTableDropColumn(
+                        crate::AlterTableDropColumnStatement {
+                            table: crate::SqlTableName {
+                                schema: None,
+                                name: "t".to_string(),
+                            },
+                            table_if_exists: false,
+                            column_if_exists: false,
+                            column: "a".to_string(),
+                        }
+                    )
+                );
+                drop_column_upgrades += 1;
+            } else if matches!(id, "generated-0471" | "generated-0472" | "generated-0473") {
+                // Issue #2872 intentionally accepts single-table DROP TABLE [IF EXISTS] [RESTRICT].
+                assert_eq!(expected["kind"], "Semantic");
+                assert_eq!(
+                    parse_postgres_sql(input).unwrap(),
+                    crate::SqlStatement::DropTable(crate::DropTableStatement {
+                        name: crate::SqlTableName {
+                            schema: None,
+                            name: "t".to_string(),
+                        },
+                        if_exists: false,
+                    })
+                );
+                drop_table_upgrades += 1;
             } else {
                 assert_case(input, &expected);
             }
@@ -871,6 +1025,8 @@ mod peg_baseline {
         }
         assert_eq!(count, 489);
         assert_eq!(replacements, 6);
+        assert_eq!(drop_table_upgrades, 3);
+        assert_eq!(drop_column_upgrades, 3);
     }
 
     #[test]
@@ -1059,5 +1215,129 @@ mod peg_baseline {
             "{}: {input}",
             expected["id"]
         );
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn deep_sql_subquery_predicate_and_lower_survive_256k_stack() {
+        use super::*;
+        const DEPTH: usize = 500;
+        let span = syntax::Span::new(0, 0);
+        let mut pred = SqlSubqueryPredicate::Scalar(crate::Expr {
+            kind: crate::ExprKind::Value(crate::SqlValue::Literal(hawdb_core::Value::Bool(true))),
+            span: crate::SqlSourceSpan {
+                start: crate::SqlSourceLocation { line: 1, column: 1 },
+                end: crate::SqlSourceLocation { line: 1, column: 1 },
+            },
+        });
+        for _ in 0..DEPTH {
+            pred = SqlSubqueryPredicate::Not(Box::new(pred));
+        }
+
+        let mut syntax_expr = syntax::ExpressionSyntax {
+            kind: syntax::ExpressionKindSyntax::Literal(syntax::LiteralSyntax::Boolean(true)),
+            span,
+        };
+        for _ in 0..DEPTH {
+            syntax_expr = syntax::ExpressionSyntax {
+                kind: syntax::ExpressionKindSyntax::Parenthesized(Box::new(syntax_expr)),
+                span,
+            };
+        }
+
+        let handle = std::thread::Builder::new()
+            .stack_size(256 * 1024)
+            .spawn(move || {
+                let mut seen = 0usize;
+                pred.visit_scalar_expressions(&mut |_| seen += 1);
+                assert_eq!(seen, 1);
+
+                let lowering = Lowerer::new("");
+                let lowered = lowering
+                    .lower(&syntax_expr, super::super::ExpressionPosition::Scalar)
+                    .unwrap();
+                assert!(matches!(lowered.kind, crate::ExprKind::Value(_)));
+
+                let mut cur_pred = Some(pred);
+                while let Some(node) = cur_pred.take() {
+                    if let SqlSubqueryPredicate::Not(inner) = node {
+                        cur_pred = Some(*inner);
+                    }
+                }
+                let mut cur_syntax = Some(syntax_expr);
+                while let Some(node) = cur_syntax.take() {
+                    if let syntax::ExpressionKindSyntax::Parenthesized(inner) = node.kind {
+                        cur_syntax = Some(*inner);
+                    }
+                }
+            })
+            .unwrap();
+        handle.join().unwrap();
+    }
+
+    #[test]
+    fn drop_table_and_drop_index_syntax_and_rejections() {
+        use crate::{DropIndexStatement, DropTableStatement, SqlStatement, SqlTableName};
+        use hawdb_core::HawDBError;
+
+        assert_eq!(
+            parse_postgres_sql("DROP TABLE items").unwrap(),
+            SqlStatement::DropTable(DropTableStatement {
+                name: SqlTableName {
+                    schema: None,
+                    name: "items".to_string(),
+                },
+                if_exists: false,
+            })
+        );
+        assert_eq!(
+            parse_postgres_sql("DROP TABLE IF EXISTS public.\"Items\" RESTRICT").unwrap(),
+            SqlStatement::DropTable(DropTableStatement {
+                name: SqlTableName {
+                    schema: Some("public".to_string()),
+                    name: "Items".to_string(),
+                },
+                if_exists: true,
+            })
+        );
+        assert_eq!(
+            parse_postgres_sql("DROP INDEX idx_items_name").unwrap(),
+            SqlStatement::DropIndex(DropIndexStatement {
+                name: SqlTableName {
+                    schema: None,
+                    name: "idx_items_name".to_string(),
+                },
+                if_exists: false,
+            })
+        );
+        assert_eq!(
+            parse_postgres_sql("DROP INDEX IF EXISTS public.idx_items_name RESTRICT").unwrap(),
+            SqlStatement::DropIndex(DropIndexStatement {
+                name: SqlTableName {
+                    schema: Some("public".to_string()),
+                    name: "idx_items_name".to_string(),
+                },
+                if_exists: true,
+            })
+        );
+        for rejected in [
+            "DROP TABLE a, b",
+            "DROP TABLE a CASCADE",
+            "DROP TABLE a PURGE",
+            "DROP MATERIALIZED TABLE a",
+            "DROP INDEX i1, i2",
+            "DROP INDEX i1 CASCADE",
+            "DROP INDEX i1 PURGE",
+            "DROP MATERIALIZED INDEX i1",
+            "DROP VIEW v1",
+            "DROP SCHEMA s1",
+            "DROP SEQUENCE seq1",
+        ] {
+            let err = parse_postgres_sql(rejected).unwrap_err();
+            assert!(
+                matches!(err, HawDBError::Semantic(_)),
+                "expected Semantic error for `{rejected}`, got {err:?}"
+            );
+        }
     }
 }

@@ -215,7 +215,7 @@ impl GraphStore {
                         prefix: RelationalKey(Vec::new()),
                     },
                     None => VersionKey::RelationalRow {
-                        table: format!("{}\0", range.table),
+                        table: format!("{}\0", range.table).into(),
                         primary_key: RelationalKey(Vec::new()),
                     },
                 }
@@ -292,7 +292,9 @@ impl VersionRange<'_> {
 
     fn value<'a>(&self, key: &'a VersionKey) -> Option<&'a RelationalKey> {
         match (self.index, key) {
-            (None, VersionKey::RelationalRow { table, primary_key }) if table == self.table => {
+            (None, VersionKey::RelationalRow { table, primary_key })
+                if table.as_ref() == self.table =>
+            {
                 Some(primary_key)
             }
             (

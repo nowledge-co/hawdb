@@ -13,12 +13,16 @@
 // limitations under the License.
 
 #![deny(unsafe_code)]
+#![cfg_attr(not(test), warn(clippy::print_stdout, clippy::print_stderr))]
 
 mod device;
+mod elastic_memory;
+mod host_memory;
 mod process_memory;
 mod refusal;
 mod resource;
 mod runtime;
+mod windows_job;
 
 use hawdb_core::time::Instant;
 use std::fmt::Debug;
@@ -29,6 +33,17 @@ use std::sync::{Arc, Mutex, RwLock};
 /// Unstable diagnostics for benchmarks; no compatibility guarantee.
 #[doc(hidden)]
 pub mod unstable {
+    /// Experimental V1 pool and query binding; production qualification pending.
+    pub use crate::elastic_memory::{
+        ElasticBenefitPolicy, ElasticMemoryAdmissionNotification, ElasticMemoryBenefit,
+        ElasticMemoryBenefitSnapshot, ElasticMemoryError, ElasticMemoryEvents, ElasticMemoryLease,
+        ElasticMemoryObservation, ElasticMemoryOwnershipReport, ElasticMemoryPhase,
+        ElasticMemoryPolicy, ElasticMemoryPool, ElasticMemoryPoolSnapshot, ElasticMemoryReclaimer,
+        ElasticMemoryRequest, ElasticOperatorSpill, ElasticQueryMemory,
+        ElasticQueryMemoryDiagnostics, ElasticQueryMemorySnapshot, ElasticSpillAttribution,
+        ElasticSpillCounters,
+    };
+
     /// Unstable diagnostics for benchmarks; no compatibility guarantee.
     ///
     /// Local QoS admissions requested by the calling thread and the time
@@ -71,6 +86,7 @@ pub use hawdb_core::{
     RuntimeCancellationReason, RuntimeCancellationToken, RuntimeIoWaveController,
     RuntimeIoWaveError, RuntimeIoWavePermit, RuntimeIoWaveTryAcquire, RuntimeTaskContext,
 };
+pub use host_memory::maybe_trim_process_heap;
 pub use process_memory::{
     ProcessMemoryCapabilities, ProcessMemoryPolicy, ProcessMemoryPolicyConfig,
     ProcessMemoryPolicySnapshot, ProcessMemoryProfile, ProcessMemorySnapshot,
@@ -1094,6 +1110,9 @@ impl LocalQosScheduler {
     }
 
     pub fn admit(&self, request: &WorkRequest) -> QosAdmission {
+        if request.priority == WorkPriority::Foreground {
+            return self.inner.policy.foreground_admission();
+        }
         self.inner.policy.admit(&self.inner.state(), request)
     }
 
@@ -1182,6 +1201,11 @@ impl LocalQosScheduler {
         request: &WorkRequest,
         batch: Option<&Arc<BatchSlot>>,
     ) -> (QosAdmission, LocalQosState) {
+        if request.priority == WorkPriority::Foreground {
+            let admission = self.inner.policy.foreground_admission();
+            unstable::record_thread_admission(std::time::Duration::ZERO);
+            return (admission, LocalQosState::default());
+        }
         let admission_started = Instant::now();
         let (admission, reclaimed, refused_state) = {
             let mut state = self.inner.lock();

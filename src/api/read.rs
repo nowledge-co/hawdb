@@ -133,16 +133,18 @@ impl<S: crate::executor::ExecutionStore> DatabaseReadTransaction<S> {
         task_context: &hawdb_core::RuntimeTaskContext,
     ) -> Result<QueryOutput> {
         Ok(self
-            .query_with_params_bounded_profile_internal(
+            .query_with_params_bounded_internal(
                 cypher_text,
                 parameters,
                 self.read_result_row_limit(),
                 None,
                 Some(task_context),
+                false,
             )?
             .output)
     }
 
+    #[cfg(feature = "nowledge-integration")]
     pub(crate) fn query_prepared_with_params_profiled_context(
         &mut self,
         prepared: PreparedRuntimeQuery,
@@ -151,7 +153,7 @@ impl<S: crate::executor::ExecutionStore> DatabaseReadTransaction<S> {
         task_context: &hawdb_core::RuntimeTaskContext,
     ) -> Result<BoundedReadQueryOutput> {
         self.store.ensure_usable()?;
-        let (cypher_text, prepared) = prepared.into_execution(&self.catalog, &self.store);
+        let (cypher_text, prepared) = prepared.into_execution(&self.catalog, self.store.as_ref());
         self.query_with_params_bounded_profile_prepared_output_internal(
             &cypher_text,
             prepared,
@@ -173,12 +175,14 @@ impl<S: crate::executor::ExecutionStore> DatabaseReadTransaction<S> {
             task_context: task.as_ref(),
             ..request
         };
-        let (cypher_text, prepared) = prepared.into_execution(&self.catalog, &self.store);
+        let (cypher_text, prepared) = prepared.into_execution(&self.catalog, self.store.as_ref());
+        let mut options = query_runtime::QueryExecutionOptions::for_request(request, None);
+        options.capture_process_memory = false;
         self.query_prepared_request_profiled(
             &cypher_text,
             prepared,
             request.parameters.unwrap_or(&BTreeMap::new()),
-            query_runtime::QueryExecutionOptions::for_request(request, None),
+            options,
             &mut executor::NoExternalReadOperator,
         )
     }
@@ -198,7 +202,7 @@ impl<S: crate::executor::ExecutionStore> DatabaseReadTransaction<S> {
         };
         let mut options = query_runtime::QueryExecutionOptions::for_request(request, None);
         options.capture_trace = capture_trace;
-        let (cypher_text, prepared) = prepared.into_execution(&self.catalog, &self.store);
+        let (cypher_text, prepared) = prepared.into_execution(&self.catalog, self.store.as_ref());
         self.query_prepared_request_traced_internal(
             &cypher_text,
             prepared,
@@ -214,11 +218,14 @@ impl<S: crate::executor::ExecutionStore> DatabaseReadTransaction<S> {
         parameters: &BTreeMap<String, Value>,
         access_control: QueryAccessControlContext,
     ) -> Result<QueryOutput> {
-        self.query_with_params_bounded_profile_access_control(
+        let task_context = self.task_context.clone();
+        self.query_with_params_bounded_internal(
             cypher_text,
             parameters,
             self.read_result_row_limit(),
-            access_control,
+            Some(access_control),
+            task_context.as_ref(),
+            false,
         )
         .map(|output| output.output)
     }
@@ -229,8 +236,16 @@ impl<S: crate::executor::ExecutionStore> DatabaseReadTransaction<S> {
         parameters: &BTreeMap<String, Value>,
         max_rows: Option<usize>,
     ) -> Result<QueryOutput> {
+        let task_context = self.task_context.clone();
         Ok(self
-            .query_with_params_bounded_profile(cypher_text, parameters, max_rows)?
+            .query_with_params_bounded_internal(
+                cypher_text,
+                parameters,
+                max_rows,
+                None,
+                task_context.as_ref(),
+                false,
+            )?
             .output)
     }
 
@@ -348,6 +363,72 @@ impl<S: crate::executor::ExecutionStore> DatabaseReadTransaction<S> {
         )
     }
 
+    /// Streams owned rows incrementally as batches are produced while still
+    /// enforcing `max_rows` and `max_payload_bytes` limits on every emitted row.
+    ///
+    /// Unlike [`Self::query_with_params_streaming`], this method opts into
+    /// incremental delivery (`StreamDelivery::Incremental`) and bypasses
+    /// full-result buffering before invoking `consumer`. Callers must tolerate
+    /// a late execution error or budget violation surfacing after earlier rows
+    /// have already been delivered to `consumer`.
+    pub fn query_with_params_streaming_incremental(
+        &mut self,
+        cypher_text: &str,
+        parameters: &BTreeMap<String, Value>,
+        options: QueryStreamOptions,
+        mut consumer: impl FnMut(Row) -> Result<()>,
+    ) -> Result<QueryStreamReport> {
+        self.store.ensure_usable()?;
+        let task_context = self.task_context.clone();
+        self.query_with_params_streaming_prepared_external_internal(
+            cypher_text,
+            query_runtime::parse_runtime_execution(cypher_text)?,
+            parameters,
+            options,
+            ReadStreamingExecutionContext {
+                task_context: task_context.as_ref(),
+                external: None,
+                delivery: executor::StreamDelivery::Incremental,
+                scoring: None,
+                access_control: None,
+            },
+            executor::QueryStreamConsumer::Owned(&mut consumer),
+        )
+    }
+
+    /// Streams borrowed row views incrementally as batches are produced while
+    /// still enforcing `max_rows` and `max_payload_bytes` limits on every row.
+    ///
+    /// Unlike [`Self::query_with_params_streaming_ref`], this method opts into
+    /// incremental delivery (`StreamDelivery::Incremental`) and bypasses
+    /// full-result buffering before invoking `consumer`. Callers must tolerate
+    /// a late execution error or budget violation surfacing after earlier rows
+    /// have already been delivered to `consumer`.
+    pub fn query_with_params_streaming_ref_incremental(
+        &mut self,
+        cypher_text: &str,
+        parameters: &BTreeMap<String, Value>,
+        options: QueryStreamOptions,
+        mut consumer: impl for<'row> FnMut(RowRef<'row>) -> Result<()>,
+    ) -> Result<QueryStreamReport> {
+        self.store.ensure_usable()?;
+        let task_context = self.task_context.clone();
+        self.query_with_params_streaming_prepared_external_internal(
+            cypher_text,
+            query_runtime::parse_runtime_execution(cypher_text)?,
+            parameters,
+            options,
+            ReadStreamingExecutionContext {
+                task_context: task_context.as_ref(),
+                external: None,
+                delivery: executor::StreamDelivery::Incremental,
+                scoring: None,
+                access_control: None,
+            },
+            executor::QueryStreamConsumer::Borrowed(&mut consumer),
+        )
+    }
+
     #[cfg_attr(not(feature = "tokio-runtime"), allow(dead_code))]
     pub(crate) fn query_prepared_with_params_streaming_context(
         &mut self,
@@ -383,7 +464,7 @@ impl<S: crate::executor::ExecutionStore> DatabaseReadTransaction<S> {
             ..request
         };
         let execution = query_runtime::QueryExecutionOptions::for_request(request, None);
-        let (cypher_text, prepared) = prepared.into_execution(&self.catalog, &self.store);
+        let (cypher_text, prepared) = prepared.into_execution(&self.catalog, self.store.as_ref());
         self.query_with_params_streaming_prepared_external_internal(
             &cypher_text,
             prepared,
@@ -426,6 +507,7 @@ impl<S: crate::executor::ExecutionStore> DatabaseReadTransaction<S> {
             ));
         }
         if matches!(body, cypher::Statement::Checkpoint) {
+            self.config.ensure_write_mode()?;
             return Err(HawDBError::Execution(
                 "CHECKPOINT is not allowed inside a read transaction".to_string(),
             ));
@@ -448,6 +530,7 @@ impl<S: crate::executor::ExecutionStore> DatabaseReadTransaction<S> {
             )?,
         };
         if executor::is_mutation_plan(&optimized.physical_plan)? {
+            self.config.ensure_write_mode()?;
             return Err(HawDBError::Execution(
                 "read transaction query must not be a mutation".to_string(),
             ));
@@ -465,8 +548,8 @@ impl<S: crate::executor::ExecutionStore> DatabaseReadTransaction<S> {
             .with_optional_task_context(context.task_context)
             .with_optional_host_scorer(context.scoring.and_then(BoundScoringRequest::host_scorer)),
             executor::ExecutionResources::new(
-                &mut self.catalog,
-                &mut self.store,
+                Arc::make_mut(&mut self.catalog),
+                super::detached_read_store(&mut self.store, self.snapshot_store),
                 context
                     .external
                     .unwrap_or(&mut executor::NoExternalReadOperator),
@@ -510,14 +593,42 @@ impl<S: crate::executor::ExecutionStore> DatabaseReadTransaction<S> {
         access_control: Option<QueryAccessControlContext>,
         task_context: Option<&hawdb_core::RuntimeTaskContext>,
     ) -> Result<BoundedReadQueryOutput> {
-        self.store.ensure_usable()?;
-        self.query_with_params_bounded_profile_prepared_internal(
+        self.query_with_params_bounded_internal(
             cypher_text,
-            query_runtime::parse_runtime_execution(cypher_text)?,
             parameters,
             max_rows,
             access_control,
             task_context,
+            true,
+        )
+    }
+
+    fn query_with_params_bounded_internal(
+        &mut self,
+        cypher_text: &str,
+        parameters: &BTreeMap<String, Value>,
+        max_rows: Option<usize>,
+        access_control: Option<QueryAccessControlContext>,
+        task_context: Option<&hawdb_core::RuntimeTaskContext>,
+        capture_process_memory: bool,
+    ) -> Result<BoundedReadQueryOutput> {
+        self.store.ensure_usable()?;
+        let mut execution_options = query_runtime::QueryExecutionOptions::for_bounded_read(
+            max_rows,
+            access_control.as_ref(),
+            task_context,
+        )
+        .with_process_memory_sampling(capture_process_memory);
+        execution_options.output_limits = QueryStreamOptions {
+            max_rows,
+            max_payload_bytes: None,
+        };
+        self.query_prepared_request_profiled(
+            cypher_text,
+            query_runtime::parse_runtime_execution(cypher_text)?,
+            parameters,
+            execution_options,
+            &mut executor::NoExternalReadOperator,
         )
     }
 
@@ -615,7 +726,11 @@ impl<S: crate::executor::ExecutionStore> DatabaseReadTransaction<S> {
             options,
             &self.config,
             row_limit,
-            executor::ExecutionResources::new(&mut self.catalog, &mut self.store, external),
+            executor::ExecutionResources::new(
+                Arc::make_mut(&mut self.catalog),
+                super::detached_read_store(&mut self.store, self.snapshot_store),
+                external,
+            ),
         );
         self.store.poison_on_storage_error(&result);
         result
@@ -633,7 +748,7 @@ impl<S: crate::executor::ExecutionStore> DatabaseReadTransaction<S> {
         query_runtime::query_runtime_checkpoint(task_context)?;
         let work_request =
             query_work_request_for_statement(&self.system_variables, &explain.statement)?;
-        let optimized = self.optimized_query_plan_for_request(
+        let mut optimized = self.optimized_query_plan_for_request(
             cypher_text,
             &explain.statement,
             parameters,
@@ -641,6 +756,9 @@ impl<S: crate::executor::ExecutionStore> DatabaseReadTransaction<S> {
             PlanTraceMode::Bound,
             options.scoring,
         )?;
+        if let Some(definition) = external.bound_vector_index_descriptor() {
+            optimized.bind_vector_explain_metric(definition)?;
+        }
         let inner_statement_kind = statement_kind(statement_body(&explain.statement));
         if explain.analyze {
             if executor::requires_write_access(&optimized.physical_plan) {
@@ -671,7 +789,11 @@ impl<S: crate::executor::ExecutionStore> DatabaseReadTransaction<S> {
                 .with_optional_host_scorer(
                     options.scoring.and_then(BoundScoringRequest::host_scorer),
                 ),
-                executor::ExecutionResources::new(&mut self.catalog, &mut self.store, external),
+                executor::ExecutionResources::new(
+                    Arc::make_mut(&mut self.catalog),
+                    super::detached_read_store(&mut self.store, self.snapshot_store),
+                    external,
+                ),
             );
             self.store.poison_on_storage_error(&profiled);
             let profiled = profiled?;
@@ -716,6 +838,47 @@ where
         parameters: &[Value],
     ) -> Result<QueryOutput> {
         self.query_sql_with_params_bounded(sql_text, parameters, self.read_result_row_limit())
+    }
+
+    /// Executes one SQL statement against this read transaction and records
+    /// the prepared statement in `recorder` (statement summary and slow-query
+    /// log). Unusable handles and parse failures are not recorded, matching
+    /// autocommit and write-transaction SQL semantics.
+    pub(crate) fn query_sql_with_params_recorded(
+        &self,
+        sql_text: &str,
+        parameters: &[Value],
+        recorder: &StatementRecorder,
+    ) -> Result<QueryOutput> {
+        let started = hawdb_core::time::Instant::now();
+        self.store.ensure_usable()?;
+        let default_context = hawdb_core::RuntimeTaskContext::default();
+        let task_context = self.task_context.as_ref().unwrap_or(&default_context);
+        query_runtime::query_runtime_checkpoint(Some(task_context))?;
+        let max_rows = self.read_result_row_limit();
+        let max_payload_bytes = self.config.max_read_result_payload_bytes;
+        let prepared = self.relational_plan_template_cache.prepare(sql_text)?;
+        let statement_kind = observability::sql_statement_kind(prepared.statement());
+        let result = self.query_sql_with_prepared_params_context_and_join_planning(
+            sql_text,
+            parameters,
+            prepared,
+            DatabaseReadSqlOptions {
+                max_rows,
+                max_payload_bytes,
+                task_context,
+                join_planning: RelationalJoinPlanningDirective::Auto,
+            },
+        );
+        recorder.record_statement_execution(
+            "sql",
+            sql_text,
+            statement_kind,
+            started,
+            result.as_ref(),
+            StatementExecutionContext::default(),
+        );
+        result
     }
 
     pub fn query_sql_bounded(
@@ -1010,6 +1173,16 @@ where
             join_planning,
         } = options;
         reject_locking_select_without_manager(prepared.statement(), false)?;
+        // SQL sessions on read-only handles use a pinned reader even for
+        // attempted writes. Classify them before the SELECT-only planner.
+        if self.config.read_only {
+            use crate::sql::SqlStatement;
+            match prepared.statement() {
+                SqlStatement::Select(_) | SqlStatement::Explain(_) | SqlStatement::Branch(_) => {}
+                SqlStatement::Query(query) if !query.contains_data_modifying_cte() => {}
+                _ => self.config.ensure_write_mode()?,
+            }
+        }
         if let crate::sql::SqlStatement::Branch(statement) = prepared.statement() {
             return observability::execute_branch_sql_at_path(
                 self.branch_catalog_path.as_deref(),
@@ -1026,21 +1199,31 @@ where
             crate::sql::SqlStatement::Select(select)
                 if system_sql::is_virtual_catalog_select(select)
         ) {
-            let output = system_sql::query_sql_with_params(
+            let store_view = ReadTransactionSystemSqlStore {
+                store: self.store.as_ref(),
+                branch_catalog_path: self.branch_catalog_path.as_deref(),
+                active_branch_id: self.current_branch.as_ref().map(|branch| branch.info.id),
+                replay_config: self.config.wal_replay_config(),
+            };
+            let output = system_sql::query_sql_with_params_context(
                 sql_text,
                 parameters,
                 max_rows,
                 max_payload_bytes,
                 &system_sql::SystemSqlContext {
                     catalog: &self.catalog,
-                    store: &self.store,
+                    store: &store_view,
                     relational_state: self.store.relational_state(),
                     append_state: self.store.append_state(),
-                    runtime: system_runtime_snapshot(&self.config),
+                    runtime: system_runtime_snapshot(
+                        &self.config,
+                        self.config.relational_index_mode,
+                    ),
                     plan_cache_stats: &self.plan_cache.borrow().stats(),
                     slow_queries: &self.slow_query_snapshot,
                     statement_summaries: &self.statement_summary_snapshot,
                 },
+                Some(task_context),
             )?;
             query_runtime::query_runtime_checkpoint(Some(task_context))?;
             return Ok(output);
@@ -1142,19 +1325,21 @@ where
         let row_read_mode = match &self.projection_relational {
             Some(projection) => {
                 hawdb_relational::row_runtime::RelationalRowReadMode::<S>::ProjectionGeneration {
-                    store: &self.store,
+                    store: self.store.as_ref(),
                     reader: &projection.reader,
                     tables: projection.binding.tables(),
                 }
             }
-            None => hawdb_relational::row_runtime::RelationalRowReadMode::<S>::Store(&self.store),
+            None => hawdb_relational::row_runtime::RelationalRowReadMode::<S>::Store(
+                self.store.as_ref(),
+            ),
         };
         let query_result = crate::relational_sql::execute_prepared_relational_query_with_resources(
             prepared,
             parameters,
             self.store.relational_state(),
             hawdb_relational::query::RelationalQueryReadModes::<S>::new(
-                relational_index_read_mode(&self.config, &self.store),
+                relational_index_read_mode(self.config.relational_index_mode, self.store.as_ref()),
                 row_read_mode,
             ),
             relational_query_resource_context(
@@ -1185,10 +1370,12 @@ impl<S: crate::executor::ExecutionStore> DatabaseReadTransaction<S> {
         self.store.ensure_usable()?;
         let statement = cypher::parse(cypher_text)?;
         let work_request = query_work_request_for_statement(&self.system_variables, &statement)?;
-        let optimized = self.optimized_explain_query_plan(cypher_text, &statement, parameters)?;
+        let mut optimized =
+            self.optimized_explain_query_plan(cypher_text, &statement, parameters)?;
+        let trace = optimized.take_trace();
         Ok(ExplainOutput {
-            physical_plan: optimized.physical_plan,
-            trace: optimized.trace,
+            physical_plan: Arc::unwrap_or_clone(optimized.physical_plan),
+            trace,
             work_request,
             plan_cache_lookup: optimized.plan_cache_lookup,
             statement_kind: statement_kind(statement_body(&statement)),
@@ -1294,7 +1481,7 @@ impl<S: crate::executor::ExecutionStore> DatabaseReadTransaction<S> {
             trace_mode,
             PlanCacheContext {
                 catalog: &self.catalog,
-                store: &self.store,
+                store: self.store.as_ref(),
                 optimizer: &self.optimizer,
                 config: &self.config,
                 cache: &self.plan_cache,
@@ -1316,20 +1503,27 @@ where
             Some(name) => self
                 .catalog
                 .rel_type_id(name)
-                .map(|rel_type_id| ProjectedGraph::from_store(&self.store, Some(rel_type_id)))
-                .unwrap_or_else(|| ProjectedGraph::from_store_without_edges(&self.store)),
-            None => ProjectedGraph::from_store(&self.store, None),
+                .map(|rel_type_id| {
+                    ProjectedGraph::from_store(self.store.as_ref(), Some(rel_type_id))
+                })
+                .unwrap_or_else(|| ProjectedGraph::from_store_without_edges(self.store.as_ref())),
+            None => ProjectedGraph::from_store(self.store.as_ref(), None),
         }
     }
 }
 
 impl<S: crate::executor::ExecutionStore> DatabaseReadTransaction<S> {
+    #[cfg(feature = "nowledge-integration")]
     pub fn export_canonical_graph_snapshot(&self) -> CanonicalGraphSnapshotExport {
-        export_canonical_graph_snapshot_for(&self.catalog, &self.store)
+        export_canonical_graph_snapshot_for(&self.catalog, self.store.as_ref())
     }
 
+    #[cfg(feature = "nowledge-integration")]
     pub fn try_export_canonical_graph_snapshot(&self) -> Result<CanonicalGraphSnapshotExport> {
-        canonical_snapshot::try_export_canonical_graph_snapshot_for(&self.catalog, &self.store)
+        canonical_snapshot::try_export_canonical_graph_snapshot_for(
+            &self.catalog,
+            self.store.as_ref(),
+        )
     }
 }
 
@@ -1342,7 +1536,7 @@ where
         search_index: &mut SearchIndex,
         options: SearchRebuildOptions,
     ) -> Result<SearchRebuildSummary> {
-        search_index.rebuild_from_graph(&self.catalog, &self.store, options)
+        search_index.rebuild_from_graph(&self.catalog, self.store.as_ref(), options)
     }
 
     pub fn repair_search_projection_metadata(
@@ -1350,16 +1544,50 @@ where
         search_index: &mut SearchIndex,
         options: MetadataRepairOptions,
     ) -> Result<MetadataRepairSummary> {
-        search_index.repair_metadata_from_graph(&self.catalog, &self.store, options)
+        search_index.repair_metadata_from_graph(&self.catalog, self.store.as_ref(), options)
     }
 }
 
 impl DatabaseReadTransaction {
+    pub(crate) fn config(&self) -> &DatabaseConfig {
+        &self.config
+    }
+
+    pub(crate) fn prepare_runtime_request(
+        &self,
+        request: QueryRequest<'_>,
+    ) -> Result<PreparedRuntimeQuery> {
+        query_runtime::RuntimePlanningContext {
+            branch_id: self.current_branch.as_ref().map(|current| current.info.id),
+            catalog: &self.catalog,
+            store: self.store.as_ref(),
+            optimizer: &self.optimizer,
+            config: &self.config,
+            system_variables: &self.system_variables,
+        }
+        .prepare_for_read_transaction(
+            request.cypher.to_string(),
+            request.parameters.unwrap_or(&BTreeMap::new()),
+            &self.plan_cache,
+            &self.optimizer_planning_cache,
+            query_runtime::QueryExecutionOptions::for_request(request, None),
+        )
+    }
+
+    pub(crate) fn prepare_sql(
+        &self,
+        sql_text: &str,
+    ) -> Result<crate::relational_sql::PreparedRelationalSql> {
+        self.store.ensure_usable()?;
+        self.relational_plan_template_cache.prepare(sql_text)
+    }
+
     /// Streams the canonical graph-derived search rows of this pinned snapshot.
     ///
     /// Rows use the same mapping as graph deltas, including business labels.
     /// Nothing is retained between nodes; visit order is the store's node
     /// order, not document-ID order. Returns the number of scanned nodes.
+    #[cfg(feature = "nowledge-integration")]
     pub(crate) fn visit_search_projection_rows(
         &self,
         task: &hawdb_core::RuntimeTaskContext,
@@ -1373,9 +1601,11 @@ impl DatabaseReadTransaction {
                 if scanned.is_multiple_of(1024) {
                     rebuild_scan_checkpoint(task)?;
                 }
-                if let Some(row) =
-                    projection_row_from_node_with_graph_metadata(&self.catalog, &self.store, &node)?
-                {
+                if let Some(row) = projection_row_from_node_with_graph_metadata(
+                    &self.catalog,
+                    self.store.as_ref(),
+                    &node,
+                )? {
                     visitor(row)?;
                 }
                 Ok(())
@@ -1396,95 +1626,96 @@ impl DatabaseReadTransaction {
     }
 }
 
+#[cfg(feature = "nowledge-integration")]
 fn rebuild_scan_checkpoint(task: &hawdb_core::RuntimeTaskContext) -> Result<()> {
     task.checkpoint().map_err(HawDBError::RuntimeTaskStopped)
 }
 
-impl<S: crate::executor::ExecutionStore> DatabaseReadTransaction<S> {
-    /// Retrieves from resident search payloads, propagating search and graph/pipeline errors.
-    pub fn retrieve_knowledge(
-        &self,
-        search_index: &SearchIndex,
-        request: &KnowledgeRetrievalRequest,
-    ) -> Result<KnowledgeRetrievalOutput> {
-        KnowledgeRetrievalGraphContext {
-            catalog: &self.catalog,
-            store: &self.store,
-            compressed_vector_search_mode: self.config.compressed_vector_search_mode,
-            adaptive_vector_backend_policy: self.config.adaptive_vector_backend_policy,
-            query_memory_budget: self.config.execution_memory.query_memory_bytes,
-            result_payload_budget: self
-                .config
-                .max_read_result_payload_bytes
-                .unwrap_or(DEFAULT_MAX_READ_RESULT_PAYLOAD_BYTES),
-        }
-        .retrieve_knowledge(search_index, request)
+struct ReadTransactionSystemSqlStore<'a, S> {
+    store: &'a S,
+    branch_catalog_path: Option<&'a std::path::Path>,
+    active_branch_id: Option<hawdb_core::Uuid>,
+    replay_config: hawdb_storage::config::WalReplayConfig,
+}
+
+impl<S: system_sql::SystemSqlStore> system_sql::SystemSqlStore
+    for ReadTransactionSystemSqlStore<'_, S>
+{
+    fn commit_epoch(&self) -> u64 {
+        self.store.commit_epoch()
     }
 
-    pub fn try_retrieve_knowledge(
+    fn append_storage_residency_report(
         &self,
-        search_index: &SearchIndex,
-        request: &KnowledgeRetrievalRequest,
-    ) -> Result<KnowledgeRetrievalOutput> {
-        KnowledgeRetrievalGraphContext {
-            catalog: &self.catalog,
-            store: &self.store,
-            compressed_vector_search_mode: self.config.compressed_vector_search_mode,
-            adaptive_vector_backend_policy: self.config.adaptive_vector_backend_policy,
-            query_memory_budget: self.config.execution_memory.query_memory_bytes,
-            result_payload_budget: self
-                .config
-                .max_read_result_payload_bytes
-                .unwrap_or(DEFAULT_MAX_READ_RESULT_PAYLOAD_BYTES),
-        }
-        .try_retrieve_knowledge(search_index, request)
+    ) -> hawdb_storage::append_table::AppendStorageResidencyReport {
+        self.store.append_storage_residency_report()
     }
 
-    pub(crate) fn try_retrieve_knowledge_from_search(
+    fn statistics(&self, catalog: &crate::schema::Catalog) -> crate::schema::GraphStatistics {
+        self.store.statistics(catalog)
+    }
+
+    fn projected_graph_statuses(&self) -> Vec<hawdb_storage::projection::ProjectedGraphStatus> {
+        self.store.projected_graph_statuses()
+    }
+
+    fn search_projection_changefeed_status(
         &self,
-        search: SearchResultSet,
-        projection_freshness: SearchProjectionFreshness,
-        request: &KnowledgeRetrievalRequest,
-    ) -> Result<KnowledgeRetrievalOutput> {
-        if let Some(context) = &self.task_context {
-            context
-                .checkpoint()
-                .map_err(HawDBError::RuntimeTaskStopped)?;
-        }
-        let configured_memory = self.config.execution_memory.query_memory_bytes.get();
-        let configured_result = self
-            .config
-            .max_read_result_payload_bytes
-            .unwrap_or(DEFAULT_MAX_READ_RESULT_PAYLOAD_BYTES);
-        let (memory, result) = self
-            .task_context
-            .as_ref()
-            .and_then(hawdb_core::RuntimeTaskContext::memory_reservation)
-            .map_or((configured_memory, configured_result), |reservation| {
-                (
-                    configured_memory
-                        .min(usize::try_from(reservation.memory_bytes()).unwrap_or(usize::MAX)),
-                    configured_result
-                        .min(usize::try_from(reservation.result_bytes()).unwrap_or(usize::MAX)),
+    ) -> hawdb_storage::projection::SearchProjectionChangefeedStatus {
+        self.store.search_projection_changefeed_status()
+    }
+
+    fn search_projection_relationship_changefeed_status(
+        &self,
+    ) -> hawdb_storage::projection::SearchProjectionRelationshipChangefeedStatus {
+        self.store
+            .search_projection_relationship_changefeed_status()
+    }
+
+    fn branch_changes(
+        &self,
+        catalog: &crate::schema::Catalog,
+        target_branch_id: Option<hawdb_core::Uuid>,
+        task_context: Option<&hawdb_core::RuntimeTaskContext>,
+    ) -> Result<Vec<hawdb_storage::branch_changes::BranchChangeRow>> {
+        let (Some(catalog_path), Some(active_uuid)) =
+            (self.branch_catalog_path, self.active_branch_id)
+        else {
+            return self
+                .store
+                .branch_changes(catalog, target_branch_id, task_context);
+        };
+        let immutable_store_root = catalog_path
+            .parent()
+            .ok_or_else(|| {
+                HawDBError::StorageIntegrity(
+                    "branch catalog path has no parent directory".to_string(),
                 )
-            });
-        let query_memory_budget = NonZeroUsize::new(memory).ok_or_else(|| {
-            HawDBError::Execution("knowledge retrieval requires admitted working memory".into())
-        })?;
-        KnowledgeRetrievalGraphContext {
-            catalog: &self.catalog,
-            store: &self.store,
-            compressed_vector_search_mode: self.config.compressed_vector_search_mode,
-            adaptive_vector_backend_policy: self.config.adaptive_vector_backend_policy,
-            query_memory_budget,
-            result_payload_budget: result,
-        }
-        .retrieve_knowledge_from_search(search, projection_freshness, request)
+            })?
+            .join("objects");
+        let active_branch_id = hawdb_storage::branch_catalog::BranchId::new(active_uuid)
+            .map_err(|error| HawDBError::Semantic(error.to_string()))?;
+        self.store.branch_changes_with_context(
+            catalog,
+            hawdb_storage::store::BranchChangesContext {
+                catalog_path,
+                immutable_store_root: &immutable_store_root,
+                active_branch_id,
+                replay_config: self.replay_config,
+            },
+            target_branch_id,
+            task_context,
+        )
     }
+}
 
+impl<S: crate::executor::ExecutionStore> DatabaseReadTransaction<S> {
     #[cfg(test)]
     pub(crate) fn statistics(&self) -> GraphStatistics {
-        <S as hawdb_storage::graph_engine::GraphReadEngine>::statistics(&self.store, &self.catalog)
+        <S as hawdb_storage::graph_engine::GraphReadEngine>::statistics(
+            self.store.as_ref(),
+            &self.catalog,
+        )
     }
 
     #[cfg(test)]

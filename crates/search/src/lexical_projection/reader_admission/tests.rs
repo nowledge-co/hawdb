@@ -60,6 +60,7 @@ fn admitted_lexical_manifest_refuses_compact_directory_before_record_allocation(
         let error = LexicalProjectionReader::load_admitted_manifest_bytes(
             OpenContext {
                 captured_file: None,
+                captured_object: None,
                 root: Path::new("unused-no-artifact-open"),
                 identity: Identity {
                     source_epoch: body.source_graph_commit_epoch,
@@ -69,6 +70,8 @@ fn admitted_lexical_manifest_refuses_compact_directory_before_record_allocation(
                 config: LexicalProjectionConfig::default(),
                 admission: &admission,
                 max_artifact_read_bytes: 32 << 20,
+                lazy_verify: false,
+                manifest_source: None,
             },
             &bytes,
         )
@@ -121,6 +124,7 @@ fn lexical_identity_mismatch_and_read_limit_release_retained_admission_without_o
         let result = LexicalProjectionReader::load_admitted_manifest_bytes(
             OpenContext {
                 captured_file: None,
+                captured_object: None,
                 root: &root,
                 identity: Identity {
                     source_epoch: body.source_graph_commit_epoch,
@@ -134,6 +138,8 @@ fn lexical_identity_mismatch_and_read_limit_release_retained_admission_without_o
                 config: LexicalProjectionConfig::default(),
                 admission: &admission,
                 max_artifact_read_bytes: body.artifact_len - 1,
+                lazy_verify: false,
+                manifest_source: None,
             },
             &bytes,
         );

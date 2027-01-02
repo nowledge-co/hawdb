@@ -614,7 +614,7 @@ pub fn publish_checkpoint_block_generation(
             published.root(),
         ));
     }
-    let manifest = CheckpointBlockManifest::from_table_and_descriptors(
+    let manifest = checkpoint_block_manifest::from_table_and_descriptors(
         store,
         generation,
         source_commit_epoch,
@@ -682,7 +682,7 @@ pub fn checkpoint_block_generation_references_with_budget(
     charge_metadata(budget, manifest.table().byte_length)?;
     let table_bytes = store.read(manifest.table())?;
     let table = checkpoint_block_table::decode(&table_bytes)?;
-    manifest.verify(store, &table)?;
+    checkpoint_block_manifest::verify(&manifest, store, &table)?;
     if !manifest.spill_namespaces().is_empty() {
         return Err(CheckpointBlockPublicationError::SpillClosureUnavailable);
     }

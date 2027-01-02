@@ -133,21 +133,26 @@ pub(super) fn function<'a>(
         )));
     }
     if function == ListFunction::Range {
-        let mut bounds = [0i64; 3];
-        bounds[2] = 1;
-        for (slot, argument) in bounds.iter_mut().zip(arguments) {
-            match evaluate(argument)?.as_ref() {
-                Value::Null => return Ok(ProjectedValue::scalar(Value::Null)),
-                Value::Int(value) => *slot = *value,
-                value => {
-                    return Err(HawDBError::Execution(format!(
-                        "range() requires integer arguments, got {:?}",
-                        description(value, account)
-                    )))
-                }
-            }
-        }
-        return range(bounds[0], bounds[1], bounds[2], account, work);
+        let Some(range) = eval_range(arguments, evaluate, account, work)? else {
+            return Ok(ProjectedValue::scalar(Value::Null));
+        };
+        return materialize_range(range, account, work);
+    }
+    if matches!(
+        function,
+        ListFunction::Size | ListFunction::Head | ListFunction::Last
+    ) && let Some(range_args) = range_arguments(&arguments[0])
+    {
+        let Some(range) = eval_range(range_args, evaluate, account, work)? else {
+            return Ok(ProjectedValue::scalar(Value::Null));
+        };
+        let value = match function {
+            ListFunction::Size => Value::Int(i64::try_from(range.len()).unwrap_or(i64::MAX)),
+            ListFunction::Head => range.first().map_or(Value::Null, Value::Int),
+            ListFunction::Last => range.last().map_or(Value::Null, Value::Int),
+            _ => unreachable!(),
+        };
+        return Ok(ProjectedValue::scalar(value));
     }
     let input = evaluate(&arguments[0])?;
     if function == ListFunction::Append {
@@ -220,14 +225,59 @@ pub(super) fn function<'a>(
     }
 }
 
-/// `range(start, end, step)` with an inclusive end and a bounded length.
-fn range<'a>(
-    start: i64,
-    end: i64,
-    step: i64,
-    account: Option<&QueryMemoryAccount>,
-    work: &super::ListWork,
-) -> Result<ProjectedValue<'a>> {
+/// Lazily described `range(start, end, step)` with an inclusive end and a
+/// bounded length, enabling zero-allocation consumption by list operations.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct IntRange {
+    start: i128,
+    step: i128,
+    len: usize,
+}
+
+impl IntRange {
+    pub(super) fn len(self) -> usize {
+        self.len
+    }
+
+    pub(super) fn first(self) -> Option<i64> {
+        (self.len > 0).then_some(self.start as i64)
+    }
+
+    pub(super) fn last(self) -> Option<i64> {
+        (self.len > 0).then(|| (self.start + (self.len as i128 - 1) * self.step) as i64)
+    }
+
+    pub(super) fn iter(self) -> impl Iterator<Item = i64> {
+        (0..self.len as i128).map(move |offset| (self.start + offset * self.step) as i64)
+    }
+
+    pub(super) fn contains_int(self, needle: i64) -> bool {
+        if self.len == 0 {
+            return false;
+        }
+        let delta = i128::from(needle) - self.start;
+        let in_direction = if self.step > 0 {
+            delta >= 0
+        } else {
+            delta <= 0
+        };
+        in_direction && delta % self.step == 0 && (delta / self.step) < self.len as i128
+    }
+}
+
+/// Returns the argument slice of a well-formed `range(...)` call, leaving
+/// invalid arity to the regular `list::function` error path.
+pub(super) fn range_arguments(expr: &ProjectionExpression) -> Option<&[ProjectionExpression]> {
+    match expr {
+        ProjectionExpression::ListFunction {
+            function: ListFunction::Range,
+            arguments,
+        } if (2..=3).contains(&arguments.len()) => Some(arguments.as_slice()),
+        _ => None,
+    }
+}
+
+fn build_int_range(start: i64, end: i64, step: i64) -> Result<IntRange> {
     if step == 0 {
         return Err(HawDBError::Execution(
             "range() step must not be zero".to_string(),
@@ -244,16 +294,66 @@ fn range<'a>(
             "range() would produce {len} elements, exceeding the limit of {MAX_RANGE_LENGTH}"
         )));
     }
-    let len = len as usize;
-    work.charge(len)?;
+    Ok(IntRange {
+        start,
+        step,
+        len: len as usize,
+    })
+}
+
+/// Evaluates `range(start, end[, step])` arguments and charges `work` up front
+/// to match materialized `range()` error and work-limit semantics. Returns
+/// `Ok(None)` when any argument evaluates to `NULL`.
+pub(super) fn eval_range<'a>(
+    arguments: &'a [ProjectionExpression],
+    evaluate: impl Fn(&'a ProjectionExpression) -> Result<ProjectedValue<'a>>,
+    account: Option<&QueryMemoryAccount>,
+    work: &super::ListWork,
+) -> Result<Option<IntRange>> {
+    let mut bounds = [0i64; 3];
+    bounds[2] = 1;
+    for (slot, argument) in bounds.iter_mut().zip(arguments) {
+        match evaluate(argument)?.as_ref() {
+            Value::Null => return Ok(None),
+            Value::Int(value) => *slot = *value,
+            value => {
+                return Err(HawDBError::Execution(format!(
+                    "range() requires integer arguments, got {:?}",
+                    description(value, account)
+                )))
+            }
+        }
+    }
+    let range = build_int_range(bounds[0], bounds[1], bounds[2])?;
+    work.charge(range.len())?;
+    Ok(Some(range))
+}
+
+fn materialize_range<'a>(
+    range: IntRange,
+    account: Option<&QueryMemoryAccount>,
+    work: &super::ListWork,
+) -> Result<ProjectedValue<'a>> {
     let mut output = ListBuilder::new(account, work, 0)?;
-    output.reserve(len.saturating_mul(size_of::<Value>()))?;
-    output.values.reserve_exact(len);
+    output.reserve(range.len().saturating_mul(size_of::<Value>()))?;
+    output.values.reserve_exact(range.len());
     // Every produced value lies between start and end, so it fits in i64.
-    output
-        .values
-        .extend((0..len as i128).map(|offset| Value::Int((start + offset * step) as i64)));
+    output.values.extend(range.iter().map(Value::Int));
     Ok(output.finish())
+}
+
+/// `range(start, end, step)` with an inclusive end and a bounded length.
+#[cfg(test)]
+fn range<'a>(
+    start: i64,
+    end: i64,
+    step: i64,
+    account: Option<&QueryMemoryAccount>,
+    work: &super::ListWork,
+) -> Result<ProjectedValue<'a>> {
+    let range = build_int_range(start, end, step)?;
+    work.charge(range.len())?;
+    materialize_range(range, account, work)
 }
 
 /// Selects one element; `index` must be in bounds of a list value.
@@ -414,6 +514,24 @@ fn equals(left: &Value, right: &Value, work: &super::ListWork) -> Result<Option<
             (!unknown).then_some(true)
         }
         (left, right) => Some(left == right),
+    })
+}
+
+/// `element IN range(...)`: preserves `work` accounting, three-valued `NULL`
+/// semantics (`NULL IN [] == false`, `NULL IN non_empty == NULL`), and exact
+/// `Value::PartialEq` cross-type behavior (`1.0 IN range(1, 3) == false`) in
+/// O(1) time and zero heap allocation.
+pub(super) fn contains_range(
+    element: &Value,
+    range: IntRange,
+    work: &super::ListWork,
+) -> Result<Value> {
+    work.charge(range.len())?;
+    Ok(match element {
+        Value::Null if range.len() == 0 => Value::Bool(false),
+        Value::Null => Value::Null,
+        Value::Int(value) => Value::Bool(range.contains_int(*value)),
+        _ => Value::Bool(false),
     })
 }
 
@@ -948,6 +1066,394 @@ mod tests {
                 .expect("a list literal beyond the account budget must fail")
                 .to_string();
             assert!(error.contains("memory"), "{error}");
+        }
+
+        #[test]
+        fn lazy_int_range_fusion_avoids_materialization_and_preserves_semantics() {
+            use hawdb_core::ListQuantifier;
+            use hawdb_plan_cypher::{ListQuantifierProjection, ReduceProjection};
+
+            let binary = |left, op, right| ProjectionExpression::Binary {
+                left: Box::new(left),
+                op,
+                right: Box::new(right),
+            };
+            let range2 = |start, end| call(ListFunction::Range, vec![start, end]);
+            let range3 = |start, end, step| call(ListFunction::Range, vec![start, end, step]);
+            let quantifier = |q, list, predicate| {
+                ProjectionExpression::ListQuantifier(Box::new(ListQuantifierProjection {
+                    quantifier: q,
+                    variable: "x".to_string(),
+                    list,
+                    predicate,
+                }))
+            };
+            let reduce = |initial, list, expression| {
+                ProjectionExpression::Reduce(Box::new(ReduceProjection {
+                    accumulator: "acc".to_string(),
+                    initial,
+                    variable: "x".to_string(),
+                    list,
+                    expression,
+                }))
+            };
+
+            let row = Binding::values(BTreeMap::from([
+                ("lo".to_string(), Value::Int(2)),
+                ("hi".to_string(), Value::Int(8)),
+                ("step".to_string(), Value::Int(2)),
+                ("missing".to_string(), Value::Null),
+            ]));
+            let catalog = Catalog::default();
+            let ledger = QueryMemoryLedger::new(NonZeroUsize::new(1 << 20).unwrap());
+            let eval_zero_peak = |expr: &ProjectionExpression| {
+                let small = ledger.account(
+                    QueryMemoryClass::PipelineBatch,
+                    "lazy range zero peak",
+                    NonZeroUsize::new(64).unwrap(),
+                );
+                let value =
+                    evaluate_projection_borrowed(expr, &catalog, &row, Some(&small)).unwrap();
+                let owned = value.into_owned();
+                assert_eq!(ledger.snapshot().used_bytes, 0, "{expr:?}");
+                owned
+            };
+
+            // size/head/last on dynamic, empty, negative-step, and NULL ranges.
+            let dyn_range = range3(column("lo"), column("hi"), column("step"));
+            assert_eq!(
+                eval_zero_peak(&call(ListFunction::Size, vec![dyn_range.clone()])),
+                Value::Int(4)
+            );
+            assert_eq!(
+                eval_zero_peak(&call(ListFunction::Head, vec![dyn_range.clone()])),
+                Value::Int(2)
+            );
+            assert_eq!(
+                eval_zero_peak(&call(ListFunction::Last, vec![dyn_range.clone()])),
+                Value::Int(8)
+            );
+            let empty_range = range2(literal(Value::Int(5)), literal(Value::Int(1)));
+            assert_eq!(
+                eval_zero_peak(&call(ListFunction::Size, vec![empty_range.clone()])),
+                Value::Int(0)
+            );
+            assert_eq!(
+                eval_zero_peak(&call(ListFunction::Head, vec![empty_range.clone()])),
+                Value::Null
+            );
+            assert_eq!(
+                eval_zero_peak(&call(ListFunction::Last, vec![empty_range.clone()])),
+                Value::Null
+            );
+            let null_range = range2(column("missing"), literal(Value::Int(5)));
+            assert_eq!(
+                eval_zero_peak(&call(ListFunction::Size, vec![null_range.clone()])),
+                Value::Null
+            );
+            assert_eq!(
+                eval_zero_peak(&call(ListFunction::Head, vec![null_range.clone()])),
+                Value::Null
+            );
+            assert_eq!(
+                eval_zero_peak(&call(ListFunction::Last, vec![null_range.clone()])),
+                Value::Null
+            );
+            // Large range fits inside a 64 B account because no Vec<Value> is materialized.
+            let large_range = range2(literal(Value::Int(1)), literal(Value::Int(100_000)));
+            let peak_before = ledger.snapshot().peak_bytes;
+            assert_eq!(
+                eval_zero_peak(&call(ListFunction::Size, vec![large_range.clone()])),
+                Value::Int(100_000)
+            );
+            assert_eq!(
+                eval_zero_peak(&call(ListFunction::Last, vec![large_range.clone()])),
+                Value::Int(100_000)
+            );
+            assert_eq!(
+                eval_zero_peak(&binary(
+                    literal(Value::Int(99_999)),
+                    ScalarBinaryOp::In,
+                    large_range.clone(),
+                )),
+                Value::Bool(true)
+            );
+            assert_eq!(ledger.snapshot().peak_bytes, peak_before);
+
+            // IN edge cases: negative step, i64 extremes, NULL, cross-type Float.
+            let neg_range = range3(
+                literal(Value::Int(10)),
+                literal(Value::Int(2)),
+                literal(Value::Int(-3)),
+            );
+            assert_eq!(
+                eval_zero_peak(&binary(
+                    literal(Value::Int(7)),
+                    ScalarBinaryOp::In,
+                    neg_range.clone()
+                )),
+                Value::Bool(true)
+            );
+            assert_eq!(
+                eval_zero_peak(&binary(
+                    literal(Value::Int(5)),
+                    ScalarBinaryOp::In,
+                    neg_range.clone()
+                )),
+                Value::Bool(false)
+            );
+            assert_eq!(
+                eval_zero_peak(&binary(
+                    literal(Value::Float(7.0)),
+                    ScalarBinaryOp::In,
+                    neg_range.clone()
+                )),
+                Value::Bool(false)
+            );
+            assert_eq!(
+                eval_zero_peak(&binary(literal(Value::Null), ScalarBinaryOp::In, neg_range)),
+                Value::Null
+            );
+            assert_eq!(
+                eval_zero_peak(&binary(
+                    literal(Value::Null),
+                    ScalarBinaryOp::In,
+                    empty_range.clone()
+                )),
+                Value::Bool(false)
+            );
+            assert_eq!(
+                eval_zero_peak(&binary(
+                    literal(Value::Int(-1)),
+                    ScalarBinaryOp::In,
+                    range3(
+                        literal(Value::Int(i64::MAX)),
+                        literal(Value::Int(i64::MIN)),
+                        literal(Value::Int(i64::MIN)),
+                    ),
+                )),
+                Value::Bool(true)
+            );
+            let neg_extreme = range3(
+                literal(Value::Int(i64::MAX)),
+                literal(Value::Int(i64::MIN)),
+                literal(Value::Int(i64::MIN)),
+            );
+            assert_eq!(
+                eval_zero_peak(&call(ListFunction::Last, vec![neg_extreme])),
+                Value::Int(-1)
+            );
+
+            // ListComprehension & head/index[0] short-circuit with dynamic bounds.
+            let comp = comprehension(
+                "x",
+                dyn_range.clone(),
+                Some(binary(
+                    local("x", None),
+                    ScalarBinaryOp::Gte,
+                    literal(Value::Int(6)),
+                )),
+                Some(binary(
+                    local("x", None),
+                    ScalarBinaryOp::Multiply,
+                    literal(Value::Int(10)),
+                )),
+            );
+            let account = ledger.account(
+                QueryMemoryClass::PipelineBatch,
+                "lazy comp",
+                NonZeroUsize::new(1024).unwrap(),
+            );
+            assert_eq!(
+                evaluate_projection_borrowed(&comp, &catalog, &row, Some(&account))
+                    .unwrap()
+                    .into_owned(),
+                ints(&[60, 80])
+            );
+            assert_eq!(
+                eval_zero_peak(&call(ListFunction::Head, vec![comp.clone()])),
+                Value::Int(60)
+            );
+            assert_eq!(
+                eval_zero_peak(&ProjectionExpression::ListIndex {
+                    list: Box::new(comp),
+                    index: Box::new(literal(Value::Int(0))),
+                }),
+                Value::Int(60)
+            );
+            let large_comp_head = call(
+                ListFunction::Head,
+                vec![comprehension(
+                    "x",
+                    large_range.clone(),
+                    Some(binary(
+                        local("x", None),
+                        ScalarBinaryOp::Gte,
+                        literal(Value::Int(5)),
+                    )),
+                    None,
+                )],
+            );
+            assert_eq!(eval_zero_peak(&large_comp_head), Value::Int(5));
+
+            // Trailing projection error in head([x IN range(...) | ...]) is still raised.
+            let trailing_err = call(
+                ListFunction::Head,
+                vec![comprehension(
+                    "x",
+                    range2(literal(Value::Int(1)), literal(Value::Int(3))),
+                    None,
+                    Some(binary(
+                        literal(Value::Int(1)),
+                        ScalarBinaryOp::Divide,
+                        binary(
+                            local("x", None),
+                            ScalarBinaryOp::Subtract,
+                            literal(Value::Int(2)),
+                        ),
+                    )),
+                )],
+            );
+            let err = evaluate_projection_borrowed(&trailing_err, &catalog, &row, None)
+                .err()
+                .expect("trailing projection error must fire")
+                .to_string();
+            assert!(err.contains("zero"), "{err}");
+
+            // Quantifiers: ALL, ANY, NONE, SINGLE incl. NULL and empty.
+            assert_eq!(
+                eval_zero_peak(&quantifier(
+                    ListQuantifier::All,
+                    dyn_range.clone(),
+                    binary(
+                        local("x", None),
+                        ScalarBinaryOp::Gte,
+                        literal(Value::Int(2))
+                    ),
+                )),
+                Value::Bool(true)
+            );
+            assert_eq!(
+                eval_zero_peak(&quantifier(
+                    ListQuantifier::Any,
+                    dyn_range.clone(),
+                    binary(local("x", None), ScalarBinaryOp::Eq, literal(Value::Int(6))),
+                )),
+                Value::Bool(true)
+            );
+            assert_eq!(
+                eval_zero_peak(&quantifier(
+                    ListQuantifier::None,
+                    dyn_range.clone(),
+                    binary(local("x", None), ScalarBinaryOp::Eq, literal(Value::Int(5))),
+                )),
+                Value::Bool(true)
+            );
+            assert_eq!(
+                eval_zero_peak(&quantifier(
+                    ListQuantifier::Single,
+                    dyn_range.clone(),
+                    binary(local("x", None), ScalarBinaryOp::Eq, literal(Value::Int(4))),
+                )),
+                Value::Bool(true)
+            );
+            assert_eq!(
+                eval_zero_peak(&quantifier(
+                    ListQuantifier::Single,
+                    dyn_range.clone(),
+                    binary(
+                        local("x", None),
+                        ScalarBinaryOp::Gte,
+                        literal(Value::Int(6))
+                    ),
+                )),
+                Value::Bool(false)
+            );
+            assert_eq!(
+                eval_zero_peak(&quantifier(
+                    ListQuantifier::All,
+                    dyn_range.clone(),
+                    binary(local("x", None), ScalarBinaryOp::Eq, literal(Value::Null)),
+                )),
+                Value::Null
+            );
+            assert_eq!(
+                eval_zero_peak(&quantifier(
+                    ListQuantifier::Single,
+                    empty_range,
+                    literal(Value::Bool(true)),
+                )),
+                Value::Bool(false)
+            );
+
+            // Reduce over dynamic & large ranges without materializing Vec<Value>.
+            let sum_dyn = reduce(
+                literal(Value::Int(0)),
+                dyn_range,
+                binary(local("acc", None), ScalarBinaryOp::Add, local("x", None)),
+            );
+            assert_eq!(eval_zero_peak(&sum_dyn), Value::Int(20));
+            let sum_null = reduce(
+                literal(Value::Int(0)),
+                null_range,
+                binary(local("acc", None), ScalarBinaryOp::Add, local("x", None)),
+            );
+            assert_eq!(eval_zero_peak(&sum_null), Value::Null);
+            let sum_large = reduce(
+                literal(Value::Int(0)),
+                large_range,
+                binary(local("acc", None), ScalarBinaryOp::Add, local("x", None)),
+            );
+            assert_eq!(eval_zero_peak(&sum_large), Value::Int(5_000_050_000));
+
+            // Initial error precedes invalid range evaluation in reduce().
+            let init_err = reduce(
+                binary(
+                    literal(Value::Int(1)),
+                    ScalarBinaryOp::Divide,
+                    literal(Value::Int(0)),
+                ),
+                range3(
+                    literal(Value::Int(1)),
+                    literal(Value::Int(5)),
+                    literal(Value::Int(0)),
+                ),
+                local("acc", None),
+            );
+            let err = evaluate_projection_borrowed(&init_err, &catalog, &row, None)
+                .err()
+                .expect("initial expression error must precede invalid range")
+                .to_string();
+            assert!(err.contains("zero"), "{err}");
+
+            // Step 0 and MAX_RANGE_LENGTH errors still fire on fused paths.
+            let step_zero = call(
+                ListFunction::Size,
+                vec![range3(
+                    literal(Value::Int(1)),
+                    literal(Value::Int(5)),
+                    literal(Value::Int(0)),
+                )],
+            );
+            assert!(
+                evaluate_projection_borrowed(&step_zero, &catalog, &row, None)
+                    .err()
+                    .expect("step 0 must fail")
+                    .to_string()
+                    .contains("must not be zero")
+            );
+            let too_big = call(
+                ListFunction::Size,
+                vec![range2(
+                    literal(Value::Int(i64::MIN)),
+                    literal(Value::Int(i64::MAX)),
+                )],
+            );
+            assert!(evaluate_projection_borrowed(&too_big, &catalog, &row, None)
+                .err()
+                .expect("oversized range must fail")
+                .to_string()
+                .contains("exceeding the limit"));
         }
     }
 }

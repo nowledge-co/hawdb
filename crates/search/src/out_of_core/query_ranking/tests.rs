@@ -78,7 +78,7 @@ fn admitted_ranking_preserves_ties_windows_offsets_and_payload_lifetime() {
                 text_ranks.values,
                 crate::ranked_scores(&text)
                     .iter()
-                    .map(|(id, rank)| (id.as_str(), *rank))
+                    .map(|(&id, &rank)| (id, rank))
                     .collect()
             );
             let text_window = text_ranks.window(window, context).unwrap();
@@ -161,6 +161,135 @@ fn ranking_window_refusal_preserves_existing_ranks_and_refunds() {
     task.cancellation().cancel();
     assert!(matches!(
         Ranks::new(&BTreeMap::new(), context),
+        Err(HawDBError::RuntimeTaskStopped(_))
+    ));
+    assert_eq!(ledger.snapshot().used_bytes, 0);
+}
+
+#[test]
+fn merged_candidates_exact_reserve_handles_overlap_zero_scores_refusal_and_cancel() {
+    let vector = BTreeMap::from([
+        ("a".into(), 1.0),
+        ("b".into(), 0.0),
+        ("c".into(), 0.5),
+        ("d".into(), 0.2),
+    ]);
+    let text = BTreeMap::from([("a".into(), 2.0), ("c".into(), 1.5), ("e".into(), 0.0)]);
+    let empty = BTreeMap::new();
+    let vector_ranks = Ranks::new(&vector, None).unwrap();
+    let text_ranks = Ranks::new(&text, None).unwrap();
+    let empty_ranks = Ranks::new(&empty, None).unwrap();
+
+    // Hybrid with overlap & window=2 excludes zero-rrf keys, reserving exact
+    // positive union (2: "a" and "c", not 5).
+    let vector_window = vector_ranks.window(Some(2), None).unwrap();
+    let text_window = text_ranks.window(Some(2), None).unwrap();
+    let expected_ids = ["a", "c"];
+    let exact_bytes = expected_ids.len() * size_of::<SearchScoredCandidate>()
+        + expected_ids.iter().map(|id| id.len()).sum::<usize>();
+    let tight = NonZeroUsize::new(exact_bytes).unwrap();
+    let ledger = QueryMemoryLedger::new(tight);
+    let memory = ledger.account(QueryMemoryClass::BlockingState, "tight hybrid", tight);
+    let task = crate::RuntimeTaskContext::default();
+    let context = Some(QueryContext {
+        memory: &memory,
+        task: &task,
+        execution: None,
+        io_scope: None,
+    });
+    let candidates = Candidates::new(
+        Inputs {
+            vector_scores: &vector,
+            text_scores: &text,
+            vector_ranks: &vector_ranks,
+            text_ranks: &text_ranks,
+            vector_window: &vector_window,
+            text_window: &text_window,
+            mode: SearchMode::Hybrid,
+            weights: Default::default(),
+        },
+        context,
+    )
+    .unwrap();
+    assert_eq!(candidates.values.len(), 2);
+    assert_eq!(candidates.values.capacity(), 2);
+    assert_eq!(
+        candidates
+            .values
+            .iter()
+            .map(|c| c.id.as_str())
+            .collect::<Vec<_>>(),
+        vec!["a", "c"]
+    );
+    drop(candidates);
+    assert_eq!(ledger.snapshot().used_bytes, 0);
+
+    // One byte short refuses cleanly and refunds everything.
+    let too_tight = NonZeroUsize::new(exact_bytes - 1).unwrap();
+    let small_ledger = QueryMemoryLedger::new(too_tight);
+    let small_memory =
+        small_ledger.account(QueryMemoryClass::BlockingState, "too tight", too_tight);
+    let small_context = Some(QueryContext {
+        memory: &small_memory,
+        task: &task,
+        execution: None,
+        io_scope: None,
+    });
+    assert!(matches!(
+        Candidates::new(
+            Inputs {
+                vector_scores: &vector,
+                text_scores: &text,
+                vector_ranks: &vector_ranks,
+                text_ranks: &text_ranks,
+                vector_window: &vector_window,
+                text_window: &text_window,
+                mode: SearchMode::Hybrid,
+                weights: Default::default(),
+            },
+            small_context,
+        ),
+        Err(HawDBError::ResourceBudgetExceeded(_))
+    ));
+    assert_eq!(small_ledger.snapshot().used_bytes, 0);
+
+    // All-zero scores allocate nothing.
+    let zeros = BTreeMap::from([("x".into(), 0.0)]);
+    let zero_ranks = Ranks::new(&zeros, None).unwrap();
+    let none = Candidates::new(
+        Inputs {
+            vector_scores: &zeros,
+            text_scores: &empty,
+            vector_ranks: &zero_ranks,
+            text_ranks: &empty_ranks,
+            vector_window: &zero_ranks,
+            text_window: &empty_ranks,
+            mode: SearchMode::Vector,
+            weights: Default::default(),
+        },
+        context,
+    )
+    .unwrap();
+    assert!(none.values.is_empty());
+    assert_eq!(none.values.capacity(), 0);
+    assert_eq!(ledger.snapshot().used_bytes, 0);
+
+    // Cancellation exits cleanly with zero leaked bytes.
+    task.cancellation().cancel();
+    assert!(matches!(
+        Candidates::new(
+            Inputs {
+                vector_scores: &vector,
+                text_scores: &text,
+                vector_ranks: &vector_ranks,
+                text_ranks: &text_ranks,
+                vector_window: &vector_ranks,
+                text_window: &text_ranks,
+                mode: SearchMode::Hybrid,
+                weights: Default::default(),
+            },
+            context,
+        ),
         Err(HawDBError::RuntimeTaskStopped(_))
     ));
     assert_eq!(ledger.snapshot().used_bytes, 0);

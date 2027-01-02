@@ -18,6 +18,8 @@
 //! retrieval execution here; this module does not control production activation.
 
 mod consumption;
+mod diagnostics;
+mod eligibility;
 mod execution;
 mod probe;
 mod report;
@@ -26,13 +28,18 @@ mod shadow;
 pub use consumption::{
     BoundedSearchCandidateOutput, ExhaustiveSearchCandidates, SearchCandidateExhaustionError,
 };
+pub use diagnostics::HybridExecutionDiagnostics;
+pub use eligibility::{ExternalEligibleIds, SharedSearchEligibility, SharedSearchEligibilityStats};
+pub(crate) use eligibility::{
+    SharedCandidateBlock, SharedEligibilityBacking, SharedEligibilityFence,
+};
 pub use probe::parse_search_candidate_shadow_probe;
 pub use report::{
     advised_compressed_vector_search_mode, effective_search_candidate_mode,
     retrieval_projection_advisor_blocker_codes, retrieval_projection_advisor_json,
     search_candidate_report, RetrievalProjectionAdvisor, SearchCandidateOutput,
     SearchCandidateReadinessOptions, SearchCandidateReadinessReport, SearchCandidateReport,
-    SearchCandidateRequest,
+    SearchCandidateRequest, TypedSearchCandidateRequest,
 };
 pub use shadow::{
     search_candidate_shadow_evidence_json, SearchCandidateFieldSummary,

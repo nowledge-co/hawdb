@@ -44,18 +44,131 @@ fn validate_projected_relationship_predicate(predicate: &PropertyPredicate) -> R
             }
             Ok(conjuncts)
         }
+        PropertyPredicate::Or(predicates) if predicates.len() == 2 => {
+            if is_open_end_disjunction(&predicates[0], &predicates[1])
+                || is_open_end_disjunction(&predicates[1], &predicates[0])
+            {
+                Ok(2)
+            } else {
+                Err(hawdb_core::HawDBError::Semantic(
+                    "projected relationship OR predicates support only open-end (r.prop IS NULL OR r.prop > / >= literal) forms"
+                        .to_string(),
+                ))
+            }
+        }
         PropertyPredicate::Eq {
             variable, value, ..
-        } if variable == "r" && matches!(&value.kind, ValueExpressionKind::Literal(_)) => Ok(1),
-        PropertyPredicate::Compare {
-            variable,
-            op: ComparisonOp::Gte,
-            value,
-            ..
-        } if variable == "r" && matches!(&value.kind, ValueExpressionKind::Literal(_)) => Ok(1),
+        }
+        | PropertyPredicate::NotEq {
+            variable, value, ..
+        }
+        | PropertyPredicate::Compare {
+            variable, value, ..
+        } if variable == "r" && is_supported_literal(value) => Ok(1),
+        PropertyPredicate::IsNull { variable, .. }
+        | PropertyPredicate::IsNotNull { variable, .. }
+            if variable == "r" =>
+        {
+            Ok(1)
+        }
         _ => Err(hawdb_core::HawDBError::Semantic(
-            "projected relationship predicates support only literal r.property comparisons joined by AND"
+            "projected relationship predicates support only literal r.property comparisons, IS [NOT] NULL, and open-end (IS NULL OR > / >=) disjunctions joined by AND"
                 .to_string(),
         )),
+    }
+}
+
+fn is_open_end_disjunction(
+    null_branch: &PropertyPredicate,
+    cmp_branch: &PropertyPredicate,
+) -> bool {
+    matches!(
+        (null_branch, cmp_branch),
+        (
+            PropertyPredicate::IsNull {
+                variable: null_var,
+                property: null_prop,
+            },
+            PropertyPredicate::Compare {
+                variable: cmp_var,
+                property: cmp_prop,
+                op: ComparisonOp::Gt | ComparisonOp::Gte,
+                value,
+            },
+        ) if null_var == "r" && cmp_var == "r" && null_prop == cmp_prop && is_supported_literal(value)
+    )
+}
+
+fn is_supported_literal(expr: &ValueExpression) -> bool {
+    matches!(
+        &expr.kind,
+        ValueExpressionKind::Literal(
+            hawdb_core::Value::Bool(_)
+                | hawdb_core::Value::Int(_)
+                | hawdb_core::Value::Float(_)
+                | hawdb_core::Value::String(_)
+                | hawdb_core::Value::Date(_)
+                | hawdb_core::Value::DateTime(_)
+        )
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn accepts_temporal_and_open_end_projected_relationship_predicates() {
+        for input in [
+            "r.weight < 10",
+            "r.weight <= 10",
+            "r.weight > 1",
+            "r.weight >= 1",
+            "r.kind <> 'archived'",
+            "r.kind != 'archived'",
+            "r.rel_end IS NULL",
+            "r.rel_end IS NOT NULL",
+            "r.rel_start <= date('2026-01-01') AND (r.rel_end IS NULL OR r.rel_end > date('2026-01-01'))",
+            "r.rel_start <= datetime('2026-01-01T00:00:00Z') AND (r.rel_end >= datetime('2026-01-01T00:00:00+02:00') OR r.rel_end IS NULL)",
+        ] {
+            parse_projected_relationship_predicate(input)
+                .unwrap_or_else(|error| panic!("expected `{input}` to parse: {error}"));
+        }
+    }
+
+    #[test]
+    fn rejects_disallowed_or_clock_reading_or_oversized_projected_predicates() {
+        for input in [
+            "r.rel_start <= date()",
+            "r.rel_start <= datetime()",
+            "r.a = 1 OR r.b = 2",
+            "r.rel_end IS NULL OR r.other > 1",
+            "r.rel_end IS NULL OR r.rel_end < 1",
+            "r.flag = NULL",
+            "other.weight > 1",
+            "r.weight > $min_weight",
+        ] {
+            assert!(
+                parse_projected_relationship_predicate(input).is_err(),
+                "expected `{input}` to be rejected"
+            );
+        }
+        let oversized = format!(
+            "r.note = '{}'",
+            "x".repeat(MAX_PROJECTED_RELATIONSHIP_PREDICATE_BYTES)
+        );
+        assert!(parse_projected_relationship_predicate(&oversized).is_err());
+
+        let exact_16 = (0..16)
+            .map(|i| format!("r.p{i} = {i}"))
+            .collect::<Vec<_>>()
+            .join(" AND ");
+        assert!(parse_projected_relationship_predicate(&exact_16).is_ok());
+
+        let over_16 = (0..17)
+            .map(|i| format!("r.p{i} = {i}"))
+            .collect::<Vec<_>>()
+            .join(" AND ");
+        assert!(parse_projected_relationship_predicate(&over_16).is_err());
     }
 }

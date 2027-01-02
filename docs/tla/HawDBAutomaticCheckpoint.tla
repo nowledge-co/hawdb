@@ -204,7 +204,7 @@ AdmitRetirement ==
     /\ job.phase = "retirementPending"
     /\ admitted
     /\ job' = [job EXCEPT !.phase = "retiring"]
-    /\ execution' = TRUE
+    /\ execution' = FALSE
     /\ UNCHANGED <<live, disk, os, observed, pin, lease, admitted, frontendBusy>>
 
 DeferRetirement ==
@@ -221,7 +221,7 @@ Retire ==
     /\ job.phase = "retiring"
     /\ job' = [job EXCEPT !.phase = "releasing"]
     /\ lease' = IF ReleaseLeaseBeforeCleanup THEN FALSE ELSE lease
-    /\ execution' = IF ReleaseLeaseBeforeCleanup THEN FALSE ELSE execution
+    /\ execution' = FALSE
     /\ UNCHANGED <<live, disk, os, observed, pin, admitted, frontendBusy>>
 
 FinishRelease ==
@@ -234,7 +234,7 @@ FinishRelease ==
 
 PauseCandidate ==
     /\ live.mode = "running"
-    /\ job.phase \in {"replaying", "sealed"}
+    /\ job.phase \in {"building", "replaying", "sealed"}
     /\ ~admitted
     /\ job' = [job EXCEPT !.phase = "pending", !.resume = job.phase]
     /\ execution' = KeepExecutionOnPause
@@ -349,10 +349,21 @@ CompleteManualBarrier ==
                           !.manualUnsafe = job.phase \notin {"idle", "done", "cancelled"} \/ lease]
     /\ UNCHANGED <<live, disk, os, observed, pin, lease, execution, admitted, frontendBusy>>
 
+PersistSelectorUncertain ==
+    /\ live.mode = "running"
+    /\ job.phase = "selecting"
+    /\ disk' = [disk EXCEPT !.head = 1, !.status = "uncertain"]
+    /\ live' = [live EXCEPT !.mode = "failed"]
+    /\ job' = [job EXCEPT !.phase = "done"]
+    /\ lease' = FALSE
+    /\ execution' = FALSE
+    /\ UNCHANGED <<os, observed, pin, admitted, frontendBusy>>
+
 Next == BeginWrite \/ (\E reply \in BOOLEAN : FinishWrite(reply))
         \/ Capture \/ BuildBase \/ ReplayOne \/ SyncCandidate
         \/ ResumeReplay \/ FreezeCompleteIdentity
         \/ BeginSelection \/ (\E reply \in BOOLEAN : PersistSelector(reply))
+        \/ PersistSelectorUncertain
         \/ (\E frontend \in {"write", "read", "background"} : Adopt(frontend))
         \/ AdmitRetirement \/ DeferRetirement \/ Retire \/ FinishRelease
         \/ PauseCandidate \/ ResumeCandidate \/ ChangeAdmission
@@ -376,7 +387,7 @@ TypeOK ==
                          "selecting", "selected", "pending", "retirementPending", "retiring", "releasing", "done",
                          "discarding", "cancelled", "crashed"},
                  base : Epochs, end : Epochs, selection : Epochs,
-                 resume : {"replaying", "sealed", "retiring"}, adoption : {"none", "write", "read", "background"},
+                 resume : {"building", "replaying", "sealed", "retiring"}, adoption : {"none", "write", "read", "background"},
                  readBusy : BOOLEAN, manualBarrier : {"none", "waiting", "complete"},
                  manualUnsafe : BOOLEAN]
     /\ observed \in [ack : Epochs, barrier : Epochs, checkpoint : Epochs]
@@ -425,11 +436,11 @@ UncertainSelectionFailsClosed ==
     disk.status = "uncertain" /\ live.mode # "crashed" => live.mode = "failed"
 
 ParkedYieldsExecution ==
-    job.phase \in {"pending", "selected", "retirementPending"} => ~execution
+    job.phase \in {"pending", "selected", "retirementPending", "retiring", "releasing"} => ~execution
 ExecutionOwnsMemory == execution => lease
 ActiveStagesOwnExecution ==
     live.mode = "running" /\
-        job.phase \in {"building", "replaying", "sealed", "ready", "selecting", "retiring", "releasing"}
+        job.phase \in {"building", "replaying", "sealed", "ready", "selecting"}
         => execution
 ReadAdoptRequiresWriterGate == ~job.readBusy
 ManualBarrierWaitsForCleanup == ~job.manualUnsafe
@@ -439,7 +450,7 @@ NoWriterDuringDiscard == ~(live.pending # 0 /\ job.phase = "discarding")
 NoWriterDuringRelease == ~(live.pending # 0 /\ job.phase = "releasing")
 
 PendingResumesPreparation ==
-    job.phase = "pending" => job.resume \in {"replaying", "sealed"}
+    job.phase = "pending" => job.resume \in {"building", "replaying", "sealed"}
 
 (* Reachability controls deliberately violate these witness-only assertions. *)
 PausedPrefixWasNeverResumed ==

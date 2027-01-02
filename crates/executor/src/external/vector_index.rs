@@ -3,7 +3,7 @@
 
 use super::ExternalReadResourceContract;
 use hawdb_core::{Result, VectorRef};
-use hawdb_storage::NodeId;
+use hawdb_storage_contracts::NodeId;
 
 pub struct VectorIndexExecutionRequest<'a> {
     pub index: &'a str,

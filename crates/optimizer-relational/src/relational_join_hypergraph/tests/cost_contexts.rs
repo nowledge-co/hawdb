@@ -184,16 +184,15 @@ fn every_memo_frontend_uses_per_binding_context_for_base_and_probe_selection() {
 }
 
 #[test]
-fn implementation_costs_include_each_bindings_snapshot_hash_locator_replay() {
+fn implementation_costs_preserve_each_bindings_snapshot_input_without_hash_locator_replay() {
     let (problem, hash) = super::implementations::fixture();
     let contexts = RelationalJoinCostContexts::default()
         .with_relation(A, snapshot(100, 4))
         .with_relation(B, snapshot(200, 16));
     for (algorithm, cpu, random) in [
-        // Input scans cost CPU368/sequential360/output300. Hash adds CPU600
-        // and re-fetches both sides for each of the 100 estimated matches:
-        // A(depth3): CPU600/random1000; B(depth5): CPU800/random1600.
-        (RelationalEquiJoinAlgorithm::Hash, 2368, 2600),
+        // Input scans cost CPU368/sequential360/output300. Since #2248 resident
+        // Hash retains projected rows in memory (CPU600, zero locator replay).
+        (RelationalEquiJoinAlgorithm::Hash, 968, 0),
         // Merge keeps its projected rows and has no locator point replay.
         (RelationalEquiJoinAlgorithm::Merge, 768, 0),
     ] {

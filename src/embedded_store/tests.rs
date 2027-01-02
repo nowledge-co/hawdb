@@ -20,7 +20,7 @@ use super::{
     OPEN_REPORT_PROTOCOL, OPERATIONS_READINESS_PROTOCOL, PRODUCTION_STATUS_PROTOCOL,
     QUERY_REPORT_PROTOCOL, READINESS_DASHBOARD_PROTOCOL, READ_REPORT_PROTOCOL,
     REQUIRED_BOUNDED_READ_ROUTES, REQUIRED_NOWLEDGE_REPLACEMENT_QUERY_FAMILIES,
-    REQUIRED_SOURCE_MUTATION_FAMILIES, RETRIEVAL_REPORT_PROTOCOL, SEARCH_CANDIDATE_EVIDENCE_SOURCE,
+    REQUIRED_SOURCE_MUTATION_FAMILIES, SEARCH_CANDIDATE_EVIDENCE_SOURCE,
     SEARCH_CANDIDATE_READINESS_PROTOCOL, SEARCH_CANDIDATE_REPORT_PROTOCOL,
     SLOW_QUERY_REPORT_PROTOCOL, SOURCE_MUTATION_DUAL_WRITE_READINESS_PROTOCOL,
     SOURCE_MUTATION_FAMILY_INGEST_CREATE, STORAGE_LIFECYCLE_DECISION_PROTOCOL,
@@ -31,9 +31,8 @@ use crate::route_ownership::{
     RouteOwnershipPolicy,
 };
 use crate::search::{
-    CompressedVectorSearchMode, SearchFusionWeights, SearchLexicalFeasibilityCoverage,
-    SearchLexicalFeasibilityMetrics, SearchLexicalProductionQualificationReport,
-    SearchOutOfCoreConfig, SearchTopKScoreParity,
+    CompressedVectorSearchMode, SearchLexicalFeasibilityCoverage, SearchLexicalFeasibilityMetrics,
+    SearchLexicalProductionQualificationReport, SearchOutOfCoreConfig, SearchTopKScoreParity,
 };
 use crate::search_route_ownership::{
     active_search_route_ownership_all_hawdb, active_search_route_ownership_readiness,
@@ -50,14 +49,11 @@ use crate::ReadBudgetResource;
 use crate::Value;
 use crate::{
     BackgroundMaintenanceKind, BackgroundMaintenanceOptions, BackgroundWorkHint, Database,
-    DatabaseConfig, GraphRagQueryBinding, GraphRagQueryDraft, GraphRagQueryPattern,
-    GraphRagQueryPredicate, GraphRagQueryPredicateOperator, GraphRagQueryProjection,
-    GraphRagSchemaContextOptions, HawDBError, HawDBLightningInitialImportCheckpoint,
+    DatabaseConfig, HawDBError, HawDBLightningInitialImportCheckpoint,
     HawDBLightningInitialImportCutoverCatchUpReport, HawDBLightningInitialImportDocumentIdentity,
-    HawDBLightningInitialImportReadinessInputs, KnowledgeCandidateScoringPolicy,
-    KnowledgeRetrievalRequest, LocalQosPolicy, LocalQosState, NowledgeGraphStatement,
-    ProductionEvidenceBinding, ProductionQualificationIdentity, RecoveryMode,
-    SearchEmbeddingManifest, SearchIndex, SearchMode, SearchProjectionDelta,
+    HawDBLightningInitialImportReadinessInputs, LocalQosPolicy, LocalQosState,
+    NowledgeGraphStatement, ProductionEvidenceBinding, ProductionQualificationIdentity,
+    RecoveryMode, SearchEmbeddingManifest, SearchIndex, SearchMode, SearchProjectionDelta,
     SearchProjectionFreshness, SearchProjectionKind, SearchProjectionProbeOptions,
     SearchProjectionRelationalDelta, SearchProjectionRow, StorageOpenTimings,
     StorageRecoveryReport, StorageResidencyMode, StorageResourceProfileLimits,
@@ -158,80 +154,6 @@ fn graph_facade_executes_cypher_through_library_api() {
 
     assert_eq!(output.rows.len(), 1);
     assert_eq!(graph.mode(), GraphMode::WritableCutover);
-}
-
-#[test]
-fn embedded_handle_generates_and_executes_bounded_schema_guided_graph_rag() {
-    let mut graph = EmbeddedGraph::from_database(Database::new(), GraphMode::WritableCutover);
-    graph
-        .query(
-            "CREATE (:Memory {id: 'memory-1'})\
-                 -[:MENTIONS]->(:Entity {id: 'entity-1', name: 'HawDB'})",
-        )
-        .unwrap();
-    let handle = EmbeddedStoreHandle::new(EmbeddedStore::new(graph, None)).unwrap();
-    let context = handle
-        .graph_rag_schema_context(GraphRagSchemaContextOptions::default())
-        .unwrap();
-    let generated = context
-        .generate_query(&GraphRagQueryDraft {
-            schema_fingerprint: context.fingerprint,
-            pattern: GraphRagQueryPattern::Route {
-                source_label: "Memory".to_string(),
-                relationship_type: "MENTIONS".to_string(),
-                target_label: "Entity".to_string(),
-            },
-            predicates: vec![GraphRagQueryPredicate {
-                binding: GraphRagQueryBinding::Source,
-                property: "id".to_string(),
-                operator: GraphRagQueryPredicateOperator::Eq,
-                parameter: Some("memory_id".to_string()),
-            }],
-            projections: vec![GraphRagQueryProjection {
-                binding: GraphRagQueryBinding::Target,
-                property: "name".to_string(),
-                alias: "entity_name".to_string(),
-            }],
-            limit: 2,
-        })
-        .unwrap();
-    let output = handle
-        .read_generated_graph_rag(
-            &generated,
-            &BTreeMap::from([(
-                "memory_id".to_string(),
-                Value::String("memory-1".to_string()),
-            )]),
-            &EmbeddedReadOptions {
-                max_rows: Some(2),
-                max_estimated_payload_bytes: Some(256),
-            },
-        )
-        .unwrap();
-
-    assert_eq!(
-        output.output.rows[0].get("entity_name"),
-        Some(&Value::String("HawDB".to_string()))
-    );
-    assert_eq!(output.report.max_rows, Some(2));
-    assert!(output.report.row_limit_enforced_before_output);
-
-    handle
-        .query_with_report("CREATE (:Source {id: 'source-1'})")
-        .unwrap();
-    let error = handle
-        .read_generated_graph_rag(
-            &generated,
-            &BTreeMap::from([(
-                "memory_id".to_string(),
-                Value::String("memory-1".to_string()),
-            )]),
-            &EmbeddedReadOptions::default(),
-        )
-        .unwrap_err();
-    assert!(error
-        .to_string()
-        .contains("GraphRAG schema context is stale"));
 }
 
 #[test]
@@ -984,10 +906,14 @@ fn write_guard_panic_poisons_reads_without_discarding_last_good_snapshot() {
 
     // The last known-good snapshot must survive a panicking writer: it is
     // not replaced with None, only future reads are poisoned.
-    assert!(handle.published_read.lock().unwrap().is_some());
-    assert!(handle
+    assert!(handle.published_read.read().unwrap().is_some());
+    let read_error = handle
         .with_read_transaction(4096, |_transaction| Ok(()))
-        .is_err());
+        .unwrap_err();
+    assert!(
+        read_error.to_string().contains("poisoned"),
+        "{read_error:?}"
+    );
 }
 
 #[test]
@@ -1276,8 +1202,9 @@ fn graph_read_query_reports_bounded_payload() {
         .unwrap();
 
     let read = graph
-        .read_query_with_options(
+        .read_query_with_params(
             "MATCH (m:Memory {id: 'mem-read'}) RETURN m.title AS title",
+            &BTreeMap::new(),
             &EmbeddedReadOptions {
                 max_rows: Some(4),
                 max_estimated_payload_bytes: Some(512),
@@ -1358,8 +1285,9 @@ fn graph_queries_hold_and_release_runtime_governor_permits() {
         .query("CREATE (:Memory {id: 'admitted-mem'})")
         .unwrap();
     let read = graph
-        .read_query_with_options(
+        .read_query_with_params(
             "MATCH (m:Memory {id: 'admitted-mem'}) RETURN m.id AS id",
+            &BTreeMap::new(),
             &EmbeddedReadOptions {
                 max_rows: Some(1),
                 max_estimated_payload_bytes: Some(1024),
@@ -1613,7 +1541,9 @@ fn embedded_handle_charges_out_of_core_buffers_to_runtime_admission() {
     }
     let governor = hawdb_qos::RuntimeGovernor::detect(
         hawdb_qos::RuntimeGovernorConfig {
-            memory_budget_bytes: Some(256 * 1024 * 1024),
+            // Below `MIN_FITTED_CAPACITY_BYTES` admission cannot shrink the
+            // request into the capacity, so it is still refused (#2003).
+            memory_budget_bytes: Some(4 * 1024 * 1024),
             result_budget_bytes: 64 * 1024 * 1024,
             ..hawdb_qos::RuntimeGovernorConfig::default()
         },
@@ -1722,11 +1652,12 @@ fn graph_streaming_query_reports_pre_execution_cancellation() {
     let mut db = Database::new();
     db.query("CREATE (:Memory {id: 'cancelled-mem'})").unwrap();
     let graph = EmbeddedGraph::from_database(db, GraphMode::ShadowReadOnly);
+    let handle = EmbeddedStoreHandle::new(EmbeddedStore::new(graph, None)).unwrap();
     let cancellation = hawdb_core::RuntimeCancellationToken::new();
     cancellation.cancel();
     let context = hawdb_core::RuntimeTaskContext::without_deadline(cancellation);
 
-    let error = graph
+    let error = handle
         .read_query_with_params_streaming_context(
             "MATCH (m:Memory) RETURN m.id AS id",
             &BTreeMap::new(),
@@ -1739,7 +1670,7 @@ fn graph_streaming_query_reports_pre_execution_cancellation() {
     assert!(error
         .to_string()
         .contains("runtime task stopped: cancelled"));
-    let snapshot = graph.runtime_governor_snapshot();
+    let snapshot = handle.runtime_governor_snapshot().unwrap();
     assert_eq!(snapshot.admissions, 0);
     assert_eq!(snapshot.cancellations, 1);
 }
@@ -1794,8 +1725,9 @@ fn graph_read_query_rejects_payload_budget_excess() {
         .unwrap();
 
     let error = graph
-        .read_query_with_options(
+        .read_query_with_params(
             "MATCH (m:Memory {id: 'mem-large'}) RETURN m.title AS title",
+            &BTreeMap::new(),
             &EmbeddedReadOptions {
                 max_rows: Some(4),
                 max_estimated_payload_bytes: Some(4),
@@ -1870,8 +1802,9 @@ fn graph_read_query_rejects_rows_before_returning_oversized_output() {
         .unwrap();
 
     let error = graph
-        .read_query_with_options(
+        .read_query_with_params(
             "MATCH (m:Memory) RETURN m.id AS id",
+            &BTreeMap::new(),
             &EmbeddedReadOptions {
                 max_rows: Some(1),
                 max_estimated_payload_bytes: Some(4096),
@@ -1896,8 +1829,9 @@ fn graph_read_query_allows_cypher_limit_within_row_budget() {
         .unwrap();
 
     let read = graph
-        .read_query_with_options(
+        .read_query_with_params(
             "MATCH (m:Memory) RETURN m.id AS id LIMIT 1",
+            &BTreeMap::new(),
             &EmbeddedReadOptions {
                 max_rows: Some(1),
                 max_estimated_payload_bytes: Some(4096),
@@ -1924,8 +1858,9 @@ fn graph_read_query_reports_blocking_operators() {
         .unwrap();
 
     let read = graph
-        .read_query_with_options(
+        .read_query_with_params(
             "MATCH (m:Memory) RETURN m.title AS title ORDER BY title LIMIT 1",
+            &BTreeMap::new(),
             &EmbeddedReadOptions {
                 max_rows: Some(4),
                 max_estimated_payload_bytes: Some(4096),
@@ -1949,8 +1884,9 @@ fn embedded_store_read_query_does_not_require_search_projection() {
     let store = EmbeddedStore::new(graph, None);
 
     let read = store
-        .read_query_with_options(
+        .read_query_with_params(
             "MATCH (m:Memory {id: 'mem-store-read'}) RETURN m.title AS title",
+            &BTreeMap::new(),
             &EmbeddedReadOptions::default(),
         )
         .unwrap();
@@ -2164,6 +2100,7 @@ fn embedded_store_library_readiness_consumes_typed_production_resource_profile()
                 max_output_rows: 64,
                 max_output_payload_bytes: 1024 * 1024,
                 require_fully_streamed: true,
+                relational_work_policy: crate::RelationalWorkPolicy::default(),
             },
             crate::ProductionEvidenceBinding {
                 identity: identity.clone(),
@@ -2413,20 +2350,8 @@ fn embedded_store_library_readiness_accepts_typed_workload_fixture_evidence() {
         serde_json::json!(0)
     );
     assert_eq!(
-        json["workload_fixture_evidence"]["failed_graph_rag_probe_count"],
-        serde_json::json!(0)
-    );
-    assert_eq!(
         json["workload_fixture_evidence"]["failed_source_projection_probe_count"],
         serde_json::json!(0)
-    );
-    assert_eq!(
-        json["workload_fixture_evidence"]["graph_rag_reports"][0]["ready"],
-        true
-    );
-    assert_eq!(
-        json["workload_fixture_evidence"]["graph_rag_reports"][0]["parameter_requirement_count"],
-        serde_json::json!(1)
     );
     assert_eq!(
         json["workload_fixture_evidence"]["source_projection_reports"][0]["ready"],
@@ -2442,33 +2367,6 @@ fn embedded_store_library_readiness_accepts_typed_workload_fixture_evidence() {
             ["indexed_source_document_ready"],
         true
     );
-}
-
-#[test]
-fn library_readiness_rejects_workload_fixture_without_graph_rag_probe() {
-    let workload_fixture = nowledge_graph_route_workload_fixture_report(
-        NowledgeGraphRouteWorkloadFixtureOptions::default(),
-    )
-    .unwrap();
-    let mut evidence = workload_fixture.json();
-    evidence
-        .as_object_mut()
-        .unwrap()
-        .remove("graph_rag_probe_count");
-    evidence
-        .as_object_mut()
-        .unwrap()
-        .remove("failed_graph_rag_probe_count");
-    evidence
-        .as_object_mut()
-        .unwrap()
-        .remove("graph_rag_reports");
-
-    let blockers =
-        hawdb_readiness::library_readiness::workload_fixture_readiness_blocker_codes(&evidence);
-
-    assert!(blockers.contains(&"workload_fixture_graph_rag_not_ready".to_string()));
-    assert!(blockers.contains(&"workload_fixture_graph_rag_probe_missing".to_string()));
 }
 
 #[test]
@@ -4612,45 +4510,6 @@ fn embedded_store_does_not_split_graph_commit_across_projection_batches() {
 }
 
 #[test]
-fn embedded_store_handle_reuses_open_store_for_knowledge_retrieval() {
-    let root = unique_embedded_store_test_dir("embedded_handle_retrieval");
-    let search_path = root.join("search");
-    let db = Database::new();
-    let mut graph = EmbeddedGraph::from_database(db, GraphMode::WritableCutover);
-    graph
-        .query(
-            "CREATE (:Memory {id: 'm1', title: 'Reusable handle', content: 'embedded retrieval'})",
-        )
-        .unwrap();
-    let projection = SearchProjection::from_index(SearchIndex::open(&search_path).unwrap());
-    let handle = EmbeddedStoreHandle::new(EmbeddedStore::new(graph, Some(projection))).unwrap();
-    handle.catch_up_search_projection(16, 1).unwrap();
-
-    let output = handle
-        .retrieve_knowledge(&KnowledgeRetrievalRequest {
-            query_text: "reusable handle".to_string(),
-            query_embedding: None,
-            mode: SearchMode::Text,
-            limit: 10,
-            offset: 0,
-            rank_window: None,
-            search_fusion_weights: SearchFusionWeights::default(),
-            metadata_filters: BTreeMap::new(),
-            candidate_limit: None,
-            candidate_scoring: KnowledgeCandidateScoringPolicy::Max,
-            graph_seed_limit: 4,
-            graph_context_limit: 4,
-            graph_context_max_hops: 1,
-        })
-        .unwrap();
-
-    assert_eq!(output.search.total_hits, 1);
-    assert_eq!(output.search.hits[0].external_id.as_deref(), Some("m1"));
-    drop(handle);
-    std::fs::remove_dir_all(root).unwrap();
-}
-
-#[test]
 fn embedded_store_background_delta_uses_scheduler_qos() {
     let db = Database::new_with_config(DatabaseConfig {
         local_qos_policy: LocalQosPolicy {
@@ -4832,64 +4691,6 @@ fn embedded_store_scheduled_catch_up_rejects_partial_source_interval_and_retries
 }
 
 #[test]
-fn embedded_store_retrieves_knowledge_through_search_projection() {
-    let db = Database::new();
-    let mut graph = EmbeddedGraph::from_database(db, GraphMode::WritableCutover);
-    graph
-            .query("CREATE (:Memory {id: 'mem-search', title: 'Facade retrieval', content: 'HawDB replaces LanceDB retrieval'})")
-            .unwrap();
-    graph
-        .query("CREATE (:Entity {id: 'entity-hawdb', name: 'HawDB'})")
-        .unwrap();
-    graph
-            .query("MATCH (m:Memory {id: 'mem-search'}), (e:Entity {id: 'entity-hawdb'}) CREATE (m)-[:MENTIONS]->(e)")
-            .unwrap();
-    let projection = SearchProjection::from_index(SearchIndex::in_memory());
-    let mut store = EmbeddedStore::new(graph, Some(projection));
-    let delta = store
-        .build_search_projection_graph_delta_request_from_freshness(Some(8))
-        .unwrap()
-        .expect("expected search projection delta");
-    store.apply_search_projection_graph_delta(delta).unwrap();
-
-    let retrieval = store
-        .retrieve_knowledge_with_report(&KnowledgeRetrievalRequest {
-            query_text: "facade retrieval".to_string(),
-            query_embedding: None,
-            mode: SearchMode::Text,
-            limit: 10,
-            offset: 0,
-            rank_window: None,
-            search_fusion_weights: SearchFusionWeights::default(),
-            metadata_filters: BTreeMap::new(),
-            candidate_limit: None,
-            candidate_scoring: KnowledgeCandidateScoringPolicy::Max,
-            graph_seed_limit: 4,
-            graph_context_limit: 4,
-            graph_context_max_hops: 1,
-        })
-        .unwrap();
-    let output = retrieval.output;
-    let report = retrieval.report;
-
-    assert_eq!(output.search.total_hits, 1);
-    assert_eq!(output.search.hits[0].id, "memory:mem-search");
-    assert_eq!(output.diagnostics.projection_commit_lag, 0);
-    assert!(!output.evidence.is_empty());
-    assert_eq!(report.protocol, RETRIEVAL_REPORT_PROTOCOL);
-    assert_eq!(report.mode, GraphMode::WritableCutover);
-    assert_eq!(
-        report.compressed_vector_search_mode,
-        CompressedVectorSearchMode::Disabled
-    );
-    assert_eq!(report.search_total_hits, 1);
-    assert!(report.candidate_count >= 1);
-    assert!(report.evidence_count >= 1);
-    assert_eq!(report.text_backend, Some("bm25_text".to_string()));
-    assert_eq!(report.json()["protocol"], RETRIEVAL_REPORT_PROTOCOL);
-}
-
-#[test]
 fn embedded_handle_serves_search_and_graph_context_without_document_residency() {
     for compressed in [false, true] {
         assert_out_of_core_serving_backend(compressed);
@@ -4971,34 +4772,6 @@ fn assert_out_of_core_serving_backend(compressed: bool) {
             .unwrap()
             .hydrated_documents,
         1
-    );
-
-    let retrieval = handle
-        .retrieve_knowledge_with_report(&KnowledgeRetrievalRequest {
-            query_text: "bounded serving".to_string(),
-            query_embedding: None,
-            mode: SearchMode::Text,
-            limit: 1,
-            offset: 0,
-            rank_window: None,
-            search_fusion_weights: SearchFusionWeights::default(),
-            metadata_filters: BTreeMap::new(),
-            candidate_limit: Some(4),
-            candidate_scoring: KnowledgeCandidateScoringPolicy::Max,
-            graph_seed_limit: 4,
-            graph_context_limit: 4,
-            graph_context_max_hops: 1,
-        })
-        .unwrap();
-    assert_eq!(retrieval.output.search.hits[0].id, "memory:mem-ooc");
-    assert!(!retrieval.output.graph_context_paths.is_empty());
-    assert!(retrieval.out_of_core_search_metrics.is_some());
-    assert_eq!(
-        retrieval
-            .output
-            .projection_freshness
-            .source_graph_commit_epoch,
-        Some(graph_commit_epoch)
     );
 
     let vector = handle
@@ -6761,40 +6534,28 @@ fn embedded_store_open_options_can_prefer_compressed_vector_search() {
             metadata_filters: BTreeMap::new(),
         });
     assert!(recall_report.ready, "{:?}", recall_report.blocker_codes);
+    let policy = AdaptiveVectorBackendPolicy {
+        flat_scan_max_documents: 0,
+        high_filter_selectivity_per_million: u32::MAX,
+        flat_scan_memory_budget_bytes: 0,
+    };
     let options = EmbeddedStoreOpenOptions::with_search_projection(
         graph_path,
         search_path,
         GraphMode::ShadowReadOnly,
     )
     .with_compressed_vector_search_mode(CompressedVectorSearchMode::Preferred)
-    .with_adaptive_vector_backend_policy(AdaptiveVectorBackendPolicy {
-        flat_scan_max_documents: 0,
-        high_filter_selectivity_per_million: u32::MAX,
-        flat_scan_memory_budget_bytes: 0,
-    })
+    .with_adaptive_vector_backend_policy(policy)
     .with_retrieval_projection_advisor(
         RetrievalProjectionAdvisor::cold_local_with_recall_parity(&recall_report),
     );
 
     let (store, report) = EmbeddedStore::open_with_options(options).unwrap();
-    let retrieval = store
-        .retrieve_knowledge_with_report(&KnowledgeRetrievalRequest {
-            query_text: String::new(),
-            query_embedding: Some(vec![1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]),
-            mode: SearchMode::Vector,
-            limit: 10,
-            offset: 0,
-            rank_window: None,
-            search_fusion_weights: SearchFusionWeights::default(),
-            metadata_filters: BTreeMap::new(),
-            candidate_limit: None,
-            candidate_scoring: KnowledgeCandidateScoringPolicy::Max,
-            graph_seed_limit: 0,
-            graph_context_limit: 0,
-            graph_context_max_hops: 0,
-        })
-        .unwrap();
-    let output = retrieval.output;
+    let request = SearchCandidateRequest::vector(vec![1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0], 10)
+        .with_compressed_vector_search_mode(report.compressed_vector_search_mode)
+        .with_adaptive_vector_backend_policy(report.adaptive_vector_backend_policy)
+        .with_retrieval_projection_advisor(report.retrieval_projection_advisor.clone());
+    let candidate = store.search_candidates(&request).unwrap().into_bounded();
 
     assert_eq!(
         report.compressed_vector_search_mode,
@@ -6805,54 +6566,41 @@ fn embedded_store_open_options_can_prefer_compressed_vector_search() {
         CompressedVectorSearchMode::Preferred
     );
     assert!(report.retrieval_projection_advisor.ready());
-    assert_eq!(output.search.hits[0].id, "memory:mem-vector");
     assert_eq!(
-        output.search.retrievers[0].backend,
-        "hawdb_rabitq_candidate_projection"
-    );
-    assert_eq!(
-        retrieval.report.compressed_vector_search_mode,
+        store
+            .graph()
+            .database()
+            .config()
+            .compressed_vector_search_mode,
         CompressedVectorSearchMode::Preferred
     );
     assert_eq!(
-        retrieval.report.vector_backend,
-        Some("hawdb_rabitq_candidate_projection".to_string())
+        store
+            .graph()
+            .database()
+            .config()
+            .adaptive_vector_backend_policy,
+        policy
+    );
+    assert_eq!(candidate.result.hits[0].id, "memory:mem-vector");
+    assert_eq!(
+        candidate.result.retrievers[0].backend,
+        "hawdb_rabitq_candidate_projection"
     );
     assert_eq!(
-        retrieval.report.json()["vector_backend"],
-        "hawdb_rabitq_candidate_projection"
+        candidate.report.compressed_vector_search_mode,
+        CompressedVectorSearchMode::Preferred
+    );
+    assert_eq!(
+        candidate
+            .report
+            .retriever_backends
+            .get("vector")
+            .map(String::as_str),
+        Some("hawdb_rabitq_candidate_projection")
     );
 
     std::fs::remove_dir_all(root).unwrap();
-}
-
-#[test]
-fn embedded_store_retrieval_requires_search_projection() {
-    let graph = EmbeddedGraph::from_database(Database::new(), GraphMode::ShadowReadOnly);
-    let store = EmbeddedStore::new(graph, None);
-
-    let error = store
-        .retrieve_knowledge(&KnowledgeRetrievalRequest {
-            query_text: "missing projection".to_string(),
-            query_embedding: None,
-            mode: SearchMode::Text,
-            limit: 10,
-            offset: 0,
-            rank_window: None,
-            search_fusion_weights: SearchFusionWeights::default(),
-            metadata_filters: BTreeMap::new(),
-            candidate_limit: None,
-            candidate_scoring: KnowledgeCandidateScoringPolicy::Max,
-            graph_seed_limit: 4,
-            graph_context_limit: 4,
-            graph_context_max_hops: 1,
-        })
-        .unwrap_err();
-
-    assert_eq!(
-        error.to_string(),
-        "semantic error: nowledge mem search projection is not configured"
-    );
 }
 
 #[test]
@@ -7429,15 +7177,20 @@ fn incremental_refresh_retries_after_descriptor_pressure_without_reopen() {
     )
     .with_incremental_search_maintenance(Default::default());
     let (handle, _) = EmbeddedStoreHandle::open_with_options(options).unwrap();
-    let pinned = handle
+    let pinned = match handle
         .lock_published_read()
         .unwrap()
         .as_ref()
         .unwrap()
-        .out_of_core_projection
+        .search_projection
         .as_ref()
         .unwrap()
-        .read_snapshot();
+    {
+        super::PublishedSearchProjection::OutOfCore(projection) => projection.read_snapshot(),
+        super::PublishedSearchProjection::Resident(_) => {
+            panic!("expected out-of-core published search projection")
+        }
+    };
     let (held_tx, held_rx) = mpsc::sync_channel(0);
     let (release_tx, release_rx) = mpsc::sync_channel(0);
     let pressured_files = files.clone();
@@ -7715,8 +7468,13 @@ fn complete_text_native_projection_queries_preserve_scores_and_candidate_coverag
         (None, Some(&disk)),
     ] {
         let mut external = super::SearchProjectionExternalReadOperator {
-            projection: projection.map(super::ResidentProjectionRef::Live),
-            out_of_core_projection,
+            projection: match (projection, out_of_core_projection) {
+                (Some(projection), None) => Some(super::SearchProjectionRef::Resident(
+                    super::ResidentProjectionRef::Live(projection),
+                )),
+                (None, Some(projection)) => Some(super::SearchProjectionRef::OutOfCore(projection)),
+                _ => None,
+            },
             vector_seed_execution_count: 0,
         };
         for cap in [1, 2, 1_000_000] {
@@ -7738,7 +7496,7 @@ fn complete_text_native_projection_queries_preserve_scores_and_candidate_coverag
                 );
             if cap == 1 {
                 assert!(
-                    matches!(result, Err(HawDBError::ResourceBudgetExceeded(cause)) if cause.budget_option == "text_search.maxCandidates")
+                    matches!(result, Err(HawDBError::ResourceBudgetExceeded(cause)) if cause.budget_option == hawdb_core::ResourceBudgetOption::TextSearchMaxCandidates)
                 );
                 assert!(rows.is_empty());
             } else {
@@ -7905,8 +7663,13 @@ fn grouped_evidence_complete_text_preserves_graph_eligibility_and_retained_reads
             _ => unreachable!(),
         };
         let mut external = super::SearchProjectionExternalReadOperator {
-            projection: projection.as_ref().map(super::ResidentProjectionRef::Live),
-            out_of_core_projection: out_of_core_projection.as_ref(),
+            projection: match (projection.as_ref(), out_of_core_projection.as_ref()) {
+                (Some(projection), None) => Some(super::SearchProjectionRef::Resident(
+                    super::ResidentProjectionRef::Live(projection),
+                )),
+                (None, Some(projection)) => Some(super::SearchProjectionRef::OutOfCore(projection)),
+                _ => None,
+            },
             vector_seed_execution_count: 0,
         };
         let query = "CALL text_search($text, complete := true, maxCandidates := $cap) YIELD id AS document_id, score MATCH (seed:Memory) MATCH (seed)-[:VISIBLE_IN]->(scope:Scope) WHERE scope.visible = true WITH seed.group_id AS g, MAX(score) AS best, collect_top(document_id, score, $m) AS evidence RETURN g, best, evidence ORDER BY best DESC, g ASC LIMIT $k";
@@ -8068,16 +7831,26 @@ fn grouped_evidence_complete_text_preserves_graph_eligibility_and_retained_reads
 }
 
 mod catch_up_admission_tests;
+mod disk_capacity_observer_tests;
+mod disk_capacity_reclamation_tests;
 mod externally_owned_search_kinds_tests;
+mod graph_node_changes_tests;
 mod initial_import_checkpoint_tests;
+mod lexical_oversized_term_policy_tests;
+mod lexical_query_term_policy_tests;
 mod live_overlay_report_tests;
 mod missing_search_projection_tests;
 mod object_reclamation_tests;
+mod off_lock_checkpoint_tests;
 mod qualified_search_epoch_tests;
+#[cfg(feature = "vector-search")]
+mod release_mapped_pages_tests;
 mod resident_snapshot_admission_tests;
 mod schema_change_log_gap_tests;
 mod schema_checkpoint_settle_tests;
 mod schema_maintenance_tests;
+mod search_batch_publish_tests;
+mod search_burst_write_tests;
 mod search_catch_up_probe_tests;
 mod search_cleanup_ceiling_tests;
 mod search_compaction_2098_tests;
@@ -8086,12 +7859,17 @@ mod search_epoch_advance_tests;
 mod search_maintenance_admission_tests;
 mod search_manifest_limit_tests;
 mod search_marker_tests;
+mod search_matched_spans_truncation_tests;
+#[cfg(test)]
+mod search_projection_checkpoint_sync_tests;
 mod search_projection_document_lookup_tests;
 mod search_projection_rebuild_tests;
 mod search_publication_busy_tests;
 mod stale_memory_pressure_tests;
+mod startup_search_migration_tests;
 mod storage_pressure_tests;
 mod system_schema_tests;
+mod v9_relational_recovery_tests;
 mod wal_generation_reclamation_tests;
 mod writable_open_permission_tests;
 mod write_task_context_tests;

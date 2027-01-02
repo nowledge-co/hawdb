@@ -149,6 +149,7 @@ pub(crate) fn row_pages(
     let mut page = BTreeMap::new();
     let mut page_bytes = 0usize;
     let mut total_entry_bytes = 0u128;
+    let mut has_overflow = false;
     for (key, row) in rows {
         let mut entry_bytes = std::mem::size_of::<RelationalKey>()
             .saturating_add(std::mem::size_of::<RelationalRow>())
@@ -158,6 +159,7 @@ pub(crate) fn row_pages(
             let mut payload_bytes = 0usize;
             for value in values {
                 let unit = work.start_unit().map_err(work_error)?;
+                has_overflow |= matches!(value, RelationalValue::Overflow(_));
                 payload_bytes += value.estimated_payload_bytes();
                 unit.finish();
             }
@@ -173,14 +175,15 @@ pub(crate) fn row_pages(
         }
         page_bytes = page_bytes.saturating_add(entry_bytes);
         total_entry_bytes += entry_bytes as u128;
-        page.insert(key, row);
+        page.insert(std::sync::Arc::new(key), row);
         unit.finish();
     }
     let unit = work.start_unit().map_err(work_error)?;
     if !page.is_empty() {
         pages.push(crate::cow::CowSegment::from(page));
     }
-    let result = RelationalRowPages::from_ordered_pages(pages, len, total_entry_bytes);
+    let result =
+        RelationalRowPages::from_ordered_pages(pages, len, total_entry_bytes, has_overflow);
     unit.finish();
     work.checkpoint().map_err(work_error)?;
     Ok(result)
@@ -245,7 +248,7 @@ fn posting_pages(
         if page.len() == RELATIONAL_POSTING_PAGE_MAX_KEYS {
             pages.push(std::mem::take(&mut page).into());
         }
-        page.insert(key);
+        page.insert(Arc::new(key));
         unit.finish();
     }
     let unit = work.start_unit().map_err(work_error)?;
@@ -273,7 +276,7 @@ fn index_pages(
         if page.len() == RELATIONAL_INDEX_PAGE_MAX_KEYS {
             pages.push(std::mem::take(&mut page).into());
         }
-        page.insert(key, postings);
+        page.insert(Arc::new(key), postings);
         unit.finish();
     }
     let unit = work.start_unit().map_err(work_error)?;
@@ -281,7 +284,9 @@ fn index_pages(
         pages.push(page.into());
     }
     let result = RelationalIndexPages {
+        deferred: None,
         pages: pages.into(),
+        live_pages: None,
     };
     unit.finish();
     work.checkpoint().map_err(work_error)?;
@@ -290,7 +295,7 @@ fn index_pages(
 
 pub(crate) fn rebuild_indexes(
     schemas: &BTreeMap<String, Arc<crate::relational::RelationalSchemaData>>,
-    segments: &mut BTreeMap<String, Arc<RelationalTableSegment>>,
+    segments: &mut BTreeMap<Arc<str>, Arc<RelationalTableSegment>>,
     table: &str,
     work: &CheckpointWorkContext,
 ) -> Result<(), RelationalError> {
@@ -385,9 +390,10 @@ pub(crate) fn rebuild_indexes(
         indexes,
         _memory: Default::default(),
     };
-    let name = clone_string(table, work)?;
     let unit = work.start_unit().map_err(work_error)?;
-    segments.insert(name, Arc::new(replacement));
+    *segments
+        .get_mut(table)
+        .expect("validated table segment exists for index rebuild") = Arc::new(replacement);
     unit.finish();
     work.checkpoint().map_err(work_error)
 }
@@ -443,9 +449,9 @@ pub(crate) fn validate_foreign_keys(
     state: &RelationalState,
     work: &CheckpointWorkContext,
 ) -> Result<(), RelationalError> {
-    for (table, schema) in &state.schemas {
+    for (table, schema) in state.schemas.iter() {
         let unit = work.start_unit().map_err(work_error)?;
-        let segment = state.segments.get(table);
+        let segment = state.segments.get(table.as_str());
         unit.finish();
         let Some(segment) = segment else {
             continue;
@@ -453,16 +459,15 @@ pub(crate) fn validate_foreign_keys(
         let local_columns = column_map(schema, work)?;
         for foreign in &schema.foreign_keys {
             let local_positions = positions(schema, &foreign.columns, &local_columns, work)?;
-            let referenced_schema =
-                state
-                    .schemas
-                    .get(&foreign.referenced_table)
-                    .ok_or_else(|| {
-                        RelationalError::Schema(format!(
-                            "foreign key references unknown table {}",
-                            foreign.referenced_table
-                        ))
-                    })?;
+            let referenced_schema = state
+                .schemas
+                .get(foreign.referenced_table.as_str())
+                .ok_or_else(|| {
+                    RelationalError::Schema(format!(
+                        "foreign key references unknown table {}",
+                        foreign.referenced_table
+                    ))
+                })?;
             let referenced_columns = column_map(referenced_schema, work)?;
             let referenced_positions = positions(
                 referenced_schema,
@@ -488,16 +493,15 @@ pub(crate) fn validate_foreign_keys(
                 }
                 unit.finish();
             }
-            let referenced_rows =
-                state
-                    .segments
-                    .get(&foreign.referenced_table)
-                    .ok_or_else(|| {
-                        RelationalError::Schema(format!(
-                            "missing row segment for table {}",
-                            foreign.referenced_table
-                        ))
-                    })?;
+            let referenced_rows = state
+                .segments
+                .get(foreign.referenced_table.as_str())
+                .ok_or_else(|| {
+                    RelationalError::Schema(format!(
+                        "missing row segment for table {}",
+                        foreign.referenced_table
+                    ))
+                })?;
             let mut referenced_keys = BTreeSet::new();
             for row in referenced_rows.rows.values() {
                 let key = row_key(row, &referenced_positions, work)?;

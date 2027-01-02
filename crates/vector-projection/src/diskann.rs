@@ -10,6 +10,8 @@ use crate::{CandidateSet, ProjectionError, Result};
 use hawdb_core::{RuntimeTaskContext, VectorDistance};
 
 mod artifact;
+#[cfg(test)]
+mod benchmark;
 mod bound;
 #[cfg(test)]
 mod bound_tests;
@@ -17,12 +19,80 @@ mod build;
 mod exact;
 mod feedback;
 #[cfg(test)]
+mod in_degree_tests;
+#[cfg(test)]
+mod incremental_tests;
+#[cfg(test)]
 mod parallel_build_tests;
+mod resumable;
 #[cfg(test)]
 mod tests;
 
-pub use artifact::{DiskAnnArtifactIdentity, DiskAnnArtifactMetadata, FileDiskAnn};
-pub use build::{DiskAnnBuildConfig, DiskAnnIndex, LsgBuildConfig};
+pub use artifact::{
+    DiskAnnArtifactIdentity, DiskAnnArtifactMetadata, DiskAnnBaseSource, DiskAnnRaBitQView,
+    DiskAnnScalarType, FileDiskAnn,
+};
+pub use build::{DiskAnnBuildConfig, DiskAnnIndex, LsgBuildConfig, MappedVectors};
+pub use resumable::{
+    DiskAnnCursorBatch, DiskAnnCursorBatchStatus, DiskAnnResumableCursor,
+    DiskAnnResumableCursorOptions, DiskAnnResumableCursorStats,
+};
+
+/// Reusable per-query scratch for providers that decode coordinates on read
+/// (such as Float16 artifacts). Starts empty and allocates lazily on first use.
+#[doc(hidden)]
+#[derive(Debug, Default)]
+pub struct DiskAnnDistanceScratch {
+    bytes: Vec<u8>,
+    floats: Vec<f32>,
+}
+
+impl DiskAnnDistanceScratch {
+    fn buffers_mut(&mut self, float_len: usize) -> (&mut Vec<u8>, &mut [f32]) {
+        if self.floats.len() < float_len {
+            self.floats.resize(float_len, 0.0);
+        }
+        (&mut self.bytes, &mut self.floats[..float_len])
+    }
+
+    fn allocated_bytes(&self) -> usize {
+        self.bytes.capacity() + self.floats.capacity() * size_of::<f32>()
+    }
+}
+
+/// Reusable per-query DiskANN traversal scratch for callers that search
+/// multiple immutable graph segments in one query. Starts empty (zero heap
+/// allocations) and must be dropped when the query completes.
+#[doc(hidden)]
+#[derive(Default)]
+pub struct DiskAnnSearchScratch {
+    scratch: Option<Scratch>,
+    distance: DiskAnnDistanceScratch,
+}
+
+impl std::fmt::Debug for DiskAnnSearchScratch {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("DiskAnnSearchScratch")
+            .field("allocated_bytes", &self.allocated_bytes())
+            .finish()
+    }
+}
+
+impl DiskAnnSearchScratch {
+    pub fn allocated_bytes(&self) -> usize {
+        self.scratch.as_ref().map_or(0, Scratch::allocated_bytes) + self.distance.allocated_bytes()
+    }
+
+    pub fn release(&mut self) {
+        self.scratch = None;
+        self.distance = DiskAnnDistanceScratch::default();
+    }
+
+    #[cfg(test)]
+    fn beam_capacity(&self) -> usize {
+        self.scratch.as_ref().map_or(0, |s| s.beam.capacity())
+    }
+}
 
 /// A single immutable graph. Ordinals and links must belong to this same view.
 /// Implementations validate links, dimensions and vector payloads before serving.
@@ -73,6 +143,28 @@ pub trait DiskAnnRead {
             *distance = self.distance_prepared(query, ordinal, task)?;
         }
         Ok(distances)
+    }
+    /// Like [`Self::distance_prepared`], allowing providers that decode rows
+    /// (such as Float16 artifacts) to reuse per-query scratch buffers.
+    fn distance_prepared_with_scratch(
+        &self,
+        query: &hawdb_core::vector::PreparedVectorQuery<'_>,
+        ordinal: u32,
+        _scratch: &mut DiskAnnDistanceScratch,
+        task: Option<&RuntimeTaskContext>,
+    ) -> Result<f64> {
+        self.distance_prepared(query, ordinal, task)
+    }
+    /// Like [`Self::distances_prepared`], allowing providers that decode rows
+    /// to reuse per-query scratch buffers across batches.
+    fn distances_prepared_with_scratch(
+        &self,
+        query: &hawdb_core::vector::PreparedVectorQuery<'_>,
+        ordinals: [u32; 4],
+        _scratch: &mut DiskAnnDistanceScratch,
+        task: Option<&RuntimeTaskContext>,
+    ) -> Result<[f64; 4]> {
+        self.distances_prepared(query, ordinals, task)
     }
 }
 
@@ -171,6 +263,78 @@ pub fn search_diskann(
     candidates: Option<CandidateSet<'_>>,
     options: DiskAnnSearchOptions<'_>,
 ) -> Result<DiskAnnSearchOutput> {
+    search_diskann_inner(graph, query, top_k, candidates, None, options, None)
+        .map(|(output, _, _)| output)
+}
+
+/// Like [`search_diskann`], reusing a caller-owned per-query scratch across
+/// multiple immutable graph segments to avoid reallocating `Seen`, `Bridges`,
+/// `beam`, and coordinate-decode buffers on every layer.
+#[doc(hidden)]
+pub fn search_diskann_with_scratch(
+    graph: &impl DiskAnnRead,
+    query: &[f32],
+    top_k: usize,
+    candidates: Option<CandidateSet<'_>>,
+    options: DiskAnnSearchOptions<'_>,
+    scratch: &mut DiskAnnSearchScratch,
+) -> Result<DiskAnnSearchOutput> {
+    search_diskann_inner(
+        graph,
+        query,
+        top_k,
+        candidates,
+        None,
+        options,
+        Some(scratch),
+    )
+    .map(|(output, _, _)| output)
+}
+
+/// Like [`search_diskann_with_scratch`], retracting graph ordinals marked `true`
+/// in `excluded` without materializing a sorted allowlist. Retracted vertices
+/// still act as traversal bridges so graph connectivity is preserved.
+#[doc(hidden)]
+pub fn search_diskann_with_scratch_and_excluded(
+    graph: &impl DiskAnnRead,
+    query: &[f32],
+    top_k: usize,
+    excluded: &[bool],
+    options: DiskAnnSearchOptions<'_>,
+    scratch: &mut DiskAnnSearchScratch,
+) -> Result<DiskAnnSearchOutput> {
+    search_diskann_inner(
+        graph,
+        query,
+        top_k,
+        None,
+        Some(excluded),
+        options,
+        Some(scratch),
+    )
+    .map(|(output, _, _)| output)
+}
+
+#[cfg(test)]
+pub(super) fn search_diskann_with_scratch_stats(
+    graph: &impl DiskAnnRead,
+    query: &[f32],
+    top_k: usize,
+    candidates: Option<CandidateSet<'_>>,
+    options: DiskAnnSearchOptions<'_>,
+) -> Result<(DiskAnnSearchOutput, usize, bool)> {
+    search_diskann_inner(graph, query, top_k, candidates, None, options, None)
+}
+
+fn search_diskann_inner(
+    graph: &impl DiskAnnRead,
+    query: &[f32],
+    top_k: usize,
+    candidates: Option<CandidateSet<'_>>,
+    excluded: Option<&[bool]>,
+    options: DiskAnnSearchOptions<'_>,
+    reusable: Option<&mut DiskAnnSearchScratch>,
+) -> Result<(DiskAnnSearchOutput, usize, bool)> {
     checkpoint(options.task)?;
     if graph.len() > u32::MAX as usize {
         return Err(corrupt("DiskANN provider count exceeds ordinal space"));
@@ -204,37 +368,136 @@ pub fn search_diskann(
             previous = chunk.last().copied();
         }
     }
-    if top_k == 0 || graph.is_empty() || candidates.is_some_and(|set| set.ids.is_empty()) {
-        return Ok(DiskAnnSearchOutput {
-            hits: Vec::new(),
-            report: DiskAnnSearchReport::default(),
-        });
+    if candidates.is_some() && excluded.is_some() {
+        return Err(configuration(
+            "DiskANN cannot combine an allowlist and an exclusion mask",
+        ));
+    }
+    let mut excluded_count = 0usize;
+    if let Some(excluded) = excluded {
+        if excluded.len() != graph.len() {
+            return Err(configuration(
+                "DiskANN exclusion mask length must match graph node count",
+            ));
+        }
+        for chunk in excluded.chunks(4096) {
+            checkpoint(options.task)?;
+            excluded_count += chunk.iter().filter(|&&flag| flag).count();
+        }
+    }
+    let eligible_count = graph.len().saturating_sub(excluded_count);
+    if top_k == 0
+        || graph.is_empty()
+        || eligible_count == 0
+        || candidates.is_some_and(|set| set.ids.is_empty())
+    {
+        return Ok((
+            DiskAnnSearchOutput {
+                hits: Vec::new(),
+                report: DiskAnnSearchReport::default(),
+            },
+            0,
+            false,
+        ));
     }
     let beam_width = options.beam_width.min(graph.len());
     let required = options.working_memory_bound(graph.len(), top_k)?;
     require_memory(required, options.max_working_bytes)?;
-    let mut scratch = Scratch::new(graph.len(), beam_width, options.max_visited)?;
+    let initial_beam = candidates
+        .filter(|set| graph.ids_are_sorted() && set.ids.len() <= beam_width)
+        .map_or(beam_width, |set| set.ids.len().max(top_k))
+        .min(beam_width);
+    let mut local_scratch;
+    let mut local_distance;
+    let (scratch, distance_scratch) = match reusable {
+        Some(holder) => {
+            if holder.allocated_bytes() > options.max_working_bytes {
+                // Release retained scratch + distance buffers before allocating
+                // a replacement so old and new buffers never overlap in memory.
+                holder.release();
+            } else {
+                let needs_replace = match holder.scratch.as_mut() {
+                    Some(existing) => !existing.prepare_for(
+                        graph.len(),
+                        initial_beam,
+                        beam_width,
+                        options.max_visited,
+                        options.task,
+                    )?,
+                    None => false,
+                };
+                if needs_replace {
+                    holder.scratch = None;
+                }
+            }
+            if holder.scratch.is_none() {
+                holder.scratch = Some(Scratch::new_with_initial_beam(
+                    graph.len(),
+                    initial_beam,
+                    options.max_visited,
+                )?);
+            }
+            (
+                holder.scratch.as_mut().expect("initialized scratch"),
+                &mut holder.distance,
+            )
+        }
+        None => {
+            local_scratch =
+                Scratch::new_with_initial_beam(graph.len(), initial_beam, options.max_visited)?;
+            local_distance = DiskAnnDistanceScratch::default();
+            (&mut local_scratch, &mut local_distance)
+        }
+    };
     let report = if let Some(candidates) = candidates.filter(|_| graph.ids_are_sorted()) {
-        traverse_filtered(graph, &query, top_k, candidates, &mut scratch, options)?
-    } else {
-        let mut report = traverse(
+        traverse_filtered(
             graph,
-            &mut scratch,
+            &query,
+            top_k,
+            candidates,
+            scratch,
+            distance_scratch,
             options,
-            // Without sorted IDs, eligible vertices cannot be looked up directly.
-            candidates
-                .is_none()
-                .then(|| exact::SpreadProbe::new(graph, graph.len(), 0, options))
-                .flatten(),
-            candidates
-                .is_none()
-                .then(|| bound::ResultBound::new(graph, top_k, options))
-                .flatten(),
-            |id| Ok(candidates.is_none_or(|set| set.ids.binary_search(&id).is_ok())),
-            QueryScorer {
-                graph,
-                query: &query,
-                task: options.task,
+        )?
+    } else {
+        let filter = candidates.map_or(CandidateFilter::All, |set| {
+            CandidateFilter::from_candidates(set, false)
+        });
+        let probe = candidates
+            .is_none()
+            .then(|| {
+                exact::SpreadProbe::new(graph, eligible_count, 0, options).map(|probe| {
+                    if excluded.is_some() {
+                        probe.with_excluded(graph.len())
+                    } else {
+                        probe
+                    }
+                })
+            })
+            .flatten();
+        let allows_bound = candidates.is_none()
+            && (excluded.is_none()
+                || (graph.ids_are_sorted()
+                    && bound::allows_filtered_domain(eligible_count, graph.len())));
+        let bound = allows_bound
+            .then(|| bound::ResultBound::new(graph, top_k, options))
+            .flatten();
+        let mut report = traverse_with_policy(
+            graph,
+            scratch,
+            options,
+            probe,
+            bound,
+            VisitPolicy {
+                allowed: |id| Ok(filter.contains(id)),
+                excluded,
+                score: QueryScorer {
+                    graph,
+                    query: &query,
+                    scratch: distance_scratch,
+                    task: options.task,
+                },
+                expand_rejected: true,
             },
         )?;
         if report.adaptive_exact_scan {
@@ -243,7 +506,9 @@ pub fn search_diskann(
                 &query,
                 top_k,
                 None,
-                &mut scratch,
+                excluded,
+                scratch,
+                distance_scratch,
                 options,
                 &mut report,
             )?;
@@ -258,7 +523,16 @@ pub fn search_diskann(
             distance: neighbor.distance,
         });
     }
-    Ok(DiskAnnSearchOutput { hits, report })
+    #[cfg(test)]
+    let (peak_scratch_bytes, final_is_dense) =
+        (scratch.peak_allocated_bytes(), scratch.seen.is_dense());
+    #[cfg(not(test))]
+    let (peak_scratch_bytes, final_is_dense) = (0usize, false);
+    Ok((
+        DiskAnnSearchOutput { hits, report },
+        peak_scratch_bytes,
+        final_is_dense,
+    ))
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -294,78 +568,496 @@ impl Neighbor {
     }
 }
 
+/// Inline geometric bridge chunks (`64, 128, 256, ...`) cover up to `u32::MAX`
+/// ordinals in 27 slots with zero heap chunk-header overhead and zero data
+/// reallocations, preserving the exact `count.min(max_visited) * 4` bound.
+const INITIAL_BRIDGE_CHUNK: usize = 64;
+const BRIDGE_CHUNK_SLOTS: usize = 27;
+
+struct Bridges {
+    chunks: [Vec<u32>; BRIDGE_CHUNK_SLOTS],
+    active: usize,
+    max_bridges: usize,
+    allocated: usize,
+}
+
+impl Bridges {
+    fn new(max_bridges: usize) -> Self {
+        Self {
+            chunks: std::array::from_fn(|_| Vec::new()),
+            active: 0,
+            max_bridges,
+            allocated: 0,
+        }
+    }
+
+    #[inline]
+    fn push(&mut self, ordinal: u32) {
+        if self.active > 0 {
+            let chunk = &mut self.chunks[self.active - 1];
+            if chunk.len() < chunk.capacity() {
+                chunk.push(ordinal);
+                return;
+            }
+        }
+        self.push_new_chunk(ordinal);
+    }
+
+    #[cold]
+    fn push_new_chunk(&mut self, ordinal: u32) {
+        let slot = self.active;
+        let chunk = &mut self.chunks[slot];
+        if chunk.capacity() == 0 {
+            let remaining = self.max_bridges.saturating_sub(self.allocated);
+            let step = INITIAL_BRIDGE_CHUNK
+                .checked_shl(slot as u32)
+                .unwrap_or(remaining);
+            let cap = remaining.min(step).max(1);
+            chunk.reserve_exact(cap);
+            self.allocated += chunk.capacity();
+        }
+        chunk.push(ordinal);
+        self.active += 1;
+    }
+
+    #[inline]
+    fn pop(&mut self) -> Option<u32> {
+        while self.active > 0 {
+            let slot = self.active - 1;
+            if let Some(ordinal) = self.chunks[slot].pop() {
+                return Some(ordinal);
+            }
+            if slot == 0 {
+                return None;
+            }
+            self.active -= 1;
+        }
+        None
+    }
+
+    fn clear(&mut self) {
+        if self.allocated == 0 {
+            return;
+        }
+        for slot in (1..self.chunks.len()).rev() {
+            if self.chunks[slot].capacity() > 0 {
+                let empty = std::mem::take(&mut self.chunks[slot]);
+                self.allocated = self.allocated.saturating_sub(empty.capacity());
+            }
+        }
+        self.chunks[0].clear();
+        self.active = usize::from(self.chunks[0].capacity() > 0);
+    }
+
+    #[cfg(test)]
+    fn is_empty(&self) -> bool {
+        self.chunks[..self.active].iter().all(Vec::is_empty)
+    }
+
+    #[cfg(test)]
+    fn len(&self) -> usize {
+        self.chunks[..self.active].iter().map(Vec::len).sum()
+    }
+
+    fn capacity(&self) -> usize {
+        self.chunks.iter().map(Vec::capacity).sum()
+    }
+
+    fn allocated_bytes(&self) -> usize {
+        self.capacity() * size_of::<u32>()
+    }
+
+    #[cfg(test)]
+    fn to_vec(&self) -> Vec<u32> {
+        let mut items = Vec::with_capacity(self.len());
+        for chunk in &self.chunks[..self.active] {
+            items.extend_from_slice(chunk);
+        }
+        items
+    }
+}
+
+#[cfg(test)]
+impl<const N: usize> PartialEq<[u32; N]> for Bridges {
+    fn eq(&self, other: &[u32; N]) -> bool {
+        self.to_vec().as_slice() == other.as_slice()
+    }
+}
+
+#[cfg(test)]
+impl std::fmt::Debug for Bridges {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        self.to_vec().fmt(f)
+    }
+}
+
 struct Scratch {
     seen: Seen,
-    bridges: Vec<u32>,
+    bridges: Bridges,
     beam: Vec<Neighbor>,
+    /// Lower bound on the first unexpanded entry in `beam` during `walk`.
+    next_unexpanded: usize,
     /// Construction needs all visited candidates, not just the final beam.
     visited: Vec<u32>,
     collect_visited: bool,
+    #[cfg(test)]
+    peak_allocated_bytes: usize,
 }
 
 impl Scratch {
+    #[cfg(test)]
     fn new(count: usize, beam: usize, max_visited: usize) -> Result<Self> {
-        Ok(Self {
-            seen: Seen::new(count, max_visited)?,
-            bridges: Vec::with_capacity(count.min(max_visited)),
-            beam: Vec::with_capacity(beam),
+        Self::new_with_initial_beam(count, beam, max_visited)
+    }
+
+    fn new_with_initial_beam(
+        count: usize,
+        initial_beam: usize,
+        max_visited: usize,
+    ) -> Result<Self> {
+        let scratch = Self {
+            seen: Seen::new(count, initial_beam, max_visited)?,
+            bridges: Bridges::new(count.min(max_visited)),
+            beam: Vec::with_capacity(initial_beam),
+            next_unexpanded: 0,
             visited: Vec::new(),
             collect_visited: false,
-        })
+            #[cfg(test)]
+            peak_allocated_bytes: 0,
+        };
+        #[cfg(test)]
+        let mut scratch = scratch;
+        #[cfg(test)]
+        {
+            scratch.peak_allocated_bytes = scratch.allocated_bytes();
+        }
+        Ok(scratch)
+    }
+
+    fn prepare_for(
+        &mut self,
+        count: usize,
+        initial_beam: usize,
+        beam_width: usize,
+        max_visited: usize,
+        task: Option<&RuntimeTaskContext>,
+    ) -> Result<bool> {
+        if !self
+            .seen
+            .prepare_for(count, beam_width, max_visited, task)?
+        {
+            return Ok(false);
+        }
+        self.bridges.clear();
+        self.bridges.max_bridges = count.min(max_visited);
+        self.beam.clear();
+        if self.beam.capacity() < initial_beam {
+            self.beam.reserve_exact(initial_beam);
+        }
+        self.next_unexpanded = 0;
+        self.visited.clear();
+        self.collect_visited = false;
+        #[cfg(test)]
+        {
+            self.peak_allocated_bytes = self.peak_allocated_bytes.max(self.allocated_bytes());
+        }
+        Ok(true)
+    }
+
+    fn new_for_build(count: usize, beam: usize) -> Self {
+        let scratch = Self {
+            seen: Seen::new_dense(count),
+            bridges: Bridges::new(count),
+            beam: Vec::with_capacity(beam),
+            next_unexpanded: 0,
+            visited: Vec::with_capacity(count),
+            collect_visited: true,
+            #[cfg(test)]
+            peak_allocated_bytes: 0,
+        };
+        #[cfg(test)]
+        let mut scratch = scratch;
+        #[cfg(test)]
+        {
+            scratch.peak_allocated_bytes = scratch.allocated_bytes();
+        }
+        scratch
+    }
+
+    #[inline(always)]
+    fn set_seen(
+        &mut self,
+        ordinal: u32,
+        state: u8,
+        task: Option<&RuntimeTaskContext>,
+    ) -> Result<()> {
+        let transient = self.seen.set(ordinal, state, task).map_err(|err| *err)?;
+        #[cfg(test)]
+        {
+            let peak = self.allocated_bytes().saturating_add(transient);
+            self.peak_allocated_bytes = self.peak_allocated_bytes.max(peak);
+        }
+        #[cfg(not(test))]
+        let _ = transient;
+        Ok(())
+    }
+
+    #[inline(always)]
+    fn insert_unseen(
+        &mut self,
+        ordinal: u32,
+        lookup: SeenLookup,
+        state: u8,
+        task: Option<&RuntimeTaskContext>,
+    ) -> Result<()> {
+        let transient = self
+            .seen
+            .insert_unseen(ordinal, lookup, state, task)
+            .map_err(|err| *err)?;
+        #[cfg(test)]
+        {
+            let peak = self.allocated_bytes().saturating_add(transient);
+            self.peak_allocated_bytes = self.peak_allocated_bytes.max(peak);
+        }
+        #[cfg(not(test))]
+        let _ = transient;
+        Ok(())
+    }
+
+    fn push_bridge(&mut self, ordinal: u32) {
+        self.bridges.push(ordinal);
+        #[cfg(test)]
+        {
+            self.peak_allocated_bytes = self.peak_allocated_bytes.max(self.allocated_bytes());
+        }
     }
 
     fn reset(&mut self, task: Option<&RuntimeTaskContext>) -> Result<()> {
         self.seen.reset(task)?;
         self.bridges.clear();
         self.beam.clear();
+        self.next_unexpanded = 0;
         self.visited.clear();
         Ok(())
     }
+
+    fn allocated_bytes(&self) -> usize {
+        self.seen.allocated_bytes()
+            + self.bridges.allocated_bytes()
+            + self.beam.capacity() * size_of::<Neighbor>()
+            + self.visited.capacity() * size_of::<u32>()
+    }
+
+    #[cfg(test)]
+    fn peak_allocated_bytes(&self) -> usize {
+        self.peak_allocated_bytes
+    }
+}
+
+/// `Seen::Dense` stores plain `0..=3` states (with `dirty` skipping `reset` on
+/// fresh single-query scratches) so every dense lookup is a single byte load.
+const INITIAL_MIN_SPARSE_SLOTS: usize = 1024;
+/// Up to 128 KiB (L1/L2 cache resident), direct dense indexing avoids sparse
+/// hashing overhead on bounded-degree Vamana traversals while lazy `Bridges`
+/// and clean-state resets still remove the 4x bridge allocation and double fill.
+const DENSE_DIRECT_THRESHOLD: usize = 131_072;
+/// Wider beams (such as the default `beam = 128`) routinely cross 2,000+ visits
+/// on medium graphs and would otherwise always promote mid-query; scale the
+/// direct-dense threshold up to 256 KiB (still L2-resident, while graphs above
+/// 256 KiB stay in `Sparse32` up to 8,192 visits before promoting).
+const MAX_BEAM_DENSE_THRESHOLD: usize = 262_144;
+/// Ordinals `< 2^30` fit with a non-zero 2-bit state (`1..=3`) inside one `u32`,
+/// leaving `0` as the empty sentinel and keeping `Sparse32` rehash peaks strictly
+/// below the `sparse_slots(max_visited) * size_of::<u64>()` budget.
+const MAX_SPARSE32_COUNT: usize = 1 << 30;
+
+#[derive(Clone, Copy)]
+enum SeenLookup {
+    Seen(u8),
+    EmptyDense,
+    EmptySparse32(usize),
+    EmptySparse64(usize),
 }
 
 enum Seen {
-    Dense(Vec<u8>),
-    Sparse(Vec<u64>),
+    Dense {
+        values: Vec<u8>,
+        dirty: bool,
+    },
+    Sparse32 {
+        values: Vec<u32>,
+        len: usize,
+        count: usize,
+        max_slots: usize,
+        promote_to_dense: bool,
+    },
+    /// Used only for graphs exceeding `2^30` ordinals where `u32` cannot pack
+    /// both ordinal and state; pre-sized to `sparse_slots(max_visited)` so it
+    /// never incurs a transient rehash peak above `scratch_bytes`.
+    Sparse64 {
+        values: Vec<u64>,
+        len: usize,
+    },
 }
 
 impl Seen {
-    fn new(count: usize, max_visited: usize) -> Result<Self> {
-        Ok(if count <= max_visited {
-            Self::Dense(vec![0; count])
-        } else {
-            Self::Sparse(vec![u64::MAX; sparse_slots(max_visited)?])
+    fn new_dense(count: usize) -> Self {
+        Self::Dense {
+            values: vec![0; count],
+            dirty: false,
+        }
+    }
+
+    fn new(count: usize, beam: usize, max_visited: usize) -> Result<Self> {
+        if count == 0 {
+            return Ok(Self::new_dense(0));
+        }
+        if count <= max_visited {
+            let direct_dense_limit = DENSE_DIRECT_THRESHOLD
+                .max(beam.saturating_mul(2_048).min(MAX_BEAM_DENSE_THRESHOLD));
+            if count > MAX_SPARSE32_COUNT || count <= direct_dense_limit {
+                return Ok(Self::new_dense(count));
+            }
+            let initial_slots = initial_sparse_slots_for_dense(beam, count);
+            if count <= initial_slots.saturating_mul(size_of::<u32>()) {
+                return Ok(Self::new_dense(count));
+            }
+            return Ok(Self::Sparse32 {
+                values: vec![0; initial_slots],
+                len: 0,
+                count,
+                max_slots: usize::MAX,
+                promote_to_dense: true,
+            });
+        }
+        let max_slots = sparse_slots(max_visited)?;
+        if count > MAX_SPARSE32_COUNT {
+            return Ok(Self::Sparse64 {
+                values: vec![u64::MAX; max_slots],
+                len: 0,
+            });
+        }
+        let initial_slots = initial_sparse_slots_capped(beam, max_slots);
+        Ok(Self::Sparse32 {
+            values: vec![0; initial_slots],
+            len: 0,
+            count,
+            max_slots,
+            promote_to_dense: false,
         })
     }
+
     fn reset(&mut self, task: Option<&RuntimeTaskContext>) -> Result<()> {
+        checkpoint(task)?;
         match self {
-            Self::Dense(values) => {
+            Self::Dense { values, dirty } => {
+                if !*dirty {
+                    return Ok(());
+                }
                 for chunk in values.chunks_mut(16_384) {
                     checkpoint(task)?;
                     chunk.fill(0);
                 }
+                *dirty = false;
             }
-            Self::Sparse(values) => {
+            Self::Sparse32 { values, len, .. } => {
+                if *len == 0 {
+                    return Ok(());
+                }
+                for chunk in values.chunks_mut(8192) {
+                    checkpoint(task)?;
+                    chunk.fill(0);
+                }
+                *len = 0;
+            }
+            Self::Sparse64 { values, len } => {
+                if *len == 0 {
+                    return Ok(());
+                }
                 for chunk in values.chunks_mut(4096) {
                     checkpoint(task)?;
                     chunk.fill(u64::MAX);
                 }
+                *len = 0;
             }
         }
         Ok(())
     }
-    fn slot(values: &[u64], ordinal: u32) -> usize {
+
+    #[inline]
+    fn hash32(ordinal: u32) -> usize {
+        // Bijective 32-bit mix folds high bits into low bits so strided
+        // ordinals (e.g. `i * 65_536`) spread across buckets in 3 ALU ops.
+        let mixed = (ordinal ^ (ordinal >> 16)).wrapping_mul(0x9e37_79b1);
+        (mixed ^ (mixed >> 16)) as usize
+    }
+
+    #[inline]
+    fn slot32(values: &[u32], ordinal: u32) -> usize {
         let mask = values.len() - 1;
-        let mut position = ordinal.wrapping_mul(0x9e37_79b9) as usize & mask;
+        let mut position = Self::hash32(ordinal) & mask;
+        while values[position] != 0 && (values[position] >> 2) != ordinal {
+            position = (position + 1) & mask;
+        }
+        position
+    }
+
+    #[inline]
+    fn slot64(values: &[u64], ordinal: u32) -> usize {
+        let mask = values.len() - 1;
+        let mut position = Self::hash32(ordinal) & mask;
         while values[position] != u64::MAX && values[position] as u32 != ordinal {
             position = (position + 1) & mask;
         }
         position
     }
+
+    #[inline(always)]
+    fn lookup(&self, ordinal: u32) -> SeenLookup {
+        match self {
+            Self::Dense { values, .. } => {
+                let state = values[ordinal as usize];
+                if state != 0 {
+                    SeenLookup::Seen(state)
+                } else {
+                    SeenLookup::EmptyDense
+                }
+            }
+            Self::Sparse32 { values, .. } => {
+                let position = Self::slot32(values, ordinal);
+                let value = values[position];
+                if value == 0 {
+                    SeenLookup::EmptySparse32(position)
+                } else {
+                    SeenLookup::Seen((value & 0x03) as u8)
+                }
+            }
+            Self::Sparse64 { values, .. } => {
+                let position = Self::slot64(values, ordinal);
+                let value = values[position];
+                if value == u64::MAX {
+                    SeenLookup::EmptySparse64(position)
+                } else {
+                    SeenLookup::Seen((value >> 32) as u8)
+                }
+            }
+        }
+    }
+
+    #[inline(always)]
     fn state(&self, ordinal: u32) -> u8 {
         match self {
-            Self::Dense(values) => values[ordinal as usize],
-            Self::Sparse(values) => {
-                let value = values[Self::slot(values, ordinal)];
+            Self::Dense { values, .. } => values[ordinal as usize],
+            Self::Sparse32 { values, .. } => {
+                let value = values[Self::slot32(values, ordinal)];
+                if value == 0 {
+                    0
+                } else {
+                    (value & 0x03) as u8
+                }
+            }
+            Self::Sparse64 { values, .. } => {
+                let value = values[Self::slot64(values, ordinal)];
                 if value == u64::MAX {
                     0
                 } else {
@@ -374,14 +1066,311 @@ impl Seen {
             }
         }
     }
-    fn set(&mut self, ordinal: u32, state: u8) {
-        match self {
-            Self::Dense(values) => values[ordinal as usize] = state,
-            Self::Sparse(values) => {
-                let position = Self::slot(values, ordinal);
-                values[position] = u64::from(ordinal) | (u64::from(state) << 32);
+
+    /// Inserts a newly admitted unseen `ordinal` with `state` (`1..=3`), reusing
+    /// the slot position from `lookup` to avoid a second hash probe.
+    #[inline(always)]
+    fn insert_unseen(
+        &mut self,
+        ordinal: u32,
+        lookup: SeenLookup,
+        state: u8,
+        task: Option<&RuntimeTaskContext>,
+    ) -> std::result::Result<usize, Box<ProjectionError>> {
+        debug_assert!((1..=3).contains(&state));
+        let masked = state & 0x03;
+        match (self, lookup) {
+            (Self::Dense { values, dirty }, SeenLookup::EmptyDense) => {
+                values[ordinal as usize] = masked;
+                *dirty = true;
+                Ok(0)
+            }
+            (Self::Sparse32 { values, len, .. }, SeenLookup::EmptySparse32(position))
+                if (*len + 1).saturating_mul(2) <= values.len() =>
+            {
+                debug_assert!((ordinal as usize) < MAX_SPARSE32_COUNT);
+                values[position] = (ordinal << 2) | u32::from(masked);
+                *len += 1;
+                Ok(0)
+            }
+            (this @ Self::Sparse32 { .. }, SeenLookup::EmptySparse32(_)) => this
+                .grow_sparse32_and_insert(ordinal, masked, task)
+                .map_err(Box::new),
+            (Self::Sparse64 { values, len }, SeenLookup::EmptySparse64(position)) => {
+                values[position] = u64::from(ordinal) | (u64::from(masked) << 32);
+                *len += 1;
+                Ok(0)
+            }
+            (this, _) => this.set(ordinal, masked, task),
+        }
+    }
+
+    /// Grows `Sparse32` by 4x (capped at `max_slots`) or promotes to `Self::Dense`
+    /// when `promote_to_dense` holds and `next_slots * 16 > count`. Checks task
+    /// cancellation/deadline in bounded chunks during initialization and migration.
+    #[cold]
+    fn grow_sparse32_and_insert(
+        &mut self,
+        ordinal: u32,
+        state: u8,
+        task: Option<&RuntimeTaskContext>,
+    ) -> Result<usize> {
+        if task.is_some() {
+            return self.grow_sparse32_with_checkpoint(ordinal, state, || checkpoint(task));
+        }
+        let Self::Sparse32 {
+            values,
+            len,
+            count,
+            max_slots,
+            promote_to_dense,
+        } = self
+        else {
+            unreachable!("grow_sparse32_and_insert called on non-Sparse32 Seen");
+        };
+        debug_assert!((ordinal as usize) < MAX_SPARSE32_COUNT);
+        let old_bytes = values.capacity() * size_of::<u32>();
+        let next_slots = values.len().saturating_mul(4).min(*max_slots);
+        if *promote_to_dense && next_slots.saturating_mul(16) > *count {
+            let mut dense = vec![0u8; *count];
+            for &entry in values.iter() {
+                if entry != 0 {
+                    dense[(entry >> 2) as usize] = (entry & 0x03) as u8;
+                }
+            }
+            dense[ordinal as usize] = state & 0x03;
+            *self = Self::Dense {
+                values: dense,
+                dirty: true,
+            };
+            return Ok(old_bytes);
+        }
+        let mut grown = vec![0u32; next_slots];
+        let mask = next_slots - 1;
+        for &entry in values.iter() {
+            if entry == 0 {
+                continue;
+            }
+            let mut target = Self::hash32(entry >> 2) & mask;
+            while grown[target] != 0 {
+                target = (target + 1) & mask;
+            }
+            grown[target] = entry;
+        }
+        let mut position = Self::hash32(ordinal) & mask;
+        while grown[position] != 0 {
+            position = (position + 1) & mask;
+        }
+        grown[position] = (ordinal << 2) | u32::from(state & 0x03);
+        *values = grown;
+        *len += 1;
+        Ok(old_bytes)
+    }
+
+    #[cold]
+    fn grow_sparse32_with_checkpoint(
+        &mut self,
+        ordinal: u32,
+        state: u8,
+        mut on_chunk: impl FnMut() -> Result<()>,
+    ) -> Result<usize> {
+        on_chunk()?;
+        let Self::Sparse32 {
+            values,
+            len,
+            count,
+            max_slots,
+            promote_to_dense,
+        } = self
+        else {
+            unreachable!("grow_sparse32_with_checkpoint called on non-Sparse32 Seen");
+        };
+        debug_assert!((ordinal as usize) < MAX_SPARSE32_COUNT);
+        let old_bytes = values.capacity() * size_of::<u32>();
+        let next_slots = values.len().saturating_mul(4).min(*max_slots);
+        if *promote_to_dense && next_slots.saturating_mul(16) > *count {
+            let mut dense = Vec::with_capacity(*count);
+            while dense.len() < *count {
+                on_chunk()?;
+                let end = dense.len().saturating_add(16_384).min(*count);
+                dense.resize(end, 0);
+            }
+            for chunk in values.chunks(4_096) {
+                on_chunk()?;
+                for &entry in chunk {
+                    if entry != 0 {
+                        let existing_ordinal = (entry >> 2) as usize;
+                        let existing_state = (entry & 0x03) as u8;
+                        dense[existing_ordinal] = existing_state;
+                    }
+                }
+            }
+            dense[ordinal as usize] = state & 0x03;
+            *self = Self::Dense {
+                values: dense,
+                dirty: true,
+            };
+            return Ok(old_bytes);
+        }
+        let mut grown = Vec::with_capacity(next_slots);
+        while grown.len() < next_slots {
+            on_chunk()?;
+            let end = grown.len().saturating_add(4_096).min(next_slots);
+            grown.resize(end, 0);
+        }
+        let mask = next_slots - 1;
+        let mut work = 0usize;
+        for &entry in values.iter() {
+            work += 1;
+            if work >= 4_096 {
+                on_chunk()?;
+                work = 0;
+            }
+            if entry == 0 {
+                continue;
+            }
+            let existing_ordinal = entry >> 2;
+            let mut target = Self::hash32(existing_ordinal) & mask;
+            if grown[target] != 0 {
+                loop {
+                    target = (target + 1) & mask;
+                    work += 1;
+                    if work >= 4_096 {
+                        on_chunk()?;
+                        work = 0;
+                    }
+                    if grown[target] == 0 {
+                        break;
+                    }
+                }
+            }
+            grown[target] = entry;
+        }
+        let mut position = Self::hash32(ordinal) & mask;
+        while grown[position] != 0 {
+            position = (position + 1) & mask;
+            work += 1;
+            if work >= 4_096 {
+                on_chunk()?;
+                work = 0;
             }
         }
+        grown[position] = (ordinal << 2) | u32::from(state & 0x03);
+        *values = grown;
+        *len += 1;
+        Ok(old_bytes)
+    }
+
+    /// Sets `ordinal`'s state (`1..=3`) and returns the byte size of any old
+    /// table held live alongside a newly allocated replacement during growth.
+    #[inline(always)]
+    fn set(
+        &mut self,
+        ordinal: u32,
+        state: u8,
+        task: Option<&RuntimeTaskContext>,
+    ) -> std::result::Result<usize, Box<ProjectionError>> {
+        debug_assert!((1..=3).contains(&state));
+        match self {
+            Self::Dense { values, dirty } => {
+                values[ordinal as usize] = state & 0x03;
+                *dirty = true;
+                Ok(0)
+            }
+            Self::Sparse32 { values, len, .. } => {
+                debug_assert!((ordinal as usize) < MAX_SPARSE32_COUNT);
+                let encoded = (ordinal << 2) | u32::from(state & 0x03);
+                let position = Self::slot32(values, ordinal);
+                if values[position] != 0 {
+                    values[position] = encoded;
+                    return Ok(0);
+                }
+                if (*len + 1).saturating_mul(2) > values.len() {
+                    return self
+                        .grow_sparse32_and_insert(ordinal, state, task)
+                        .map_err(Box::new);
+                }
+                values[position] = encoded;
+                *len += 1;
+                Ok(0)
+            }
+            Self::Sparse64 { values, len } => {
+                let position = Self::slot64(values, ordinal);
+                if values[position] == u64::MAX {
+                    *len += 1;
+                }
+                values[position] = u64::from(ordinal) | (u64::from(state) << 32);
+                Ok(0)
+            }
+        }
+    }
+
+    fn prepare_for(
+        &mut self,
+        count: usize,
+        beam: usize,
+        max_visited: usize,
+        task: Option<&RuntimeTaskContext>,
+    ) -> Result<bool> {
+        if count == 0 {
+            self.reset(task)?;
+            return Ok(true);
+        }
+        match self {
+            Self::Dense { values, dirty } if count <= max_visited && values.capacity() >= count => {
+                if *dirty {
+                    for chunk in values.chunks_mut(16_384) {
+                        checkpoint(task)?;
+                        chunk.fill(0);
+                    }
+                    *dirty = false;
+                }
+                if values.len() < count {
+                    values.resize(count, 0);
+                } else {
+                    values.truncate(count);
+                }
+                Ok(true)
+            }
+            Self::Sparse32 {
+                values,
+                len,
+                count: existing_count,
+                max_slots: existing_max,
+                promote_to_dense,
+            } if count > max_visited && count <= MAX_SPARSE32_COUNT => {
+                let target_max_slots = sparse_slots(max_visited)?;
+                let target_initial = initial_sparse_slots_capped(beam, target_max_slots);
+                if values.capacity() < target_initial || values.capacity() > target_max_slots {
+                    return Ok(false);
+                }
+                if *len != 0 {
+                    for chunk in values.chunks_mut(8192) {
+                        checkpoint(task)?;
+                        chunk.fill(0);
+                    }
+                    *len = 0;
+                }
+                *existing_count = count;
+                *existing_max = target_max_slots;
+                *promote_to_dense = false;
+                Ok(true)
+            }
+            _ => Ok(false),
+        }
+    }
+
+    fn allocated_bytes(&self) -> usize {
+        match self {
+            Self::Dense { values, .. } => values.capacity() * size_of::<u8>(),
+            Self::Sparse32 { values, .. } => values.capacity() * size_of::<u32>(),
+            Self::Sparse64 { values, .. } => values.capacity() * size_of::<u64>(),
+        }
+    }
+
+    #[cfg(test)]
+    fn is_dense(&self) -> bool {
+        matches!(self, Self::Dense { .. })
     }
 }
 
@@ -394,6 +1383,29 @@ fn traverse(
     allowed: impl FnMut(u64) -> Result<bool>,
     score: impl Scorer,
 ) -> Result<DiskAnnSearchReport> {
+    traverse_with_policy(
+        graph,
+        scratch,
+        options,
+        probe,
+        bound,
+        VisitPolicy {
+            allowed,
+            excluded: None,
+            score,
+            expand_rejected: true,
+        },
+    )
+}
+
+fn traverse_with_policy<'a>(
+    graph: &impl DiskAnnRead,
+    scratch: &mut Scratch,
+    options: DiskAnnSearchOptions<'_>,
+    probe: Option<exact::SpreadProbe>,
+    bound: Option<bound::ResultBound>,
+    mut policy: VisitPolicy<'a, impl FnMut(u64) -> Result<bool>, impl Scorer>,
+) -> Result<DiskAnnSearchReport> {
     scratch.reset(options.task)?;
     let mut report = DiskAnnSearchReport::default();
     let Some(entry) = graph.entry_point() else {
@@ -401,11 +1413,6 @@ fn traverse(
             return Err(corrupt("nonempty DiskANN graph has no entry point"));
         }
         return Ok(report);
-    };
-    let mut policy = VisitPolicy {
-        allowed,
-        score,
-        expand_rejected: true,
     };
     discover(graph, entry, scratch, options, &mut report, &mut policy)?;
     let decisions = Decisions {
@@ -422,6 +1429,7 @@ fn traverse_filtered(
     top_k: usize,
     candidates: CandidateSet<'_>,
     scratch: &mut Scratch,
+    distance_scratch: &mut DiskAnnDistanceScratch,
     options: DiskAnnSearchOptions<'_>,
 ) -> Result<DiskAnnSearchReport> {
     scratch.reset(options.task)?;
@@ -429,21 +1437,25 @@ fn traverse_filtered(
     let ordinal_ids = lookup_id(graph, 0, options, &mut report)? == 0
         && lookup_id(graph, (graph.len() - 1) as u32, options, &mut report)?
             == (graph.len() - 1) as u64;
-    let mut policy = VisitPolicy {
-        allowed: |id| Ok(candidates.ids.binary_search(&id).is_ok()),
-        score: QueryScorer {
-            graph,
-            query,
-            task: options.task,
-        },
-        expand_rejected: true,
-    };
     let complete_domain = ordinal_ids
         && candidates.ids.len() == graph.len()
         && candidates.ids.first() == Some(&0)
         && candidates.ids.last() == Some(&((graph.len() - 1) as u64));
+    let filter = CandidateFilter::from_candidates(candidates, complete_domain);
+    let mut policy = VisitPolicy {
+        allowed: |id| Ok(filter.contains(id)),
+        excluded: None,
+        score: QueryScorer {
+            graph,
+            query,
+            scratch: distance_scratch,
+            task: options.task,
+        },
+        expand_rejected: true,
+    };
     if !complete_domain {
         let samples = candidates.ids.len().min(options.beam_width);
+        let mut pending = Pending::default();
         for index in 0..samples {
             charge_query_work(options, &report)?;
             report.seed_steps += 1;
@@ -453,10 +1465,30 @@ fn traverse_filtered(
             } else {
                 find_id(graph, id, options, &mut report)?
             };
-            if let Some(ordinal) = ordinal {
-                discover(graph, ordinal, scratch, options, &mut report, &mut policy)?;
+            if let Some(ordinal) = ordinal
+                && let Some(id) = admit(graph, ordinal, scratch, options, &mut report, &mut policy)?
+            {
+                pending.push(ordinal, id);
+                if pending.len == 4 {
+                    score_pending(
+                        graph,
+                        &mut pending,
+                        scratch,
+                        options,
+                        &mut report,
+                        &mut policy,
+                    )?;
+                }
             }
         }
+        score_pending(
+            graph,
+            &mut pending,
+            scratch,
+            options,
+            &mut report,
+            &mut policy,
+        )?;
         // Every eligible ID has been looked up. Link traversal cannot add a hit.
         if candidates.ids.len() <= options.beam_width {
             return Ok(report);
@@ -482,7 +1514,16 @@ fn traverse_filtered(
     let feedback = (!complete_domain).then(|| {
         feedback::FilteredFeedback::new(graph.len(), candidates.ids.len(), ordinal_ids, &report)
     });
-    let bound = complete_domain
+    let in_graph_eligible = if ordinal_ids {
+        candidates
+            .ids
+            .partition_point(|&id| id < graph.len() as u64)
+    } else {
+        0
+    };
+    let allows_bound = complete_domain
+        || (ordinal_ids && bound::allows_filtered_domain(in_graph_eligible, graph.len()));
+    let bound = allows_bound
         .then(|| bound::ResultBound::new(graph, top_k, options))
         .flatten();
     let decisions = Decisions {
@@ -495,7 +1536,17 @@ fn traverse_filtered(
         // No results have escaped. Reuse the admitted workspace and cumulative
         // work counters; already scored eligible nodes need no second distance.
         let domain = (!complete_domain).then_some((candidates, ordinal_ids));
-        exact::complete(graph, query, top_k, domain, scratch, options, &mut report)?;
+        exact::complete(
+            graph,
+            query,
+            top_k,
+            domain,
+            None,
+            scratch,
+            distance_scratch,
+            options,
+            &mut report,
+        )?;
     }
     Ok(report)
 }
@@ -565,7 +1616,11 @@ fn walk(
         checkpoint(options.task)?;
         let (ordinal, bridge) = if let Some(bridge) = scratch.bridges.pop() {
             (bridge, true)
-        } else if let Some(rank) = scratch.beam.iter().position(|value| !value.expanded) {
+        } else if let Some(offset) = scratch.beam[scratch.next_unexpanded..]
+            .iter()
+            .position(|value| !value.expanded)
+        {
+            let rank = scratch.next_unexpanded + offset;
             if probe
                 .as_ref()
                 .is_some_and(|probe| probe.should_scan(eligible_expansions, &report, options))
@@ -583,14 +1638,28 @@ fn walk(
             eligible_expansions += 1;
             let neighbor = &mut scratch.beam[rank];
             neighbor.expanded = true;
+            scratch.next_unexpanded = rank + 1;
             (neighbor.ordinal, false)
         } else {
             break;
         };
         policy.expand_rejected = feedback.is_none() || !bridge;
         report.expanded_nodes += 1;
-        // Feedback may stop after any neighbor, so it scores one at a time.
-        let batch = if feedback.is_some() { 1 } else { 4 };
+        // Feedback may stop after any neighbor only while its necessary
+        // conditions remain reachable within this vertex's degree bound;
+        // otherwise score in 4-way batches with bit-identical decisions.
+        let batch = if feedback.as_ref().is_some_and(|feedback| {
+            feedback.can_fire_within_degree(
+                &report,
+                graph.max_degree(),
+                options.max_visited,
+                options.task,
+            )
+        }) {
+            1
+        } else {
+            4
+        };
         let mut pending = Pending::default();
         for (index, neighbor) in graph.neighbors(ordinal)?.enumerate() {
             report.neighbor_reads += 1;
@@ -610,10 +1679,9 @@ fn walk(
                     &mut policy,
                 )?;
             }
-            if feedback
-                .as_ref()
-                .is_some_and(|feedback| feedback.should_scan(&report, options.max_visited))
-            {
+            if feedback.as_ref().is_some_and(|feedback| {
+                feedback.should_scan(&report, options.max_visited, options.task)
+            }) {
                 report.adaptive_exact_scan = true;
                 return Ok(report);
             }
@@ -667,21 +1735,76 @@ impl<F: FnMut(u32) -> Result<f64>> Scorer for F {
 struct QueryScorer<'a, 'q, G> {
     graph: &'a G,
     query: &'a hawdb_core::vector::PreparedVectorQuery<'q>,
+    scratch: &'a mut DiskAnnDistanceScratch,
     task: Option<&'a RuntimeTaskContext>,
 }
 
 impl<G: DiskAnnRead> Scorer for QueryScorer<'_, '_, G> {
     fn one(&mut self, ordinal: u32) -> Result<f64> {
-        self.graph.distance_prepared(self.query, ordinal, self.task)
+        self.graph
+            .distance_prepared_with_scratch(self.query, ordinal, self.scratch, self.task)
     }
     fn four(&mut self, ordinals: [u32; 4]) -> Result<[f64; 4]> {
         self.graph
-            .distances_prepared(self.query, ordinals, self.task)
+            .distances_prepared_with_scratch(self.query, ordinals, self.scratch, self.task)
     }
 }
 
-struct VisitPolicy<F, S> {
+#[derive(Clone, Copy)]
+enum CandidateFilter<'a> {
+    /// Complete domain or unfiltered query: every valid vertex is allowed.
+    All,
+    /// Non-empty contiguous inclusive ID range `[first, last]`.
+    Range { first: u64, last: u64 },
+    /// Strictly increasing, unique ID slice bounded by `[first, last]`.
+    SortedSlice {
+        ids: &'a [u64],
+        first: u64,
+        last: u64,
+    },
+}
+
+impl<'a> CandidateFilter<'a> {
+    fn from_candidates(candidates: CandidateSet<'a>, complete_domain: bool) -> Self {
+        if complete_domain {
+            return Self::All;
+        }
+        let Some((&first, &last)) = candidates.ids.first().zip(candidates.ids.last()) else {
+            return Self::SortedSlice {
+                ids: candidates.ids,
+                first: 1,
+                last: 0,
+            };
+        };
+        if last
+            .checked_sub(first)
+            .is_some_and(|span| span == (candidates.ids.len() as u64).saturating_sub(1))
+        {
+            Self::Range { first, last }
+        } else {
+            Self::SortedSlice {
+                ids: candidates.ids,
+                first,
+                last,
+            }
+        }
+    }
+
+    #[inline]
+    fn contains(self, id: u64) -> bool {
+        match self {
+            Self::All => true,
+            Self::Range { first, last } => id >= first && id <= last,
+            Self::SortedSlice { ids, first, last } => {
+                id >= first && id <= last && ids.binary_search(&id).is_ok()
+            }
+        }
+    }
+}
+
+struct VisitPolicy<'a, F, S> {
     allowed: F,
+    excluded: Option<&'a [bool]>,
     score: S,
     expand_rejected: bool,
 }
@@ -699,27 +1822,73 @@ fn admit(
     if ordinal as usize >= graph.len() {
         return Err(corrupt("DiskANN link is outside its pinned graph"));
     }
-    let state = scratch.seen.state(ordinal);
-    if state != 0 {
+    if let Seen::Dense { values, dirty } = &mut scratch.seen {
+        let slot = &mut values[ordinal as usize];
+        let state = *slot;
+        if state != 0 {
+            // A rejected second-hop vertex can later be a first-hop neighbor of an
+            // eligible vertex. Promote it once without another predicate/vector read.
+            if state == 2 && policy.expand_rejected {
+                *slot = 3;
+                *dirty = true;
+                scratch.push_bridge(ordinal);
+            }
+            return Ok(None);
+        }
+        charge_query_work_after_checkpoint(options, report)?;
+        let id = graph.id(ordinal)?;
+        let allowed = match policy.excluded {
+            Some(excluded) => !excluded[ordinal as usize],
+            None => (policy.allowed)(id)?,
+        };
+        *slot = if allowed {
+            1
+        } else if policy.expand_rejected {
+            3
+        } else {
+            2
+        };
+        *dirty = true;
+        report.visited_nodes += 1;
+        report.predicate_checks += 1;
+        if !allowed {
+            if policy.expand_rejected {
+                scratch.push_bridge(ordinal);
+            }
+            report.bridge_nodes += 1;
+            return Ok(None);
+        }
+        return Ok(Some(id));
+    }
+    let lookup = scratch.seen.lookup(ordinal);
+    if let SeenLookup::Seen(state) = lookup {
         // A rejected second-hop vertex can later be a first-hop neighbor of an
         // eligible vertex. Promote it once without another predicate/vector read.
         if state == 2 && policy.expand_rejected {
-            scratch.seen.set(ordinal, 3);
-            scratch.bridges.push(ordinal);
+            scratch.set_seen(ordinal, 3, options.task)?;
+            scratch.push_bridge(ordinal);
         }
         return Ok(None);
     }
-    charge_query_work(options, report)?;
-    scratch.seen.set(ordinal, 1);
+    charge_query_work_after_checkpoint(options, report)?;
+    let id = graph.id(ordinal)?;
+    let allowed = match policy.excluded {
+        Some(excluded) => !excluded[ordinal as usize],
+        None => (policy.allowed)(id)?,
+    };
+    let initial_state = if allowed {
+        1
+    } else if policy.expand_rejected {
+        3
+    } else {
+        2
+    };
+    scratch.insert_unseen(ordinal, lookup, initial_state, options.task)?;
     report.visited_nodes += 1;
     report.predicate_checks += 1;
-    let id = graph.id(ordinal)?;
-    if !(policy.allowed)(id)? {
-        scratch
-            .seen
-            .set(ordinal, if policy.expand_rejected { 3 } else { 2 });
+    if !allowed {
         if policy.expand_rejected {
-            scratch.bridges.push(ordinal);
+            scratch.push_bridge(ordinal);
         }
         report.bridge_nodes += 1;
         return Ok(None);
@@ -799,6 +1968,9 @@ fn retain(
             scratch.beam.pop();
         }
         scratch.beam.insert(position, neighbor);
+        if position < scratch.next_unexpanded {
+            scratch.next_unexpanded = position;
+        }
     }
     Ok(())
 }
@@ -815,6 +1987,13 @@ fn charge_query_work(
     report: &DiskAnnSearchReport,
 ) -> Result<()> {
     checkpoint(options.task)?;
+    charge_query_work_after_checkpoint(options, report)
+}
+
+fn charge_query_work_after_checkpoint(
+    options: DiskAnnSearchOptions<'_>,
+    report: &DiskAnnSearchReport,
+) -> Result<()> {
     let used = report.visited_nodes + report.id_lookup_steps + report.seed_steps;
     if used >= options.max_visited {
         return Err(ProjectionError::Admission(
@@ -826,7 +2005,7 @@ fn charge_query_work(
                 requested: 1,
                 used: used as u64,
                 budget: options.max_visited as u64,
-                budget_option: "DiskAnnSearchOptions.max_visited",
+                budget_option: hawdb_core::ResourceBudgetOption::DiskAnnSearchOptionsMaxVisited,
                 message: "DiskANN traversal work budget exhausted".into(),
                 retryable: false,
             }
@@ -893,6 +2072,23 @@ fn sparse_slots(max_visited: usize) -> Result<usize> {
         .ok_or_else(|| configuration("DiskANN visited-set capacity overflow"))
 }
 
+fn initial_sparse_slots_capped(beam: usize, max_slots: usize) -> usize {
+    let target = beam
+        .saturating_mul(4)
+        .max(INITIAL_MIN_SPARSE_SLOTS)
+        .checked_next_power_of_two()
+        .unwrap_or(max_slots);
+    target.min(max_slots).max(2)
+}
+
+fn initial_sparse_slots_for_dense(beam: usize, count: usize) -> usize {
+    let max_slots = count
+        .saturating_mul(2)
+        .checked_next_power_of_two()
+        .unwrap_or(1usize << (usize::BITS - 1));
+    initial_sparse_slots_capped(beam, max_slots)
+}
+
 fn scratch_bytes(count: usize, beam: usize, max_visited: usize) -> Result<usize> {
     let seen_bytes = if count <= max_visited {
         count
@@ -922,6 +2118,19 @@ fn require_memory(required: usize, available: usize) -> Result<()> {
 fn checkpoint(task: Option<&RuntimeTaskContext>) -> Result<()> {
     if let Some(task) = task {
         task.checkpoint()?;
+    }
+    Ok(())
+}
+
+fn yield_checkpoint(task: Option<&RuntimeTaskContext>) -> Result<()> {
+    if let Some(task) = task {
+        match task.yield_checkpoint() {
+            Ok(()) => {}
+            Err(hawdb_core::HawDBError::RuntimeTaskStopped(reason)) => {
+                return Err(ProjectionError::Cancelled(reason));
+            }
+            Err(other) => return Err(ProjectionError::Admission(other)),
+        }
     }
     Ok(())
 }

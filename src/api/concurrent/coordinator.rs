@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use super::super::transaction_locks::{LockRequest, LockTable, LockWaitQueue};
+use super::super::transaction_locks::{LockRequest, LockScheduler};
 use super::metrics::{Metrics, PhaseTimer};
 use super::owner::{DatabaseOwner, DatabaseOwnerGuard, SharedDatabaseOwner};
 use super::publication::PublishedConcurrentRead;
@@ -22,13 +22,13 @@ use super::{
 };
 use crate::error::{HawDBError, Result};
 use hawdb_core::time::{Duration, Instant};
-use std::collections::VecDeque;
+use std::collections::{BTreeMap, VecDeque};
 use std::fmt::{self, Debug, Formatter};
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 #[cfg(test)]
 use std::sync::Barrier;
-use std::sync::{Arc, Condvar, Mutex, MutexGuard};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, RwLock};
 
 // Subprocess qualification only; absent from production control planes.
 #[cfg(test)]
@@ -54,7 +54,7 @@ const GROUP_COMMIT_LIVENESS_CHECK_INTERVAL: Duration = Duration::from_millis(250
 pub(super) struct CommitSequencer {
     database: DatabaseOwner,
     pub(super) metrics: Metrics,
-    published_read: Mutex<Option<Arc<PublishedConcurrentRead>>>,
+    published_read: RwLock<Option<Arc<PublishedConcurrentRead>>>,
     read_publication_failed: AtomicBool,
     checkpoint_control: Arc<super::super::automatic_checkpoint::Control>,
     group_commit: GroupCommitCoordinator,
@@ -95,7 +95,7 @@ impl CommitSequencer {
             // Opening a concurrent project must not take main's writer lease.
             // The first data operation publishes a complete, validated view;
             // a failed admission leaves this empty and remains retryable.
-            published_read: Mutex::new(None),
+            published_read: RwLock::new(None),
             read_publication_failed: AtomicBool::new(false),
             checkpoint_control,
             group_commit: GroupCommitCoordinator::new(group_commit),
@@ -147,7 +147,7 @@ impl CommitSequencer {
         }
         let view = self
             .published_read
-            .lock()
+            .read()
             .map_err(|_| read_publication_poisoned_error())?
             .clone();
         let view = match view {
@@ -156,20 +156,20 @@ impl CommitSequencer {
                 let database = self.lock()?;
                 // Preserve writer -> publication lock order. Another first
                 // reader or writer may have published while we waited.
-                let mut publication = self
+                let published = self
                     .published_read
-                    .lock()
+                    .read()
                     .map_err(|_| read_publication_poisoned_error())?;
-                if let Some(view) = publication.as_ref() {
+                if let Some(view) = published.as_ref() {
                     Arc::clone(view)
                 } else {
                     // Admission can invoke a host recovery callback. Do not
-                    // hold the publication mutex across that callback.
-                    drop(publication);
+                    // hold the publication lock across that callback.
+                    drop(published);
                     let view = capture_read_publication(&database, &self.metrics)?;
-                    publication = self
+                    let mut publication = self
                         .published_read
-                        .lock()
+                        .write()
                         .map_err(|_| read_publication_poisoned_error())?;
                     *publication = Some(Arc::clone(&view));
                     view
@@ -190,7 +190,10 @@ impl CommitSequencer {
         let Some(mut database) = self.database.try_lock()? else {
             return Ok(());
         };
-        database.runtime.get_read()?;
+        // Route through DerefMut so shared owners mark their guard dirty and
+        // republish the adopted generation on drop.
+        let db: &mut Database = &mut database;
+        db.runtime.get_read()?;
         if self.checkpoint_control.has_pending_handoff() {
             return Ok(());
         }
@@ -206,7 +209,7 @@ impl CommitSequencer {
         };
         let previous = self
             .published_read
-            .lock()
+            .write()
             .map_err(|_| read_publication_poisoned_error())?
             .replace(next);
         drop(database);
@@ -216,34 +219,56 @@ impl CommitSequencer {
         Ok(())
     }
 
+    #[cfg(test)]
     pub(super) fn prepare_sql(
         &self,
         sql_text: &str,
     ) -> Result<crate::relational_sql::PreparedRelationalSql> {
+        let (prepared, _) = self.prepare_sql_with_cached_view(sql_text)?;
+        Ok(prepared)
+    }
+
+    pub(super) fn prepare_sql_with_cached_view(
+        &self,
+        sql_text: &str,
+    ) -> Result<(
+        crate::relational_sql::PreparedRelationalSql,
+        Option<Arc<PublishedConcurrentRead>>,
+    )> {
         if let DatabaseOwner::Shared(owner) = &self.database {
-            return owner
-                .read_view()?
+            let view = owner.read_view()?;
+            let prepared = view
                 .snapshot
                 .0
                 .relational_plan_template_cache
-                .prepare(sql_text);
+                .prepare(sql_text)?;
+            let reusable = !self.checkpoint_control.has_pending_handoff()
+                && self.ensure_read_usable(&view).is_ok();
+            return Ok((prepared, reusable.then_some(view)));
         }
         let view = self
             .published_read
-            .lock()
+            .read()
             .map_err(|_| read_publication_poisoned_error())?
             .clone();
         match view {
-            Some(view) => view
-                .snapshot
-                .0
-                .relational_plan_template_cache
-                .prepare(sql_text),
+            Some(view) => {
+                let prepared = view
+                    .snapshot
+                    .0
+                    .relational_plan_template_cache
+                    .prepare(sql_text)?;
+                let reusable = !self.checkpoint_control.has_pending_handoff()
+                    && self.ensure_read_usable(&view).is_ok();
+                Ok((prepared, reusable.then_some(view)))
+            }
             // Parsing has no data dependency. Keep cold catalog inspection
             // independent of main admission; steady reads retain their cache.
-            None => {
-                crate::relational_sql::RelationalPlanTemplateCache::new(Some(0)).prepare(sql_text)
-            }
+            None => Ok((
+                crate::relational_sql::RelationalPlanTemplateCache::new(Some(0))
+                    .prepare(sql_text)?,
+                None,
+            )),
         }
     }
 
@@ -251,18 +276,19 @@ impl CommitSequencer {
         &self,
     ) -> Result<hawdb_storage::pressure::StoragePressureSnapshot> {
         let database = self.lock()?;
-        let excluded = {
-            // Lock order is writer -> publication. A borrowed query retains
-            // the publication Arc; an explicit read retains the pin Arc.
-            let published = self
-                .published_read
-                .lock()
-                .map_err(|_| read_publication_poisoned_error())?;
-            published.as_ref().and_then(|published| {
-                (Arc::strong_count(published) == 1
-                    && Arc::strong_count(&published.snapshot.0._pin) == 1)
-                    .then_some(published.snapshot.0._pin.id)
-            })
+        let excluded = match &self.database {
+            DatabaseOwner::Shared(owner) => owner.idle_published_pin_id()?,
+            DatabaseOwner::Direct(_) => {
+                // Lock order is writer -> publication. A borrowed query retains
+                // the publication Arc; an explicit read retains the pin Arc.
+                let published = self
+                    .published_read
+                    .read()
+                    .map_err(|_| read_publication_poisoned_error())?;
+                published
+                    .as_ref()
+                    .and_then(PublishedConcurrentRead::idle_pin_id)
+            }
         };
         let runtime = database.runtime.get()?;
         let oldest = runtime
@@ -280,24 +306,35 @@ impl CommitSequencer {
         limits: crate::BranchReclamationLimits,
     ) -> Result<crate::BranchReclamationReport> {
         let mut database = self.lock()?;
-        {
-            let mut published = self
-                .published_read
-                .lock()
-                .map_err(|_| read_publication_poisoned_error())?;
-            // Retire only an idle internal view. Borrowed queries and explicit
-            // readers retain their own ownership and must keep blocking sweep.
-            // New readers then wait for the writer and its final publication.
-            if published.as_ref().is_some_and(|view| {
-                Arc::strong_count(view) == 1 && Arc::strong_count(&view.snapshot.0._pin) == 1
-            }) {
-                published.take();
+        match &self.database {
+            DatabaseOwner::Shared(owner) => owner.retire_idle_published_view()?,
+            DatabaseOwner::Direct(_) => {
+                let retired = {
+                    let mut published = self
+                        .published_read
+                        .write()
+                        .map_err(|_| read_publication_poisoned_error())?;
+                    // Retire only an idle internal view. Borrowed queries and
+                    // explicit readers retain their own ownership and must keep
+                    // blocking sweep. New readers then wait for the writer and
+                    // its final publication.
+                    if published
+                        .as_ref()
+                        .and_then(PublishedConcurrentRead::idle_pin_id)
+                        .is_some()
+                    {
+                        published.take()
+                    } else {
+                        None
+                    }
+                };
+                drop(retired);
             }
         }
         database.reclaim_branch_storage(limits)
     }
 
-    fn ensure_read_usable(&self, view: &PublishedConcurrentRead) -> Result<()> {
+    pub(super) fn ensure_read_owner_healthy(&self) -> Result<()> {
         self.checkpoint_control.ensure_healthy()?;
         if self.read_publication_failed.load(Ordering::Acquire)
             || self.database.is_poisoned()
@@ -305,6 +342,11 @@ impl CommitSequencer {
         {
             return Err(read_publication_poisoned_error());
         }
+        Ok(())
+    }
+
+    fn ensure_read_usable(&self, view: &PublishedConcurrentRead) -> Result<()> {
+        self.ensure_read_owner_healthy()?;
         view.snapshot.ensure_usable()
     }
 
@@ -331,12 +373,29 @@ impl CommitSequencer {
         admission: Option<Arc<hawdb_qos::RuntimePermit>>,
         task: impl FnOnce(&mut Database) -> Result<QueryOutput> + Send + 'static,
     ) -> Result<QueryOutput> {
+        self.execute_grouped_with_admission_and_yield(
+            admission,
+            Arc::new(AtomicBool::new(false)),
+            task,
+        )
+    }
+
+    pub(super) fn execute_grouped_with_admission_and_yield(
+        &self,
+        admission: Option<Arc<hawdb_qos::RuntimePermit>>,
+        yielded_for_drain: Arc<AtomicBool>,
+        task: impl FnOnce(&mut Database) -> Result<QueryOutput> + Send + 'static,
+    ) -> Result<QueryOutput> {
         if !self.group_commit.config.is_enabled() {
             let mut database = self.lock()?;
             let _execution = self.metrics.commit_execution.start();
             return task(&mut database);
         }
-        let request = Arc::new(QueuedCommit::new_with_admission(Box::new(task), admission));
+        let request = Arc::new(QueuedCommit::new_with_admission_and_yield(
+            Box::new(task),
+            admission,
+            yielded_for_drain,
+        ));
         {
             let mut state = self.group_commit.lock_state()?;
             state.metrics.submitted_commits = state.metrics.submitted_commits.saturating_add(1);
@@ -422,7 +481,7 @@ impl CommitSequencer {
                         &mut completed,
                         format!("WAL group commit stopped before its durability barrier: {error}"),
                     );
-                    self.record_failed_group();
+                    self.record_failed_group(&completed);
                     complete_commit_requests(completed)?;
                     self.group_commit.available.notify_all();
                 }
@@ -433,16 +492,20 @@ impl CommitSequencer {
                     &mut completed,
                     "WAL group commit task panicked; the commit sequencer is poisoned and the database must be closed and reopened".to_string(),
                 );
-                self.record_failed_group();
+                self.record_failed_group(&completed);
                 complete_commit_requests(completed)?;
                 self.group_commit.available.notify_all();
                 return Ok(());
             }
         };
 
+        let yielded_commits = completed
+            .iter()
+            .filter(|(request, _)| request.yielded_for_drain())
+            .count() as u64;
         let completed_commits = completed
             .iter()
-            .filter(|(_, result)| result.is_ok())
+            .filter(|(request, result)| !request.yielded_for_drain() && result.is_ok())
             .count() as u64;
         {
             let mut state = self.group_commit.lock_state_recover();
@@ -451,11 +514,25 @@ impl CommitSequencer {
                     .fsync_window
                     .record(Instant::now(), flush.fsync_micros);
             }
+            state.metrics.submitted_commits = state
+                .metrics
+                .submitted_commits
+                .saturating_sub(yielded_commits);
+            state.metrics.drain_yield_count = state
+                .metrics
+                .drain_yield_count
+                .saturating_add(yielded_commits);
             state.metrics.completed_commits = state
                 .metrics
                 .completed_commits
                 .saturating_add(completed_commits);
-            state.metrics.group_count = state.metrics.group_count.saturating_add(1);
+            // A group that only yielded unapplied commits wrote and synced nothing (#2106).
+            if yielded_commits < completed.len() as u64
+                || flush.fsync_performed
+                || flush.entry_count > 0
+            {
+                state.metrics.group_count = state.metrics.group_count.saturating_add(1);
+            }
             state.metrics.shared_sync_count = state
                 .metrics
                 .shared_sync_count
@@ -485,9 +562,23 @@ impl CommitSequencer {
         Ok(())
     }
 
-    fn record_failed_group(&self) {
+    fn record_failed_group(&self, completed: &[(Arc<QueuedCommit>, Result<QueryOutput>)]) {
+        let yielded_commits = completed
+            .iter()
+            .filter(|(request, _)| request.yielded_for_drain())
+            .count() as u64;
         let mut state = self.group_commit.lock_state_recover();
-        state.metrics.group_count = state.metrics.group_count.saturating_add(1);
+        state.metrics.submitted_commits = state
+            .metrics
+            .submitted_commits
+            .saturating_sub(yielded_commits);
+        state.metrics.drain_yield_count = state
+            .metrics
+            .drain_yield_count
+            .saturating_add(yielded_commits);
+        if yielded_commits < completed.len() as u64 || completed.is_empty() {
+            state.metrics.group_count = state.metrics.group_count.saturating_add(1);
+        }
     }
 
     fn execute_group_commit_tasks(
@@ -552,13 +643,15 @@ impl CommitSequencer {
         Ok(match flush {
             Ok(flush) => {
                 #[cfg(test)]
-                if let Some(token) = self
-                    .cancel_after_group_flush
-                    .lock()
-                    .unwrap_or_else(|error| error.into_inner())
-                    .take()
                 {
-                    token.cancel();
+                    let token = self
+                        .cancel_after_group_flush
+                        .lock()
+                        .unwrap_or_else(|error| error.into_inner())
+                        .take();
+                    if let Some(token) = token {
+                        token.cancel();
+                    }
                 }
                 if let Err(error) =
                     database.complete_required_relational_row_checkpoint("group commit durability")
@@ -566,7 +659,11 @@ impl CommitSequencer {
                     let message = error.to_string();
                     for (_, result) in completed.iter_mut() {
                         if result.is_ok() {
-                            *result = Err(HawDBError::StorageIntegrity(message.clone()));
+                            *result = Err(error.clone().with_storage_outcome(
+                                "wal_group_checkpoint",
+                                crate::error::DiskCapacityRecovery::ReopenRequired,
+                                message.clone(),
+                            ));
                         }
                     }
                 }
@@ -578,7 +675,11 @@ impl CommitSequencer {
                 );
                 for (_, result) in completed.iter_mut() {
                     if result.is_ok() {
-                        *result = Err(HawDBError::StorageIntegrity(message.clone()));
+                        *result = Err(error.clone().with_storage_outcome(
+                            "wal_group_sync",
+                            crate::error::DiskCapacityRecovery::ReopenRequired,
+                            message.clone(),
+                        ));
                     }
                 }
                 Default::default()
@@ -605,6 +706,21 @@ impl CommitSequencer {
         }
         let deadline = Instant::now() + delay;
         state.metrics.coalescing_wait_count = state.metrics.coalescing_wait_count.saturating_add(1);
+        // Windows timed condvar waits round a fractional millisecond up and
+        // may sleep for a full scheduler tick. With a group already queued,
+        // give ready peers one scheduling turn instead. The leader continues
+        // collecting arrivals while executing tasks, before the sync barrier.
+        #[cfg(windows)]
+        if self.group_commit.config.delay_policy() == WalGroupCommitDelayPolicy::AdaptiveFsync
+            && delay < Duration::from_millis(1)
+        {
+            let has_room = state.queue.len() < self.group_commit.config.max_entries().get();
+            drop(state);
+            if has_room && Instant::now() < deadline {
+                std::thread::yield_now();
+            }
+            return Ok(());
+        }
         while state.queue.len() < self.group_commit.config.max_entries().get() {
             let remaining = deadline.saturating_duration_since(Instant::now());
             if remaining.is_zero() {
@@ -658,7 +774,7 @@ pub(super) struct CommitGuard<'a> {
     _hold_timer: PhaseTimer<'a>,
     metrics: &'a Metrics,
     retired: Option<Arc<PublishedConcurrentRead>>,
-    published: &'a Mutex<Option<Arc<PublishedConcurrentRead>>>,
+    published: &'a RwLock<Option<Arc<PublishedConcurrentRead>>>,
     read_publication_failed: &'a AtomicBool,
     mutated: bool,
 }
@@ -718,7 +834,7 @@ impl Drop for CommitGuard<'_> {
         self.retired = std::mem::replace(
             &mut *self
                 .published
-                .lock()
+                .write()
                 .unwrap_or_else(|error| error.into_inner()),
             next,
         );
@@ -755,6 +871,7 @@ type CommitTask = Box<dyn FnOnce(&mut Database) -> Result<QueryOutput> + Send + 
 struct QueuedCommit {
     task: Mutex<Option<CommitTask>>,
     result: Mutex<Option<Result<QueryOutput>>>,
+    yielded_for_drain: Arc<AtomicBool>,
     // The task closure is consumed before shared sync. Keep admission on the
     // request itself so it survives execution, sync and result publication.
     _admission: Option<Arc<hawdb_qos::RuntimePermit>>,
@@ -766,15 +883,29 @@ impl QueuedCommit {
         Self::new_with_admission(task, None)
     }
 
+    #[cfg(test)]
     fn new_with_admission(
         task: CommitTask,
         admission: Option<Arc<hawdb_qos::RuntimePermit>>,
     ) -> Self {
+        Self::new_with_admission_and_yield(task, admission, Arc::new(AtomicBool::new(false)))
+    }
+
+    fn new_with_admission_and_yield(
+        task: CommitTask,
+        admission: Option<Arc<hawdb_qos::RuntimePermit>>,
+        yielded_for_drain: Arc<AtomicBool>,
+    ) -> Self {
         Self {
             task: Mutex::new(Some(task)),
             result: Mutex::new(None),
+            yielded_for_drain,
             _admission: admission,
         }
+    }
+
+    fn yielded_for_drain(&self) -> bool {
+        self.yielded_for_drain.load(Ordering::Acquire)
     }
 
     fn take_task(&self) -> Result<CommitTask> {
@@ -1134,7 +1265,6 @@ fn duration_micros(duration: Duration) -> u64 {
 #[derive(Debug, Default)]
 pub(super) struct LockManager {
     state: Mutex<LockManagerState>,
-    available: Condvar,
 }
 
 #[derive(Debug, Clone)]
@@ -1150,8 +1280,25 @@ impl LockSavepoint {
 
 #[derive(Debug, Default)]
 struct LockManagerState {
-    locks: LockTable,
-    waiters: LockWaitQueue,
+    scheduler: LockScheduler,
+    signals: BTreeMap<u64, Arc<Condvar>>,
+}
+
+impl LockManagerState {
+    fn cancel(&mut self, id: u64) {
+        self.signals.remove(&id);
+        self.scheduler.cancel(id, notifier(&self.signals));
+    }
+}
+
+// One pending request per transaction. Registration, predicate checks and
+// retirement share the mutex passed to wait_timeout, so wakes cannot be lost.
+fn notifier(signals: &BTreeMap<u64, Arc<Condvar>>) -> impl FnMut(u64) + '_ {
+    |id| {
+        if let Some(signal) = signals.get(&id) {
+            signal.notify_one();
+        }
+    }
 }
 
 /// A lock wait timeout leaves a graph statement retryable, while deadlocks and
@@ -1183,7 +1330,11 @@ const TASK_BOUND_LOCK_WAIT_SLICE: Duration = Duration::from_millis(10);
 impl LockManager {
     pub(super) fn savepoint(&self, transaction_id: u64) -> Result<LockSavepoint> {
         Ok(LockSavepoint {
-            requests: self.lock_state()?.locks.savepoint(transaction_id),
+            requests: self
+                .lock_state()?
+                .scheduler
+                .table()
+                .savepoint(transaction_id),
         })
     }
 
@@ -1192,28 +1343,21 @@ impl LockManager {
             .state
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        state
-            .locks
-            .restore_transaction(transaction_id, savepoint.requests);
-        state.waiters.remove(transaction_id);
-        drop(state);
-        self.available.notify_all();
+        let LockManagerState { scheduler, signals } = &mut *state;
+        scheduler.restore(transaction_id, savepoint.requests, notifier(signals));
     }
 
     pub(super) fn covers_all(&self, transaction_id: u64, requests: &[LockRequest]) -> Result<bool> {
         Ok(self
             .lock_state()?
-            .locks
+            .scheduler
+            .table()
             .covers_all(transaction_id, requests))
     }
 
     #[cfg(test)]
     pub(super) fn is_waiting(&self, transaction_id: u64) -> bool {
-        self.lock_state()
-            .unwrap()
-            .waiters
-            .blockers(u64::MAX, &LockRequest::database(super::LockMode::Exclusive))
-            .contains(&transaction_id)
+        self.lock_state().unwrap().scheduler.waiting(transaction_id)
     }
 
     pub(super) fn acquire(
@@ -1237,23 +1381,6 @@ impl LockManager {
         timeout: Duration,
         task: Option<&hawdb_core::RuntimeTaskContext>,
     ) -> std::result::Result<(), LockAcquireError> {
-        let result = self.acquire_inner(transaction_id, requests, started, timeout, task);
-        if result.is_err() {
-            // acquire_inner retires queue priority under the state mutex on
-            // every fallible exit. Wake successors after publishing removal.
-            self.available.notify_all();
-        }
-        result
-    }
-
-    fn acquire_inner(
-        &self,
-        transaction_id: u64,
-        requests: &[LockRequest],
-        started: Instant,
-        timeout: Duration,
-        task: Option<&hawdb_core::RuntimeTaskContext>,
-    ) -> std::result::Result<(), LockAcquireError> {
         let mut state = self
             .lock_state()
             .map_err(LockAcquireError::AbortTransaction)?;
@@ -1262,42 +1389,40 @@ impl LockManager {
         unique_requests.dedup();
         for request in unique_requests {
             if state
-                .locks
+                .scheduler
+                .table()
                 .covers_all(transaction_id, std::slice::from_ref(&request))
             {
                 continue;
             }
-            let request = state.locks.normalized_request(transaction_id, request);
+            let mut request = state
+                .scheduler
+                .table()
+                .normalized_request(transaction_id, request);
             if state
-                .locks
+                .scheduler
+                .table()
                 .covers_all(transaction_id, std::slice::from_ref(&request))
             {
                 continue;
             }
             loop {
-                let mut blockers = state.locks.blockers(transaction_id, &request);
-                blockers.extend(state.waiters.blockers(transaction_id, &request));
-                if blockers.is_empty() {
-                    state.waiters.remove(transaction_id);
-                    state
-                        .locks
-                        .grant(transaction_id, request)
-                        .map_err(LockAcquireError::AbortTransaction)?;
-                    break;
+                let LockManagerState { scheduler, signals } = &mut *state;
+                match scheduler.acquire_or_wait(transaction_id, request, notifier(signals)) {
+                    Ok(None) => {
+                        signals.remove(&transaction_id);
+                        break;
+                    }
+                    Ok(Some(pending)) => request = pending,
+                    Err(error) => {
+                        state.cancel(transaction_id);
+                        return Err(LockAcquireError::AbortTransaction(error));
+                    }
                 }
-                let admission = state
-                    .waiters
-                    .enqueue(transaction_id, &request)
-                    .and_then(|()| state.waiters.check_deadlock(transaction_id, &state.locks));
-                if let Err(error) = admission {
-                    // Remove the closing dependency before another waiter can
-                    // inspect the graph and select a second victim.
-                    state.waiters.remove(transaction_id);
-                    return Err(LockAcquireError::AbortTransaction(error));
-                }
+                let signal = Arc::clone(signals.entry(transaction_id).or_default());
                 let remaining = timeout.saturating_sub(started.elapsed());
                 if remaining.is_zero() {
-                    state.waiters.remove(transaction_id);
+                    state.cancel(transaction_id);
                     return Err(LockAcquireError::Retryable(lock_timeout_error(timeout)));
                 }
                 // A caller's deadline or cancellation also ends the wait.
@@ -1306,7 +1431,7 @@ impl LockManager {
                 let wait_for = match task {
                     Some(task) => {
                         if let Err(reason) = task.checkpoint() {
-                            state.waiters.remove(transaction_id);
+                            state.cancel(transaction_id);
                             return Err(LockAcquireError::AbortTransaction(reason.into()));
                         }
                         remaining
@@ -1315,12 +1440,12 @@ impl LockManager {
                     }
                     None => remaining,
                 };
-                let waited = self.available.wait_timeout(state, wait_for);
+                let waited = signal.wait_timeout(state, wait_for);
                 let (next, wait) = match waited {
                     Ok(waited) => waited,
                     Err(poisoned) => {
                         let (mut recovered, _) = poisoned.into_inner();
-                        recovered.waiters.remove(transaction_id);
+                        recovered.cancel(transaction_id);
                         return Err(LockAcquireError::AbortTransaction(
                             lock_manager_poisoned_error(),
                         ));
@@ -1328,7 +1453,7 @@ impl LockManager {
                 };
                 state = next;
                 if wait.timed_out() && started.elapsed() >= timeout {
-                    state.waiters.remove(transaction_id);
+                    state.cancel(transaction_id);
                     return Err(LockAcquireError::Retryable(lock_timeout_error(timeout)));
                 }
             }
@@ -1341,10 +1466,8 @@ impl LockManager {
             .state
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        state.locks.release_transaction(transaction_id);
-        state.waiters.remove(transaction_id);
-        drop(state);
-        self.available.notify_all();
+        let LockManagerState { scheduler, signals } = &mut *state;
+        scheduler.release(transaction_id, notifier(signals));
     }
 
     fn lock_state(&self) -> Result<MutexGuard<'_, LockManagerState>> {
@@ -1413,6 +1536,29 @@ mod group_commit_tests {
             max_delay,
         )
         .unwrap()
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn adaptive_short_wait_preserves_fifo_and_defers_completion_until_execution() {
+        let config = adaptive_test_config(Duration::from_micros(500));
+        let sequencer = CommitSequencer::new(Database::new(), config);
+        let first = Arc::new(QueuedCommit::new(successful_task()));
+        let second = Arc::new(QueuedCommit::new(successful_task()));
+        {
+            let mut state = sequencer.group_commit.lock_state().unwrap();
+            state.queue.push_back(Arc::clone(&first));
+            state.queue.push_back(Arc::clone(&second));
+        }
+        sequencer.wait_for_group_commit_peers().unwrap();
+        let state = sequencer.group_commit.lock_state().unwrap();
+        assert_eq!(state.metrics.coalescing_wait_count, 1);
+        assert_eq!(state.queue.len(), 2);
+        assert!(Arc::ptr_eq(&state.queue[0], &first));
+        assert!(Arc::ptr_eq(&state.queue[1], &second));
+        drop(state);
+        assert!(first.take_result().unwrap().is_none());
+        assert!(second.take_result().unwrap().is_none());
     }
 
     #[test]
@@ -1554,6 +1700,88 @@ mod group_commit_tests {
         let state = sequencer.group_commit.lock_state().unwrap();
         assert!(!state.leader_active);
         assert_eq!(state.metrics.completed_commits, 1);
+    }
+
+    #[test]
+    fn drain_yield_is_excluded_from_failed_group_metrics_and_real_error_is_retained() {
+        let sequencer = CommitSequencer::new(Database::new(), test_config(2));
+
+        // 1. A yield-only group leaves submitted == completed == 0 and group_count == 0.
+        let yield_flag = Arc::new(AtomicBool::new(false));
+        let task_flag = Arc::clone(&yield_flag);
+        let yielding = Arc::new(QueuedCommit::new_with_admission_and_yield(
+            Box::new(move |_| {
+                task_flag.store(true, Ordering::Release);
+                Err(HawDBError::branch_busy("automatic checkpoint capacity"))
+            }),
+            None,
+            yield_flag,
+        ));
+        {
+            let mut state = sequencer.group_commit.lock_state().unwrap();
+            state.metrics.submitted_commits += 1;
+            state.queue.push_back(Arc::clone(&yielding));
+            state.leader_active = true;
+        }
+        sequencer.run_group_commit().unwrap();
+        assert!(yielding.take_result().unwrap().unwrap().is_err());
+        {
+            let state = sequencer.group_commit.lock_state().unwrap();
+            assert_eq!(state.metrics.submitted_commits, 0);
+            assert_eq!(state.metrics.completed_commits, 0);
+            assert_eq!(state.metrics.drain_yield_count, 1);
+            assert_eq!(state.metrics.group_count, 0);
+        }
+
+        // 2. A group containing both a drain-yield and a real error still counts
+        //    the real error as failed (submitted - completed == 1) and increments group_count.
+        let yield_flag = Arc::new(AtomicBool::new(false));
+        let task_flag = Arc::clone(&yield_flag);
+        let yielding = Arc::new(QueuedCommit::new_with_admission_and_yield(
+            Box::new(move |_| {
+                task_flag.store(true, Ordering::Release);
+                Err(HawDBError::branch_busy("automatic checkpoint capacity"))
+            }),
+            None,
+            yield_flag,
+        ));
+        let failing = Arc::new(QueuedCommit::new(Box::new(|_| {
+            Err(HawDBError::Execution("real failure".to_string()))
+        })));
+        {
+            let mut state = sequencer.group_commit.lock_state().unwrap();
+            state.metrics.submitted_commits += 2;
+            state.queue.push_back(Arc::clone(&yielding));
+            state.queue.push_back(Arc::clone(&failing));
+            state.leader_active = true;
+        }
+        sequencer.run_group_commit().unwrap();
+        assert!(failing.take_result().unwrap().unwrap().is_err());
+        {
+            let state = sequencer.group_commit.lock_state().unwrap();
+            assert_eq!(state.metrics.submitted_commits, 1);
+            assert_eq!(state.metrics.completed_commits, 0);
+            assert_eq!(state.metrics.drain_yield_count, 2);
+            assert_eq!(state.metrics.group_count, 1);
+        }
+
+        // 3. Re-entry succeeds cleanly: submitted == 2, completed == 1 (only the real error remains).
+        let retry = Arc::new(QueuedCommit::new(successful_task()));
+        {
+            let mut state = sequencer.group_commit.lock_state().unwrap();
+            state.metrics.submitted_commits += 1;
+            state.queue.push_back(Arc::clone(&retry));
+            state.leader_active = true;
+        }
+        sequencer.run_group_commit().unwrap();
+        assert!(retry.take_result().unwrap().unwrap().is_ok());
+        {
+            let state = sequencer.group_commit.lock_state().unwrap();
+            assert_eq!(state.metrics.submitted_commits, 2);
+            assert_eq!(state.metrics.completed_commits, 1);
+            assert_eq!(state.metrics.drain_yield_count, 2);
+            assert_eq!(state.metrics.group_count, 2);
+        }
     }
 
     #[test]
@@ -1767,18 +1995,95 @@ mod lock_wait_tests {
 
     fn wait_until_queued(manager: &LockManager, id: u64) {
         let deadline = Instant::now() + Duration::from_secs(2);
-        while !manager
-            .lock_state()
-            .unwrap()
-            .waiters
-            .blockers(u64::MAX, &LockRequest::database(LockMode::Exclusive))
-            .contains(&id)
-        {
+        while !manager.is_waiting(id) {
             assert!(Instant::now() < deadline, "waiter did not enter queue");
             std::thread::sleep(Duration::from_millis(1));
         }
     }
 
+    #[test]
+    fn lock_wait_queue_new_edge_wakes_indirectly_blocked_holder() {
+        // W waits on A's node. B waits behind W with no conflicting owner.
+        // When A queues behind B's relationship, B must be woken to pass W
+        // even though nobody has yet released a lock.
+        let manager = Arc::new(LockManager::default());
+        let timeout = Duration::from_secs(10);
+        let relationship = LockRequest::graph_relationship(LockMode::Exclusive, 1);
+        acquire(
+            &manager,
+            1,
+            LockRequest::graph_node(LockMode::Exclusive, 1),
+            Duration::ZERO,
+        )
+        .unwrap();
+        acquire(&manager, 2, relationship.clone(), Duration::ZERO).unwrap();
+        let spawn = |id, request| {
+            let other = Arc::clone(&manager);
+            std::thread::spawn(move || {
+                let result = acquire(&other, id, request, timeout);
+                other.release(id);
+                result
+            })
+        };
+        let w = spawn(3, LockRequest::graph_all_nodes(LockMode::Exclusive));
+        wait_until_queued(&manager, 3);
+        let b = spawn(2, LockRequest::graph_node(LockMode::Exclusive, 2));
+        wait_until_queued(&manager, 2);
+        let a = spawn(1, relationship);
+        for worker in [b, a, w] {
+            worker.join().unwrap().unwrap();
+        }
+        assert!(manager.lock_state().unwrap().signals.is_empty());
+    }
+
+    #[test]
+    #[ignore = "manual independent lock handoff measurement"]
+    fn measure_wait_queue_handoff() {
+        for n in [8_u64, 32, 64, 128, 512] {
+            let manager = Arc::new(LockManager::default());
+            let (sent, received) = mpsc::channel();
+            let mut threads = Vec::new();
+            for key in 1..=n {
+                let request = LockRequest::graph_node(LockMode::Exclusive, key);
+                acquire(&manager, key, request.clone(), Duration::ZERO).unwrap();
+                let other = Arc::clone(&manager);
+                let sent = sent.clone();
+                threads.push(
+                    std::thread::Builder::new()
+                        .stack_size(512 * 1024)
+                        .spawn(move || {
+                            acquire(&other, n + key, request, Duration::from_secs(120)).unwrap();
+                            sent.send(key).unwrap();
+                        })
+                        .unwrap(),
+                );
+            }
+            for key in 1..=n {
+                wait_until_queued(&manager, n + key);
+            }
+            let mut samples = Vec::with_capacity(n as usize);
+            let start = Instant::now();
+            for key in 1..=n {
+                let before = Instant::now();
+                manager.release(key);
+                assert_eq!(received.recv_timeout(Duration::from_secs(30)).unwrap(), key);
+                samples.push(before.elapsed().as_nanos());
+            }
+            let rate = n as f64 / start.elapsed().as_secs_f64();
+            samples.sort_unstable();
+            println!(
+                "waiters={n} handoffs_per_sec={rate:.0} p50_ns={} p99_ns={}",
+                samples[samples.len() / 2],
+                samples[(samples.len() * 99).div_ceil(100) - 1]
+            );
+            for t in threads {
+                t.join().unwrap();
+            }
+            for key in 1..=n {
+                manager.release(n + key);
+            }
+        }
+    }
     #[test]
     fn lock_wait_queue_stops_optimistic_arrivals_from_bypassing_older_owner() {
         let manager = Arc::new(LockManager::default());
@@ -1872,7 +2177,11 @@ mod lock_wait_tests {
     }
 
     #[test]
-    fn lock_wait_queue_detects_a_cycle_through_older_queue_priority() {
+    fn lock_wait_queue_lets_a_lock_holder_pass_a_queued_database_exclusive() {
+        // Maintenance `Database` X queues behind user transaction 1's row lock;
+        // transaction 1 then asks for another lock. It must not queue behind
+        // the X that waits for it (a certain deadlock, hawdb#24 / mem#85): it
+        // is granted, and the X is granted once transaction 1 releases.
         let manager = Arc::new(LockManager::default());
         acquire(
             &manager,
@@ -1887,6 +2196,164 @@ mod lock_wait_tests {
                 &other,
                 2,
                 LockRequest::database(LockMode::Exclusive),
+                Duration::from_secs(10),
+            );
+            other.release(2);
+            result
+        });
+        wait_until_queued(&manager, 2);
+        acquire(
+            &manager,
+            1,
+            LockRequest::graph_node(LockMode::Exclusive, 2),
+            Duration::from_secs(1),
+        )
+        .expect("a holder must pass the queued exclusive instead of deadlocking");
+        // A transaction that holds nothing the X waits for still queues behind it.
+        let blocked = manager
+            .acquire(
+                3,
+                &[LockRequest::graph_node(LockMode::Exclusive, 9)],
+                Instant::now(),
+                Duration::ZERO,
+            )
+            .unwrap_err();
+        assert!(matches!(blocked, LockAcquireError::Retryable(_)));
+        manager.release(3);
+        // The exclusive is not starved: it is granted once the holder is done.
+        manager.release(1);
+        waiter.join().unwrap().unwrap();
+    }
+
+    #[test]
+    fn lock_wait_queue_holder_passes_repeatedly_and_new_arrivals_stay_behind() {
+        let manager = Arc::new(LockManager::default());
+        acquire(
+            &manager,
+            1,
+            LockRequest::graph_node(LockMode::Exclusive, 1),
+            Duration::ZERO,
+        )
+        .unwrap();
+        let other = Arc::clone(&manager);
+        let waiter = std::thread::spawn(move || {
+            let result = acquire(
+                &other,
+                2,
+                LockRequest::database(LockMode::Exclusive),
+                Duration::from_secs(10),
+            );
+            other.release(2);
+            result
+        });
+        wait_until_queued(&manager, 2);
+        for node in 10..15 {
+            acquire(
+                &manager,
+                1,
+                LockRequest::graph_node(LockMode::Exclusive, node),
+                Duration::from_secs(1),
+            )
+            .expect("the holder passes the queued exclusive every time");
+            // A transaction that holds nothing the X waits for stays behind it.
+            let blocked = manager
+                .acquire(
+                    3,
+                    &[LockRequest::graph_node(LockMode::Exclusive, 100 + node)],
+                    Instant::now(),
+                    Duration::ZERO,
+                )
+                .unwrap_err();
+            assert!(matches!(blocked, LockAcquireError::Retryable(_)));
+            manager.release(3);
+        }
+        manager.release(1);
+        waiter.join().unwrap().unwrap();
+    }
+
+    #[test]
+    fn lock_wait_queue_holder_passes_a_waiter_that_only_indirectly_waits_for_it() {
+        // A holds R1; maintenance X (W) waits for A; V holds nothing A needs and
+        // queues behind W for R2. A then asks for R2: V waits for A only through
+        // W. Queueing A behind V would close A -> V -> W -> A.
+        let manager = Arc::new(LockManager::default());
+        acquire(
+            &manager,
+            1,
+            LockRequest::graph_node(LockMode::Exclusive, 1),
+            Duration::ZERO,
+        )
+        .unwrap();
+        let (granted, received) = mpsc::channel();
+        let m = Arc::clone(&manager);
+        let w = std::thread::spawn(move || {
+            acquire(
+                &m,
+                2,
+                LockRequest::database(LockMode::Exclusive),
+                Duration::from_secs(10),
+            )
+            .unwrap();
+            granted.send("W").unwrap();
+            std::thread::sleep(Duration::from_millis(50));
+            m.release(2);
+        });
+        wait_until_queued(&manager, 2);
+        let (v_granted, v_received) = mpsc::channel();
+        let m = Arc::clone(&manager);
+        let v = std::thread::spawn(move || {
+            acquire(
+                &m,
+                3,
+                LockRequest::graph_node(LockMode::Exclusive, 2),
+                Duration::from_secs(10),
+            )
+            .unwrap();
+            v_granted.send("V").unwrap();
+            m.release(3);
+        });
+        wait_until_queued(&manager, 3);
+        acquire(
+            &manager,
+            1,
+            LockRequest::graph_node(LockMode::Exclusive, 2),
+            Duration::from_secs(1),
+        )
+        .expect("A passes both W and V instead of closing A -> V -> W -> A");
+        manager.release(1);
+        // W (the maintenance exclusive) is granted once A is done, then V; V is not starved.
+        assert_eq!(received.recv_timeout(Duration::from_secs(5)).unwrap(), "W");
+        assert_eq!(
+            v_received.recv_timeout(Duration::from_secs(5)).unwrap(),
+            "V"
+        );
+        w.join().unwrap();
+        v.join().unwrap();
+    }
+
+    #[test]
+    fn lock_wait_queue_still_detects_a_real_two_transaction_cycle() {
+        let manager = Arc::new(LockManager::default());
+        acquire(
+            &manager,
+            1,
+            LockRequest::graph_node(LockMode::Exclusive, 1),
+            Duration::ZERO,
+        )
+        .unwrap();
+        acquire(
+            &manager,
+            2,
+            LockRequest::graph_node(LockMode::Exclusive, 2),
+            Duration::ZERO,
+        )
+        .unwrap();
+        let other = Arc::clone(&manager);
+        let waiter = std::thread::spawn(move || {
+            let result = acquire(
+                &other,
+                2,
+                LockRequest::graph_node(LockMode::Exclusive, 1),
                 Duration::from_secs(5),
             );
             other.release(2);

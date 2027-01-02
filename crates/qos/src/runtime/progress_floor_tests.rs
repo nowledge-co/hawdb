@@ -94,19 +94,28 @@ fn progress_floor_requires_no_active_permit() {
 }
 
 #[test]
-fn progress_floor_does_not_apply_to_background_work() {
+fn idle_governor_admits_one_background_request_above_the_dynamic_budget() {
+    // 1 GiB available: dynamic budget 256 MiB, below a 320 MiB request (#2388).
     let governor = governor(GIB);
-    assert_retryable_memory_saturated(
-        governor
-            .try_admit(RuntimeWorkRequest::background_maintenance(320 * MIB))
-            .unwrap_err(),
-    );
+    let background = RuntimeWorkRequest::background_maintenance(320 * MIB);
+    let permit = governor.try_admit(background).unwrap();
+    let snapshot = governor.snapshot();
+    assert_eq!(snapshot.admitted_memory_bytes, 320 * MIB);
+    assert_eq!(snapshot.active_background_tasks, 1);
+    // Anything else is held to the (now exhausted) dynamic budget and refused
+    // retryably, whatever its priority.
+    assert!(governor.try_admit(background).unwrap_err().is_retryable());
+    assert_retryable_memory_saturated(governor.try_admit(TYPED_READ).unwrap_err());
+    drop(permit);
+    assert_eq!(governor.snapshot().admitted_memory_bytes, 0);
+    // Once idle again the floor admits the next request.
+    drop(governor.try_admit(background).unwrap());
     // A Foreground request lowered into the Background pool is Background.
     let lowered = RuntimeWorkRequest {
         priority: RuntimeWorkPriority::Background,
         ..TYPED_READ
     };
-    assert_retryable_memory_saturated(governor.try_admit(lowered).unwrap_err());
+    drop(governor.try_admit(lowered).unwrap());
     // Background work within the dynamic budget is admitted as before.
     drop(
         governor
@@ -114,6 +123,41 @@ fn progress_floor_does_not_apply_to_background_work() {
             .unwrap(),
     );
     assert_eq!(governor.snapshot().admitted_memory_bytes, 0);
+}
+
+#[test]
+fn background_floor_does_not_take_memory_from_a_foreground_request() {
+    let governor = governor(GIB);
+    let foreground = governor.try_admit(TYPED_READ).unwrap();
+    assert_retryable_memory_saturated(
+        governor
+            .try_admit(RuntimeWorkRequest::background_maintenance(320 * MIB))
+            .unwrap_err(),
+    );
+    drop(foreground);
+    drop(
+        governor
+            .try_admit(RuntimeWorkRequest::background_maintenance(320 * MIB))
+            .unwrap(),
+    );
+}
+
+#[test]
+fn background_floor_never_exceeds_capacity_or_sensed_availability() {
+    let governor = governor(GIB);
+    // Capacity is 2 GiB: a request above it stays refused non-retryably.
+    let over = governor
+        .try_admit(RuntimeWorkRequest::background_maintenance(3 * GIB))
+        .unwrap_err();
+    assert_eq!(over.code, RuntimeAdmissionCode::MemorySaturated);
+    assert!(!over.is_retryable(), "{over}");
+    // Sensed availability of 64 MiB does not cover 320 MiB: the floor stays closed.
+    let tight = self::governor(64 * MIB);
+    let refused = tight
+        .try_admit(RuntimeWorkRequest::background_maintenance(320 * MIB))
+        .unwrap_err();
+    assert!(refused.is_retryable(), "{refused}");
+    assert_eq!(tight.snapshot().admitted_memory_bytes, 0);
 }
 
 #[test]

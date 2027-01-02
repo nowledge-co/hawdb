@@ -20,7 +20,129 @@ use crate::store::admit_graph_read;
 use hawdb_core::{ResourceBudgetError, ResourceBudgetKind, ResourceBudgetScope};
 use std::cell::Cell;
 
+pub(super) fn try_stream_projected_index_plan(
+    plan: &PhysicalPlan,
+    context: BatchReadContext<'_>,
+    execution_limit: ExecutionLimit,
+    post_filter: Option<crate::scan::BindingPredicate<'_>>,
+    emit: &mut dyn FnMut(BindingBatch) -> Result<BatchControl>,
+) -> Option<Result<BatchControl>> {
+    if !context.store.supports_projected_node_scans()
+        || context.observer.seed_graph_scoring_input().is_some()
+    {
+        return None;
+    }
+    let required_props = crate::plan_analysis::active_node_property_projection(plan)?;
+    let (variable, label, access) = match plan {
+        PhysicalPlan::IndexNodeSeek {
+            variable,
+            label,
+            property,
+            value,
+        } => (
+            variable.as_str(),
+            label.as_str(),
+            hawdb_plan_cypher::NodeProjectionAccess::PropertyValues {
+                property: property.clone(),
+                values: vec![value.clone()],
+            },
+        ),
+        PhysicalPlan::IndexNodeMultiSeek {
+            variable,
+            label,
+            property,
+            values,
+        } => (
+            variable.as_str(),
+            label.as_str(),
+            hawdb_plan_cypher::NodeProjectionAccess::PropertyValues {
+                property: property.clone(),
+                values: values.clone(),
+            },
+        ),
+        PhysicalPlan::IndexNodeUnionSeek {
+            variable,
+            label,
+            branches,
+        } => (
+            variable.as_str(),
+            label.as_str(),
+            hawdb_plan_cypher::NodeProjectionAccess::PropertyUnion {
+                branches: branches.clone(),
+            },
+        ),
+        PhysicalPlan::IndexNodeCompositeSeek {
+            variable,
+            label,
+            predicates,
+        } => (
+            variable.as_str(),
+            label.as_str(),
+            hawdb_plan_cypher::NodeProjectionAccess::CompositeEquality {
+                predicates: predicates.clone(),
+            },
+        ),
+        PhysicalPlan::IndexNodeCompositeRangeSeek {
+            variable,
+            label,
+            seek,
+        } => (
+            variable.as_str(),
+            label.as_str(),
+            hawdb_plan_cypher::NodeProjectionAccess::CompositeRange { seek: seek.clone() },
+        ),
+        PhysicalPlan::IndexNodeRangeSeek {
+            variable,
+            label,
+            property,
+            lower,
+            upper,
+        } => (
+            variable.as_str(),
+            label.as_str(),
+            hawdb_plan_cypher::NodeProjectionAccess::PropertyRange {
+                property: property.clone(),
+                lower: lower.clone(),
+                upper: upper.clone(),
+            },
+        ),
+        PhysicalPlan::IndexNodeTextSeek {
+            variable,
+            label,
+            property,
+            query,
+        } => (
+            variable.as_str(),
+            label.as_str(),
+            hawdb_plan_cypher::NodeProjectionAccess::FullText {
+                property: property.clone(),
+                query: query.clone(),
+            },
+        ),
+        _ => return None,
+    };
+    if label.contains(':') || context.catalog.label_id(label).is_none() {
+        return None;
+    }
+    let required_vec: Vec<String> = required_props.into_iter().collect();
+    Some(stream_node_projection_scan_batches_filtered(
+        NodeProjectionScanSpec {
+            variable,
+            label,
+            access: &access,
+            required_properties: &required_vec,
+            predicate: None,
+            items: &[],
+        },
+        context,
+        execution_limit,
+        post_filter,
+        emit,
+    ))
+}
+
 pub(super) fn stream_node_scan_batches(
+    plan: Option<&PhysicalPlan>,
     variable: &str,
     label: &str,
     filter: Option<(&Predicate, Option<&PropertyFilter>)>,
@@ -28,15 +150,45 @@ pub(super) fn stream_node_scan_batches(
     execution_limit: ExecutionLimit,
     emit: &mut dyn FnMut(BindingBatch) -> Result<BatchControl>,
 ) -> Result<BatchControl> {
+    if context.store.supports_projected_node_scans()
+        && !label.contains(':')
+        && context.catalog.label_id(label).is_some()
+        && filter.is_none_or(|(_, property_filter)| property_filter.is_none())
+        && let Some(required_props) =
+            plan.and_then(crate::plan_analysis::active_node_property_projection)
+        && context.observer.seed_graph_scoring_input().is_none()
+    {
+        let required_vec: Vec<String> = required_props.into_iter().collect();
+        return stream_node_projection_scan_batches_filtered(
+            NodeProjectionScanSpec {
+                variable,
+                label,
+                access: &hawdb_plan_cypher::NodeProjectionAccess::LabelScan,
+                required_properties: &required_vec,
+                predicate: filter.map(|(pred, _)| pred),
+                items: &[],
+            },
+            context,
+            execution_limit,
+            None,
+            emit,
+        );
+    }
     let memory_account = context.kernel_context().source_account("NodeScanExec");
     let batch_memory_account = context.memory_ledger.account(
         QueryMemoryClass::PipelineBatch,
         "NodeScanExec output",
         context.memory.batch_payload_bytes,
     );
-    let mut predicate = |binding: &Binding| match filter {
-        Some((predicate, _)) => evaluate_predicate_observed(
+    let prepared_predicate = filter.map(|(predicate, _)| {
+        crate::expression::PreparedPredicate::with_memory_account(
             predicate,
+            context.catalog,
+            Some(&memory_account),
+        )
+    });
+    let mut predicate = |binding: &Binding| match prepared_predicate.as_ref() {
+        Some(predicate) => predicate.evaluate_with_context(
             context.catalog,
             context.store,
             binding,
@@ -78,6 +230,16 @@ pub(super) fn stream_node_projection_scan_batches(
     execution_limit: ExecutionLimit,
     emit: &mut dyn FnMut(BindingBatch) -> Result<BatchControl>,
 ) -> Result<BatchControl> {
+    stream_node_projection_scan_batches_filtered(spec, context, execution_limit, None, emit)
+}
+
+pub(super) fn stream_node_projection_scan_batches_filtered(
+    spec: NodeProjectionScanSpec<'_>,
+    context: BatchReadContext<'_>,
+    execution_limit: ExecutionLimit,
+    post_filter: Option<crate::scan::BindingPredicate<'_>>,
+    emit: &mut dyn FnMut(BindingBatch) -> Result<BatchControl>,
+) -> Result<BatchControl> {
     let memory_account = context
         .kernel_context()
         .source_account("NodeProjectionScanExec");
@@ -86,7 +248,7 @@ pub(super) fn stream_node_projection_scan_batches(
         "NodeProjectionScanExec output",
         context.memory.batch_payload_bytes,
     );
-    crate::scan::stream_node_projection_scan_batches(
+    crate::scan::stream_node_projection_scan_batches_filtered(
         spec,
         NodeScanContext {
             catalog: context.catalog,
@@ -100,6 +262,7 @@ pub(super) fn stream_node_projection_scan_batches(
             task_context: context.task_context,
         },
         context.observer,
+        post_filter,
         emit,
     )
 }
@@ -113,17 +276,35 @@ pub(super) fn stream_index_node_seek_batches(
     execution_limit: ExecutionLimit,
     emit: &mut dyn FnMut(BindingBatch) -> Result<BatchControl>,
 ) -> Result<BatchControl> {
+    stream_index_node_seek_batches_filtered(
+        crate::scan::IndexNodeSeekSpec {
+            variable,
+            label,
+            property,
+            values,
+        },
+        context,
+        execution_limit,
+        &mut |_| Ok(true),
+        emit,
+    )
+}
+
+pub(super) fn stream_index_node_seek_batches_filtered(
+    spec: crate::scan::IndexNodeSeekSpec<'_>,
+    context: BatchReadContext<'_>,
+    execution_limit: ExecutionLimit,
+    predicate: &mut dyn FnMut(&Binding) -> Result<bool>,
+    emit: &mut dyn FnMut(BindingBatch) -> Result<BatchControl>,
+) -> Result<BatchControl> {
     let memory_account = context.kernel_context().source_account("IndexNodeSeekExec");
     let batch_memory_account = context.memory_ledger.account(
         QueryMemoryClass::PipelineBatch,
         "IndexNodeSeekExec output",
         context.memory.batch_payload_bytes,
     );
-    crate::scan::stream_index_node_seek_batches(
-        variable,
-        label,
-        property,
-        values,
+    crate::scan::stream_index_node_seek_batches_filtered(
+        spec,
         NodeScanContext {
             catalog: context.catalog,
             store: context.store,
@@ -136,6 +317,7 @@ pub(super) fn stream_index_node_seek_batches(
             task_context: context.task_context,
         },
         context.observer,
+        predicate,
         emit,
     )
 }
@@ -148,6 +330,26 @@ pub(super) fn stream_index_node_union_seek_batches(
     execution_limit: ExecutionLimit,
     emit: &mut dyn FnMut(BindingBatch) -> Result<BatchControl>,
 ) -> Result<BatchControl> {
+    stream_index_node_union_seek_batches_filtered(
+        variable,
+        label,
+        branches,
+        context,
+        execution_limit,
+        &mut |_| Ok(true),
+        emit,
+    )
+}
+
+pub(super) fn stream_index_node_union_seek_batches_filtered(
+    variable: &str,
+    label: &str,
+    branches: &[hawdb_plan_cypher::ExactPropertySeekBranch],
+    context: BatchReadContext<'_>,
+    execution_limit: ExecutionLimit,
+    predicate: &mut dyn FnMut(&Binding) -> Result<bool>,
+    emit: &mut dyn FnMut(BindingBatch) -> Result<BatchControl>,
+) -> Result<BatchControl> {
     let memory_account = context
         .kernel_context()
         .source_account("IndexNodeUnionSeekExec");
@@ -156,7 +358,7 @@ pub(super) fn stream_index_node_union_seek_batches(
         "IndexNodeUnionSeekExec output",
         context.memory.batch_payload_bytes,
     );
-    crate::scan::stream_index_node_union_seek_batches(
+    crate::scan::stream_index_node_union_seek_batches_filtered(
         variable,
         label,
         branches,
@@ -172,16 +374,18 @@ pub(super) fn stream_index_node_union_seek_batches(
             task_context: context.task_context,
         },
         context.observer,
+        predicate,
         emit,
     )
 }
 
-pub(super) fn stream_node_access_batches(
+pub(super) fn stream_node_access_batches_filtered(
     variable: &str,
     label: &str,
     access: &hawdb_plan_cypher::NodeProjectionAccess,
     context: BatchReadContext<'_>,
     execution_limit: ExecutionLimit,
+    predicate: &mut dyn FnMut(&Binding) -> Result<bool>,
     emit: &mut dyn FnMut(BindingBatch) -> Result<BatchControl>,
 ) -> Result<BatchControl> {
     let memory_account = context.kernel_context().source_account("IndexNodeScanExec");
@@ -190,7 +394,7 @@ pub(super) fn stream_node_access_batches(
         "IndexNodeScanExec output",
         context.memory.batch_payload_bytes,
     );
-    crate::scan::stream_node_access_batches(
+    crate::scan::stream_node_access_batches_filtered(
         variable,
         label,
         access,
@@ -205,6 +409,7 @@ pub(super) fn stream_node_access_batches(
             batch_rows: context.memory.batch_rows.get(),
             task_context: context.task_context,
         },
+        predicate,
         emit,
     )
 }
@@ -223,9 +428,14 @@ pub fn stream_visited_node_batches(
         context.memory_ledger,
     );
     let mut emitted = 0usize;
+    let variable_key: std::sync::Arc<str> = std::sync::Arc::from(variable);
     let mut consumer = |node| {
         runtime_checkpoint(context.task_context)?;
-        if batch.push(single_node_binding(variable, node), emit)? == BatchControl::Stop {
+        if batch.push(
+            crate::scan::single_node_binding_shared(&variable_key, node),
+            emit,
+        )? == BatchControl::Stop
+        {
             return Ok(ScanControl::Stop);
         }
         emitted = emitted.saturating_add(1);
@@ -266,10 +476,26 @@ pub(super) fn stream_source_segment_scan_batches(
     } = context;
     runtime_checkpoint(task_context)?;
     if task_context.is_some_and(RuntimeTaskContext::has_work_limit) {
-        return stream_node_scan_batches(variable, "Source", None, context, execution_limit, emit);
+        return stream_node_scan_batches(
+            None,
+            variable,
+            "Source",
+            None,
+            context,
+            execution_limit,
+            emit,
+        );
     }
     let Some(storage_predicate) = source_storage_scan_predicate(predicate, variable) else {
-        return stream_node_scan_batches(variable, "Source", None, context, execution_limit, emit);
+        return stream_node_scan_batches(
+            None,
+            variable,
+            "Source",
+            None,
+            context,
+            execution_limit,
+            emit,
+        );
     };
     let io_depth = NonZeroUsize::new(SOURCE_SEGMENT_SCAN_IO_DEPTH)
         .expect("source segment scan I/O depth is non-zero");
@@ -306,8 +532,8 @@ pub(super) fn stream_source_segment_scan_batches(
         .source_account("SourceSegmentScan node ownership");
     let mut allocate_slots =
         |bytes| crate::store::admit_graph_read(&node_account, task_context, bytes);
-    let mut allocations = hawdb_storage::read_view::AdmittedVec::new(
-        &hawdb_storage::read_view::GraphReadAdmission::new(&mut allocate_slots),
+    let mut allocations = hawdb_storage_contracts::read_view::AdmittedVec::new(
+        &hawdb_storage_contracts::read_view::GraphReadAdmission::new(&mut allocate_slots),
     )?;
     let emitted = Cell::new(0usize);
     let mut emit_output = |batch: BindingBatch| {
@@ -331,7 +557,7 @@ pub(super) fn stream_source_segment_scan_batches(
             let input = store.node_with_allocation(
                 NodeId(row.node_id),
                 None,
-                &mut hawdb_storage::read_view::ControlledGraphReadAllocator::new(
+                &mut hawdb_storage_contracts::read_view::ControlledGraphReadAllocator::new(
                     &mut |bytes| {
                         let bytes = bytes.saturating_add(1024 + variable.len());
                         if !output.is_empty()
@@ -349,10 +575,13 @@ pub(super) fn stream_source_segment_scan_batches(
                     task_context,
                 ),
             )?;
-            if matches!(input, hawdb_storage::read_view::AdmittedNodeRead::Stopped) {
+            if matches!(
+                input,
+                hawdb_storage_contracts::read_view::AdmittedNodeRead::Stopped
+            ) {
                 return Ok(ScanControl::Stop);
             }
-            let hawdb_storage::read_view::AdmittedNodeRead::Node(node) = input else {
+            let hawdb_storage_contracts::read_view::AdmittedNodeRead::Node(node) = input else {
                 return Err(HawDBError::StorageIntegrity(
                     "SourceSegmentScan sidecar candidate is absent from the canonical graph"
                         .to_string(),
@@ -400,10 +629,18 @@ pub(super) fn stream_source_segment_scan_batches(
         ..
     } = visit?
     else {
-        return stream_node_scan_batches(variable, "Source", None, context, execution_limit, emit);
+        return stream_node_scan_batches(
+            None,
+            variable,
+            "Source",
+            None,
+            context,
+            execution_limit,
+            emit,
+        );
     };
     observer.record_scan_pruning_report(ScanPruningReport {
-        target_kind: hawdb_storage::scan::ScanPruningTargetKind::Node,
+        target_kind: hawdb_storage_contracts::scan::ScanPruningTargetKind::Node,
         label_id: source_label_id,
         rel_type_id: None,
         strategy: source_scan_pruning_strategy(&storage_predicate),
@@ -425,32 +662,32 @@ pub(super) fn stream_source_segment_scan_batches(
     })
 }
 
+pub(super) struct NodeColumnLookupAccounts<'a> {
+    pub(super) memory_account: &'a crate::QueryMemoryAccount,
+    pub(super) batch_memory_account: &'a crate::QueryMemoryAccount,
+}
+
 pub(super) fn execute_node_column_lookup(
     spec: NodeColumnLookupSpec<'_>,
+    required_properties: Option<&std::collections::BTreeSet<String>>,
     input: Vec<Binding>,
     context: BatchReadContext<'_>,
+    accounts: NodeColumnLookupAccounts<'_>,
     execution_limit: ExecutionLimit,
 ) -> Result<crate::scan::OwnedLookupBindings> {
     let memory_budget = context.memory.blocking_operator_bytes;
-    let memory_account = context
-        .kernel_context()
-        .source_account("NodeColumnLookupExec");
-    let batch_memory_account = context.memory_ledger.account(
-        QueryMemoryClass::PipelineBatch,
-        "NodeColumnLookupExec output",
-        context.memory.batch_payload_bytes,
-    );
-    crate::scan::execute_node_column_lookup_owned(
+    crate::scan::execute_node_column_lookup_owned_projected(
         spec,
+        required_properties,
         input,
         NodeScanContext {
             catalog: context.catalog,
             store: context.store,
             execution_limit,
             memory_budget,
-            memory_account: &memory_account,
+            memory_account: accounts.memory_account,
             batch_memory_budget: context.memory.batch_payload_bytes,
-            batch_memory_account: &batch_memory_account,
+            batch_memory_account: accounts.batch_memory_account,
             batch_rows: 1,
             task_context: context.task_context,
         },
@@ -486,25 +723,39 @@ pub(super) fn stream_filtered_adjacency_expand_batches(
             if remaining == 0 {
                 return Ok(BatchControl::Stop);
             }
-            let mut filtered = Vec::with_capacity(batch.len().min(remaining));
-            for binding in batch {
-                if evaluate_predicate_observed(
+            // Keep the expansion allocation and the projected property slots.
+            // Do not evaluate a later predicate after a stop or the first error.
+            let mut filtered = batch;
+            let mut kept = 0;
+            let mut error = None;
+            filtered.retain(|binding| {
+                if kept == remaining || error.is_some() {
+                    return false;
+                }
+                match evaluate_predicate_observed(
                     predicate,
                     catalog,
                     store,
-                    &binding,
+                    binding,
                     context.observer,
                     crate::store::AdjacencyReadMemory {
                         budget_bytes: context.memory.query_memory_bytes.get(),
                         account: Some(&predicate_account),
                     },
                     context.task_context,
-                )? {
-                    filtered.push(binding);
-                    if filtered.len() == remaining {
-                        break;
+                ) {
+                    Ok(pass) => {
+                        kept += usize::from(pass);
+                        pass
+                    }
+                    Err(e) => {
+                        error = Some(e);
+                        false
                     }
                 }
+            });
+            if let Some(error) = error {
+                return Err(error);
             }
             emitted = emitted.saturating_add(filtered.len());
             if !filtered.is_empty() && emit(filtered)? == BatchControl::Stop {
@@ -543,6 +794,11 @@ pub(super) fn stream_adjacency_exists_batches(
     let adjacency_account = context
         .kernel_context()
         .source_account("AdjacencyExistsExec adjacency");
+    let output_account = context.memory_ledger.account(
+        QueryMemoryClass::PipelineBatch,
+        "AdjacencyExistsExec output batch",
+        context.memory.batch_payload_bytes,
+    );
     let emitted = Cell::new(0usize);
     execute_binding_batches(input, context, ExecutionLimit::unlimited(), &mut |batch| {
         let remaining = execution_limit
@@ -552,11 +808,10 @@ pub(super) fn stream_adjacency_exists_batches(
         if remaining == 0 {
             return Ok(BatchControl::Stop);
         }
-        let mut filtered = TransformBatchBuilder::new(
-            "AdjacencyExistsExec",
+        let mut filtered = TransformBatchBuilder::with_account(
             context.memory.batch_rows.get(),
             context.memory.batch_payload_bytes,
-            context.memory_ledger,
+            &output_account,
         )?;
         let mut emit_filtered = |output: BindingBatch| {
             emitted.set(emitted.get().saturating_add(output.len()));
@@ -586,8 +841,13 @@ pub(super) fn stream_adjacency_exists_batches(
                 _ => false,
             };
             if exists {
-                filtered.reserve_before_allocation()?;
-                filtered.push(binding);
+                let bytes = binding_memory_bytes(&binding);
+                if filtered.reserve_row_before_allocation(bytes, &mut emit_filtered)?
+                    == BatchControl::Stop
+                {
+                    return Ok(BatchControl::Stop);
+                }
+                filtered.push_admitted(binding, bytes);
                 if filtered.is_full() && filtered.emit(&mut emit_filtered)? == BatchControl::Stop {
                     return Ok(BatchControl::Stop);
                 }
@@ -681,9 +941,14 @@ pub(super) fn stream_adjacency_expand_batches(
         "AdjacencyExpandExec output",
         memory.batch_payload_bytes,
     );
+    let target_properties = crate::plan_analysis::active_node_property_projection(plan);
+    let rel_properties_projected = crate::plan_analysis::active_rel_property_projection(plan);
     let mut output_lease = output_account.reserve(0)?;
     let mut output = Vec::new();
     let mut output_bytes = 0usize;
+    let mut output_spare_slot_bytes = 0usize;
+    let mut node_slot_pool = crate::binding::GraphSlotPairPool::new();
+    let mut expand_scratch = crate::scan::ExpandScratch::default();
     let mut expand_batch = |batch: BindingBatch| -> Result<BatchControl> {
         runtime_checkpoint(context.task_context)?;
         for binding in batch {
@@ -705,7 +970,9 @@ pub(super) fn stream_adjacency_expand_batches(
                 graph_expansion: &mut graph_expansion,
                 output: &mut output,
                 output_bytes: &mut output_bytes,
+                output_spare_slot_bytes: &mut output_spare_slot_bytes,
                 output_lease: &mut output_lease,
+                node_slot_pool: &mut node_slot_pool,
                 emit,
             };
             let source_label_mismatch = binding
@@ -731,12 +998,14 @@ pub(super) fn stream_adjacency_expand_batches(
                     &mut visit_candidate,
                 )?
             } else {
-                stream_expand_binding_admitted(
+                crate::scan::stream_expand_binding_admitted_cached(
                     &binding,
                     spec,
                     crate::scan::ExpandReadContext {
                         rel_type_id,
                         target_label_ids: target_label_ids.as_deref(),
+                        target_properties: target_properties.as_ref(),
+                        rel_properties_projected: rel_properties_projected.as_ref(),
                         filters: &filters,
                         store,
                         memory: crate::store::AdjacencyReadMemory {
@@ -746,6 +1015,7 @@ pub(super) fn stream_adjacency_expand_batches(
                         task_context: context.task_context,
                         observer: context.observer,
                     },
+                    &mut expand_scratch,
                     &mut visit_candidate,
                 )?
             };
@@ -766,6 +1036,7 @@ pub(super) fn stream_adjacency_expand_batches(
         output_lease.reset();
     }
     if !output.is_empty() && emit(output)? == BatchControl::Stop {
+        node_slot_pool.clear();
         record_graph_expansion_state(
             context.observer,
             &graph_expansion,
@@ -776,6 +1047,7 @@ pub(super) fn stream_adjacency_expand_batches(
         );
         return Ok(BatchControl::Stop);
     }
+    node_slot_pool.clear();
     record_graph_expansion_state(
         context.observer,
         &graph_expansion,
@@ -789,6 +1061,7 @@ pub(super) fn stream_adjacency_expand_batches(
 
 #[derive(Clone, Copy)]
 pub(super) struct RelationshipSeededScanSpec<'a> {
+    pub(super) plan: Option<&'a PhysicalPlan>,
     pub(super) variable: &'a str,
     pub(super) label: &'a str,
     pub(super) rel_type: &'a str,
@@ -812,13 +1085,14 @@ pub(super) fn stream_relationship_seeded_node_scan_batches(
         .kernel_context()
         .source_account("RelationshipSeededNodeScan");
     let seeds = relationship_property_seeds(spec, context, &source_account)?;
-    let Some(hawdb_storage::store::EndpointCandidates {
+    let Some(hawdb_storage_contracts::scan::EndpointCandidates {
         ids,
         allocation: _permit,
         ..
     }) = seeds
     else {
         return stream_node_scan_batches(
+            spec.plan,
             spec.variable,
             spec.label,
             None,
@@ -827,13 +1101,24 @@ pub(super) fn stream_relationship_seeded_node_scan_batches(
             emit,
         );
     };
+    let required_properties = context
+        .observer
+        .seed_graph_scoring_input()
+        .is_none()
+        .then(|| {
+            spec.plan
+                .and_then(crate::plan_analysis::active_node_property_projection)
+        })
+        .flatten();
     let label_ids = label_ids_for_pattern(context.catalog, spec.label);
     let batch_rows = context.memory.batch_rows.get();
     let batch_payload_bytes = context.memory.batch_payload_bytes.get();
     let mut emitted = 0usize;
     let mut batch: Vec<Binding> = Vec::new();
     let mut batch_bytes = 0usize;
-    let mut permits: Vec<Box<dyn hawdb_storage::read_view::GraphReadAllocation>> = Vec::new();
+    let mut permits: Vec<Box<dyn hawdb_storage_contracts::read_view::GraphReadAllocation>> =
+        Vec::new();
+    let variable_key: std::sync::Arc<str> = std::sync::Arc::from(spec.variable);
     for id in &ids {
         runtime_checkpoint(context.task_context)?;
         if execution_limit.is_reached(emitted.saturating_add(batch.len())) {
@@ -847,6 +1132,55 @@ pub(super) fn stream_relationship_seeded_node_scan_batches(
             let mut flush_first = batch.len() >= batch_rows;
             let read = if flush_first {
                 None
+            } else if let Some(required_properties) = required_properties.as_ref() {
+                let mut permit = None;
+                let mut admit = |bytes: usize| {
+                    let bytes = bytes.saturating_add(1024 + spec.variable.len());
+                    if !batch.is_empty()
+                        && (!source_account.can_reserve(bytes)
+                            || batch_bytes.saturating_add(bytes) > batch_payload_bytes)
+                    {
+                        flush_first = true;
+                        return Err(HawDBError::Execution(
+                            "relationship-seeded scan batch flush requested".into(),
+                        ));
+                    }
+                    permit = Some(admit_graph_read(
+                        &source_account,
+                        context.task_context,
+                        bytes,
+                    )?);
+                    Ok(())
+                };
+                let result = context.store.projected_node_owned_admitted(
+                    *id,
+                    label_ids.as_deref(),
+                    required_properties,
+                    &mut admit,
+                );
+                if flush_first {
+                    None
+                } else {
+                    match result? {
+                        Some(projected) => {
+                            let Some(permit) = permit else {
+                                return Err(HawDBError::Execution(
+                                    "projected node read returned a record without admission"
+                                        .into(),
+                                ));
+                            };
+                            Some(Some((
+                                NodeRecord {
+                                    id: projected.id,
+                                    labels: projected.labels,
+                                    properties: projected.properties,
+                                },
+                                permit,
+                            )))
+                        }
+                        None => Some(None),
+                    }
+                }
             } else {
                 let mut admit = |bytes: usize| {
                     let bytes = bytes.saturating_add(1024 + spec.variable.len());
@@ -862,12 +1196,24 @@ pub(super) fn stream_relationship_seeded_node_scan_batches(
                 let read = context.store.node_with_allocation(
                     *id,
                     label_ids.as_deref(),
-                    &mut hawdb_storage::read_view::ControlledGraphReadAllocator::new(
+                    &mut hawdb_storage_contracts::read_view::ControlledGraphReadAllocator::new(
                         &mut admit,
                         context.task_context,
                     ),
                 )?;
-                (!flush_first).then_some(read)
+                if flush_first {
+                    None
+                } else {
+                    match read {
+                        hawdb_storage_contracts::read_view::AdmittedNodeRead::Node(record) => {
+                            Some(Some(record.into_parts()))
+                        }
+                        hawdb_storage_contracts::read_view::AdmittedNodeRead::Missing => Some(None),
+                        hawdb_storage_contracts::read_view::AdmittedNodeRead::Stopped => {
+                            return Ok(BatchControl::Stop);
+                        }
+                    }
+                }
             };
             if let Some(read) = read {
                 break read;
@@ -886,17 +1232,10 @@ pub(super) fn stream_relationship_seeded_node_scan_batches(
                 return Ok(BatchControl::Stop);
             }
         };
-        match read {
-            hawdb_storage::read_view::AdmittedNodeRead::Node(record) => {
-                let (node, permit) = record.into_parts();
-                batch_bytes = batch_bytes.saturating_add(permit.bytes());
-                permits.push(permit);
-                batch.push(crate::scan::single_node_binding(spec.variable, node));
-            }
-            hawdb_storage::read_view::AdmittedNodeRead::Missing => {}
-            hawdb_storage::read_view::AdmittedNodeRead::Stopped => {
-                return Ok(BatchControl::Stop);
-            }
+        if let Some((node, permit)) = read {
+            batch_bytes = batch_bytes.saturating_add(permit.bytes());
+            permits.push(permit);
+            batch.push(crate::scan::single_node_binding_shared(&variable_key, node));
         }
     }
     if !batch.is_empty() && emit(batch)? == BatchControl::Stop {
@@ -911,7 +1250,7 @@ fn relationship_property_seeds(
     spec: RelationshipSeededScanSpec<'_>,
     context: BatchReadContext<'_>,
     source_account: &crate::QueryMemoryAccount,
-) -> Result<Option<hawdb_storage::store::EndpointCandidates>> {
+) -> Result<Option<hawdb_storage_contracts::scan::EndpointCandidates>> {
     let Some(rel_type_id) = context.catalog.rel_type_id(spec.rel_type) else {
         return Ok(None);
     };
@@ -926,9 +1265,15 @@ fn relationship_property_seeds(
         return Ok(None);
     };
     let endpoints = match spec.direction {
-        RelationshipDirection::Outgoing => hawdb_storage::store::RelationshipEndpoints::Sources,
-        RelationshipDirection::Incoming => hawdb_storage::store::RelationshipEndpoints::Targets,
-        RelationshipDirection::Undirected => hawdb_storage::store::RelationshipEndpoints::Both,
+        RelationshipDirection::Outgoing => {
+            hawdb_storage_contracts::scan::RelationshipEndpoints::Sources
+        }
+        RelationshipDirection::Incoming => {
+            hawdb_storage_contracts::scan::RelationshipEndpoints::Targets
+        }
+        RelationshipDirection::Undirected => {
+            hawdb_storage_contracts::scan::RelationshipEndpoints::Both
+        }
     };
     // Seeding pays one point read per candidate; past the label's node count
     // the scan is the cheaper access.
@@ -943,7 +1288,7 @@ fn relationship_property_seeds(
     };
     let Some(candidates) = context.store.relationship_property_endpoint_candidates(
         rel_type_id,
-        hawdb_storage::store::RelationshipSeedConstraints {
+        hawdb_storage_contracts::scan::RelationshipSeedConstraints {
             properties: spec.rel_properties,
             property_in: spec.rel_property_in,
         },
@@ -961,14 +1306,14 @@ fn relationship_property_seeds(
             .rel_property_in
             .is_some_and(|(probed, _)| probed == property)
     {
-        hawdb_storage::scan::ScanPruningStrategy::PropertyIn { property }
+        hawdb_storage_contracts::scan::ScanPruningStrategy::PropertyIn { property }
     } else {
-        hawdb_storage::scan::ScanPruningStrategy::PropertyEq { property }
+        hawdb_storage_contracts::scan::ScanPruningStrategy::PropertyEq { property }
     };
     context
         .observer
-        .record_scan_pruning_report(hawdb_storage::scan::ScanPruningReport {
-            target_kind: hawdb_storage::scan::ScanPruningTargetKind::Node,
+        .record_scan_pruning_report(hawdb_storage_contracts::scan::ScanPruningReport {
+            target_kind: hawdb_storage_contracts::scan::ScanPruningTargetKind::Node,
             label_id,
             rel_type_id: Some(rel_type_id),
             strategy,
@@ -989,7 +1334,9 @@ struct ExpandBatchConsumer<'a, 'context> {
     graph_expansion: &'a mut GraphExpansionExecutionState,
     output: &'a mut Vec<Binding>,
     output_bytes: &'a mut usize,
+    output_spare_slot_bytes: &'a mut usize,
     output_lease: &'a mut crate::QueryMemoryLease,
+    node_slot_pool: &'a mut crate::binding::GraphSlotPairPool<NodeRecord>,
     emit: &'a mut dyn FnMut(BindingBatch) -> Result<BatchControl>,
 }
 
@@ -997,7 +1344,9 @@ impl crate::scan::ExpandedBindingConsumer for ExpandBatchConsumer<'_, '_> {
     fn push(
         &mut self,
         preview: crate::scan::ExpandedBindingPreview<'_>,
-        create: impl FnOnce() -> crate::scan::ExpandedBinding,
+        create: impl FnOnce(
+            Option<&mut crate::binding::GraphSlotPairPool<NodeRecord>>,
+        ) -> crate::scan::ExpandedBinding,
     ) -> Result<ScanControl> {
         runtime_checkpoint(self.context.task_context)?;
         let scoring = self.context.observer.seed_graph_scoring_input().is_some();
@@ -1018,11 +1367,11 @@ impl crate::scan::ExpandedBindingConsumer for ExpandBatchConsumer<'_, '_> {
                 resource: ResourceBudgetKind::MemoryBytes,
                 scope: ResourceBudgetScope::Operator,
                 owner: "AdjacencyExpandExec output".to_string(),
-                memory_class: Some(QueryMemoryClass::PipelineBatch.as_str()),
+                memory_class: Some(hawdb_core::MemoryClass::PipelineBatch),
                 requested: candidate_bytes as u64,
                 used: 0,
                 budget: batch_payload_bytes as u64,
-                budget_option: "ExecutionMemoryConfig.batch_payload_bytes",
+                budget_option: hawdb_core::ResourceBudgetOption::ExecutionMemoryConfigBatchPayloadBytes,
                 message: format!(
                     "intermediate row uses {candidate_bytes} bytes, exceeding the per-row batch_payload_bytes ceiling {batch_payload_bytes}; releasing buffered rows cannot make this row fit"
                 ),
@@ -1030,16 +1379,27 @@ impl crate::scan::ExpandedBindingConsumer for ExpandBatchConsumer<'_, '_> {
             }
             .into());
         }
+        let mut net_candidate_bytes =
+            crate::pipeline::net_binding_row_bytes(candidate_bytes, *self.output_spare_slot_bytes);
         if !self.output.is_empty()
             && (self.output.len() == self.context.memory.batch_rows.get()
-                || self.output_bytes.saturating_add(candidate_bytes) > batch_payload_bytes)
+                || self.output_bytes.saturating_add(net_candidate_bytes) > batch_payload_bytes)
         {
             let emitted = std::mem::take(self.output);
             self.output_lease.reset();
             *self.output_bytes = 0;
-            if (self.emit)(emitted)? == BatchControl::Stop {
+            *self.output_spare_slot_bytes = 0;
+            let node_pending = self
+                .node_slot_pool
+                .track_batch(emitted.iter().map(|binding| &binding.nodes));
+            let control = (self.emit)(emitted)?;
+            if let Some(pending) = node_pending {
+                self.node_slot_pool.reclaim_batch(pending);
+            }
+            if control == BatchControl::Stop {
                 return Ok(ScanControl::Stop);
             }
+            net_candidate_bytes = candidate_bytes;
         }
         // A downstream callback may cancel while accepting the previous batch.
         // Check again before admitting or constructing the next output row.
@@ -1052,8 +1412,8 @@ impl crate::scan::ExpandedBindingConsumer for ExpandBatchConsumer<'_, '_> {
         }
         // The lazy constructor cannot run until its complete retained output
         // allocation is charged. This same lease then owns the buffered row.
-        self.output_lease.grow(candidate_bytes)?;
-        let mut candidate = create();
+        self.output_lease.grow(net_candidate_bytes)?;
+        let mut candidate = create(Some(self.node_slot_pool));
         if scoring {
             crate::scoring::advance_seed_hop(
                 &mut candidate.binding,
@@ -1066,8 +1426,15 @@ impl crate::scan::ExpandedBindingConsumer for ExpandBatchConsumer<'_, '_> {
             crate::binding::binding_payload_bytes(&candidate.binding),
             payload_bytes
         );
-        *self.output_bytes = self.output_bytes.saturating_add(candidate_bytes);
-        crate::pipeline::reserve_binding_slot(self.output);
+        *self.output_bytes = self.output_bytes.saturating_add(net_candidate_bytes);
+        crate::pipeline::consume_or_grow_binding_slot_for_lease(
+            self.output,
+            self.context.memory.batch_rows.get(),
+            batch_payload_bytes,
+            self.output_bytes,
+            self.output_lease,
+            self.output_spare_slot_bytes,
+        );
         self.output.push(candidate.binding);
         Ok(
             if self
@@ -1127,7 +1494,7 @@ mod expand_output_tests {
             );
             let mut lease = account.reserve(0).unwrap();
             let catalog = Catalog::default();
-            let store = hawdb_storage::store::GraphStore::default();
+            let store = crate::batch::tests::store::ReadFixture::default();
             let parameters = BTreeMap::new();
             let observer = QueryExecutionObserver::default();
             let mut external = crate::external::NoExternalReadOperator;
@@ -1162,6 +1529,7 @@ mod expand_output_tests {
             };
             let mut output = Vec::new();
             let mut output_bytes = 0;
+            let mut output_spare_slot_bytes = 0;
             if buffered {
                 let buffered_row = Binding::scalar("v", Value::Null);
                 output_bytes = binding_memory_bytes(&buffered_row);
@@ -1170,6 +1538,7 @@ mod expand_output_tests {
             }
             let buffered_bytes = output_bytes;
             let mut graph_expansion = GraphExpansionExecutionState::new(None, 0, 0);
+            let mut node_slot_pool = crate::binding::GraphSlotPairPool::new();
             {
                 let mut sink = ExpandBatchConsumer {
                     context,
@@ -1177,7 +1546,9 @@ mod expand_output_tests {
                     graph_expansion: &mut graph_expansion,
                     output: &mut output,
                     output_bytes: &mut output_bytes,
+                    output_spare_slot_bytes: &mut output_spare_slot_bytes,
                     output_lease: &mut lease,
+                    node_slot_pool: &mut node_slot_pool,
                     emit: &mut emit,
                 };
                 let mut push = || {
@@ -1189,7 +1560,7 @@ mod expand_output_tests {
                             target_id: None,
                             hop: 0,
                         },
-                        || {
+                        |_| {
                             // The complete output lease must already exist when
                             // ownership is constructed, including at the exact cap.
                             assert_eq!(ledger.snapshot().used_bytes, bytes);
@@ -1209,13 +1580,16 @@ mod expand_output_tests {
                     assert_eq!(cause.resource, ResourceBudgetKind::MemoryBytes);
                     assert_eq!(cause.scope, ResourceBudgetScope::Operator);
                     assert_eq!(cause.owner, "AdjacencyExpandExec output");
-                    assert_eq!(cause.memory_class, Some("pipeline_batch"));
+                    assert_eq!(
+                        cause.memory_class,
+                        Some(hawdb_core::MemoryClass::PipelineBatch)
+                    );
                     assert_eq!(cause.requested, bytes as u64);
                     assert_eq!(cause.used, 0);
                     assert_eq!(cause.budget, (bytes - 1) as u64);
                     assert_eq!(
                         cause.budget_option,
-                        "ExecutionMemoryConfig.batch_payload_bytes"
+                        hawdb_core::ResourceBudgetOption::ExecutionMemoryConfigBatchPayloadBytes
                     );
                     assert_eq!(copies.get(), 0);
                     assert_eq!(flushes.get(), 0);

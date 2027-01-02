@@ -19,7 +19,7 @@ use crate::store::{
     SourceScanReadLimits,
 };
 use hawdb_plan_cypher::{CompositeRangeSeek, NodeProjectionAccess};
-use hawdb_storage::{
+use hawdb_storage_contracts::{
     projection::ProjectedGraphDefinition,
     scan::{ScanPredicate, ScanPruningReport},
     ProjectedNodeRecord, RelId,
@@ -60,9 +60,9 @@ impl GraphExecutionRead for ChainStore {
         &self,
         id: NodeId,
         label_ids: Option<&[hawdb_core::LabelId]>,
-        admit: &mut hawdb_storage::read_view::ControlledGraphReadAllocator<'_>,
-    ) -> Result<hawdb_storage::read_view::AdmittedNodeRead> {
-        use hawdb_storage::read_view::{AdmittedNodeRead, AdmittedNodeRecord};
+        admit: &mut hawdb_storage_contracts::read_view::ControlledGraphReadAllocator<'_>,
+    ) -> Result<hawdb_storage_contracts::read_view::AdmittedNodeRead> {
+        use hawdb_storage_contracts::read_view::{AdmittedNodeRead, AdmittedNodeRecord};
         let empty = NodeRecord {
             id,
             labels: BTreeSet::new(),
@@ -113,9 +113,9 @@ impl GraphExecutionRead for ChainStore {
         rel_type: Option<RelTypeId>,
         direction: AdjacencyDirection,
         memory: AdjacencyReadMemory<'_>,
-        admit: &mut hawdb_storage::read_view::ControlledGraphReadAllocator<'_>,
+        admit: &mut hawdb_storage_contracts::read_view::ControlledGraphReadAllocator<'_>,
         consumer: &mut dyn FnMut(
-            hawdb_storage::read_view::AdmittedRelationshipRecord,
+            hawdb_storage_contracts::read_view::AdmittedRelationshipRecord,
         ) -> Result<ScanControl>,
     ) -> Result<ScanControl> {
         let _ = memory;
@@ -133,7 +133,7 @@ impl GraphExecutionRead for ChainStore {
                 return Ok(ScanControl::Stop);
             };
             consumer(
-                hawdb_storage::read_view::AdmittedRelationshipRecord::clone_admitted(
+                hawdb_storage_contracts::read_view::AdmittedRelationshipRecord::clone_admitted(
                     &relationship,
                     allocation,
                 )?,
@@ -407,7 +407,7 @@ fn shortest_path_length_result_accounts_shared_binding_footprint() {
     let mut tracker = OperatorMemoryTracker::with_account(budget, account.clone());
     tracker.try_charge(std::mem::size_of::<Binding>()).unwrap();
     let binding = shortest_path_binding(
-        &hawdb_storage::store::GraphStore::default(),
+        &crate::batch::tests::store::ReadFixture::default(),
         &[NodeId(1), NodeId(2)],
         &[ShortestPathProjection {
             name: "length".into(),
@@ -436,7 +436,7 @@ fn shortest_path_length_result_refuses_before_retained_budget_overflow() {
     let mut tracker = OperatorMemoryTracker::with_account(budget, account.clone());
     tracker.try_charge(std::mem::size_of::<Binding>()).unwrap();
     let result = shortest_path_binding(
-        &hawdb_storage::store::GraphStore::default(),
+        &crate::batch::tests::store::ReadFixture::default(),
         &[NodeId(1), NodeId(2)],
         &[ShortestPathProjection {
             name: "length".into(),

@@ -26,9 +26,10 @@
 //! values are read in full.
 //!
 //! The analysis is conservative:
-//! - A variable used as a whole value (`RETURN n`, `collect(n)`, `n = m`,
-//!   `n IN list`, `WITH n`, a path) or through a column of the same name is
-//!   read in full.
+//! - A variable used as a whole value (`RETURN n`, `collect(n)`, `WITH n`,
+//!   comparisons against non-variable values, or a path) or through a column
+//!   of the same name is read in full. Identity-only uses (`n = m`, `n <> m`,
+//!   `n IN [a, null, b]`, `n IS NULL`) read only identity.
 //! - The walk descends only through operators whose expressions it knows
 //!   (projection, aggregation, filter, sort, limit, distinct, `UNWIND` of a
 //!   row expression and `GraphMatchExec`) from a root that returns values.
@@ -42,12 +43,15 @@
 //! - The properties a program's own pattern and predicate test are always
 //!   included, so every occurrence of a variable sees the same record.
 
+use hawdb_core::Value;
 use hawdb_plan_cypher::{
     AggregateFunction, AggregateTarget, GraphEntityKind, GraphMatchNode, GraphMatchProgram,
-    GraphMatchStep, PhysicalPlan, Predicate, ProjectionExpression, SortItem, SortKey,
+    GraphMatchStep, PathFunction, PhysicalPlan, Predicate, ProjectionExpression, ScalarBinaryOp,
+    ShortestPathProjectionMode, SortItem, SortKey,
 };
 use std::collections::{BTreeMap, BTreeSet};
 
+mod collect_identity;
 #[cfg(test)]
 mod tests;
 
@@ -58,6 +62,11 @@ enum Need {
     Whole,
     /// Its identity and labels, plus these properties.
     Properties(BTreeSet<String>),
+    /// A path variable read only via `length(p)` or `p IS NULL`.
+    PathLengthOnly,
+    /// A path variable read only via `length(p)`, `p IS NULL`, and
+    /// `properties(nodes(p), key)` for these keys.
+    PathNodeProperties(BTreeSet<String>),
 }
 
 /// Reads of graph variables by the operators above a plan node. A variable
@@ -67,36 +76,98 @@ struct Demand(BTreeMap<String, Need>);
 
 impl Demand {
     fn whole(&mut self, variable: &str) {
-        self.0.insert(variable.to_string(), Need::Whole);
+        if let Some(need) = self.0.get_mut(variable) {
+            *need = Need::Whole;
+        } else {
+            self.0.insert(variable.to_string(), Need::Whole);
+        }
     }
 
     fn identity(&mut self, variable: &str) {
+        if let Some(need) = self.0.get_mut(variable) {
+            if matches!(need, Need::PathLengthOnly | Need::PathNodeProperties(_)) {
+                *need = Need::Whole;
+            }
+            return;
+        }
         self.0
-            .entry(variable.to_string())
-            .or_insert_with(|| Need::Properties(BTreeSet::new()));
+            .insert(variable.to_string(), Need::Properties(BTreeSet::new()));
     }
 
     fn property(&mut self, variable: &str, property: &str) {
-        let need = self
-            .0
-            .entry(variable.to_string())
-            .or_insert_with(|| Need::Properties(BTreeSet::new()));
-        if let Need::Properties(properties) = need {
-            properties.insert(property.to_string());
+        if let Some(need) = self.0.get_mut(variable) {
+            match need {
+                Need::Properties(properties) => {
+                    if !properties.contains(property) {
+                        properties.insert(property.to_string());
+                    }
+                }
+                Need::PathLengthOnly | Need::PathNodeProperties(_) => {
+                    *need = Need::Whole;
+                }
+                Need::Whole => {}
+            }
+            return;
+        }
+        self.0.insert(
+            variable.to_string(),
+            Need::Properties(BTreeSet::from([property.to_string()])),
+        );
+    }
+
+    fn path_length(&mut self, variable: &str) {
+        if let Some(need) = self.0.get_mut(variable) {
+            if matches!(need, Need::Properties(_)) {
+                *need = Need::Whole;
+            }
+            return;
+        }
+        self.0.insert(variable.to_string(), Need::PathLengthOnly);
+    }
+
+    fn path_node_property(&mut self, variable: &str, property: &str) {
+        if let Some(need) = self.0.get_mut(variable) {
+            match need {
+                Need::PathNodeProperties(properties) => {
+                    if !properties.contains(property) {
+                        properties.insert(property.to_string());
+                    }
+                }
+                Need::PathLengthOnly => {
+                    *need = Need::PathNodeProperties(BTreeSet::from([property.to_string()]));
+                }
+                Need::Properties(_) => *need = Need::Whole,
+                Need::Whole => {}
+            }
+            return;
+        }
+        self.0.insert(
+            variable.to_string(),
+            Need::PathNodeProperties(BTreeSet::from([property.to_string()])),
+        );
+    }
+
+    fn merge_need(&mut self, variable: &str, need: &Need) {
+        match need {
+            Need::Whole => self.whole(variable),
+            Need::Properties(properties) => {
+                self.identity(variable);
+                for property in properties {
+                    self.property(variable, property);
+                }
+            }
+            Need::PathLengthOnly => self.path_length(variable),
+            Need::PathNodeProperties(properties) => {
+                for property in properties {
+                    self.path_node_property(variable, property);
+                }
+            }
         }
     }
 
     fn merge(&mut self, other: &Demand) {
         for (variable, need) in &other.0 {
-            match need {
-                Need::Whole => self.whole(variable),
-                Need::Properties(properties) => {
-                    self.identity(variable);
-                    for property in properties {
-                        self.property(variable, property);
-                    }
-                }
-            }
+            self.merge_need(variable, need);
         }
     }
 
@@ -104,20 +175,40 @@ impl Demand {
         match self.0.get(variable) {
             None => Some(BTreeSet::new()),
             Some(Need::Properties(properties)) => Some(properties.clone()),
-            Some(Need::Whole) => None,
+            Some(Need::Whole | Need::PathLengthOnly | Need::PathNodeProperties(_)) => None,
         }
     }
+
+    fn take_projection(&mut self, variable: &str) -> Option<BTreeSet<String>> {
+        match self.0.remove(variable) {
+            None => Some(BTreeSet::new()),
+            Some(Need::Properties(properties)) => Some(properties),
+            Some(Need::Whole | Need::PathLengthOnly | Need::PathNodeProperties(_)) => None,
+        }
+    }
+}
+
+fn format_props(props: &BTreeSet<String>) -> String {
+    let mut out = String::new();
+    for (index, prop) in props.iter().enumerate() {
+        if index > 0 {
+            out.push(',');
+        }
+        out.push_str(prop);
+    }
+    out
 }
 
 /// Fills `projected_nodes` for every `GraphMatchExec` the analysis reaches,
 /// and records one decision naming them.
 pub(super) fn project_graph_match_reads(
-    plan: PhysicalPlan,
+    mut plan: PhysicalPlan,
     decisions: &mut Vec<String>,
 ) -> PhysicalPlan {
     if !returns_values(&plan) {
         return plan;
     }
+    collect_identity::rewrite_identity_only_collects(&mut plan, decisions);
     let mut walk = Walk::default();
     let plan = project(plan, Demand::default(), false, &mut walk);
     if !walk.projected.is_empty() {
@@ -162,6 +253,7 @@ struct Walk {
 /// `compared` is true when an operator above compares whole rows (`DISTINCT`
 /// without a projection between): every value column is then read, even one
 /// no expression names.
+#[cfg_attr(not(target_arch = "wasm32"), stacksafe::stacksafe)]
 fn project(
     plan: PhysicalPlan,
     mut demand: Demand,
@@ -188,20 +280,41 @@ fn project(
             graph_keys,
             input,
         } => {
-            // A graph key leaves as the record it grouped by, so demand from
-            // above on that name reaches the same variable's reads; a whole
-            // variable key reads every property anyway.
-            for key in &group_keys {
-                expression(&key.expression, &mut demand);
-            }
-            for item in &items {
-                aggregate(item.function, &item.target, &mut demand);
-            }
+            // When `graph_keys.retains_slots()`, a `Variable` group key groups
+            // by entity identity and emits the record in its graph slot under
+            // `key.name` (#1615). Forward only the upper demand for `key.name`
+            // onto the input variable so identity-only `WITH DISTINCT n` and
+            // `WITH n, count(*) AS c` do not force whole-entity reads (#1484).
+            let input_demand = if graph_keys.retains_slots() && !compared {
+                let mut input_demand = Demand::default();
+                for key in &group_keys {
+                    if let ProjectionExpression::Variable { variable } = &key.expression {
+                        input_demand.identity(variable);
+                        if let Some(need) = demand.0.get(&key.name) {
+                            input_demand.merge_need(variable, need);
+                        }
+                    } else {
+                        expression(&key.expression, &mut input_demand);
+                    }
+                }
+                for item in &items {
+                    aggregate(item.function, &item.target, &mut input_demand);
+                }
+                input_demand
+            } else {
+                for key in &group_keys {
+                    expression(&key.expression, &mut demand);
+                }
+                for item in &items {
+                    aggregate(item.function, &item.target, &mut demand);
+                }
+                demand
+            };
             PhysicalPlan::AggregateExec {
                 group_keys,
                 items,
                 graph_keys,
-                input: Box::new(project(*input, demand, false, walk)),
+                input: Box::new(project(*input, input_demand, false, walk)),
             }
         }
         PhysicalPlan::FilterExec { predicate, input } => {
@@ -246,9 +359,53 @@ fn project(
         PhysicalPlan::DistinctExec { input } => PhysicalPlan::DistinctExec {
             input: Box::new(project(*input, demand, true, walk)),
         },
+        PhysicalPlan::AdjacencyExpandExec {
+            source_variable,
+            source_label,
+            rel_variable,
+            rel_type,
+            rel_properties,
+            direction,
+            target_variable,
+            target_label,
+            min_hops,
+            max_hops,
+            optional,
+            graph_budget,
+            input,
+        } => {
+            // Expanding from `source_variable` reads only its identity and
+            // labels; newly bound `target_variable` and `rel_variable` stop
+            // demand from propagating to the input (unless they alias
+            // `source_variable`).
+            if let Some(rel_var) = &rel_variable
+                && rel_var != &source_variable
+            {
+                demand.0.remove(rel_var);
+            }
+            if target_variable != source_variable {
+                demand.0.remove(&target_variable);
+            }
+            demand.identity(&source_variable);
+            PhysicalPlan::AdjacencyExpandExec {
+                source_variable,
+                source_label,
+                rel_variable,
+                rel_type,
+                rel_properties,
+                direction,
+                target_variable,
+                target_label,
+                min_hops,
+                max_hops,
+                optional,
+                graph_budget,
+                input: Box::new(project(*input, demand, compared, walk)),
+            }
+        }
         PhysicalPlan::GraphMatchExec { program, input } => {
             let (program, mut input_demand) =
-                project_program(program, &demand, &mut walk.projected);
+                project_program(program, demand, compared, &mut walk.projected);
             // Imports read their columns from the input row.
             for import in &program.imports {
                 input_demand.identity(&import.column);
@@ -293,28 +450,102 @@ fn project(
 /// demand on its input rows.
 fn project_program(
     mut program: GraphMatchProgram,
-    demand: &Demand,
+    mut total: Demand,
+    compared: bool,
     projected: &mut Vec<String>,
 ) -> (GraphMatchProgram, Demand) {
-    let own = program_demand(&program);
+    record_program_demand(&program, &mut total);
+    let mut projected_relationships = BTreeMap::new();
+    for step in &mut program.steps {
+        if let GraphMatchStep::Expand {
+            source,
+            relationship,
+            properties,
+            min_hops,
+            max_hops,
+            target,
+            hop_predicate,
+            materialize_relationships,
+            path_variable,
+            ..
+        } = step
+        {
+            let path_live = if let Some(path_var) = path_variable.as_deref() {
+                if !compared && !total.0.contains_key(path_var) {
+                    projected.push(format!("demoted path {path_var}"));
+                    *path_variable = None;
+                    false
+                } else {
+                    total.whole(source);
+                    total.whole(&target.variable);
+                    true
+                }
+            } else {
+                false
+            };
+            if let Some(rel_var) = relationship.as_ref()
+                && (*min_hops != 1 || *max_hops != 1)
+                && !path_live
+                && !compared
+                && !total.0.contains_key(rel_var)
+            {
+                *materialize_relationships = false;
+                if hop_predicate.is_some() || !properties.is_empty() {
+                    let mut hop_demand = Demand::default();
+                    hop_demand.identity(rel_var);
+                    for property in properties.keys() {
+                        hop_demand.property(rel_var, property);
+                    }
+                    if let Some(hp) = hop_predicate {
+                        self::predicate(hp, &mut hop_demand);
+                    }
+                    if let Some(props) = hop_demand.take_projection(rel_var) {
+                        projected.push(format!("relationship {rel_var}[{}]", format_props(&props)));
+                        projected_relationships.insert(rel_var.clone(), props);
+                    }
+                }
+            }
+        } else if let GraphMatchStep::ShortestPath(step) = step
+            && !compared
+        {
+            match total.0.get(&step.path) {
+                None | Some(Need::PathLengthOnly) => {
+                    step.projection = ShortestPathProjectionMode::LengthOnly;
+                    projected.push(format!("path {}[length]", step.path));
+                }
+                Some(Need::PathNodeProperties(properties)) => {
+                    projected.push(format!(
+                        "path {}[nodes:{}]",
+                        step.path,
+                        format_props(properties)
+                    ));
+                    step.projection =
+                        ShortestPathProjectionMode::NodeProperties(properties.clone());
+                }
+                Some(Need::Whole | Need::Properties(_)) => {}
+            }
+        }
+    }
     // The program clears introduced names and re-reads imports, so neither
-    // reaches its input.
+    // reaches its input. Borrow variable names without cloning them into sets.
     let bound = program
         .introduced
         .iter()
         .chain(program.imports.iter().map(|import| &import.variable))
-        .cloned()
+        .map(String::as_str)
         .collect::<BTreeSet<_>>();
     let mut nodes = program
         .imports
         .iter()
         .filter(|import| import.kind == GraphEntityKind::Node)
-        .map(|import| import.variable.clone())
+        .map(|import| import.variable.as_str())
         .collect::<BTreeSet<_>>();
     let mut relationships = BTreeSet::new();
     for step in &program.steps {
         match step {
-            GraphMatchStep::Node(node) => nodes.insert(node.variable.clone()),
+            GraphMatchStep::Node(node) => {
+                nodes.insert(node.variable.as_str());
+            }
             GraphMatchStep::Expand {
                 relationship,
                 target,
@@ -326,106 +557,122 @@ fn project_program(
                     && *min_hops == 1
                     && *max_hops == 1
                 {
-                    relationships.insert(relationship.clone());
+                    relationships.insert(relationship.as_str());
                 }
-                nodes.insert(target.variable.clone())
+                nodes.insert(target.variable.as_str());
             }
-            GraphMatchStep::ShortestPath(_) => false,
-        };
+            GraphMatchStep::ShortestPath(_) => {}
+        }
     }
     // An imported relationship is re-read in full when the program starts.
     for import in &program.imports {
-        relationships.remove(&import.variable);
+        relationships.remove(import.variable.as_str());
     }
-    let mut total = demand.clone();
-    total.merge(&own);
     let mut projected_nodes = BTreeMap::new();
-    for variable in nodes.iter().filter(|variable| bound.contains(*variable)) {
-        if let Some(properties) = total.projection(variable) {
+    for variable in nodes
+        .iter()
+        .copied()
+        .filter(|variable| bound.contains(variable))
+    {
+        let props = if relationships.contains(variable) {
+            total.projection(variable)
+        } else {
+            total.take_projection(variable)
+        };
+        if let Some(properties) = props {
+            projected.push(format!("{variable}[{}]", format_props(&properties)));
+            projected_nodes.insert(variable.to_string(), properties);
+        }
+    }
+    for variable in relationships
+        .iter()
+        .copied()
+        .filter(|variable| bound.contains(variable))
+    {
+        if let Some(properties) = total.take_projection(variable) {
             projected.push(format!(
-                "{variable}[{}]",
-                properties.iter().cloned().collect::<Vec<_>>().join(",")
+                "relationship {variable}[{}]",
+                format_props(&properties)
             ));
-            projected_nodes.insert(variable.clone(), properties);
+            projected_relationships.insert(variable.to_string(), properties);
         }
     }
     program.projected_nodes = projected_nodes;
-    let mut projected_relationships = BTreeMap::new();
-    for variable in relationships
-        .iter()
-        .filter(|variable| bound.contains(*variable))
-    {
-        if let Some(properties) = total.projection(variable) {
-            projected.push(format!(
-                "relationship {variable}[{}]",
-                properties.iter().cloned().collect::<Vec<_>>().join(",")
-            ));
-            projected_relationships.insert(variable.clone(), properties);
-        }
-    }
     program.projected_relationships = projected_relationships;
     // Seeded branches bind the same variables; their seeks and guards read
-    // only properties in the program's own demand, merged below.
+    // only properties in the program's own demand, merged above.
     for branch in &mut program.seeded_union {
         branch.projected_nodes = program.projected_nodes.clone();
         branch.projected_relationships = program.projected_relationships.clone();
     }
     // A variable bound by the input keeps the demand of both the program and
     // the operators above it.
-    let input = Demand(
-        total
-            .0
-            .into_iter()
-            .filter(|(variable, _)| !bound.contains(variable))
-            .collect(),
-    );
-    (program, input)
+    total
+        .0
+        .retain(|variable, _| !bound.contains(variable.as_str()));
+    (program, total)
 }
 
-/// What the program's own steps and predicate read.
-fn program_demand(program: &GraphMatchProgram) -> Demand {
+/// Records what the program's own steps and predicate read directly into `demand`.
+fn record_program_demand(program: &GraphMatchProgram, demand: &mut Demand) {
     fn node(node: &GraphMatchNode, demand: &mut Demand) {
         demand.identity(&node.variable);
         for property in node.properties.keys() {
             demand.property(&node.variable, property);
         }
     }
-    let mut demand = Demand::default();
     for step in &program.steps {
         match step {
-            GraphMatchStep::Node(pattern) => node(pattern, &mut demand),
+            GraphMatchStep::Node(pattern) => node(pattern, demand),
             GraphMatchStep::Expand {
                 source,
                 relationship,
                 properties,
+                min_hops,
+                max_hops,
                 target,
+                hop_predicate,
                 ..
             } => {
                 demand.identity(source);
-                if let Some(relationship) = relationship {
-                    // The step tests its pattern properties on the record.
-                    demand.identity(relationship);
-                    for property in properties.keys() {
-                        demand.property(relationship, property);
+                let bounded = *min_hops != 1 || *max_hops != 1;
+                if bounded {
+                    if let Some(hp) = hop_predicate {
+                        let mut hop_demand = Demand::default();
+                        self::predicate(hp, &mut hop_demand);
+                        if let Some(relationship) = relationship {
+                            hop_demand.0.remove(relationship);
+                        }
+                        demand.merge(&hop_demand);
+                    }
+                } else {
+                    if let Some(relationship) = relationship {
+                        // The step tests its pattern properties on the record.
+                        demand.identity(relationship);
+                        for property in properties.keys() {
+                            demand.property(relationship, property);
+                        }
+                    }
+                    if let Some(hp) = hop_predicate {
+                        self::predicate(hp, demand);
                     }
                 }
-                node(target, &mut demand);
+                node(target, demand);
             }
-            // Endpoints are compared by id; path values are read in full.
+            // Endpoints are compared by id; path consumption comes from
+            // `program.predicate` and operators above.
             GraphMatchStep::ShortestPath(step) => {
                 demand.identity(&step.source);
                 demand.identity(&step.target);
-                demand.whole(&step.path);
             }
         }
     }
     if let Some(predicate) = &program.predicate {
-        self::predicate(predicate, &mut demand);
+        self::predicate(predicate, demand);
     }
     for branch in &program.seeded_union {
-        demand.merge(&program_demand(branch));
+        record_program_demand(branch, demand);
     }
-    demand
 }
 
 fn sort_items(items: &[SortItem], demand: &mut Demand) {
@@ -461,6 +708,7 @@ fn aggregate(function: AggregateFunction, target: &AggregateTarget, demand: &mut
     }
 }
 
+#[cfg_attr(not(target_arch = "wasm32"), stacksafe::stacksafe)]
 fn predicate(predicate: &Predicate, demand: &mut Demand) {
     match predicate {
         Predicate::And(predicates) | Predicate::Or(predicates) => {
@@ -517,8 +765,20 @@ fn predicate(predicate: &Predicate, demand: &mut Demand) {
             variable, property, ..
         } => demand.property(variable, property),
         Predicate::ExpressionEq { expression, value }
-        | Predicate::ExpressionNotEq { expression, value }
-        | Predicate::ExpressionCompare {
+        | Predicate::ExpressionNotEq { expression, value } => {
+            if let (
+                ProjectionExpression::Variable { variable: left },
+                ProjectionExpression::Variable { variable: right },
+            ) = (expression, value)
+            {
+                demand.identity(left);
+                demand.identity(right);
+            } else {
+                self::expression(expression, demand);
+                self::expression(value, demand);
+            }
+        }
+        Predicate::ExpressionCompare {
             expression, value, ..
         }
         | Predicate::ExpressionContains { expression, value } => {
@@ -532,6 +792,7 @@ fn predicate(predicate: &Predicate, demand: &mut Demand) {
     }
 }
 
+#[cfg_attr(not(target_arch = "wasm32"), stacksafe::stacksafe)]
 fn expression(expression: &ProjectionExpression, demand: &mut Demand) {
     match expression {
         // Whole values: a node value carries every property.
@@ -542,8 +803,56 @@ fn expression(expression: &ProjectionExpression, demand: &mut Demand) {
         | ProjectionExpression::ColumnProperty { column, .. }
         | ProjectionExpression::ColumnDefaultIfNullOrEq { column, .. }
         | ProjectionExpression::ColumnValueDefaultIfNull { column, .. }
-        | ProjectionExpression::ColumnValueCasePropertyNotNullOrEq { column, .. }
-        | ProjectionExpression::Path { column, .. } => demand.whole(column),
+        | ProjectionExpression::ColumnValueCasePropertyNotNullOrEq { column, .. } => {
+            demand.whole(column)
+        }
+        ProjectionExpression::Path { function, column } => match function {
+            PathFunction::Length => demand.path_length(column),
+            PathFunction::NodeProperties(property) => demand.path_node_property(column, property),
+            PathFunction::Nodes | PathFunction::Relationships => demand.whole(column),
+        },
+        ProjectionExpression::IsNull {
+            expression: inner, ..
+        } => match inner.as_ref() {
+            ProjectionExpression::Column(column) => demand.path_length(column),
+            ProjectionExpression::Variable { variable } => demand.identity(variable),
+            other => self::expression(other, demand),
+        },
+        ProjectionExpression::Binary {
+            left,
+            op: ScalarBinaryOp::Eq | ScalarBinaryOp::NotEq,
+            right,
+        } if let (
+            ProjectionExpression::Variable { variable: left },
+            ProjectionExpression::Variable { variable: right },
+        ) = (left.as_ref(), right.as_ref()) =>
+        {
+            demand.identity(left);
+            demand.identity(right);
+        }
+        ProjectionExpression::Binary {
+            left,
+            op: ScalarBinaryOp::In,
+            right,
+        } if let (
+            ProjectionExpression::Variable { variable },
+            ProjectionExpression::List(items),
+        ) = (left.as_ref(), right.as_ref())
+            && items.iter().all(|item| {
+                matches!(
+                    item,
+                    ProjectionExpression::Variable { .. }
+                        | ProjectionExpression::Literal(Value::Null)
+                )
+            }) =>
+        {
+            demand.identity(variable);
+            for item in items {
+                if let ProjectionExpression::Variable { variable } = item {
+                    demand.identity(variable);
+                }
+            }
+        }
         ProjectionExpression::CaseColumnSearchRank(rank) => demand.whole(&rank.column),
         // Projected records keep their labels and relationship type.
         ProjectionExpression::Id { variable } | ProjectionExpression::Label { variable, .. } => {
@@ -616,11 +925,11 @@ fn expression(expression: &ProjectionExpression, demand: &mut Demand) {
         | ProjectionExpression::Case { .. }
         | ProjectionExpression::Binary { .. }
         | ProjectionExpression::Not(_)
-        | ProjectionExpression::IsNull { .. }
         | ProjectionExpression::List(_)
         | ProjectionExpression::ListFunction { .. }
         | ProjectionExpression::StringFunction { .. }
         | ProjectionExpression::ListComprehension(_)
+        | ProjectionExpression::ListQuantifier(_)
         | ProjectionExpression::ListIndex { .. }
         | ProjectionExpression::ListSlice { .. }
         | ProjectionExpression::Conversion { .. }

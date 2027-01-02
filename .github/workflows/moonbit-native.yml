@@ -8,6 +8,7 @@ on:
     branches: [main]
     paths:
       - "bindings/moonbit/**"
+      - "bindings/compression-zstd/**"
       - "Cargo.toml"
       - "Cargo.lock"
       - "crates/**"
@@ -16,6 +17,7 @@ on:
   pull_request:
     paths:
       - "bindings/moonbit/**"
+      - "bindings/compression-zstd/**"
       - ".github/workflows/moonbit-native.yml"
   workflow_dispatch:
 
@@ -34,7 +36,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-24.04, macos-latest]
+        os: ${{ fromJSON(github.event_name == 'workflow_dispatch' && '["ubuntu-24.04","macos-latest"]' || '["ubuntu-24.04"]') }}
     env:
       USE_BAZEL_VERSION: "9.3.1"
     steps:

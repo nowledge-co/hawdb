@@ -117,6 +117,7 @@ fn absent_options_keep_power_loss_safe_defaults() {
     assert_eq!(open.durability, defaults.durability);
     assert_eq!(open.config, defaults.config);
     assert!(!open.config.relational_monotonic_append_fast_path);
+    assert!(!open.config.release_mapped_pages_after_search);
     assert_eq!(open.config.max_read_result_rows, None);
     assert_eq!(open.config.max_read_intermediate_rows, None);
     assert_eq!(
@@ -134,6 +135,13 @@ fn every_option_maps_to_its_typed_field() {
         "max_read_intermediate_rows": 250_000,
         "max_read_result_payload_bytes": 8_388_608,
         "relational_monotonic_append_fast_path": true,
+        "release_mapped_pages_after_search": true,
+        "disk_capacity_policy": {
+            "stop_percent": 5,
+            "warning_percent": 10,
+            "recovery_percent": 15,
+            "max_bytes": 1073741824,
+        },
     }))
     .unwrap();
     assert_eq!(open.durability, DurabilityPolicy::SyncOnCheckpoint);
@@ -143,6 +151,26 @@ fn every_option_maps_to_its_typed_field() {
     assert_eq!(open.config.read_intermediate_row_limit(), Some(250_000));
     assert_eq!(open.config.max_read_result_payload_bytes, Some(8_388_608));
     assert!(open.config.relational_monotonic_append_fast_path);
+    assert!(open.config.release_mapped_pages_after_search);
+    assert_eq!(
+        open.config.disk_capacity_policy,
+        Some(hawdb::DiskCapacityPolicy::new(5, 10, 15, Some(1_073_741_824)).unwrap())
+    );
+
+    let uncapped = applied(json!({
+        "disk_capacity_policy": {
+            "stop_percent": 1,
+            "warning_percent": 2,
+            "recovery_percent": 3,
+        }
+    }))
+    .unwrap();
+    assert_eq!(
+        uncapped.config.disk_capacity_policy,
+        Some(hawdb::DiskCapacityPolicy::new(1, 2, 3, None).unwrap())
+    );
+    let disabled = applied(json!({"disk_capacity_policy": null})).unwrap();
+    assert_eq!(disabled.config.disk_capacity_policy, None);
 
     let explicit_default = applied(json!({"durability": "sync_on_every_write"})).unwrap();
     assert_eq!(
@@ -188,6 +216,10 @@ fn unknown_keys_and_invalid_values_are_rejected() {
             "\"relational_monotonic_append_fast_path\" must be a bool",
         ),
         (
+            json!({"release_mapped_pages_after_search": "yes"}),
+            "\"release_mapped_pages_after_search\" must be a bool",
+        ),
+        (
             json!({"max_read_result_rows": -1}),
             "\"max_read_result_rows\" must be",
         ),
@@ -227,6 +259,26 @@ fn unknown_keys_and_invalid_values_are_rejected() {
             json!({"readOnly": true}),
             "unknown open option \"readOnly\"",
         ),
+        (
+            json!({"disk_capacity_policy": true}),
+            "\"disk_capacity_policy\" must be a JSON object or null",
+        ),
+        (
+            json!({"disk_capacity_policy": {"stop_percent": 1, "warning_percent": 2, "recovery_percent": 3, "extra": 1}}),
+            "unknown disk_capacity_policy option \"extra\"",
+        ),
+        (
+            json!({"disk_capacity_policy": {"stop_percent": 5, "warning_percent": 5, "recovery_percent": 10}}),
+            "\"disk_capacity_policy\": disk capacity requires",
+        ),
+        (
+            json!({"disk_capacity_policy": {"stop_percent": 1, "warning_percent": 2, "recovery_percent": 3, "max_bytes": 0}}),
+            "\"disk_capacity_policy\": disk capacity requires",
+        ),
+        (
+            json!({"disk_capacity_policy": {"stop_percent": 1, "warning_percent": 2}}),
+            "\"disk_capacity_policy.recovery_percent\" must be an integer between 0 and 100",
+        ),
     ] {
         let error = applied(options.clone()).err().unwrap_or_else(|| {
             panic!("{options} should be rejected");
@@ -260,13 +312,18 @@ fn open_options_reach_the_opened_database() {
     let directory = TestDirectory::new("applied");
     let db = open(
         &directory.database(),
-        r#"{"durability":"sync_on_checkpoint","max_read_result_rows":2,"max_read_result_payload_bytes":8388608,"relational_monotonic_append_fast_path":true}"#,
+        r#"{"durability":"sync_on_checkpoint","max_read_result_rows":2,"max_read_result_payload_bytes":8388608,"relational_monotonic_append_fast_path":true,"release_mapped_pages_after_search":true,"disk_capacity_policy":{"stop_percent":1,"warning_percent":2,"recovery_percent":3,"max_bytes":65536}}"#,
     )
     .unwrap();
     let applied = config(db);
     assert_eq!(applied.max_read_result_rows, Some(2));
     assert_eq!(applied.max_read_result_payload_bytes, Some(8_388_608));
     assert!(applied.relational_monotonic_append_fast_path);
+    assert!(applied.release_mapped_pages_after_search);
+    assert_eq!(
+        applied.disk_capacity_policy,
+        Some(hawdb::DiskCapacityPolicy::new(1, 2, 3, Some(65_536)).unwrap())
+    );
     let branch = sql(db, "SHOW CURRENT BRANCH", json!([])).unwrap();
     let durability = branch["columns"]
         .as_array()
@@ -284,6 +341,7 @@ fn open_options_reach_the_opened_database() {
     let defaults = config(db);
     assert_eq!(defaults.max_read_result_rows, None);
     assert!(!defaults.relational_monotonic_append_fast_path);
+    assert!(!defaults.release_mapped_pages_after_search);
     unsafe { hawdb_close(db) };
 }
 
@@ -384,4 +442,315 @@ fn monotonic_append_fast_path_and_relaxed_durability_commits_survive_reopen() {
         json!([[65, 0, 64]])
     );
     unsafe { hawdb_close(db) };
+}
+
+fn cypher(
+    db: *mut HawdbDatabase,
+    text: &str,
+    params: serde_json::Value,
+) -> Result<serde_json::Value, serde_json::Value> {
+    let params = params.to_string();
+    let mut result = empty_buffer();
+    let mut error = empty_buffer();
+    let ok = unsafe {
+        hawdb_query(
+            db,
+            text.as_ptr().cast(),
+            text.len(),
+            params.as_ptr().cast(),
+            params.len(),
+            &mut result,
+            &mut error,
+        )
+    };
+    let (result, error) = unsafe { (take(&mut result), take(&mut error)) };
+    if ok {
+        Ok(result.unwrap())
+    } else {
+        Err(error.unwrap())
+    }
+}
+
+#[test]
+fn deployment_profile_selects_defaults_and_allows_explicit_overrides() {
+    let shared = applied(json!({"deployment_profile": "shared_host"})).unwrap();
+    assert_eq!(shared, HawDBEmbeddedOpenOptions::new("unused"));
+
+    let mobile = applied(json!({"deployment_profile": "mobile_embedded"})).unwrap();
+    assert_eq!(mobile, HawDBEmbeddedOpenOptions::mobile("unused"));
+    assert_eq!(mobile.config.max_read_result_rows, Some(512));
+
+    let override_before = applied(json!({
+        "max_read_result_rows": 128,
+        "namespace_durability_anchor": "/tmp/hawdb-anchor",
+        "deployment_profile": "mobile_embedded",
+    }))
+    .unwrap();
+    let override_after = applied(json!({
+        "deployment_profile": "mobile_embedded",
+        "max_read_result_rows": 128,
+        "namespace_durability_anchor": "/tmp/hawdb-anchor",
+    }))
+    .unwrap();
+    assert_eq!(
+        override_before.deployment_profile,
+        hawdb::EmbeddedDeploymentProfile::MobileEmbedded
+    );
+    assert_eq!(override_before.config.max_read_result_rows, Some(128));
+    assert_eq!(
+        override_before.config.namespace_durability_anchor,
+        Some(PathBuf::from("/tmp/hawdb-anchor"))
+    );
+    assert_eq!(override_before, override_after);
+
+    let cleared = applied(json!({"namespace_durability_anchor": null})).unwrap();
+    assert_eq!(cleared.config.namespace_durability_anchor, None);
+}
+
+#[test]
+fn invalid_deployment_profile_and_anchor_fail_before_touching_disk() {
+    let directory = TestDirectory::new("invalid-profile-anchor");
+    for (options, needle) in [
+        (
+            json!({"deployment_profile": "desktop"}),
+            "\"deployment_profile\" must be",
+        ),
+        (
+            json!({"deployment_profile": null}),
+            "\"deployment_profile\" must be",
+        ),
+        (
+            json!({"deployment_profile": 1}),
+            "\"deployment_profile\" must be",
+        ),
+        (
+            json!({"namespace_durability_anchor": ""}),
+            "\"namespace_durability_anchor\" must be",
+        ),
+        (
+            json!({"namespace_durability_anchor": 42}),
+            "\"namespace_durability_anchor\" must be",
+        ),
+        (
+            json!({"namespace_durability_anchor": true}),
+            "\"namespace_durability_anchor\" must be",
+        ),
+    ] {
+        let error = open(&directory.database(), &options.to_string()).unwrap_err();
+        assert_eq!(error["kind"], "invalid_argument", "{options}: {error}");
+        assert!(
+            error["message"].as_str().unwrap_or("").contains(needle),
+            "{options}: {error}"
+        );
+        assert!(!directory.0.exists(), "{options} created the database path");
+    }
+}
+
+#[test]
+fn invalid_anchor_paths_refuse_before_creating_database() {
+    let directory = TestDirectory::new("bad-anchor-paths");
+    std::fs::create_dir_all(&directory.0).unwrap();
+    let regular_file = directory.0.join("not-a-dir");
+    std::fs::write(&regular_file, b"file").unwrap();
+    let unrelated = directory.0.join("unrelated");
+    std::fs::create_dir_all(&unrelated).unwrap();
+    let missing = directory.0.join("missing");
+    let database = directory.database();
+
+    for anchor in [&missing, &regular_file, &unrelated] {
+        let options = json!({"namespace_durability_anchor": anchor.to_str().unwrap()});
+        let error = open(&database, &options.to_string()).unwrap_err();
+        let message = error["message"].as_str().unwrap_or("");
+        assert!(
+            !message.contains("unknown open option"),
+            "anchor rejected only as unknown option: {error}"
+        );
+        assert!(
+            !database.exists(),
+            "database path was created for invalid anchor {}",
+            anchor.display()
+        );
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn anchored_open_export_import_and_reopen_work_below_execute_only_parent() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let directory = TestDirectory::new("anchored-sandbox");
+    let outer = directory.0.join("unreadable-outer");
+    let app_files = outer.join("app-files");
+    std::fs::create_dir_all(&app_files).unwrap();
+
+    struct RestoreMode(PathBuf, std::fs::Permissions);
+    impl Drop for RestoreMode {
+        fn drop(&mut self) {
+            let _ = std::fs::set_permissions(&self.0, self.1.clone());
+        }
+    }
+    let original_mode = std::fs::metadata(&outer).unwrap().permissions();
+    std::fs::set_permissions(&outer, std::fs::Permissions::from_mode(0o111)).unwrap();
+    let _restore = RestoreMode(outer.clone(), original_mode);
+    // Root or CAP_DAC_OVERRIDE can still enumerate an execute-only directory.
+    if std::fs::read_dir(&outer).is_ok() {
+        return;
+    }
+
+    let db_path = app_files.join("graph");
+    assert!(
+        open(&db_path, "{}").is_err(),
+        "unanchored open must fail when outer directory is execute-only"
+    );
+
+    let options = json!({
+        "deployment_profile": "mobile_embedded",
+        "namespace_durability_anchor": app_files.to_str().unwrap(),
+    })
+    .to_string();
+    let db = open(&db_path, &options).unwrap();
+    assert_eq!(config(db).max_read_result_rows, Some(512));
+    sql(
+        db,
+        "CREATE TABLE notes (id BIGINT PRIMARY KEY, body TEXT)",
+        json!([]),
+    )
+    .unwrap();
+    sql(
+        db,
+        "INSERT INTO notes (id, body) VALUES ($1, $2)",
+        json!([1, "anchored"]),
+    )
+    .unwrap();
+    cypher(db, "CREATE (:Note {body: $body})", json!({"body": "graph"})).unwrap();
+
+    let dump_path = app_files.join("dump");
+    let mut report = empty_buffer();
+    let mut error = empty_buffer();
+    let export_ok = unsafe {
+        hawdb_export(
+            db,
+            dump_path.to_str().unwrap().as_ptr().cast(),
+            dump_path.to_str().unwrap().len(),
+            &mut report,
+            &mut error,
+        )
+    };
+    let (report, error) = unsafe { (take(&mut report), take(&mut error)) };
+    assert!(export_ok, "export failed: {error:?}");
+    assert!(report.is_some());
+    unsafe { hawdb_close(db) };
+
+    let ro_options = json!({
+        "read_only": true,
+        "namespace_durability_anchor": app_files.to_str().unwrap(),
+    })
+    .to_string();
+    let reopened = open(&db_path, &ro_options).unwrap();
+    assert_eq!(
+        sql(reopened, "SELECT body FROM notes WHERE id = 1", json!([])).unwrap()["rows"],
+        json!([["anchored"]])
+    );
+    assert_eq!(
+        cypher(reopened, "MATCH (n:Note) RETURN n.body", json!({})).unwrap()["rows"],
+        json!([["graph"]])
+    );
+    unsafe { hawdb_close(reopened) };
+
+    let imported_path = app_files.join("imported");
+    let mut report = empty_buffer();
+    let mut error = empty_buffer();
+    let import_ok = unsafe {
+        hawdb_import(
+            dump_path.to_str().unwrap().as_ptr().cast(),
+            dump_path.to_str().unwrap().len(),
+            imported_path.to_str().unwrap().as_ptr().cast(),
+            imported_path.to_str().unwrap().len(),
+            &mut report,
+            &mut error,
+        )
+    };
+    let (report, error) = unsafe { (take(&mut report), take(&mut error)) };
+    assert!(import_ok, "import failed: {error:?}");
+    assert!(report.is_some());
+
+    let imported = open(&imported_path, &ro_options).unwrap();
+    assert_eq!(
+        sql(imported, "SELECT body FROM notes WHERE id = 1", json!([])).unwrap()["rows"],
+        json!([["anchored"]])
+    );
+    assert_eq!(
+        cypher(imported, "MATCH (n:Note) RETURN n.body", json!({})).unwrap()["rows"],
+        json!([["graph"]])
+    );
+    unsafe { hawdb_close(imported) };
+}
+
+#[test]
+fn storage_upgrade_policy_option_validates_and_maps() {
+    let dir = TestDirectory::new("upgrade-policy");
+    let db_path = dir.database();
+    let backup_dir = dir.0.join("backups");
+
+    // Valid values.
+    let db = open(&db_path, r#"{"storage_upgrade_policy": "upgrade"}"#).unwrap();
+    unsafe { hawdb_close(db) };
+    let db = open(&db_path, r#"{"storage_upgrade_policy": "refuse"}"#).unwrap();
+    unsafe { hawdb_close(db) };
+    let opts = json!({
+        "storage_upgrade_policy": {
+            "backup_then_upgrade": { "backup_dir": backup_dir.to_str().unwrap() }
+        }
+    })
+    .to_string();
+    let db = open(&db_path, &opts).unwrap();
+    unsafe { hawdb_close(db) };
+
+    // Invalid forms fail before opening.
+    for bad in [
+        r#"{"storage_upgrade_policy": "invalid"}"#,
+        r#"{"storage_upgrade_policy": 42}"#,
+        r#"{"storage_upgrade_policy": {}}"#,
+        r#"{"storage_upgrade_policy": {"backup_then_upgrade": {}}}"#,
+        r#"{"storage_upgrade_policy": {"backup_then_upgrade": {"backup_dir": ""}}}"#,
+        r#"{"storage_upgrade_policy": {"backup_then_upgrade": {"backup_dir": "/tmp", "extra": true}}}"#,
+    ] {
+        let error = open(&db_path, bad).unwrap_err();
+        assert_eq!(error["kind"], "invalid_argument", "{bad}: {error}");
+    }
+}
+
+#[test]
+fn index_and_residency_modes_are_explicit_and_independent() {
+    use hawdb::{RelationalIndexMode, StorageResidencyMode};
+    for (name, expected) in [
+        ("materialized", RelationalIndexMode::Materialized),
+        ("shadow", RelationalIndexMode::Shadow),
+        ("demand_paged", RelationalIndexMode::DemandPaged),
+        ("authoritative", RelationalIndexMode::Authoritative),
+    ] {
+        let open = applied(json!({"relational_index_mode": name})).unwrap();
+        assert_eq!(open.config.relational_index_mode, expected);
+        assert_eq!(
+            open.config.storage_residency_mode,
+            StorageResidencyMode::Auto
+        );
+    }
+    for (name, expected) in [
+        ("auto", StorageResidencyMode::Auto),
+        ("materialized", StorageResidencyMode::Materialized),
+        ("out_of_core", StorageResidencyMode::OutOfCore),
+    ] {
+        let open = applied(json!({"storage_residency_mode": name})).unwrap();
+        assert_eq!(open.config.storage_residency_mode, expected);
+        assert_eq!(
+            open.config.relational_index_mode,
+            RelationalIndexMode::Materialized
+        );
+    }
+    for key in ["relational_index_mode", "storage_residency_mode"] {
+        for invalid in [json!(true), json!(null), json!("typo")] {
+            assert!(applied(json!({(key): invalid})).is_err());
+        }
+    }
 }

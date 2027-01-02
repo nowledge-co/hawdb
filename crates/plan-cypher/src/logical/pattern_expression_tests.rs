@@ -12,8 +12,14 @@ fn returns(query: &str, scope: &[&str], columns: &[&str]) -> Result<Vec<Projecti
         panic!("expected RETURN");
     };
     match plan_return_items_with_columns(
-        &scope.iter().map(|name| name.to_string()).collect(),
-        &columns.iter().map(|name| name.to_string()).collect(),
+        &scope
+            .iter()
+            .map(|name| name.to_string())
+            .collect::<BTreeSet<_>>(),
+        &columns
+            .iter()
+            .map(|name| name.to_string())
+            .collect::<BTreeSet<_>>(),
         &projection.items,
         &BTreeMap::from([("tag".to_string(), Value::Int(7))]),
     )? {
@@ -266,7 +272,7 @@ fn unsupported_pattern_shapes_are_rejected() {
             "MATCH (a) RETURN [(a)-[r:R*1..2]->(b) | b] AS x",
             &["a"],
             &[],
-            "relationship variables are supported only for one-hop patterns",
+            "bounded variable-length relationship variables and property maps are not supported",
         ),
         (
             "MATCH (a) RETURN [(a)-[:R]->(b)-[r]->(r) | b] AS x",

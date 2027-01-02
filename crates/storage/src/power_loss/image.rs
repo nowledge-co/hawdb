@@ -783,22 +783,6 @@ impl ImageEngine {
             }))
             .fold(additional_bytes, usize::saturating_add);
         if bytes > self.limits.max_bytes {
-            // Diagnostic for #2171: what fills the image when the budget is hit.
-            let (mut files, mut diverged, mut largest) = (0usize, 0usize, Vec::new());
-            for inode in self.inodes.values() {
-                if let Inode::File { current, durable } = inode {
-                    files += 1;
-                    diverged += usize::from(!Arc::ptr_eq(current, durable));
-                    largest.push(current.len().max(durable.len()));
-                }
-            }
-            largest.sort_unstable_by(|a, b| b.cmp(a));
-            largest.truncate(8);
-            eprintln!(
-                "power-loss image byte budget: {bytes} bytes > {}, {files} files ({diverged} with unsynced changes), {} pending operations, largest files {largest:?}",
-                self.limits.max_bytes,
-                self.pending.len()
-            );
             Err(invalid("power-loss image byte admission limit exceeded"))
         } else {
             Ok(())

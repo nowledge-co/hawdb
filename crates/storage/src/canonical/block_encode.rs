@@ -16,9 +16,9 @@ pub(super) fn node(
         max_record_bytes,
         work,
         |output| {
-            output.write_all(&u32_len(node.labels.len(), "node labels")?.to_le_bytes())?;
+            write_varint_u32(output, u32_len(node.labels.len(), "node labels")?)?;
             for label in &node.labels {
-                output.write_all(&label.0.to_le_bytes())?;
+                write_varint_u32(output, label.0)?;
             }
             properties(output, &node.properties)
         },
@@ -35,9 +35,9 @@ pub(super) fn relationship(
         max_record_bytes,
         work,
         |output| {
-            output.write_all(&relationship.source.0.to_le_bytes())?;
-            output.write_all(&relationship.target.0.to_le_bytes())?;
-            output.write_all(&relationship.rel_type.0.to_le_bytes())?;
+            write_varint_u64(output, relationship.source.0)?;
+            write_varint_u64(output, relationship.target.0)?;
+            write_varint_u32(output, relationship.rel_type.0)?;
             properties(output, &relationship.properties)
         },
     )
@@ -47,9 +47,9 @@ fn properties(
     output: &mut Output<'_>,
     properties: &BTreeMap<String, Value>,
 ) -> Result<(), CanonicalSegmentError> {
-    output.write_all(&u32_len(properties.len(), "property map")?.to_le_bytes())?;
+    write_varint_u32(output, u32_len(properties.len(), "property map")?)?;
     for (key, value) in properties {
-        output.write_all(&u32_len(key.len(), "string")?.to_le_bytes())?;
+        write_varint_u32(output, u32_len(key.len(), "string")?)?;
         output.write_all(key.as_bytes())?;
         write_value_streaming(output, value, 1)?;
     }

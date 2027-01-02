@@ -94,7 +94,9 @@ pub(crate) fn coerce_mutation<'a>(
     parameters: &[Value],
 ) -> Result<Cow<'a, SqlStatement>> {
     let table = match statement {
-        SqlStatement::Insert(insert) => &insert.table,
+        SqlStatement::Insert(insert) | SqlStatement::InsertOverriding { insert, .. } => {
+            &insert.table
+        }
         SqlStatement::Update(update) => &update.table,
         SqlStatement::Delete(delete) => &delete.table,
         _ => return Ok(Cow::Borrowed(statement)),
@@ -104,7 +106,7 @@ pub(crate) fn coerce_mutation<'a>(
         |column: &SqlColumnRef| schema.and_then(|schema| column_type(schema, &column.name)),
         parameters,
     );
-    if !mutation_expressions(statement).any(|expression| coercion.needed(expression)) {
+    if !mutation_expression_needed(statement, |expression| coercion.needed(expression)) {
         return Ok(Cow::Borrowed(statement));
     }
     let mut statement = statement.clone();
@@ -114,39 +116,54 @@ pub(crate) fn coerce_mutation<'a>(
     Ok(Cow::Owned(statement))
 }
 
-fn mutation_expressions(statement: &SqlStatement) -> Box<dyn Iterator<Item = &Expr> + '_> {
-    fn value(value: &SqlValue) -> Option<&Expr> {
+fn mutation_expression_needed(
+    statement: &SqlStatement,
+    mut predicate: impl FnMut(&Expr) -> bool,
+) -> bool {
+    fn value_needed(value: &SqlValue, predicate: &mut impl FnMut(&Expr) -> bool) -> bool {
         match value {
-            SqlValue::Expression(expression) => Some(expression),
-            SqlValue::Literal(_) | SqlValue::Parameter(_) => None,
+            SqlValue::Expression(expression) => predicate(expression),
+            SqlValue::Literal(_) | SqlValue::Parameter(_) => false,
         }
     }
-    fn assignments(assignments: &[SqlAssignment]) -> impl Iterator<Item = &Expr> {
+    fn assignments_needed(
+        assignments: &[SqlAssignment],
+        predicate: &mut impl FnMut(&Expr) -> bool,
+    ) -> bool {
         assignments
             .iter()
-            .filter_map(|assignment| match &assignment.value {
-                SqlAssignmentValue::Expression(expression) => Some(expression),
-                SqlAssignmentValue::Value(literal) => value(literal),
-                SqlAssignmentValue::Column(_) | SqlAssignmentValue::Arithmetic { .. } => None,
+            .any(|assignment| match &assignment.value {
+                SqlAssignmentValue::Expression(expression) => predicate(expression),
+                SqlAssignmentValue::Value(literal) => value_needed(literal, predicate),
+                SqlAssignmentValue::Column(_) | SqlAssignmentValue::Arithmetic { .. } => false,
             })
     }
     match statement {
-        SqlStatement::Insert(insert) => Box::new(
-            insert.rows.iter().flatten().filter_map(value).chain(
-                insert
-                    .on_conflict
-                    .iter()
-                    .flat_map(|conflict| match &conflict.action {
-                        SqlConflictAction::DoUpdate(update) => assignments(update).collect(),
-                        SqlConflictAction::DoNothing => Vec::new(),
-                    }),
-            ),
-        ),
-        SqlStatement::Update(update) => {
-            Box::new(assignments(&update.assignments).chain(update.selection.as_ref()))
+        SqlStatement::Insert(insert) | SqlStatement::InsertOverriding { insert, .. } => {
+            if insert
+                .rows
+                .iter()
+                .flatten()
+                .any(|value| value_needed(value, &mut predicate))
+            {
+                return true;
+            }
+            insert
+                .on_conflict
+                .iter()
+                .any(|conflict| match &conflict.action {
+                    SqlConflictAction::DoUpdate(update) => {
+                        assignments_needed(update, &mut predicate)
+                    }
+                    SqlConflictAction::DoNothing => false,
+                })
         }
-        SqlStatement::Delete(delete) => Box::new(delete.selection.iter()),
-        _ => Box::new(std::iter::empty()),
+        SqlStatement::Update(update) => {
+            assignments_needed(&update.assignments, &mut predicate)
+                || update.selection.as_ref().is_some_and(predicate)
+        }
+        SqlStatement::Delete(delete) => delete.selection.as_ref().is_some_and(predicate),
+        _ => false,
     }
 }
 
@@ -167,7 +184,7 @@ fn mutation_expressions_mut(statement: &mut SqlStatement) -> Vec<&mut Expr> {
             })
     }
     match statement {
-        SqlStatement::Insert(insert) => {
+        SqlStatement::Insert(insert) | SqlStatement::InsertOverriding { insert, .. } => {
             let mut expressions = insert
                 .rows
                 .iter_mut()

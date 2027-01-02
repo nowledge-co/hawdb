@@ -10,3 +10,6 @@ homepage.workspace = true
 
 [dependencies]
 sha2 = { version = "0.11", default-features = false }
+
+[lints]
+workspace = true

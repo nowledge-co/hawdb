@@ -20,7 +20,8 @@ use crate::{
         AdjacencyDirection, AdjacencyGroupConsistencyMismatch, AdjacencyGroupKey, AdjacencyLayout,
         AdjacencyPostingList,
     },
-    cow::{CowSegment, CowSegmentedMap},
+    cow::CowSegmentedMap,
+    graph_index::{NodePropertyIndex, RelationshipPropertyIndex},
     NodeId, RelId,
 };
 use hawdb_core::{BasicGraphStatistics, LabelId, RelTypeId, Value};
@@ -30,9 +31,6 @@ pub const DENSE_ADJACENCY_DEGREE_THRESHOLD: usize = 64;
 const MAX_ADJACENCY_CONSISTENCY_SAMPLES: usize = 32;
 
 type AdjacencyGroups = BTreeMap<AdjacencyGroupKey, BTreeSet<RelId>>;
-type NodePropertyIndex = CowSegmentedMap<(LabelId, String, Value), CowSegment<BTreeSet<NodeId>>>;
-type RelationshipPropertyIndex =
-    CowSegmentedMap<(RelTypeId, String, Value), CowSegment<BTreeSet<RelId>>>;
 
 pub fn adjacency_layout_for_degree(degree: usize) -> AdjacencyLayout {
     if degree >= DENSE_ADJACENCY_DEGREE_THRESHOLD {
@@ -249,7 +247,7 @@ fn property_index_mismatch_summary(
         if maintained.get(&key) != recomputed.get(&key)
             && mismatched_keys.len() < MAX_ADJACENCY_CONSISTENCY_SAMPLES
         {
-            mismatched_keys.push(key);
+            mismatched_keys.push((key.0, key.1.to_string(), key.2));
         }
     }
     (
@@ -284,7 +282,7 @@ fn relationship_property_index_mismatch_summary(
         if maintained.get(&key) != recomputed.get(&key)
             && mismatched_keys.len() < MAX_ADJACENCY_CONSISTENCY_SAMPLES
         {
-            mismatched_keys.push(key);
+            mismatched_keys.push((key.0, key.1.to_string(), key.2));
         }
     }
     (

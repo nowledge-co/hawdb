@@ -178,7 +178,7 @@ impl Fold<'_> {
             Some("HawDropSearchIndex") => self.drop_search_index(node),
             Some("HawAlter") => self.alter(node),
             Some("HawCreateView") => self.create_view(node),
-            Some("HawDrop") => self.drop_view(node),
+            Some("HawDrop") => self.drop_statement(node),
             _ => Err(semantic("unsupported PostgreSQL statement kind")),
         }
     }
@@ -312,51 +312,76 @@ impl Fold<'_> {
                 "explicit INSERT columns require VALUES or SELECT".into(),
             ));
         }
-        if self.tree.nodes[source].name != Some("HawValues") {
-            return Err(semantic("INSERT supports VALUES rows only"));
-        }
-        let columns = self
-            .tree
-            .child(node, "HawNames")
-            .map(|id| self.names(id, "INSERT columns must be unqualified identifiers"))
-            .transpose()?
-            .unwrap_or_default();
-        let rows = self
-            .tree
-            .children(source)
-            .iter()
-            .map(|row| {
+        let overriding = self.tree.child(node, "HawOverriding").map(|over| {
+            if self.has(over, "HawOverridingSystem") {
+                SqlInsertOverriding::SystemValue
+            } else {
+                SqlInsertOverriding::UserValue
+            }
+        });
+        let (columns, rows) = if self.tree.nodes[source].name == Some("HawDefaultValues") {
+            if overriding.is_some() {
+                return Err(semantic(
+                    "OVERRIDING clause is not allowed with DEFAULT VALUES",
+                ));
+            }
+            (Vec::new(), Vec::new())
+        } else if self.tree.nodes[source].name == Some("HawValues") {
+            let columns = self
+                .tree
+                .child(node, "HawNames")
+                .map(|id| self.names(id, "INSERT columns must be unqualified identifiers"))
+                .transpose()?
+                .unwrap_or_default();
+            let mut rows = Vec::new();
+            for row in self.tree.children(source) {
                 if self.has(*row, "HawExplicitRow") {
                     return Err(semantic("INSERT requires the PostgreSQL VALUES form"));
                 }
-                self.children(*row, "HawInsertValue")
-                    .iter()
-                    .map(|id| self.insert_value(*id))
-                    .collect::<Result<Vec<_>>>()
-            })
-            .collect::<Result<Vec<_>>>()?;
-        let arity = columns.len().max(rows.first().map_or(0, Vec::len));
-        if rows.is_empty()
-            || rows.iter().any(|row| row.len() != arity)
-            || (!columns.is_empty() && arity != columns.len())
-        {
+                let mut values = Vec::new();
+                for id in self.children(*row, "HawInsertValue") {
+                    if self.has(id, "HawDefaultKeyword") {
+                        values.push(SqlValue::Expression(Box::new(Expr::unspanned(
+                            ExprKind::Default,
+                        ))));
+                    } else {
+                        values.push(self.insert_value(id)?);
+                    }
+                }
+                rows.push(values);
+            }
+            let arity = columns.len().max(rows.first().map_or(0, Vec::len));
+            if rows.is_empty()
+                || rows.iter().any(|row| row.len() != arity)
+                || (!columns.is_empty() && arity != columns.len())
+            {
+                return Err(semantic(
+                    "INSERT VALUES rows must have equal length and match any explicit column list",
+                ));
+            }
+            (columns, rows)
+        } else {
             return Err(semantic(
-                "INSERT VALUES rows must have equal length and match any explicit column list",
+                "INSERT supports VALUES rows or DEFAULT VALUES only",
             ));
-        }
+        };
         let on_conflict = self
             .tree
             .child(node, "HawConflict")
             .map(|id| self.conflict(id))
             .transpose()?;
         let returning = self.returning(node, "INSERT")?;
-        Ok(SqlStatement::Insert(InsertStatement {
+        let insert = InsertStatement {
             table: self.table(self.child(node, "Name"))?,
             columns,
             rows,
             on_conflict,
             returning,
-        }))
+        };
+        Ok(match overriding {
+            Some(overriding) => SqlStatement::InsertOverriding { insert, overriding },
+            None => SqlStatement::Insert(insert),
+        })
     }
     fn conflict(&self, node: NodeId) -> Result<SqlOnConflict> {
         let Some(target) = self.tree.child(node, "HawNames") else {
@@ -517,7 +542,9 @@ impl Fold<'_> {
             for item in self.tree.children(items) {
                 let item = self.first(*item);
                 if self.tree.nodes[item].name == Some("HawColumn") {
-                    columns.push(self.column(item)?);
+                    let (column, mut promoted) = self.column(item, true)?;
+                    columns.push(column);
+                    constraints.append(&mut promoted);
                 } else {
                     constraints.push(self.constraint(item)?);
                 }
@@ -540,6 +567,7 @@ impl Fold<'_> {
             .text(self.input)
             .to_ascii_uppercase();
         match self.tree.nodes[kind].name {
+            Some("HawSerialType") => Ok(SqlDataType::BigInt),
             Some("HawIntegerType") => {
                 if !matches!(raw.as_str(), "BIGINT" | "INT8") && self.has(kind, "Number") {
                     return Err(semantic("integer aliases do not support a display width"));
@@ -726,31 +754,175 @@ impl Fold<'_> {
             }
         }
     }
-    fn column(&self, node: NodeId) -> Result<SqlColumnDefinition> {
+    fn signed_i64(&self, node: NodeId, option_name: &str) -> Result<i64> {
+        let text: String = self
+            .text(node)
+            .chars()
+            .filter(|c| !c.is_whitespace())
+            .collect();
+        text.parse::<i64>().map_err(|_| {
+            semantic(format!(
+                "IDENTITY {option_name} option must be a 64-bit integer"
+            ))
+        })
+    }
+    fn column(
+        &self,
+        node: NodeId,
+        allow_named: bool,
+    ) -> Result<(SqlColumnDefinition, Vec<SqlTableConstraint>)> {
+        let type_node = self.child(node, "HawType");
+        let is_serial = self.tree.nodes[self.first(type_node)].name == Some("HawSerialType");
         let mut column = SqlColumnDefinition {
-            name: self.ident(self.child(node, "Identifier")),
-            data_type: self.data_type(self.child(node, "HawType"))?,
-            nullable: true,
-            default: None,
+            name: super::user_column_name(self.ident(self.child(node, "Identifier")))?,
+            data_type: self.data_type(type_node)?,
+            nullable: !is_serial,
+            default: is_serial.then_some(SqlColumnDefault::Identity(SqlIdentitySpec {
+                always: false,
+                start: 1,
+                increment: 1,
+            })),
             primary_key: false,
             unique: false,
             references: None,
         };
+        let mut explicit_null = false;
+        let mut promoted = Vec::new();
         for option in self.children(node, "HawColumnOption") {
-            if self.has(option, "HawNamedConstraint") {
-                return Err(semantic("named column constraints are not supported"));
-            }
-            let option = self.first(option);
+            let (constraint_name, option) = self.named_constraint(option)?;
             match self.tree.nodes[option].name {
-                Some("HawNotNull") => column.nullable = false,
-                Some("HawNull") => column.nullable = true,
                 Some("HawPrimaryColumn") => {
-                    column.primary_key = true;
                     column.nullable = false;
+                    if let Some(name) = constraint_name {
+                        if !allow_named {
+                            return Err(semantic(format!(
+                                "named column constraint '{name}' is not supported here"
+                            )));
+                        }
+                        promoted.push(SqlTableConstraint::Named {
+                            name,
+                            constraint: Box::new(SqlTableConstraint::PrimaryKey(vec![column
+                                .name
+                                .clone()])),
+                        });
+                    } else {
+                        column.primary_key = true;
+                    }
+                }
+                Some("HawReference") => {
+                    let reference = self.reference(option)?;
+                    if let Some(name) = constraint_name {
+                        if !allow_named {
+                            return Err(semantic(format!(
+                                "named column constraint '{name}' is not supported here"
+                            )));
+                        }
+                        promoted.push(SqlTableConstraint::Named {
+                            name,
+                            constraint: Box::new(SqlTableConstraint::ForeignKey {
+                                columns: vec![column.name.clone()],
+                                reference,
+                            }),
+                        });
+                    } else {
+                        column.references = Some(reference);
+                    }
+                }
+                _ if constraint_name.is_some() => {
+                    return Err(semantic(format!(
+                        "named column constraint '{}' is not supported",
+                        constraint_name.unwrap()
+                    )));
+                }
+                Some("HawNotNull") => column.nullable = false,
+                Some("HawNull") => {
+                    if is_serial || matches!(column.default, Some(SqlColumnDefault::Identity(_))) {
+                        return Err(semantic(format!(
+                            "conflicting NULL/NOT NULL declarations for column {}",
+                            column.name
+                        )));
+                    }
+                    explicit_null = true;
+                    column.nullable = true;
                 }
                 Some("HawUnique") => column.unique = true,
-                Some("HawReference") => column.references = Some(self.reference(option)?),
+                Some("HawGeneratedIdentity") => {
+                    if column.data_type != SqlDataType::BigInt {
+                        return Err(semantic(format!(
+                            "identity column {} must have an integer type",
+                            column.name
+                        )));
+                    }
+                    if column.default.is_some() {
+                        return Err(semantic(format!(
+                            "multiple default values specified for column {}",
+                            column.name
+                        )));
+                    }
+                    if explicit_null {
+                        return Err(semantic(format!(
+                            "conflicting NULL/NOT NULL declarations for column {}",
+                            column.name
+                        )));
+                    }
+                    let always = self.has(option, "HawIdentityAlways");
+                    let mut start: Option<i64> = None;
+                    let mut increment: Option<i64> = None;
+                    for seq_opt in self.children(option, "HawIdentityOption") {
+                        let inner = self.first(seq_opt);
+                        match self.tree.nodes[inner].name {
+                            Some("HawIdentityStart") => {
+                                if start.is_some() {
+                                    return Err(semantic(
+                                        "duplicate START option on IDENTITY column",
+                                    ));
+                                }
+                                start = Some(
+                                    self.signed_i64(self.child(inner, "HawSignedInt"), "START")?,
+                                );
+                            }
+                            Some("HawIdentityIncrement") => {
+                                if increment.is_some() {
+                                    return Err(semantic(
+                                        "duplicate INCREMENT option on IDENTITY column",
+                                    ));
+                                }
+                                let value = self
+                                    .signed_i64(self.child(inner, "HawSignedInt"), "INCREMENT")?;
+                                if value == 0 {
+                                    return Err(semantic("INCREMENT must not be zero"));
+                                }
+                                increment = Some(value);
+                            }
+                            _ => return Err(semantic("unsupported IDENTITY sequence option")),
+                        }
+                    }
+                    let increment = increment.unwrap_or(1);
+                    let start = start.unwrap_or(if increment > 0 { 1 } else { -1 });
+                    if increment > 0 && start < 1 {
+                        return Err(semantic(format!(
+                            "START value ({start}) cannot be less than minimum value (1)"
+                        )));
+                    }
+                    if increment < 0 && start > -1 {
+                        return Err(semantic(format!(
+                            "START value ({start}) cannot be greater than maximum value (-1)"
+                        )));
+                    }
+                    column.nullable = false;
+                    column.default = Some(SqlColumnDefault::Identity(SqlIdentitySpec {
+                        always,
+                        start,
+                        increment,
+                    }));
+                }
                 Some("HawDefault") => {
+                    if column.default.is_some() {
+                        return Err(semantic(format!(
+                            "multiple default values specified for column {}",
+                            column.name
+                        )));
+                    }
                     let expr = self.expr(self.child(option, "Or"));
                     column.default = Some(
                         match self.lowerer.lower(&expr, ExpressionPosition::Scalar)?.kind {
@@ -804,7 +976,7 @@ impl Fold<'_> {
                 _ => return Err(semantic("unsupported PostgreSQL column option")),
             }
         }
-        Ok(column)
+        Ok((column, promoted))
     }
     fn reference(&self, node: NodeId) -> Result<SqlForeignKeyReference> {
         if self.has(node, "HawReferenceUnsupported") {
@@ -848,13 +1020,31 @@ impl Fold<'_> {
             on_update: on_update.unwrap_or(SqlReferentialAction::NoAction),
         })
     }
-    fn constraint(&self, node: NodeId) -> Result<SqlTableConstraint> {
-        if self.has(node, "HawNamedConstraint") {
-            return Err(semantic("named table constraints are not supported"));
+    fn named_constraint(&self, node: NodeId) -> Result<(Option<String>, NodeId)> {
+        let mut children = self.tree.children(node).iter().copied();
+        let first = children.next().expect("constraint body");
+        if self.tree.nodes[first].name == Some("HawNamedConstraint") {
+            let name = self.ident(self.child(first, "Identifier"));
+            if name.is_empty() {
+                return Err(semantic("constraint name must not be empty"));
+            }
+            let body = children.next().expect("named constraint body");
+            Ok((Some(name), body))
+        } else {
+            Ok((None, first))
         }
-        let node = self.first(node);
+    }
+    fn constraint(&self, node: NodeId) -> Result<SqlTableConstraint> {
+        let (name, node) = self.named_constraint(node)?;
         match self.tree.nodes[node].name {
             Some("HawPrimaryConstraint") | Some("HawUniqueConstraint") => {
+                if self.tree.nodes[node].name == Some("HawUniqueConstraint")
+                    && let Some(name) = name
+                {
+                    return Err(semantic(format!(
+                        "named UNIQUE constraint '{name}' is not supported"
+                    )));
+                }
                 if self.has(node, "HawNullsDistinct") {
                     return Err(semantic("unsupported UNIQUE clause"));
                 }
@@ -869,22 +1059,41 @@ impl Fold<'_> {
                 let columns = columns.into_iter().map(|c| c.column.name).collect();
                 Ok(
                     if self.tree.nodes[node].name == Some("HawPrimaryConstraint") {
-                        SqlTableConstraint::PrimaryKey(columns)
+                        let constraint = SqlTableConstraint::PrimaryKey(columns);
+                        match name {
+                            Some(name) => SqlTableConstraint::Named {
+                                name,
+                                constraint: Box::new(constraint),
+                            },
+                            None => constraint,
+                        }
                     } else {
                         SqlTableConstraint::Unique(columns)
                     },
                 )
             }
-            Some("HawForeignConstraint") => Ok(SqlTableConstraint::ForeignKey {
-                columns: self.names(
-                    self.child(node, "HawNames"),
-                    "foreign-key columns must be unqualified",
-                )?,
-                reference: self.reference(self.child(node, "HawReference"))?,
-            }),
-            _ => Err(semantic(
-                "CHECK and inline index constraints are not supported",
-            )),
+            Some("HawForeignConstraint") => {
+                let constraint = SqlTableConstraint::ForeignKey {
+                    columns: self.names(
+                        self.child(node, "HawNames"),
+                        "foreign-key columns must be unqualified",
+                    )?,
+                    reference: self.reference(self.child(node, "HawReference"))?,
+                };
+                Ok(match name {
+                    Some(name) => SqlTableConstraint::Named {
+                        name,
+                        constraint: Box::new(constraint),
+                    },
+                    None => constraint,
+                })
+            }
+            _ => Err(semantic(match name {
+                Some(name) => {
+                    format!("CHECK and inline index constraint '{name}' is not supported")
+                }
+                None => "CHECK and inline index constraints are not supported".into(),
+            })),
         }
     }
     fn storage(&self, node: NodeId) -> Result<SqlTableStorage> {
@@ -1050,6 +1259,13 @@ impl Fold<'_> {
                 }
             }
         }
+        let filter_columns = match self.tree.child(node, "HawNames") {
+            Some(names) => self.names(
+                names,
+                "CREATE SEARCH INDEX INCLUDE columns must be unqualified identifiers",
+            )?,
+            None => Vec::new(),
+        };
         let name = self.child(self.child(node, "HawSearchIndexName"), "Name");
         Ok(SqlStatement::CreateSearchIndex(
             CreateSearchIndexStatement {
@@ -1057,6 +1273,7 @@ impl Fold<'_> {
                 table: self.table(self.child(self.child(node, "HawSearchIndexTable"), "Name"))?,
                 column: self
                     .ident(self.child(self.child(node, "HawSearchIndexColumn"), "Identifier")),
+                filter_columns,
                 analyzer,
                 if_not_exists: self.has(node, "HawIfNotExists"),
             },
@@ -1069,27 +1286,78 @@ impl Fold<'_> {
         }))
     }
     fn alter(&self, node: NodeId) -> Result<SqlStatement> {
-        if self.has(node, "HawIfExists") || self.has(node, "HawOnly") {
+        if self.has(node, "HawOnly") {
             return Err(semantic("unsupported PostgreSQL ALTER TABLE clause"));
         }
+        let table_if_exists = self.has(node, "HawIfExists");
         let operations = self.children(node, "HawAlterOperation");
         let [operation] = operations.as_slice() else {
-            return Err(semantic("ALTER TABLE supports one ADD COLUMN operation"));
+            return Err(semantic(
+                "ALTER TABLE supports one ADD COLUMN, RENAME, or DROP COLUMN operation",
+            ));
         };
         let operation = self.first(*operation);
-        if self.tree.nodes[operation].name != Some("HawAddColumn") {
-            return Err(semantic("ALTER TABLE supports one ADD COLUMN operation"));
+        let table = self.table(self.child(node, "Name"))?;
+        match self.tree.nodes[operation].name {
+            Some("HawAddColumn") => {
+                if table_if_exists {
+                    return Err(semantic("unsupported PostgreSQL ALTER TABLE clause"));
+                }
+                if self.has(operation, "HawColumnPosition") {
+                    return Err(semantic("ALTER TABLE column positioning is not supported"));
+                }
+                Ok(SqlStatement::AlterTableAddColumn(
+                    AlterTableAddColumnStatement {
+                        table,
+                        if_not_exists: self.has(operation, "HawIfNotExists"),
+                        column: self.column(self.child(operation, "HawColumn"), false)?.0,
+                    },
+                ))
+            }
+            Some("HawRenameTable") => Ok(SqlStatement::AlterTableRenameTable(
+                AlterTableRenameTableStatement {
+                    table,
+                    if_exists: table_if_exists,
+                    new_name: self.ident(self.child(operation, "Identifier")),
+                },
+            )),
+            Some("HawRenameColumn") => {
+                let idents = self.children(operation, "Identifier");
+                let [old_column, new_column] = idents.as_slice() else {
+                    return Err(semantic("invalid ALTER TABLE RENAME COLUMN clause"));
+                };
+                Ok(SqlStatement::AlterTableRenameColumn(
+                    AlterTableRenameColumnStatement {
+                        table,
+                        if_exists: table_if_exists,
+                        old_column: self.ident(*old_column),
+                        new_column: super::user_column_name(self.ident(*new_column))?,
+                    },
+                ))
+            }
+            Some("HawDropColumn") => {
+                if self
+                    .tree
+                    .child(operation, "HawDropOption")
+                    .is_some_and(|id| !self.text(id).eq_ignore_ascii_case("RESTRICT"))
+                {
+                    return Err(semantic(
+                        "ALTER TABLE DROP COLUMN does not support CASCADE or PURGE",
+                    ));
+                }
+                Ok(SqlStatement::AlterTableDropColumn(
+                    AlterTableDropColumnStatement {
+                        table,
+                        table_if_exists,
+                        column_if_exists: self.has(operation, "HawIfExists"),
+                        column: self.ident(self.child(operation, "Identifier")),
+                    },
+                ))
+            }
+            _ => Err(semantic(
+                "ALTER TABLE supports ADD COLUMN, RENAME TO, RENAME COLUMN, and DROP COLUMN",
+            )),
         }
-        if self.has(operation, "HawColumnPosition") {
-            return Err(semantic("ALTER TABLE column positioning is not supported"));
-        }
-        Ok(SqlStatement::AlterTableAddColumn(
-            AlterTableAddColumnStatement {
-                table: self.table(self.child(node, "Name"))?,
-                if_not_exists: self.has(operation, "HawIfNotExists"),
-                column: self.column(self.child(operation, "HawColumn"))?,
-            },
-        ))
     }
     fn create_view(&self, node: NodeId) -> Result<SqlStatement> {
         if !self.has(node, "HawMaterialized") {
@@ -1120,30 +1388,54 @@ impl Fold<'_> {
             },
         ))
     }
-    fn drop_view(&self, node: NodeId) -> Result<SqlStatement> {
-        if !self.has(node, "HawMaterialized")
-            || !self
-                .text(self.child(node, "HawDropKind"))
-                .eq_ignore_ascii_case("VIEW")
-        {
-            return Err(semantic("unsupported PostgreSQL statement kind"));
-        }
+    fn drop_statement(&self, node: NodeId) -> Result<SqlStatement> {
+        let materialized = self.has(node, "HawMaterialized");
+        let kind = self.text(self.child(node, "HawDropKind"));
         let names = self.children(node, "Name");
-        if names.len() != 1
-            || self
-                .tree
-                .child(node, "HawDropOption")
-                .is_some_and(|id| !self.text(id).eq_ignore_ascii_case("RESTRICT"))
-        {
-            return Err(semantic(
-                "unsupported PostgreSQL DROP MATERIALIZED VIEW clause",
+        let has_unsupported_option = self
+            .tree
+            .child(node, "HawDropOption")
+            .is_some_and(|id| !self.text(id).eq_ignore_ascii_case("RESTRICT"));
+        if kind.eq_ignore_ascii_case("VIEW") {
+            if !materialized {
+                return Err(semantic("unsupported PostgreSQL statement kind"));
+            }
+            if names.len() != 1 || has_unsupported_option {
+                return Err(semantic(
+                    "unsupported PostgreSQL DROP MATERIALIZED VIEW clause",
+                ));
+            }
+            return Ok(SqlStatement::DropMaterializedView(
+                DropMaterializedViewStatement {
+                    name: self.table(names[0])?,
+                    if_exists: self.has(node, "HawIfExists"),
+                },
             ));
         }
-        Ok(SqlStatement::DropMaterializedView(
-            DropMaterializedViewStatement {
+        if kind.eq_ignore_ascii_case("TABLE") {
+            if materialized {
+                return Err(semantic("unsupported PostgreSQL statement kind"));
+            }
+            if names.len() != 1 || has_unsupported_option {
+                return Err(semantic("unsupported PostgreSQL DROP TABLE clause"));
+            }
+            return Ok(SqlStatement::DropTable(DropTableStatement {
                 name: self.table(names[0])?,
                 if_exists: self.has(node, "HawIfExists"),
-            },
-        ))
+            }));
+        }
+        if kind.eq_ignore_ascii_case("INDEX") {
+            if materialized {
+                return Err(semantic("unsupported PostgreSQL statement kind"));
+            }
+            if names.len() != 1 || has_unsupported_option {
+                return Err(semantic("unsupported PostgreSQL DROP INDEX clause"));
+            }
+            return Ok(SqlStatement::DropIndex(DropIndexStatement {
+                name: self.table(names[0])?,
+                if_exists: self.has(node, "HawIfExists"),
+            }));
+        }
+        Err(semantic("unsupported PostgreSQL statement kind"))
     }
 }

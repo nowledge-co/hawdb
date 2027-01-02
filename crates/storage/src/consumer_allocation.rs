@@ -230,7 +230,7 @@ fn pending_capacity_exhausted(used: usize) -> HawDBError {
         requested: 1,
         used: used as u64,
         budget: MAX_PENDING as u64,
-        budget_option: "consumer_allocation::MAX_PENDING",
+        budget_option: hawdb_core::ResourceBudgetOption::ConsumerAllocationMaxPending,
         message: "Consumer allocation ledger has no free pending reservation slots".into(),
         retryable: false,
     }

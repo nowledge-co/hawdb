@@ -31,8 +31,11 @@ use std::path::Path;
 use std::sync::{Arc, Mutex};
 
 pub(super) mod checkpoint;
+mod verification;
 
+const SEGMENT_MAGIC_PREFIX: &[u8; 7] = b"SKAPSEG";
 const SEGMENT_MAGIC: &[u8; 8] = b"SKAPSEG1";
+const SEGMENT_MAGIC_VERSION: u16 = 1;
 const SEGMENT_VERSION: u16 = 2;
 const SEGMENT_HEADER_BYTES: usize = 96;
 const GLOBAL_PARTITION_TAG: u8 = 0;
@@ -199,16 +202,6 @@ pub struct AppendSegmentReadOutput {
 pub struct AppendSegmentWriter;
 
 impl AppendSegmentWriter {
-    pub(in crate::append_table) fn encode_with_work_context(
-        generation: u64,
-        source_commit_epoch: u64,
-        rows: &[AppendTableRow],
-        config: AppendSegmentConfig,
-        work: &crate::background::CheckpointWorkContext,
-    ) -> Result<checkpoint::CheckpointSegmentWriteOutput, AppendTableError> {
-        checkpoint::encode(generation, source_commit_epoch, rows, config, work)
-    }
-
     pub fn encode(
         generation: u64,
         source_commit_epoch: u64,
@@ -372,7 +365,7 @@ enum AppendSegmentSource {
 
 #[derive(Debug)]
 struct AppendSegmentFileSource {
-    file: Mutex<File>,
+    file: File,
     encoded_len: usize,
 }
 
@@ -496,18 +489,13 @@ impl AppendSegmentSource {
                         "append block lies outside segment payload".to_string(),
                     ));
                 }
-                let mut file = source.file.lock().map_err(|_| {
-                    AppendTableError::Durability(
-                        "append segment file reader lock is poisoned".to_string(),
-                    )
-                })?;
-                file.seek(SeekFrom::Start(start as u64)).map_err(|error| {
-                    AppendTableError::from_io("seek append segment block", error)
-                })?;
                 let mut encoded = vec![0; len];
-                file.read_exact(&mut encoded).map_err(|error| {
-                    AppendTableError::from_io("read append segment block", error)
-                })?;
+                source
+                    .file
+                    .read_exact_at(&mut encoded, start as u64)
+                    .map_err(|error| {
+                        AppendTableError::from_io("read append segment block", error)
+                    })?;
                 Ok(encoded)
             }
         }
@@ -601,20 +589,12 @@ impl AppendSegmentReader {
             .map_err(|error| AppendTableError::from_io("read append segment header", error))?;
         let header = decode_segment_header(&header_bytes, encoded_len, config)?;
 
-        let mut artifact_hasher = IntegrityHasher::new();
-        artifact_hasher.update(&header_bytes);
-        let mut body_hasher = IntegrityHasher::new();
-        let mut remaining = encoded_len - SEGMENT_HEADER_BYTES;
-        let mut buffer = vec![0; remaining.min(64 * 1024)];
-        while remaining > 0 {
-            let chunk_len = remaining.min(buffer.len());
-            file.read_exact(&mut buffer[..chunk_len])
-                .map_err(|error| AppendTableError::from_io("stream append segment", error))?;
-            artifact_hasher.update(&buffer[..chunk_len]);
-            body_hasher.update(&buffer[..chunk_len]);
-            remaining -= chunk_len;
-        }
-        let artifact_digest = artifact_hasher.finish();
+        let ((artifact_digest, body_digest), directory) = verification::with_directory(
+            &mut file,
+            &header_bytes,
+            encoded_len - SEGMENT_HEADER_BYTES,
+            header.directory_len,
+        )?;
         if artifact_digest.crc32c.get() != expected.encoded_crc32c
             || artifact_digest.sha256 != expected.encoded_sha256
         {
@@ -622,7 +602,6 @@ impl AppendSegmentReader {
                 "append segment does not match its canonical binding".to_string(),
             ));
         }
-        let body_digest = body_hasher.finish();
         if body_digest.crc32c.get() != read_u32(&header_bytes, 52)
             || body_digest.sha256.as_bytes()
                 != <&[u8; SHA256_BYTES]>::try_from(&header_bytes[56..88]).expect("fixed SHA-256")
@@ -632,11 +611,19 @@ impl AppendSegmentReader {
             ));
         }
 
-        file.seek(SeekFrom::Start(SEGMENT_HEADER_BYTES as u64))
-            .map_err(|error| AppendTableError::from_io("seek append segment directory", error))?;
-        let mut directory = vec![0; header.directory_len];
-        file.read_exact(&mut directory)
-            .map_err(|error| AppendTableError::from_io("read append segment directory", error))?;
+        let directory = if let Some(directory) = directory {
+            directory
+        } else {
+            file.seek(SeekFrom::Start(SEGMENT_HEADER_BYTES as u64))
+                .map_err(|error| {
+                    AppendTableError::from_io("seek append segment directory", error)
+                })?;
+            let mut directory = vec![0; header.directory_len];
+            file.read_exact(&mut directory).map_err(|error| {
+                AppendTableError::from_io("read append segment directory", error)
+            })?;
+            directory
+        };
         let descriptors = decode_directory(
             &directory,
             header.descriptor_count,
@@ -647,7 +634,7 @@ impl AppendSegmentReader {
             generation: header.generation,
             source_commit_epoch: header.source_commit_epoch,
             source: AppendSegmentSource::File(Arc::new(AppendSegmentFileSource {
-                file: Mutex::new(file),
+                file,
                 encoded_len,
             })),
             payload_start: SEGMENT_HEADER_BYTES + header.directory_len,
@@ -808,21 +795,33 @@ impl AppendSegmentReader {
                 report: AppendSegmentReadReport::default(),
             });
         }
-        let start = lower_bound_partition(&self.descriptors, table, partition);
-        let mut rows = Vec::with_capacity(max_rows);
+        self.read_partition_located(table, partition, after, max_rows, max_payload_bytes)
+            .map(|(read, _)| read)
+    }
+
+    pub(super) fn read_partition_located(
+        &self,
+        table: &str,
+        partition: &RelationalKey,
+        after: Option<&RelationalKey>,
+        max_rows: usize,
+        max_payload_bytes: usize,
+    ) -> Result<(AppendSegmentReadOutput, Option<usize>), AppendTableError> {
+        let start = lower_bound_partition(&self.descriptors, table, partition, after);
+        let matches = |block: &AppendSegmentBlockDescriptor| {
+            block.table == table && block.partition_key == *partition
+        };
+        let mut anchor = None;
+        let mut rows = Vec::new();
         let mut report = AppendSegmentReadReport {
             segments_examined: 1,
             ..AppendSegmentReadReport::default()
         };
-        for descriptor in self.descriptors[start..].iter().take_while(|descriptor| {
-            descriptor.table == table && descriptor.partition_key == *partition
-        }) {
-            if rows.len() == max_rows {
+        for descriptor in &self.descriptors[start..] {
+            if rows.len() == max_rows || !matches(descriptor) {
                 break;
             }
-            if after.is_some_and(|key| key >= &descriptor.max_order_key) {
-                continue;
-            }
+            anchor = Some(start);
             let read = self.read_block(
                 descriptor,
                 after,
@@ -832,10 +831,17 @@ impl AppendSegmentReader {
             report.merge_block(read.report);
             rows.extend(read.rows);
         }
+        // A late cursor can skip the entire partition. Its final descriptor
+        // still proves membership for future reads with earlier cursors.
+        if anchor.is_none() && after.is_some() {
+            anchor = start
+                .checked_sub(1)
+                .filter(|&i| matches(&self.descriptors[i]));
+        }
         if report.blocks_read == 0 {
             report.segments_pruned = 1;
         }
-        Ok(AppendSegmentReadOutput { rows, report })
+        Ok((AppendSegmentReadOutput { rows, report }, anchor))
     }
 
     fn read_block(
@@ -1071,6 +1077,17 @@ fn decode_segment_header(
     encoded_len: usize,
     config: AppendSegmentConfig,
 ) -> Result<AppendSegmentHeader, AppendTableError> {
+    if let hawdb_core::VersionedMagic::Newer(found) =
+        hawdb_core::parse_versioned_magic(SEGMENT_MAGIC_PREFIX, 1, encoded, SEGMENT_MAGIC_VERSION)
+    {
+        return Err(AppendTableError::UnsupportedFormat(
+            hawdb_core::StorageFormatError::unsupported_version(
+                hawdb_core::APPEND_TABLE_SEGMENT_FORMAT,
+                found,
+                SEGMENT_MAGIC_VERSION,
+            ),
+        ));
+    }
     if encoded.len() < SEGMENT_HEADER_BYTES || encoded_len > config.max_segment_bytes {
         return Err(AppendTableError::Admission(format!(
             "append segment contains {encoded_len} bytes, outside limit {}",
@@ -1083,6 +1100,15 @@ fn decode_segment_header(
         ));
     }
     let version = read_u16(encoded, 8);
+    if version > SEGMENT_VERSION {
+        return Err(AppendTableError::UnsupportedFormat(
+            hawdb_core::StorageFormatError::unsupported_version(
+                hawdb_core::APPEND_TABLE_SEGMENT_FORMAT,
+                version,
+                SEGMENT_VERSION,
+            ),
+        ));
+    }
     if version != SEGMENT_VERSION || read_u16(encoded, 10) != 0 || read_u64(encoded, 88) != 0 {
         return Err(AppendTableError::Corruption(format!(
             "unsupported append segment version {version} or non-zero reserved fields"
@@ -1592,23 +1618,18 @@ fn lower_bound_partition(
     descriptors: &[AppendSegmentBlockDescriptor],
     table: &str,
     partition: &RelationalKey,
+    after: Option<&RelationalKey>,
 ) -> usize {
-    let mut left = 0;
-    let mut right = descriptors.len();
-    while left < right {
-        let middle = left + (right - left) / 2;
-        let ordering = descriptors[middle]
+    // Directory admission guarantees strictly disjoint, ordered block ranges.
+    descriptors.partition_point(|block| {
+        let ordering = block
             .table
             .as_str()
             .cmp(table)
-            .then_with(|| descriptors[middle].partition_key.cmp(partition));
-        if ordering.is_lt() {
-            left = middle + 1;
-        } else {
-            right = middle;
-        }
-    }
-    left
+            .then_with(|| block.partition_key.cmp(partition));
+        ordering.is_lt()
+            || (ordering.is_eq() && after.is_some_and(|key| key >= &block.max_order_key))
+    })
 }
 
 fn validate_config(config: AppendSegmentConfig) -> Result<(), AppendTableError> {
@@ -1726,6 +1747,52 @@ mod tests {
         assert_eq!(read.report.blocks_read, 0);
         assert_eq!(read.report.compressed_bytes_read, 0);
         assert_eq!(read.report.decoded_bytes, 0);
+    }
+
+    #[test]
+    fn positioned_reads_seek_exclusive_cursors_across_split_partitions() {
+        let rows: Vec<_> = ["a", "b", "c"]
+            .into_iter()
+            .flat_map(|key| (1..=32).map(move |n| append_row(key, n * 2, 4096)))
+            .collect();
+        let config = AppendSegmentConfig {
+            target_decoded_block_bytes: 12 * 1024,
+            overflow_threshold_bytes: 8 * 1024,
+            decoded_block_cache_bytes: 0,
+            ..AppendSegmentConfig::default()
+        };
+        let output = AppendSegmentWriter::encode(1, 1, &rows, config).unwrap();
+        let path = std::env::temp_dir().join(format!(
+            "hawdb-positioned-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        std::fs::write(&path, &output.encoded).unwrap();
+        let reader = AppendSegmentReader::open_bound_file(&path, output.artifact, config).unwrap();
+        std::thread::scope(|scope| {
+            for key in ["a", "b", "c"] {
+                let reader = &reader;
+                let rows = &rows;
+                scope.spawn(move || {
+                    let partition = append_row(key, 1, 0).partition_key;
+                    for cursor in 0..=65 {
+                        let after = RelationalKey(vec![RelationalValue::BigInt(cursor)]);
+                        let expected: Vec<_> = rows
+                            .iter()
+                            .filter(|row| row.partition_key == partition && row.order_key > after)
+                            .take(3)
+                            .cloned()
+                            .collect();
+                        let read = reader
+                            .read_partition("events", &partition, Some(&after), 3)
+                            .unwrap();
+                        assert_eq!(read.rows, expected);
+                    }
+                });
+            }
+        });
+        drop(reader);
+        std::fs::remove_file(path).unwrap();
     }
 
     #[test]
@@ -1856,5 +1923,21 @@ mod tests {
             .read_partition("events", &RelationalKey(Vec::new()), None, 1)
             .expect("read global partition");
         assert_eq!(read.rows.len(), 1);
+    }
+
+    #[test]
+    fn newer_append_segment_magic_returns_typed_unsupported_format() {
+        let error = decode_segment_header(b"SKAPSEG2", 8, AppendSegmentConfig::default())
+            .expect_err("newer append segment magic must refuse");
+        assert!(matches!(
+            error,
+            AppendTableError::UnsupportedFormat(
+                hawdb_core::StorageFormatError::UnsupportedVersion {
+                    format: hawdb_core::APPEND_TABLE_SEGMENT_FORMAT,
+                    found: 2,
+                    supported: 1,
+                }
+            )
+        ));
     }
 }

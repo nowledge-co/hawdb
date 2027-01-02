@@ -146,6 +146,10 @@ pub struct SearchProjectionConsumerStatus {
     pub durable_complete_through_commit_epoch: Option<u64>,
     pub expires_at_commit_epoch: u64,
     pub minimum_valid_consumer_commit_epoch: Option<u64>,
+    /// Working memory that reopening needs at least, as this process saw it
+    /// when it created, opened, rebuilt or caught up the Consumer. `None`
+    /// after a restart until one of those happens. Not persisted.
+    pub reopen_memory_at_least_bytes: Option<u64>,
     pub changefeed: SearchProjectionChangefeedStatus,
 }
 
@@ -216,10 +220,17 @@ impl From<HawDBError> for SearchProjectionConsumerError {
 
 pub type SearchProjectionConsumerResult<T> = std::result::Result<T, SearchProjectionConsumerError>;
 
+mod progress_bridge;
 mod registry;
 
 #[doc(hidden)]
-pub use registry::{ConsumerRegistry, Record, MAX_CONSUMERS};
+pub use progress_bridge::{
+    ConsumerProgressBridge, ConsumerProgressSnapshot, ConsumerWatermark, ProgressBridgeError,
+};
+#[doc(hidden)]
+pub use registry::{
+    ConsumerRegistry, LoadedConsumerRegistry, Record, MAX_CONSUMERS, REGISTRY_OBJECT_KEY,
+};
 
 #[cfg(test)]
 mod tests {

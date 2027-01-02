@@ -63,16 +63,17 @@ deletes the graph and ``drop`` the whole database.
 HawDB refuses an intermediate row of more than 16 MiB, and a two-hop
 traversal holds three entities and two relations in one, so the store refuses
 an entity above ``MAX_ENTITY_BYTES`` and a relation above
-``MAX_RELATION_BYTES``. HawDB also refuses a transaction whose WAL record
-exceeds 16 MiB or that takes more than 100,000 version entries; a merge, a
-document removal, or a single graph edit that needs more fails without writing
-anything.
+``MAX_RELATION_BYTES``. HawDB splits multi-operation transactions larger than
+one 16 MiB WAL record across atomic WAL chunks, and refuses any single WAL
+operation over 16 MiB or any transaction that takes more than 100,000 version
+entries; a merge, a document removal, or a single graph edit that exceeds
+those limits fails without writing anything.
 
 A store opened on a path opens the database for each call, on the calling
 thread, and closes it before returning, so RAGFlow's thread pool and its API
-and task executor processes can share one database. A process that has run a
-statement on a HawDB database holds it until it closes it, so a call that
-finds the database held by another process retries until ``busy_timeout``.
+and task executor processes can share one database. Direct read-only handles
+can share the database with a store read. Writes and drops require exclusive
+ownership. Conflicting calls retry until ``busy_timeout``.
 Every call also holds an advisory lock on the file ``<path>.lock`` next to
 the database while it uses the database, and ``drop`` holds it while it
 deletes the database, so that no store in another process opens or creates a
@@ -170,8 +171,9 @@ _STATEMENT_ROWS = 2000
 _STATEMENT_BYTES = 4 << 20
 
 # An edit that may span transactions, apply_change or import_graph, writes at
-# most this many rows and estimated bytes per transaction, inside the 16 MiB
-# WAL record and the 100,000 version entries of a HawDB transaction.
+# most this many rows and estimated bytes per transaction, keeping each
+# transaction inside a single 16 MiB WAL chunk and the 100,000 version entries
+# of a HawDB transaction.
 _TRANSACTION_ROWS = 5000
 _TRANSACTION_BYTES = 8 << 20
 
@@ -201,6 +203,7 @@ _LOCK_SUFFIX = ".lock"
 # the token and the directory's identity in the lock file, and the next drop
 # deletes the directory it recorded and nothing else.
 _DROPPING_SUFFIX = ".dropping-"
+_BRANCH_ID = re.compile(r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}")
 _TOKEN = re.compile(r"[0-9a-f]{32}")
 # The lock file holds nothing, or the record of a drop, which is far shorter.
 _RECORD_LIMIT = 4096
@@ -1008,11 +1011,11 @@ class HawDBGraphStore:
             record = lock.read_drop()
             if record is not None:
                 # An earlier drop stopped after renaming the database.
-                _delete_renamed(path, record)
+                _delete_renamed(path, record, resume=True)
                 lock.record_drop(None)
             if os.path.lexists(path):
                 _check_database_directory(path)
-                _call_on(path, True, lambda database: _retire(database, path, lock))
+                _with_exclusive_database(path, lambda: _retire(path, lock))
                 lock.record_drop(None)
             lock.delete_on_release = True
 
@@ -1200,6 +1203,11 @@ class HawDBGraphStore:
             return operation(self._database)[0]
 
         def write_then_checkpoint(database: hawdb.Database) -> _T:
+            # Drop also needs a writable handle, but must never install a schema.
+            assert self._path is not None
+            if self._path not in _SCHEMA_READY:
+                _ensure_schema(database)
+                _SCHEMA_READY.add(self._path)
             result, written = operation(database)
             if written >= _CHECKPOINT_BYTES:
                 try:
@@ -1276,6 +1284,8 @@ class HawDBGraphStore:
                 busy = None
                 try:
                     return attempt(lock)
+                except _RetiredBusy as error:
+                    busy = error
                 except BranchError as error:
                     if not str(error).startswith("branch is busy"):
                         raise
@@ -1308,9 +1318,6 @@ def _call_on(
     # the references its frames hold before it leaves.
     database = hawdb.open(path, read_only=read_only)
     try:
-        if not read_only and path not in _SCHEMA_READY:
-            _ensure_schema(database)
-            _SCHEMA_READY.add(path)
         return operation(database)
     except BaseException as error:
         traceback.clear_frames(error.__traceback__)
@@ -1328,6 +1335,10 @@ _SCHEMA_READY: set[str] = set()
 def _path_lock(path: str) -> threading.Lock:
     with _PATH_LOCKS_GUARD:
         return _PATH_LOCKS.setdefault(path, threading.Lock())
+
+
+class _RetiredBusy(Exception):
+    """The retired directory still has a HawDB owner."""
 
 
 class _LockTimeout(Exception):
@@ -1513,11 +1524,14 @@ def _is_file_at(fd: int, path: str) -> bool:
     return (named.st_dev, named.st_ino) == (held.st_dev, held.st_ino)
 
 
-def _take_database(database: hawdb.Database) -> None:
-    # Any statement takes the database for this handle until it closes it,
-    # and raises BranchError while another handle, in this process or
-    # another, holds it.
-    database.execute(_META).fetchall()
+def _with_exclusive_database(path: str, operation: Callable[[], None]) -> None:
+    # The lifecycle lock only coordinates stores. A writable handle takes the
+    # exclusive HawDB lease on its first statement, including against raw readers.
+    def run(database: hawdb.Database) -> None:
+        database.execute(_META).fetchall()
+        operation()
+
+    _call_on(path, False, run)
 
 
 def _check_database_directory(path: str) -> None:
@@ -1527,15 +1541,13 @@ def _check_database_directory(path: str) -> None:
         )
 
 
-def _retire(database: hawdb.Database, path: str, lock: _LifecycleLock) -> None:
-    # Takes the database, which raises BranchError while another handle holds
-    # it, and renames and deletes its directory while this handle holds it:
+def _retire(path: str, lock: _LifecycleLock) -> None:
+    # Rename and delete the directory while holding the exclusive lease:
     # HawDB finds a database by its path when a handle takes it, so a handle
     # that takes it by the old path afterwards finds nothing there, and one
     # that opens the new name is refused until the directory is gone. The
     # lock file holds the record of the rename from before the rename until
     # the drop has deleted the renamed directory.
-    _take_database(database)
     identity = os.lstat(path)
     renamed_to = os.path.basename(path) + _DROPPING_SUFFIX + _new_token()
     renamed = os.path.join(os.path.dirname(path), renamed_to)
@@ -1559,28 +1571,78 @@ def _retire(database: hawdb.Database, path: str, lock: _LifecycleLock) -> None:
     _delete_renamed(path, record)
 
 
-def _delete_renamed(path: str, record: dict[str, Any]) -> None:
-    # Deletes the directory a drop of path renamed, now or before it stopped,
-    # if it is still there and is still the directory the drop renamed.
-    renamed = os.path.join(os.path.dirname(path), record["renamed_to"])
+def _delete_renamed(
+    path: str, record: dict[str, Any], *, resume: bool = False
+) -> None:
     parent = os.path.dirname(path)
-    try:
+    renamed = os.path.join(parent, record["renamed_to"])
+
+    def check_identity() -> None:
         found = os.lstat(renamed)
+        if not stat.S_ISDIR(found.st_mode) or (found.st_dev, found.st_ino) != (
+            record["device"],
+            record["inode"],
+        ):
+            raise StoreFormatError(
+                f"{renamed} is not the directory a drop of {path} renamed, "
+                "so the store does not delete it"
+            )
+
+    try:
+        check_identity()
     except FileNotFoundError:
-        # Already gone. The parent barrier may not have finished, and the
-        # caller clears the drop record only after this returns.
+        # Already gone. Finish the parent barrier before clearing the record.
         _sync_directory(parent)
         return
-    if not stat.S_ISDIR(found.st_mode) or (found.st_dev, found.st_ino) != (
-        record["device"],
-        record["inode"],
-    ):
-        raise StoreFormatError(
-            f"{renamed} is not the directory a drop of {path} renamed, "
-            "so the store does not delete it"
-        )
-    shutil.rmtree(renamed)
-    _sync_directory(parent)
+
+    with contextlib.ExitStack() as owners:
+        manifest = os.path.join(renamed, _DATABASE_FILE)
+        try:
+            os.lstat(manifest)
+        except FileNotFoundError:
+            pass
+        else:
+            _check_database_directory(renamed)
+            if resume:
+                _lock_retired_branches(renamed, owners)
+                check_identity()
+            os.unlink(manifest)
+        # Repeat the barrier if a previous attempt stopped just after unlink.
+        _sync_directory(renamed)
+        if os.name == "nt":
+            # Windows cannot unlink open files. With the manifest gone, new
+            # readers can no longer open the retired database.
+            owners.close()
+        shutil.rmtree(renamed)
+        _sync_directory(parent)
+
+
+def _lock_retired_branches(renamed: str, owners: contextlib.ExitStack) -> None:
+    # Older drops could remove the catalog before the manifest. A retired
+    # directory has a recorded identity, but may no longer support queries.
+    # DatabaseDirectoryLease locks each branch, not just the project root.
+    branches = os.path.join(renamed, "branches")
+    try:
+        info = os.lstat(branches)
+    except FileNotFoundError:
+        return
+    if not stat.S_ISDIR(info.st_mode):
+        raise StoreFormatError(f"{branches} is not a branch directory")
+    with os.scandir(branches) as entries:
+        for entry in entries:
+            # Skip shared storage such as branches/objects.
+            if not _BRANCH_ID.fullmatch(entry.name):
+                continue
+            if not entry.is_dir(follow_symlinks=False):
+                raise StoreFormatError(f"{entry.path} is not a branch directory")
+            owner = os.path.join(entry.path, "owner.hawdb.lock")
+            flags = os.O_RDWR | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0)
+            fd = os.open(owner, flags, 0o600)
+            owners.callback(os.close, fd)
+            if not _try_lock(fd):
+                raise _RetiredBusy
+            if not _is_file_at(fd, owner) or os.path.islink(owner):
+                raise StoreFormatError(f"{owner} changed during drop")
 
 
 # A directory sync a file system does not support. PostgreSQL ignores EINVAL

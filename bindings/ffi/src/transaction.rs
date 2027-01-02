@@ -18,8 +18,8 @@ use std::panic::{catch_unwind, AssertUnwindSafe};
 use hawdb::HawDBEmbedded;
 
 use super::{
-    clear_buffer, output_to_json, query_impl, set_buffer, set_error, FfiError, FfiStr, HawdbBuffer,
-    HawdbDatabase,
+    clear_buffer, output_to_json_bytes, query_impl, set_error, set_json_bytes_buffer, FfiError,
+    FfiStr, HawdbBuffer, HawdbDatabase,
 };
 
 pub(crate) fn ensure_open(database: &HawDBEmbedded) -> Result<(), FfiError> {
@@ -38,7 +38,7 @@ unsafe fn with_database(
     db: *mut HawdbDatabase,
     result_out: *mut HawdbBuffer,
     err_out: *mut HawdbBuffer,
-    action: impl FnOnce(&mut HawDBEmbedded) -> Result<Option<serde_json::Value>, FfiError>,
+    action: impl FnOnce(&mut HawDBEmbedded) -> Result<Option<Vec<u8>>, FfiError>,
 ) -> bool {
     unsafe {
         clear_buffer(result_out);
@@ -53,7 +53,7 @@ unsafe fn with_database(
     match result {
         Ok(Ok(output)) => {
             if let Some(output) = output {
-                unsafe { set_buffer(result_out, output) };
+                unsafe { set_json_bytes_buffer(result_out, output) };
             }
             true
         }
@@ -210,7 +210,7 @@ pub unsafe extern "C" fn hawdb_commit_transaction(
             ensure_open(database)?;
             database
                 .commit_transaction()
-                .map(|output| Some(output_to_json(&output)))
+                .map(|output| Some(output_to_json_bytes(&output)))
                 .map_err(|error| FfiError::open(&error))
         })
     }

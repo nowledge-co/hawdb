@@ -40,6 +40,9 @@ fn expand(source: &str, relationship: Option<&str>, target: GraphMatchNode) -> G
         min_hops: 1,
         max_hops: 1,
         target,
+        hop_predicate: None,
+        materialize_relationships: false,
+        path_variable: None,
     }
 }
 
@@ -115,6 +118,7 @@ fn projections(plan: &PhysicalPlan) -> Vec<BTreeMap<String, Vec<String>>> {
             }
             PhysicalPlan::ProjectExec { input, .. }
             | PhysicalPlan::AggregateExec { input, .. }
+            | PhysicalPlan::AdjacencyExpandExec { input, .. }
             | PhysicalPlan::FilterExec { input, .. }
             | PhysicalPlan::SortExec { input, .. }
             | PhysicalPlan::TopNExec { input, .. }
@@ -170,7 +174,8 @@ fn whole_node_uses_read_every_property() {
         vec![expected(&[("a", &["id"]), ("c", &[])])]
     );
 
-    // `b = c` and `b IN [a, c]` compare whole node values.
+    // Identity-only comparisons (`b = c`, `b <> c`, `b IN [a, null, c]`,
+    // `b IS NULL`) project down to identity without loading properties (#1484).
     let equal = project(
         vec![],
         chain(Some(Predicate::ExpressionEq {
@@ -178,19 +183,73 @@ fn whole_node_uses_read_every_property() {
             value: variable("c"),
         })),
     );
-    assert_eq!(analyzed(equal), vec![expected(&[("a", &["id"])])]);
+    assert_eq!(
+        analyzed(equal),
+        vec![expected(&[("a", &["id"]), ("b", &[]), ("c", &[])])]
+    );
+    let not_equal = project(
+        vec![],
+        chain(Some(Predicate::ExpressionNotEq {
+            expression: variable("b"),
+            value: variable("c"),
+        })),
+    );
+    assert_eq!(
+        analyzed(not_equal),
+        vec![expected(&[("a", &["id"]), ("b", &[]), ("c", &[])])]
+    );
     let listed = project(
         vec![ProjectionExpression::Binary {
             left: Box::new(variable("b")),
             op: ScalarBinaryOp::In,
             right: Box::new(ProjectionExpression::List(vec![
                 variable("a"),
+                ProjectionExpression::Literal(Value::Null),
                 variable("c"),
             ])),
         }],
         chain(None),
     );
-    assert_eq!(analyzed(listed), vec![BTreeMap::new()]);
+    assert_eq!(
+        analyzed(listed),
+        vec![expected(&[("a", &["id"]), ("b", &[]), ("c", &[])])]
+    );
+    let is_null = project(
+        vec![ProjectionExpression::IsNull {
+            expression: Box::new(variable("b")),
+            negated: true,
+        }],
+        chain(None),
+    );
+    assert_eq!(
+        analyzed(is_null),
+        vec![expected(&[("a", &["id"]), ("b", &[]), ("c", &[])])]
+    );
+
+    // Comparing against a non-variable map or column still reads full properties.
+    let eq_map = project(
+        vec![],
+        chain(Some(Predicate::ExpressionEq {
+            expression: variable("b"),
+            value: ProjectionExpression::Column("other".into()),
+        })),
+    );
+    assert_eq!(
+        analyzed(eq_map),
+        vec![expected(&[("a", &["id"]), ("c", &[])])]
+    );
+    let in_mixed = project(
+        vec![ProjectionExpression::Binary {
+            left: Box::new(variable("b")),
+            op: ScalarBinaryOp::In,
+            right: Box::new(ProjectionExpression::List(vec![
+                variable("a"),
+                ProjectionExpression::Column("other".into()),
+            ])),
+        }],
+        chain(None),
+    );
+    assert_eq!(analyzed(in_mixed), vec![expected(&[("c", &[])])]);
 
     // A column of the same name may carry the whole node.
     let column = project(
@@ -574,6 +633,9 @@ fn imported_and_variable_length_relationships_are_not_projected() {
                 min_hops: 1,
                 max_hops: 2,
                 target: node("c", &[]),
+                hop_predicate: None,
+                materialize_relationships: false,
+                path_variable: None,
             },
         ],
         predicate: None,
@@ -704,4 +766,516 @@ fn unwind_consumes_only_an_unread_source_column() {
             "{case}: {decisions:?}"
         );
     }
+}
+
+#[test]
+fn bounded_hop_predicate_prunes_dead_relationship_list_and_projects_edge_props() {
+    let make_plan = |output: ProjectionExpression| -> PhysicalPlan {
+        let hop_predicate = Box::new(Predicate::PropertyCompare {
+            variable: "r".into(),
+            property: "x".into(),
+            op: hawdb_plan_cypher::ComparisonOp::Gt,
+            value: Value::Int(0),
+        });
+        PhysicalPlan::ProjectExec {
+            items: vec![Projection {
+                expression: output,
+                name: "out".into(),
+            }],
+            input: Box::new(PhysicalPlan::GraphMatchExec {
+                program: GraphMatchProgram {
+                    imports: Vec::new(),
+                    introduced: vec!["a".into(), "r".into(), "b".into()],
+                    projected_nodes: BTreeMap::new(),
+                    projected_relationships: BTreeMap::new(),
+                    predicate_steps: Vec::new(),
+                    edge_predicates: Vec::new(),
+                    steps: vec![
+                        GraphMatchStep::Node(node("a", &[])),
+                        GraphMatchStep::Expand {
+                            source: "a".into(),
+                            relationship: Some("r".into()),
+                            rel_type: "T".into(),
+                            rel_types: Vec::new(),
+                            properties: BTreeMap::new(),
+                            direction: RelationshipDirection::Outgoing,
+                            min_hops: 1,
+                            max_hops: 3,
+                            target: node("b", &[]),
+                            hop_predicate: Some(hop_predicate),
+                            materialize_relationships: true,
+                            path_variable: None,
+                        },
+                    ],
+                    predicate: None,
+                    optional: false,
+                    hash_join: None,
+                    id_set_conjuncts: Vec::new(),
+                    seeded_union: Vec::new(),
+                },
+                input: None,
+            }),
+        }
+    };
+
+    // Dead `r`: materialize_relationships pruned to false, only `x` projected.
+    let dead = project_graph_match_reads(
+        make_plan(ProjectionExpression::Property {
+            variable: "b".into(),
+            property: "id".into(),
+        }),
+        &mut Vec::new(),
+    );
+    let PhysicalPlan::ProjectExec { input, .. } = dead else {
+        panic!("expected ProjectExec");
+    };
+    let PhysicalPlan::GraphMatchExec { program, .. } = *input else {
+        panic!("expected GraphMatchExec");
+    };
+    let GraphMatchStep::Expand {
+        materialize_relationships,
+        ..
+    } = &program.steps[1]
+    else {
+        panic!("expected Expand");
+    };
+    assert!(!materialize_relationships);
+    assert_eq!(
+        program.projected_relationships.get("r"),
+        Some(&BTreeSet::from(["x".to_string()]))
+    );
+
+    // Live `r`: materialize_relationships stays true and full record is kept.
+    let live = project_graph_match_reads(
+        make_plan(ProjectionExpression::ListFunction {
+            function: hawdb_core::ListFunction::Size,
+            arguments: vec![ProjectionExpression::Column("r".into())],
+        }),
+        &mut Vec::new(),
+    );
+    let PhysicalPlan::ProjectExec { input, .. } = live else {
+        panic!("expected ProjectExec");
+    };
+    let PhysicalPlan::GraphMatchExec { program, .. } = *input else {
+        panic!("expected GraphMatchExec");
+    };
+    let GraphMatchStep::Expand {
+        materialize_relationships,
+        ..
+    } = &program.steps[1]
+    else {
+        panic!("expected Expand");
+    };
+    assert!(materialize_relationships);
+    assert!(!program.projected_relationships.contains_key("r"));
+}
+
+#[test]
+fn shortest_path_projection_mode_narrows_to_length_and_node_properties() {
+    use hawdb_plan_cypher::{
+        GraphMatchShortestPath, PathFunction, ShortestPathProjectionMode, ShortestPathSelection,
+    };
+
+    let make_plan = |expr: ProjectionExpression| {
+        let program = GraphMatchProgram {
+            imports: Vec::new(),
+            introduced: vec!["a".into(), "b".into(), "p".into()],
+            projected_nodes: BTreeMap::new(),
+            projected_relationships: BTreeMap::new(),
+            steps: vec![
+                GraphMatchStep::Node(node("a", &[])),
+                GraphMatchStep::Node(node("b", &[])),
+                GraphMatchStep::ShortestPath(Box::new(GraphMatchShortestPath {
+                    path: "p".into(),
+                    source: "a".into(),
+                    target: "b".into(),
+                    rel_type: "KNOWS".into(),
+                    direction: RelationshipDirection::Outgoing,
+                    min_hops: 1,
+                    max_hops: 4,
+                    bounded: true,
+                    selection: ShortestPathSelection::Any,
+                    projection: ShortestPathProjectionMode::Full,
+                })),
+            ],
+            predicate: None,
+            predicate_steps: Vec::new(),
+            edge_predicates: Vec::new(),
+            optional: false,
+            hash_join: None,
+            id_set_conjuncts: Vec::new(),
+            seeded_union: Vec::new(),
+        };
+        PhysicalPlan::ProjectExec {
+            items: vec![Projection {
+                expression: expr,
+                name: "out".into(),
+            }],
+            input: Box::new(PhysicalPlan::GraphMatchExec {
+                program,
+                input: None,
+            }),
+        }
+    };
+
+    let mode_for = |expr: ProjectionExpression| {
+        let plan = project_graph_match_reads(make_plan(expr), &mut Vec::new());
+        let PhysicalPlan::ProjectExec { input, .. } = plan else {
+            panic!("expected ProjectExec");
+        };
+        let PhysicalPlan::GraphMatchExec { program, .. } = *input else {
+            panic!("expected GraphMatchExec");
+        };
+        let GraphMatchStep::ShortestPath(step) = &program.steps[2] else {
+            panic!("expected ShortestPath");
+        };
+        step.projection.clone()
+    };
+
+    // length(p) -> LengthOnly.
+    assert_eq!(
+        mode_for(ProjectionExpression::Path {
+            function: PathFunction::Length,
+            column: "p".into(),
+        }),
+        ShortestPathProjectionMode::LengthOnly
+    );
+
+    // CASE p IS NULL WHEN true THEN -1 ELSE length(p) END -> LengthOnly.
+    assert_eq!(
+        mode_for(ProjectionExpression::Case {
+            operand: Some(Box::new(ProjectionExpression::IsNull {
+                expression: Box::new(ProjectionExpression::Column("p".into())),
+                negated: false,
+            })),
+            branches: vec![(
+                ProjectionExpression::Literal(hawdb_core::Value::Bool(true)),
+                ProjectionExpression::Literal(hawdb_core::Value::Int(-1)),
+            )],
+            otherwise: Some(Box::new(ProjectionExpression::Path {
+                function: PathFunction::Length,
+                column: "p".into(),
+            })),
+        }),
+        ShortestPathProjectionMode::LengthOnly
+    );
+
+    // properties(nodes(p), 'id') -> NodeProperties({"id"}).
+    assert_eq!(
+        mode_for(ProjectionExpression::Path {
+            function: PathFunction::NodeProperties("id".into()),
+            column: "p".into(),
+        }),
+        ShortestPathProjectionMode::NodeProperties(BTreeSet::from(["id".to_string()]))
+    );
+
+    // relationships(p) -> Full.
+    assert_eq!(
+        mode_for(ProjectionExpression::Path {
+            function: PathFunction::Relationships,
+            column: "p".into(),
+        }),
+        ShortestPathProjectionMode::Full
+    );
+
+    // Whole path variable -> Full.
+    assert_eq!(
+        mode_for(ProjectionExpression::Column("p".into())),
+        ShortestPathProjectionMode::Full
+    );
+}
+
+#[test]
+fn slot_retaining_aggregates_forward_only_upper_demand_for_variable_keys() {
+    use hawdb_plan_cypher::GraphGroupKeys;
+
+    let aggregate = |graph_keys, group_keys: Vec<(&str, &str)>, items: Vec<Aggregation>| {
+        PhysicalPlan::AggregateExec {
+            graph_keys,
+            group_keys: group_keys
+                .into_iter()
+                .map(|(expr, name)| Projection {
+                    expression: variable(expr),
+                    name: name.into(),
+                })
+                .collect(),
+            items,
+            input: Box::new(chain(None)),
+        }
+    };
+    let count_c = Aggregation {
+        function: AggregateFunction::Count,
+        target: AggregateTarget::Variable("c".into()),
+        distinct: false,
+        name: "cnt".into(),
+    };
+
+    // `WITH DISTINCT b` with identity-only downstream use projects `b` to `{}`.
+    let distinct_identity = project(
+        vec![ProjectionExpression::Id {
+            variable: "b".into(),
+        }],
+        aggregate(GraphGroupKeys::DistinctSlots, vec![("b", "b")], Vec::new()),
+    );
+    assert_eq!(
+        analyzed(distinct_identity),
+        vec![expected(&[("a", &["id"]), ("b", &[]), ("c", &[])])]
+    );
+
+    // `WITH b, count(c) AS cnt` reading `b.name` projects `b` to `{name}` and `c` to `{}`.
+    let slot_property = project(
+        vec![
+            property("b", "name"),
+            ProjectionExpression::Column("cnt".into()),
+        ],
+        aggregate(
+            GraphGroupKeys::Slots,
+            vec![("b", "b")],
+            vec![count_c.clone()],
+        ),
+    );
+    assert_eq!(
+        analyzed(slot_property),
+        vec![expected(&[("a", &["id"]), ("b", &["name"]), ("c", &[])])]
+    );
+
+    // Returning the whole node still reads every property of `b`.
+    for graph_keys in [GraphGroupKeys::Slots, GraphGroupKeys::DistinctSlots] {
+        let whole = project(
+            vec![variable("b")],
+            aggregate(graph_keys, vec![("b", "b")], Vec::new()),
+        );
+        assert_eq!(
+            analyzed(whole),
+            vec![expected(&[("a", &["id"]), ("c", &[])])]
+        );
+    }
+
+    // Swapped/renamed keys must not leak upper demand across names.
+    let swapped = project(
+        vec![property("a", "name"), property("b", "age")],
+        aggregate(
+            GraphGroupKeys::Slots,
+            vec![("a", "b"), ("b", "a")],
+            Vec::new(),
+        ),
+    );
+    assert_eq!(
+        analyzed(swapped),
+        vec![expected(&[
+            ("a", &["age", "id"]),
+            ("b", &["name"]),
+            ("c", &[])
+        ])]
+    );
+
+    // `GraphGroupKeys::Values` outputs entity maps and must read whole records.
+    let values = project(
+        vec![property("b", "name")],
+        aggregate(GraphGroupKeys::Values, vec![("b", "b")], vec![count_c]),
+    );
+    assert_eq!(
+        analyzed(values),
+        vec![expected(&[("a", &["id"]), ("c", &[])])]
+    );
+
+    // `DistinctExec` directly above `AggregateExec(Slots)` stays conservative.
+    let under_distinct = project(
+        vec![property("b", "name")],
+        PhysicalPlan::DistinctExec {
+            input: Box::new(aggregate(
+                GraphGroupKeys::Slots,
+                vec![("b", "b")],
+                Vec::new(),
+            )),
+        },
+    );
+    assert_eq!(
+        analyzed(under_distinct),
+        vec![expected(&[("a", &["id"]), ("c", &[])])]
+    );
+
+    // `AdjacencyExpandExec` above `WITH DISTINCT b` forwards identity-only
+    // demand on `b` through the slot-retaining aggregate to `GraphMatchExec`.
+    let under_expand = project(
+        vec![property("g", "id")],
+        PhysicalPlan::AdjacencyExpandExec {
+            source_variable: "b".into(),
+            source_label: String::new(),
+            rel_variable: Some("r2".into()),
+            rel_type: "R".into(),
+            rel_properties: BTreeMap::new(),
+            direction: RelationshipDirection::Outgoing,
+            target_variable: "g".into(),
+            target_label: String::new(),
+            min_hops: 1,
+            max_hops: 1,
+            optional: false,
+            graph_budget: None,
+            input: Box::new(aggregate(
+                GraphGroupKeys::DistinctSlots,
+                vec![("b", "b")],
+                Vec::new(),
+            )),
+        },
+    );
+    assert_eq!(
+        analyzed(under_expand),
+        vec![expected(&[("a", &["id"]), ("b", &[]), ("c", &[])])]
+    );
+}
+
+#[test]
+fn comparison_only_collect_rewrites_to_identity_when_same_kind_and_never_exposed() {
+    let collect_b = |distinct| PhysicalPlan::AggregateExec {
+        graph_keys: Default::default(),
+        group_keys: Vec::new(),
+        items: vec![Aggregation {
+            function: AggregateFunction::Collect,
+            target: AggregateTarget::Variable("b".into()),
+            distinct,
+            name: "bs".into(),
+        }],
+        input: Box::new(chain(None)),
+    };
+    let in_bs = |var: &str| ProjectionExpression::Binary {
+        left: Box::new(variable(var)),
+        op: ScalarBinaryOp::In,
+        right: Box::new(ProjectionExpression::Column("bs".into())),
+    };
+    let outer_match = |pred: Option<Predicate>, input: PhysicalPlan| PhysicalPlan::GraphMatchExec {
+        program: GraphMatchProgram {
+            imports: Vec::new(),
+            introduced: vec!["x".into(), "y".into()],
+            projected_nodes: BTreeMap::new(),
+            projected_relationships: BTreeMap::new(),
+            predicate_steps: Vec::new(),
+            edge_predicates: Vec::new(),
+            steps: vec![
+                GraphMatchStep::Node(node("x", &[])),
+                expand("x", None, node("y", &[])),
+            ],
+            predicate: pred,
+            optional: false,
+            hash_join: None,
+            id_set_conjuncts: Vec::new(),
+            seeded_union: Vec::new(),
+        },
+        input: Some(Box::new(input)),
+    };
+
+    // 1. `WITH collect(b) AS bs MATCH (x)-[:R]->(y) WHERE y IN bs RETURN y.id`
+    // rewrites both sides to `id(...)` and projects `b` to `{}`.
+    let pred = Predicate::ExpressionEq {
+        expression: in_bs("y"),
+        value: ProjectionExpression::Literal(Value::Bool(true)),
+    };
+    let plan = project_graph_match_reads(
+        project(
+            vec![property("y", "id")],
+            outer_match(Some(pred), collect_b(false)),
+        ),
+        &mut Vec::new(),
+    );
+    assert_eq!(
+        projections(&plan),
+        vec![
+            expected(&[("x", &[]), ("y", &["id"])]),
+            expected(&[("a", &["id"]), ("b", &[]), ("c", &[])]),
+        ]
+    );
+    let PhysicalPlan::ProjectExec { input: m, .. } = &plan else {
+        panic!("expected ProjectExec");
+    };
+    let PhysicalPlan::GraphMatchExec {
+        program,
+        input: agg,
+    } = m.as_ref()
+    else {
+        panic!("expected outer GraphMatchExec");
+    };
+    assert!(matches!(
+        &program.predicate,
+        Some(Predicate::ExpressionEq {
+            expression: ProjectionExpression::Binary { left, op: ScalarBinaryOp::In, right },
+            ..
+        }) if matches!(left.as_ref(), ProjectionExpression::Id { variable } if variable == "y")
+            && matches!(right.as_ref(), ProjectionExpression::Column(c) if c == "bs")
+    ));
+    let PhysicalPlan::AggregateExec { items, .. } = agg.as_deref().unwrap() else {
+        panic!("expected AggregateExec");
+    };
+    assert!(matches!(
+        &items[0].target,
+        AggregateTarget::Expression(ProjectionExpression::Id { variable }) if variable == "b"
+    ));
+
+    // 2. `WITH c, collect(DISTINCT b) AS bs RETURN c IN bs` rewrites and keeps `distinct = true`.
+    let collect_b_with_key = |key_var: &str, distinct: bool| PhysicalPlan::AggregateExec {
+        graph_keys: hawdb_plan_cypher::GraphGroupKeys::Slots,
+        group_keys: vec![Projection {
+            expression: variable(key_var),
+            name: key_var.into(),
+        }],
+        items: vec![Aggregation {
+            function: AggregateFunction::Collect,
+            target: AggregateTarget::Variable("b".into()),
+            distinct,
+            name: "bs".into(),
+        }],
+        input: Box::new(chain(None)),
+    };
+    let distinct_plan = project_graph_match_reads(
+        project(vec![in_bs("c")], collect_b_with_key("c", true)),
+        &mut Vec::new(),
+    );
+    assert_eq!(
+        projections(&distinct_plan),
+        vec![expected(&[("a", &["id"]), ("b", &[]), ("c", &[])])]
+    );
+    let PhysicalPlan::ProjectExec { input: agg, .. } = &distinct_plan else {
+        panic!("expected ProjectExec");
+    };
+    let PhysicalPlan::AggregateExec { items, .. } = agg.as_ref() else {
+        panic!("expected AggregateExec");
+    };
+    assert!(items[0].distinct);
+    assert!(matches!(
+        &items[0].target,
+        AggregateTarget::Expression(ProjectionExpression::Id { variable }) if variable == "b"
+    ));
+
+    // 3. Disqualified cases must NOT rewrite (`b` stays Whole / omitted from `projected_nodes`):
+    //    (a) `bs` returned alongside `c IN bs`
+    let also_returned = project_graph_match_reads(
+        project(
+            vec![in_bs("c"), ProjectionExpression::Column("bs".into())],
+            collect_b_with_key("c", false),
+        ),
+        &mut Vec::new(),
+    );
+    assert_eq!(
+        projections(&also_returned),
+        vec![expected(&[("a", &["id"])])]
+    );
+    //    (b) `DISTINCT` above `bs`
+    let under_distinct = project_graph_match_reads(
+        PhysicalPlan::DistinctExec {
+            input: Box::new(project(vec![in_bs("c")], collect_b_with_key("c", false))),
+        },
+        &mut Vec::new(),
+    );
+    assert_eq!(
+        projections(&under_distinct),
+        vec![expected(&[("a", &["id"])])]
+    );
+    //    (c) Entity-kind mismatch (`r` is a Relationship, `b` is a Node)
+    let kind_mismatch = project_graph_match_reads(
+        project(vec![in_bs("r")], collect_b_with_key("r", false)),
+        &mut Vec::new(),
+    );
+    assert_eq!(
+        projections(&kind_mismatch),
+        vec![expected(&[("a", &["id"]), ("c", &[])])]
+    );
 }

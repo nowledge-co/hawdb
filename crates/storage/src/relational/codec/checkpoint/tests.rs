@@ -645,17 +645,15 @@ fn checkpoint_units_relational_mount_preserves_complete_rows_schemas_and_index_m
             expected.state.materialized_index_postings_resident
         );
         for name in actual.state.schemas.keys() {
-            let actual_indexes = &actual.state.segments.get(name).unwrap().indexes;
-            let expected_indexes = &expected.state.segments.get(name).unwrap().indexes;
+            let actual_indexes = &actual.state.segments.get(name.as_str()).unwrap().indexes;
+            let expected_indexes = &expected.state.segments.get(name.as_str()).unwrap().indexes;
             assert_eq!(
                 actual_indexes.keys().collect::<Vec<_>>(),
                 expected_indexes.keys().collect::<Vec<_>>()
             );
             let postings = |index: &crate::relational::RelationalIndexPages| {
                 index
-                    .pages
-                    .iter()
-                    .flat_map(|page| page.iter())
+                    .iter_entries()
                     .map(|(key, postings)| {
                         (key.clone(), postings.iter().cloned().collect::<Vec<_>>())
                     })

@@ -31,6 +31,7 @@ pub struct ExecutionRequest<'a> {
     host_scorer: Option<&'a dyn crate::scoring::HostScorerProvider>,
     statement_clock: Option<hawdb_core::temporal::OffsetDateTime>,
     csv_import: Option<&'a crate::load_csv::CsvImportPolicy>,
+    capture_process_memory: bool,
 }
 
 impl<'a> ExecutionRequest<'a> {
@@ -49,7 +50,25 @@ impl<'a> ExecutionRequest<'a> {
             host_scorer: None,
             statement_clock: None,
             csv_import: None,
+            capture_process_memory: true,
         }
+    }
+
+    /// Controls whether execution captures start/end OS process-memory
+    /// snapshots (`getrusage`, `/proc/self/statm`, or Mach `task_info`).
+    ///
+    /// Defaults to `true` so direct executor and profiled callers keep
+    /// populated resident-memory metrics; unprofiled query facades can disable
+    /// it to avoid per-query OS syscalls.
+    #[doc(hidden)]
+    pub fn with_process_memory_sampling(mut self, enabled: bool) -> Self {
+        self.capture_process_memory = enabled;
+        self
+    }
+
+    #[doc(hidden)]
+    pub fn capture_process_memory(self) -> bool {
+        self.capture_process_memory
     }
 
     /// Allows `LOAD CSV` sources beneath the policy's import directory.

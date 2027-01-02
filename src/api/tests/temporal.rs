@@ -991,3 +991,381 @@ fn clock_reading_timezone_maps_are_not_replayed_from_the_plan_cache() {
     });
     assert_eq!(row["dt"], datetime("2026-10-31T13:00:00+01:00"));
 }
+
+#[test]
+fn empty_and_unrelated_timezone_map_parameters_still_hit_the_plan_cache() {
+    let mut db = database();
+    db.query("CREATE (:Event {id: 1, at: datetime('2026-10-30T13:00:00Z')})")
+        .unwrap();
+    let empty_props = params(&[("props", Value::Map(BTreeMap::new()))]);
+    let tz_props = params(&[(
+        "props",
+        Value::Map(BTreeMap::from([(
+            "timezone".to_string(),
+            Value::String("+01:00".into()),
+        )])),
+    )]);
+    // Non-temporal queries with `{}` or `{timezone: ...}` must hit the cache.
+    let non_temporal = "MATCH (e:Event) RETURN e.id AS id, $props AS props";
+    assert_eq!(
+        db.explain_query_with_params(non_temporal, &empty_props)
+            .unwrap()
+            .plan_cache_lookup,
+        PlanCacheLookup::Miss
+    );
+    assert_eq!(
+        db.explain_query_with_params(non_temporal, &empty_props)
+            .unwrap()
+            .plan_cache_lookup,
+        PlanCacheLookup::Hit
+    );
+    // A different map shape (`{timezone: ...}`) misses once, then hits too.
+    assert_eq!(
+        db.explain_query_with_params(non_temporal, &tz_props)
+            .unwrap()
+            .plan_cache_lookup,
+        PlanCacheLookup::Miss
+    );
+    assert_eq!(
+        db.explain_query_with_params(non_temporal, &tz_props)
+            .unwrap()
+            .plan_cache_lookup,
+        PlanCacheLookup::Hit
+    );
+
+    // An unrelated empty `$props` must still hit the cache even when the query
+    // also calls a temporal constructor with a non-clock-reading `$fixed` map.
+    let mixed_query = "MATCH (e:Event) RETURN $props AS props, datetime($fixed) AS dt";
+    let mixed_params = params(&[
+        ("props", Value::Map(BTreeMap::new())),
+        (
+            "fixed",
+            Value::Map(BTreeMap::from([
+                ("year".to_string(), Value::Int(2026)),
+                ("month".to_string(), Value::Int(10)),
+                ("day".to_string(), Value::Int(30)),
+            ])),
+        ),
+    ]);
+    assert_eq!(
+        db.explain_query_with_params(mixed_query, &mixed_params)
+            .unwrap()
+            .plan_cache_lookup,
+        PlanCacheLookup::Miss
+    );
+    assert_eq!(
+        db.explain_query_with_params(mixed_query, &mixed_params)
+            .unwrap()
+            .plan_cache_lookup,
+        PlanCacheLookup::Hit
+    );
+
+    // A clock-reading map (`{}` or `{timezone: ...}`) passed directly to a
+    // temporal constructor must still bypass the plan cache.
+    let empty_tz = params(&[("tz", Value::Map(BTreeMap::new()))]);
+    let exact_tz = params(&[(
+        "tz",
+        Value::Map(BTreeMap::from([(
+            "timezone".to_string(),
+            Value::String("+01:00".into()),
+        )])),
+    )]);
+    for query in [
+        "MATCH (e:Event) WHERE e.at < datetime($tz) RETURN e.id AS id",
+        "RETURN datetime($tz) AS dt",
+        "MATCH (e:Event) RETURN COALESCE(e.at, datetime($tz)) AS dt",
+    ] {
+        for p in [&empty_tz, &exact_tz] {
+            assert!(
+                matches!(
+                    db.explain_query_with_params(query, p)
+                        .unwrap()
+                        .plan_cache_lookup,
+                    PlanCacheLookup::Bypass(_)
+                ),
+                "expected bypass for {query} with {p:?}"
+            );
+        }
+    }
+
+    // Exact key matching: `{TIMEZONE: ...}` does not match the constructor's
+    // `key == "timezone"` check and is not treated as a clock read.
+    let upper_tz = params(&[(
+        "tz",
+        Value::Map(BTreeMap::from([(
+            "TIMEZONE".to_string(),
+            Value::String("+01:00".into()),
+        )])),
+    )]);
+    assert_eq!(
+        db.explain_query_with_params(
+            "MATCH (e:Event) WHERE e.at < datetime($tz) RETURN e.id AS id",
+            &upper_tz
+        )
+        .unwrap()
+        .plan_cache_lookup,
+        PlanCacheLookup::Miss
+    );
+}
+
+#[test]
+fn fuzzy_date_bounds_fold_cache_by_exact_value_and_prune_source_segments() {
+    let mut db = database();
+    let q1 = params(&[("q", Value::String("2024-Q1".into()))]);
+    let q2 = params(&[("q", Value::String("2024-Q2".into()))]);
+    let q3 = params(&[("q", Value::String("2024-Q3".into()))]);
+    let bad_q = params(&[("q", Value::String("2024-Q5".into()))]);
+    db.query("CREATE (:Event {id: 1, on: date('2024-02-15'), at: datetime('2024-06-10T02:00:00+02:00')})").unwrap();
+    db.query("CREATE (:Event {id: 2, on: date('2024-08-15'), at: datetime('2024-06-10T00:00:00-02:00')})").unwrap();
+    db.query(
+        "CREATE (:Event {id: 3, on: date('2024-10-01'), at: datetime('2024-06-10T03:00:00Z')})",
+    )
+    .unwrap();
+
+    let row = single_row(&mut db, "RETURN date.bounds('2024-Q3') AS b");
+    let Value::Map(bounds) = &row["b"] else {
+        panic!("expected map, got {:?}", row["b"]);
+    };
+    assert_eq!(bounds["start"], date("2024-07-01"));
+    assert_eq!(bounds["end"], date("2024-10-01"));
+    assert_eq!(bounds["precision"], Value::String("quarter".into()));
+
+    let row = single_row_with(&mut db, "RETURN datetime.bounds($q, '+02:00') AS b", &q3);
+    let Value::Map(dt_bounds) = &row["b"] else {
+        panic!("expected map, got {:?}", row["b"]);
+    };
+    assert_eq!(dt_bounds["start"], datetime("2024-07-01T00:00:00+02:00"));
+    assert_eq!(dt_bounds["end"], datetime("2024-10-01T00:00:00+02:00"));
+    assert_eq!(dt_bounds["precision"], Value::String("quarter".into()));
+
+    // Constant-folded WHERE bounds become native PropertyCompare and keep
+    // exact parameter values isolated in the plan cache.
+    let window_query =
+        "MATCH (e:Event) WHERE e.on >= date.bounds($q).start AND e.on < date.bounds($q).end RETURN e.id AS id";
+    let explained = format!(
+        "{:?}",
+        db.explain_query_with_params(window_query, &q3)
+            .unwrap()
+            .physical_plan
+    );
+    assert!(!explained.contains("TemporalFunction"), "{explained}");
+    assert!(explained.contains("PropertyCompare"), "{explained}");
+    let before_q1 = db.plan_cache_stats().unwrap();
+    assert_eq!(ids(&mut db, window_query, &q1), vec![Value::Int(1)]);
+    let after_q1 = db.plan_cache_stats().unwrap();
+    assert_eq!(after_q1.misses, before_q1.misses + 1);
+    assert_eq!(ids(&mut db, window_query, &q2), Vec::<Value>::new());
+    let after_q2 = db.plan_cache_stats().unwrap();
+    assert_eq!(after_q2.misses, after_q1.misses + 1);
+    assert_eq!(ids(&mut db, window_query, &q3), vec![Value::Int(2)]);
+    let after_q3_hit = db.plan_cache_stats().unwrap();
+    assert_eq!(after_q3_hit.hits, after_q2.hits + 1);
+    assert_eq!(ids(&mut db, window_query, &q1), vec![Value::Int(1)]);
+    let after_q1_hit = db.plan_cache_stats().unwrap();
+    assert_eq!(after_q1_hit.hits, after_q3_hit.hits + 1);
+
+    // An invalid first parameter value must not poison folding of later valid ones.
+    let bad_first = "MATCH (e:Event) WHERE e.on >= date.bounds($q).start RETURN e.id AS id";
+    assert!(db.query_with_params(bad_first, &bad_q).is_err());
+    let valid_plan = format!(
+        "{:?}",
+        db.explain_query_with_params(bad_first, &q1)
+            .unwrap()
+            .physical_plan
+    );
+    assert!(!valid_plan.contains("TemporalFunction"), "{valid_plan}");
+    assert!(valid_plan.contains("PropertyCompare"), "{valid_plan}");
+
+    // Persistent Source checkpoint + reopen preserves exact DateTime offset
+    // boundary matches while using per-tag temporal segment zone maps.
+    let path = TestDir::new("temporal_source_zone_map");
+    {
+        let mut persistent = Database::open(&path).unwrap();
+        persistent
+            .query("CREATE (:Source {id: 's1', on: date('2024-06-10'), at: datetime('2024-06-10T02:00:00+02:00')})")
+            .unwrap();
+        persistent
+            .query("CREATE (:Source {id: 's2', on: date('2024-06-12'), at: datetime('2024-06-10T00:00:00-02:00')})")
+            .unwrap();
+        persistent.checkpoint().unwrap();
+    }
+    let mut reopened = Database::open_with_config(
+        &path,
+        DatabaseConfig {
+            storage_residency_mode: hawdb_storage::config::StorageResidencyMode::OutOfCore,
+            ..DatabaseConfig::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(
+        ids(
+            &mut reopened,
+            "MATCH (s:Source) WHERE s.on = date('2024-06-13') RETURN s.id AS id",
+            &BTreeMap::new()
+        ),
+        Vec::<Value>::new()
+    );
+    assert_eq!(
+        ids(
+            &mut reopened,
+            "MATCH (s:Source) WHERE s.at > datetime('2024-06-10T00:00:00Z') RETURN s.id AS id",
+            &BTreeMap::new()
+        ),
+        vec![Value::String("s1".into()), Value::String("s2".into())]
+    );
+    assert_eq!(
+        ids(
+            &mut reopened,
+            "MATCH (s:Source) WHERE s.at < datetime('2024-06-10T02:00:00Z') RETURN s.id AS id",
+            &BTreeMap::new()
+        ),
+        vec![Value::String("s1".into()), Value::String("s2".into())]
+    );
+    assert_eq!(
+        ids(
+            &mut reopened,
+            "MATCH (s:Source) WHERE s.at > datetime('2024-06-10T02:00:00Z') RETURN s.id AS id",
+            &BTreeMap::new()
+        ),
+        Vec::<Value>::new()
+    );
+    // Equal-UTC distinct-offset tie-breaking: +02:00 sorts after Z at the same
+    // UTC instant, and -02:00 sorts before Z.
+    assert_eq!(
+        ids(
+            &mut reopened,
+            "MATCH (s:Source) WHERE s.at > datetime('2024-06-10T02:00:00+02:00') RETURN s.id AS id",
+            &BTreeMap::new()
+        ),
+        vec![Value::String("s2".into())]
+    );
+    assert_eq!(
+        ids(
+            &mut reopened,
+            "MATCH (s:Source) WHERE s.at < datetime('2024-06-10T00:00:00-02:00') RETURN s.id AS id",
+            &BTreeMap::new()
+        ),
+        vec![Value::String("s1".into())]
+    );
+}
+
+#[test]
+fn bounds_reject_non_ascii_tokens_in_parameters() {
+    let mut db = database();
+    for (expression, input) in [
+        ("date.bounds($q)", "202\u{e9}"),
+        ("datetime.bounds($q)", "2024-01-01T1\u{e9}0"),
+        ("datetime.bounds($q)", "2024-01-01T12+1\u{e9}0"),
+        ("datetime.bounds('2024', $q)", "+1\u{e9}0"),
+    ] {
+        let query = format!("MATCH (x:One) RETURN {expression} AS b");
+        let args = params(&[("q", Value::String(input.into()))]);
+        let error = db.query_with_params(&query, &args).unwrap_err();
+        assert!(
+            matches!(&error, HawDBError::Execution(message) if message.contains(input)),
+            "{query}: {error}"
+        );
+    }
+    let row = single_row(&mut db, "RETURN date.bounds('2024-02').end AS last");
+    assert_eq!(row["last"], date("2024-03-01"));
+}
+
+#[test]
+fn cross_type_temporal_ordering_is_null_while_equality_and_offset_timestamp_stay_defined() {
+    let mut db = database();
+    db.query_with_params(
+        "CREATE (:Mixed {id: 1, ts: timestamp('2026-01-01T12:00:00Z')})",
+        &BTreeMap::new(),
+    )
+    .unwrap();
+    db.query_with_params(
+        "CREATE (:Mixed {id: 2, ts: datetime('2026-01-01T12:00:00Z')})",
+        &BTreeMap::new(),
+    )
+    .unwrap();
+    db.query_with_params(
+        "CREATE (:Mixed {id: 3, ts: localdatetime('2026-01-01T12:00:00')})",
+        &BTreeMap::new(),
+    )
+    .unwrap();
+    db.query_with_params(
+        "CREATE (:Mixed {id: 4, ts: date('2026-01-01')})",
+        &BTreeMap::new(),
+    )
+    .unwrap();
+
+    // timestamp() returns INT64 UTC epoch nanoseconds and normalizes explicit offsets.
+    let offsets = single_row(
+        &mut db,
+        "RETURN timestamp('2026-01-01T12:00:00Z') AS utc, \
+                timestamp('2026-01-01T12:00:00+00:00') AS plus_zero, \
+                timestamp('2026-01-01T07:00:00-05:00') AS minus_five, \
+                timestamp('2026-01-01T14:00:00+02:00') AS plus_two, \
+                timestamp('2026-01-01T12:00:00') AS naive",
+    );
+    let expected_nanos = Value::Int(1_767_268_800_000_000_000);
+    for col in ["utc", "plus_zero", "minus_five", "plus_two", "naive"] {
+        assert_eq!(offsets[col], expected_nanos, "{col}: {:?}", offsets[col]);
+    }
+
+    // Cross-type temporal ordering returns NULL in RETURN and filters out rows under WHERE and WHERE NOT.
+    let proj = single_row(
+        &mut db,
+        "RETURN timestamp('2026-01-01T12:00:00Z') < datetime('2026-01-01T12:00:00Z') AS int_lt_dt, \
+                datetime('2026-01-01T12:00:00Z') >= timestamp('2026-01-01T12:00:00Z') AS dt_gte_int, \
+                date('2026-01-01') < localdatetime('2026-01-01T00:00:00') AS d_lt_ldt, \
+                datetime('2026-01-01T12:00:00Z') <= localdatetime('2026-01-01T12:00:00') AS dt_lte_ldt, \
+                date('2026-01-01') > '2025-01-01' AS d_gt_str, \
+                timestamp('2026-01-01T12:00:00Z') = datetime('2026-01-01T12:00:00Z') AS int_eq_dt, \
+                timestamp('2026-01-01T12:00:00Z') <> datetime('2026-01-01T12:00:00Z') AS int_neq_dt, \
+                date('2026-01-01') = localdatetime('2026-01-01T00:00:00') AS d_eq_ldt, \
+                date('2026-01-01') <> localdatetime('2026-01-01T00:00:00') AS d_neq_ldt",
+    );
+    for col in [
+        "int_lt_dt",
+        "dt_gte_int",
+        "d_lt_ldt",
+        "dt_lte_ldt",
+        "d_gt_str",
+    ] {
+        assert_eq!(proj[col], Value::Null, "{col}: {:?}", proj[col]);
+    }
+    assert_eq!(proj["int_eq_dt"], Value::Bool(false));
+    assert_eq!(proj["int_neq_dt"], Value::Bool(true));
+    assert_eq!(proj["d_eq_ldt"], Value::Bool(false));
+    assert_eq!(proj["d_neq_ldt"], Value::Bool(true));
+
+    // Only the DateTime row (id=2) matches a DateTime bound; mixed Int/LocalDateTime/Date rows are NULL.
+    assert_eq!(
+        ids(
+            &mut db,
+            "MATCH (m:Mixed) WHERE m.ts <= datetime('2026-01-01T12:00:00Z') RETURN m.id AS id ORDER BY id",
+            &BTreeMap::new()
+        ),
+        vec![Value::Int(2)]
+    );
+    assert!(ids(
+        &mut db,
+        "MATCH (m:Mixed) WHERE NOT m.ts <= datetime('2026-01-01T12:00:00Z') RETURN m.id AS id ORDER BY id",
+        &BTreeMap::new()
+    )
+    .is_empty());
+
+    // ORDER BY, min(), and max() continue to use Value's total order across mixed Int + temporal columns.
+    let ordered = db
+        .query_with_params(
+            "MATCH (m:Mixed) RETURN m.id AS id ORDER BY m.ts ASC",
+            &BTreeMap::new(),
+        )
+        .unwrap();
+    assert_eq!(
+        column(&ordered, "id"),
+        vec![Value::Int(1), Value::Int(4), Value::Int(3), Value::Int(2)]
+    );
+    let agg = single_row(
+        &mut db,
+        "MATCH (m:Mixed) RETURN min(m.ts) AS lo, max(m.ts) AS hi",
+    );
+    assert_eq!(agg["lo"], expected_nanos);
+    assert_eq!(agg["hi"], datetime("2026-01-01T12:00:00Z"));
+}

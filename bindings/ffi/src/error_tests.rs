@@ -29,7 +29,7 @@ fn resource_fields_survive_embedded_and_direct_error_delivery() {
         requested: 9,
         used: u64::MAX - 8,
         budget: u64::MAX,
-        budget_option: "ExecutionMemoryConfig.max_total_spill_bytes",
+        budget_option: hawdb::ResourceBudgetOption::ExecutionMemoryConfigMaxTotalSpillBytes,
         message: "spill budget refused".into(),
         retryable: false,
     });
@@ -63,11 +63,12 @@ fn retryable_resource_refusal_carries_the_retryable_key() {
             resource: ResourceBudgetKind::MemoryBytes,
             scope: ResourceBudgetScope::Operator,
             owner: "relational row checkpoint capture".into(),
-            memory_class: Some("checkpoint_working_memory"),
+            memory_class: Some(hawdb::MemoryClass::CheckpointWorkingMemory),
             requested: 4096,
             used: 0,
             budget: 1024,
-            budget_option: "RuntimeTaskContext.memory_reservation.memory_bytes",
+            budget_option:
+                hawdb::ResourceBudgetOption::RuntimeTaskContextMemoryReservationMemoryBytes,
             message: "checkpoint memory refused".into(),
             retryable,
         });
@@ -716,4 +717,100 @@ fn out_of_core_delta_and_wal_limits_carry_their_sizes() {
         storage.get("out_of_core_delta_limit").is_none(),
         "{storage}"
     );
+}
+
+#[test]
+fn search_projection_integrity_reports_its_kind_and_is_not_retryable() {
+    let error = HawDBError::SearchProjectionIntegrity {
+        detail: "search segment 3 vector payload checksum mismatch".into(),
+        artifact: Some(hawdb::SearchProjectionArtifact {
+            kind: "segment_vector_payload".into(),
+            path: "search_projection_vector_payloads.7.hawdb".into(),
+        }),
+    };
+    assert_eq!(error.code(), "search_projection_integrity");
+    assert!(!error.is_retryable());
+    let delivered_error = delivered(FfiError::open(&error));
+    assert_eq!(delivered_error["kind"], "search_projection_integrity");
+    assert!(delivered_error["message"]
+        .as_str()
+        .unwrap()
+        .contains("search_projection_vector_payloads.7.hawdb"));
+}
+
+#[test]
+fn disk_capacity_errors_carry_structured_metadata_without_changing_other_errors() {
+    for (kind, kind_str, sqlstate) in [
+        (
+            hawdb::DiskCapacityErrorKind::Admission,
+            "admission",
+            "53000",
+        ),
+        (
+            hawdb::DiskCapacityErrorKind::StorageFull,
+            "storage_full",
+            "53100",
+        ),
+        (
+            hawdb::DiskCapacityErrorKind::QuotaExceeded,
+            "quota_exceeded",
+            "53100",
+        ),
+        (
+            hawdb::DiskCapacityErrorKind::ProbeUnavailable,
+            "probe_unavailable",
+            "58030",
+        ),
+    ] {
+        for (recovery, recovery_str, os_code) in [
+            (
+                hawdb::DiskCapacityRecovery::RetryAfterSpaceAvailable,
+                "retry_after_space_available",
+                None,
+            ),
+            (
+                hawdb::DiskCapacityRecovery::ReopenRequired,
+                "reopen_required",
+                Some(28),
+            ),
+        ] {
+            let source = HawDBError::DiskCapacity(hawdb::DiskCapacityError {
+                kind,
+                recovery,
+                operation: "wal_admission".into(),
+                os_code,
+                message: "volume below threshold".into(),
+            });
+            assert!(!source.is_retryable());
+            for payload in [
+                delivered(FfiError::open(&source)),
+                delivered(FfiError::query(&EmbeddedQueryError::Database(
+                    source.clone(),
+                ))),
+                serde_json::from_str::<serde_json::Value>(&error_to_json_string(FfiError::open(
+                    &source,
+                )))
+                .unwrap(),
+                serde_json::from_str::<serde_json::Value>(&error_to_json_string(FfiError::query(
+                    &EmbeddedQueryError::Database(source),
+                )))
+                .unwrap(),
+            ] {
+                assert_eq!(payload["kind"], "disk_capacity");
+                assert!(payload.get("retryable").is_none(), "{payload}");
+                assert_eq!(
+                    payload["disk_capacity"],
+                    json!({
+                        "kind": kind_str,
+                        "recovery": recovery_str,
+                        "operation": "wal_admission",
+                        "sqlstate": sqlstate,
+                        "os_code": os_code,
+                    })
+                );
+            }
+        }
+    }
+    let ordinary = delivered(FfiError::open(&HawDBError::Storage("ordinary".into())));
+    assert!(ordinary.get("disk_capacity").is_none(), "{ordinary}");
 }

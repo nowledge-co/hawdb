@@ -548,7 +548,7 @@ fn rejects_unsupported_manifest_storage_version() {
     }
     rewrite_checksummed_file(
         &path.join("manifest.hawdb"),
-        "version\thawdb-storage-v3\n",
+        "version\thawdb-storage-v4\n",
         "version\thawdb-storage-v0\n",
         "manifest",
     );
@@ -560,7 +560,7 @@ fn rejects_unsupported_manifest_storage_version() {
         HawDBError::UnsupportedStorageFormat(hawdb_core::StorageFormatError::UnsupportedVersion {
             format: hawdb_core::STORAGE_MANIFEST_FORMAT,
             found: 0,
-            supported: 3,
+            supported: 4,
         })
     );
     std::fs::remove_dir_all(path).unwrap();
@@ -3116,7 +3116,7 @@ fn delta_unique_validation_scaling_probe() {
 
 #[test]
 fn wal_ops_touched_records_scopes_pure_data_and_rejects_ddl() {
-    use super::wal_ops_touched_records;
+    use super::{wal_ops_are_pure_data, wal_ops_touched_records};
 
     let data = [
         WalOp::CreateNode {
@@ -3130,6 +3130,7 @@ fn wal_ops_touched_records_scopes_pure_data_and_rejects_ddl() {
             value: Value::Int(1),
         },
     ];
+    assert!(wal_ops_are_pure_data(&data));
     let touched = wal_ops_touched_records(&data).unwrap();
     assert!(touched.nodes.contains(&NodeId(1)));
     assert!(touched.nodes.contains(&NodeId(2)));
@@ -3146,7 +3147,12 @@ fn wal_ops_touched_records_scopes_pure_data_and_rejects_ddl() {
             property: "k".to_string(),
         },
     ];
+    assert!(!wal_ops_are_pure_data(&ddl));
     assert!(wal_ops_touched_records(&ddl).is_none());
+
+    let nested_ddl = [WalOp::Batch(ddl.to_vec())];
+    assert!(!wal_ops_are_pure_data(&nested_ddl));
+    assert!(wal_ops_touched_records(&nested_ddl).is_none());
 }
 
 /// A non-branch store whose checkpoint fails once the manifest write has
@@ -3219,4 +3225,1288 @@ fn non_branch_checkpoint_failure_after_manifest_write_refuses_writes_until_reope
         let memory = catalog.label_id("Memory").unwrap();
         assert_eq!(store.scan_nodes(Some(memory)).count(), 2, "{name}");
     }
+}
+
+#[test]
+fn indexed_unique_validation_catches_collisions_and_handles_touched_swaps() {
+    let path = unique_test_dir("indexed_unique_validation");
+    let mut catalog = Catalog::default();
+    let mut store = GraphStore::open(&path, &mut catalog).unwrap();
+    store
+        .create_unique_constraint(&mut catalog, "T", "k")
+        .unwrap();
+    store.create_property_index(&mut catalog, "T", "k").unwrap();
+    let mut ids = Vec::new();
+    for i in 0..200 {
+        ids.push(
+            store
+                .create_node(&mut catalog, "T", properties([("k", Value::Int(i))]))
+                .unwrap(),
+        );
+    }
+    // Untouched collision is caught via property index.
+    let err = store
+        .create_node(&mut catalog, "T", properties([("k", Value::Int(42))]))
+        .unwrap_err();
+    assert!(err.to_string().contains("unique constraint"), "{err}");
+
+    // Moving an existing node off k=10 while creating a new node with k=10 in
+    // the same batch must pass (pre-image index entry belongs to a touched node).
+    let swap_ops = [
+        WalOp::SetNodeProperty {
+            id: ids[10],
+            property: "k".to_string(),
+            value: Value::Int(999),
+        },
+        WalOp::CreateNode {
+            id: NodeId(10_000),
+            label: "T".to_string(),
+            properties: properties([("k", Value::Int(10))]),
+        },
+    ];
+    store
+        .validate_constraints_for_ops(&catalog, &swap_ops)
+        .unwrap();
+
+    // Deleting node with k=11 and recreating k=11 in the same batch must pass.
+    let recreate_ops = [
+        WalOp::DeleteNode { id: ids[11] },
+        WalOp::CreateNode {
+            id: NodeId(10_001),
+            label: "T".to_string(),
+            properties: properties([("k", Value::Int(11))]),
+        },
+    ];
+    store
+        .validate_constraints_for_ops(&catalog, &recreate_ops)
+        .unwrap();
+
+    // Touched-vs-touched collision inside the same batch is still caught.
+    let dup_ops = [
+        WalOp::CreateNode {
+            id: NodeId(10_002),
+            label: "T".to_string(),
+            properties: properties([("k", Value::Int(5000))]),
+        },
+        WalOp::CreateNode {
+            id: NodeId(10_003),
+            label: "T".to_string(),
+            properties: properties([("k", Value::Int(5000))]),
+        },
+    ];
+    let err = store
+        .validate_constraints_for_ops(&catalog, &dup_ops)
+        .unwrap_err();
+    assert!(err.to_string().contains("unique constraint"), "{err}");
+
+    let _ = std::fs::remove_dir_all(&path);
+}
+
+#[test]
+fn out_of_core_indexed_unique_validation_catches_cold_and_delta_collisions_without_full_scan() {
+    let path = unique_test_dir("out_of_core_indexed_unique_validation");
+    let config = WalReplayConfig {
+        residency_mode: StorageResidencyMode::OutOfCore,
+        ..WalReplayConfig::default()
+    };
+    let mut cold_ids = Vec::new();
+    {
+        let mut catalog = Catalog::default();
+        let mut store = GraphStore::open_with_durability_and_replay_config(
+            &path,
+            &mut catalog,
+            DurabilityPolicy::default(),
+            config,
+        )
+        .unwrap();
+        store
+            .create_unique_constraint(&mut catalog, "T", "k")
+            .unwrap();
+        store.create_property_index(&mut catalog, "T", "k").unwrap();
+        for i in 0..100 {
+            cold_ids.push(
+                store
+                    .create_node(&mut catalog, "T", properties([("k", Value::Int(i))]))
+                    .unwrap(),
+            );
+        }
+        store.checkpoint(&catalog).unwrap();
+    }
+    {
+        let mut catalog = Catalog::default();
+        let mut store = GraphStore::open_with_durability_and_replay_config(
+            &path,
+            &mut catalog,
+            DurabilityPolicy::default(),
+            config,
+        )
+        .unwrap();
+        assert!(store.is_out_of_core());
+        assert!(store.persistent_property_projection.is_some());
+
+        let scans_before = crate::store::node_scans_for_test();
+        // Distinct insert uses indexed probe (0 full node scans).
+        store
+            .create_node(&mut catalog, "T", properties([("k", Value::Int(200))]))
+            .unwrap();
+        assert_eq!(crate::store::node_scans_for_test(), scans_before);
+
+        // Collision with cold canonical node is caught without a full node scan.
+        let err = store
+            .create_node(&mut catalog, "T", properties([("k", Value::Int(55))]))
+            .unwrap_err();
+        assert!(err.to_string().contains("unique constraint"), "{err}");
+        assert_eq!(crate::store::node_scans_for_test(), scans_before);
+
+        // Collision with resident delta node is caught without a full node scan.
+        let err = store
+            .create_node(&mut catalog, "T", properties([("k", Value::Int(200))]))
+            .unwrap_err();
+        assert!(err.to_string().contains("unique constraint"), "{err}");
+        assert_eq!(crate::store::node_scans_for_test(), scans_before);
+
+        // Updating a cold node off k=5 and creating a new node with k=5 in the
+        // same batch succeeds.
+        let swap_ops = [
+            WalOp::SetNodeProperty {
+                id: cold_ids[5],
+                property: "k".to_string(),
+                value: Value::Int(500),
+            },
+            WalOp::CreateNode {
+                id: NodeId(99_999),
+                label: "T".to_string(),
+                properties: properties([("k", Value::Int(5))]),
+            },
+        ];
+        store
+            .validate_constraints_for_ops(&catalog, &swap_ops)
+            .unwrap();
+        assert_eq!(crate::store::node_scans_for_test(), scans_before);
+    }
+    let _ = std::fs::remove_dir_all(&path);
+}
+
+#[test]
+fn out_of_core_validate_constraints_catches_same_batch_unique_ddl_over_cold_and_delta_duplicates() {
+    let path = unique_test_dir("ooc_same_batch_unique_ddl");
+    let config = WalReplayConfig {
+        residency_mode: StorageResidencyMode::OutOfCore,
+        ..WalReplayConfig::default()
+    };
+    {
+        let mut catalog = Catalog::default();
+        let mut store = GraphStore::open_with_durability_and_replay_config(
+            &path,
+            &mut catalog,
+            DurabilityPolicy::default(),
+            config,
+        )
+        .unwrap();
+        store
+            .create_node(&mut catalog, "T", properties([("k", Value::Int(42))]))
+            .unwrap();
+        store.checkpoint(&catalog).unwrap();
+    }
+    {
+        let mut catalog = Catalog::default();
+        let store = GraphStore::open_with_durability_and_replay_config(
+            &path,
+            &mut catalog,
+            DurabilityPolicy::default(),
+            config,
+        )
+        .unwrap();
+        assert!(store.is_out_of_core());
+
+        let label_id = catalog.get_or_create_label("T");
+        catalog.get_or_create_unique_constraint(label_id, "k");
+
+        let ops = [
+            WalOp::CreateNode {
+                id: NodeId(99_999),
+                label: "T".to_string(),
+                properties: properties([("k", Value::Int(42))]),
+            },
+            WalOp::CreateUniqueConstraint {
+                label: "T".to_string(),
+                property: "k".to_string(),
+            },
+        ];
+        let err = store.validate_constraints_for_ops(&catalog, &ops).unwrap_err();
+        assert!(err.to_string().contains("unique constraint violation"), "{err}");
+
+        let two_new_dups = [
+            WalOp::CreateNode {
+                id: NodeId(100_000),
+                label: "T".to_string(),
+                properties: properties([("k", Value::Int(7))]),
+            },
+            WalOp::CreateNode {
+                id: NodeId(100_001),
+                label: "T".to_string(),
+                properties: properties([("k", Value::Int(7))]),
+            },
+            WalOp::CreateUniqueConstraint {
+                label: "T".to_string(),
+                property: "k".to_string(),
+            },
+        ];
+        let err = store
+            .validate_constraints_for_ops(&catalog, &two_new_dups)
+            .unwrap_err();
+        assert!(err.to_string().contains("unique constraint violation"), "{err}");
+    }
+    let _ = std::fs::remove_dir_all(&path);
+}
+
+#[test]
+fn online_checkpoint_candidate_catches_up_and_publishes_chunked_wal_suffix() {
+    let path = unique_test_dir("online_checkpoint_chunked_wal_suffix");
+    let config = WalReplayConfig {
+        max_record_bytes: Some(4096),
+        ..WalReplayConfig::default()
+    };
+    let mut catalog = Catalog::default();
+    let mut store = GraphStore::open_with_durability_and_replay_config(
+        &path,
+        &mut catalog,
+        DurabilityPolicy::default(),
+        config,
+    )
+    .unwrap();
+    store
+        .create_node(&mut catalog, "Memory", properties([("id", Value::Int(0))]))
+        .unwrap();
+    let source = store.checkpoint_source();
+    let mut candidate = source
+        .prepare_checkpoint_candidate(&catalog)
+        .unwrap()
+        .unwrap();
+    drop(source);
+
+    // Commit a 25-row batch (~20 KiB >> 4096B max_record_bytes) while the
+    // online checkpoint candidate is open so catch-up must re-frame all chunks
+    // into the candidate WAL without exceeding max_record_bytes.
+    let body = "q".repeat(700);
+    let mut tx = store.begin_mutation_transaction(&catalog);
+    for i in 1..=25i64 {
+        tx.stage_mutation_with_limits(
+            crate::mutation::GraphMutation::CreateNode {
+                label: "Memory".to_string(),
+                properties: properties([
+                    ("id", Value::Int(i)),
+                    ("content", Value::String(body.clone())),
+                ]),
+            },
+            crate::mutation::MutationLimits::default(),
+        )
+        .unwrap();
+    }
+    let prepared = tx
+        .prepare_commit(crate::mutation::MutationLimits::default(), true)
+        .unwrap();
+    store
+        .commit_prepared_graph_transaction(
+            &mut catalog,
+            prepared,
+            crate::relational::RelationalTransaction::default(),
+            crate::append_table::AppendTransaction::default(),
+            crate::mutation::MutationLimits::default(),
+            false,
+        )
+        .unwrap();
+
+    let captured = store.checkpoint_source();
+    candidate.catch_up(&captured).unwrap();
+    drop(captured);
+    candidate.finish_catch_up().unwrap();
+    store
+        .publish_checkpoint_candidate(&mut candidate, None, &Default::default())
+        .unwrap();
+
+    // Verify every framed record in the published candidate WAL obeys 4096B.
+    let published_wal = store.durable.as_ref().unwrap().wal_path.clone();
+    let wal_bytes = std::fs::read(&published_wal).unwrap();
+    let (generation, _) = crate::wal::frame::decode_binary_wal_header(&wal_bytes).unwrap();
+    let mut raw = crate::wal::frame::BinaryWalReader::new(
+        std::io::Cursor::new(&wal_bytes[crate::wal::frame::WAL_BINARY_FILE_HEADER_BYTES..]),
+        generation,
+        Some(4096),
+    );
+    let mut raw_records = 0usize;
+    loop {
+        match raw.next_event().unwrap() {
+            crate::wal::frame::BinaryWalReadEvent::Record { payload, .. } => {
+                assert!(payload.len() <= 4096);
+                raw_records += 1;
+            }
+            crate::wal::frame::BinaryWalReadEvent::Eof => break,
+            other => panic!("unexpected raw WAL event in published candidate WAL: {other:?}"),
+        }
+    }
+    assert!(
+        raw_records >= 4,
+        "expected chunked records in published candidate WAL, got {raw_records}"
+    );
+    drop(candidate);
+    drop(store);
+
+    let mut reopened_catalog = Catalog::default();
+    let reopened = GraphStore::open_with_durability_and_replay_config(
+        &path,
+        &mut reopened_catalog,
+        DurabilityPolicy::default(),
+        config,
+    )
+    .unwrap();
+    let label = reopened_catalog.label_id("Memory").unwrap();
+    assert_eq!(reopened.scan_nodes(Some(label)).count(), 26);
+    let _ = std::fs::remove_dir_all(&path);
+}
+
+type UniqueValidationCase = (&'static str, Vec<WalOp>, bool, Option<(u64, u64)>);
+
+#[test]
+fn incremental_unique_validation_skips_unchanged_and_catches_conflicts_materialized() {
+    let mut outcomes_by_mode = Vec::new();
+    for with_index in [false, true] {
+        let path = unique_test_dir(&format!("unique_inc_mat_idx_{with_index}"));
+        let mut catalog = Catalog::default();
+        let mut store = GraphStore::open(&path, &mut catalog).unwrap();
+        if with_index {
+            store.create_property_index(&mut catalog, "T", "k").unwrap();
+        }
+        store
+            .create_unique_constraint(&mut catalog, "T", "k")
+            .unwrap();
+        store
+            .create_relationship_unique_constraint(&mut catalog, "R", "rk")
+            .unwrap();
+        let n1 = store
+            .create_node(
+                &mut catalog,
+                "T",
+                properties([("k", Value::Int(1)), ("note", Value::String("a".into()))]),
+            )
+            .unwrap();
+        let n2 = store
+            .create_node(
+                &mut catalog,
+                "T",
+                properties([("k", Value::Int(2)), ("note", Value::String("b".into()))]),
+            )
+            .unwrap();
+        let r1 = store
+            .create_relationship(
+                &mut catalog,
+                n1,
+                n2,
+                "R",
+                properties([("rk", Value::Int(10)), ("note", Value::String("x".into()))]),
+            )
+            .unwrap();
+        let r2 = store
+            .create_relationship(
+                &mut catalog,
+                n2,
+                n1,
+                "R",
+                properties([("rk", Value::Int(20)), ("note", Value::String("y".into()))]),
+            )
+            .unwrap();
+
+        let cases: Vec<UniqueValidationCase> = vec![
+            (
+                "node_unrelated_set",
+                vec![WalOp::SetNodeProperty {
+                    id: n1,
+                    property: "note".into(),
+                    value: Value::String("a2".into()),
+                }],
+                true,
+                Some((0, 0)),
+            ),
+            (
+                "node_noop_key_set",
+                vec![WalOp::SetNodeProperty {
+                    id: n1,
+                    property: "k".into(),
+                    value: Value::Int(1),
+                }],
+                true,
+                Some((0, 0)),
+            ),
+            (
+                "rel_unrelated_set",
+                vec![WalOp::SetRelationshipProperty {
+                    id: r1,
+                    property: "note".into(),
+                    value: Value::String("x2".into()),
+                }],
+                true,
+                Some((0, 0)),
+            ),
+            (
+                "rel_noop_key_set",
+                vec![WalOp::SetRelationshipProperty {
+                    id: r1,
+                    property: "rk".into(),
+                    value: Value::Int(10),
+                }],
+                true,
+                Some((0, 0)),
+            ),
+            (
+                "node_same_tx_new_dup",
+                vec![
+                    WalOp::CreateNode {
+                        id: NodeId(900),
+                        label: "T".into(),
+                        properties: properties([("k", Value::Int(77))]),
+                    },
+                    WalOp::CreateNode {
+                        id: NodeId(901),
+                        label: "T".into(),
+                        properties: properties([("k", Value::Int(77))]),
+                    },
+                ],
+                false,
+                Some((0, 0)),
+            ),
+            (
+                "rel_same_tx_new_dup",
+                vec![
+                    WalOp::CreateRelationship {
+                        id: RelId(900),
+                        source: n1,
+                        target: n2,
+                        rel_type: "R".into(),
+                        properties: properties([("rk", Value::Int(77))]),
+                    },
+                    WalOp::CreateRelationship {
+                        id: RelId(901),
+                        source: n2,
+                        target: n1,
+                        rel_type: "R".into(),
+                        properties: properties([("rk", Value::Int(77))]),
+                    },
+                ],
+                false,
+                Some((0, 0)),
+            ),
+            (
+                "node_committed_conflict",
+                vec![WalOp::SetNodeProperty {
+                    id: n2,
+                    property: "k".into(),
+                    value: Value::Int(1),
+                }],
+                false,
+                Some(if with_index { (1, 0) } else { (0, 1) }),
+            ),
+            (
+                "rel_committed_conflict",
+                vec![WalOp::SetRelationshipProperty {
+                    id: r2,
+                    property: "rk".into(),
+                    value: Value::Int(10),
+                }],
+                false,
+                Some((1, 0)),
+            ),
+            (
+                "node_same_tx_modify_vs_unchanged_holder",
+                vec![
+                    WalOp::SetNodeProperty {
+                        id: n1,
+                        property: "note".into(),
+                        value: Value::String("touched".into()),
+                    },
+                    WalOp::SetNodeProperty {
+                        id: n2,
+                        property: "k".into(),
+                        value: Value::Int(1),
+                    },
+                ],
+                false,
+                Some((0, 0)),
+            ),
+            (
+                "rel_same_tx_modify_vs_unchanged_holder",
+                vec![
+                    WalOp::SetRelationshipProperty {
+                        id: r1,
+                        property: "note".into(),
+                        value: Value::String("touched".into()),
+                    },
+                    WalOp::SetRelationshipProperty {
+                        id: r2,
+                        property: "rk".into(),
+                        value: Value::Int(10),
+                    },
+                ],
+                false,
+                Some((0, 0)),
+            ),
+            (
+                "node_same_tx_swap",
+                vec![
+                    WalOp::SetNodeProperty {
+                        id: n1,
+                        property: "k".into(),
+                        value: Value::Int(2),
+                    },
+                    WalOp::SetNodeProperty {
+                        id: n2,
+                        property: "k".into(),
+                        value: Value::Int(1),
+                    },
+                ],
+                true,
+                None,
+            ),
+            (
+                "rel_same_tx_swap",
+                vec![
+                    WalOp::SetRelationshipProperty {
+                        id: r1,
+                        property: "rk".into(),
+                        value: Value::Int(20),
+                    },
+                    WalOp::SetRelationshipProperty {
+                        id: r2,
+                        property: "rk".into(),
+                        value: Value::Int(10),
+                    },
+                ],
+                true,
+                None,
+            ),
+            (
+                "node_delete_and_recreate",
+                vec![
+                    WalOp::DeleteNode { id: n1 },
+                    WalOp::CreateNode {
+                        id: NodeId(902),
+                        label: "T".into(),
+                        properties: properties([("k", Value::Int(1))]),
+                    },
+                ],
+                true,
+                None,
+            ),
+        ];
+
+        let mut outcomes = Vec::new();
+        for (name, ops, expected_ok, expected_counts) in cases {
+            super::reset_unique_validation_counts();
+            let result = store.validate_constraints_for_ops(&catalog, &ops);
+            let counts = super::unique_validation_counts();
+            assert_eq!(
+                result.is_ok(),
+                expected_ok,
+                "mode={with_index} case={name}: {result:?}"
+            );
+            if let Some((probes, scans)) = expected_counts {
+                assert_eq!(
+                    (counts.index_probes, counts.full_scans),
+                    (probes, scans),
+                    "mode={with_index} case={name}: {counts:?}"
+                );
+            }
+            outcomes.push((name, result.is_ok()));
+        }
+        outcomes_by_mode.push(outcomes);
+        let _ = std::fs::remove_dir_all(&path);
+    }
+    assert_eq!(outcomes_by_mode[0], outcomes_by_mode[1]);
+}
+
+#[test]
+fn incremental_unique_validation_skips_unchanged_and_catches_conflicts_out_of_core() {
+    let mut outcomes_by_mode = Vec::new();
+    for with_index in [false, true] {
+        let path = unique_test_dir(&format!("unique_inc_ooc_idx_{with_index}"));
+        let (n1, n2, r1, r2) = {
+            let mut catalog = Catalog::default();
+            let mut store = GraphStore::open_with_durability_and_replay_config(
+                &path,
+                &mut catalog,
+                DurabilityPolicy::default(),
+                WalReplayConfig {
+                    relational_index_mode: crate::store::RelationalIndexMode::Shadow,
+                    ..WalReplayConfig::default()
+                },
+            )
+            .unwrap();
+            if with_index {
+                store.create_property_index(&mut catalog, "T", "k").unwrap();
+            }
+            store
+                .create_unique_constraint(&mut catalog, "T", "k")
+                .unwrap();
+            store
+                .create_relationship_unique_constraint(&mut catalog, "R", "rk")
+                .unwrap();
+            let n1 = store
+                .create_node(
+                    &mut catalog,
+                    "T",
+                    properties([("k", Value::Int(1)), ("note", Value::String("a".into()))]),
+                )
+                .unwrap();
+            let n2 = store
+                .create_node(
+                    &mut catalog,
+                    "T",
+                    properties([("k", Value::Int(2)), ("note", Value::String("b".into()))]),
+                )
+                .unwrap();
+            let r1 = store
+                .create_relationship(
+                    &mut catalog,
+                    n1,
+                    n2,
+                    "R",
+                    properties([("rk", Value::Int(10)), ("note", Value::String("x".into()))]),
+                )
+                .unwrap();
+            let r2 = store
+                .create_relationship(
+                    &mut catalog,
+                    n2,
+                    n1,
+                    "R",
+                    properties([("rk", Value::Int(20)), ("note", Value::String("y".into()))]),
+                )
+                .unwrap();
+            store.checkpoint(&catalog).unwrap();
+            (n1, n2, r1, r2)
+        };
+
+        let mut catalog = Catalog::default();
+        let store = GraphStore::open_with_durability_and_replay_config(
+            &path,
+            &mut catalog,
+            DurabilityPolicy::default(),
+            WalReplayConfig {
+                residency_mode: StorageResidencyMode::OutOfCore,
+                relational_index_mode: crate::store::RelationalIndexMode::Authoritative,
+                ..WalReplayConfig::default()
+            },
+        )
+        .unwrap();
+        assert!(store.is_out_of_core());
+
+        let cases: Vec<UniqueValidationCase> = vec![
+            (
+                "node_unrelated_set",
+                vec![WalOp::SetNodeProperty {
+                    id: n1,
+                    property: "note".into(),
+                    value: Value::String("a2".into()),
+                }],
+                true,
+                Some((0, 0)),
+            ),
+            (
+                "node_noop_key_set",
+                vec![WalOp::SetNodeProperty {
+                    id: n1,
+                    property: "k".into(),
+                    value: Value::Int(1),
+                }],
+                true,
+                Some((0, 0)),
+            ),
+            (
+                "rel_unrelated_set",
+                vec![WalOp::SetRelationshipProperty {
+                    id: r1,
+                    property: "note".into(),
+                    value: Value::String("x2".into()),
+                }],
+                true,
+                Some((0, 0)),
+            ),
+            (
+                "rel_noop_key_set",
+                vec![WalOp::SetRelationshipProperty {
+                    id: r1,
+                    property: "rk".into(),
+                    value: Value::Int(10),
+                }],
+                true,
+                Some((0, 0)),
+            ),
+            (
+                "node_same_tx_new_dup",
+                vec![
+                    WalOp::CreateNode {
+                        id: NodeId(900),
+                        label: "T".into(),
+                        properties: properties([("k", Value::Int(77))]),
+                    },
+                    WalOp::CreateNode {
+                        id: NodeId(901),
+                        label: "T".into(),
+                        properties: properties([("k", Value::Int(77))]),
+                    },
+                ],
+                false,
+                Some((0, 0)),
+            ),
+            (
+                "node_committed_conflict",
+                vec![WalOp::SetNodeProperty {
+                    id: n2,
+                    property: "k".into(),
+                    value: Value::Int(1),
+                }],
+                false,
+                Some(if with_index { (1, 0) } else { (0, 1) }),
+            ),
+            (
+                "rel_committed_conflict",
+                vec![WalOp::SetRelationshipProperty {
+                    id: r2,
+                    property: "rk".into(),
+                    value: Value::Int(10),
+                }],
+                false,
+                None,
+            ),
+            (
+                "node_same_tx_modify_vs_unchanged_holder",
+                vec![
+                    WalOp::SetNodeProperty {
+                        id: n1,
+                        property: "note".into(),
+                        value: Value::String("touched".into()),
+                    },
+                    WalOp::SetNodeProperty {
+                        id: n2,
+                        property: "k".into(),
+                        value: Value::Int(1),
+                    },
+                ],
+                false,
+                Some((0, 0)),
+            ),
+            (
+                "rel_same_tx_modify_vs_unchanged_holder",
+                vec![
+                    WalOp::SetRelationshipProperty {
+                        id: r1,
+                        property: "note".into(),
+                        value: Value::String("touched".into()),
+                    },
+                    WalOp::SetRelationshipProperty {
+                        id: r2,
+                        property: "rk".into(),
+                        value: Value::Int(10),
+                    },
+                ],
+                false,
+                Some((0, 0)),
+            ),
+            (
+                "node_same_tx_swap",
+                vec![
+                    WalOp::SetNodeProperty {
+                        id: n1,
+                        property: "k".into(),
+                        value: Value::Int(2),
+                    },
+                    WalOp::SetNodeProperty {
+                        id: n2,
+                        property: "k".into(),
+                        value: Value::Int(1),
+                    },
+                ],
+                true,
+                None,
+            ),
+            (
+                "rel_same_tx_swap",
+                vec![
+                    WalOp::SetRelationshipProperty {
+                        id: r1,
+                        property: "rk".into(),
+                        value: Value::Int(20),
+                    },
+                    WalOp::SetRelationshipProperty {
+                        id: r2,
+                        property: "rk".into(),
+                        value: Value::Int(10),
+                    },
+                ],
+                true,
+                None,
+            ),
+            (
+                "node_delete_and_recreate",
+                vec![
+                    WalOp::DeleteNode { id: n1 },
+                    WalOp::CreateNode {
+                        id: NodeId(902),
+                        label: "T".into(),
+                        properties: properties([("k", Value::Int(1))]),
+                    },
+                ],
+                true,
+                None,
+            ),
+        ];
+
+        let mut outcomes = Vec::new();
+        for (name, ops, expected_ok, expected_counts) in cases {
+            super::reset_unique_validation_counts();
+            let result = store.validate_constraints_for_ops(&catalog, &ops);
+            let counts = super::unique_validation_counts();
+            assert_eq!(
+                result.is_ok(),
+                expected_ok,
+                "mode={with_index} case={name}: {result:?}"
+            );
+            if let Some((probes, scans)) = expected_counts {
+                assert_eq!(
+                    (counts.index_probes, counts.full_scans),
+                    (probes, scans),
+                    "mode={with_index} case={name}: {counts:?}"
+                );
+            }
+            outcomes.push((name, result.is_ok()));
+        }
+        outcomes_by_mode.push(outcomes);
+        let _ = std::fs::remove_dir_all(&path);
+    }
+    assert_eq!(outcomes_by_mode[0], outcomes_by_mode[1]);
+}
+
+#[test]
+fn create_property_descriptor_rejects_conflicting_redeclaration() {
+    let dir = std::env::temp_dir().join(format!(
+        "hawdb_prop_redeclare_test_{}_{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    let mut catalog = Catalog::default();
+    let mut store = GraphStore::open(&dir, &mut catalog).unwrap();
+
+    let id = store
+        .create_property_descriptor(
+            &mut catalog,
+            TableKind::Node,
+            "Entity",
+            "score",
+            PropertyType::Float,
+            true,
+        )
+        .unwrap();
+    // Identical re-declaration is idempotent.
+    assert_eq!(
+        store
+            .create_property_descriptor(
+                &mut catalog,
+                TableKind::Node,
+                "Entity",
+                "score",
+                PropertyType::Float,
+                true,
+            )
+            .unwrap(),
+        id
+    );
+
+    // Conflicting type is rejected with both existing and requested definitions.
+    let type_err = store
+        .create_property_descriptor(
+            &mut catalog,
+            TableKind::Node,
+            "Entity",
+            "score",
+            PropertyType::Int,
+            true,
+        )
+        .unwrap_err();
+    assert!(
+        matches!(
+            &type_err,
+            HawDBError::Schema {
+                surface: hawdb_core::RelationalErrorSurface::Storage,
+                message,
+            } if message.contains("already declared as Float") && message.contains("requested Int")
+        ),
+        "unexpected type conflict error: {type_err:?}"
+    );
+
+    // Conflicting nullability is rejected with both existing and requested definitions.
+    let null_err = store
+        .create_property_descriptor(
+            &mut catalog,
+            TableKind::Node,
+            "Entity",
+            "score",
+            PropertyType::Float,
+            false,
+        )
+        .unwrap_err();
+    assert!(
+        matches!(
+            &null_err,
+            HawDBError::Schema {
+                surface: hawdb_core::RelationalErrorSurface::Storage,
+                message,
+            } if message.contains("already declared as Float") && message.contains("requested Float NOT NULL")
+        ),
+        "unexpected nullability conflict error: {null_err:?}"
+    );
+
+    // Re-declaring a property with a DEFAULT without specifying that default conflicts.
+    let table_id = catalog.get_or_create_table(TableKind::Node, "Entity");
+    catalog.get_or_create_property_with_default(
+        table_id,
+        "status",
+        PropertyType::String,
+        true,
+        Some(hawdb_core::DeclaredPropertyDefault::declare(
+            hawdb_core::PropertyDefault::Value(Value::String("active".to_string())),
+        )),
+        hawdb_core::SchemaObjectState::Public,
+    );
+    let default_err = store
+        .create_property_descriptor(
+            &mut catalog,
+            TableKind::Node,
+            "Entity",
+            "status",
+            PropertyType::String,
+            true,
+        )
+        .unwrap_err();
+    assert!(
+        matches!(
+            &default_err,
+            HawDBError::Schema {
+                surface: hawdb_core::RelationalErrorSurface::Storage,
+                message,
+            } if message.contains("already declared as String DEFAULT String(\"active\")")
+                && message.contains("requested String")
+        ),
+        "unexpected default conflict error: {default_err:?}"
+    );
+
+    let descriptor = catalog.property_descriptor(id).unwrap();
+    assert_eq!(descriptor.value_type, PropertyType::Float);
+    assert!(descriptor.nullable);
+    assert_eq!(descriptor.default, None);
+
+    drop(store);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn property_backfill_cursor_bounds_records_visited_per_batch() {
+    let dir = unique_test_dir("property_backfill_cursor_bounds");
+    let mut catalog = Catalog::default();
+    let mut store = GraphStore::open(&dir, &mut catalog).unwrap();
+
+    let mut seed_ops = Vec::new();
+    for i in 0..200u64 {
+        seed_ops.push(WalOp::CreateNode {
+            id: NodeId(i + 1),
+            label: "Item".to_string(),
+            properties: BTreeMap::from([("idx".to_string(), Value::Int(i as i64))]),
+        });
+    }
+    for i in 0..200u64 {
+        seed_ops.push(WalOp::CreateRelationship {
+            id: RelId(i + 1),
+            source: NodeId(1),
+            target: NodeId(2),
+            rel_type: "LINK".to_string(),
+            properties: BTreeMap::from([("idx".to_string(), Value::Int(i as i64))]),
+        });
+    }
+    store
+        .append_graph_wal_and_capture(&catalog, &seed_ops, false)
+        .unwrap();
+    for op in seed_ops {
+        store.apply_wal_op(&mut catalog, op).unwrap();
+    }
+
+    let node_table_id = catalog.get_or_create_table(TableKind::Node, "Item");
+    let node_prop_id = catalog.get_or_create_property_with_default(
+        node_table_id,
+        "tag",
+        PropertyType::Int,
+        true,
+        Some(hawdb_core::DeclaredPropertyDefault::declare(
+            hawdb_core::PropertyDefault::Value(Value::Int(7)),
+        )),
+        hawdb_core::SchemaObjectState::Backfill,
+    );
+    let rel_table_id = catalog.get_or_create_table(TableKind::Relationship, "LINK");
+    let rel_prop_id = catalog.get_or_create_property_with_default(
+        rel_table_id,
+        "weight",
+        PropertyType::Int,
+        true,
+        Some(hawdb_core::DeclaredPropertyDefault::declare(
+            hawdb_core::PropertyDefault::Value(Value::Int(3)),
+        )),
+        hawdb_core::SchemaObjectState::Backfill,
+    );
+
+    // Direct scan accounting: with N = 200 and limit = 5, each resumed batch
+    // visits at most `limit + 1` records (never rescanning from the start).
+    for (prop_id, table_kind, table_name, prop_name, fill_val) in [
+        (node_prop_id, TableKind::Node, "Item", "tag", Value::Int(7)),
+        (
+            rel_prop_id,
+            TableKind::Relationship,
+            "LINK",
+            "weight",
+            Value::Int(3),
+        ),
+    ] {
+        let table = catalog
+            .table_id(table_kind, table_name)
+            .and_then(|id| catalog.table_descriptor(id))
+            .unwrap()
+            .clone();
+        let mut cursor = None;
+        let mut total_visited = 0usize;
+        let mut batches = 0usize;
+        loop {
+            let batch = crate::store::property_backfill_ops_from(
+                &catalog, &store, &table, prop_name, &fill_val, cursor, Some(5),
+            );
+            assert!(
+                batch.visited <= 6,
+                "expected bounded visit <= 6 for {table_name}.{prop_name}, got {} on batch {batches}",
+                batch.visited
+            );
+            total_visited += batch.visited;
+            batches += 1;
+            if batch.complete {
+                break;
+            }
+            let next = batch.last_record_id.expect("incomplete batch returns cursor");
+            if let Some(prev) = cursor {
+                assert!(next > prev, "cursor must advance strictly");
+            }
+            cursor = Some(next);
+        }
+        assert_eq!(batches, 40);
+        assert_eq!(total_visited, 239);
+        assert_eq!(catalog.property_backfill_cursor(prop_id), None);
+    }
+
+    // End-to-end bounded maintenance advances the durable cursor strictly on
+    // intermediate batches and clears it when transitioning to Validating.
+    let mut prev_node_cursor = 0u64;
+    for _ in 0..3 {
+        store.run_bounded_schema_maintenance(&mut catalog, 5).unwrap();
+        let cursor = catalog
+            .property_backfill_cursor(node_prop_id)
+            .expect("intermediate batch must persist resume cursor");
+        assert!(cursor > prev_node_cursor);
+        prev_node_cursor = cursor;
+        assert_eq!(
+            catalog.property_descriptor(node_prop_id).unwrap().state,
+            hawdb_core::SchemaObjectState::Backfill
+        );
+    }
+    store.run_schema_maintenance(&mut catalog).unwrap();
+    assert_eq!(catalog.property_backfill_cursor(node_prop_id), None);
+    assert_eq!(catalog.property_backfill_cursor(rel_prop_id), None);
+    assert_eq!(
+        catalog.property_descriptor(node_prop_id).unwrap().state,
+        hawdb_core::SchemaObjectState::Validating
+    );
+    assert_eq!(
+        catalog.property_descriptor(rel_prop_id).unwrap().state,
+        hawdb_core::SchemaObjectState::Validating
+    );
+    assert!(store
+        .nodes
+        .values()
+        .all(|node| node.properties.get("tag") == Some(&Value::Int(7))));
+    assert!(store
+        .relationships
+        .values()
+        .all(|rel| rel.properties.get("weight") == Some(&Value::Int(3))));
+
+    drop(store);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn set_relationship_properties_enforces_target_filter_and_skips_wal_on_empty_match() {
+    use crate::mutation::{
+        MutationLimits, RelationshipPropertiesUpdate, RelationshipSetAssignment,
+    };
+    use crate::store::{CountedOps, apply_set_relationship_properties_mutation};
+
+    let dir = unique_test_dir("set_rel_props_target_filter");
+    let mut catalog = Catalog::default();
+    let mut store = GraphStore::open_with_durability_and_replay_config(
+        &dir,
+        &mut catalog,
+        DurabilityPolicy::default(),
+        WalReplayConfig::default(),
+    )
+    .unwrap();
+
+    let src = store
+        .create_node(&mut catalog, "Memory", properties([("id", Value::Int(1))]))
+        .unwrap();
+    let t_match = store
+        .create_node(
+            &mut catalog,
+            "Entity",
+            properties([("name", Value::String("match".to_string()))]),
+        )
+        .unwrap();
+    let t_other = store
+        .create_node(
+            &mut catalog,
+            "Entity",
+            properties([("name", Value::String("other".to_string()))]),
+        )
+        .unwrap();
+    let rel_match = store
+        .create_relationship(
+            &mut catalog,
+            src,
+            t_match,
+            "MENTIONS",
+            properties([("confidence", Value::Float(0.2))]),
+        )
+        .unwrap();
+    let rel_other = store
+        .create_relationship(
+            &mut catalog,
+            src,
+            t_other,
+            "MENTIONS",
+            properties([("confidence", Value::Float(0.2))]),
+        )
+        .unwrap();
+
+    let make_update = |target_name: &str, confidence: f64| RelationshipPropertiesUpdate {
+        source_label: "Memory".to_string(),
+        filter: None,
+        rel_type: "MENTIONS".to_string(),
+        target_label: "Entity".to_string(),
+        target_filter: Some(PropertyFilter::Eq {
+            property: "name".to_string(),
+            value: Value::String(target_name.to_string()),
+        }),
+        rel_filter: None,
+        assignments: vec![RelationshipSetAssignment {
+            property: "confidence".to_string(),
+            value: Value::Float(confidence),
+        }],
+    };
+
+    // 1. Transactional parity baseline: apply_set_relationship_properties_mutation
+    //    must select only rel_match.
+    let mut tx_ops = CountedOps::default();
+    let mut tx_rows = Vec::new();
+    apply_set_relationship_properties_mutation(
+        &store,
+        &catalog,
+        &mut tx_ops,
+        &mut tx_rows,
+        &[],
+        &mut [],
+        make_update("match", 0.9),
+        MutationLimits::default(),
+    )
+    .unwrap();
+    assert_eq!(tx_rows.len(), 1);
+    assert_eq!(
+        tx_rows[0].get("rel_id"),
+        Some(&Value::Int(rel_match.0 as i64))
+    );
+    assert_eq!(tx_ops.len(), 1);
+
+    // 2. Non-transactional hit: updates only rel_match and leaves rel_other intact.
+    let wal_before_hit = store.durable.as_ref().unwrap().wal_bytes;
+    let updated = store
+        .set_relationship_properties(&mut catalog, make_update("match", 0.9))
+        .unwrap();
+    assert_eq!(updated, vec![rel_match]);
+    assert!(store.durable.as_ref().unwrap().wal_bytes > wal_before_hit);
+    assert_eq!(
+        store
+            .relationships
+            .get(&rel_match)
+            .unwrap()
+            .properties
+            .get("confidence"),
+        Some(&Value::Float(0.9))
+    );
+    assert_eq!(
+        store
+            .relationships
+            .get(&rel_other)
+            .unwrap()
+            .properties
+            .get("confidence"),
+        Some(&Value::Float(0.2))
+    );
+
+    // 3. Non-transactional miss via set_relationship_property: empty Vec,
+    //    zero WAL growth, and neither edge modified.
+    let wal_before_miss = store.durable.as_ref().unwrap().wal_bytes;
+    let missed = store
+        .set_relationship_property(
+            &mut catalog,
+            RelationshipPropertyUpdate {
+                source_label: "Memory".to_string(),
+                filter: None,
+                rel_type: "MENTIONS".to_string(),
+                target_label: "Entity".to_string(),
+                target_filter: Some(PropertyFilter::Eq {
+                    property: "name".to_string(),
+                    value: Value::String("nonexistent".to_string()),
+                }),
+                rel_filter: None,
+                property: "confidence".to_string(),
+                value: Value::Float(0.5),
+            },
+        )
+        .unwrap();
+    assert!(missed.is_empty(), "expected no matching rels, got {missed:?}");
+    assert_eq!(store.durable.as_ref().unwrap().wal_bytes, wal_before_miss);
+    assert_eq!(
+        store
+            .relationships
+            .get(&rel_match)
+            .unwrap()
+            .properties
+            .get("confidence"),
+        Some(&Value::Float(0.9))
+    );
+    assert_eq!(
+        store
+            .relationships
+            .get(&rel_other)
+            .unwrap()
+            .properties
+            .get("confidence"),
+        Some(&Value::Float(0.2))
+    );
+
+    drop(store);
+    let _ = std::fs::remove_dir_all(&dir);
 }

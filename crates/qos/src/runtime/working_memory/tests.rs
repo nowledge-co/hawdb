@@ -375,3 +375,46 @@ fn shrunk_leases_refund_and_pooled_admission_tracks_refusal_pressure_and_closure
     drop((task, controller));
     assert_eq!(governor.snapshot().admitted_memory_bytes, 0);
 }
+
+#[test]
+fn caller_permit_reserved_controller_enforces_cumulative_limit_without_double_charging() {
+    let governor = governor(None);
+    let permit = governor
+        .try_admit(RuntimeWorkRequest::foreground_query(100, 0))
+        .unwrap();
+    let task = permit.bind_task_context(RuntimeTaskContext::default());
+    assert!(task.memory_controller().is_none());
+    assert_eq!(governor.snapshot().admitted_memory_bytes, 100);
+
+    let controller = task.target_reserved_memory_controller(100).unwrap();
+    let initial_epoch = controller.pooled_admission().unwrap();
+    // Critical pressure must not shed Foreground caller-permit charges.
+    mutex_lock(&governor.inner.state).resources.memory.pressure = RuntimeMemoryPressure::Critical;
+    assert!(controller.pooled_admission().is_some());
+    let mut first = controller.reserve(40, 100).unwrap();
+    assert_eq!(governor.snapshot().admitted_memory_bytes, 100);
+    let second = controller.reserve(12, 100).unwrap();
+    assert_eq!(governor.snapshot().admitted_memory_bytes, 100);
+    // Cumulative limit is enforced and notifies the governor's refusal epoch.
+    assert!(matches!(
+        controller.reserve(1, 100),
+        Err(RuntimeMemoryError::ReservationExceeded {
+            available_bytes: 0,
+            ..
+        })
+    ));
+    assert!(controller.pooled_admission().unwrap() > initial_epoch);
+
+    // Merge and shrink refund properly without touching admitted_memory_bytes.
+    first.merge(second).unwrap();
+    assert_eq!(first.bytes(), 52);
+    assert!(first.shrink_to(20));
+    let third = controller.reserve(32, 100).unwrap();
+    assert_eq!(governor.snapshot().admitted_memory_bytes, 100);
+    assert_eq!(governor.snapshot().admissions, 1);
+
+    drop((first, third, controller, task));
+    assert_eq!(governor.snapshot().admitted_memory_bytes, 100);
+    drop(permit);
+    assert_eq!(governor.snapshot().admitted_memory_bytes, 0);
+}

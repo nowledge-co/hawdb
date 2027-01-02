@@ -354,7 +354,10 @@ impl OptimizerRule<GraphRuleExpr> for NodeRangeSeekRule<'_> {
         else {
             return RulePromise::NEVER;
         };
-        if variable != scan_variable || !self.catalog.has_range_property_index(label, property) {
+        if variable != scan_variable
+            || matches!(value, Value::Null)
+            || !self.catalog.has_range_property_index(label, property)
+        {
             return RulePromise::NEVER;
         }
         let label_count = self.catalog.label_count(label);
@@ -390,7 +393,10 @@ impl OptimizerRule<GraphRuleExpr> for NodeRangeSeekRule<'_> {
         else {
             return None;
         };
-        if variable != scan_variable || !self.catalog.has_range_property_index(label, property) {
+        if variable != scan_variable
+            || matches!(value, Value::Null)
+            || !self.catalog.has_range_property_index(label, property)
+        {
             return None;
         }
         let label_count = self.catalog.label_count(label);
@@ -446,11 +452,19 @@ impl OptimizerRule<GraphRuleExpr> for NodeInSeekRule<'_> {
         if variable != scan_variable || !self.catalog.has_property_index(label, property) {
             return RulePromise::NEVER;
         }
+        let seek_values: Vec<Value> = values
+            .iter()
+            .filter(|value| !matches!(value, Value::Null))
+            .cloned()
+            .collect();
+        if seek_values.is_empty() {
+            return RulePromise::NEVER;
+        }
         let label_count = self.catalog.label_count(label);
-        let estimated_rows = self
-            .catalog
-            .estimate_property_index_values_rows(label, property, values);
-        let seek_cost = estimate_node_index_seek_cost(estimated_rows, values.len() as u64);
+        let estimated_rows =
+            self.catalog
+                .estimate_property_index_values_rows(label, property, &seek_values);
+        let seek_cost = estimate_node_index_seek_cost(estimated_rows, seek_values.len() as u64);
         if node_index_seek_is_cheaper(label_count, seek_cost) {
             RulePromise::new(95)
         } else {
@@ -480,26 +494,34 @@ impl OptimizerRule<GraphRuleExpr> for NodeInSeekRule<'_> {
         if variable != scan_variable || !self.catalog.has_property_index(label, property) {
             return None;
         }
+        let seek_values: Vec<Value> = values
+            .iter()
+            .filter(|value| !matches!(value, Value::Null))
+            .cloned()
+            .collect();
+        if seek_values.is_empty() {
+            return None;
+        }
         let label_count = self.catalog.label_count(label);
         let distinct_count = self.catalog.distinct_count(label, property).max(1);
-        let estimated_rows = self
-            .catalog
-            .estimate_property_index_values_rows(label, property, values);
+        let estimated_rows =
+            self.catalog
+                .estimate_property_index_values_rows(label, property, &seek_values);
         let scan_cost = estimate_node_full_scan_cost(label_count);
-        let seek_cost = estimate_node_index_seek_cost(estimated_rows, values.len() as u64);
+        let seek_cost = estimate_node_index_seek_cost(estimated_rows, seek_values.len() as u64);
         if !node_index_seek_is_cheaper(label_count, seek_cost) {
             return None;
         }
+        let value_count = seek_values.len();
         Some(RuleApplication::new(
             GraphRuleExpr::Physical(Box::new(PhysicalPlan::IndexNodeMultiSeek {
                 variable: variable.clone(),
                 label: label.clone(),
                 property: property.clone(),
-                values: values.clone(),
+                values: seek_values,
             })),
             format!(
-                "choose IndexNodeMultiSeek for {label}.{property}: seek_cost={seek_cost} scan_cost={scan_cost} label_count={label_count} distinct_count={distinct_count} value_count={}",
-                values.len()
+                "choose IndexNodeMultiSeek for {label}.{property}: seek_cost={seek_cost} scan_cost={scan_cost} label_count={label_count} distinct_count={distinct_count} value_count={value_count}"
             ),
         ))
     }
@@ -529,7 +551,10 @@ impl OptimizerRule<GraphRuleExpr> for NodeEqualitySeekRule<'_> {
         else {
             return RulePromise::NEVER;
         };
-        if variable != scan_variable || !self.catalog.has_property_index(label, property) {
+        if variable != scan_variable
+            || matches!(value, Value::Null)
+            || !self.catalog.has_property_index(label, property)
+        {
             return RulePromise::NEVER;
         }
         let label_count = self.catalog.label_count(label);
@@ -562,7 +587,10 @@ impl OptimizerRule<GraphRuleExpr> for NodeEqualitySeekRule<'_> {
         else {
             return None;
         };
-        if variable != scan_variable || !self.catalog.has_property_index(label, property) {
+        if variable != scan_variable
+            || matches!(value, Value::Null)
+            || !self.catalog.has_property_index(label, property)
+        {
             return None;
         }
         let label_count = self.catalog.label_count(label);
@@ -734,6 +762,71 @@ mod tests {
                 },
             ]),
             "IndexNodeUnionSeek",
+        );
+    }
+
+    #[test]
+    fn null_literals_never_produce_null_index_seeks() {
+        let input = LogicalPlan::NodeScan {
+            variable: "m".to_string(),
+            label: "Memory".to_string(),
+        };
+        let catalog = indexed_catalog();
+
+        for predicate in [
+            Predicate::PropertyEq {
+                variable: "m".to_string(),
+                property: "id".to_string(),
+                value: Value::Null,
+            },
+            Predicate::PropertyIn {
+                variable: "m".to_string(),
+                property: "kind".to_string(),
+                values: vec![Value::Null],
+            },
+            Predicate::PropertyCompare {
+                variable: "m".to_string(),
+                property: "score".to_string(),
+                op: hawdb_plan_cypher::ComparisonOp::Gte,
+                value: Value::Null,
+            },
+        ] {
+            let mut decisions = Vec::new();
+            let mut stage_events = Vec::new();
+            assert!(
+                index_seek_from_filter(
+                    &predicate,
+                    &input,
+                    &catalog,
+                    &mut decisions,
+                    &mut stage_events
+                )
+                .is_none(),
+                "NULL literal predicate must not select an index seek: {predicate:?}"
+            );
+        }
+
+        let mut decisions = Vec::new();
+        let mut stage_events = Vec::new();
+        let plan = index_seek_from_filter(
+            &Predicate::PropertyIn {
+                variable: "m".to_string(),
+                property: "kind".to_string(),
+                values: vec![Value::String("note".to_string()), Value::Null],
+            },
+            &input,
+            &catalog,
+            &mut decisions,
+            &mut stage_events,
+        )
+        .expect("non-null values in IN list should still use IndexNodeMultiSeek");
+        assert!(
+            matches!(
+                plan,
+                PhysicalPlan::IndexNodeMultiSeek { ref values, .. }
+                    if values == &[Value::String("note".to_string())]
+            ),
+            "IndexNodeMultiSeek must strip Value::Null from seek keys, got: {plan:?}"
         );
     }
 }

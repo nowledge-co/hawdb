@@ -41,4 +41,22 @@
 /// generations. Earlier binaries reject that manifest revision.
 /// Version 8 (#1960): outer manifest v3 separates adjacency origins from the
 /// canonical graph bundle while preserving one checkpoint replay boundary.
-pub const PERSISTENT_FORMAT_VERSION: u32 = 9;
+/// Version 9 (#2161/#2221): canonical adjacency entries reference canonical
+/// relationships without copying inline payloads.
+/// Version 10 (#2161): compact CSR adjacency blocks (~16 KiB) with varint-delta
+/// neighbor lists and last-keyed descriptors, plus compact varint canonical
+/// records with persisted segment offset indexes. Earlier stores are refused
+/// with `HawDBError::UnsupportedStorageFormat`.
+/// Version 11 (#2251): outer manifest v4 separates property-projection origin
+/// (`property_projection_generation` / `property_projection_source_commit_epoch`)
+/// from the canonical graph bundle so index-only DDL checkpoints reuse canonical,
+/// spill, and adjacency artifacts. Reads v1-v3 manifests; earlier binaries
+/// refuse v4 manifests with `HawDBError::UnsupportedStorageFormat` (code
+/// `"unsupported_storage_format"`, non-retryable).
+/// Version 12 (#3081): new databases write `SKRPGM06` chunked COW row-page
+/// directories (`SKRPDB01`) by default and existing writable `SKRPGM02..=05`
+/// databases are automatically migrated in the background. Earlier binaries
+/// supporting only up to `SKRPGM05` refuse migrated/new stores with
+/// `HawDBError::UnsupportedStorageFormat` (`found: 6, supported: 5`) before
+/// any mutation.
+pub const PERSISTENT_FORMAT_VERSION: u32 = 12;

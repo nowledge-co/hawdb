@@ -16,6 +16,18 @@ use hawdb_core::{RelationshipDirection, Value};
 use hawdb_plan_cypher::*;
 use std::collections::BTreeMap;
 
+// FOR shares the UNWIND profile kind but has a separate dispatch arm.
+pub(super) fn positioned_unwind() -> PhysicalPlan {
+    PhysicalPlan::PositionedUnwindExec {
+        rows: vec![Value::Null, Value::Int(1)],
+        variable: "value".into(),
+        position: ListPosition {
+            variable: "pos".into(),
+            one_based: false,
+        },
+    }
+}
+
 // Explicit expected capability values are independent of the production classifier.
 pub(super) fn operators() -> Vec<(PhysicalPlan, bool)> {
     vec![
@@ -104,6 +116,15 @@ pub(super) fn operators() -> Vec<(PhysicalPlan, bool)> {
                 table: String::new(),
                 property: String::new(),
                 state: hawdb_plan_cypher::SchemaObjectState::Public,
+            },
+            false,
+        ),
+        (
+            PhysicalPlan::AlterPropertyDefault {
+                table_kind: hawdb_plan_cypher::SchemaTableKind::Node,
+                table: String::new(),
+                property: String::new(),
+                default: hawdb_core::PropertyDefault::Value(Value::Null),
             },
             false,
         ),
@@ -204,6 +225,7 @@ pub(super) fn operators() -> Vec<(PhysicalPlan, bool)> {
         ),
         (
             PhysicalPlan::VectorIndexScan(Box::new(hawdb_plan_cypher::VectorIndexScan {
+                metric: None,
                 index: "docs".into(),
                 mode: hawdb_core::VectorIndexQueryMode::AnnWindow,
                 eligible_variable: None,
@@ -564,6 +586,13 @@ pub(super) fn operators() -> Vec<(PhysicalPlan, bool)> {
                     variable: "b".into(),
                     property: "key".into(),
                 },
+                left: Box::new(PhysicalPlan::EmptyExec),
+                right: Box::new(PhysicalPlan::EmptyExec),
+            },
+            true,
+        ),
+        (
+            PhysicalPlan::UnionAllExec {
                 left: Box::new(PhysicalPlan::EmptyExec),
                 right: Box::new(PhysicalPlan::EmptyExec),
             },

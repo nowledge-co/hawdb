@@ -12,4 +12,10 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+pub mod common;
+pub mod explain;
 pub mod fixture_contract;
+pub mod lightning;
+pub mod nowledge;
+pub mod shadow;
+pub mod storage_reports;

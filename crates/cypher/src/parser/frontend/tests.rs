@@ -75,7 +75,7 @@ fn expected_after_main_transitions(expected: &serde_json::Value) -> &serde_json:
     use std::collections::BTreeMap;
     use std::sync::OnceLock;
     type TransitionMap = BTreeMap<(String, String), serde_json::Value>;
-    static TRANSITIONS: OnceLock<[TransitionMap; 11]> = OnceLock::new();
+    static TRANSITIONS: OnceLock<[TransitionMap; 16]> = OnceLock::new();
     // Keep each earlier oracle immutable. Main #1411 changes row bindings and
     // read-only UNWIND; #1403 expands ORDER BY and changes aggregate sort ASTs.
     // #1382 adds temporal syntax and generic scalar/postfix behavior. Every
@@ -114,6 +114,21 @@ fn expected_after_main_transitions(expected: &serde_json::Value) -> &serde_json:
             include_str!("../../../fixtures/migration_main_1678_label_peg_baseline_v1.jsonl"),
             include_str!(
                 "../../../fixtures/migration_main_1791_set_expressions_peg_baseline_v1.jsonl"
+            ),
+            include_str!(
+                "../../../fixtures/migration_main_2013_create_node_table_peg_baseline_v1.jsonl"
+            ),
+            include_str!(
+                "../../../fixtures/migration_main_2147_nested_aggregates_peg_baseline_v1.jsonl"
+            ),
+            include_str!(
+                "../../../fixtures/migration_main_2151_boolean_predicate_exprs_peg_baseline_v1.jsonl"
+            ),
+            include_str!(
+                "../../../fixtures/migration_main_2151_return_timestamp_peg_baseline_v1.jsonl"
+            ),
+            include_str!(
+                "../../../fixtures/migration_main_1688_expr_string_predicates_peg_baseline_v1.jsonl"
             ),
         ]
         .map(|fixture| {
@@ -219,6 +234,34 @@ fn main_1791_set_expression_diagnostic(query: &str, entry: &str) -> Option<(Stri
         })
         .get(&(query.to_owned(), entry.to_owned()))
         .cloned()
+}
+
+fn main_2151_return_timestamp_diagnostic(
+    query: &str,
+) -> Option<(&'static str, Option<&'static str>)> {
+    match query {
+        "MATCH (n) RETURN timestamp()"
+        | "MATCH (n) RETURN timestamp() AS value"
+        | "MATCH (n) RETURN timestamp() ORDER BY timestamp()"
+        | "MATCH (n) RETURN timestamp() WITH 1 AS x RETURN x"
+        | "MATCH (n) RETURN TIMESTAMP()"
+        | "MATCH (n) RETURN CAST()" => Some((
+            "Err(Parse(\"unexpected trailing input",
+            Some("Err(Parse(\"expected value"),
+        )),
+        "MATCH (n) RETURN CAST (n.p)" => Some((
+            "Err(Parse(\"unexpected trailing input",
+            Some("Err(Parse(\"expected AS"),
+        )),
+        "MATCH (n) RETURN CURRENT_TIMESTAMP (n.p)" => Some((
+            "Err(Parse(\"unexpected trailing input",
+            Some("Err(Parse(\"expected ')'"),
+        )),
+        "MATCH (n) RETURN TIMESTAMP (n.p)" | "MATCH (n) RETURN CURRENT_TIMESTAMP()" => {
+            Some(("Err(Parse(\"unexpected trailing input", None))
+        }
+        _ => None,
+    }
 }
 
 fn is_main_1550_scalar_regex_transition(query: &str, entry: &str) -> bool {
@@ -977,6 +1020,22 @@ fn diagnostic_repairs_preserve_independently_exported_main_messages_and_location
                 assert_eq!(format!("{result:?}"), current, "{query}");
                 continue;
             }
+            if let Some((previous, current)) = main_2151_return_timestamp_diagnostic(query) {
+                let expected = case["expected"].as_str().unwrap();
+                assert!(
+                    expected.starts_with(previous),
+                    "{query}: expected {expected:?} to start with {previous:?}"
+                );
+                match current {
+                    None => assert!(result.is_ok(), "{query}: {result:?}"),
+                    Some(prefix) => assert!(
+                        format!("{result:?}").starts_with(prefix),
+                        "{query}: {:?}",
+                        result
+                    ),
+                }
+                continue;
+            }
             assert_eq!(
                 format!("{result:?}"),
                 case["expected"].as_str().unwrap(),
@@ -999,7 +1058,30 @@ fn rank_case_lowering_preserves_independent_main_boundaries() {
     let cases = fixture["cases"].as_array().unwrap();
     assert_eq!(cases.len(), 2026);
     for case in cases {
-        assert_frozen(case);
+        let input = case["query"].as_str().unwrap();
+        if input.contains('`') {
+            // Prior to #1788, backtick-quoted identifiers like `n`.`rank` were
+            // rejected as Parse errors. Verify they now match the unquoted
+            // query's outcome class without changing the frozen v1 fixture.
+            let unquoted = input.replace("`n`.`rank`", "n.rank");
+            let entry = case["entry"].as_str().unwrap();
+            let outcome = |query: &str| {
+                let result = if entry == "statement" {
+                    crate::parse(query).map(|_| ())
+                } else {
+                    crate::parse_pipeline(query).map(|_| ())
+                };
+                match result {
+                    Ok(()) => "accept",
+                    Err(hawdb_core::HawDBError::Parse(_)) => "Parse",
+                    Err(hawdb_core::HawDBError::Semantic(_)) => "Semantic",
+                    Err(other) => panic!("unexpected result for {query}: {other:?}"),
+                }
+            };
+            assert_eq!(outcome(input), outcome(&unquoted), "{entry}: {input}");
+        } else {
+            assert_frozen(case);
+        }
     }
 }
 
@@ -1039,4 +1121,105 @@ fn project_graph_string_options_reject_non_string_tokens() {
             "expected string at byte 38 line 1 column 39 near `[1])`"
         );
     }
+}
+
+#[test]
+fn projection_expression_preserves_connective_precedence_chains_and_spans() {
+    use crate::{ClauseKind, ReturnExpressionKind, ScalarBinaryOp, ScalarExpressionKind};
+
+    let parse_return_expr = |query: &str| -> crate::ReturnExpression {
+        let parsed = crate::parse_pipeline(query).unwrap();
+        let ClauseKind::Return(projection) = &parsed.clauses.last().unwrap().kind else {
+            panic!("expected RETURN clause");
+        };
+        projection.items[0].expression.clone()
+    };
+
+    // 1. Plain projection item without connectives preserves exact span.
+    let plain = parse_return_expr("MATCH (n) RETURN n.name");
+    assert_eq!(plain.span.unwrap().start, 17);
+    assert_eq!(plain.span.unwrap().end, 23);
+
+    // 2. Chained comparisons fold left-associatively with AND.
+    let chained = parse_return_expr("MATCH (n) RETURN 1 < n.a < 10");
+    let ReturnExpressionKind::Value(outer) = &chained.kind else {
+        panic!("expected scalar value");
+    };
+    let ScalarExpressionKind::Binary { left, op, right } = &outer.kind else {
+        panic!("expected AND binary");
+    };
+    assert_eq!(*op, ScalarBinaryOp::And);
+    assert!(matches!(
+        left.kind,
+        ScalarExpressionKind::Binary {
+            op: ScalarBinaryOp::Lt,
+            ..
+        }
+    ));
+    assert!(matches!(
+        right.kind,
+        ScalarExpressionKind::Binary {
+            op: ScalarBinaryOp::Lt,
+            ..
+        }
+    ));
+    assert_eq!(outer.span.unwrap().start, 17);
+    assert_eq!(outer.span.unwrap().end, 29);
+
+    // 3. Mixed OR / AND keeps AND tighter than OR and folds OR left-associatively.
+    let mixed = parse_return_expr("MATCH (n) RETURN n.a = 1 OR n.b = 2 AND n.c = 3 OR n.d = 4");
+    let ReturnExpressionKind::Value(top) = &mixed.kind else {
+        panic!("expected scalar value");
+    };
+    let ScalarExpressionKind::Binary {
+        left: or_left,
+        op: ScalarBinaryOp::Or,
+        right: or_right,
+    } = &top.kind
+    else {
+        panic!("expected left-associative outer OR: {top:?}");
+    };
+    assert!(matches!(
+        or_right.kind,
+        ScalarExpressionKind::Binary {
+            op: ScalarBinaryOp::Eq,
+            ..
+        }
+    ));
+    let ScalarExpressionKind::Binary {
+        left: first_or_left,
+        op: ScalarBinaryOp::Or,
+        right: first_or_right,
+    } = &or_left.kind
+    else {
+        panic!("expected inner OR on left: {or_left:?}");
+    };
+    assert!(matches!(
+        first_or_left.kind,
+        ScalarExpressionKind::Binary {
+            op: ScalarBinaryOp::Eq,
+            ..
+        }
+    ));
+    assert!(matches!(
+        first_or_right.kind,
+        ScalarExpressionKind::Binary {
+            op: ScalarBinaryOp::And,
+            ..
+        }
+    ));
+    assert_eq!(top.span.unwrap().start, 17);
+    assert_eq!(top.span.unwrap().end, 58);
+
+    // 4. Aggregate IS NULL preserves ReturnExpressionKind::IsNull and exact span.
+    let agg_is_null = parse_return_expr("MATCH (n) RETURN (count(n) + 1) IS NULL");
+    assert!(
+        matches!(
+            agg_is_null.kind,
+            ReturnExpressionKind::IsNull { negated: false, .. }
+        ),
+        "unexpected AST: {agg_is_null:?}"
+    );
+    assert_eq!(agg_is_null.span.unwrap().start, 17);
+    assert_eq!(agg_is_null.span.unwrap().end, 39);
 }

@@ -49,6 +49,7 @@ impl<R: FnMut(u64, &mut [u8]) -> Result<()>> vector_segment::Source for Admitted
 impl SearchOutOfCoreReader {
     /// Visits the selected vector rows of one segment. Unselected rows are not
     /// read; the segment head and each visited row are checksum-verified.
+    #[cfg(feature = "vector-search")]
     pub(super) fn visit_query_vector_segment(
         &self,
         artifact: &SearchOutOfCoreSegmentReader,
@@ -61,6 +62,45 @@ impl SearchOutOfCoreReader {
         self.visit_vector_segment(artifact, segment, metrics, Some(context), selected, visit)
     }
 
+    /// Visits only vector rows accepted by `selected(ordinal, id)` before
+    /// reading, checksum-verifying, or decoding vector payload rows.
+    pub(super) fn visit_vector_segment_by_id(
+        &self,
+        artifact: &SearchOutOfCoreSegmentReader,
+        segment: &SearchSegmentDescriptorEntry,
+        metrics: &mut SearchOutOfCoreMetrics,
+        context: Option<QueryContext<'_>>,
+        selected: impl FnMut(u64, &str) -> Result<bool>,
+        visit: impl FnMut(&SearchVectorDocument) -> Result<()>,
+    ) -> Result<()> {
+        let (range, expected) = self.vector_expectation(artifact, segment)?;
+        let task = context.map(|context| context.task);
+        let external = |ordinal| artifact.read_external_embedding_by_ordinal(ordinal, task);
+        let stats = match context {
+            Some(context) => vector_segment::visit_selected_by_id_with_external(
+                &mut AdmittedSource::new(admitted_read(artifact, range, context), context)?,
+                expected,
+                selected,
+                external,
+                visit,
+            )
+            .map_err(|error| artifact.locate(SegmentFile::Vector, error))?,
+            None => vector_segment::visit_selected_by_id_with_external(
+                &mut PlainVectorSource {
+                    file: &artifact.vector_payload,
+                    offset: range.offset,
+                },
+                expected,
+                selected,
+                external,
+                visit,
+            )
+            .map_err(|error| artifact.locate(SegmentFile::Vector, error))?,
+        };
+        record_vector_reads(metrics, stats);
+        Ok(())
+    }
+
     /// Admitted when `context` is present; otherwise an unadmitted serving read.
     pub(super) fn visit_vector_segment(
         &self,
@@ -68,26 +108,46 @@ impl SearchOutOfCoreReader {
         segment: &SearchSegmentDescriptorEntry,
         metrics: &mut SearchOutOfCoreMetrics,
         context: Option<QueryContext<'_>>,
-        selected: impl FnMut(u64) -> bool,
+        mut selected: impl FnMut(u64) -> bool,
         visit: impl FnMut(&SearchVectorDocument) -> Result<()>,
+    ) -> Result<()> {
+        self.visit_vector_segment_by_id(
+            artifact,
+            segment,
+            metrics,
+            context,
+            |ordinal, _| Ok(selected(ordinal)),
+            visit,
+        )
+    }
+
+    /// Visits every `(ordinal, id)` entry of a segment from its verified head
+    /// without reading any vector payload row.
+    pub(super) fn visit_vector_segment_ids(
+        &self,
+        artifact: &SearchOutOfCoreSegmentReader,
+        segment: &SearchSegmentDescriptorEntry,
+        metrics: &mut SearchOutOfCoreMetrics,
+        context: Option<QueryContext<'_>>,
+        visit: impl FnMut(u64, &str) -> Result<()>,
     ) -> Result<()> {
         let (range, expected) = self.vector_expectation(artifact, segment)?;
         let stats = match context {
-            Some(context) => vector_segment::visit_selected(
+            Some(context) => vector_segment::visit_ids(
                 &mut AdmittedSource::new(admitted_read(artifact, range, context), context)?,
                 expected,
-                selected,
                 visit,
-            )?,
-            None => vector_segment::visit_selected(
+            )
+            .map_err(|error| artifact.locate(SegmentFile::Vector, error))?,
+            None => vector_segment::visit_ids(
                 &mut PlainVectorSource {
                     file: &artifact.vector_payload,
                     offset: range.offset,
                 },
                 expected,
-                selected,
                 visit,
-            )?,
+            )
+            .map_err(|error| artifact.locate(SegmentFile::Vector, error))?,
         };
         record_vector_reads(metrics, stats);
         Ok(())
@@ -138,31 +198,36 @@ fn admitted_read<'a>(
 
 #[cfg(feature = "vector-search")]
 impl SearchOutOfCoreReader {
-    /// Maps vector ordinals to document IDs from the verified segment head
-    /// without reading any vector row.
-    pub(super) fn visit_vector_segment_ids(
+    /// Maps requested vector ordinals to document IDs from the verified segment
+    /// head in O(k) without reading any vector row.
+    pub(super) fn visit_vector_segment_selected_ids(
         &self,
         artifact: &SearchOutOfCoreSegmentReader,
         segment: &SearchSegmentDescriptorEntry,
         metrics: &mut SearchOutOfCoreMetrics,
         context: Option<QueryContext<'_>>,
+        ordinals: impl IntoIterator<Item = u64>,
         visit: impl FnMut(u64, &str) -> Result<()>,
     ) -> Result<()> {
         let (range, expected) = self.vector_expectation(artifact, segment)?;
         let stats = match context {
-            Some(context) => vector_segment::visit_ids(
+            Some(context) => vector_segment::visit_selected_ids(
                 &mut AdmittedSource::new(admitted_read(artifact, range, context), context)?,
                 expected,
+                ordinals,
                 visit,
-            )?,
-            None => vector_segment::visit_ids(
+            )
+            .map_err(|error| artifact.locate(SegmentFile::Vector, error))?,
+            None => vector_segment::visit_selected_ids(
                 &mut PlainVectorSource {
                     file: &artifact.vector_payload,
                     offset: range.offset,
                 },
                 expected,
+                ordinals,
                 visit,
-            )?,
+            )
+            .map_err(|error| artifact.locate(SegmentFile::Vector, error))?,
         };
         record_vector_reads(metrics, stats);
         Ok(())

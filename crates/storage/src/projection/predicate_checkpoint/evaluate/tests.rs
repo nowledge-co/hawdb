@@ -89,6 +89,68 @@ fn checkpoint_units_predicate_evaluation_matches_ordinary_value_and_missing_prop
 }
 
 #[test]
+fn eq_and_ne_are_exact_complements_and_exclude_null() {
+    let local = scheduler();
+    let probe = Arc::new(CheckpointWorkProbe::default());
+    let ctx = probe.context(local.clone());
+
+    let cases = [
+        (Value::Int(5), Value::Float(5.0), true),
+        (Value::Decimal("5.00".parse().unwrap()), Value::Int(5), true),
+        (Value::Float(-0.0), Value::Float(0.0), true),
+        (
+            Value::Int(9_007_199_254_740_993),
+            Value::Float(9_007_199_254_740_992.0),
+            false,
+        ),
+    ];
+    for (actual, expected, should_equal) in cases {
+        let props = BTreeMap::from([("v".into(), actual.clone())]);
+        let eq = ProjectedRelationshipPredicate::Eq {
+            property: "v".into(),
+            value: expected.clone(),
+        };
+        let ne = ProjectedRelationshipPredicate::Ne {
+            property: "v".into(),
+            value: expected.clone(),
+        };
+        assert_eq!(
+            eq.matches(&props),
+            should_equal,
+            "{actual:?} == {expected:?}"
+        );
+        assert_eq!(matches(&eq, &props, &ctx).unwrap(), should_equal);
+        assert_eq!(
+            ne.matches(&props),
+            !should_equal,
+            "{actual:?} != {expected:?}"
+        );
+        assert_eq!(matches(&ne, &props, &ctx).unwrap(), !should_equal);
+    }
+
+    // NULL = NULL and NULL <> NULL are both UNKNOWN (false in filter).
+    for (props, literal) in [
+        (BTreeMap::from([("v".into(), Value::Null)]), Value::Null),
+        (BTreeMap::new(), Value::Null),
+        (BTreeMap::from([("v".into(), Value::Null)]), Value::Int(1)),
+    ] {
+        let eq = ProjectedRelationshipPredicate::Eq {
+            property: "v".into(),
+            value: literal.clone(),
+        };
+        let ne = ProjectedRelationshipPredicate::Ne {
+            property: "v".into(),
+            value: literal,
+        };
+        assert!(!eq.matches(&props));
+        assert!(!matches(&eq, &props, &ctx).unwrap());
+        assert!(!ne.matches(&props));
+        assert!(!matches(&ne, &props, &ctx).unwrap());
+    }
+    probe.assert_released(&local);
+}
+
+#[test]
 fn checkpoint_units_predicate_evaluation_splits_wide_comparisons_before_completion() {
     let local = scheduler();
     for value in [
@@ -191,4 +253,113 @@ fn checkpoint_units_predicate_evaluation_cancels_each_actual_unit_and_retries_co
         );
         retry.assert_released(&local);
     }
+}
+
+#[test]
+fn checkpoint_evaluator_matches_in_memory_for_temporal_and_extended_operators() {
+    let dt_utc =
+        Value::DateTime(hawdb_core::temporal::parse_datetime("2026-06-01T12:00:00Z").unwrap());
+    let dt_plus2 =
+        Value::DateTime(hawdb_core::temporal::parse_datetime("2026-06-01T14:00:00+02:00").unwrap());
+    let d_may = Value::Date(hawdb_core::temporal::parse_date("2026-05-01").unwrap());
+    let d_jun = Value::Date(hawdb_core::temporal::parse_date("2026-06-01").unwrap());
+    let dec = Value::Decimal(hawdb_core::Decimal::new(1250, 2).unwrap());
+    let dec_other = Value::Decimal(hawdb_core::Decimal::new(1251, 2).unwrap());
+    let dur = Value::Duration(Box::new(
+        hawdb_core::temporal::parse_duration("P2D").unwrap(),
+    ));
+
+    let props_active = BTreeMap::from([
+        ("start".to_string(), d_may.clone()),
+        ("at".to_string(), dt_utc.clone()),
+        ("cost".to_string(), dec.clone()),
+        ("span".to_string(), dur.clone()),
+        ("weight".to_string(), Value::Int(1)),
+    ]);
+    let props_closed = BTreeMap::from([
+        ("start".to_string(), d_may.clone()),
+        ("end".to_string(), d_jun.clone()),
+        ("at".to_string(), dt_plus2.clone()),
+        ("cost".to_string(), dec_other),
+        ("weight".to_string(), Value::Int(2)),
+    ]);
+    let props_null_end = BTreeMap::from([
+        ("start".to_string(), d_may.clone()),
+        ("end".to_string(), Value::Null),
+    ]);
+
+    let predicates = [
+        ProjectedRelationshipPredicate::Eq {
+            property: "at".into(),
+            value: dt_plus2.clone(),
+        },
+        ProjectedRelationshipPredicate::Eq {
+            property: "cost".into(),
+            value: dec,
+        },
+        ProjectedRelationshipPredicate::Eq {
+            property: "span".into(),
+            value: dur,
+        },
+        ProjectedRelationshipPredicate::Ne {
+            property: "start".into(),
+            value: d_jun.clone(),
+        },
+        ProjectedRelationshipPredicate::Ne {
+            property: "weight".into(),
+            value: Value::Float(1.0),
+        },
+        ProjectedRelationshipPredicate::Lt {
+            property: "start".into(),
+            value: d_jun.clone(),
+        },
+        ProjectedRelationshipPredicate::Lte {
+            property: "start".into(),
+            value: d_may.clone(),
+        },
+        ProjectedRelationshipPredicate::Gt {
+            property: "end".into(),
+            value: d_may.clone(),
+        },
+        ProjectedRelationshipPredicate::IsNull {
+            property: "end".into(),
+        },
+        ProjectedRelationshipPredicate::IsNotNull {
+            property: "end".into(),
+        },
+        ProjectedRelationshipPredicate::And(vec![
+            ProjectedRelationshipPredicate::Lte {
+                property: "start".into(),
+                value: d_jun.clone(),
+            },
+            ProjectedRelationshipPredicate::Or(vec![
+                ProjectedRelationshipPredicate::IsNull {
+                    property: "end".into(),
+                },
+                ProjectedRelationshipPredicate::Gt {
+                    property: "end".into(),
+                    value: d_jun,
+                },
+            ]),
+        ]),
+    ];
+
+    let local = scheduler();
+    for predicate in &predicates {
+        for props in [&props_active, &props_closed, &props_null_end] {
+            let expected = predicate.matches(props);
+            let probe = Arc::new(CheckpointWorkProbe::default());
+            let actual = matches(predicate, props, &probe.context(local.clone())).unwrap();
+            assert_eq!(actual, expected, "predicate={predicate:?}, props={props:?}");
+            probe.assert_released(&local);
+        }
+    }
+
+    let ne_weight = ProjectedRelationshipPredicate::Ne {
+        property: "weight".into(),
+        value: Value::Float(1.0),
+    };
+    assert!(!ne_weight.matches(&props_active));
+    assert!(ne_weight.matches(&props_closed));
+    assert!(!ne_weight.matches(&props_null_end));
 }

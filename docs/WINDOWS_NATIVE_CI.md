@@ -11,7 +11,7 @@ all shard results and Clippy, rejecting failure, cancellation and skipped work.
 | Shard | Original Cargo selections | Profile / execution |
 |---|---|---|
 | transactions | `::serializable::` | facade all; one test thread |
-| storage | storage and facade descriptor capacity; captured WAL admission; allocation/control-candidate/rollback union | storage all / facade all; one thread |
+| storage | Windows store path identity; storage and facade descriptor capacity; captured WAL admission; allocation/control-candidate/rollback union | storage all / facade all; one thread |
 | search | resident graph cache fallback/checkpoint; generation spool; captured lease; Windows publication refusal | search all; one thread; refusal exactly one case |
 | consumers | reclamation; canonical vector incremental CRUD and acknowledged power-loss images; stationary creation; stationary recovery; registered Consumer integration; vector publication/recovery faults excluded for the exact shards below | facade all; one thread; creation exactly one case |
 | consumers-publication-artifacts | installed native links and candidate-directory barriers retain the artifact closure | facade all; one exact case; both source families and durability modes; one thread |
@@ -43,6 +43,25 @@ native test logs/XML before another invocation can overwrite them. Failed
 commands preserve their status and partial evidence. Test results are never
 reused. The two-hour Rust/job ceiling and ten-minute Go ceiling are retained;
 these ceilings are not run durations.
+
+Every Windows `rust_case` selection except `consumers-recovery-*` uses libtest
+`--quiet` with default capture (preserving explicit `--test-threads` settings
+and default concurrency for bindings). This reduces output through the Windows
+launcher after repeated incomplete logs (#2060, #2406, #2496, #2545). Only
+`consumers-recovery-*` retains `--nocapture` because
+`scripts/vector_recovery_cases.py --validate-log` validates structured stdout
+lines. Failures still include captured output, and the original `test.log` must
+contain a complete passing summary. Direct diagnostics retain `--nocapture` for
+detailed evidence.
+
+If any `rust_case` selection (positive or exact-count, including
+`retained-ffi`, `retained-node`, `retained-arrow`, and
+`consumer-publication-refusal`) exits 0 without a libtest `running N tests`
+block or terminal `test result:` summary, the shard remains failed and runs
+`scripts/diagnose-retained-ffi.py` against the built binary with the same
+selector and filter flags in parallel and serial modes. These records expose
+native exit status and output; a successful diagnostic never turns the shard
+green.
 
 `windows_native_features.bzl` maps Cargo selections onto the same shared Bazel
 libraries. It changes feature cfgs, never optimization or assertion settings.

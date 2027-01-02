@@ -44,6 +44,8 @@ pub struct CsvRecordReader<R> {
     /// One-based physical line of the next unread byte.
     line: u64,
     records: u64,
+    field_buf: Vec<u8>,
+    last_field_count: usize,
 }
 
 impl<R: Read> CsvRecordReader<R> {
@@ -66,6 +68,8 @@ impl<R: Read> CsvRecordReader<R> {
             bytes_read: 0,
             line: 1,
             records: 0,
+            field_buf: Vec::new(),
+            last_field_count: 0,
         })
     }
 
@@ -96,10 +100,12 @@ impl<R: Read> CsvRecordReader<R> {
     }
 
     fn read_record(&mut self, start_line: u64) -> Result<Vec<CsvField>> {
-        let mut fields = Vec::new();
+        let mut fields = Vec::with_capacity(self.last_field_count);
         let mut record_bytes = 0usize;
+        let mut field = std::mem::take(&mut self.field_buf);
         loop {
             if fields.len() == self.limits.max_fields_per_record {
+                self.field_buf = field;
                 return Err(self.error(
                     start_line,
                     format!(
@@ -108,7 +114,7 @@ impl<R: Read> CsvRecordReader<R> {
                     ),
                 ));
             }
-            let mut field = Vec::new();
+            field.clear();
             let quoted = self.peek()? == Some(b'"');
             let end = if quoted {
                 self.bump();
@@ -116,17 +122,39 @@ impl<R: Read> CsvRecordReader<R> {
             } else {
                 self.read_unquoted(&mut field, &mut record_bytes, start_line)?
             };
-            let text = String::from_utf8(field).map_err(|_| {
-                self.error(
-                    start_line,
-                    format!("field {} is not valid UTF-8", fields.len() + 1),
-                )
-            })?;
-            fields.push((quoted || !text.is_empty()).then_some(text));
+            let value = if !quoted && field.is_empty() {
+                None
+            } else {
+                let text = std::str::from_utf8(&field).map_err(|_| {
+                    self.error(
+                        start_line,
+                        format!("field {} is not valid UTF-8", fields.len() + 1),
+                    )
+                })?;
+                Some(text.to_owned())
+            };
+            fields.push(value);
             if end == FieldEnd::Record {
+                self.last_field_count = fields.len();
+                self.field_buf = field;
                 return Ok(fields);
             }
         }
+    }
+
+    fn refill_if_empty(&mut self) -> Result<bool> {
+        if self.position == self.filled {
+            if self.eof {
+                return Ok(false);
+            }
+            self.position = 0;
+            self.filled = 0;
+            self.fill()?;
+            if self.filled == 0 {
+                return Ok(false);
+            }
+        }
+        Ok(true)
     }
 
     fn read_unquoted(
@@ -135,20 +163,28 @@ impl<R: Read> CsvRecordReader<R> {
         record_bytes: &mut usize,
         start_line: u64,
     ) -> Result<FieldEnd> {
+        let terminator = self.terminator;
         loop {
-            let Some(byte) = self.peek()? else {
+            if !self.refill_if_empty()? {
                 return Ok(FieldEnd::Record);
-            };
-            self.bump();
-            match byte {
-                byte if byte == self.terminator => return Ok(FieldEnd::Field),
-                b'\n' | b'\r' => {
-                    self.finish_line_break(byte)?;
-                    return Ok(FieldEnd::Record);
-                }
-                // A quote inside an unquoted field is kept literally.
-                byte => self.push(field, byte, record_bytes, start_line)?,
             }
+            let slice = &self.buffer[self.position..self.filled];
+            if let Some(offset) = slice
+                .iter()
+                .position(|&byte| byte == terminator || byte == b'\n' || byte == b'\r')
+            {
+                let delim = slice[offset];
+                self.push_slice(field, &slice[..offset], record_bytes, start_line)?;
+                self.position += offset + 1;
+                if delim == terminator {
+                    return Ok(FieldEnd::Field);
+                }
+                self.finish_line_break(delim)?;
+                return Ok(FieldEnd::Record);
+            }
+            let len = slice.len();
+            self.push_slice(field, slice, record_bytes, start_line)?;
+            self.position += len;
         }
     }
 
@@ -159,27 +195,39 @@ impl<R: Read> CsvRecordReader<R> {
         start_line: u64,
     ) -> Result<FieldEnd> {
         loop {
-            let Some(byte) = self.peek()? else {
+            if !self.refill_if_empty()? {
                 return Err(self.error(start_line, "has an unterminated quoted field".to_string()));
-            };
-            self.bump();
-            match byte {
-                b'"' if self.peek()? == Some(b'"') => {
-                    self.bump();
-                    self.push(field, b'"', record_bytes, start_line)?;
-                }
-                b'"' => break,
-                b'\n' => {
-                    self.line += 1;
-                    self.push(field, byte, record_bytes, start_line)?;
-                }
-                b'\r' => {
-                    if self.peek()? != Some(b'\n') {
-                        self.line += 1;
+            }
+            let slice = &self.buffer[self.position..self.filled];
+            if let Some(offset) = slice
+                .iter()
+                .position(|&byte| matches!(byte, b'"' | b'\n' | b'\r'))
+            {
+                let delim = slice[offset];
+                self.push_slice(field, &slice[..offset], record_bytes, start_line)?;
+                self.position += offset + 1;
+                match delim {
+                    b'"' if self.peek()? == Some(b'"') => {
+                        self.bump();
+                        self.push_slice(field, b"\"", record_bytes, start_line)?;
                     }
-                    self.push(field, byte, record_bytes, start_line)?;
+                    b'"' => break,
+                    b'\n' => {
+                        self.line += 1;
+                        self.push_slice(field, b"\n", record_bytes, start_line)?;
+                    }
+                    b'\r' => {
+                        if self.peek()? != Some(b'\n') {
+                            self.line += 1;
+                        }
+                        self.push_slice(field, b"\r", record_bytes, start_line)?;
+                    }
+                    _ => unreachable!(),
                 }
-                byte => self.push(field, byte, record_bytes, start_line)?,
+            } else {
+                let len = slice.len();
+                self.push_slice(field, slice, record_bytes, start_line)?;
+                self.position += len;
             }
         }
         match self.peek()? {
@@ -200,21 +248,25 @@ impl<R: Read> CsvRecordReader<R> {
         }
     }
 
-    fn push(
+    fn push_slice(
         &self,
         field: &mut Vec<u8>,
-        byte: u8,
+        bytes: &[u8],
         record_bytes: &mut usize,
         start_line: u64,
     ) -> Result<()> {
-        *record_bytes += 1;
-        if *record_bytes > self.limits.max_record_bytes {
+        if bytes.is_empty() {
+            return Ok(());
+        }
+        let next = record_bytes.saturating_add(bytes.len());
+        if next > self.limits.max_record_bytes {
             return Err(self.error(
                 start_line,
                 format!("exceeds max_record_bytes {}", self.limits.max_record_bytes),
             ));
         }
-        field.push(byte);
+        *record_bytes = next;
+        field.extend_from_slice(bytes);
         Ok(())
     }
 

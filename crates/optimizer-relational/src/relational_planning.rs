@@ -332,7 +332,21 @@ impl RelationalJoinPlanningOutcome {
         selected_order: Vec<String>,
         config: RelationalJoinEnumerationConfig,
     ) -> Self {
-        Self::not_eligible_after_attempts(reason, selected_order, config, Vec::new())
+        let attempt = RelationalJoinPlanningAttempt::not_eligible(
+            RelationalJoinPlanningStrategy::SyntaxOrder,
+            reason,
+        );
+        Self {
+            strategy: RelationalJoinPlanningStrategy::SyntaxOrder,
+            status: RelationalJoinPlanningStatus::NotEligible,
+            reason,
+            memo_groups: None,
+            memo_expressions: None,
+            budget: config.into(),
+            selected_order,
+            cost: None,
+            attempts: vec![attempt],
+        }
     }
 
     pub fn not_eligible_after_attempts(

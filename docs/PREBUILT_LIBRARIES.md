@@ -7,9 +7,10 @@ without compiling Rust. The same libraries are published to npm for the
 C ABI still need their own build, and the `hawdb` CLI binary is not an embedding
 artifact.
 
-HawDB's on-disk format carries no compatibility promise until HawDB declares
-one: a database written by one release may need to be recreated to open with a
-later one, stable releases included.
+Starting with v0.56.0, HawDB guarantees backward compatibility for supported
+public APIs, bindings, query behavior and stored data. New releases must read
+existing databases directly or provide a lossless migration. See the
+[compatibility policy](COMPATIBILITY.md).
 
 ## Release modes
 
@@ -18,9 +19,9 @@ modes:
 
 | Trigger | Mode | Compiles | Uploads to the release | Publishes to npm |
 | --- | --- | --- | --- | --- |
-| Pull request changing the pipeline | `pull-request` | yes | no | no |
-| Published stable (non-prerelease) GitHub Release tagged `v<x.y.z>`, or a `workflow_dispatch` replay of one | `release` | yes | yes | yes, under `latest` |
-| Published GitHub **prerelease** tagged `v<x.y.z>-dev.<n>` or `v<x.y.z>-nightly.<n>`, or a `workflow_dispatch` replay of one | `release` | yes | yes | yes, under `dev` or `nightly` |
+| Pull request changing the pipeline | `pull-request` | Linux and Windows | no | no |
+| Manual dispatch for a published stable GitHub Release tagged `v<x.y.z>` | `release` | yes | yes | yes, under `latest` |
+| Manual dispatch for a published GitHub prerelease tagged `v<x.y.z>-dev.<n>` or `v<x.y.z>-nightly.<n>` | `release` | yes | yes | yes, under `dev` or `nightly` |
 | A draft, a tag that differs from the source version, a stable release with a prerelease version, or a prerelease with any other version (for example `v0.31.0` or `-rc.1`) | refused | no | no | no |
 
 [`scripts/native-release-mode.py`](../scripts/native-release-mode.py) requires
@@ -34,7 +35,9 @@ To cut a release, set the root `Cargo.toml`, `bindings/ffi` (Cargo and
 `BUILD.bazel`) and `bindings/bun/package.json` versions to the same
 `<x.y.z>` (or `<x.y.z>-dev.<n>`) on `main`, tag that commit `v<version>`, and
 publish the GitHub Release, with **Set as a pre-release** checked only for a
-`-dev`/`-nightly` version.
+`-dev`/`-nightly` version. From Actions, run **Native Release**, **Node Bindings**
+and **Publish Python to PyPI** from `main`, supplying the same published tag
+to each workflow. Each builds its complete platform set before publication.
 
 ## Platform matrix
 
@@ -56,8 +59,17 @@ floor is set by `--config=prebuilt` in [`.bazelrc`](../.bazelrc). The Windows
 DLL uses the dynamic MSVC runtime (`vcruntime140.dll` and the Universal CRT),
 which a host installer must provide.
 
-musl Linux, 32-bit, Windows arm64 and other targets have no prebuilt archive;
-[build from source](#building-from-source).
+musl Linux, 32-bit, Windows arm64 and other targets have no automated GitHub
+Release archive; [build from source](#building-from-source).
+
+`scripts/package-ffi-release.py` also accepts the three Android NDK triples
+(`aarch64-linux-android`, `armv7-linux-androideabi`, `x86_64-linux-android`) for
+source-built packaging. For Android targets, it verifies Bionic linkage
+(`[libc.so]` present in `NEEDED`, no `GLIBC_*` dynamic symbol versions),
+records `elf_min_load_align` and `elf_page_size_16k` in `manifest.json`, and
+refuses 64-bit Android shared libraries whose minimum `PT_LOAD` alignment is
+below `0x4000` (16 KB). For Android apps, prefer the Kotlin/JNI AAR builder in
+[`bindings/android/`](../bindings/android/README.md).
 
 ## Archive contents
 
@@ -92,12 +104,11 @@ link-qualified.
 
 ### ABI compatibility
 
-HawDB is pre-1.0. The ordinary C ABI is versioned with the release and may
-change between minor versions. Compile against the header from the same
-archive, load only that library, and treat a version change as a rebuild of
-the host. `hawdb_version()` returns `hawdb <version>`; check it at startup if
-the library is located at run time. The `hawdb_retained_*` exports are
-experimental (retained descriptor ABI version 1).
+Starting with v0.56.0, stable libraries preserve the ordinary C ABI for
+existing callers on the same supported platform. New symbols require a
+library that provides them. Use the matching archive header when building a
+host. Check `hawdb_version()` at runtime when selecting a library.
+The `hawdb_retained_*` exports are experimental (retained descriptor ABI version 1).
 
 ## Download and verify
 

@@ -932,5 +932,6 @@ fn registered_consumer_scoped_prepared_sql_schema_and_source_fences() {
     }
 }
 
+#[cfg(feature = "nowledge-integration")]
 #[path = "embedded_consumer_coverage.rs"]
 mod embedded;

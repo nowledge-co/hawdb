@@ -234,12 +234,12 @@ pub(super) fn stream(
         QueryMemoryClass::BlockingState,
         "AggregateExec collect_top",
         context.memory.blocking_operator_bytes,
-        "ExecutionMemoryConfig.blocking_operator_bytes",
+        hawdb_core::ResourceBudgetOption::ExecutionMemoryConfigBlockingOperatorBytes,
     );
     let key_memory = KeyMemory::new(
         &account,
         context.memory.query_memory_bytes,
-        "ExecutionMemoryConfig.query_memory_bytes",
+        hawdb_core::ResourceBudgetOption::ExecutionMemoryConfigQueryMemoryBytes,
         "collect_top expressions",
         "collect_top group keys",
     );

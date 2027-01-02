@@ -13,22 +13,24 @@
 // limitations under the License.
 
 use hawdb_core::Value;
-use hawdb_executor::{
-    observer::{
-        blocking_operator_memory_report_value, graph_expansion_report_value,
-        grouped_evidence_report_value, pipeline_memory_report_value, scan_pruning_report_value,
-        text_seed_execution_report_value, vector_execution_report_value,
-    },
-    PipelineMemoryReport, ReadExecutionProfile, Row,
-};
 use hawdb_optimizer::{
     Distribution, OptimizerTrace, PhysicalProperties, PlanCost, PlanCostBreakdown, StageTrace,
 };
 use hawdb_plan_cache::PlanCacheLookup;
+use hawdb_plan_cypher::execution_reports::{
+    report_value::{
+        blocking_operator_memory_report_value, graph_expansion_report_value,
+        grouped_evidence_report_value, pipeline_memory_report_value,
+        text_seed_execution_report_value, vector_execution_report_value,
+    },
+    PipelineMemoryReport, ReadExecutionProfile,
+};
 use hawdb_plan_cypher::{visit_plan, NodeProjectionAccess, PhysicalPlan};
 use hawdb_qos::WorkRequest;
-use hawdb_storage::scan::ScanPruningReport;
+use hawdb_storage_contracts::{scan_pruning_report_value, ScanPruningReport};
 use std::collections::BTreeMap;
+
+type Row = BTreeMap<String, Value>;
 
 /// Inputs for structured embedded `EXPLAIN` output.
 ///
@@ -92,8 +94,16 @@ pub fn explain_output_columns(analyze: bool) -> impl Iterator<Item = &'static st
 /// Builds the structured row returned for `EXPLAIN`.
 #[doc(hidden)]
 pub fn explain_output_row(input: &ExplainJsonInput<'_>) -> Row {
+    explain_output_row_inner(input, "explain", true)
+}
+
+fn explain_output_row_inner(
+    input: &ExplainJsonInput<'_>,
+    mode: &'static str,
+    include_cardinalities: bool,
+) -> Row {
     let mut row = Row::new();
-    row.insert("mode".to_string(), Value::String("explain".to_string()));
+    row.insert("mode".to_string(), Value::String(mode.to_string()));
     row.insert(
         "statement_kind".to_string(),
         Value::String(input.statement_kind.to_string()),
@@ -131,10 +141,12 @@ pub fn explain_output_row(input: &ExplainJsonInput<'_>) -> Row {
         "selected_plan_properties".to_string(),
         explain_physical_properties_value(&input.trace.selected_plan_properties),
     );
-    row.insert(
-        "operator_cardinalities".to_string(),
-        operator_cardinalities_value(input.trace, None),
-    );
+    if include_cardinalities {
+        row.insert(
+            "operator_cardinalities".to_string(),
+            operator_cardinalities_value(input.trace, None),
+        );
+    }
     row.insert(
         "optimizer_stages".to_string(),
         explain_optimizer_stages_value(&input.trace.stage_events),
@@ -182,11 +194,7 @@ pub fn explain_analyze_output_row(
     row_count: usize,
     profile: &ReadExecutionProfile<ScanPruningReport>,
 ) -> Row {
-    let mut row = explain_output_row(&input);
-    row.insert(
-        "mode".to_string(),
-        Value::String("explain_analyze".to_string()),
-    );
+    let mut row = explain_output_row_inner(&input, "explain_analyze", false);
     row.insert("row_count".to_string(), usize_value(row_count));
     row.insert(
         "operator_cardinalities".to_string(),
@@ -611,7 +619,20 @@ fn option_usize_value(value: Option<usize>) -> Value {
 
 #[cfg(test)]
 mod tests {
-    use super::empty_read_execution_profile;
+    use super::{
+        empty_read_execution_profile, explain_analyze_output_row, explain_output_columns,
+        explain_output_row, ExplainJsonInput,
+    };
+    use hawdb_core::Value;
+    use hawdb_optimizer::{
+        OperatorCardinalityEstimate, OptimizerTrace, PhysicalOperatorId, PhysicalPlanKind,
+        PhysicalProperties, PlanCost, PlanCostBreakdown, SearchMode,
+    };
+    use hawdb_plan_cache::PlanCacheLookup;
+    use hawdb_plan_cypher::execution_reports::OperatorCardinalityProfile;
+    use hawdb_plan_cypher::PhysicalPlan;
+    use hawdb_qos::{WorkClass, WorkRequest};
+    use std::collections::BTreeMap;
 
     #[test]
     fn empty_profile_has_no_execution_observations() {
@@ -620,5 +641,109 @@ mod tests {
         assert!(profile.scan_pruning_reports.is_empty());
         assert_eq!(profile.pipeline_memory_report.output_rows, 0);
         assert!(!profile.row_limit_enforced_before_output);
+    }
+
+    #[test]
+    fn explain_and_explain_analyze_rows_keep_exact_mode_and_cardinalities() {
+        let plan = PhysicalPlan::SeqNodeScan {
+            variable: "n".to_string(),
+            label: "Person".to_string(),
+        };
+        let trace = OptimizerTrace {
+            groups: 1,
+            search_mode: SearchMode::Memo,
+            query_digest: Some("digest".to_string()),
+            selected_plan: "SeqNodeScan".to_string(),
+            selected_plan_fingerprint: "SeqNodeScan".to_string(),
+            selected_plan_cost: PlanCost {
+                estimated_rows: 42,
+                cost: 10,
+            },
+            selected_plan_cost_breakdown: PlanCostBreakdown {
+                estimated_rows: 42,
+                cost: 10,
+                cpu: 5,
+                random_io: 0,
+                sequential_io: 5,
+                output_rows: 42,
+            },
+            selected_plan_properties: PhysicalProperties::default(),
+            selected_plan_cardinality_estimates: vec![OperatorCardinalityEstimate {
+                operator_id: PhysicalOperatorId::from_ordinal(0),
+                operator: PhysicalPlanKind::SeqNodeScan,
+                estimated_rows: 42,
+            }],
+            selected_plan_operator_counts: BTreeMap::new(),
+            selected_plan_class_counts: BTreeMap::new(),
+            warnings: Vec::new(),
+            decisions: Vec::new(),
+            rule_events: Vec::new(),
+            stage_events: Vec::new(),
+        };
+        let work_request = WorkRequest::foreground(WorkClass::ALL[0], 1);
+        let explain_row = explain_output_row(&ExplainJsonInput {
+            physical_plan: &plan,
+            trace: &trace,
+            plan_cache_lookup: PlanCacheLookup::Miss,
+            configured_max_optimizer_groups: None,
+            effective_max_optimizer_groups: 64,
+            work_request: &work_request,
+            statement_kind: "read",
+        });
+        assert_eq!(
+            explain_row.get("mode"),
+            Some(&Value::String("explain".to_string()))
+        );
+        for column in explain_output_columns(false) {
+            assert!(explain_row.contains_key(column), "missing {column}");
+        }
+        assert_eq!(explain_row.len(), explain_output_columns(false).count());
+        let Some(Value::List(cards)) = explain_row.get("operator_cardinalities") else {
+            panic!("expected operator_cardinalities list");
+        };
+        assert_eq!(cards.len(), 1);
+        let Value::Map(card) = &cards[0] else {
+            panic!("expected cardinality map");
+        };
+        assert_eq!(card.get("estimated_rows"), Some(&Value::Int(42)));
+        assert_eq!(card.get("actual_rows"), Some(&Value::Null));
+
+        let mut profile = empty_read_execution_profile();
+        profile
+            .operator_cardinality_profiles
+            .push(OperatorCardinalityProfile {
+                operator_id: PhysicalOperatorId::from_ordinal(0),
+                operator: PhysicalPlanKind::SeqNodeScan,
+                actual_rows: Some(17),
+            });
+        let analyze_row = explain_analyze_output_row(
+            ExplainJsonInput {
+                physical_plan: &plan,
+                trace: &trace,
+                plan_cache_lookup: PlanCacheLookup::Miss,
+                configured_max_optimizer_groups: None,
+                effective_max_optimizer_groups: 64,
+                work_request: &work_request,
+                statement_kind: "read",
+            },
+            17,
+            &profile,
+        );
+        assert_eq!(
+            analyze_row.get("mode"),
+            Some(&Value::String("explain_analyze".to_string()))
+        );
+        for column in explain_output_columns(true) {
+            assert!(analyze_row.contains_key(column), "missing {column}");
+        }
+        assert_eq!(analyze_row.len(), explain_output_columns(true).count());
+        let Some(Value::List(acards)) = analyze_row.get("operator_cardinalities") else {
+            panic!("expected analyze operator_cardinalities list");
+        };
+        let Value::Map(acard) = &acards[0] else {
+            panic!("expected analyze cardinality map");
+        };
+        assert_eq!(acard.get("estimated_rows"), Some(&Value::Int(42)));
+        assert_eq!(acard.get("actual_rows"), Some(&Value::Int(17)));
     }
 }

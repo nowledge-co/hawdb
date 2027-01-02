@@ -3,8 +3,8 @@
 
 use super::*;
 use crate::QueryMemoryAccount;
-use hawdb_storage::read_view::{AdmittedKeySet, GraphReadAdmission, GraphReadAllocator};
-use hawdb_storage::ProjectedNodeRecord;
+use hawdb_storage_contracts::read_view::{AdmittedKeySet, GraphReadAdmission, GraphReadAllocator};
+use hawdb_storage_contracts::ProjectedNodeRecord;
 
 pub(super) fn visit(
     label: &str,

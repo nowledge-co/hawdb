@@ -22,6 +22,7 @@ use hawdb_integrity::{integrity_digest, Sha256Digest, SHA256_BYTES};
 use std::io::Read;
 use std::path::Path;
 
+const MANIFEST_MAGIC_PREFIX: &[u8; 6] = b"SKOVRM";
 const MANIFEST_MAGIC: &[u8; 8] = b"SKOVRM01";
 const MANIFEST_VERSION: u16 = 1;
 pub(super) const MANIFEST_HEADER_BYTES: usize = 208;
@@ -204,6 +205,17 @@ fn decode_manifest(
     encoded: &[u8],
     config: RelationalOverflowPublicationConfig,
 ) -> Result<RelationalOverflowRootManifest, RelationalOverflowPublicationError> {
+    if let hawdb_core::VersionedMagic::Newer(found) =
+        hawdb_core::parse_versioned_magic(MANIFEST_MAGIC_PREFIX, 2, encoded, MANIFEST_VERSION)
+    {
+        return Err(RelationalOverflowPublicationError::UnsupportedFormat(
+            hawdb_core::StorageFormatError::unsupported_version(
+                hawdb_core::RELATIONAL_OVERFLOW_FORMAT,
+                found,
+                MANIFEST_VERSION,
+            ),
+        ));
+    }
     if encoded.len() != MANIFEST_HEADER_BYTES || &encoded[..8] != MANIFEST_MAGIC {
         return Err(RelationalOverflowPublicationError::Corrupt(
             "invalid overflow manifest header".to_string(),
@@ -211,6 +223,15 @@ fn decode_manifest(
     }
     let version = read_u16(&encoded[8..10]);
     let flags = read_u16(&encoded[10..12]);
+    if version > MANIFEST_VERSION {
+        return Err(RelationalOverflowPublicationError::UnsupportedFormat(
+            hawdb_core::StorageFormatError::unsupported_version(
+                hawdb_core::RELATIONAL_OVERFLOW_FORMAT,
+                version,
+                MANIFEST_VERSION,
+            ),
+        ));
+    }
     if version != MANIFEST_VERSION || flags != 0 {
         return Err(RelationalOverflowPublicationError::Corrupt(format!(
             "unsupported overflow manifest version {version} or flags {flags}"
@@ -273,11 +294,24 @@ fn validate_manifest(
             manifest.new_extent_count, manifest.extent_count, config.max_extents
         )));
     }
-    if manifest.extent_artifact.encoded_len > config.max_new_extent_bytes.get() {
+    if matches!(class, ErrorClass::Admission)
+        && manifest.extent_artifact.encoded_len > config.max_new_extent_bytes.get()
+    {
         return Err(fail(format!(
             "overflow extent artifact contains {} bytes, exceeding limit {}",
             manifest.extent_artifact.encoded_len, config.max_new_extent_bytes
         )));
+    }
+    if matches!(class, ErrorClass::Corrupt) {
+        let max_per_extent = (config.max_value_bytes.get() as u64)
+            .saturating_add(super::super::envelope::OVERFLOW_HEADER_BYTES as u64);
+        let max_artifact_bytes = manifest.new_extent_count.saturating_mul(max_per_extent);
+        if manifest.extent_artifact.encoded_len > max_artifact_bytes {
+            return Err(fail(format!(
+                "overflow extent artifact contains {} bytes, exceeding bounded ceiling {}",
+                manifest.extent_artifact.encoded_len, max_artifact_bytes
+            )));
+        }
     }
     if (manifest.new_extent_count == 0) != (manifest.extent_artifact.encoded_len == 0) {
         return Err(fail(
@@ -343,4 +377,80 @@ fn read_u32(encoded: &[u8]) -> u32 {
 
 fn read_u64(encoded: &[u8]) -> u64 {
     u64::from_le_bytes(encoded.try_into().expect("u64 slice has fixed length"))
+}
+
+#[cfg(test)]
+mod version_tests {
+    use super::*;
+
+    #[test]
+    fn newer_overflow_manifest_magic_returns_typed_unsupported_format() {
+        let error = decode_manifest(b"SKOVRM02", RelationalOverflowPublicationConfig::default())
+            .expect_err("newer overflow manifest magic must refuse");
+        assert!(matches!(
+            error,
+            RelationalOverflowPublicationError::UnsupportedFormat(
+                hawdb_core::StorageFormatError::UnsupportedVersion {
+                    format: hawdb_core::RELATIONAL_OVERFLOW_FORMAT,
+                    found: 2,
+                    supported: 1,
+                }
+            )
+        ));
+    }
+
+    #[test]
+    fn reader_accepts_bulk_overflow_manifest_above_incremental_write_cap() {
+        let mut encode_config = RelationalOverflowPublicationConfig::default();
+        let bulk_extent_bytes = encode_config.max_new_extent_bytes.get() + 128 * 1024 * 1024;
+        encode_config.max_new_extent_bytes =
+            std::num::NonZeroU64::new(bulk_extent_bytes).expect("non-zero");
+        let manifest = RelationalOverflowRootManifest {
+            generation: 1,
+            source_commit_epoch: 1,
+            previous_generation: None,
+            extent_count: 100,
+            new_extent_count: 100,
+            extent_artifact: RelationalOverflowArtifactMetadata {
+                encoded_len: bulk_extent_bytes,
+                encoded_crc32c: 1,
+                encoded_sha256: Sha256Digest::from_bytes([1; SHA256_BYTES]),
+            },
+            descriptor_artifact: RelationalOverflowArtifactMetadata {
+                encoded_len: 100 * super::super::reader::DESCRIPTOR_BYTES as u64,
+                encoded_crc32c: 2,
+                encoded_sha256: Sha256Digest::from_bytes([2; SHA256_BYTES]),
+            },
+            root_set_digest: Sha256Digest::from_bytes([3; SHA256_BYTES]),
+        };
+        let encoded = encode_manifest(&manifest, encode_config).expect("encode bulk manifest");
+        // Default reader config (512 MiB incremental write cap) must accept it.
+        let decoded = decode_manifest(&encoded, RelationalOverflowPublicationConfig::default())
+            .expect("default reader opens generation-1 bulk overflow manifest");
+        assert_eq!(decoded.extent_artifact.encoded_len, bulk_extent_bytes);
+
+        // An impossible length exceeding `new_extent_count * (max_value_bytes + header)` still fails closed.
+        let mut impossible = manifest;
+        impossible.new_extent_count = 1;
+        impossible.extent_count = 1;
+        impossible.descriptor_artifact.encoded_len = super::super::reader::DESCRIPTOR_BYTES as u64;
+        impossible.extent_artifact.encoded_len = (RelationalOverflowPublicationConfig::default()
+            .max_value_bytes
+            .get() as u64)
+            + 1024;
+        let impossible_cfg = RelationalOverflowPublicationConfig {
+            max_new_extent_bytes: std::num::NonZeroU64::new(impossible.extent_artifact.encoded_len)
+                .unwrap(),
+            ..RelationalOverflowPublicationConfig::default()
+        };
+        let encoded_impossible =
+            encode_manifest(&impossible, impossible_cfg).expect("encode impossible manifest");
+        assert!(matches!(
+            decode_manifest(
+                &encoded_impossible,
+                RelationalOverflowPublicationConfig::default()
+            ),
+            Err(RelationalOverflowPublicationError::Corrupt(_))
+        ));
+    }
 }

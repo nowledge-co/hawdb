@@ -222,6 +222,117 @@ fn serializable_empty_prefix_predicate_payload_aba_and_schema_changes_conflict()
 }
 
 #[test]
+fn serializable_exact_mutations_allow_disjoint_writers() {
+    for statement in [
+        "UPDATE inputs SET payload = 11 WHERE id = $1",
+        "DELETE FROM inputs WHERE id = $1",
+    ] {
+        let db = ConcurrentDatabase::new(fixture());
+        let mut first = db
+            .begin_transaction(options(crate::ConcurrentTransactionMode::Optimistic))
+            .unwrap();
+        first
+            .query_sql_with_params(statement, &[Value::Int(1)])
+            .unwrap();
+        update_input(&db, "UPDATE inputs SET payload = 21 WHERE id = 2", &[]);
+        first.commit().unwrap();
+        assert_eq!(
+            db.query_sql("SELECT payload FROM inputs WHERE id = 2")
+                .unwrap()
+                .rows[0]["payload"],
+            Value::Int(21)
+        );
+        let rows = db
+            .query_sql("SELECT payload FROM inputs WHERE id = 1")
+            .unwrap()
+            .rows;
+        if statement.starts_with("DELETE") {
+            assert!(rows.is_empty());
+        } else {
+            assert_eq!(rows[0]["payload"], Value::Int(11));
+        }
+    }
+}
+
+#[test]
+fn serializable_composite_writes_require_the_complete_key() {
+    for (predicate, conflict) in [
+        ("account = 1 AND tenant = 1", false),
+        ("tenant = 1", true),
+        ("tenant = 1 AND account = 2", true),
+    ] {
+        let mut initial = fixture();
+        initial.query_sql("CREATE TABLE balances (tenant BIGINT, account BIGINT, amount BIGINT, PRIMARY KEY (tenant, account))").unwrap();
+        initial
+            .query_sql("INSERT INTO balances VALUES (1, 1, 10), (1, 2, 20)")
+            .unwrap();
+        let db = ConcurrentDatabase::new(initial);
+        let mut first = db
+            .begin_transaction(options(crate::ConcurrentTransactionMode::Optimistic))
+            .unwrap();
+        first
+            .query_sql(&format!(
+                "UPDATE balances SET amount = 11 WHERE {predicate}"
+            ))
+            .unwrap();
+        update_input(
+            &db,
+            "UPDATE balances SET amount = 22 WHERE tenant = 1 AND account = 2",
+            &[],
+        );
+        let result = first.commit();
+        if conflict {
+            assert!(result.unwrap_err().is_retryable_transaction_conflict());
+        } else {
+            result.unwrap();
+        }
+        let rows = db
+            .query_sql("SELECT amount FROM balances ORDER BY account")
+            .unwrap()
+            .rows;
+        assert_eq!(
+            rows[0]["amount"],
+            Value::Int(if conflict { 10 } else { 11 })
+        );
+        assert_eq!(rows[1]["amount"], Value::Int(22));
+    }
+}
+
+#[test]
+fn serializable_mutations_guard_absent_keys_and_predicates() {
+    for (predicate, concurrent) in [
+        ("id = 9", "INSERT INTO inputs VALUES (9, 7, 10)"),
+        (
+            "id = 1 AND team = 9",
+            "UPDATE inputs SET team = 9 WHERE id = 1",
+        ),
+        (
+            "id = 9 OR team = 9",
+            "UPDATE inputs SET team = 9 WHERE id = 2",
+        ),
+    ] {
+        let db = ConcurrentDatabase::new(fixture());
+        let mut first = db
+            .begin_transaction(options(crate::ConcurrentTransactionMode::Optimistic))
+            .unwrap();
+        first
+            .query_sql(&format!("UPDATE inputs SET payload = 11 WHERE {predicate}"))
+            .unwrap();
+        stage_output(&mut first);
+        update_input(&db, concurrent, &[]);
+        assert!(first
+            .commit()
+            .unwrap_err()
+            .is_retryable_transaction_conflict());
+        assert!(db
+            .query_sql("SELECT value FROM outputs")
+            .unwrap()
+            .rows
+            .is_empty());
+    }
+}
+
+#[test]
 fn serializable_disjoint_exact_and_table_scopes_allow_progress() {
     for read in [
         "SELECT payload FROM inputs WHERE id = 1",
@@ -931,7 +1042,23 @@ fn serializable_queued_cancellation_prevents_wal_and_publication() {
 }
 
 #[test]
+#[cfg(feature = "test-support")]
 fn serializable_group_sync_failure_poisons_access_and_reopens_complete_transactions() {
+    assert_group_sync_failure(None);
+}
+
+#[cfg(all(unix, feature = "test-support"))]
+#[test]
+fn disk_capacity_group_sync_failure_preserves_each_members_cause_and_recovery() {
+    // ENOSPC is shared by supported Unix hosts; EDQUOT differs on Darwin.
+    let quota = if cfg!(target_os = "macos") { 69 } else { 122 };
+    for os_code in [28, quota] {
+        assert_group_sync_failure(Some(os_code));
+    }
+}
+
+#[cfg(feature = "test-support")]
+fn assert_group_sync_failure(os_code: Option<i32>) {
     let path = super::super::unique_test_dir("serializable_sync_failure");
     let mut database = Database::open(&path).unwrap();
     for table in ["first", "second"] {
@@ -974,9 +1101,11 @@ fn serializable_group_sync_failure_poisons_access_and_reopens_complete_transacti
         .enumerate()
         .map(|(index, tx)| {
             let worker = std::thread::spawn(move || {
-                crate::store::set_wal_group_sync_failpoint(true);
+                crate::store::set_wal_group_sync_failpoint(os_code.is_none());
+                crate::store::set_wal_group_sync_os_error(os_code);
                 let result = tx.commit();
                 crate::store::set_wal_group_sync_failpoint(false);
+                crate::store::set_wal_group_sync_os_error(None);
                 result
             });
             super::crash_recovery::wait_submitted(&db, index as u64 + 1);
@@ -985,14 +1114,42 @@ fn serializable_group_sync_failure_poisons_access_and_reopens_complete_transacti
         .collect::<Vec<_>>();
     release_autocommit_reads(&gate);
     for worker in handles {
-        assert!(worker
-            .join()
-            .unwrap()
-            .unwrap_err()
+        let error = worker.join().unwrap().unwrap_err();
+        assert!(error
             .to_string()
             .contains("WAL group durability barrier failed"));
+        assert!(error.to_string().contains("close and reopen"));
+        assert!(error.requires_storage_reopen());
+        if let Some(os_code) = os_code {
+            use crate::error::{DiskCapacityErrorKind, DiskCapacityRecovery};
+            assert_eq!(error.sqlstate(), Some("53100"));
+            let HawDBError::DiskCapacity(cause) = error else {
+                panic!("expected native capacity cause: {error:?}");
+            };
+            assert_eq!(cause.os_code, Some(os_code));
+            assert_eq!(cause.recovery, DiskCapacityRecovery::ReopenRequired);
+            assert_eq!(cause.operation, "wal_group_sync");
+            assert_eq!(
+                cause.kind,
+                if os_code == 28 {
+                    DiskCapacityErrorKind::StorageFull
+                } else {
+                    DiskCapacityErrorKind::QuotaExceeded
+                }
+            );
+        } else {
+            assert!(matches!(error, HawDBError::StorageIntegrity(_)));
+        }
     }
-    assert!(db.query_sql("SELECT id FROM first").is_err());
+    let snapshot = db.wal_group_commit_snapshot().unwrap();
+    assert_eq!(
+        snapshot.group_count, 1,
+        "both callers shared the failed barrier"
+    );
+    assert_eq!(snapshot.completed_commits, 0);
+    assert_eq!(snapshot.shared_sync_count, 0);
+    let poison = db.query_sql("SELECT id FROM first").unwrap_err();
+    assert!(poison.to_string().contains("close and reopen"));
     drop(db);
     let mut reopened = Database::open(&path).unwrap();
     let mut recovered = Vec::new();
@@ -1598,4 +1755,868 @@ fn serializable_borrowed_cancel_before_commit_discards_private_writes() {
         .unwrap()
         .rows
         .is_empty());
+}
+
+fn district_reader(
+    read: &str,
+    warehouse: i64,
+) -> (ConcurrentDatabase, crate::ConcurrentDatabaseTransaction) {
+    let mut db = fixture();
+    db.query_sql("CREATE TABLE district (w BIGINT, d BIGINT, amount BIGINT, PRIMARY KEY(w,d))")
+        .unwrap();
+    db.query_sql("INSERT INTO district VALUES (1,1,10),(1,2,20),(2,1,30)")
+        .unwrap();
+    let db = ConcurrentDatabase::new(db);
+    let mut reader = db
+        .begin_transaction(options(crate::ConcurrentTransactionMode::Optimistic))
+        .unwrap();
+    reader
+        .query_sql_with_params(read, &[Value::Int(warehouse)])
+        .unwrap();
+    let usage = reader.read_dependency_usage().unwrap();
+    assert_eq!(usage.relational_index_prefixes, 1, "{read}");
+    assert_eq!(usage.relational_table_domains, 0);
+    stage_output(&mut reader);
+    (db, reader)
+}
+
+#[test]
+fn serializable_primary_prefix_distinguishes_rows_and_membership() {
+    let keys = "SELECT d FROM district WHERE w=$1 ORDER BY d";
+    let payload = "SELECT amount FROM district WHERE w=$1";
+    for (read, write, conflicts) in [
+        (
+            keys,
+            "UPDATE district SET amount=11 WHERE w=1 AND d=1",
+            false,
+        ),
+        (keys, "INSERT INTO district VALUES (2,2,40)", false),
+        (
+            payload,
+            "UPDATE district SET amount=11 WHERE w=2 AND d=1",
+            false,
+        ),
+        (
+            payload,
+            "UPDATE district SET amount=11 WHERE w=1 AND d=1",
+            true,
+        ),
+        (
+            "SELECT d FROM district WHERE w=$1 AND amount=10",
+            "UPDATE district SET amount=11 WHERE w=1 AND d=1",
+            true,
+        ),
+        (
+            "SELECT d FROM district WHERE w=$1 ORDER BY amount",
+            "UPDATE district SET amount=99 WHERE w=1 AND d=1",
+            true,
+        ),
+        (
+            "SELECT * FROM district WHERE w=$1",
+            "UPDATE district SET amount=11 WHERE w=1 AND d=1",
+            true,
+        ),
+        (keys, "INSERT INTO district VALUES (1,3,40)", true),
+        (keys, "DELETE FROM district WHERE w=1 AND d=1", true),
+        (keys, "UPDATE district SET w=3 WHERE w=1 AND d=1", true),
+        (keys, "UPDATE district SET d=3 WHERE w=1 AND d=1", true),
+        (keys, "UPDATE district SET w=1,d=3 WHERE w=2 AND d=1", true),
+    ] {
+        let (db, reader) = district_reader(read, 1);
+        update_input(&db, write, &[]);
+        let result = reader.commit();
+        if conflicts {
+            assert!(
+                result.unwrap_err().is_retryable_transaction_conflict(),
+                "{read}: {write}"
+            );
+        } else {
+            result.unwrap();
+        }
+    }
+}
+
+#[test]
+fn serializable_primary_prefix_guards_absence_and_aba() {
+    for read in [
+        "SELECT d FROM district WHERE w=$1 ORDER BY d",
+        "SELECT amount FROM district WHERE w=$1",
+    ] {
+        let (db, reader) = district_reader(read, 3);
+        update_input(&db, "INSERT INTO district VALUES (3,1,10)", &[]);
+        update_input(&db, "DELETE FROM district WHERE w=3 AND d=1", &[]);
+        assert!(reader
+            .commit()
+            .unwrap_err()
+            .is_retryable_transaction_conflict());
+    }
+}
+
+#[test]
+fn serializable_primary_prefix_requires_a_necessary_leading_equality() {
+    for read in [
+        "SELECT d FROM district WHERE w=1 OR w=2",
+        "SELECT w FROM district WHERE d=1",
+    ] {
+        let mut db = fixture();
+        db.query_sql("CREATE TABLE district (w BIGINT, d BIGINT, amount BIGINT, PRIMARY KEY(w,d))")
+            .unwrap();
+        let db = ConcurrentDatabase::new(db);
+        let mut reader = db
+            .begin_transaction(options(crate::ConcurrentTransactionMode::Optimistic))
+            .unwrap();
+        reader.query_sql_with_params(read, &[]).unwrap();
+        assert_eq!(
+            reader
+                .read_dependency_usage()
+                .unwrap()
+                .relational_table_domains,
+            1
+        );
+        stage_output(&mut reader);
+        update_input(&db, "INSERT INTO district VALUES (2,1,30)", &[]);
+        assert!(reader
+            .commit()
+            .unwrap_err()
+            .is_retryable_transaction_conflict());
+    }
+}
+
+#[test]
+fn serializable_primary_prefix_keeps_every_constrained_component() {
+    for (district, conflicts) in [(1, true), (2, false)] {
+        let mut db = fixture();
+        db.query_sql(
+            "CREATE TABLE lines (w BIGINT, d BIGINT, n BIGINT, amount BIGINT, PRIMARY KEY(w,d,n))",
+        )
+        .unwrap();
+        db.query_sql("INSERT INTO lines VALUES (1,1,1,10),(1,2,1,20)")
+            .unwrap();
+        let db = ConcurrentDatabase::new(db);
+        let mut reader = db
+            .begin_transaction(options(crate::ConcurrentTransactionMode::Optimistic))
+            .unwrap();
+        for read in [
+            "SELECT n FROM lines WHERE d=$1 AND w=1 ORDER BY n",
+            "SELECT amount FROM lines WHERE w=1 AND d=$1",
+        ] {
+            reader
+                .query_sql_with_params(read, &[Value::Int(1)])
+                .unwrap();
+        }
+        assert_eq!(
+            reader
+                .read_dependency_usage()
+                .unwrap()
+                .relational_index_prefixes,
+            2
+        );
+        stage_output(&mut reader);
+        update_input(
+            &db,
+            "UPDATE lines SET amount=42 WHERE w=1 AND d=$1 AND n=1",
+            &[Value::Int(district)],
+        );
+        let result = reader.commit();
+        if conflicts {
+            assert!(result.unwrap_err().is_retryable_transaction_conflict());
+        } else {
+            result.unwrap();
+        }
+    }
+}
+
+fn order_writer(
+    sql: &str,
+    params: &[Value],
+) -> (ConcurrentDatabase, crate::ConcurrentDatabaseTransaction) {
+    let mut db = fixture();
+    db.query_sql("CREATE TABLE lines (w BIGINT, d BIGINT, o BIGINT, n BIGINT, amount BIGINT, PRIMARY KEY(w,d,o,n))").unwrap();
+    db.query_sql("INSERT INTO lines VALUES (1,2,3,1,10),(1,2,4,1,20)")
+        .unwrap();
+    let db = ConcurrentDatabase::new(db);
+    let mut tx = db
+        .begin_transaction(options(crate::ConcurrentTransactionMode::Optimistic))
+        .unwrap();
+    tx.query_sql_with_params(sql, params).unwrap();
+    (db, tx)
+}
+
+#[test]
+fn serializable_prefix_mutations_protect_matching_rows_and_gaps() {
+    let sql = "UPDATE lines SET amount=11 WHERE d=$2 AND o=$3 AND w=$1 AND amount=10";
+    for (order, concurrent, conflict) in [
+        (3, "INSERT INTO lines VALUES (1,2,4,2,30)", false),
+        (
+            3,
+            "UPDATE lines SET amount=22 WHERE w=1 AND d=2 AND o=4 AND n=1",
+            false,
+        ),
+        (3, "INSERT INTO lines VALUES (1,2,3,2,10)", true),
+        (3, "UPDATE lines SET amount=22 WHERE o=3", true),
+        (3, "UPDATE lines SET o=3, n=2 WHERE o=4", true),
+        (5, "INSERT INTO lines VALUES (1,2,5,1,10)", true),
+        (4, "UPDATE lines SET amount=10 WHERE o=4", true),
+    ] {
+        let (db, mut tx) = order_writer(sql, &[Value::Int(1), Value::Int(2), Value::Int(order)]);
+        let usage = tx.read_dependency_usage().unwrap();
+        assert_eq!(usage.relational_index_prefixes, 1);
+        assert_eq!(usage.relational_table_domains, 0);
+        stage_output(&mut tx);
+        update_input(&db, concurrent, &[]);
+        let result = tx.commit();
+        if conflict {
+            assert!(
+                result.unwrap_err().is_retryable_transaction_conflict(),
+                "{sql}: {concurrent}"
+            );
+        } else {
+            result.unwrap();
+            let rows = db
+                .query_sql("SELECT amount FROM lines WHERE o=3")
+                .unwrap()
+                .rows;
+            assert_eq!(rows[0]["amount"], Value::Int(11));
+        }
+        assert_eq!(
+            db.query_sql("SELECT value FROM outputs")
+                .unwrap()
+                .rows
+                .is_empty(),
+            conflict
+        );
+    }
+}
+
+#[test]
+fn serializable_composite_insert_guards_only_its_absent_key() {
+    for sql in [
+        "INSERT INTO lines VALUES (1,2,$1,2,30)",
+        "INSERT INTO lines (amount,n,o,d,w) VALUES (30,2,$1,2,1)",
+    ] {
+        for (concurrent, conflict) in [
+            ("INSERT INTO lines VALUES (1,2,3,3,40)", false),
+            ("INSERT INTO lines VALUES (1,2,3,2,40)", true),
+        ] {
+            let (db, tx) = order_writer(sql, &[Value::Int(3)]);
+            let usage = tx.read_dependency_usage().unwrap();
+            assert_eq!(usage.exact_relational_rows, 1);
+            assert_eq!(usage.relational_table_domains, 0);
+            update_input(&db, concurrent, &[]);
+            let result = tx.commit();
+            if conflict {
+                assert!(result.unwrap_err().is_retryable_transaction_conflict());
+            } else {
+                result.unwrap();
+            }
+            let rows = db
+                .query_sql("SELECT amount FROM lines WHERE o=3 AND n=2")
+                .unwrap()
+                .rows;
+            assert_eq!(
+                rows[0]["amount"],
+                Value::Int(if conflict { 40 } else { 30 })
+            );
+        }
+    }
+}
+
+#[test]
+fn serializable_unbounded_composite_mutations_keep_table_scope() {
+    for sql in [
+        "UPDATE lines SET o=9 WHERE w=1 AND o=3",
+        "UPDATE lines SET amount=12 WHERE d=2",
+        "DELETE FROM lines WHERE w=2 OR o=9",
+        "INSERT INTO lines VALUES (1,2,5,1,10),(1,2,6,1,20)",
+    ] {
+        let (_, tx) = order_writer(sql, &[]);
+        assert_eq!(
+            tx.read_dependency_usage().unwrap().relational_table_domains,
+            1,
+            "{sql}"
+        );
+    }
+}
+
+// Use ordinary snapshot isolation so serializable read validation cannot
+// mask a missing write intent or a skipped history check.
+#[test]
+fn optimistic_prefix_updates_validate_tombstones_and_publish_row_intents() {
+    let mut initial = fixture();
+    initial
+        .query_sql("CREATE TABLE parts (p BIGINT, n BIGINT, amount BIGINT, PRIMARY KEY(p,n))")
+        .unwrap();
+    initial
+        .query_sql("INSERT INTO parts VALUES (1,1,0),(1,2,0),(2,1,0)")
+        .unwrap();
+    let db = ConcurrentDatabase::new(initial);
+    let start = || {
+        db.begin_transaction(ConcurrentTransactionOptions::optimistic())
+            .unwrap()
+    };
+    let prefix = "UPDATE parts SET amount=1 WHERE p=1";
+    let mut first = start();
+    let mut stale = start();
+    first.query_sql(prefix).unwrap();
+    stale
+        .query_sql("UPDATE parts SET amount=2 WHERE p=1 AND n=2")
+        .unwrap();
+    update_input(&db, "UPDATE parts SET amount=3 WHERE p=2 AND n=1", &[]);
+    first.commit().unwrap();
+    assert!(stale
+        .commit()
+        .unwrap_err()
+        .is_retryable_transaction_conflict());
+    for n in [i64::MIN, i64::MAX] {
+        let mut tx = start();
+        tx.query_sql(prefix).unwrap();
+        update_input(&db, "INSERT INTO parts VALUES (1,$1,0)", &[Value::Int(n)]);
+        update_input(
+            &db,
+            "DELETE FROM parts WHERE p=1 AND n=$1",
+            &[Value::Int(n)],
+        );
+        assert!(tx.commit().unwrap_err().is_retryable_transaction_conflict());
+    }
+    let mut tx = start();
+    tx.query_sql(prefix).unwrap();
+    update_input(&db, "DELETE FROM parts WHERE p=1 AND n=1", &[]);
+    assert!(tx.commit().unwrap_err().is_retryable_transaction_conflict());
+}
+
+#[test]
+fn optimistic_prefix_update_budget_never_admits_a_partial_range() {
+    let mut initial = fixture();
+    initial
+        .query_sql("CREATE TABLE parts (p BIGINT, n BIGINT, amount BIGINT, PRIMARY KEY(p,n))")
+        .unwrap();
+    for batch in 0..11 {
+        let rows = (0..100)
+            .map(|n| format!("(1,{},0)", batch * 100 + n))
+            .collect::<Vec<_>>()
+            .join(",");
+        initial
+            .query_sql(&format!("INSERT INTO parts VALUES {rows}"))
+            .unwrap();
+    }
+    let db = ConcurrentDatabase::new(initial);
+    let mut tx = db
+        .begin_transaction(ConcurrentTransactionOptions::optimistic())
+        .unwrap();
+    tx.query_sql("UPDATE parts SET amount=1 WHERE p=1").unwrap();
+    update_input(&db, "INSERT INTO parts VALUES (2,1,0)", &[]);
+    assert!(tx.commit().unwrap_err().is_retryable_transaction_conflict());
+    assert_eq!(
+        db.query_sql("SELECT amount FROM parts WHERE p=1 AND n=1099")
+            .unwrap()
+            .rows[0]["amount"],
+        Value::Int(0)
+    );
+}
+
+#[test]
+fn serializable_composite_insert_distinguishes_unique_constraints() {
+    for (index, exact) in [
+        ("CREATE INDEX by_amount ON parts(amount)", true),
+        ("CREATE UNIQUE INDEX by_amount ON parts(amount)", false),
+    ] {
+        let mut initial = fixture();
+        initial
+            .query_sql("CREATE TABLE parts (p BIGINT, n BIGINT, amount BIGINT, PRIMARY KEY(p,n))")
+            .unwrap();
+        initial.query_sql(index).unwrap();
+        let db = ConcurrentDatabase::new(initial);
+        let mut tx = db
+            .begin_transaction(options(crate::ConcurrentTransactionMode::Optimistic))
+            .unwrap();
+        tx.query_sql("INSERT INTO parts VALUES (1,1,10)").unwrap();
+        let usage = tx.read_dependency_usage().unwrap();
+        assert_eq!(usage.exact_relational_rows, usize::from(exact));
+        assert_eq!(usage.relational_table_domains, usize::from(!exact));
+        update_input(&db, "INSERT INTO parts VALUES (2,1,20)", &[]);
+        let result = tx.commit();
+        if exact {
+            result.unwrap();
+        } else {
+            assert!(result.unwrap_err().is_retryable_transaction_conflict());
+        }
+    }
+}
+
+const OLDEST: &str = "SELECT o FROM pending_orders WHERE w=$1 AND d=$2 ORDER BY o LIMIT 1";
+
+fn pending_orders() -> ConcurrentDatabase {
+    let mut db = fixture();
+    db.query_sql("CREATE TABLE pending_orders (w BIGINT, d BIGINT, o BIGINT, amount BIGINT, PRIMARY KEY(w,d,o))").unwrap();
+    db.query_sql("INSERT INTO pending_orders VALUES (1,1,10,100),(1,1,20,200),(1,3,30,300)")
+        .unwrap();
+    ConcurrentDatabase::new(db)
+}
+
+#[test]
+fn serializable_first_key_protects_an_inclusive_gap() {
+    for (district, write, conflict) in [
+        (1, "INSERT INTO pending_orders VALUES (1,1,11,0)", false),
+        (1, "INSERT INTO pending_orders VALUES (1,1,9,0)", true),
+        (
+            1,
+            "DELETE FROM pending_orders WHERE w=1 AND d=1 AND o=20",
+            false,
+        ),
+        (
+            1,
+            "DELETE FROM pending_orders WHERE w=1 AND d=1 AND o=10",
+            true,
+        ),
+        (
+            1,
+            "UPDATE pending_orders SET amount=1 WHERE w=1 AND d=1 AND o=10",
+            false,
+        ),
+        (1, "INSERT INTO pending_orders VALUES (1,2,1,0)", false),
+        (2, "INSERT INTO pending_orders VALUES (1,2,99,0)", true),
+        (2, "INSERT INTO pending_orders VALUES (1,3,1,0)", false),
+    ] {
+        let db = pending_orders();
+        let mut tx = db
+            .begin_transaction(options(crate::ConcurrentTransactionMode::Optimistic))
+            .unwrap();
+        let rows = tx
+            .query_sql_with_params(OLDEST, &[Value::Int(1), Value::Int(district)])
+            .unwrap()
+            .rows;
+        if district == 1 {
+            assert_eq!(rows[0]["o"], Value::Int(10));
+        } else {
+            assert!(rows.is_empty());
+        }
+        assert_eq!(
+            tx.read_dependency_usage()
+                .unwrap()
+                .relational_index_prefixes,
+            1
+        );
+        stage_output(&mut tx);
+        update_input(&db, write, &[]);
+        let result = tx.commit();
+        if conflict {
+            assert!(
+                result.unwrap_err().is_retryable_transaction_conflict(),
+                "{write}"
+            );
+        } else {
+            result.unwrap();
+        }
+        assert_eq!(
+            db.query_sql("SELECT value FROM outputs")
+                .unwrap()
+                .rows
+                .is_empty(),
+            conflict
+        );
+    }
+}
+
+#[test]
+fn serializable_first_key_uses_private_rows_and_retains_prior_reads() {
+    let db = pending_orders();
+    let mut tx = db
+        .begin_transaction(options(crate::ConcurrentTransactionMode::Optimistic))
+        .unwrap();
+    let params = [Value::Int(1), Value::Int(1)];
+    assert_eq!(
+        tx.query_sql_with_params(OLDEST, &params).unwrap().rows[0]["o"],
+        Value::Int(10)
+    );
+    tx.query_sql("DELETE FROM pending_orders WHERE w=1 AND d=1 AND o=10")
+        .unwrap();
+    assert_eq!(
+        tx.query_sql_with_params(OLDEST, &params).unwrap().rows[0]["o"],
+        Value::Int(20)
+    );
+    assert_eq!(
+        tx.read_dependency_usage()
+            .unwrap()
+            .relational_index_prefixes,
+        2
+    );
+    update_input(&db, "INSERT INTO pending_orders VALUES (1,1,15,0)", &[]);
+    assert!(tx.commit().unwrap_err().is_retryable_transaction_conflict());
+    assert_eq!(
+        db.query_sql_with_params(OLDEST, &params).unwrap().rows[0]["o"],
+        Value::Int(10)
+    );
+}
+
+#[test]
+fn serializable_first_key_rejects_gap_aba_and_keeps_broader_shapes() {
+    let db = pending_orders();
+    let mut tx = db
+        .begin_transaction(options(crate::ConcurrentTransactionMode::Optimistic))
+        .unwrap();
+    tx.query_sql_with_params(OLDEST, &[Value::Int(1), Value::Int(1)])
+        .unwrap();
+    stage_output(&mut tx);
+    update_input(
+        &db,
+        "INSERT INTO pending_orders VALUES (1,1,$1,0)",
+        &[Value::Int(i64::MIN)],
+    );
+    update_input(
+        &db,
+        "DELETE FROM pending_orders WHERE w=1 AND d=1 AND o=$1",
+        &[Value::Int(i64::MIN)],
+    );
+    assert!(tx.commit().unwrap_err().is_retryable_transaction_conflict());
+
+    for query in [
+        "SELECT o FROM pending_orders WHERE w=1 AND d=1 ORDER BY o DESC LIMIT 1",
+        "SELECT o FROM pending_orders WHERE w=1 AND d=1 ORDER BY o LIMIT 2",
+        "SELECT o FROM pending_orders WHERE w=1 AND d=1 ORDER BY o LIMIT 1 OFFSET 1",
+        "SELECT o FROM pending_orders WHERE w=1 AND d=1 AND amount=0 ORDER BY o LIMIT 1",
+        "SELECT o FROM pending_orders WHERE w=1 AND d=1 AND o>10 ORDER BY o LIMIT 1",
+        "SELECT o FROM pending_orders WHERE w=1 ORDER BY o LIMIT 1",
+        "SELECT o FROM pending_orders WHERE w=1 AND d=1 ORDER BY amount LIMIT 1",
+        "SELECT amount FROM pending_orders WHERE w=1 AND d=1 ORDER BY o LIMIT 1",
+    ] {
+        let db = pending_orders();
+        let mut tx = db
+            .begin_transaction(options(crate::ConcurrentTransactionMode::Optimistic))
+            .unwrap();
+        tx.query_sql(query).unwrap();
+        stage_output(&mut tx);
+        update_input(&db, "INSERT INTO pending_orders VALUES (1,1,15,0)", &[]);
+        assert!(
+            tx.commit().unwrap_err().is_retryable_transaction_conflict(),
+            "{query}"
+        );
+    }
+}
+
+#[test]
+fn serializable_point_projection_keeps_only_independent_fields_disjoint() {
+    for (sql, writes, conflict) in [
+        (
+            "SELECT payload FROM inputs WHERE id = 1",
+            vec!["UPDATE inputs SET team = 9 WHERE id = 1"],
+            false,
+        ),
+        (
+            "SELECT payload FROM inputs WHERE id = 1",
+            vec![
+                "UPDATE inputs SET payload = 11 WHERE id = 1",
+                "UPDATE inputs SET payload = 10 WHERE id = 1",
+            ],
+            true,
+        ),
+        (
+            "SELECT payload FROM inputs WHERE id = 1",
+            vec!["UPDATE inputs SET payload = NULL WHERE id = 1"],
+            true,
+        ),
+        (
+            "SELECT payload FROM inputs WHERE id = 1",
+            vec!["UPDATE inputs SET team = 9, payload = 11 WHERE id = 1"],
+            true,
+        ),
+        (
+            "SELECT payload FROM inputs WHERE id = 1 AND team = 7",
+            vec!["UPDATE inputs SET team = 9 WHERE id = 1"],
+            true,
+        ),
+        (
+            "SELECT payload FROM inputs WHERE id = 1 ORDER BY team",
+            vec!["UPDATE inputs SET team = 9 WHERE id = 1"],
+            true,
+        ),
+        (
+            "SELECT team, payload FROM inputs WHERE id = 1",
+            vec!["UPDATE inputs SET team = 9 WHERE id = 1"],
+            true,
+        ),
+    ] {
+        let db = ConcurrentDatabase::new(fixture());
+        let mut tx = db
+            .begin_transaction(options(crate::ConcurrentTransactionMode::Optimistic))
+            .unwrap();
+        tx.query_sql(sql).unwrap();
+        stage_output(&mut tx);
+        for write in writes {
+            update_input(&db, write, &[]);
+        }
+        let result = tx.commit();
+        if conflict {
+            assert!(
+                result.unwrap_err().is_retryable_transaction_conflict(),
+                "{sql}"
+            );
+        } else {
+            result.unwrap();
+        }
+    }
+}
+
+#[test]
+fn serializable_point_projection_preserves_other_reads_and_row_writes() {
+    for second in [
+        "SELECT team FROM inputs WHERE id = 1",
+        "UPDATE inputs SET payload = 12 WHERE id = 1",
+    ] {
+        let db = ConcurrentDatabase::new(fixture());
+        let mut tx = db
+            .begin_transaction(options(crate::ConcurrentTransactionMode::Optimistic))
+            .unwrap();
+        tx.query_sql_with_params("SELECT payload FROM inputs WHERE id = $1", &[Value::Int(1)])
+            .unwrap();
+        tx.query_sql(second).unwrap();
+        stage_output(&mut tx);
+        update_input(&db, "UPDATE inputs SET team = 9 WHERE id = 1", &[]);
+        assert!(
+            tx.commit().unwrap_err().is_retryable_transaction_conflict(),
+            "{second}"
+        );
+    }
+}
+
+#[test]
+fn serializable_single_key_insert_tracks_absence_for_stable_scalar_types() {
+    for (ty, first, other) in [
+        ("BIGINT", Value::Int(i64::MIN), Value::Int(i64::MAX)),
+        ("BOOLEAN", Value::Bool(false), Value::Bool(true)),
+        (
+            "TEXT",
+            Value::String("north".into()),
+            Value::String("north-east".into()),
+        ),
+        ("BYTEA", Value::Binary(vec![0]), Value::Binary(vec![0, 1])),
+        (
+            "UUID",
+            Value::Uuid(hawdb_core::Uuid::from_u128(1)),
+            Value::Uuid(hawdb_core::Uuid::from_u128(2)),
+        ),
+    ] {
+        for same in [false, true] {
+            let mut initial = Database::new();
+            initial
+                .query_sql(&format!(
+                    "CREATE TABLE ledger (id {ty} PRIMARY KEY, amount BIGINT)"
+                ))
+                .unwrap();
+            let db = ConcurrentDatabase::new(initial);
+            let mut tx = db
+                .begin_transaction(options(crate::ConcurrentTransactionMode::Optimistic))
+                .unwrap();
+            tx.query_sql_with_params(
+                "INSERT INTO ledger (amount,id) VALUES (10,$1)",
+                std::slice::from_ref(&first),
+            )
+            .unwrap();
+            let usage = tx.read_dependency_usage().unwrap();
+            assert_eq!(
+                (usage.exact_relational_rows, usage.relational_table_domains),
+                (1, 0),
+                "{ty}"
+            );
+            let key = if same { &first } else { &other };
+            update_input(
+                &db,
+                "INSERT INTO ledger VALUES ($1,20)",
+                std::slice::from_ref(key),
+            );
+            let result = tx.commit();
+            if same {
+                assert!(
+                    result.unwrap_err().is_retryable_transaction_conflict(),
+                    "{ty}"
+                );
+            } else {
+                result.unwrap();
+            }
+            let rows = db
+                .query_sql("SELECT amount FROM ledger ORDER BY amount")
+                .unwrap()
+                .rows;
+            assert_eq!(rows.len(), if same { 1 } else { 2 });
+            assert_eq!(rows[0]["amount"], Value::Int(if same { 20 } else { 10 }));
+        }
+    }
+}
+
+#[test]
+fn serializable_mixed_key_inserts_keep_all_points_and_detect_aba() {
+    let mut initial = Database::new();
+    initial
+        .query_sql("CREATE TABLE entries (tenant TEXT, seq BIGINT, PRIMARY KEY(tenant,seq))")
+        .unwrap();
+    let db = ConcurrentDatabase::new(initial);
+    let mut tx = db
+        .begin_transaction(options(crate::ConcurrentTransactionMode::Optimistic))
+        .unwrap();
+    tx.query_sql("INSERT INTO entries VALUES ('a',1)").unwrap();
+    tx.query_sql("INSERT INTO entries VALUES ('b',1)").unwrap();
+    assert_eq!(tx.read_dependency_usage().unwrap().exact_relational_rows, 2);
+    update_input(&db, "INSERT INTO entries VALUES ('a',1)", &[]);
+    update_input(&db, "DELETE FROM entries WHERE tenant='a' AND seq=1", &[]);
+    assert!(tx.commit().unwrap_err().is_retryable_transaction_conflict());
+    assert!(db
+        .query_sql("SELECT seq FROM entries")
+        .unwrap()
+        .rows
+        .is_empty());
+}
+
+#[test]
+fn oversized_insert_key_keeps_table_dependency() {
+    let mut initial = Database::new();
+    initial
+        .query_sql("CREATE TABLE ledger (id TEXT PRIMARY KEY)")
+        .unwrap();
+    let db = ConcurrentDatabase::new(initial);
+    let mut tx = db
+        .begin_transaction(options(crate::ConcurrentTransactionMode::Optimistic))
+        .unwrap();
+    tx.query_sql_with_params(
+        "INSERT INTO ledger VALUES ($1)",
+        &[Value::String("x".repeat(4096))],
+    )
+    .unwrap();
+    assert_eq!(
+        tx.read_dependency_usage().unwrap().relational_table_domains,
+        1
+    );
+    update_input(&db, "INSERT INTO ledger VALUES ('other')", &[]);
+    assert!(tx.commit().unwrap_err().is_retryable_transaction_conflict());
+}
+
+#[test]
+fn serializable_single_column_pk_insert_guards_only_its_absent_key() {
+    let mut db = Database::new();
+    db.query_sql("CREATE TABLE history (h_id BIGINT PRIMARY KEY, amount BIGINT)")
+        .unwrap();
+    let db = ConcurrentDatabase::new(db);
+    let opts = options(crate::ConcurrentTransactionMode::Optimistic);
+
+    // Disjoint single-column PK inserts must not conflict on the table domain.
+    let mut tx_a = db.begin_transaction(opts).unwrap();
+    let mut tx_b = db.begin_transaction(opts).unwrap();
+    tx_a.query_sql_with_params(
+        "INSERT INTO history VALUES ($1, $2)",
+        &[Value::Int(1), Value::Int(100)],
+    )
+    .unwrap();
+    tx_b.query_sql_with_params(
+        "INSERT INTO history VALUES ($1, $2)",
+        &[Value::Int(2), Value::Int(200)],
+    )
+    .unwrap();
+    tx_a.commit().unwrap();
+    tx_b.commit().unwrap();
+
+    // Concurrent inserts targeting the same single-column PK must conflict.
+    let mut tx_c = db.begin_transaction(opts).unwrap();
+    let mut tx_d = db.begin_transaction(opts).unwrap();
+    tx_c.query_sql_with_params(
+        "INSERT INTO history VALUES ($1, $2)",
+        &[Value::Int(3), Value::Int(300)],
+    )
+    .unwrap();
+    tx_d.query_sql_with_params(
+        "INSERT INTO history VALUES ($1, $2)",
+        &[Value::Int(3), Value::Int(400)],
+    )
+    .unwrap();
+    tx_c.commit().unwrap();
+    assert!(tx_d
+        .commit()
+        .unwrap_err()
+        .is_retryable_transaction_conflict());
+}
+
+#[test]
+fn serializable_read_only_commit_fast_path_validates_same_and_advanced_epochs() {
+    let db = ConcurrentDatabase::new(fixture());
+    let opts = options(crate::ConcurrentTransactionMode::Optimistic);
+
+    // Same-epoch read-only Serializable commit succeeds without WAL write.
+    let mut same_epoch = db.begin_transaction(opts).unwrap();
+    let rows = same_epoch
+        .query_sql_with_params("SELECT payload FROM inputs WHERE id = $1", &[Value::Int(1)])
+        .unwrap();
+    assert_eq!(rows.rows[0]["payload"], Value::Int(10));
+    same_epoch.commit().unwrap();
+
+    // Advanced-epoch read-only Serializable commit succeeds after a disjoint write.
+    let mut disjoint = db.begin_transaction(opts).unwrap();
+    disjoint
+        .query_sql_with_params("SELECT payload FROM inputs WHERE id = $1", &[Value::Int(1)])
+        .unwrap();
+    update_input(&db, "UPDATE inputs SET payload = 99 WHERE id = 2", &[]);
+    disjoint.commit().unwrap();
+
+    // Advanced-epoch read-only Serializable commit still conflicts on a read key write.
+    let mut conflicting = db.begin_transaction(opts).unwrap();
+    conflicting
+        .query_sql_with_params("SELECT payload FROM inputs WHERE id = $1", &[Value::Int(1)])
+        .unwrap();
+    update_input(&db, "UPDATE inputs SET payload = 77 WHERE id = 1", &[]);
+    assert!(conflicting
+        .commit()
+        .unwrap_err()
+        .is_retryable_transaction_conflict());
+
+    // Idempotent graph DDL that retains commit rows without WAL ops must not
+    // take the read-only commit shortcut and drop its output rows.
+    let ddl_db = ConcurrentDatabase::new(Database::new());
+    ddl_db.query("CREATE (:Entity {id: 'a'})").unwrap();
+    let created = ddl_db
+        .query("CREATE PROPERTY ON NODE TABLE Entity(p) TYPE ANY")
+        .unwrap();
+    assert_eq!(created.rows.len(), 1);
+    assert_eq!(created.rows[0]["created"], Value::Bool(true));
+    let idempotent = ddl_db
+        .query("CREATE PROPERTY ON NODE TABLE Entity(p) TYPE ANY")
+        .unwrap();
+    assert_eq!(idempotent.rows.len(), 1);
+    assert_eq!(
+        idempotent.rows[0]["property_id"],
+        created.rows[0]["property_id"]
+    );
+    assert_eq!(idempotent.rows[0]["created"], Value::Bool(false));
+}
+
+#[test]
+fn concurrent_sql_transaction_caches_query_identity_and_syntax_admission() {
+    let db = ConcurrentDatabase::new(fixture());
+    let opts = options(crate::ConcurrentTransactionMode::Optimistic);
+
+    let sql = "SELECT payload FROM inputs WHERE id = $1";
+    for id in [1i64, 2] {
+        let mut tx = db.begin_transaction(opts).unwrap();
+        tx.query_sql_with_params(sql, &[Value::Int(id)]).unwrap();
+        tx.commit().unwrap();
+    }
+
+    // Cached syntax admission must still enforce per-call parameter limits.
+    let mut tx = db.begin_transaction(opts).unwrap();
+    let oversized = Value::String("x".repeat(70_000));
+    let err = tx.query_sql_with_params(sql, &[oversized]).unwrap_err();
+    assert!(matches!(
+        err,
+        HawDBError::TransactionReadDependencyRefused { .. }
+    ));
+    tx.rollback();
+
+    let summary = db
+        .query_sql("SELECT query_language, execution_count FROM system.statement_summary")
+        .unwrap();
+    let sql_executions: i64 = summary
+        .rows
+        .iter()
+        .filter(|row| row["query_language"] == Value::String("sql".into()))
+        .filter_map(|row| match row["execution_count"] {
+            Value::Int(count) => Some(count),
+            _ => None,
+        })
+        .sum();
+    assert!(sql_executions >= 2);
 }

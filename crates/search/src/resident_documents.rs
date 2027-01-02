@@ -17,7 +17,14 @@
 use crate::SearchDocument;
 use hawdb_storage::cow::{CowPageWeight, CowSegmentedMap};
 use std::collections::BTreeMap;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
+
+static NEXT_RESIDENT_DOCUMENTS_STATE_ID: AtomicU64 = AtomicU64::new(1);
+
+fn next_resident_documents_state_id() -> u64 {
+    NEXT_RESIDENT_DOCUMENTS_STATE_ID.fetch_add(1, Ordering::Relaxed)
+}
 
 pub(crate) trait DocumentView {
     fn len(&self) -> usize;
@@ -35,6 +42,62 @@ pub(crate) trait DocumentView {
 
     fn keys(&self) -> impl DoubleEndedIterator<Item = &String> + Clone {
         self.iter().map(|(id, _)| id)
+    }
+}
+
+/// Owned result of metadata filtering without allocating a pointer `Vec` on
+/// unfiltered resident queries (#1918).
+pub(crate) enum FilteredDocuments<'a> {
+    All,
+    Subset(Vec<&'a SearchDocument>),
+}
+
+/// Sorted view over candidate documents shared across `lib`, `vector_execution`,
+/// and `resident_diskann` (#1918).
+#[derive(Clone, Copy)]
+pub(crate) enum CandidateDocuments<'a> {
+    All(&'a ResidentDocuments),
+    Filtered(&'a [&'a SearchDocument]),
+}
+
+impl<'a> CandidateDocuments<'a> {
+    pub(crate) fn len(self) -> usize {
+        match self {
+            Self::All(documents) => documents.len(),
+            Self::Filtered(documents) => documents.len(),
+        }
+    }
+
+    pub(crate) fn get(self, id: &str) -> Option<&'a SearchDocument> {
+        match self {
+            Self::All(documents) => documents.get(id),
+            Self::Filtered(documents) => documents
+                .binary_search_by(|document| document.id.as_str().cmp(id))
+                .ok()
+                .map(|index| documents[index]),
+        }
+    }
+
+    pub(crate) fn iter(self) -> impl Iterator<Item = &'a SearchDocument> + Clone {
+        let (all, filtered) = match self {
+            Self::All(documents) => (Some(documents.values()), None),
+            Self::Filtered(documents) => (None, Some(documents.iter().copied())),
+        };
+        all.into_iter()
+            .flatten()
+            .chain(filtered.into_iter().flatten())
+    }
+
+    #[cfg(feature = "vector-search")]
+    pub(crate) fn to_vec(self) -> Vec<&'a SearchDocument> {
+        match self {
+            Self::All(documents) => {
+                let mut out = Vec::with_capacity(documents.len());
+                out.extend(documents.values());
+                out
+            }
+            Self::Filtered(documents) => documents.to_vec(),
+        }
     }
 }
 
@@ -76,14 +139,35 @@ impl CowPageWeight for SharedDocument {
     }
 }
 
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone)]
 pub(crate) struct ResidentDocuments {
     pages: CowSegmentedMap<String, SharedDocument>,
     // Keep the sum wide so removing a value recovers from a saturated bound.
     retained_bytes: u128,
+    /// Globally unique per-state identity allocated on creation and rotated on
+    /// every mutation; immutable `Clone` (used by `read_snapshot`) preserves it.
+    state_id: u64,
+}
+
+impl Default for ResidentDocuments {
+    fn default() -> Self {
+        Self {
+            pages: CowSegmentedMap::default(),
+            retained_bytes: 0,
+            state_id: next_resident_documents_state_id(),
+        }
+    }
 }
 
 impl ResidentDocuments {
+    pub(crate) fn state_id(&self) -> u64 {
+        self.state_id
+    }
+
+    pub(crate) fn bump_state_id(&mut self) {
+        self.state_id = next_resident_documents_state_id();
+    }
+
     pub(crate) fn shares_storage_with(&self, other: &Self) -> bool {
         self.pages.shares_storage_with(&other.pages)
     }
@@ -133,11 +217,13 @@ impl ResidentDocuments {
         if let Some(previous) = previous {
             self.retained_bytes -= previous.retained_bytes as u128;
         }
+        self.state_id = next_resident_documents_state_id();
     }
 
     pub(crate) fn remove(&mut self, id: &str) -> Option<Arc<SearchDocument>> {
         let previous = self.pages.remove(id)?;
         self.retained_bytes -= previous.retained_bytes as u128;
+        self.state_id = next_resident_documents_state_id();
         Some(previous.document)
     }
 
@@ -279,5 +365,34 @@ mod tests {
             documents.retained_capacity_bytes() >= documents.pages.page_directory_capacity_bytes()
         );
         assert!(documents.retained_capacity_bytes() < 1 << 20);
+    }
+
+    #[test]
+    fn candidate_documents_all_and_filtered_share_lookup_and_order() {
+        let mut documents = ResidentDocuments::default();
+        for id in ["doc-a", "doc-b", "doc-c"] {
+            documents.insert(id.into(), document(id, "body"));
+        }
+        let all = CandidateDocuments::All(&documents);
+        assert_eq!(all.len(), 3);
+        assert_eq!(all.get("doc-b").map(|d| d.id.as_str()), Some("doc-b"));
+        assert!(all.get("doc-missing").is_none());
+        assert_eq!(
+            all.iter().map(|d| d.id.as_str()).collect::<Vec<_>>(),
+            vec!["doc-a", "doc-b", "doc-c"]
+        );
+
+        let subset = vec![
+            documents.get("doc-a").unwrap(),
+            documents.get("doc-c").unwrap(),
+        ];
+        let filtered = CandidateDocuments::Filtered(&subset);
+        assert_eq!(filtered.len(), 2);
+        assert_eq!(filtered.get("doc-c").map(|d| d.id.as_str()), Some("doc-c"));
+        assert!(filtered.get("doc-b").is_none());
+        assert_eq!(
+            filtered.iter().map(|d| d.id.as_str()).collect::<Vec<_>>(),
+            vec!["doc-a", "doc-c"]
+        );
     }
 }

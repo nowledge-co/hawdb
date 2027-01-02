@@ -13,6 +13,7 @@
 // limitations under the License.
 
 use super::*;
+use crate::store::GraphMutationOutcome;
 use crate::store::{
     PrunedNodeScan, PrunedRelationshipScan, SourceScanCandidateRow, SourceScanCandidateVisit,
     SourceScanReadLimits,
@@ -22,9 +23,9 @@ use hawdb_plan_cypher::{
     BatchMutationOperation, BatchMutationValue, CompositeRangeSeek, NodeProjectionAccess,
     PhysicalPlan, Projection, ProjectionExpression, SetAssignment, SetValue,
 };
-use hawdb_storage::{
+use hawdb_storage_contracts::{
     adjacency::AdjacencyDirection,
-    mutation::{GraphMutation, MutationSummary, PropertyFilter},
+    mutation::{GraphMutation, PropertyFilter},
     projection::ProjectedGraphDefinition,
     scan::{ScanPredicate, ScanPruningReport},
     NodeRecord, ProjectedNodeRecord, RelRecord,
@@ -172,7 +173,7 @@ impl RecordingStore {
         label: Option<LabelId>,
         equality: Option<(&str, &[Value])>,
         required: &BTreeSet<String>,
-        allocator: &mut hawdb_storage::read_view::GraphReadAllocator<'_>,
+        allocator: &mut hawdb_storage_contracts::read_view::GraphReadAllocator<'_>,
         consumer: &mut dyn FnMut(ProjectedNodeRecord) -> Result<ScanControl>,
     ) -> Result<ScanControl> {
         for (index, node) in self.nodes.iter().enumerate() {
@@ -219,7 +220,7 @@ impl GraphExecutionRead for RecordingStore {
         &self,
         label: Option<LabelId>,
         required: &BTreeSet<String>,
-        allocator: &mut hawdb_storage::read_view::GraphReadAllocator<'_>,
+        allocator: &mut hawdb_storage_contracts::read_view::GraphReadAllocator<'_>,
         consumer: &mut dyn FnMut(ProjectedNodeRecord) -> Result<ScanControl>,
     ) -> Result<ScanControl> {
         self.projected_scans.set(self.projected_scans.get() + 1);
@@ -232,7 +233,7 @@ impl GraphExecutionRead for RecordingStore {
         property: &str,
         values: &[Value],
         required: &BTreeSet<String>,
-        allocator: &mut hawdb_storage::read_view::GraphReadAllocator<'_>,
+        allocator: &mut hawdb_storage_contracts::read_view::GraphReadAllocator<'_>,
         consumer: &mut dyn FnMut(ProjectedNodeRecord) -> Result<ScanControl>,
     ) -> Result<Option<ScanControl>> {
         if !self.index_available {
@@ -427,15 +428,15 @@ impl GraphExecutionWrite for RecordingStore {
         _: &mut Catalog,
         mutation: GraphMutation,
         limits: MutationLimits,
-    ) -> Result<MutationSummary> {
+    ) -> Result<GraphMutationOutcome> {
         self.writes
             .push((Write::Commit(Box::new(mutation)), limits));
         if self.write_error {
             return Err(sentinel());
         }
-        Ok(MutationSummary {
+        Ok(GraphMutationOutcome {
             rows: vec![BTreeMap::from([("committed".into(), Value::Bool(true))])],
-            ..MutationSummary::default()
+            ..GraphMutationOutcome::default()
         })
     }
 
@@ -444,14 +445,14 @@ impl GraphExecutionWrite for RecordingStore {
         _: &mut Catalog,
         mutations: Vec<GraphMutation>,
         limits: MutationLimits,
-    ) -> Result<MutationSummary> {
+    ) -> Result<GraphMutationOutcome> {
         self.writes.push((Write::CommitBatch(mutations), limits));
         if self.write_error {
             return Err(sentinel());
         }
-        Ok(MutationSummary {
+        Ok(GraphMutationOutcome {
             rows: vec![BTreeMap::from([("committed".into(), Value::Bool(true))])],
-            ..MutationSummary::default()
+            ..GraphMutationOutcome::default()
         })
     }
 
@@ -623,11 +624,11 @@ fn expected_write(kind: usize, ids: Vec<NodeId>) -> Write {
             vec![
                 NodeSetAssignment {
                     property: "score".into(),
-                    value: hawdb_storage::mutation::NodeSetValue::AddInt { amount: 3 },
+                    value: hawdb_storage_contracts::mutation::NodeSetValue::AddInt { amount: 3 },
                 },
                 NodeSetAssignment {
                     property: "score".into(),
-                    value: hawdb_storage::mutation::NodeSetValue::AddInt { amount: 7 },
+                    value: hawdb_storage_contracts::mutation::NodeSetValue::AddInt { amount: 7 },
                 },
             ],
         )
@@ -988,7 +989,7 @@ fn staged_return_rejects_invalid_or_missing_node_ids() {
 
 fn endpoint_merge(source: Option<PropertyFilter>, target: Option<PropertyFilter>) -> GraphMutation {
     GraphMutation::MergeRelationshipsBetweenMatches(
-        hawdb_storage::mutation::MatchedRelationshipMerge {
+        hawdb_storage_contracts::mutation::MatchedRelationshipMerge {
             source_label: "Item".into(),
             source_filter: source,
             target_label: "Item".into(),
@@ -1117,7 +1118,7 @@ fn relationship_endpoints_skip_empty_pairs_and_refuse_memory_or_cancellation() {
     )
     .unwrap_err();
     assert!(
-        matches!(&error, HawDBError::ResourceBudgetExceeded(budget) if budget.budget_option == "ExecutionMemoryConfig.query_memory_bytes"),
+        matches!(&error, HawDBError::ResourceBudgetExceeded(budget) if budget.budget_option == hawdb_core::ResourceBudgetOption::ExecutionMemoryConfigQueryMemoryBytes),
         "{error:?}"
     );
     let token = RuntimeCancellationToken::new();
@@ -1168,4 +1169,64 @@ fn relationship_endpoints_keep_unlabelled_matches_distinct_from_empty_named_labe
     );
     assert_eq!(store.projected_scans.get(), 1);
     assert_eq!(store.projected_visits.get(), 3);
+}
+
+#[test]
+fn relationship_endpoints_skip_missing_label_merge_without_scanning_or_refusing() {
+    let (catalog, store) = fixture(2_000);
+    let mut mutation = endpoint_merge(None, score_filter(0));
+    let GraphMutation::MergeRelationshipsBetweenMatches(request) = &mut mutation else {
+        panic!()
+    };
+    request.target_label = "Missing".into();
+    let mut mutations = vec![mutation];
+    let limits = MutationLimits {
+        max_affected_rows: NonZeroUsize::new(10).unwrap(),
+        ..MutationLimits::default()
+    };
+    let lease = resolve_relationship_merge_endpoints(
+        &mut mutations,
+        &catalog,
+        &store,
+        limits,
+        &crate::ExecutionMemoryConfig::default(),
+        None,
+    )
+    .unwrap()
+    .expect("copy lease");
+    assert_eq!(store.projected_scans.get(), 0);
+    assert_eq!(store.index_lookups.get(), 0);
+    let GraphMutation::MergeRelationshipsBetweenMatches(request) = &mutations[0] else {
+        panic!()
+    };
+    assert!(endpoints::resolved_ids(&request.source_filter).is_empty());
+    assert!(endpoints::resolved_ids(&request.target_filter).is_empty());
+    // Pattern-map charge was released before returning; only the rewritten
+    // empty-id filters remain charged.
+    assert!(
+        lease.bytes() < 512,
+        "unexpected retained bytes: {}",
+        lease.bytes()
+    );
+}
+
+#[test]
+fn staged_endpoint_resolution_releases_pattern_map_charge_before_return() {
+    let (catalog, store) = fixture(2_000);
+    let ledger = QueryMemoryLedger::new(NonZeroUsize::new(256 * 1024 * 1024).unwrap());
+    let probe = ledger.account(
+        crate::QueryMemoryClass::BlockingState,
+        "probe",
+        ledger.budget_bytes(),
+    );
+    let mut staged = StagedMutations::uncharged_list(&ledger).unwrap();
+    staged
+        .push(endpoint_merge(score_filter(0), score_filter(-1)))
+        .unwrap();
+    let report = staged
+        .resolve_endpoints(&catalog, &store, MutationLimits::default(), None)
+        .unwrap();
+    assert_eq!(report.patterns, 1);
+    let total_used = ledger.budget_bytes().get() - probe.query_available_bytes();
+    assert_eq!(total_used, staged.charged_bytes());
 }

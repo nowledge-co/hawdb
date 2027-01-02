@@ -99,6 +99,70 @@ pub struct CheckpointWorkContext {
 /// `CheckpointWorkContext::is_same` (used by `rebind`) treats pointer
 /// equality as context equality, which holds only while no published value
 /// is ever modified in place.
+type RecordedFailureSlot = Arc<Mutex<Option<CheckpointWorkError>>>;
+
+const FAILURE_SLOT_POOL_CAP: usize = 4;
+
+/// Bounded inline free-list of single-owner failure slots so nested or
+/// sequential [`CheckpointWorkContext::classify`] calls reuse their
+/// `Arc<Mutex<Option<CheckpointWorkError>>>` allocation on the happy path
+/// without sharing state with any live or escaped context clone.
+struct FailureSlotPool {
+    slots: Mutex<[Option<RecordedFailureSlot>; FAILURE_SLOT_POOL_CAP]>,
+}
+
+impl Default for FailureSlotPool {
+    fn default() -> Self {
+        Self {
+            slots: Mutex::new([const { None }; FAILURE_SLOT_POOL_CAP]),
+        }
+    }
+}
+
+impl Clone for FailureSlotPool {
+    fn clone(&self) -> Self {
+        Self::default()
+    }
+}
+
+impl std::fmt::Debug for FailureSlotPool {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("FailureSlotPool")
+    }
+}
+
+impl FailureSlotPool {
+    fn take(&self) -> RecordedFailureSlot {
+        let mut slots = self
+            .slots
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        for slot in slots.iter_mut() {
+            if let Some(existing) = slot.take() {
+                return existing;
+            }
+        }
+        drop(slots);
+        Arc::new(Mutex::new(None))
+    }
+
+    fn put(&self, slot: RecordedFailureSlot) {
+        if slot.is_poisoned() || Arc::strong_count(&slot) != 1 {
+            return;
+        }
+        let mut slots = self
+            .slots
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        for entry in slots.iter_mut() {
+            if entry.is_none() {
+                *entry = Some(slot);
+                return;
+            }
+        }
+    }
+}
+
 #[derive(Debug, Clone, Default)]
 struct WorkShared {
     task: RuntimeTaskContext,
@@ -113,6 +177,8 @@ struct WorkShared {
     /// The task's own I/O wave controller while `task` carries the
     /// group-ending wrapper of a grouped context (#2163).
     unwrapped_io: Option<Arc<dyn hawdb_core::RuntimeIoWaveController>>,
+    /// Reusable failure slots scoped to individual [`CheckpointWorkContext::classify`] calls.
+    failure_pool: FailureSlotPool,
 }
 
 /// What a started unit needs when it ends. Kept apart from the task so a
@@ -335,6 +401,7 @@ impl CheckpointWorkContext {
                 oversized: None,
                 served: None,
                 unwrapped_io: None,
+                failure_pool: FailureSlotPool::default(),
             }),
             recorded_failure: None,
         }
@@ -534,15 +601,17 @@ impl CheckpointWorkContext {
         operation: impl FnOnce(&Self) -> Result<T, E>,
     ) -> Result<T, CheckpointOperationError<E>> {
         let unit = self.start_unit().map_err(CheckpointOperationError::Work)?;
-        let recorded = Arc::new(Mutex::new(None));
+        let recorded = self.shared.failure_pool.take();
         let mut scoped = self.clone();
         scoped.recorded_failure = Some(recorded.clone());
         unit.finish_without_progress();
         let result = operation(&scoped);
+        drop(scoped);
         let failure = recorded
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .take();
+        self.shared.failure_pool.put(recorded);
         // A classified operation is the owner's admission scope: never let
         // its batch outlive it, whatever clones the operation retained. A
         // unit group ends abandoned when the operation failed (#2163).
@@ -553,8 +622,9 @@ impl CheckpointWorkContext {
         }
     }
 
+    /// Preserve a provider failure, including cleanup failures, in the active work scope.
     #[cold]
-    pub(crate) fn record_failure(&self, error: CheckpointWorkError) -> CheckpointWorkError {
+    pub fn record_failure(&self, error: CheckpointWorkError) -> CheckpointWorkError {
         if let Some(recorded) = &self.recorded_failure {
             let mut first = recorded
                 .lock()
@@ -742,7 +812,11 @@ impl CheckpointWorkContext {
             .ok()
     }
 
-    pub(crate) fn reserve_memory(
+    /// Admit backend-owned memory before allocation. Keep the returned permit
+    /// until after physical release. `None` means no host controller is attached;
+    /// cancellation and any configured task ceiling are still checked.
+    /// Refusals retain their typed cause and are recorded on this checkpoint.
+    pub fn reserve_memory(
         &self,
         bytes: usize,
     ) -> Result<Option<Box<dyn RuntimeMemoryPermit>>, CheckpointWorkError> {
@@ -1068,6 +1142,101 @@ pub(crate) mod tests {
         assert_eq!(Arc::strong_count(&progress), 2);
         drop(work);
         assert_eq!(Arc::strong_count(&progress), 1);
+    }
+
+    #[test]
+    fn classify_reuses_failure_slot_and_preserves_first_error_isolation() {
+        let work = CheckpointWorkContext::default();
+        let mut first_ptr = 0usize;
+        let mut second_ptr = 0usize;
+        work.classify(|scoped| -> Result<(), ()> {
+            let slot = scoped
+                .recorded_failure
+                .as_ref()
+                .expect("classify installs failure slot");
+            first_ptr = Arc::as_ptr(slot) as usize;
+            Ok(())
+        })
+        .unwrap();
+        work.classify(|scoped| -> Result<(), ()> {
+            let slot = scoped
+                .recorded_failure
+                .as_ref()
+                .expect("classify installs failure slot");
+            second_ptr = Arc::as_ptr(slot) as usize;
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(first_ptr, second_ptr, "sequential classify must reuse slot");
+
+        // Nested classify records its first failure independently and propagates it outward.
+        let nested_err = work
+            .classify(|outer| -> Result<(), ()> {
+                let inner_res = outer.classify(|inner| -> Result<(), ()> {
+                    let first = CheckpointWorkError::Allocation {
+                        bytes: 16,
+                        reason: "first".into(),
+                    };
+                    let second = CheckpointWorkError::Allocation {
+                        bytes: 32,
+                        reason: "second".into(),
+                    };
+                    inner.record_failure(first);
+                    inner.record_failure(second);
+                    Err(())
+                });
+                assert!(matches!(
+                    inner_res,
+                    Err(CheckpointOperationError::Work(
+                        CheckpointWorkError::Allocation { bytes: 16, .. }
+                    ))
+                ));
+                Ok(())
+            })
+            .expect_err("inner failure must propagate to outer classify");
+        assert!(matches!(
+            nested_err,
+            CheckpointOperationError::Work(CheckpointWorkError::Allocation { bytes: 16, .. })
+        ));
+
+        // Subsequent classify starts clean.
+        work.classify(|scoped| -> Result<(), ()> {
+            let slot = scoped.recorded_failure.as_ref().unwrap();
+            assert!(slot.lock().unwrap().is_none());
+            Ok(())
+        })
+        .unwrap();
+
+        // An escaped clone prevents slot recycling so future classify calls never alias it.
+        let mut escaped = None;
+        work.classify(|scoped| -> Result<(), ()> {
+            escaped = Some(scoped.clone());
+            Ok(())
+        })
+        .unwrap();
+        let escaped_ctx = escaped.unwrap();
+        let escaped_ptr = Arc::as_ptr(escaped_ctx.recorded_failure.as_ref().unwrap()) as usize;
+        let mut after_escape_ptr = 0usize;
+        work.classify(|scoped| -> Result<(), ()> {
+            after_escape_ptr = Arc::as_ptr(scoped.recorded_failure.as_ref().unwrap()) as usize;
+            scoped.record_failure(CheckpointWorkError::Allocation {
+                bytes: 64,
+                reason: "after-escape".into(),
+            });
+            Err(())
+        })
+        .expect_err("after-escape failure");
+        assert_ne!(
+            escaped_ptr, after_escape_ptr,
+            "escaped clone must prevent slot recycling"
+        );
+        assert!(escaped_ctx
+            .recorded_failure
+            .as_ref()
+            .unwrap()
+            .lock()
+            .unwrap()
+            .is_none());
     }
 
     /// Observes both batched admissions (`active_units`, `peak_units`,

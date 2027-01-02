@@ -132,7 +132,7 @@ fn term_policy_query_and_delta_exact_memory_boundaries() {
         .map(|block| block.length)
         .max()
         .unwrap()
-        + blocks.iter().map(|block| block.length).max().unwrap() * 4
+        + blocks.iter().map(|block| block.length).max().unwrap() * 2
         + blocks
             .iter()
             .map(|block| u64::from(block.entry_count))
@@ -200,7 +200,7 @@ fn term_policy_query_and_delta_exact_memory_boundaries() {
                         requested: query_bytes,
                         used: 0,
                         budget: limit,
-                        budget_option: "LexicalProjectionConfig.query_memory_bytes",
+                        budget_option: hawdb_core::ResourceBudgetOption::LexicalProjectionConfigQueryMemoryBytes,
                         message: format!(
                             "lexical query streams require {query_bytes} bytes, exceeding {limit}"
                         ),
@@ -412,10 +412,12 @@ fn term_policy_cancelled_scan_removes_long_term_staging() {
     let error = LexicalProjectionWriter::new(config())
         .write_scanned(
             &fixture.0,
-            1,
-            None,
-            11,
-            13,
+            LexicalProjectionIdentity {
+                generation: 1,
+                source_graph_commit_epoch: None,
+                analyzer_digest: 11,
+                documents_digest: 13,
+            },
             |consume| {
                 consume(0, &document())?;
                 Err(HawDBError::Execution("cancelled scan".into()))
@@ -433,10 +435,12 @@ fn scanned_writer_rejects_a_non_dense_document_ordinal() {
     let error = LexicalProjectionWriter::new(config())
         .write_scanned(
             &fixture.0,
-            1,
-            None,
-            11,
-            13,
+            LexicalProjectionIdentity {
+                generation: 1,
+                source_graph_commit_epoch: None,
+                analyzer_digest: 11,
+                documents_digest: 13,
+            },
             |consume| consume(1, &document()),
             &Default::default(),
         )

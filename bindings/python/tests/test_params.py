@@ -137,7 +137,37 @@ def test_numpy_narrow_floats_bind_as_floats(table):
         table.execute("CREATE (:N {v: $v})", {"v": _numpy_like("longdouble", 0.5)})
 
 
+def test_fetchone_reuses_interned_keys_and_chunked_executemany_exceeds_chunk_size(db):
+    from decimal import Decimal
+
+    db.execute_sql(
+        "CREATE TABLE chunk_items (id BIGINT PRIMARY KEY, label TEXT, amount DECIMAL(10, 2))"
+    )
+    rows = [(i, f"item-{i}", Decimal(f"{i}.25")) for i in range(600)]
+    db.executemany_sql(
+        "INSERT INTO chunk_items (id, label, amount) VALUES ($1, $2, $3)",
+        rows,
+    )
+    result = db.execute_sql(
+        "SELECT id, label, amount FROM chunk_items ORDER BY id"
+    )
+    first = result.fetchone()
+    second = result.fetchone()
+    assert first == {"id": 0, "label": "item-0", "amount": Decimal("0.25")}
+    assert second == {"id": 1, "label": "item-1", "amount": Decimal("1.25")}
+    assert list(first.keys())[0] is list(second.keys())[0]
+    rest = list(result)
+    assert len(rest) == 598
+    assert rest[-1] == {"id": 599, "label": "item-599", "amount": Decimal("599.25")}
+    assert result.fetchone() is None
+    tuples = db.execute_sql(
+        "SELECT id, label FROM chunk_items WHERE id < 3 ORDER BY id"
+    ).fetchmany_tuples(10)
+    assert tuples == [(0, "item-0"), (1, "item-1"), (2, "item-2")]
+
+
 def test_numpy_scalars(db):
+
     np = pytest.importorskip("numpy")
     embedding = np.array([1.1, 2.25], dtype=np.float32)
     db.execute(

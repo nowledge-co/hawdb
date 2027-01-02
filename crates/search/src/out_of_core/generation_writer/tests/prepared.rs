@@ -167,6 +167,7 @@ fn competing_publisher_commits_while_artifact_preparation_is_paused() {
             },
             None,
             false,
+            None,
         )
         .unwrap();
     let before = visible_files(&root);

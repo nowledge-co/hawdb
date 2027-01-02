@@ -307,7 +307,6 @@ fn general_case_bounds_boolean_chain_depth_and_rejects_incomplete_branches() {
         "CASE WHEN n.x THEN END",
         "CASE WHEN n.x THEN 1 ELSE END",
         "CASE n.x WHEN 1 THEN 2",
-        "CASE WHEN COUNT(*) > 1 THEN 2 END",
     ] {
         assert!(
             parse(&format!("MATCH (n:Item) RETURN {expression}")).is_err(),

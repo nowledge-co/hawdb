@@ -22,6 +22,11 @@ projection.
 let report = handle.advance_search_projection_source_epoch(graph_epoch)?;
 ```
 
+The handle first requests a background task with a 64 KiB memory reservation.
+If the background task pool is full (for example, compaction holds the only
+slot), it tries foreground admission once with the same reservation. Critical
+memory pressure still refuses the advance. Other refusals are propagated.
+
 The same operation is available below the facade as
 `EmbeddedStore::advance_search_projection_source_epoch`,
 `SearchIndex::advance_source_graph_commit_epoch` (resident) and
@@ -88,7 +93,16 @@ and advances only if:
      These are counted in `allowed_relational_change_count`;
    - every captured node that exists at `T` has no label that maps to a search
      projection kind (`Memory`, `Message`, `Entity`, `Source`, `SourceChunk`,
-     `Community`).
+     `Community`), unless that kind was declared with
+     `EmbeddedStoreOpenOptions::with_externally_owned_search_kinds` (#1814).
+     Deletions of externally owned nodes still record document deletions and
+     therefore still refuse the advance so catch-up can remove those documents.
+
+Incremental out-of-core catch-up (`catch_up_search_projection_with_batch_hydrator`)
+uses the same metadata-only selector advance whenever a hydrated batch reduces to
+zero search operations (for example, externally owned node updates or relational
+table changes whose hydrator emits no search rows) and the projection already
+has a durable source epoch at or below the batch's target epoch.
 
 Commits that create or update nodes of other labels pass, and so do
 additive schema statements, whose captures are empty since
@@ -198,8 +212,7 @@ selector also carries `min_reader_version: 2`
 the typed `HawDBError::UnsupportedStorageFormat`, not `Storage`. HawDB 0.31.0
 and 0.32.0 have no gate and still fail it as `Storage` on the unknown field.
 To downgrade to them, publish content (checkpoint or catch up) after the last
-advance first: that selector is back at version 1. HawDB makes no on-disk
-compatibility promise yet.
+advance first: that selector is back at version 1. These versions predate the [v0.56.0 compatibility baseline](COMPATIBILITY.md).
 
 ## Crash safety
 

@@ -76,7 +76,9 @@ observed impact rather than from the amount of code involved.
    replace placeholders, and follow its inline guidance. PR-body prompts should
    reference this file rather than duplicate its sections or define another format.
    Explain the problem, mechanism, important tradeoffs, tests, and compatibility
-   impact. Large public API or persistent-format proposals should be discussed
+   impact (explicitly checking all affected `bindings/*` packages and C ABI
+   surfaces, whether the PR edits bindings directly or changes core engine
+   behavior). Large public API or persistent-format proposals should be discussed
    in the issue before implementation.
 4. Use `type(scope): concise change` for PR titles and commit subjects, for
    example `fix(storage): reject duplicate keys before WAL append` or
@@ -91,8 +93,9 @@ observed impact rather than from the amount of code involved.
 
 ## Dependency update pull requests
 
-Dependabot checks Cargo, Python, Bazel and GitHub Actions dependencies weekly on
-Monday at 09:00 Asia/Shanghai. Minor and patch updates are grouped by ecosystem;
+Dependabot checks Cargo, Python, Bazel, GitHub Actions and the `/doc` npm
+dependencies weekly on Monday at 09:00 Asia/Shanghai. Minor and patch updates
+are grouped by ecosystem;
 major updates remain separate. Each update configuration allows at most five
 open version-update PRs. The independent Python and Cypher experiment Cargo
 workspaces have their own manifests; the root entry covers all workspace crates.
@@ -224,8 +227,8 @@ the change affects those boundaries rather than adding unrelated test matrices.
 Examples of focused commands (select the targets relevant to your change):
 
 ```console
-bazel test //crates/storage:hawdb_storage_tests
-bazel test //:hawdb_unit_fast_tests --test_arg=plan_cache
+bazel test --//:compression_test_support=true //crates/storage:hawdb_storage_tests
+bazel test --//:compression_test_support=true //:hawdb_unit_fast_tests --test_arg=plan_cache
 cargo test --locked -p hawdb-storage
 cargo check --locked -p hawdb --no-default-features
 ```
@@ -238,7 +241,7 @@ Routine local code verification includes the repository's fuzz regression
 command, also available as `make fuzz-test`:
 
 ```console
-bazel test //tools/shiro:shiro_tests //tools/shiro:shiro_cli_tests //:hawdb_linux_ci_fuzz_smoke_test
+bazel test --//:compression_test_support=true //tools/shiro:shiro_tests //tools/shiro:shiro_cli_tests //:hawdb_linux_ci_fuzz_smoke_test
 ```
 
 Fuzz remains local-only; do not add default, dedicated, or scheduled CI fuzz
@@ -264,8 +267,8 @@ of storing its console output under `docs/benchmarks/`.
 
 ### TLA+ model changes
 
-CI checks the TLA+ models (`docs/tla/`) only after merge, in the `ci/skein-tla`
-postsubmit; there is no pre-merge model-checking job. A PR that adds or changes
+CI checks the TLA+ models (`docs/tla/`) only after merge, in the `Linux / tla`
+job on main. A PR that adds or changes
 a `.tla` or `.cfg` file under `docs/tla/` must therefore carry its own TLC
 result for **every check target affected by the change**, not only the changed
 model's own check:
@@ -310,12 +313,38 @@ per affected target:
 When the change adds a new property or invariant, also name it and confirm it
 is listed in the `.cfg`.
 
+## Local macOS verification
+
+Run affected macOS checks on a development Mac before requesting review. Use the
+owning workflow and test index to select the commands, features and build profile.
+For example, Python bindings use `bazel build //bindings/python:hawdb` and
+`bazel test //bindings/python/...`. With MoonBit on `PATH`, run
+`bazel test --test_output=errors --test_env=PATH --test_env=HOME //bindings/moonbit:hawdb_moonbit_tests`.
+For Swift/iOS, follow the device and simulator replay in `bindings/swift/README.md`.
+
 ## Review and merge
+
+For macOS changes, verify the local commands and results against the reviewed
+revision, OS, architecture and SDK. Replay them locally if needed. Record any
+missing coverage and use manual dispatch when another runner is needed.
 
 Before approving a PR, verify that its `Issue Number:` line references an
 existing, relevant issue and that each `close` or `ref` relationship matches
 the delivered scope. Request an issue or a corrected relationship when this
 requirement is not met; documentation and maintenance PRs follow the same rule.
+
+Apply the [backward compatibility policy](docs/COMPATIBILITY.md) from v0.56.0.
+Compare against the baseline and the last stable release. Record the old
+consumer or database tested, the result, and any remaining coverage gaps.
+A release note alone cannot replace a working upgrade path.
+
+On every PR, verify binding compatibility across all affected packages under
+`bindings/` (C ABI, Python, Node, Bun, Go, Swift, MoonBit, and compression
+adapters), including exported types, struct-literal and pattern-matching
+contracts, function/method signatures, ABI symbols, wire/error envelopes, and
+observable runtime behavior. Treat unapproved breaking changes to existing
+binding contracts as merge-blocking until preserved or explicitly approved with
+concrete compatibility/migration coverage.
 
 For a PR that changes `docs/tla/`, verify that the evidence section contains
 the TLC result described in [TLA+ model changes](#tla-model-changes) for every
@@ -334,11 +363,12 @@ Record that decision and its scope in the review, and track material follow-up
 work in an issue. A suggestion is not automatically a merge blocker, and an
 approval does not mean all suggested improvements were implemented.
 
-First-time external contributions may wait for a trusted maintainer's
-`/ok-to-test` authorization. Do not weaken CI trust controls to start checks.
+First-time external contributions may require maintainer approval in GitHub Actions. Do not weaken CI trust controls to start checks.
 Source review, CI authorization, approval, required checks, and merge are
-separate states. Follow the repository's current Prow/Tide checks and labels;
-an approval does not waive required checks or establish that the PR has merged.
+separate states. GitHub Actions runs [Linux CI](docs/test-index/linux-ci.md).
+Tide still requires `approved` and the `HawDB Linux CI` summary. Use `/approve`
+or `/lgtm` for approval and `/hold` to block merging. Drafts stay out of Tide.
+An approval does not waive required checks or establish that the PR has merged.
 Recheck the current head after updates and resolve review threads only once the
 change or agreed disposition actually addresses them.
 

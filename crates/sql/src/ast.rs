@@ -15,7 +15,7 @@
 pub use hawdb_expression::sql::{
     Expr, ExprKind, SqlColumnRef, SqlComparisonOp, SqlExpression, SqlFunctionArgument,
     SqlIndexColumn, SqlLikeEscape, SqlNullOrder, SqlOrderDirection, SqlOrderItem, SqlPredicate,
-    SqlSourceLocation, SqlSourceSpan, SqlValue,
+    SqlSourceLocation, SqlSourceSpan, SqlValue, SqlWindowFunctionKind, SqlWindowSpec,
 };
 
 use caseless::Caseless;
@@ -27,15 +27,24 @@ pub enum SqlStatement {
     Select(SelectStatement),
     Query(SqlQueryStatement),
     Insert(InsertStatement),
+    InsertOverriding {
+        insert: InsertStatement,
+        overriding: SqlInsertOverriding,
+    },
     Update(UpdateStatement),
     Delete(DeleteStatement),
     CreateTable(CreateTableStatement),
+    DropTable(DropTableStatement),
     CreateIndex(CreateIndexStatement),
+    DropIndex(DropIndexStatement),
     CreateMaterializedView(CreateMaterializedViewStatement),
     DropMaterializedView(DropMaterializedViewStatement),
     CreateSearchIndex(CreateSearchIndexStatement),
     DropSearchIndex(DropSearchIndexStatement),
     AlterTableAddColumn(AlterTableAddColumnStatement),
+    AlterTableRenameTable(AlterTableRenameTableStatement),
+    AlterTableRenameColumn(AlterTableRenameColumnStatement),
+    AlterTableDropColumn(AlterTableDropColumnStatement),
     /// Project-scoped branch lifecycle commands. These are deliberately
     /// distinct from relational DDL: their executor operates on the durable
     /// branch catalog rather than a selected branch's schema.
@@ -96,6 +105,7 @@ impl SqlQueryStatement {
 
     /// Visits every base `SELECT` in lexical order, including CTE definitions
     /// and nested set-operation branches.
+    #[cfg_attr(not(target_arch = "wasm32"), stacksafe::stacksafe)]
     pub fn visit_selects(&self, visit: &mut impl FnMut(&SelectStatement)) {
         for cte in &self.with {
             if let SqlCommonTableExpressionBody::Query(query) = &cte.body {
@@ -240,19 +250,33 @@ pub struct CreateMaterializedViewStatement {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DropTableStatement {
+    pub name: SqlTableName,
+    pub if_exists: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DropIndexStatement {
+    pub name: SqlTableName,
+    pub if_exists: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DropMaterializedViewStatement {
     pub name: SqlTableName,
     pub if_exists: bool,
 }
 
 /// `CREATE SEARCH INDEX [IF NOT EXISTS] name ON table (column)
-/// [WITH (analyzer = '...')]`: an engine-maintained BM25 index over one TEXT
-/// column of a RowPage table.
+/// [INCLUDE (filter_col, ...)] [WITH (analyzer = '...')]`: an engine-maintained
+/// BM25 index over one TEXT column of a RowPage table, with optional pre-filtered
+/// equality columns.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CreateSearchIndexStatement {
     pub name: SqlTableName,
     pub table: SqlTableName,
     pub column: String,
+    pub filter_columns: Vec<String>,
     pub analyzer: Option<String>,
     pub if_not_exists: bool,
 }
@@ -449,6 +473,7 @@ pub enum SqlSubqueryPredicate {
 }
 
 impl SqlSubqueryPredicate {
+    #[cfg_attr(not(target_arch = "wasm32"), stacksafe::stacksafe)]
     pub fn visit_scalar_expressions(&self, visit: &mut impl FnMut(&SqlExpression)) {
         match self {
             Self::Scalar(predicate) => visit(predicate),
@@ -462,6 +487,7 @@ impl SqlSubqueryPredicate {
         }
     }
 
+    #[cfg_attr(not(target_arch = "wasm32"), stacksafe::stacksafe)]
     pub fn visit_scalar_expressions_mut(&mut self, visit: &mut impl FnMut(&mut SqlExpression)) {
         match self {
             Self::Scalar(predicate) => visit(predicate),
@@ -475,6 +501,7 @@ impl SqlSubqueryPredicate {
         }
     }
 
+    #[cfg_attr(not(target_arch = "wasm32"), stacksafe::stacksafe)]
     pub fn visit_queries(&self, visit: &mut impl FnMut(&SqlQueryStatement)) {
         match self {
             Self::Scalar(_) => {}
@@ -519,6 +546,12 @@ impl SelectStatement {
 pub enum SqlLockStrength {
     Share,
     Update,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SqlInsertOverriding {
+    SystemValue,
+    UserValue,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -656,6 +689,13 @@ pub struct SqlColumnDefinition {
     pub references: Option<SqlForeignKeyReference>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SqlIdentitySpec {
+    pub always: bool,
+    pub start: i64,
+    pub increment: i64,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SqlColumnDefault {
     Literal(SqlValue),
@@ -663,6 +703,8 @@ pub enum SqlColumnDefault {
     /// `CURRENT_TIMESTAMP[(p)]`, `now()` or `LOCALTIMESTAMP[(p)]`, evaluated
     /// for each inserted row from the transaction-start clock.
     CurrentTimestamp(hawdb_core::sql_timestamp::TimestampType),
+    /// PostgreSQL 18.0 `GENERATED { BY DEFAULT | ALWAYS } AS IDENTITY` or `BIGSERIAL`/`SERIAL`.
+    Identity(SqlIdentitySpec),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -704,6 +746,13 @@ pub enum SqlTableConstraint {
         columns: Vec<String>,
         reference: SqlForeignKeyReference,
     },
+    /// A `CONSTRAINT <name>` wrapper around a table (or promoted named column)
+    /// constraint, keeping existing unnamed variants and their `Debug` output
+    /// unchanged.
+    Named {
+        name: String,
+        constraint: Box<SqlTableConstraint>,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -738,6 +787,29 @@ pub struct AlterTableAddColumnStatement {
     pub table: SqlTableName,
     pub if_not_exists: bool,
     pub column: SqlColumnDefinition,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AlterTableRenameTableStatement {
+    pub table: SqlTableName,
+    pub if_exists: bool,
+    pub new_name: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AlterTableRenameColumnStatement {
+    pub table: SqlTableName,
+    pub if_exists: bool,
+    pub old_column: String,
+    pub new_column: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AlterTableDropColumnStatement {
+    pub table: SqlTableName,
+    pub table_if_exists: bool,
+    pub column_if_exists: bool,
+    pub column: String,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

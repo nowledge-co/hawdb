@@ -11,7 +11,7 @@ use super::NumericFragment;
 use crate::{QueryMemoryAccount, QueryMemoryLease, ValidityView};
 use hawdb_core::{HawDBError, PropertyType, Result, Value};
 use hawdb_qos::{RuntimePermit, RuntimeRetainedResult, RuntimeRetainedResultError};
-use hawdb_storage::NodeRecord;
+use hawdb_storage_contracts::NodeRecord;
 use std::num::NonZeroUsize;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;

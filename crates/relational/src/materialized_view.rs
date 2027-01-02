@@ -185,7 +185,7 @@ pub(super) fn create_search_index(
         None => SearchIndexAnalyzer::DEFAULT,
         Some(name) => SearchIndexAnalyzer::parse(name).ok_or_else(|| {
             HawDBError::Semantic(format!(
-                "unsupported search index analyzer {name}; supported: cjk_ngram"
+                "unsupported search index analyzer {name}; supported: cjk_ngram, unicode_fold, english, german, french, spanish, italian, portuguese, dutch, swedish, german_compound, dutch_compound, swedish_compound, chinese, japanese, korean, malayalam, tamil, hindi"
             ))
         })?,
     };
@@ -210,6 +210,8 @@ pub(super) fn create_search_index(
         search: Some(SearchIndexSpec {
             column: create.column.clone(),
             analyzer,
+            filter_columns: create.filter_columns.clone(),
+            backfill_pending: false,
         }),
     };
     let schema = definition

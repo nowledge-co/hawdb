@@ -3,7 +3,8 @@
 
 //! Borrowed input enumeration. Exhaustion is not projection coverage authority.
 
-use super::SearchProjectionChangeLog;
+use super::{SearchProjectionChangeLog, SearchProjectionRelationshipChangeLog};
+use crate::projection::RelationshipChangeCapture;
 use crate::relational::{RelationalKey, RelationalPrimaryKeyChangeCapture, RelationalValue};
 use crate::{HawDBError, Result};
 use std::num::NonZeroUsize;
@@ -73,6 +74,10 @@ pub enum ProjectionFeedItem<'a> {
         epoch: u64,
         node_id: u64,
     },
+    GraphRelationship {
+        epoch: u64,
+        rel_id: u64,
+    },
     DeleteDocument {
         epoch: u64,
         document_id: &'a str,
@@ -99,6 +104,10 @@ enum Part {
     Table(usize),
     Key { table: usize, key: usize },
     FinishCommit,
+    RelBegin,
+    RelUpserts(usize),
+    RelDeletes(usize),
+    RelFinishCommit,
     Done,
 }
 
@@ -107,9 +116,11 @@ enum Part {
 #[derive(Debug)]
 pub struct ProjectionFeedCursor {
     log: SearchProjectionChangeLog,
+    rel_log: Option<SearchProjectionRelationshipChangeLog>,
     source_epoch: u64,
     start_epoch: u64,
     event: usize,
+    rel_event: usize,
     part: Part,
     limits: ProjectionFeedLimits,
     usage: ProjectionFeedUsage,
@@ -123,10 +134,22 @@ impl ProjectionFeedCursor {
         start_epoch: u64,
         limits: ProjectionFeedLimits,
     ) -> std::result::Result<Self, ProjectionFeedError> {
-        if start_epoch < floor {
+        Self::capture_with_relationships(log, floor, None, source_epoch, start_epoch, limits)
+    }
+
+    pub(in crate::store) fn capture_with_relationships(
+        log: &SearchProjectionChangeLog,
+        floor: u64,
+        rel: Option<(&SearchProjectionRelationshipChangeLog, u64)>,
+        source_epoch: u64,
+        start_epoch: u64,
+        limits: ProjectionFeedLimits,
+    ) -> std::result::Result<Self, ProjectionFeedError> {
+        let effective_floor = rel.map_or(floor, |(_, rel_floor)| floor.max(rel_floor));
+        if start_epoch < effective_floor {
             return Err(ProjectionFeedError::BehindFloor {
                 requested: start_epoch,
-                floor,
+                floor: effective_floor,
             });
         }
         if start_epoch > source_epoch {
@@ -151,11 +174,38 @@ impl ProjectionFeedCursor {
                 high = middle;
             }
         }
+        let (rel_log, rel_event) = if let Some((rel_log, _)) = rel {
+            let (mut r_low, mut r_high) = (0, rel_log.len());
+            while r_low < r_high {
+                if usage.work == limits.work.get() {
+                    return Err(ProjectionFeedError::BudgetExceeded(
+                        ProjectionFeedResource::Work,
+                    ));
+                }
+                usage.work += 1;
+                let middle = r_low + (r_high - r_low) / 2;
+                if rel_log
+                    .get(middle)
+                    .expect("valid paged relationship ordinal")
+                    .commit_epoch
+                    <= start_epoch
+                {
+                    r_low = middle + 1;
+                } else {
+                    r_high = middle;
+                }
+            }
+            (Some(rel_log.clone()), r_low)
+        } else {
+            (None, 0)
+        };
         Ok(Self {
             log: log.clone(),
+            rel_log,
             source_epoch,
             start_epoch,
             event: low,
+            rel_event,
             part: Part::Begin,
             limits,
             usage,
@@ -258,6 +308,117 @@ impl ProjectionFeedCursor {
                     complete: false,
                 });
             }
+            // Choose the earlier commit epoch between the graph/relational log
+            // and the optional relationship log whenever between commits.
+            if matches!(self.part, Part::Begin) {
+                let next_graph = self.log.get(self.event).map(|record| record.commit_epoch);
+                let next_rel = self
+                    .rel_log
+                    .as_ref()
+                    .and_then(|log| log.get(self.rel_event))
+                    .map(|record| record.commit_epoch);
+                if let Some(rel_epoch) = next_rel
+                    && next_graph.is_none_or(|graph_epoch| rel_epoch < graph_epoch)
+                {
+                    self.part = Part::RelBegin;
+                }
+            }
+            if matches!(
+                self.part,
+                Part::RelBegin | Part::RelUpserts(_) | Part::RelDeletes(_) | Part::RelFinishCommit
+            ) {
+                let rel_record = self
+                    .rel_log
+                    .as_ref()
+                    .and_then(|log| log.get(self.rel_event))
+                    .expect("active relationship record remains pinned");
+                let epoch = rel_record.commit_epoch;
+                let (upserts, deletes) = match &rel_record.changes {
+                    RelationshipChangeCapture::Captured {
+                        upsert_rel_ids,
+                        delete_rel_document_ids,
+                        ..
+                    } => (Some(upsert_rel_ids), Some(delete_rel_document_ids)),
+                    RelationshipChangeCapture::RequiresRebuild { .. } => (None, None),
+                };
+                let requires_rebuild = upserts.is_none();
+                let (work, bytes, emit, next) = match self.part {
+                    Part::RelBegin => (1, 0, false, Part::RelUpserts(0)),
+                    Part::RelUpserts(index) if upserts.is_some_and(|ids| index < ids.len()) => {
+                        (1, 8, true, Part::RelUpserts(index + 1))
+                    }
+                    Part::RelUpserts(_) => {
+                        self.part = Part::RelDeletes(0);
+                        continue;
+                    }
+                    Part::RelDeletes(index) if deletes.is_some_and(|ids| index < ids.len()) => (
+                        1,
+                        8usize.saturating_add(deletes.unwrap()[index].len()),
+                        true,
+                        Part::RelDeletes(index + 1),
+                    ),
+                    Part::RelDeletes(_) => {
+                        self.part = Part::RelFinishCommit;
+                        continue;
+                    }
+                    Part::RelFinishCommit => (1, 0, false, Part::Begin),
+                    _ => unreachable!(),
+                };
+                if emit && self.usage.items == self.limits.items.get() {
+                    return Err(ProjectionFeedError::BudgetExceeded(
+                        ProjectionFeedResource::Items,
+                    ));
+                }
+                if !self.charge_work(work, &mut used, step)? {
+                    return Ok(ProjectionFeedStep {
+                        usage: used,
+                        complete: false,
+                    });
+                }
+                if matches!(self.part, Part::RelBegin) && requires_rebuild {
+                    return Err(ProjectionFeedError::RequiresRebuild);
+                }
+                if !self.charge_bytes(bytes, &mut used, step)? {
+                    return Ok(ProjectionFeedStep {
+                        usage: used,
+                        complete: false,
+                    });
+                }
+                if emit {
+                    let rel_record = self
+                        .rel_log
+                        .as_ref()
+                        .and_then(|log| log.get(self.rel_event))
+                        .expect("current relationship record remains pinned");
+                    let RelationshipChangeCapture::Captured {
+                        upsert_rel_ids,
+                        delete_rel_document_ids,
+                        ..
+                    } = &rel_record.changes
+                    else {
+                        unreachable!()
+                    };
+                    let item = match self.part {
+                        Part::RelUpserts(index) => ProjectionFeedItem::GraphRelationship {
+                            epoch,
+                            rel_id: upsert_rel_ids[index],
+                        },
+                        Part::RelDeletes(index) => ProjectionFeedItem::DeleteDocument {
+                            epoch,
+                            document_id: &delete_rel_document_ids[index],
+                        },
+                        _ => unreachable!(),
+                    };
+                    self.usage.items += 1;
+                    used.items += 1;
+                    visitor(item).map_err(ProjectionFeedError::Callback)?;
+                }
+                if matches!(self.part, Part::RelFinishCommit) {
+                    self.rel_event += 1;
+                }
+                self.part = next;
+                continue;
+            }
             // The log's writer and checkpoint loader enforce increasing epochs.
             // A captured directory cannot acquire later append/trim mutations.
             let Some(record) = self.log.get(self.event) else {
@@ -330,7 +491,11 @@ impl ProjectionFeedCursor {
                     continue;
                 }
                 Part::FinishCommit => (1, 0, false, Part::Begin),
-                Part::Done => unreachable!(),
+                Part::RelBegin
+                | Part::RelUpserts(_)
+                | Part::RelDeletes(_)
+                | Part::RelFinishCommit
+                | Part::Done => unreachable!(),
             };
             if emit && self.usage.items == self.limits.items.get() {
                 return Err(ProjectionFeedError::BudgetExceeded(
@@ -485,6 +650,9 @@ mod tests {
                                 ProjectionFeedItem::GraphNode { epoch, node_id } => {
                                     assert_eq!(epoch, node_id);
                                     found.push((epoch, 0));
+                                }
+                                ProjectionFeedItem::GraphRelationship { .. } => {
+                                    panic!("unexpected relationship item in node/relational feed")
                                 }
                                 ProjectionFeedItem::DeleteDocument { epoch, document_id } => {
                                     assert_eq!(

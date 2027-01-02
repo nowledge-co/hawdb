@@ -18,6 +18,7 @@ use super::{
     store_id_for_path, DurableManifest, GraphManifestOpenBudget, GraphStore, RecoveryMode,
     SegmentCache, StorageResidencyMode, WalReplayConfig, MANIFEST_FILE,
 };
+use crate::canonical::{CanonicalScanControl, CanonicalSegmentError, CanonicalSegmentReader};
 use crate::error::{HawDBError, Result};
 use hawdb_storage::derived_repair::{plan_identity, validate_options, validate_plan};
 pub use hawdb_storage::derived_repair::{
@@ -25,6 +26,7 @@ pub use hawdb_storage::derived_repair::{
     DerivedArtifactHealthState, DerivedArtifactKind, DerivedArtifactRebuildOptions,
     DerivedArtifactRepairPlan, DerivedArtifactRepairReport, DERIVED_ARTIFACT_REPAIR_PROTOCOL,
 };
+use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -240,10 +242,93 @@ fn inspect(path: &Path, options: DerivedArtifactRebuildOptions) -> Result<Derive
     })
 }
 
+fn record_limit_error(max_source_records: u64) -> HawDBError {
+    HawDBError::Storage(format!(
+        "derived repair source record admission exceeded {} records",
+        max_source_records
+    ))
+}
+
+/// Counts live records by merging canonical base scans with borrowed delta keys
+/// without cloning resident records or tombstone sets. Physical read errors on
+/// canonical base records still propagate even when tombstoned or overridden by
+/// a delta record, matching `graph_overlay`.
+fn count_live_records_streaming<Id, F>(
+    base: Option<&CanonicalSegmentReader>,
+    delta_keys: impl Iterator<Item = Id>,
+    tombstones: &BTreeSet<Id>,
+    initial_count: u64,
+    max_source_records: u64,
+    scan_base: F,
+) -> Result<u64>
+where
+    Id: Ord + Copy,
+    F: FnOnce(
+        &CanonicalSegmentReader,
+        &mut dyn FnMut(Id) -> std::result::Result<CanonicalScanControl, CanonicalSegmentError>,
+    ) -> std::result::Result<CanonicalScanControl, CanonicalSegmentError>,
+{
+    let mut count = initial_count;
+    let mut delta = delta_keys.peekable();
+    let mut exceeded = false;
+    let mut count_one = |id: Id| -> bool {
+        if tombstones.contains(&id) {
+            return true;
+        }
+        count = count.saturating_add(1);
+        if count > max_source_records {
+            return false;
+        }
+        true
+    };
+
+    if let Some(reader) = base {
+        let mut on_base =
+            |base_id: Id| -> std::result::Result<CanonicalScanControl, CanonicalSegmentError> {
+                while delta.peek().is_some_and(|id| *id < base_id) {
+                    let id = delta.next().expect("peeked delta id exists");
+                    if !count_one(id) {
+                        exceeded = true;
+                        return Ok(CanonicalScanControl::Stop);
+                    }
+                }
+                if delta.peek().is_some_and(|id| *id == base_id) {
+                    let id = delta.next().expect("matching delta id exists");
+                    if !count_one(id) {
+                        exceeded = true;
+                        return Ok(CanonicalScanControl::Stop);
+                    }
+                    return Ok(CanonicalScanControl::Continue);
+                }
+                if !count_one(base_id) {
+                    exceeded = true;
+                    return Ok(CanonicalScanControl::Stop);
+                }
+                Ok(CanonicalScanControl::Continue)
+            };
+        scan_base(reader, &mut on_base)
+            .map_err(|error| HawDBError::StorageIntegrity(error.to_string()))?;
+    }
+    if exceeded {
+        return Err(record_limit_error(max_source_records));
+    }
+
+    for id in delta {
+        if !count_one(id) {
+            return Err(record_limit_error(max_source_records));
+        }
+    }
+    Ok(count)
+}
+
 fn validate_canonical_source(
     store: &GraphStore,
     options: DerivedArtifactRebuildOptions,
 ) -> Result<(u64, u64, u64)> {
+    super::ensure_graph_read_flags_usable(
+        &store.integrity_poisoned,
+        &store.post_wal_apply_poisoned,
+    )?;
     let logical_bytes = store.estimated_logical_record_bytes();
     if logical_bytes > options.max_source_logical_bytes {
         return Err(HawDBError::Storage(format!(
@@ -251,28 +336,31 @@ fn validate_canonical_source(
             options.max_source_logical_bytes
         )));
     }
-    let mut node_count = 0u64;
-    for node in store.node_records_owned() {
-        node.map_err(|error| HawDBError::StorageIntegrity(error.to_string()))?;
-        node_count = node_count.saturating_add(1);
-        if node_count > options.max_source_records {
-            return Err(HawDBError::Storage(format!(
-                "derived repair source record admission exceeded {} records",
-                options.max_source_records
-            )));
-        }
-    }
-    let mut relationship_count = 0u64;
-    for relationship in store.relationship_records_owned() {
-        relationship.map_err(|error| HawDBError::StorageIntegrity(error.to_string()))?;
-        relationship_count = relationship_count.saturating_add(1);
-        if node_count.saturating_add(relationship_count) > options.max_source_records {
-            return Err(HawDBError::Storage(format!(
-                "derived repair source record admission exceeded {} records",
-                options.max_source_records
-            )));
-        }
-    }
+    let node_count = count_live_records_streaming(
+        store.canonical_base.as_ref(),
+        store.nodes.keys().copied(),
+        &store.node_tombstones,
+        0,
+        options.max_source_records,
+        |reader, on_base| {
+            reader
+                .scan_nodes_control(|node| on_base(node.id))
+                .map(|(_, control)| control)
+        },
+    )?;
+    let total_count = count_live_records_streaming(
+        store.canonical_base.as_ref(),
+        store.relationships.keys().copied(),
+        &store.relationship_tombstones,
+        node_count,
+        options.max_source_records,
+        |reader, on_base| {
+            reader
+                .scan_relationships_control(|rel| on_base(rel.id))
+                .map(|(_, control)| control)
+        },
+    )?;
+    let relationship_count = total_count.saturating_sub(node_count);
     Ok((node_count, relationship_count, logical_bytes))
 }
 
@@ -377,7 +465,9 @@ fn validate_branch_derived_objects(store: &GraphStore, kind: DerivedArtifactKind
                 kind,
                 match kind {
                     DerivedArtifactKind::CanonicalAdjacency => durable.adjacency_generation(),
-                    DerivedArtifactKind::PersistentPropertyProjection => durable.graph_generation(),
+                    DerivedArtifactKind::PersistentPropertyProjection => {
+                        durable.property_projection_generation()
+                    }
                 },
             )
             .contains(&binding.relative_path)
@@ -601,4 +691,181 @@ fn published_branch(
         manifest_path,
         wal_path,
     })
+}
+
+#[cfg(test)]
+mod stream_count_tests {
+    use super::*;
+    use crate::schema::Catalog;
+    use crate::store::DurabilityPolicy;
+    use crate::test_allocator::AllocationObservation;
+    use crate::{RelId, Value};
+    use std::collections::BTreeMap;
+    use std::sync::atomic::Ordering;
+
+    struct Fixture(PathBuf);
+    impl Drop for Fixture {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn validate_canonical_source_streams_without_cloning_delta_and_preserves_invariants() {
+        let mut catalog = Catalog::default();
+        let mut store = GraphStore::default();
+        let blob = "b".repeat(64 * 1024);
+        let mut node_ids = Vec::new();
+        for i in 0..64 {
+            node_ids.push(
+                store
+                    .create_node(
+                        &mut catalog,
+                        "Item",
+                        BTreeMap::from([
+                            ("id".to_string(), Value::Int(i)),
+                            ("blob".to_string(), Value::String(blob.clone())),
+                        ]),
+                    )
+                    .unwrap(),
+            );
+        }
+        let mut rel_ids = Vec::new();
+        for i in 0..64 {
+            rel_ids.push(
+                store
+                    .create_relationship(
+                        &mut catalog,
+                        node_ids[i],
+                        node_ids[(i + 1) % node_ids.len()],
+                        "LINK",
+                        BTreeMap::from([("blob".to_string(), Value::String(blob.clone()))]),
+                    )
+                    .unwrap(),
+            );
+        }
+        store.node_tombstones.insert(node_ids[3]);
+        store.relationship_tombstones.insert(rel_ids[5]);
+
+        let opts = DerivedArtifactRebuildOptions {
+            max_source_records: 126,
+            ..DerivedArtifactRebuildOptions::default()
+        };
+        let obs = AllocationObservation::start_all();
+        let (nodes, rels, _) = validate_canonical_source(&store, opts).unwrap();
+        let stats = obs.finish_stats();
+        assert_eq!((nodes, rels), (63, 63));
+        assert_eq!(
+            stats.allocations, 0,
+            "resident validate_canonical_source must not allocate (got {} allocs / {} bytes)",
+            stats.allocations, stats.allocated_bytes
+        );
+
+        let err = validate_canonical_source(
+            &store,
+            DerivedArtifactRebuildOptions {
+                max_source_records: 125,
+                ..opts
+            },
+        )
+        .unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            "storage error: derived repair source record admission exceeded 125 records"
+        );
+        let err = validate_canonical_source(
+            &store,
+            DerivedArtifactRebuildOptions {
+                max_source_records: 62,
+                ..opts
+            },
+        )
+        .unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            "storage error: derived repair source record admission exceeded 62 records"
+        );
+
+        // Checkpointed canonical base + delta override + tombstones + trailing delta.
+        let path = std::env::temp_dir().join(format!(
+            "hawdb-derived-repair-stream-count-{}",
+            hawdb_core::generate_uuidv7().unwrap()
+        ));
+        let _dir = Fixture(path.clone());
+        let mut cat = Catalog::default();
+        let mut disk = GraphStore::open_with_durability_and_replay_config(
+            &path,
+            &mut cat,
+            DurabilityPolicy::SyncOnCheckpoint,
+            WalReplayConfig::default(),
+        )
+        .unwrap();
+        let mut base_nodes = Vec::new();
+        for i in 0..8 {
+            base_nodes.push(
+                disk.create_node(
+                    &mut cat,
+                    "Item",
+                    BTreeMap::from([("id".to_string(), Value::Int(i))]),
+                )
+                .unwrap(),
+            );
+        }
+        let mut base_rels = Vec::new();
+        for i in 0..8 {
+            base_rels.push(
+                disk.create_relationship(
+                    &mut cat,
+                    base_nodes[i],
+                    base_nodes[(i + 1) % base_nodes.len()],
+                    "LINK",
+                    BTreeMap::new(),
+                )
+                .unwrap(),
+            );
+        }
+        disk.checkpoint(&cat).unwrap();
+        // Add trailing delta records, tombstone one base node/rel, override one base node/rel.
+        let tail_node = disk
+            .create_node(
+                &mut cat,
+                "Item",
+                BTreeMap::from([("id".to_string(), Value::Int(99))]),
+            )
+            .unwrap();
+        disk.create_relationship(&mut cat, base_nodes[0], tail_node, "LINK", BTreeMap::new())
+            .unwrap();
+        disk.node_tombstones.insert(base_nodes[2]);
+        disk.relationship_tombstones.insert(base_rels[1]);
+        disk.nodes.insert(
+            base_nodes[4],
+            crate::NodeRecord {
+                id: base_nodes[4],
+                labels: BTreeSet::from([cat.label_id("Item").unwrap()]),
+                properties: BTreeMap::from([("id".to_string(), Value::Int(400))]),
+            },
+        );
+        let rel_type = cat.rel_type_id("LINK").unwrap();
+        disk.relationships.insert(
+            RelId(base_rels[3].0),
+            crate::RelRecord {
+                id: base_rels[3],
+                source: base_nodes[3],
+                target: base_nodes[4],
+                rel_type,
+                properties: BTreeMap::new(),
+            },
+        );
+        let expected_nodes = disk.node_records_owned().count() as u64;
+        let expected_rels = disk.relationship_records_owned().count() as u64;
+        let (got_nodes, got_rels, _) =
+            validate_canonical_source(&disk, DerivedArtifactRebuildOptions::default()).unwrap();
+        assert_eq!((got_nodes, got_rels), (expected_nodes, expected_rels));
+
+        // Poisoned store must fail closed.
+        disk.integrity_poisoned.store(true, Ordering::Release);
+        assert!(
+            validate_canonical_source(&disk, DerivedArtifactRebuildOptions::default()).is_err()
+        );
+    }
 }

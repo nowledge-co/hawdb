@@ -12,22 +12,19 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-pub use hawdb_nowledge_contracts::public::*;
+pub use hawdb_readiness::contracts::*;
 
 #[cfg(test)]
 mod facade_tests {
-    use super::{BackgroundMaintenanceKind, KnowledgeGraphContextPath, KnowledgeRetrievalRequest};
+    use super::{BackgroundMaintenanceKind, KnowledgeFanoutReasonCode};
 
     #[test]
     fn facade_reexports_nowledge_contract_types() {
         let _: fn(
-            KnowledgeRetrievalRequest,
-        ) -> hawdb_nowledge_contracts::KnowledgeRetrievalRequest = |value| value;
-        let _: fn(
             BackgroundMaintenanceKind,
-        ) -> hawdb_nowledge_contracts::BackgroundMaintenanceKind = |value| value;
+        ) -> hawdb_readiness::contracts::BackgroundMaintenanceKind = |value| value;
         let _: fn(
-            KnowledgeGraphContextPath,
-        ) -> hawdb_nowledge_contracts::KnowledgeGraphContextPath = |value| value;
+            KnowledgeFanoutReasonCode,
+        ) -> hawdb_readiness::contracts::KnowledgeFanoutReasonCode = |value| value;
     }
 }

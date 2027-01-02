@@ -17,6 +17,8 @@
 //! Hosts continue to use the embedded `hawdb` facade. Database execution is
 //! supplied by the facade; this crate cannot open or activate a database.
 
+#![cfg_attr(not(test), warn(clippy::print_stdout, clippy::print_stderr))]
+
 use hawdb_analytics::ProjectedGraph;
 use hawdb_core::{HawDBError, RelationalErrorSurface, Result, Value};
 use hawdb_executor::{QueryOutput, Row};
@@ -424,6 +426,7 @@ impl ExpectedErrorClass {
             HawDBError::Semantic(_) => Self::Semantic,
             HawDBError::FileDescriptors(_) => Self::FileDescriptors,
             HawDBError::UnsupportedStorageFormat(_)
+            | HawDBError::StorageUpgrade(_)
             | HawDBError::Storage(_)
             | HawDBError::StoragePermissionDenied { .. }
             | HawDBError::StorageWritesFenced { .. }
@@ -439,6 +442,7 @@ impl ExpectedErrorClass {
                 surface: RelationalErrorSurface::Storage,
                 ..
             }
+            | HawDBError::DiskCapacity(_)
             | HawDBError::StorageIntegrity(_)
             | HawDBError::WalRecoveryIo { .. }
             | HawDBError::PublishOutcomeUnknown { .. }
@@ -473,6 +477,7 @@ impl ExpectedErrorClass {
             | HawDBError::SearchProjectionRebuildRefused { .. }
             | HawDBError::SearchProjectionRebuildRequired { .. }
             | HawDBError::SearchProjectionOwnershipMarkerCorrupt { .. }
+            | HawDBError::SearchProjectionIntegrity { .. }
             | HawDBError::SearchProjectionOwnershipMismatch { .. }
             | HawDBError::SearchProjectionEpochAdvanceRefused { .. }
             | HawDBError::SearchProjectionPrefixBehindSource { .. }

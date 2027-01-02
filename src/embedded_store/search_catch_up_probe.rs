@@ -43,24 +43,23 @@ impl EmbeddedStore {
     /// to attach its durable head stays attached and serving (#2117); the
     /// attach failure itself was returned by the call that hit it.
     pub(super) fn maintained_search_projection(&self) -> Result<MaintainedSearchProjection<'_>> {
-        match (
-            self.search_projection.as_ref(),
-            self.out_of_core_search_projection.as_ref(),
-        ) {
-            (Some(projection), None) => Ok(MaintainedSearchProjection::Resident(projection.index())),
-            (None, Some(projection)) if self.incremental_search_enabled() => Ok(
-                MaintainedSearchProjection::Incremental(projection.freshness()),
-            ),
-            (None, Some(_)) => Err(HawDBError::Semantic(
+        match self.active_search_projection.as_ref() {
+            Some(ActiveSearchProjection::Resident(projection)) => {
+                Ok(MaintainedSearchProjection::Resident(projection.index()))
+            }
+            Some(ActiveSearchProjection::OutOfCore(projection))
+                if self.incremental_search_enabled() =>
+            {
+                Ok(MaintainedSearchProjection::Incremental(
+                    projection.freshness(),
+                ))
+            }
+            Some(ActiveSearchProjection::OutOfCore(_)) => Err(HawDBError::Semantic(
                 "search projection has no catch-up maintenance: this out-of-core projection is qualified read-only; open it with incremental search maintenance"
                     .into(),
             )),
-            (None, None) => Err(HawDBError::Semantic(
+            None => Err(HawDBError::Semantic(
                 "search projection is not attached: open the store with a search projection, or reopen it after its incremental reader failed to attach the durable head"
-                    .into(),
-            )),
-            (Some(_), Some(_)) => Err(HawDBError::Semantic(
-                "search projection ownership is ambiguous: both a resident and an out-of-core projection are attached"
                     .into(),
             )),
         }

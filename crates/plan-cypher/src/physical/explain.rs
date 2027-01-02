@@ -57,6 +57,21 @@ impl PhysicalPlan {
             PhysicalPlan::CreateNodeTable { name } => {
                 format!("{pad}CreateNodeTable name={name}")
             }
+            PhysicalPlan::CreateNodeTableWithSchema {
+                name,
+                if_not_exists,
+                columns,
+                primary_key,
+            } => {
+                let pk = primary_key
+                    .as_deref()
+                    .map(|pk| format!(" primary_key={pk}"))
+                    .unwrap_or_default();
+                format!(
+                    "{pad}CreateNodeTable name={name} if_not_exists={if_not_exists} columns={}{pk}",
+                    columns.len()
+                )
+            }
             PhysicalPlan::CreateRelationshipTable { name } => {
                 format!("{pad}CreateRelationshipTable name={name}")
             }
@@ -93,6 +108,16 @@ impl PhysicalPlan {
             } => {
                 format!(
                     "{pad}AlterPropertyState table_kind={table_kind:?} table={table} property={property} state={state:?}"
+                )
+            }
+            PhysicalPlan::AlterPropertyDefault {
+                table_kind,
+                table,
+                property,
+                default,
+            } => {
+                format!(
+                    "{pad}AlterPropertyDefault table_kind={table_kind:?} table={table} property={property} default={default}"
                 )
             }
             PhysicalPlan::CreateIndex { label, property } => {
@@ -153,8 +178,13 @@ impl PhysicalPlan {
                 "{pad}GraphSeedScan query=${query_parameter} label={label:?} node={variable} score={score_column} candidate_top_k={top_k} canonical_visibility={node_visibility_predicate:?}"
             ),
             PhysicalPlan::VectorIndexScan(scan) => format!(
-                "{pad}VectorIndexScan index={:?} embedding=${} candidates={} top_k={} metric=cosine mode={} candidate_policy={} rerank=exact filter_position={} node={} distance={} canonical_visibility={:?} eligible={:?} max_work={}",
+                "{pad}VectorIndexScan index={:?} embedding=${} candidates={} top_k={} metric={} mode={} candidate_policy={} rerank=exact filter_position={} node={} distance={} canonical_visibility={:?} eligible={:?} max_work={}",
                 scan.index, scan.embedding_parameter, scan.candidate_limit, scan.top_k,
+                match scan.metric {
+                    Some(hawdb_core::VectorDistance::Cosine) => "cosine",
+                    Some(hawdb_core::VectorDistance::Euclidean) => "euclidean",
+                    None => "unbound",
+                },
                 scan.mode.as_str(),
                 if scan.mode == hawdb_core::VectorIndexQueryMode::Exact { "exact" } else { "approximate" },
                 scan.mode.filter_position(),
@@ -185,6 +215,10 @@ impl PhysicalPlan {
             }
             PhysicalPlan::UnwindExec { rows, variable } => {
                 format!("{pad}UnwindExec rows={} variable={variable}", rows.len())
+            }
+            PhysicalPlan::PositionedUnwindExec { rows, variable, position } => {
+                let mode = if position.one_based { "ordinality" } else { "offset" };
+                format!("{pad}UnwindExec rows={} variable={variable} {mode}={}", rows.len(), position.variable)
             }
             PhysicalPlan::UnwindRowsExec {
                 expression,
@@ -354,8 +388,13 @@ impl PhysicalPlan {
                     },
                 );
                 let relationship = set.relationship.as_ref().map_or_else(String::new, |write| {
+                    let on_match = if write.on_match.is_empty() {
+                        String::new()
+                    } else {
+                        format!(" on_match={}", write.on_match.len())
+                    };
                     format!(
-                        " {}=({})-[:{}]->({}) properties={} on_create={}",
+                        " {}=({})-[:{}]->({}) properties={} on_create={}{on_match}",
                         if write.merge { "merge" } else { "create" },
                         write.source,
                         write.rel_type,
@@ -525,6 +564,9 @@ impl PhysicalPlan {
             PhysicalPlan::HashJoinExec { left_key, right_key, .. } => {
                 format!("{pad}HashJoinExec left={}.{} right={}.{}", left_key.variable,
                     left_key.property, right_key.variable, right_key.property)
+            }
+            PhysicalPlan::UnionAllExec { .. } => {
+                format!("{pad}UnionAllExec")
             }
             PhysicalPlan::NodeCartesianProductExec { .. } => {
                 format!("{pad}NodeCartesianProductExec")

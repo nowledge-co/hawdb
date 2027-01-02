@@ -213,10 +213,8 @@ fn process_usage() -> (u64, u64) {
     let mut usage = std::mem::MaybeUninit::<libc::rusage>::uninit();
     // SAFETY: getrusage writes a complete rusage on success; no borrowed
     // pointer escapes, and the return code is checked before assume_init.
-    assert_eq!(
-        unsafe { libc::getrusage(libc::RUSAGE_SELF, usage.as_mut_ptr()) },
-        0
-    );
+    let rc = unsafe { libc::getrusage(libc::RUSAGE_SELF, usage.as_mut_ptr()) };
+    assert_eq!(rc, 0);
     // SAFETY: the successful call above initialized the complete value.
     let usage = unsafe { usage.assume_init() };
     let micros = |value: libc::timeval| (value.tv_sec as u64) * 1_000_000 + value.tv_usec as u64;

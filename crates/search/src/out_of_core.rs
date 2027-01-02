@@ -51,6 +51,8 @@ use std::num::{NonZeroU64, NonZeroUsize};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
+#[cfg(target_os = "linux")]
+use std::time::{Duration, SystemTime};
 
 static OUT_OF_CORE_READER_SEQUENCE: AtomicU64 = AtomicU64::new(1);
 
@@ -60,16 +62,28 @@ fn next_out_of_core_reader_id() -> u64 {
 
 mod admitted_root;
 mod candidate_set;
+mod delta_overlay;
+pub use delta_overlay::{OverlayApplyReport, SearchOutOfCoreDeltaOverlay};
 mod query_memory;
 mod query_output;
 pub use query_output::{SearchQueryError, SearchQueryResult, SearchRetainedOutput};
 mod query_ranking;
+mod resumable_cursor;
+pub use resumable_cursor::{
+    ResumableVectorBatch, ResumableVectorCandidate, ResumableVectorCursorOptions,
+    ResumableVectorCursorStats, ResumableVectorCursorStatus, ResumableVectorFilterResult,
+    ResumableVectorScanMode, SearchOutOfCoreResumableVectorCursor,
+};
 mod score_collector;
+mod shared_eligibility;
+pub(crate) use shared_eligibility::resident_document_matches_eligibility;
+pub use shared_eligibility::{SearchDocumentMetadata, SearchOutOfCoreMetadataLookup};
 mod vector_query;
 use candidate_set::CandidateSet;
 use score_collector::{score_entries_refusal, BoundedScoreCollector};
 
 /// The reader option that bounds query score entries and windows.
+#[cfg(test)]
 const MAX_SCORE_ENTRIES_OPTION: &str = "SearchOutOfCoreConfig.max_score_entries";
 
 /// Query terms of a hit hydrated without matched terms/spans.
@@ -91,7 +105,7 @@ fn hydrated_documents_refusal(
         requested: u64::try_from(requested).unwrap_or(u64::MAX),
         used: 0,
         budget: u64::try_from(budget).unwrap_or(u64::MAX),
-        budget_option: "SearchOutOfCoreConfig.max_hydrated_documents",
+        budget_option: hawdb_core::ResourceBudgetOption::SearchOutOfCoreConfigMaxHydratedDocuments,
         message,
         retryable: false,
     }
@@ -178,6 +192,14 @@ struct SharedCandidateView {
     _memory: hawdb_qos::RuntimeRetainedMemory,
 }
 
+impl CandidateView {
+    /// Reader memory the descriptors of this generation were admitted with.
+    /// A reopen needs at least this much; zero when unaccounted.
+    pub(crate) fn admitted_descriptor_bytes(&self) -> u64 {
+        self.0.opened.admitted_descriptor_bytes()
+    }
+}
+
 impl std::fmt::Debug for CandidateView {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         formatter
@@ -214,16 +236,21 @@ impl CandidateView {
         )
     }
 
-    pub(crate) fn vector_index_query(
+    pub(crate) fn vector_index_query_with_options(
         &self,
         request: crate::VectorIndexQuery<'_>,
         publication_generation: u64,
         permit: &hawdb_qos::RuntimePermit,
         task: &hawdb_core::RuntimeTaskContext,
+        release_mapped_pages: bool,
     ) -> SearchQueryResult<crate::VectorIndexRetainedOutput> {
-        self.0
-            .opened
-            .vector_index_query(request, publication_generation, permit, task)
+        self.0.opened.vector_index_query_with_options(
+            request,
+            publication_generation,
+            permit,
+            task,
+            release_mapped_pages,
+        )
     }
 
     pub(crate) fn prepare_consumer_update(
@@ -333,6 +360,7 @@ pub(crate) fn open_stationary_candidate(
         admission: Some(&admission),
         project: Some(&project),
         max_artifact_read_bytes: max_artifact_read_bytes.get(),
+        allow_under_exclusive_migration: false,
     })?;
     let shared_bytes = std::mem::size_of::<SharedCandidateView>()
         .checked_add(2 * std::mem::size_of::<usize>())
@@ -348,12 +376,30 @@ pub(crate) fn open_stationary_candidate(
 pub(crate) mod artifact_key;
 mod epoch_advance;
 pub(crate) mod manifest_limit;
+pub(crate) mod recovery;
 pub use epoch_advance::SearchProjectionEpochAdvanceReport;
 mod content_blocks;
 pub use content_blocks::SearchContentVerificationReport;
 mod generation_writer;
 mod hydration;
+mod metadata_blocks;
 mod metadata_query;
+mod migration;
+use migration::VectorStorageMode;
+#[doc(hidden)]
+pub use migration::{
+    adopt_legacy_graph_binding, preflight_startup_storage_migration,
+    preflight_startup_storage_migration_with_term_policy, StartupMigrationOwnership,
+    StartupSearchStorageMigration,
+};
+#[cfg(feature = "test-support")]
+pub use migration::{
+    inject_migration_fail_before_publish_for_tests, set_migration_before_publish_hook_for_tests,
+};
+pub use migration::{
+    SearchOutOfCoreStorageFormat, SearchStorageMigrationOptions, SearchStorageMigrationReport,
+    SearchVectorQuantizationMode,
+};
 mod postings;
 mod projection_scan;
 mod verified_body;
@@ -369,6 +415,8 @@ mod vector_qualification;
 mod vector_reader;
 mod vector_segment;
 mod vector_serving;
+pub(crate) use generation_writer::PublishedCleanupHint;
+pub use generation_writer::SearchStagingCleanupDetails;
 pub use generation_writer::{
     GovernedSearchGenerationUpdate, GovernedSearchGenerationWriter, PreparedSearchPublication,
     ScheduledSearchOutOfCoreSegmentCompactionReport, SearchAdmittedConsumerDocuments,
@@ -393,6 +441,12 @@ use vector_serving::vector_projection_error;
 use vector_serving::VectorScoreScan;
 
 pub(crate) const OUT_OF_CORE_MANIFEST_FILE: &str = "search_projection.out_of_core.manifest.hawdb";
+/// The selector that preceded the active one, kept for open-time fallback.
+pub(crate) const PREVIOUS_MANIFEST_FILE: &str = "search_projection.out_of_core.manifest.prev.hawdb";
+/// The selector of the last generation a checkpoint made durable, kept while
+/// the projection defers its per-publication syncs (#27). Retained like the
+/// previous selector and tried after it when the active generation is damaged.
+pub(crate) const SYNCED_MANIFEST_FILE: &str = "search_projection.out_of_core.manifest.synced.hawdb";
 const OUT_OF_CORE_FORMAT: &str = "HAWDB_SEARCH_OUT_OF_CORE_V4";
 /// V4 gives per-segment metadata value postings explicit field semantics for
 /// reserved scalar fields (`out_of_core::postings`).
@@ -415,6 +469,13 @@ static CANDIDATE_SEQUENCE: AtomicU64 = AtomicU64::new(0);
 /// Default [`SearchOutOfCoreConfig::content_cache_bytes`]: about a thousand
 /// 16 KiB content blocks.
 pub(crate) const DEFAULT_CONTENT_CACHE_BYTES: u64 = 16 * 1024 * 1024;
+/// Hard ceiling for the generation-scoped cross-query lexical posting block
+/// cache (#2581), keeping 200M/300M cgroup budgets safe.
+pub(crate) const DEFAULT_SHARED_POSTING_CACHE_BYTES: usize = 8 * 1024 * 1024;
+
+pub(super) fn posting_cache_bytes(config: &SearchOutOfCoreConfig) -> usize {
+    (config.max_vector_search_working_bytes.get() / 8).min(DEFAULT_SHARED_POSTING_CACHE_BYTES)
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SearchOutOfCoreConfig {
@@ -463,13 +524,21 @@ pub struct SearchOutOfCoreConfig {
     pub max_vector_search_parallelism: NonZeroUsize,
     pub max_hydrated_documents: NonZeroUsize,
     pub max_hydrated_bytes: NonZeroU64,
+    /// Maximum `matched_spans` returned across a query's hydrated hits. Once
+    /// reached, further spans are truncated while keeping complete `matched_terms`.
     pub max_matched_spans: NonZeroUsize,
+    /// Maximum serialized span bytes admitted across a query's hydrated hits;
+    /// exceeding this cap refuses the query with `ResourceBudgetExceeded`.
     pub max_matched_span_bytes: NonZeroU64,
     /// Capacity of the reader's cache of verified, decompressed content blocks
     /// and segment indexes (#1917), shared by every query and refresh of one
     /// reader. Zero disables it. Cached bytes are owned by the cache, not by
     /// a query: a query charges only its transient read and decode buffers.
     pub content_cache_bytes: u64,
+    /// Opt-in advisory release (`MADV_DONTNEED` on Unix) of clean resident pages
+    /// mapped from immutable read-only vector artifacts (`FileProjection`,
+    /// `FileDiskAnn`) after each vector search completes. Default `false`.
+    pub release_mapped_pages_after_search: bool,
     pub spill_directory: PathBuf,
 }
 
@@ -507,6 +576,7 @@ impl Default for SearchOutOfCoreConfig {
             max_matched_spans: NonZeroUsize::new(4096).unwrap(),
             max_matched_span_bytes: NonZeroU64::new(8 * 1024 * 1024).unwrap(),
             content_cache_bytes: DEFAULT_CONTENT_CACHE_BYTES,
+            release_mapped_pages_after_search: false,
             spill_directory: std::env::temp_dir().join("hawdb-search"),
         }
     }
@@ -615,6 +685,12 @@ pub(crate) struct SearchOutOfCoreMutationTargetOutput {
     pub(crate) metrics: SearchOutOfCoreMetrics,
 }
 
+/// Default LRU descriptor pool capacity shared by one ordinary
+/// [`SearchOutOfCoreReader`] across refreshes (48 FDs = 12 complete hot
+/// segments simultaneously, keeping total process FDs well below macOS's
+/// default `ulimit -n = 256` even when many uncompacted segments exist).
+pub(super) const DEFAULT_ARTIFACT_FD_POOL_CAPACITY: usize = 48;
+
 #[derive(Debug)]
 pub struct SearchOutOfCoreReader {
     reader_id: u64,
@@ -630,6 +706,24 @@ pub struct SearchOutOfCoreReader {
     runtime_capabilities: RuntimeCapabilities,
     /// Verified content blocks and indexes, shared across refreshes (#1917).
     content_cache: content_blocks::ContentCache,
+    /// Bounded single-slot Zstd decompression context shared across queries (#1918).
+    metadata_decoder_pool: metadata_blocks::MetadataDecoderPool,
+    /// Bounded single-slot DiskANN traversal scratch shared across queries (#1918).
+    #[cfg(feature = "vector-search")]
+    diskann_scratch_pool: vector_serving::DiskAnnScratchPool,
+    /// Verified lexical dictionary/posting blocks shared across queries on this
+    /// immutable reader generation (#2581). Replaced on refresh, freed on Drop.
+    posting_cache: crate::lexical_projection::SharedPostingBlockCache,
+    /// Bounded LRU pool of open segment and mutation-run descriptors, shared
+    /// across refreshes so total search FDs stay capped independently of
+    /// segment count.
+    fd_pool: hawdb_storage::file_io::ReadOnlyFilePool,
+    /// Directory identity captured at open (0 persistent FDs), used to acquire
+    /// per-artifact RAII cleanup pins on demand when the LRU pool evicts a file.
+    root_identity: Option<hawdb_storage::file_io::SourceDirectoryIdentity>,
+    /// Process-local serving reader guard preventing exclusive startup format
+    /// migration from running while any serving reader is open on this root.
+    _serving_access: Option<Arc<root_registry::ServingReaderGuard>>,
 }
 
 /// One immutable group of search artifacts selected by an out-of-core manifest.
@@ -642,6 +736,41 @@ pub(super) struct SearchOutOfCoreSegmentReader(
     crate::build_memory::shared::Shared<SegmentReaderContents>,
 );
 
+/// Which payload file of a segment a read came from.
+#[derive(Debug, Clone, Copy)]
+pub(super) enum SegmentFile {
+    Content,
+    Metadata,
+    Vector,
+}
+
+impl SearchOutOfCoreSegmentReader {
+    /// Names the artifact on an integrity error raised while reading `file`
+    /// (its kind and file name, where the reader had not set them). Any other
+    /// error passes through unchanged.
+    pub(super) fn locate(&self, file: SegmentFile, error: HawDBError) -> HawDBError {
+        let HawDBError::SearchProjectionIntegrity { detail, artifact } = error else {
+            return error;
+        };
+        let (kind, name) = match file {
+            SegmentFile::Content => ("segment_payload", &self.payload_file),
+            SegmentFile::Metadata => ("segment_metadata_payload", &self.metadata_payload_file),
+            SegmentFile::Vector => ("segment_vector_payload", &self.vector_payload_file),
+        };
+        let mut artifact = artifact.unwrap_or_default();
+        if artifact.kind.is_empty() {
+            artifact.kind = kind.to_string();
+        }
+        if artifact.path.is_empty() {
+            artifact.path = name.clone();
+        }
+        HawDBError::SearchProjectionIntegrity {
+            detail,
+            artifact: Some(artifact),
+        }
+    }
+}
+
 // Share one complete immutable payload. A future retained admission can live
 // beside these values and follow every snapshot/reuse clone, rather than being
 // detached from independently cloned descriptor/layout/lexical metadata.
@@ -651,8 +780,21 @@ pub(super) struct SegmentReaderContents {
     descriptor: crate::document_encoding::DecodedDescriptor,
     payload: File,
     payload_length: u64,
+    /// File names, so a damaged read can name the artifact it came from.
+    payload_file: String,
+    metadata_payload_file: String,
+    vector_payload_file: String,
     /// Selector-declared framing of `payload` (#1917).
     content_encoding: content_blocks::ContentEncoding,
+    /// Selector-declared framing of `metadata_payload` and postings (Wave C2).
+    metadata_encoding: metadata_blocks::MetadataEncoding,
+    /// Selector-declared vector deduplication mode (Wave C3).
+    vector_storage: VectorStorageMode,
+    /// Selector-declared vector quantization mode (v7/v8).
+    vector_quantization: SearchVectorQuantizationMode,
+    /// Embedding dimension recorded on the selector manifest (used when
+    /// hydrating deduplicated external vectors from `HDVSEG02` / `HDVSEG03`).
+    embedding_dimension: Option<usize>,
     /// The payload's SHA-256 and generation: its content-cache identity.
     payload_sha256: [u8; 32],
     payload_generation: u64,
@@ -679,6 +821,11 @@ struct SegmentOpenContext<'a> {
     lexical_term_policy: SearchLexicalTermPolicy,
     active_manifest: &'a SearchOutOfCoreManifestBody,
     admission: Option<&'a crate::build_memory::read::ReadAdmission<'a>>,
+    fd_pool: Option<(
+        &'a hawdb_storage::file_io::ReadOnlyFilePool,
+        Option<hawdb_storage::file_io::SourceDirectoryIdentity>,
+    )>,
+    verify_vector_only: bool,
     max_artifact_read_bytes: u64,
 }
 
@@ -690,6 +837,78 @@ impl std::ops::Deref for SearchOutOfCoreSegmentReader {
     }
 }
 
+#[cfg(feature = "vector-search")]
+pub(in crate::out_of_core) type SegmentVectorProjection = vector_reader::Projection;
+#[cfg(not(feature = "vector-search"))]
+pub(in crate::out_of_core) type SegmentVectorProjection = ();
+
+#[cfg(feature = "vector-search")]
+#[allow(clippy::too_many_arguments)]
+pub(in crate::out_of_core) fn open_segment_vector_projection(
+    root: &Path,
+    capture: Option<&root_registry::PendingCapture<'_, '_>>,
+    cleanup_source: Option<&captured_cleanup::Source<'_>>,
+    active_manifest: &SearchOutOfCoreManifestBody,
+    manifest: &SearchOutOfCoreSegmentManifest,
+    max_working_bytes: usize,
+    admission: Option<&crate::build_memory::read::ReadAdmission<'_>>,
+    max_artifact_read_bytes: u64,
+    verify_vector_only: bool,
+) -> Result<Option<SegmentVectorProjection>> {
+    let captured_vector_file = match (
+        capture,
+        cleanup_source,
+        manifest.rabitq_artifact_file.as_deref(),
+    ) {
+        (Some(capture), _, Some(name)) => Some(
+            capture.open_artifact(
+                name,
+                manifest
+                    .objects
+                    .rabitq
+                    .expect("validated vector reference")
+                    .reference(),
+            )?,
+        ),
+        (_, Some(source), Some(name)) => Some(match admission {
+            Some(admission) => source.open_admitted(
+                name,
+                manifest.objects.rabitq.expect("validated vector reference"),
+                admission,
+            )?,
+            None => source.open(
+                name,
+                manifest.objects.rabitq.expect("validated vector reference"),
+            )?,
+        }),
+        _ => None,
+    };
+    let lazy_verify = !verify_vector_only && capture.is_none() && cleanup_source.is_none();
+    if verify_vector_only {
+        vector_reader::verify_for_cleanup(
+            root,
+            active_manifest,
+            manifest,
+            max_working_bytes,
+            admission,
+            max_artifact_read_bytes,
+            captured_vector_file,
+        )?;
+        Ok(None)
+    } else {
+        vector_reader::open(
+            root,
+            active_manifest,
+            manifest,
+            max_working_bytes,
+            admission,
+            max_artifact_read_bytes,
+            captured_vector_file,
+            lazy_verify,
+        )
+    }
+}
+
 #[derive(Debug, Clone, Copy)]
 pub(super) struct PublishedOutOfCoreProjection {
     pub(super) generation: u64,
@@ -698,10 +917,14 @@ pub(super) struct PublishedOutOfCoreProjection {
 
 mod artifact_reference;
 mod captured_cleanup;
-mod manifest_version;
+pub(crate) mod manifest_version;
+mod metadata_inspection;
 #[cfg(test)]
 pub(crate) use captured_cleanup::set_snapshot_decode_limit_for_test;
 pub(crate) use captured_cleanup::VerificationWork;
+pub use metadata_inspection::{
+    SearchMetadataInspection, SearchMetadataInspectionLimits, SearchMetadataInspectionReport,
+};
 mod scratch_directory;
 use artifact_reference::{ArtifactObject, ResidentSnapshot, SegmentObjects};
 pub(crate) use scratch_directory::{ScratchDirectory, SpillFile};
@@ -752,6 +975,24 @@ struct SearchOutOfCoreManifestBody<S = String> {
         skip_serializing_if = "crate::SearchVectorScoring::is_default"
     )]
     vector_scoring: crate::SearchVectorScoring,
+    #[serde(
+        default,
+        skip_serializing_if = "SearchVectorQuantizationMode::is_default"
+    )]
+    vector_quantization: SearchVectorQuantizationMode,
+    #[serde(
+        default,
+        skip_serializing_if = "crate::SearchLexicalAnalyzerMode::is_default"
+    )]
+    lexical_analyzer_mode: crate::SearchLexicalAnalyzerMode,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        with = "crate::cjk_tokenizer::serde_option_search_language"
+    )]
+    analyzer_language: Option<crate::SearchLanguage>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    compound_splitting: bool,
 }
 
 /// One immutable artifact closure selected by an out-of-core manifest.
@@ -814,10 +1055,29 @@ struct SearchOutOfCoreSegmentManifest<S = String> {
         skip_serializing_if = "content_blocks::ContentEncoding::is_stream1"
     )]
     content_encoding: content_blocks::ContentEncoding,
+    /// How `metadata_payload_file` frames metadata sidecars and postings.
+    /// Absent means `stream1`; `blocks1` requires selector version 5.
+    #[serde(
+        default,
+        skip_serializing_if = "metadata_blocks::MetadataEncoding::is_stream1"
+    )]
+    metadata_encoding: metadata_blocks::MetadataEncoding,
+    /// How raw embeddings are stored across content blocks, vector sidecars,
+    /// and vector index artifacts. Absent means `replicated`; `deduplicated`
+    /// requires selector version 6.
+    #[serde(default, skip_serializing_if = "VectorStorageMode::is_replicated")]
+    vector_storage: VectorStorageMode,
+    /// Precision / quantization mode for this segment's vector artifacts.
+    #[serde(
+        default,
+        skip_serializing_if = "SearchVectorQuantizationMode::is_default"
+    )]
+    vector_quantization: SearchVectorQuantizationMode,
 }
 
 /// The descriptor grammar that can omit a value set (#1746).
 pub(crate) const VALUE_SUMMARY_DESCRIPTOR_VERSION: u16 = 4;
+pub(crate) const TYPED_SYNOPSIS_DESCRIPTOR_VERSION: u16 = 5;
 
 /// One immutable mutation artifact selected by the active manifest.
 ///
@@ -937,8 +1197,12 @@ impl SearchOutOfCoreManifestBody {
     }
 
     fn encode(&self) -> Result<Vec<u8>> {
+        self.encode_with_min_reader_version_floor(None)
+    }
+
+    fn encode_with_min_reader_version_floor(&self, floor: Option<u16>) -> Result<Vec<u8>> {
         let mut manifest = self.clone();
-        manifest.stamp_reader_version();
+        manifest.stamp_reader_version_with_floor(floor);
         manifest.validate_names()?;
         let body = serde_json::to_vec(&manifest).map_err(|error| {
             HawDBError::or_stop(&error, || {
@@ -978,8 +1242,25 @@ impl SearchOutOfCoreManifestBody {
         task: Option<&hawdb_core::RuntimeTaskContext>,
         supported: u16,
     ) -> Result<Self> {
-        manifest_version::check_reader_version(bytes, supported)?;
-        let envelope = serde_json::from_slice::<SearchOutOfCoreManifestEnvelope>(bytes);
+        match task {
+            Some(task) => {
+                manifest_version::check_reader_version_with_context(bytes, supported, Some(task))?
+            }
+            None => manifest_version::check_reader_version(bytes, supported)?,
+        }
+        let envelope = match task {
+            Some(task) => crate::build_control::json::decode_with_context::<
+                SearchOutOfCoreManifestEnvelope,
+            >(bytes, task),
+            None => serde_json::from_slice::<SearchOutOfCoreManifestEnvelope>(bytes),
+        };
+        Self::finish_decode(envelope, task)
+    }
+
+    fn finish_decode(
+        envelope: serde_json::Result<SearchOutOfCoreManifestEnvelope>,
+        task: Option<&hawdb_core::RuntimeTaskContext>,
+    ) -> Result<Self> {
         task.map_or(Ok(()), crate::build_control::checkpoint)?;
         let envelope = envelope.map_err(|error| {
             HawDBError::or_stop(&error, || {
@@ -1002,7 +1283,55 @@ impl SearchOutOfCoreManifestBody {
     /// field is present, so a selector without one stays readable by the
     /// base reader.
     fn required_reader_version(&self) -> u16 {
-        if self
+        if self.analyzer_language == Some(crate::SearchLanguage::Hindi) {
+            manifest_version::HINDI_LANGUAGE_ANALYZER_VERSION
+        } else if self
+            .analyzer_language
+            .is_some_and(crate::SearchLanguage::is_indic)
+        {
+            manifest_version::INDIC_LANGUAGE_ANALYZER_VERSION
+        } else if self
+            .analyzer_language
+            .is_some_and(crate::SearchLanguage::is_cjk)
+        {
+            manifest_version::CJK_LANGUAGE_ANALYZER_VERSION
+        } else if self.compound_splitting {
+            manifest_version::COMPOUND_SPLITTING_VERSION
+        } else if self.analyzer_language.is_some() {
+            manifest_version::LANGUAGE_ANALYZER_VERSION
+        } else if self
+            .segments
+            .iter()
+            .any(|segment| segment.descriptor_version == Some(TYPED_SYNOPSIS_DESCRIPTOR_VERSION))
+        {
+            manifest_version::TYPED_METADATA_SYNOPSIS_VERSION
+        } else if self.lexical_analyzer_mode == crate::SearchLexicalAnalyzerMode::UnicodeFold {
+            manifest_version::UNICODE_FOLD_ANALYZER_VERSION
+        } else if self.vector_quantization == SearchVectorQuantizationMode::RaBitQ4BitOnly
+            || self.segments.iter().any(|segment| {
+                segment.vector_quantization == SearchVectorQuantizationMode::RaBitQ4BitOnly
+            })
+        {
+            manifest_version::QUANTIZED_RABITQ_4BIT_ONLY_VERSION
+        } else if self.vector_quantization == SearchVectorQuantizationMode::Float16DiskAnnRaBitQ
+            || self.segments.iter().any(|segment| {
+                segment.vector_quantization == SearchVectorQuantizationMode::Float16DiskAnnRaBitQ
+            })
+        {
+            manifest_version::QUANTIZED_F16_DISKANN_RABITQ_VERSION
+        } else if self
+            .segments
+            .iter()
+            .any(|segment| segment.vector_storage.is_deduplicated())
+        {
+            manifest_version::COMPACT_VECTOR_STORAGE_VERSION
+        } else if self
+            .segments
+            .iter()
+            .any(|segment| !segment.metadata_encoding.is_stream1())
+        {
+            manifest_version::METADATA_BLOCKS_VERSION
+        } else if self
             .segments
             .iter()
             .any(|segment| segment.descriptor_version.is_some())
@@ -1021,10 +1350,14 @@ impl SearchOutOfCoreManifestBody {
         }
     }
 
-    /// Set the version fields from the fields present. Every writer stamps
-    /// the selector before it is serialized.
-    fn stamp_reader_version(&mut self) {
-        self.min_reader_version = self.required_reader_version();
+    /// Set the version fields from the fields present, optionally preserving a
+    /// caller-provided minimum reader version floor so format migrations and
+    /// upgraded-profile maintenance never lower the published selector's
+    /// required reader version.
+    fn stamp_reader_version_with_floor(&mut self, floor: Option<u16>) {
+        self.min_reader_version = self
+            .required_reader_version()
+            .max(floor.unwrap_or(manifest_version::BASE_VERSION));
         self.format_version = if self.min_reader_version == manifest_version::BASE_VERSION {
             manifest_version::BASE_VERSION
         } else {
@@ -1223,6 +1556,74 @@ impl<S: AsRef<str>> SearchOutOfCoreManifestBody<S> {
                 "conflicting resident snapshot ownership states".into(),
             ));
         }
+        if self.analyzer_language.is_some()
+            && self.lexical_analyzer_mode != crate::SearchLexicalAnalyzerMode::UnicodeFold
+        {
+            return Err(HawDBError::Storage(
+                "search out-of-core manifest sets analyzer_language without unicode_fold lexical_analyzer_mode"
+                    .to_string(),
+            ));
+        }
+        if self.analyzer_language.is_some()
+            && self.min_reader_version < manifest_version::LEGACY_LANGUAGE_ANALYZER_VERSION
+        {
+            return Err(HawDBError::Storage(
+                "search out-of-core manifest sets analyzer_language below minimum reader version"
+                    .to_string(),
+            ));
+        }
+        if self
+            .analyzer_language
+            .is_some_and(crate::SearchLanguage::is_cjk)
+            && self.min_reader_version < manifest_version::CJK_LANGUAGE_ANALYZER_VERSION
+        {
+            return Err(HawDBError::Storage(
+                "search out-of-core manifest sets CJK analyzer_language below minimum reader version"
+                    .to_string(),
+            ));
+        }
+        if self
+            .analyzer_language
+            .is_some_and(crate::SearchLanguage::is_indic)
+            && self.min_reader_version < manifest_version::INDIC_LANGUAGE_ANALYZER_VERSION
+        {
+            return Err(HawDBError::Storage(
+                "search out-of-core manifest sets Indic analyzer_language below minimum reader version"
+                    .to_string(),
+            ));
+        }
+        if self.analyzer_language == Some(crate::SearchLanguage::Hindi)
+            && self.min_reader_version < manifest_version::HINDI_LANGUAGE_ANALYZER_VERSION
+        {
+            return Err(HawDBError::Storage(
+                "search out-of-core manifest sets Hindi analyzer_language below minimum reader version"
+                    .to_string(),
+            ));
+        }
+        if self.compound_splitting && self.analyzer_language.is_none() {
+            return Err(HawDBError::Storage(
+                "search out-of-core manifest sets compound_splitting without analyzer_language"
+                    .to_string(),
+            ));
+        }
+        if self.compound_splitting
+            && !self
+                .analyzer_language
+                .is_some_and(hawdb_core::text_analysis::supports_compound_splitting)
+        {
+            return Err(HawDBError::Storage(
+                "search out-of-core manifest sets compound_splitting for a language that does not support compound splitting"
+                    .to_string(),
+            ));
+        }
+        if self.compound_splitting
+            && self.min_reader_version < manifest_version::COMPOUND_SPLITTING_VERSION
+        {
+            return Err(HawDBError::Storage(
+                "search out-of-core manifest sets compound_splitting below minimum reader version"
+                    .to_string(),
+            ));
+        }
         if let Some(content) = self.content_source_graph_commit_epoch
             && !self
                 .source_graph_commit_epoch
@@ -1268,6 +1669,18 @@ impl<S: AsRef<str>> SearchOutOfCoreManifestBody<S> {
                     )
                 })?;
             segment.validate_names()?;
+            if segment.vector_quantization != self.vector_quantization {
+                return Err(HawDBError::StorageIntegrity(
+                    "search out-of-core segment vector_quantization disagrees with manifest".into(),
+                ));
+            }
+            if segment.vector_quantization.requires_compact_deduplicated()
+                && !segment.vector_storage.is_deduplicated()
+            {
+                return Err(HawDBError::StorageIntegrity(
+                    "quantized search vector modes require deduplicated vector storage".into(),
+                ));
+            }
         }
         let mut mutation_generations = BTreeSet::new();
         for run in &self.mutation_runs {
@@ -1394,6 +1807,21 @@ impl<S: AsRef<str>> SearchOutOfCoreSegmentManifest<S> {
         if self.diskann_source_digest.is_some() && self.rabitq_artifact_file.is_none() {
             return Err(HawDBError::StorageIntegrity(
                 "DiskANN identity has no candidate artifact".into(),
+            ));
+        }
+        if self.vector_quantization == SearchVectorQuantizationMode::RaBitQ4BitOnly
+            && self.diskann_source_digest.is_some()
+        {
+            return Err(HawDBError::StorageIntegrity(
+                "rabitq_4bit_only segment must not retain a DiskANN artifact".into(),
+            ));
+        }
+        if self.vector_quantization == SearchVectorQuantizationMode::Float16DiskAnnRaBitQ
+            && self.rabitq_artifact_file.is_some()
+            && self.diskann_source_digest.is_none()
+        {
+            return Err(HawDBError::StorageIntegrity(
+                "float16_diskann_rabitq segment with vectors requires a DiskANN artifact".into(),
             ));
         }
         if let Some(name) = self.rabitq_artifact_file.as_ref().map(AsRef::as_ref)
@@ -1621,6 +2049,8 @@ impl SearchOutOfCoreSegmentReader {
                 lexical_term_policy,
                 active_manifest,
                 admission: None,
+                fd_pool: None,
+                verify_vector_only: false,
                 max_artifact_read_bytes: u64::MAX,
             },
             manifest,
@@ -1641,8 +2071,12 @@ impl SearchOutOfCoreSegmentReader {
             lexical_term_policy,
             active_manifest,
             admission,
+            fd_pool,
+            verify_vector_only,
             max_artifact_read_bytes,
         } = context;
+        #[cfg(not(feature = "vector-search"))]
+        let _ = verify_vector_only;
         if cleanup_source.is_some()
             && (capture.is_some() || admission.is_some_and(|admission| !admission.is_synchronous()))
         {
@@ -1693,76 +2127,133 @@ impl SearchOutOfCoreSegmentReader {
                 },
             )
         };
-        let descriptor_path = match admission {
-            Some(context) => Some(crate::build_memory::path::OwnedPath::join(
-                root,
-                Path::new(&manifest.descriptor_file),
-                context.memory,
-                context.task,
-            )?),
-            None => None,
-        };
-        let descriptor_bytes = match admission {
-            Some(_) if capture.is_some() => read_captured(
-                &manifest.descriptor_file,
-                manifest.objects.descriptor,
-                manifest.descriptor_checksum,
-                config.max_descriptor_bytes.get(),
-            )?,
-            Some(context) if cleanup_source.is_some() => cleanup_source.unwrap().read_admitted(
-                &manifest.descriptor_file,
-                manifest.objects.descriptor,
-                manifest.descriptor_checksum,
-                config.max_descriptor_bytes.get(),
-                context,
-            )?,
-            Some(context) => {
+        let (descriptor, header_version) = if verify_vector_only && let Some(context) = admission {
+            let file = if let Some(capture) = capture {
                 context.require_read_limit(manifest.descriptor_len, max_artifact_read_bytes)?;
-                context.read_bound(
-                    descriptor_path.as_ref().expect("admitted path"),
+                capture.open_artifact(
+                    &manifest.descriptor_file,
+                    manifest.objects.descriptor.reference(),
+                )?
+            } else if let Some(source) = cleanup_source {
+                source.open_admitted(
+                    &manifest.descriptor_file,
+                    manifest.objects.descriptor,
+                    context,
+                )?
+            } else {
+                let path = crate::build_memory::path::OwnedPath::join(
+                    root,
+                    Path::new(&manifest.descriptor_file),
+                    context.memory,
+                    context.task,
+                )?;
+                context.open_bound_length(
+                    &path,
+                    manifest.descriptor_len,
+                    max_artifact_read_bytes,
+                )?
+            };
+            let decoded =
+                crate::document_encoding::DecodedDescriptor::decode_admitted_file_without_metadata(
+                    &file,
                     manifest.descriptor_len,
                     manifest.descriptor_checksum,
                     config.max_descriptor_bytes.get(),
-                )?
-            }
-
-            None if cleanup_source.is_some() => {
-                crate::build_memory::read::ReadBytes::unaccounted(cleanup_source.unwrap().read(
+                    context,
+                )?;
+            drop(file);
+            decoded
+        } else {
+            let descriptor_path = match admission {
+                Some(context) => Some(crate::build_memory::path::OwnedPath::join(
+                    root,
+                    Path::new(&manifest.descriptor_file),
+                    context.memory,
+                    context.task,
+                )?),
+                None => None,
+            };
+            let descriptor_bytes = match admission {
+                Some(_) if capture.is_some() => read_captured(
                     &manifest.descriptor_file,
                     manifest.objects.descriptor,
                     manifest.descriptor_checksum,
                     config.max_descriptor_bytes.get(),
-                )?)
-            }
-            None => crate::build_memory::read::ReadBytes::unaccounted(read_bound_artifact(
-                &root.join(&manifest.descriptor_file),
-                manifest.descriptor_len,
-                manifest.descriptor_checksum,
-                config.max_descriptor_bytes.get(),
-                "search segment descriptor",
-            )?),
+                )?,
+                Some(context) if cleanup_source.is_some() => {
+                    cleanup_source.unwrap().read_admitted(
+                        &manifest.descriptor_file,
+                        manifest.objects.descriptor,
+                        manifest.descriptor_checksum,
+                        config.max_descriptor_bytes.get(),
+                        context,
+                    )?
+                }
+                Some(context) => {
+                    context.require_read_limit(manifest.descriptor_len, max_artifact_read_bytes)?;
+                    context.read_bound(
+                        descriptor_path.as_ref().expect("admitted path"),
+                        manifest.descriptor_len,
+                        manifest.descriptor_checksum,
+                        config.max_descriptor_bytes.get(),
+                    )?
+                }
+
+                None if cleanup_source.is_some() => {
+                    crate::build_memory::read::ReadBytes::unaccounted(
+                        cleanup_source.unwrap().read(
+                            &manifest.descriptor_file,
+                            manifest.objects.descriptor,
+                            manifest.descriptor_checksum,
+                            config.max_descriptor_bytes.get(),
+                        )?,
+                    )
+                }
+                None => crate::build_memory::read::ReadBytes::unaccounted(read_bound_artifact(
+                    &root.join(&manifest.descriptor_file),
+                    manifest.descriptor_len,
+                    manifest.descriptor_checksum,
+                    config.max_descriptor_bytes.get(),
+                    "search segment descriptor",
+                )?),
+            };
+            let descriptor_text = std::str::from_utf8(&descriptor_bytes).map_err(|error| {
+                HawDBError::or_stop(&error, || {
+                    HawDBError::Storage(format!("search segment descriptor is not UTF-8: {error}"))
+                })
+            })?;
+            let header_version = if descriptor_text
+                .starts_with(crate::SEARCH_SEGMENT_DESCRIPTOR_V5_HEADER)
+                && descriptor_text[crate::SEARCH_SEGMENT_DESCRIPTOR_V5_HEADER.len()..]
+                    .starts_with('\n')
+            {
+                crate::DescriptorHeaderVersion::V5
+            } else if descriptor_text.starts_with(crate::SEARCH_SEGMENT_DESCRIPTOR_V4_HEADER)
+                && descriptor_text[crate::SEARCH_SEGMENT_DESCRIPTOR_V4_HEADER.len()..]
+                    .starts_with('\n')
+            {
+                crate::DescriptorHeaderVersion::V4
+            } else {
+                crate::DescriptorHeaderVersion::Legacy
+            };
+            let descriptor =
+                crate::document_encoding::DecodedDescriptor::decode(descriptor_text, admission)?;
+            drop(descriptor_bytes);
+            drop(descriptor_path);
+            (descriptor, header_version)
         };
-        let descriptor_text = std::str::from_utf8(&descriptor_bytes).map_err(|error| {
-            HawDBError::or_stop(&error, || {
-                HawDBError::Storage(format!("search segment descriptor is not UTF-8: {error}"))
-            })
-        })?;
-        let v4 = descriptor_text.starts_with(crate::SEARCH_SEGMENT_DESCRIPTOR_V4_HEADER)
-            && descriptor_text[crate::SEARCH_SEGMENT_DESCRIPTOR_V4_HEADER.len()..]
-                .starts_with('\n');
         match manifest.descriptor_version {
-            None if !v4 => {}
-            Some(VALUE_SUMMARY_DESCRIPTOR_VERSION) if v4 => {}
+            None if header_version == crate::DescriptorHeaderVersion::Legacy => {}
+            Some(VALUE_SUMMARY_DESCRIPTOR_VERSION)
+                if header_version == crate::DescriptorHeaderVersion::V4 => {}
+            Some(TYPED_SYNOPSIS_DESCRIPTOR_VERSION)
+                if header_version == crate::DescriptorHeaderVersion::V5 => {}
             version => {
                 return Err(HawDBError::Storage(format!(
                     "search segment descriptor grammar does not match manifest descriptor version {version:?}"
                 )))
             }
         }
-        let descriptor =
-            crate::document_encoding::DecodedDescriptor::decode(descriptor_text, admission)?;
-        drop(descriptor_bytes);
-        drop(descriptor_path);
         if descriptor.document_count != manifest.document_count {
             return Err(HawDBError::Storage(format!(
                 "search out-of-core manifest expects {} documents, descriptor has {}",
@@ -1814,10 +2305,12 @@ impl SearchOutOfCoreSegmentReader {
             None if cleanup_source.is_some() => cleanup_source
                 .unwrap()
                 .open(&manifest.payload_file, manifest.objects.payload)?,
-            None => open_exact_length_artifact(
+            None => open_exact_length_artifact_with_pool(
                 &root.join(&manifest.payload_file),
                 manifest.payload_len,
                 "search out-of-core payload",
+                fd_pool,
+                artifact_key::ArtifactKey::Content(manifest.generation),
             )?,
         };
 
@@ -1937,7 +2430,13 @@ impl SearchOutOfCoreSegmentReader {
                     context.open_bound_length(&path, len, max_artifact_read_bytes)
                 }
                 None if cleanup_source.is_some() => cleanup_source.unwrap().open(name, object),
-                None => open_exact_length_artifact(&root.join(name), len, label),
+                None => open_exact_length_artifact_with_pool(
+                    &root.join(name),
+                    len,
+                    label,
+                    fd_pool,
+                    artifact_key::ArtifactKey::Content(manifest.generation),
+                ),
             }
         };
         let metadata_payload = open_payload(
@@ -2004,6 +2503,7 @@ impl SearchOutOfCoreSegmentReader {
         let lexical_config = LexicalProjectionConfig {
             max_manifest_bytes: config.max_lexical_manifest_bytes,
             max_term_bytes: lexical_term_policy.max_term_bytes(),
+            oversized_term_policy: lexical_term_policy.oversized_term_policy(),
             max_document_source_bytes: lexical_source_policy.max_document_source_bytes(),
             max_document_tokens: lexical_source_policy.max_document_tokens(),
             max_spill_bytes: config.max_reanalysis_spill_bytes,
@@ -2012,6 +2512,41 @@ impl SearchOutOfCoreSegmentReader {
             query_term_policy: config.lexical_query_term_policy,
             max_query_analyzed_terms: config.max_lexical_query_analyzed_terms,
             ..LexicalProjectionConfig::default()
+        };
+        let lazy_open_verify = !verify_vector_only && capture.is_none() && cleanup_source.is_none();
+        let unadmitted_manifest_path = (lazy_open_verify && admission.is_none())
+            .then(|| root.join(&manifest.lexical_manifest_file));
+        let make_manifest_source = || {
+            if !lazy_open_verify {
+                return None;
+            }
+            let manifest_path = match lexical_path.as_ref() {
+                Some(path) => path.as_ref(),
+                None => unadmitted_manifest_path
+                    .as_deref()
+                    .expect("unadmitted lexical manifest path"),
+            };
+            Some(match fd_pool {
+                Some((pool, identity)) => {
+                    crate::lexical_projection::ManifestDirectorySource::Pooled {
+                        path: manifest_path,
+                        len: manifest.lexical_manifest_len,
+                        fd_pool: pool.clone(),
+                        pin_factory: identity.map(|id| {
+                            root_registry::OrdinaryReaderPin::eviction_pin_factory(
+                                id,
+                                artifact_key::ArtifactKey::Lexical(
+                                    manifest.objects.lexical_generation,
+                                ),
+                            )
+                        }),
+                    }
+                }
+                None => crate::lexical_projection::ManifestDirectorySource::Path {
+                    path: manifest_path,
+                    len: manifest.lexical_manifest_len,
+                },
+            })
         };
         let lexical_projection = match admission {
             Some(context) => LexicalProjectionReader::load_admitted_manifest_bytes(
@@ -2051,6 +2586,8 @@ impl SearchOutOfCoreSegmentReader {
                             })
                             .transpose()?
                     },
+                    captured_object: (cleanup_source.is_some() || capture.is_some())
+                        .then_some(manifest.objects.lexical_payload.reference()),
                     root,
                     identity: crate::lexical_projection::ReaderIdentity {
                         source_epoch: manifest.source_graph_commit_epoch,
@@ -2063,11 +2600,13 @@ impl SearchOutOfCoreSegmentReader {
                     config: lexical_config,
                     admission: context,
                     max_artifact_read_bytes,
+                    lazy_verify: lazy_open_verify,
+                    manifest_source: make_manifest_source(),
                 },
                 &lexical_manifest_bytes,
             )?,
             None if cleanup_source.is_some() => {
-                LexicalProjectionReader::load_captured_manifest_bytes(
+                LexicalProjectionReader::load_captured_manifest_bytes_with_object(
                     &lexical_manifest_bytes,
                     manifest.source_graph_commit_epoch,
                     lexical_analyzer_digest(analyzer_lexicon),
@@ -2080,6 +2619,7 @@ impl SearchOutOfCoreSegmentReader {
                         manifest.objects.lexical_payload,
                     )?,
                     manifest.objects.lexical_generation,
+                    Some(manifest.objects.lexical_payload.reference()),
                 )?
                 .map(|reader| {
                     Arc::into_inner(reader).ok_or_else(|| {
@@ -2088,13 +2628,28 @@ impl SearchOutOfCoreSegmentReader {
                 })
                 .transpose()?
             }
-            None => LexicalProjectionReader::load_manifest_bytes(
+            None => LexicalProjectionReader::load_manifest_bytes_with_source(
                 root,
                 &lexical_manifest_bytes,
                 manifest.source_graph_commit_epoch,
                 lexical_analyzer_digest(analyzer_lexicon),
                 manifest.documents_digest,
                 lexical_config,
+                fd_pool.map(|(pool, identity)| {
+                    (
+                        pool,
+                        identity.map(|id| {
+                            root_registry::OrdinaryReaderPin::eviction_pin_factory(
+                                id,
+                                artifact_key::ArtifactKey::Lexical(
+                                    manifest.objects.lexical_generation,
+                                ),
+                            )
+                        }),
+                    )
+                }),
+                lazy_open_verify,
+                make_manifest_source(),
             )?
             .map(|reader| {
                 Arc::into_inner(reader).ok_or_else(|| {
@@ -2120,41 +2675,16 @@ impl SearchOutOfCoreSegmentReader {
         drop(lexical_path);
 
         #[cfg(feature = "vector-search")]
-        let rabitq_projection = vector_reader::open(
+        let rabitq_projection = open_segment_vector_projection(
             root,
+            capture,
+            cleanup_source,
             active_manifest,
             manifest,
             config.max_vector_search_working_bytes.get(),
             admission,
             max_artifact_read_bytes,
-            match (
-                capture,
-                cleanup_source,
-                manifest.rabitq_artifact_file.as_deref(),
-            ) {
-                (Some(capture), _, Some(name)) => Some(
-                    capture.open_artifact(
-                        name,
-                        manifest
-                            .objects
-                            .rabitq
-                            .expect("validated vector reference")
-                            .reference(),
-                    )?,
-                ),
-                (_, Some(source), Some(name)) => Some(match admission {
-                    Some(admission) => source.open_admitted(
-                        name,
-                        manifest.objects.rabitq.expect("validated vector reference"),
-                        admission,
-                    )?,
-                    None => source.open(
-                        name,
-                        manifest.objects.rabitq.expect("validated vector reference"),
-                    )?,
-                }),
-                _ => None,
-            },
+            verify_vector_only,
         )?;
         #[cfg(not(feature = "vector-search"))]
         if let Some(context) = admission {
@@ -2214,8 +2744,20 @@ impl SearchOutOfCoreSegmentReader {
                     manifest.objects.rabitq.expect("validated vector reference"),
                 )?);
             }
-        } else {
+        } else if !lazy_open_verify {
             verify_rabitq_artifact(root, manifest)?;
+        }
+
+        #[cfg(not(feature = "vector-search"))]
+        if manifest.vector_storage.is_deduplicated() && manifest.diskann_source_digest.is_some() {
+            return Err(HawDBError::UnsupportedStorageFormat(
+                hawdb_core::StorageFormatError::UnsupportedFeature {
+                    format: hawdb_core::SEARCH_PROJECTION_MANIFEST_FORMAT,
+                    feature:
+                        "deduplicated DiskANN vector storage requires the vector-search feature",
+                    tag: u64::from(manifest_version::COMPACT_VECTOR_STORAGE_VERSION),
+                },
+            ));
         }
 
         Ok(Self(crate::build_memory::shared::Shared::new(
@@ -2225,7 +2767,14 @@ impl SearchOutOfCoreSegmentReader {
                 descriptor,
                 payload,
                 payload_length: manifest.payload_len,
+                payload_file: manifest.payload_file.clone(),
+                metadata_payload_file: manifest.metadata_payload_file.clone(),
+                vector_payload_file: manifest.vector_payload_file.clone(),
                 content_encoding: manifest.content_encoding,
+                metadata_encoding: manifest.metadata_encoding,
+                vector_storage: manifest.vector_storage,
+                vector_quantization: manifest.vector_quantization,
+                embedding_dimension: active_manifest.embedding_dimension,
                 payload_sha256: manifest.objects.payload.sha256(),
                 payload_generation: manifest.generation,
                 metadata_payload,
@@ -2241,9 +2790,173 @@ impl SearchOutOfCoreSegmentReader {
             },
         )))
     }
+
+    /// Reads one raw `f32` embedding from the backing `HDANN002` DiskANN mmap
+    /// when `HDVSEG03` omits duplicate vector rows.
+    pub(super) fn read_external_embedding_by_ordinal(
+        &self,
+        ordinal: u64,
+        task: Option<&crate::RuntimeTaskContext>,
+    ) -> Result<Option<Vec<f32>>> {
+        self.read_external_embedding_by_ordinal_with(None, ordinal, task)
+    }
+
+    pub(in crate::out_of_core) fn read_external_embedding_by_ordinal_with(
+        &self,
+        external_projection: Option<&SegmentVectorProjection>,
+        ordinal: u64,
+        task: Option<&crate::RuntimeTaskContext>,
+    ) -> Result<Option<Vec<f32>>> {
+        #[cfg(feature = "vector-search")]
+        {
+            if let Some(projection) = external_projection.or(self.rabitq_projection.as_ref()) {
+                let mut out = Vec::new();
+                if let Some(found) = projection.read_diskann_embedding(ordinal, &mut out, task) {
+                    let found = found.map_err(|error| {
+                        HawDBError::or_stop(&error, || {
+                            HawDBError::Storage(format!(
+                                "search DiskANN external vector read failed: {error}"
+                            ))
+                        })
+                    })?;
+                    return Ok(found.then_some(out));
+                }
+            }
+        }
+        let _ = (external_projection, ordinal, task);
+        Ok(None)
+    }
+
+    /// Resolves raw `f32` embeddings for the requested `ids` (or all rows when
+    /// `ids` is `None`) in `segment` from the canonical vector store
+    /// (`HDANN002` mmap when `HDVSEG03` is ID-only, or `HDVSEG02` raw rows).
+    pub(super) fn read_external_embeddings_by_ids(
+        &self,
+        segment: &SearchSegmentDescriptorEntry,
+        dimension: Option<usize>,
+        ids: Option<&BTreeSet<&str>>,
+        task: Option<&crate::RuntimeTaskContext>,
+    ) -> Result<BTreeMap<String, Vec<f32>>> {
+        self.read_external_embeddings_by_ids_with(segment, dimension, ids, task, None)
+    }
+
+    pub(in crate::out_of_core) fn read_external_embeddings_by_ids_with(
+        &self,
+        segment: &SearchSegmentDescriptorEntry,
+        dimension: Option<usize>,
+        ids: Option<&BTreeSet<&str>>,
+        task: Option<&crate::RuntimeTaskContext>,
+        external_projection: Option<&SegmentVectorProjection>,
+    ) -> Result<BTreeMap<String, Vec<f32>>> {
+        let layout = self
+            .layout
+            .segments
+            .iter()
+            .find(|entry| entry.segment_id == segment.segment_id)
+            .ok_or_else(|| {
+                HawDBError::Storage(format!(
+                    "search segment {} layout entry is missing",
+                    segment.segment_id
+                ))
+            })?;
+        let range = layout.vectors;
+        let expected = vector_segment::Expected {
+            segment,
+            payload_len: range.length,
+            count: range.entry_count,
+            vector_ordinal_base: layout.vector_ordinal_base,
+            dimension: dimension.or(self.embedding_dimension),
+        };
+        let mut resolved = BTreeMap::new();
+        let mut source = PlainVectorSource {
+            file: &self.vector_payload,
+            offset: range.offset,
+        };
+        vector_segment::visit_selected_by_id_with_external(
+            &mut source,
+            expected,
+            |_, id| Ok(ids.is_none_or(|wanted| wanted.contains(id))),
+            |ordinal| {
+                self.read_external_embedding_by_ordinal_with(external_projection, ordinal, task)
+            },
+            |document| {
+                resolved.insert(document.id.clone(), document.embedding.clone());
+                Ok(())
+            },
+        )?;
+        Ok(resolved)
+    }
+
+    /// Opens the validated vector-segment ID index for `segment` under
+    /// `memory`, allowing one-vector-at-a-time streaming lookup without
+    /// buffering a segment-wide embedding map.
+    pub(in crate::out_of_core) fn open_external_vector_index(
+        &self,
+        segment: &SearchSegmentDescriptorEntry,
+        dimension: Option<usize>,
+        memory: &crate::build_memory::BuildMemory,
+        task: &crate::RuntimeTaskContext,
+    ) -> Result<(vector_segment::SegmentVectorIndex, u64)> {
+        let layout = self
+            .layout
+            .segments
+            .iter()
+            .find(|entry| entry.segment_id == segment.segment_id)
+            .ok_or_else(|| {
+                HawDBError::Storage(format!(
+                    "search segment {} layout entry is missing",
+                    segment.segment_id
+                ))
+            })?;
+        let range = layout.vectors;
+        let expected = vector_segment::Expected {
+            segment,
+            payload_len: range.length,
+            count: range.entry_count,
+            vector_ordinal_base: layout.vector_ordinal_base,
+            dimension: dimension.or(self.embedding_dimension),
+        };
+        let index = vector_segment::SegmentVectorIndex::open(
+            &self.vector_payload,
+            range.offset,
+            expected,
+            memory,
+            task,
+        )?;
+        Ok((index, range.offset))
+    }
+
+    pub(in crate::out_of_core) fn lookup_external_embedding(
+        &self,
+        index: &vector_segment::SegmentVectorIndex,
+        payload_offset: u64,
+        id: &str,
+        memory: &crate::build_memory::BuildMemory,
+        task: &crate::RuntimeTaskContext,
+    ) -> Result<Option<(Vec<f32>, hawdb_executor::QueryMemoryLease)>> {
+        index.lookup_embedding(
+            id,
+            &self.vector_payload,
+            payload_offset,
+            |ordinal| {
+                self.read_external_embedding_by_ordinal(ordinal, Some(task))?
+                    .ok_or_else(|| {
+                        HawDBError::Storage(format!(
+                            "missing external embedding at ordinal {ordinal}"
+                        ))
+                    })
+            },
+            memory,
+        )
+    }
 }
 
 impl SearchOutOfCoreReader {
+    /// Returns the root directory of this out-of-core search projection.
+    pub fn root(&self) -> &Path {
+        &self.root
+    }
+
     pub fn open(path: impl AsRef<Path>) -> Result<Self> {
         Self::open_with_config_and_analyzer(
             path,
@@ -2327,6 +3040,31 @@ impl SearchOutOfCoreReader {
             admission: None,
             project: None,
             max_artifact_read_bytes: u64::MAX,
+            allow_under_exclusive_migration: false,
+        })?
+        .into_ordinary()
+    }
+
+    pub(super) fn open_for_exclusive_migration(
+        path: impl AsRef<Path>,
+        config: SearchOutOfCoreConfig,
+        analyzer_lexicon: SearchAnalyzerLexicon,
+        lexical_term_policy: SearchLexicalTermPolicy,
+        lexical_source_policy: SearchLexicalSourcePolicy,
+    ) -> Result<Self> {
+        admitted_root::open(admitted_root::OpenContext {
+            root: path.as_ref(),
+            publication: None,
+            stationary: None,
+            expected_stationary_manifest: None,
+            config,
+            analyzer_lexicon,
+            lexical_term_policy,
+            lexical_source_policy,
+            admission: None,
+            project: None,
+            max_artifact_read_bytes: u64::MAX,
+            allow_under_exclusive_migration: true,
         })?
         .into_ordinary()
     }
@@ -2345,6 +3083,22 @@ impl SearchOutOfCoreReader {
 
     pub fn lexical_source_policy(&self) -> SearchLexicalSourcePolicy {
         self.lexical_source_policy
+    }
+
+    pub fn vector_quantization(&self) -> SearchVectorQuantizationMode {
+        self.manifest.vector_quantization
+    }
+
+    pub fn lexical_analyzer_mode(&self) -> crate::SearchLexicalAnalyzerMode {
+        self.manifest.lexical_analyzer_mode
+    }
+
+    pub fn analyzer_language(&self) -> Option<crate::SearchLanguage> {
+        self.manifest.analyzer_language
+    }
+
+    pub fn compound_splitting(&self) -> bool {
+        self.manifest.compound_splitting
     }
 
     /// Changes admission for subsequent queries and prepared updates.
@@ -2404,6 +3158,13 @@ impl SearchOutOfCoreReader {
         self.content_cache.snapshot()
     }
 
+    /// Number of open OS file descriptors currently cached in this reader's
+    /// bounded artifact descriptor pool.
+    #[doc(hidden)]
+    pub fn pooled_open_file_count(&self) -> usize {
+        self.fd_pool.open_handle_count()
+    }
+
     pub fn generation(&self) -> u64 {
         self.manifest.generation
     }
@@ -2456,6 +3217,19 @@ impl SearchOutOfCoreReader {
         task: &hawdb_core::RuntimeTaskContext,
         permit: &hawdb_qos::RuntimePermit,
     ) -> Result<SearchProjectionIdBatch> {
+        self.list_projection_ids_with_overlay(None, kinds, after, limit, task, permit)
+    }
+
+    #[doc(hidden)]
+    pub fn list_projection_ids_with_overlay(
+        &self,
+        overlay: Option<&SearchOutOfCoreDeltaOverlay>,
+        kinds: &BTreeSet<SearchProjectionKind>,
+        after: Option<&str>,
+        limit: usize,
+        task: &hawdb_core::RuntimeTaskContext,
+        permit: &hawdb_qos::RuntimePermit,
+    ) -> Result<SearchProjectionIdBatch> {
         task.checkpoint().map_err(HawDBError::RuntimeTaskStopped)?;
         let wanted = limit.saturating_add(1);
         let mut ids = BTreeMap::<String, hawdb_qos::RuntimeRetainedMemory>::new();
@@ -2473,7 +3247,8 @@ impl SearchOutOfCoreReader {
                     {
                         return Ok(false);
                     }
-                    if !self.visibility.is_visible(segment.content_segment_id, id)
+                    if overlay.is_some_and(|overlay| overlay.is_superseded(id))
+                        || !self.visibility.is_visible(segment.content_segment_id, id)
                         || !projection_id_page::requested_kind(id, kinds)
                     {
                         return Ok(true);
@@ -2493,6 +3268,25 @@ impl SearchOutOfCoreReader {
                     Ok(true)
                 },
             )?;
+        }
+        if let Some(overlay) = overlay {
+            for document in overlay.live_documents_after(kinds, after) {
+                task.checkpoint().map_err(HawDBError::RuntimeTaskStopped)?;
+                if ids.len() == wanted
+                    && ids
+                        .last_key_value()
+                        .is_some_and(|(largest, _)| document.id.as_str() > largest.as_str())
+                {
+                    break;
+                }
+                let memory = permit
+                    .reserve_retained_memory(u64::try_from(document.id.len()).unwrap_or(u64::MAX))
+                    .map_err(HawDBError::from)?;
+                ids.insert(document.id.clone(), memory);
+                if ids.len() > wanted {
+                    ids.pop_last();
+                }
+            }
         }
         task.checkpoint().map_err(HawDBError::RuntimeTaskStopped)?;
         Ok(projection_id_page::finish_ids(
@@ -2515,6 +3309,9 @@ impl SearchOutOfCoreReader {
             self.manifest = closure.manifest;
             self.segments = closure.segments;
             self.visibility = closure.visibility;
+            self.posting_cache = crate::lexical_projection::SharedPostingBlockCache::new(
+                posting_cache_bytes(&self.config),
+            );
         }
         Ok(report)
     }
@@ -2538,6 +3335,15 @@ impl SearchOutOfCoreReader {
                 lexical_term_policy: reader.lexical_term_policy,
                 runtime_capabilities: reader.runtime_capabilities,
                 content_cache: reader.content_cache.clone(),
+                metadata_decoder_pool: reader.metadata_decoder_pool.clone(),
+                #[cfg(feature = "vector-search")]
+                diskann_scratch_pool: reader.diskann_scratch_pool.clone(),
+                posting_cache: crate::lexical_projection::SharedPostingBlockCache::new(
+                    posting_cache_bytes(&reader.config),
+                ),
+                fd_pool: reader.fd_pool.clone(),
+                root_identity: reader.root_identity,
+                _serving_access: reader._serving_access.clone(),
             };
             *reader = Arc::new(next);
         }
@@ -2588,6 +3394,7 @@ impl SearchOutOfCoreReader {
             self.lexical_source_policy,
             manifest,
             Some(reuse::View::from_reader(self)),
+            Some((&self.fd_pool, self.root_identity)),
         )?;
         let report = closure.refresh;
         Ok((Some(closure), report))
@@ -2854,20 +3661,70 @@ impl SearchOutOfCoreReader {
         {
             let mut file = File::create(&temporary)?;
             std::io::Write::write_all(&mut file, content.as_bytes())?;
-            file.sync_all()?;
+            // Control markers (.reindex_needed / .metadata_repair_needed) must
+            // be durable immediately even under a DeferredSyncScope (#2720).
+            file.sync_all_forced()?;
         }
-        hawdb_storage::durability::durable_replace_file(&temporary, &path)?;
+        hawdb_storage::durability::durable_replace_file_now(&temporary, &path)?;
+        Ok(())
+    }
+
+    #[doc(hidden)]
+    pub fn effective_document_count(&self, overlay: Option<&SearchOutOfCoreDeltaOverlay>) -> usize {
+        let Some(overlay) = overlay else {
+            return self.manifest.document_count;
+        };
+        self.manifest
+            .document_count
+            .saturating_sub(overlay.superseded_disk_count())
+            .saturating_add(overlay.live_count())
+    }
+
+    #[doc(hidden)]
+    pub fn publish_delta_for_shutdown(
+        &self,
+        delta: crate::SearchProjectionDelta,
+        options: SearchOutOfCoreGenerationBuildOptions,
+    ) -> Result<()> {
+        generation_writer::delta::SearchOutOfCoreGenerationUpdate::prepare(
+            self,
+            delta,
+            options,
+            hawdb_core::RuntimeTaskContext::default(),
+        )?
+        .prepare_publication()?
+        .publish()?;
         Ok(())
     }
 
     pub fn projection_freshness(&self) -> SearchProjectionFreshness {
+        self.projection_freshness_with_overlay(None)
+    }
+
+    #[doc(hidden)]
+    pub fn projection_freshness_with_overlay(
+        &self,
+        overlay: Option<&SearchOutOfCoreDeltaOverlay>,
+    ) -> SearchProjectionFreshness {
         let read_marker = |name| {
             read_marker_lines_bounded(&self.root.join(name), MAX_MARKER_BYTES)
                 .unwrap_or_else(|error| vec![format!("failed to read marker {name}: {error}")])
         };
         let full_reindex_reasons = read_marker(FULL_REINDEX_MARKER);
         let metadata_repair_reasons = read_marker(METADATA_REPAIR_MARKER);
-        self.freshness_with_markers(full_reindex_reasons, metadata_repair_reasons)
+        let mut freshness =
+            self.freshness_with_markers(full_reindex_reasons, metadata_repair_reasons);
+        if let Some(overlay) = overlay.filter(|overlay| !overlay.is_empty()) {
+            freshness.document_count = self.effective_document_count(Some(overlay));
+            freshness.has_uncheckpointed_changes = true;
+            if let Some(epoch) = overlay.source_graph_commit_epoch() {
+                freshness.source_graph_commit_epoch = Some(epoch);
+            }
+            if freshness.embedding_dimension.is_none() {
+                freshness.embedding_dimension = overlay.embedding_dimension();
+            }
+        }
+        freshness
     }
 
     fn freshness_with_markers(
@@ -3028,6 +3885,29 @@ impl SearchOutOfCoreReader {
         execution: SearchOutOfCoreExecutionContext<'_>,
         permit: &hawdb_qos::RuntimePermit,
     ) -> Result<SearchOutOfCoreOutput> {
+        self.search_with_options_overlay_admitted(
+            None,
+            query_text,
+            query_embedding,
+            mode,
+            options,
+            execution,
+            permit,
+        )
+    }
+
+    #[doc(hidden)]
+    #[allow(clippy::too_many_arguments)]
+    pub fn search_with_options_overlay_admitted(
+        &self,
+        overlay: Option<&SearchOutOfCoreDeltaOverlay>,
+        query_text: &str,
+        query_embedding: Option<&[f32]>,
+        mode: SearchMode,
+        options: SearchQueryOptions,
+        execution: SearchOutOfCoreExecutionContext<'_>,
+        permit: &hawdb_qos::RuntimePermit,
+    ) -> Result<SearchOutOfCoreOutput> {
         let task = execution
             .vector_execution_options
             .task_context
@@ -3039,7 +3919,8 @@ impl SearchOutOfCoreReader {
         let working =
             query_memory::Working::new(execution.vector_execution_options.max_working_bytes, task)?;
         let io = crate::build_memory::read::QueryIoScope::acquire(task)?;
-        let mut output = self.search_hits(
+        let mut output = self.search_hits_with_overlay(
+            overlay,
             query_text,
             query_embedding,
             mode,
@@ -3050,11 +3931,238 @@ impl SearchOutOfCoreReader {
                 immutable_freshness: false,
                 scratch: None,
                 output: None,
+                typed_predicates: None,
+                shared_eligibility: None,
             },
             SearchHitHydration::Documents,
         )?;
         output.metrics.query_memory_peak_bytes = working.peak_bytes();
         Ok(output)
+    }
+
+    /// Searches out-of-core segments with additive typed predicates.
+    pub fn search_with_typed_options(
+        &self,
+        query_text: &str,
+        query_embedding: Option<&[f32]>,
+        mode: SearchMode,
+        options: crate::TypedSearchQueryOptions,
+    ) -> Result<SearchOutOfCoreOutput> {
+        Ok(self
+            .search_with_typed_options_detailed(query_text, query_embedding, mode, options)?
+            .into_output())
+    }
+
+    /// Searches out-of-core segments with additive typed predicates and returns diagnostics.
+    pub fn search_with_typed_options_detailed(
+        &self,
+        query_text: &str,
+        query_embedding: Option<&[f32]>,
+        mode: SearchMode,
+        options: crate::TypedSearchQueryOptions,
+    ) -> Result<crate::TypedSearchOutOfCoreOutput> {
+        let compressed = self.default_compressed_vector_search_mode();
+        self.search_with_typed_options_execution_options(
+            None,
+            query_text,
+            query_embedding,
+            mode,
+            options,
+            compressed,
+            VectorSearchExecutionOptions::default(),
+        )
+    }
+
+    /// Searches out-of-core segments with typed predicates under caller execution options.
+    #[allow(clippy::too_many_arguments)]
+    pub fn search_with_typed_options_execution_options(
+        &self,
+        overlay: Option<&SearchOutOfCoreDeltaOverlay>,
+        query_text: &str,
+        query_embedding: Option<&[f32]>,
+        mode: SearchMode,
+        options: crate::TypedSearchQueryOptions,
+        compressed_vector_search_mode: CompressedVectorSearchMode,
+        vector_execution_options: VectorSearchExecutionOptions<'_>,
+    ) -> Result<crate::TypedSearchOutOfCoreOutput> {
+        let (options, typed_predicates) = options.into_parts();
+        self.search_with_materializer_typed(
+            overlay,
+            query_text,
+            query_embedding,
+            mode,
+            options,
+            query_memory::Execution {
+                base: SearchOutOfCoreExecutionContext {
+                    access_control: None,
+                    compressed_vector_search_mode,
+                    vector_execution_options,
+                },
+                query: None,
+                immutable_freshness: false,
+                scratch: None,
+                output: None,
+                typed_predicates: Some(&typed_predicates),
+                shared_eligibility: None,
+            },
+            |candidates, context, metrics| {
+                self.hydrate_hits(candidates, context, SearchHitHydration::Documents, metrics)
+            },
+        )
+    }
+
+    /// Searches out-of-core segments reusing a pinned [`crate::candidate_evidence::SharedSearchEligibility`]
+    /// set under caller execution options (#2964).
+    pub fn search_with_shared_eligibility_execution_options(
+        &self,
+        overlay: Option<&SearchOutOfCoreDeltaOverlay>,
+        request: &crate::candidate_evidence::SearchCandidateRequest,
+        options: SearchQueryOptions,
+        shared: &crate::candidate_evidence::SharedSearchEligibility,
+        execution: SearchOutOfCoreExecutionContext<'_>,
+    ) -> Result<crate::TypedSearchOutOfCoreOutput> {
+        self.search_with_materializer_typed(
+            overlay,
+            &request.query_text,
+            request.query_embedding.as_deref(),
+            request.mode,
+            options,
+            query_memory::Execution {
+                base: execution,
+                query: None,
+                immutable_freshness: false,
+                scratch: None,
+                output: None,
+                typed_predicates: Some(&shared.fence.typed_predicates),
+                shared_eligibility: Some(shared),
+            },
+            |candidates, context, metrics| {
+                self.hydrate_hits(candidates, context, SearchHitHydration::Documents, metrics)
+            },
+        )
+    }
+
+    /// Searches out-of-core segments reusing a pinned [`crate::candidate_evidence::SharedSearchEligibility`]
+    /// set under caller runtime admission (#2964).
+    pub fn search_with_shared_eligibility_admitted(
+        &self,
+        overlay: Option<&SearchOutOfCoreDeltaOverlay>,
+        request: &crate::candidate_evidence::SearchCandidateRequest,
+        options: SearchQueryOptions,
+        shared: &crate::candidate_evidence::SharedSearchEligibility,
+        execution: SearchOutOfCoreExecutionContext<'_>,
+        permit: &hawdb_qos::RuntimePermit,
+    ) -> Result<crate::TypedSearchOutOfCoreOutput> {
+        let task = execution
+            .vector_execution_options
+            .task_context
+            .ok_or_else(|| {
+                HawDBError::Execution(
+                    "admitted out-of-core search requires the permit's task context".into(),
+                )
+            })?;
+        let working =
+            query_memory::Working::new(execution.vector_execution_options.max_working_bytes, task)?;
+        let io = crate::build_memory::read::QueryIoScope::acquire(task)?;
+        let (mut output, typed_report, hybrid_plan_decision) = self
+            .search_with_materializer_and_typed_report(
+                overlay,
+                &request.query_text,
+                request.query_embedding.as_deref(),
+                request.mode,
+                options,
+                query_memory::Execution {
+                    base: execution,
+                    query: Some(working.context(task, permit, &io)),
+                    immutable_freshness: false,
+                    scratch: None,
+                    output: None,
+                    typed_predicates: Some(&shared.fence.typed_predicates),
+                    shared_eligibility: Some(shared),
+                },
+                |candidates, context, metrics| {
+                    self.hydrate_hits(candidates, context, SearchHitHydration::Documents, metrics)
+                },
+            )?;
+        output.metrics.query_memory_peak_bytes = working.peak_bytes();
+        Ok(crate::TypedSearchOutOfCoreOutput::new(output, typed_report)
+            .with_hybrid_vector_plan_decision(hybrid_plan_decision))
+    }
+
+    /// Searches out-of-core segments with typed predicates under caller runtime admission.
+    #[allow(clippy::too_many_arguments)]
+    pub fn search_with_typed_options_admitted(
+        &self,
+        overlay: Option<&SearchOutOfCoreDeltaOverlay>,
+        query_text: &str,
+        query_embedding: Option<&[f32]>,
+        mode: SearchMode,
+        options: crate::TypedSearchQueryOptions,
+        execution: SearchOutOfCoreExecutionContext<'_>,
+        permit: &hawdb_qos::RuntimePermit,
+    ) -> Result<crate::TypedSearchOutOfCoreOutput> {
+        let task = execution
+            .vector_execution_options
+            .task_context
+            .ok_or_else(|| {
+                HawDBError::Execution(
+                    "admitted out-of-core search requires the permit's task context".into(),
+                )
+            })?;
+        let working =
+            query_memory::Working::new(execution.vector_execution_options.max_working_bytes, task)?;
+        let io = crate::build_memory::read::QueryIoScope::acquire(task)?;
+        let (options, typed_predicates) = options.into_parts();
+        let (mut output, typed_report, hybrid_plan_decision) = self
+            .search_with_materializer_and_typed_report(
+                overlay,
+                query_text,
+                query_embedding,
+                mode,
+                options,
+                query_memory::Execution {
+                    base: execution,
+                    query: Some(working.context(task, permit, &io)),
+                    immutable_freshness: false,
+                    scratch: None,
+                    output: None,
+                    typed_predicates: Some(&typed_predicates),
+                    shared_eligibility: None,
+                },
+                |candidates, context, metrics| {
+                    self.hydrate_hits(candidates, context, SearchHitHydration::Documents, metrics)
+                },
+            )?;
+        output.metrics.query_memory_peak_bytes = working.peak_bytes();
+        Ok(crate::TypedSearchOutOfCoreOutput::new(output, typed_report)
+            .with_hybrid_vector_plan_decision(hybrid_plan_decision))
+    }
+
+    #[doc(hidden)]
+    #[allow(clippy::too_many_arguments)]
+    pub fn search_with_options_compressed_overlay_execution_options(
+        &self,
+        overlay: Option<&SearchOutOfCoreDeltaOverlay>,
+        query_text: &str,
+        query_embedding: Option<&[f32]>,
+        mode: SearchMode,
+        options: SearchQueryOptions,
+        compressed_vector_search_mode: CompressedVectorSearchMode,
+        vector_execution_options: VectorSearchExecutionOptions<'_>,
+    ) -> Result<SearchOutOfCoreOutput> {
+        self.search_hits_with_overlay(
+            overlay,
+            query_text,
+            query_embedding,
+            mode,
+            options,
+            SearchOutOfCoreExecutionContext {
+                access_control: None,
+                compressed_vector_search_mode,
+                vector_execution_options,
+            },
+            SearchHitHydration::Documents,
+        )
     }
 
     /// The largest eligible-set size an exact vector-only read under
@@ -3151,6 +4259,15 @@ impl SearchOutOfCoreReader {
         &self,
         document_ids: &[String],
     ) -> Result<SearchOutOfCoreHydrationOutput> {
+        self.hydrate_documents_with_overlay(None, document_ids)
+    }
+
+    #[doc(hidden)]
+    pub fn hydrate_documents_with_overlay(
+        &self,
+        overlay: Option<&SearchOutOfCoreDeltaOverlay>,
+        document_ids: &[String],
+    ) -> Result<SearchOutOfCoreHydrationOutput> {
         let requested = document_ids.iter().cloned().collect::<BTreeSet<_>>();
         // A repeated id is a malformed request, not storage damage.
         if requested.len() != document_ids.len() {
@@ -3158,12 +4275,42 @@ impl SearchOutOfCoreReader {
                 "search hydration document ids must be unique".to_string(),
             ));
         }
+        if document_ids.len() > self.config.max_hydrated_documents.get() {
+            return Err(hydrated_documents_refusal(
+                "search hydration by id",
+                document_ids.len(),
+                self.config.max_hydrated_documents.get(),
+                format!(
+                    "search hydration by id requires {} documents, exceeding {}",
+                    document_ids.len(),
+                    self.config.max_hydrated_documents
+                ),
+            ));
+        }
+        let mut disk_requested = BTreeSet::new();
+        for id in &requested {
+            if let Some(entry) = overlay.and_then(|overlay| overlay.document(id)) {
+                if entry.is_none() {
+                    return Err(DocumentTargetRequest::ById
+                        .unknown_document(id)
+                        .expect("ById always produces an error"));
+                }
+            } else {
+                disk_requested.insert(id.clone());
+            }
+        }
         let mut metrics = SearchOutOfCoreMetrics::default();
-        let mut hydrated =
-            self.load_document_targets(&requested, &mut metrics, DocumentTargetRequest::ById)?;
+        let mut hydrated = if disk_requested.is_empty() {
+            BTreeMap::new()
+        } else {
+            self.load_document_targets(&disk_requested, &mut metrics, DocumentTargetRequest::ById)?
+        };
         let documents = document_ids
             .iter()
             .map(|id| {
+                if let Some(doc) = overlay.and_then(|overlay| overlay.live_document(id)) {
+                    return Ok(doc.clone());
+                }
                 hydrated
                     .remove(id)
                     .map(|target| target.document)
@@ -3193,6 +4340,15 @@ impl SearchOutOfCoreReader {
         &self,
         document_ids: &[String],
     ) -> Result<SearchOutOfCoreDocumentLookup> {
+        self.lookup_documents_with_overlay(None, document_ids)
+    }
+
+    #[doc(hidden)]
+    pub fn lookup_documents_with_overlay(
+        &self,
+        overlay: Option<&SearchOutOfCoreDeltaOverlay>,
+        document_ids: &[String],
+    ) -> Result<SearchOutOfCoreDocumentLookup> {
         let requested = document_ids.iter().cloned().collect::<BTreeSet<_>>();
         // A repeated id is a malformed request, as in hydration by id.
         if requested.len() != document_ids.len() {
@@ -3200,15 +4356,44 @@ impl SearchOutOfCoreReader {
                 "search lookup document ids must be unique".to_string(),
             ));
         }
+        if document_ids.len() > self.config.max_hydrated_documents.get() {
+            return Err(hydrated_documents_refusal(
+                "search lookup by id",
+                document_ids.len(),
+                self.config.max_hydrated_documents.get(),
+                format!(
+                    "search lookup by id requires {} documents, exceeding {}",
+                    document_ids.len(),
+                    self.config.max_hydrated_documents
+                ),
+            ));
+        }
+        let mut disk_requested = BTreeSet::new();
+        for id in &requested {
+            if overlay.and_then(|overlay| overlay.document(id)).is_none() {
+                disk_requested.insert(id.clone());
+            }
+        }
         let mut metrics = SearchOutOfCoreMetrics::default();
-        let mut found = self.load_document_targets(
-            &requested,
-            &mut metrics,
-            DocumentTargetRequest::LookupById,
-        )?;
+        let mut found = if disk_requested.is_empty() {
+            BTreeMap::new()
+        } else {
+            self.load_document_targets(
+                &disk_requested,
+                &mut metrics,
+                DocumentTargetRequest::LookupById,
+            )?
+        };
         let mut documents = Vec::with_capacity(found.len());
         let mut missing_document_ids = Vec::new();
         for id in document_ids {
+            if let Some(entry) = overlay.and_then(|overlay| overlay.document(id)) {
+                match entry {
+                    Some(doc) => documents.push(doc.clone()),
+                    None => missing_document_ids.push(id.clone()),
+                }
+                continue;
+            }
             match found.remove(id) {
                 Some(target) => documents.push(target.document),
                 None => missing_document_ids.push(id.clone()),
@@ -3308,6 +4493,7 @@ impl SearchOutOfCoreReader {
         execution: SearchOutOfCoreExecutionContext<'_>,
     ) -> Result<SearchOutOfCoreOutput<SearchOutOfCoreCandidate>> {
         self.search_with_materializer(
+            None,
             query_text,
             query_embedding,
             mode,
@@ -3351,7 +4537,8 @@ impl SearchOutOfCoreReader {
         execution: SearchOutOfCoreExecutionContext<'_>,
         hydration: SearchHitHydration,
     ) -> Result<SearchOutOfCoreOutput> {
-        self.search_hits(
+        self.search_hits_with_overlay(
+            None,
             query_text,
             query_embedding,
             mode,
@@ -3369,7 +4556,8 @@ impl SearchOutOfCoreReader {
         options: SearchQueryOptions,
         execution: impl Into<query_memory::Execution<'execution>>,
     ) -> Result<SearchOutOfCoreOutput> {
-        self.search_hits(
+        self.search_hits_with_overlay(
+            None,
             query_text,
             query_embedding,
             mode,
@@ -3379,8 +4567,31 @@ impl SearchOutOfCoreReader {
         )
     }
 
+    #[cfg(test)]
     fn search_hits<'execution>(
         &self,
+        query_text: &str,
+        query_embedding: Option<&[f32]>,
+        mode: SearchMode,
+        options: SearchQueryOptions,
+        execution: impl Into<query_memory::Execution<'execution>>,
+        hydration: SearchHitHydration,
+    ) -> Result<SearchOutOfCoreOutput> {
+        self.search_hits_with_overlay(
+            None,
+            query_text,
+            query_embedding,
+            mode,
+            options,
+            execution,
+            hydration,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn search_hits_with_overlay<'execution>(
+        &self,
+        overlay: Option<&SearchOutOfCoreDeltaOverlay>,
         query_text: &str,
         query_embedding: Option<&[f32]>,
         mode: SearchMode,
@@ -3400,6 +4611,7 @@ impl SearchOutOfCoreReader {
             ));
         }
         self.search_with_materializer(
+            overlay,
             query_text,
             query_embedding,
             mode,
@@ -3411,8 +4623,10 @@ impl SearchOutOfCoreReader {
         )
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn search_with_materializer<'execution, H>(
         &self,
+        overlay: Option<&SearchOutOfCoreDeltaOverlay>,
         query_text: &str,
         query_embedding: Option<&[f32]>,
         mode: SearchMode,
@@ -3424,13 +4638,77 @@ impl SearchOutOfCoreReader {
             &mut SearchOutOfCoreMetrics,
         ) -> Result<Vec<H>>,
     ) -> Result<SearchOutOfCoreOutput<H>> {
+        let (output, _, _) = self.search_with_materializer_and_typed_report(
+            overlay,
+            query_text,
+            query_embedding,
+            mode,
+            options,
+            execution,
+            materialize,
+        )?;
+        Ok(output)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn search_with_materializer_typed<'execution>(
+        &self,
+        overlay: Option<&SearchOutOfCoreDeltaOverlay>,
+        query_text: &str,
+        query_embedding: Option<&[f32]>,
+        mode: SearchMode,
+        options: SearchQueryOptions,
+        execution: impl Into<query_memory::Execution<'execution>>,
+        materialize: impl FnOnce(
+            &[SearchScoredCandidate],
+            HitHydrationContext<'_>,
+            &mut SearchOutOfCoreMetrics,
+        ) -> Result<Vec<SearchHit>>,
+    ) -> Result<crate::TypedSearchOutOfCoreOutput> {
+        let (output, typed_report, hybrid_plan_decision) = self
+            .search_with_materializer_and_typed_report(
+                overlay,
+                query_text,
+                query_embedding,
+                mode,
+                options,
+                execution,
+                materialize,
+            )?;
+        Ok(crate::TypedSearchOutOfCoreOutput::new(output, typed_report)
+            .with_hybrid_vector_plan_decision(hybrid_plan_decision))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn search_with_materializer_and_typed_report<'execution, H>(
+        &self,
+        overlay: Option<&SearchOutOfCoreDeltaOverlay>,
+        query_text: &str,
+        query_embedding: Option<&[f32]>,
+        mode: SearchMode,
+        options: SearchQueryOptions,
+        execution: impl Into<query_memory::Execution<'execution>>,
+        materialize: impl FnOnce(
+            &[SearchScoredCandidate],
+            HitHydrationContext<'_>,
+            &mut SearchOutOfCoreMetrics,
+        ) -> Result<Vec<H>>,
+    ) -> Result<(
+        SearchOutOfCoreOutput<H>,
+        crate::TypedSearchPredicateReport,
+        Option<crate::HybridVectorPlanDecision>,
+    )> {
         let query_memory::Execution {
             base: execution,
             query,
             immutable_freshness,
             scratch,
             output,
+            typed_predicates,
+            shared_eligibility,
         } = execution.into();
+        let empty_typed = hawdb_optimizer_predicate::TypedSearchPredicateSet::empty();
+        let typed_predicates = typed_predicates.unwrap_or(&empty_typed);
         let output_memory = query_output::Memory(output);
         // Native results require working admission. An ordinary admitted read
         // charges working memory while its caller owns the result budget.
@@ -3470,7 +4748,7 @@ impl SearchOutOfCoreReader {
                 page_score_limit,
                 0,
                 max_score_entries,
-                MAX_SCORE_ENTRIES_OPTION,
+                hawdb_core::ResourceBudgetOption::SearchOutOfCoreConfigMaxScoreEntries,
                 format!(
                     "search page window requires {page_score_limit} score entries, exceeding {max_score_entries}"
                 ),
@@ -3485,7 +4763,7 @@ impl SearchOutOfCoreReader {
                 window,
                 0,
                 max_score_entries,
-                MAX_SCORE_ENTRIES_OPTION,
+                hawdb_core::ResourceBudgetOption::SearchOutOfCoreConfigMaxScoreEntries,
                 format!(
                     "search rank window exceeds the admitted {max_score_entries} score entries"
                 ),
@@ -3499,39 +4777,120 @@ impl SearchOutOfCoreReader {
         let policy_epoch = access_control
             .map(|access_control| access_control.policy_epoch)
             .or(options.policy_epoch);
+        let overlay = overlay.filter(|overlay| !overlay.is_empty());
+        let total_document_count = self.effective_document_count(overlay);
+        let effective_embedding_dimension = self
+            .manifest
+            .embedding_dimension
+            .or_else(|| overlay.and_then(SearchOutOfCoreDeltaOverlay::embedding_dimension));
+        let effective_source_epoch = overlay
+            .and_then(SearchOutOfCoreDeltaOverlay::source_graph_commit_epoch)
+            .or(self.manifest.source_graph_commit_epoch);
         let mut normalized_terms = self.query_terms(query_text, query)?;
         let term_selection = (mode != SearchMode::Vector)
-            .then(|| self.select_query_terms(&mut normalized_terms.values, query))
+            .then(|| {
+                self.select_query_terms_with_overlay(&mut normalized_terms.values, query, overlay)
+            })
             .transpose()?
             .filter(|selection| selection.reduced());
         let query_terms = &normalized_terms.values;
         let mut predicate_pushdown = query_memory::Predicates::new(&metadata_filters, query)?;
+        let mut typed_report = crate::TypedSearchPredicateReport::for_predicates(typed_predicates);
         predicate_pushdown.report.parse_error =
             output_memory.optional(predicate_pushdown.report.parse_error.as_deref())?;
         let mut metrics = SearchOutOfCoreMetrics::default();
-        let candidate_set = self.build_candidate_set(
-            candidate_set::CandidateFilter {
-                predicates: &predicate_pushdown.predicates,
-                eligible: None,
-            },
-            &mut predicate_pushdown.report,
-            &mut metrics,
-            query,
-            scratch,
-            output_memory,
-        )?;
-        let filtered_document_count = candidate_set.cardinality();
+        let (candidate_set, allowed_overlay_ids, filtered_document_count) = if let Some(shared) =
+            shared_eligibility
+        {
+            self.validate_shared_eligibility_fence(
+                shared,
+                overlay,
+                policy_epoch,
+                &metadata_filters,
+                typed_predicates,
+            )?;
+            shared.record_reuse();
+            predicate_pushdown.report.segment_count = self
+                .segments
+                .iter()
+                .map(|segment| segment.descriptor.segments.len())
+                .sum();
+            predicate_pushdown
+                .report
+                .segment_pruning_candidate_document_count = self.manifest.document_count;
+            predicate_pushdown.report.persisted_segment_descriptor_used = true;
+            match &shared.backing {
+                crate::candidate_evidence::SharedEligibilityBacking::All(count) => {
+                    (CandidateSet::All(*count), None, *count)
+                }
+                crate::candidate_evidence::SharedEligibilityBacking::OutOfCore {
+                    blocks,
+                    overlay_ids,
+                    base_cardinality,
+                    total_cardinality,
+                } => (
+                    CandidateSet::Shared {
+                        blocks: blocks.as_slice(),
+                        cardinality: *base_cardinality,
+                    },
+                    Some(overlay_ids.as_slice()),
+                    *total_cardinality,
+                ),
+                crate::candidate_evidence::SharedEligibilityBacking::Resident { .. } => {
+                    return Err(HawDBError::Execution(
+                            "shared search eligibility was prepared on a resident projection and cannot be used on an out-of-core projection".into(),
+                        ));
+                }
+            }
+        } else {
+            let candidate_set = self.build_candidate_set_typed(
+                candidate_set::CandidateFilter {
+                    predicates: &predicate_pushdown.predicates,
+                    typed_predicates: Some(typed_predicates),
+                    eligible: None,
+                    overlay,
+                },
+                &mut predicate_pushdown.report,
+                &mut typed_report,
+                &mut metrics,
+                query,
+                scratch,
+                output_memory,
+            )?;
+            let filtered = match &candidate_set {
+                CandidateSet::All(count) => *count,
+                CandidateSet::Spilled(_) | CandidateSet::Shared { .. } => candidate_set
+                    .cardinality()
+                    .saturating_add(overlay.map_or(0, |overlay| {
+                        overlay.matching_predicates_count(
+                            &predicate_pushdown.predicates,
+                            typed_predicates,
+                            &mut typed_report.malformed_typed_metadata_count,
+                        )
+                    })),
+            };
+            (candidate_set, None, filtered)
+        };
+        if !typed_predicates.is_empty() || typed_predicates.is_unsatisfiable() {
+            let typed_count = typed_predicates.predicates().len();
+            predicate_pushdown.report.input_predicate_count = predicate_pushdown
+                .report
+                .input_predicate_count
+                .saturating_add(typed_count);
+            predicate_pushdown.report.pushed_predicate_count = predicate_pushdown
+                .report
+                .pushed_predicate_count
+                .saturating_add(typed_count);
+            predicate_pushdown.report.unsatisfiable |= typed_predicates.is_unsatisfiable();
+        }
         let candidate_report = SearchCandidateSetReport {
             id_space: output_memory.text("search_projection_document_id")?,
             representation: output_memory.text(candidate_set.representation())?,
             cardinality: filtered_document_count,
             exact: true,
-            snapshot_source_graph_commit_epoch: self.manifest.source_graph_commit_epoch,
+            snapshot_source_graph_commit_epoch: effective_source_epoch,
             policy_epoch,
-            filtered_out_count: self
-                .manifest
-                .document_count
-                .saturating_sub(filtered_document_count),
+            filtered_out_count: total_document_count.saturating_sub(filtered_document_count),
             metadata_filters: output_memory.map(&options.metadata_filters)?,
             metadata_predicate_pushdown: predicate_pushdown.report,
         };
@@ -3557,7 +4916,7 @@ impl SearchOutOfCoreReader {
 
         let mut vector_fallback_reason_codes = Vec::new();
         let mut vector_fallback_reasons = Vec::new();
-        let vector_available = match (query_embedding, self.manifest.embedding_dimension) {
+        let vector_available = match (query_embedding, effective_embedding_dimension) {
             (Some(vector), Some(dimension)) if vector.len() == dimension => true,
             (Some(vector), Some(dimension)) => {
                 output_memory.push(
@@ -3599,11 +4958,15 @@ impl SearchOutOfCoreReader {
             SearchMode::Vector => Some(0),
         };
         let text = if text_available && mode != SearchMode::Vector {
-            Some(self.query_text_scores(
+            Some(self.query_text_scores_with_overlay(
                 query_terms,
                 retained_text_limit,
                 mode == SearchMode::Hybrid,
                 &candidate_set,
+                &predicate_pushdown.predicates,
+                typed_predicates,
+                overlay,
+                allowed_overlay_ids,
                 &mut metrics,
                 query,
             )?)
@@ -3644,6 +5007,10 @@ impl SearchOutOfCoreReader {
                     #[cfg(feature = "vector-search")]
                     candidate_window: options.rank_window,
                     query,
+                    overlay,
+                    allowed_overlay_ids,
+                    predicates: &predicate_pushdown.predicates,
+                    typed_predicates,
                 },
                 &mut metrics,
             )?
@@ -3672,7 +5039,7 @@ impl SearchOutOfCoreReader {
             name: output_memory.text("vector")?,
             backend: output_memory.text(&vector_scan.backend)?,
             backend_selection_reason: None,
-            estimated_raw_vector_bytes: self.manifest.embedding_dimension.map(|dimension| {
+            estimated_raw_vector_bytes: effective_embedding_dimension.map(|dimension| {
                 (dimension as u64)
                     .saturating_mul(std::mem::size_of::<f32>() as u64)
                     .saturating_mul(filtered_document_count as u64)
@@ -3695,7 +5062,9 @@ impl SearchOutOfCoreReader {
                 },
             )?,
             generated_candidate_count: vector_scan.generated_candidate_count,
-            candidate_scan_rounds: vector_scan.segment_scan_count,
+            candidate_scan_rounds: vector_scan
+                .candidate_scan_rounds
+                .max(vector_scan.segment_scan_count),
             descriptor_pruned_count: candidate_report
                 .metadata_predicate_pushdown
                 .segment_pruned_document_count,
@@ -3850,16 +5219,27 @@ impl SearchOutOfCoreReader {
             }
         }
         let page_candidates = &scored_candidates.values;
-        let projection_freshness = if immutable_freshness {
+        let mut projection_freshness = if immutable_freshness {
             // Born construction checked the actual native directory. Saved
             // paths and later unrelated marker files cannot redirect this view.
             output_memory.immutable_freshness(self)?
         } else if output.is_some() {
-            output_memory.freshness(&self.projection_freshness())?
+            output_memory.freshness(&self.projection_freshness_with_overlay(overlay))?
         } else {
-            self.projection_freshness()
+            self.projection_freshness_with_overlay(overlay)
         };
+        if immutable_freshness && let Some(overlay) = overlay {
+            projection_freshness.document_count = total_document_count;
+            projection_freshness.has_uncheckpointed_changes = true;
+            if let Some(epoch) = overlay.source_graph_commit_epoch() {
+                projection_freshness.source_graph_commit_epoch = Some(epoch);
+            }
+            if projection_freshness.embedding_dimension.is_none() {
+                projection_freshness.embedding_dimension = overlay.embedding_dimension();
+            }
+        }
         let hydration = HitHydrationContext {
+            overlay,
             query_terms,
             query_embedding,
             mode,
@@ -3893,7 +5273,7 @@ impl SearchOutOfCoreReader {
         };
         let empty_state = query_output::report::Empty {
             empty: hits.is_empty(),
-            documents: self.manifest.document_count,
+            documents: total_document_count,
             filtered: filtered_document_count,
             total: total_hits,
             page: SearchPageWindow {
@@ -3907,29 +5287,34 @@ impl SearchOutOfCoreReader {
         if let Some(query) = query {
             query.checkpoint()?;
         }
-        Ok(SearchOutOfCoreOutput {
-            result: SearchResultSet {
-                hits,
-                total_hits,
-                limit: options.limit,
-                offset: options.offset,
-                truncated,
-                truncation_reason_codes,
-                truncation_reasons,
-                empty_reason_codes,
-                empty_reasons,
-                fallback_reason_codes,
-                fallback_reasons,
-                retrievers,
-                candidate_set: candidate_report,
-                rank_window: options.rank_window,
-                fusion_weights: options.fusion_weights,
-                document_count: self.manifest.document_count,
-                filtered_document_count,
-                projection_freshness,
+        let hybrid_plan_decision = vector_scan.hybrid_plan_decision;
+        Ok((
+            SearchOutOfCoreOutput {
+                result: SearchResultSet {
+                    hits,
+                    total_hits,
+                    limit: options.limit,
+                    offset: options.offset,
+                    truncated,
+                    truncation_reason_codes,
+                    truncation_reasons,
+                    empty_reason_codes,
+                    empty_reasons,
+                    fallback_reason_codes,
+                    fallback_reasons,
+                    retrievers,
+                    candidate_set: candidate_report,
+                    rank_window: options.rank_window,
+                    fusion_weights: options.fusion_weights,
+                    document_count: total_document_count,
+                    filtered_document_count,
+                    projection_freshness,
+                },
+                metrics,
             },
-            metrics,
-        })
+            typed_report,
+            hybrid_plan_decision,
+        ))
     }
 
     fn hydrate_hits(
@@ -3958,24 +5343,41 @@ impl SearchOutOfCoreReader {
         let metric = self.vector_metric()?;
         // Matched spans are the only hit fields that need the stored body.
         let matches = level == SearchHitHydration::Documents && !context.query_terms.is_empty();
-        let mut hydrated = if !matches {
+        // Vector-only candidates and hybrid candidates already ranked/scored by
+        // the vector retriever already hold their exact exposed `vector_score`.
+        // Only hybrid hits with no vector score yet need stored embeddings to
+        // fill in their reported vector score.
+        let candidate_needs_embedding = |candidate: &SearchScoredCandidate| {
+            context.mode != SearchMode::Text
+                && candidate.vector_rank.is_none()
+                && candidate.vector_score == 0.0
+        };
+        let needs_any_embedding = candidates.iter().any(candidate_needs_embedding);
+        let disk_candidates = match context.overlay {
+            Some(overlay) => select_disk_candidates(candidates, |id| overlay.is_superseded(id)),
+            None => std::borrow::Cow::Borrowed(candidates),
+        };
+        let mut hydrated = if disk_candidates.is_empty() {
+            HydratedHits::Empty
+        } else if !matches {
             HydratedHits::Sidecars(hydration::sidecar::load(
                 self,
-                candidates,
+                &disk_candidates,
                 metrics,
                 context.query,
+                context.mode,
             )?)
         } else {
             HydratedHits::Documents(hydration::query::Loaded::new(
                 self,
-                candidates,
+                &disk_candidates,
                 metrics,
                 context.query,
-                // Only vector and hybrid hits rescore the stored embedding.
-                context.mode != SearchMode::Text,
+                needs_any_embedding,
             )?)
         };
-        let query_scorer = if context.mode != SearchMode::Text && !candidates.is_empty() {
+        let raw_vector_dropped = self.manifest.vector_quantization.drops_raw_vectors();
+        let query_scorer = if needs_any_embedding {
             context
                 .query_embedding
                 .map(|query| {
@@ -3992,45 +5394,130 @@ impl SearchOutOfCoreReader {
         let mut matched_span_count = 0usize;
         let mut matched_span_bytes = 0u64;
         for candidate in candidates {
-            let document = hydrated.remove(&candidate.id).ok_or_else(|| {
-                HawDBError::Storage(format!(
-                    "search candidate {} was not found during late hydration",
-                    candidate.id
-                ))
-            })?;
-            let document: &SearchDocument = &document;
-            let vector_score = if context.mode != SearchMode::Text {
-                context
+            let owned_doc;
+            let owned_embedding;
+            let (
+                embedding,
+                doc_for_matches,
+                owned_id,
+                owned_kind,
+                owned_external_id,
+                owned_source_id,
+                kind_opt,
+                external_id_opt,
+                source_id_opt,
+            ) = if let Some(doc) = context
+                .overlay
+                .and_then(|overlay| overlay.live_document(&candidate.id))
+            {
+                (
+                    doc.embedding.as_deref(),
+                    Some(doc),
+                    None,
+                    None,
+                    None,
+                    None,
+                    doc.metadata.get("kind").map(String::as_str),
+                    doc.metadata.get("external_id").map(String::as_str),
+                    doc.metadata.get("source_id").map(String::as_str),
+                )
+            } else {
+                let disk_hit = hydrated.remove(&candidate.id).ok_or_else(|| {
+                    HawDBError::Storage(format!(
+                        "search candidate {} was not found during late hydration",
+                        candidate.id
+                    ))
+                })?;
+                match disk_hit {
+                    HydratedHit::Document(doc) => {
+                        owned_doc = doc;
+                        (
+                            owned_doc.embedding.as_deref(),
+                            Some(&*owned_doc),
+                            None,
+                            None,
+                            None,
+                            None,
+                            owned_doc.metadata.get("kind").map(String::as_str),
+                            owned_doc.metadata.get("external_id").map(String::as_str),
+                            owned_doc.metadata.get("source_id").map(String::as_str),
+                        )
+                    }
+                    HydratedHit::Sidecar(hit) => {
+                        debug_assert_eq!(hit.id, candidate.id);
+                        owned_embedding = hit.embedding;
+                        (
+                            owned_embedding.as_deref(),
+                            None,
+                            Some(hit.id),
+                            hit.kind,
+                            hit.external_id,
+                            hit.source_id,
+                            None,
+                            None,
+                            None,
+                        )
+                    }
+                }
+            };
+            let vector_score = if context.mode == SearchMode::Text {
+                0.0
+            } else if !candidate_needs_embedding(candidate) {
+                candidate.vector_score
+            } else if let Some(embedding) = embedding {
+                let raw_score = context
                     .query_embedding
-                    .zip(document.embedding.as_deref())
-                    .filter(|(query, embedding)| {
-                        !embedding.is_empty() && query.len() == embedding.len()
-                    })
-                    .and_then(|(_, embedding)| query_scorer.as_ref()?.score(embedding))
+                    .filter(|query| !embedding.is_empty() && query.len() == embedding.len())
+                    .and_then(|_| query_scorer.as_ref()?.score(embedding))
                     .filter(|score| *score > 0.0)
-                    .unwrap_or(0.0)
+                    .unwrap_or(0.0);
+                self.vector_scoring().exposed(raw_score)
+            } else if raw_vector_dropped {
+                #[cfg(feature = "vector-search")]
+                let exposed = context
+                    .query_embedding
+                    .and_then(|query| {
+                        self.score_quantized_candidate_by_id(
+                            &candidate.id,
+                            query,
+                            metric,
+                            context.query.map(|q| q.task),
+                        )
+                        .transpose()
+                    })
+                    .transpose()?
+                    .unwrap_or(0.0);
+                #[cfg(not(feature = "vector-search"))]
+                let exposed = 0.0;
+                exposed
             } else {
                 0.0
             };
-            let matched = context.output_memory.matches(
-                if matches {
-                    context.query_terms
-                } else {
-                    &NO_TERMS
-                },
-                document,
-                &self.analyzer_lexicon,
-                query_output::matches::Limits {
-                    count: self
-                        .config
-                        .max_matched_spans
-                        .get()
-                        .saturating_sub(matched_span_count),
-                    bytes: self.config.max_matched_span_bytes.get(),
-                    used: matched_span_bytes,
-                },
-            )?;
-            let matched_spans = matched.spans;
+            let (matched_terms, matched_spans) = if let Some(document) = doc_for_matches {
+                let matched = context.output_memory.matches_with_term_limit(
+                    if matches {
+                        context.query_terms
+                    } else {
+                        &NO_TERMS
+                    },
+                    document,
+                    &self.analyzer_lexicon,
+                    query_output::matches::Limits {
+                        count: self
+                            .config
+                            .max_matched_spans
+                            .get()
+                            .saturating_sub(matched_span_count),
+                        bytes: self.config.max_matched_span_bytes.get(),
+                        used: matched_span_bytes,
+                    },
+                    self.lexical_term_policy.skip_term_bytes_above(),
+                )?;
+                (matched.terms, matched.spans)
+            } else {
+                debug_assert!(!matches);
+                (Vec::new(), Vec::new())
+            };
             matched_span_count = matched_span_count.saturating_add(matched_spans.len());
             matched_span_bytes = matched_span_bytes.saturating_add(
                 matched_spans
@@ -4039,25 +5526,34 @@ impl SearchOutOfCoreReader {
                     .sum::<u64>(),
             );
             hits.push(SearchHit {
-                id: context.output_memory.text(&candidate.id)?,
+                id: match owned_id {
+                    Some(id) => context.output_memory.owned_text(id)?,
+                    None => context.output_memory.text(&candidate.id)?,
+                },
                 score: candidate.score,
-                vector_score: self.vector_scoring().exposed(vector_score),
+                vector_score,
                 text_score: candidate.text_score,
                 rrf_score: candidate.rrf_score,
                 vector_rrf_score: candidate.vector_rrf_score,
                 text_rrf_score: candidate.text_rrf_score,
                 vector_rank: candidate.vector_rank,
                 text_rank: candidate.text_rank,
-                kind: context
-                    .output_memory
-                    .optional(document.metadata.get("kind").map(String::as_str))?,
-                external_id: context
-                    .output_memory
-                    .optional(document.metadata.get("external_id").map(String::as_str))?,
-                source_id: context
-                    .output_memory
-                    .optional(document.metadata.get("source_id").map(String::as_str))?,
-                matched_terms: matched.terms,
+                kind: if owned_kind.is_some() {
+                    context.output_memory.owned_optional(owned_kind)?
+                } else {
+                    context.output_memory.optional(kind_opt)?
+                },
+                external_id: if owned_external_id.is_some() {
+                    context.output_memory.owned_optional(owned_external_id)?
+                } else {
+                    context.output_memory.optional(external_id_opt)?
+                },
+                source_id: if owned_source_id.is_some() {
+                    context.output_memory.owned_optional(owned_source_id)?
+                } else {
+                    context.output_memory.optional(source_id_opt)?
+                },
+                matched_terms,
                 matched_spans,
                 fallback_reason_codes: context
                     .output_memory
@@ -4070,6 +5566,58 @@ impl SearchOutOfCoreReader {
         }
         metrics.hydrated_documents = hits.len();
         Ok(hits)
+    }
+
+    #[cfg(feature = "vector-search")]
+    fn score_quantized_candidate_by_id(
+        &self,
+        id: &str,
+        query_embedding: &[f32],
+        metric: hawdb_core::VectorDistance,
+        task: Option<&hawdb_core::RuntimeTaskContext>,
+    ) -> Result<Option<f64>> {
+        let default_task = hawdb_core::RuntimeTaskContext::default();
+        let active_task = task.unwrap_or(&default_task);
+        let memory = crate::build_memory::BuildMemory::new(active_task)?;
+        for artifact in &self.segments {
+            if !self.visibility.is_visible(artifact.content_segment_id, id) {
+                continue;
+            }
+            let Some(segment) = descriptor_segment_for_document(&artifact.descriptor.segments, id)
+            else {
+                continue;
+            };
+            let Some(projection) = artifact.rabitq_projection.as_ref() else {
+                return Ok(None);
+            };
+            let (vec_index, _) = artifact.open_external_vector_index(
+                segment,
+                self.manifest.embedding_dimension,
+                &memory,
+                active_task,
+            )?;
+            let Some(ordinal) = vec_index.lookup_ordinal(id)? else {
+                return Ok(None);
+            };
+            let Some(raw_proj_score) = projection
+                .score_quantized_id(query_embedding, ordinal)
+                .map_err(|err| {
+                    crate::rabitq_projection::map_projection_error(err, "hybrid RaBitQ score")
+                })?
+            else {
+                return Ok(None);
+            };
+            let Some(ranking_score) = vector_serving::quantized_projection_score(
+                self.vector_scoring(),
+                metric,
+                raw_proj_score,
+                vector_serving::RerankScore::Relevance,
+            ) else {
+                return Ok(None);
+            };
+            return Ok(Some(self.vector_scoring().exposed(ranking_score)));
+        }
+        Ok(None)
     }
 
     fn score_only_hits(
@@ -4277,22 +5825,11 @@ impl SearchOutOfCoreReader {
                 if !self.visibility.is_visible(artifact.content_segment_id, id) {
                     continue;
                 }
-                let Ok(index) = artifact.descriptor.segments.binary_search_by(|segment| {
-                    if segment.last_document_id.as_str() < *id {
-                        CmpOrdering::Less
-                    } else if segment.first_document_id.as_str() > *id {
-                        CmpOrdering::Greater
-                    } else {
-                        CmpOrdering::Equal
-                    }
-                }) else {
+                let Some(segment) =
+                    descriptor_segment_for_document(&artifact.descriptor.segments, id)
+                else {
                     continue;
                 };
-                let segment = artifact
-                    .descriptor
-                    .segments
-                    .get(index)
-                    .expect("binary search returned an existing descriptor segment");
                 let probe = prober.probe(id)?;
                 if probe.bytes_read > 0 {
                     metrics.lexical_document_block_reads =
@@ -4324,6 +5861,19 @@ impl SearchOutOfCoreReader {
         id: &str,
         context: Option<crate::lexical_projection::QueryContext<'_>>,
     ) -> Result<Option<SearchDocumentSegmentRoute<'_>>> {
+        let mut probers = Vec::new();
+        self.segment_for_document_with_probers(id, context, &mut probers)
+    }
+
+    fn segment_for_document_with_probers<'a, 'b>(
+        &'a self,
+        id: &str,
+        context: Option<crate::lexical_projection::QueryContext<'b>>,
+        probers: &mut [Option<crate::lexical_projection::DocumentIdProber<'b>>],
+    ) -> Result<Option<SearchDocumentSegmentRoute<'a>>>
+    where
+        'a: 'b,
+    {
         if let Some(context) = context {
             context.checkpoint()?;
         }
@@ -4336,27 +5886,21 @@ impl SearchOutOfCoreReader {
             if !self.visibility.is_visible(artifact.content_segment_id, id) {
                 continue;
             }
-            let Ok(index) = artifact.descriptor.segments.binary_search_by(|segment| {
-                if segment.last_document_id.as_str() < id {
-                    CmpOrdering::Less
-                } else if segment.first_document_id.as_str() > id {
-                    CmpOrdering::Greater
-                } else {
-                    CmpOrdering::Equal
-                }
-            }) else {
+            let Some(segment) = descriptor_segment_for_document(&artifact.descriptor.segments, id)
+            else {
                 continue;
             };
-            let segment = artifact
-                .descriptor
-                .segments
-                .get(index)
-                .expect("binary search returned an existing descriptor segment");
-            let probe = match context {
-                Some(context) => artifact
-                    .lexical_projection
-                    .probe_document_id_with_query(id, context)?,
-                None => artifact.lexical_projection.probe_document_id(id)?,
+            let probe = if let Some(slot) = probers.get_mut(artifact_index) {
+                let prober = slot
+                    .get_or_insert_with(|| artifact.lexical_projection.document_id_prober(context));
+                prober.probe(id)?
+            } else {
+                match context {
+                    Some(context) => artifact
+                        .lexical_projection
+                        .probe_document_id_with_query(id, context)?,
+                    None => artifact.lexical_projection.probe_document_id(id)?,
+                }
             };
             lexical_document_bytes_read =
                 lexical_document_bytes_read.saturating_add(probe.bytes_read);
@@ -4505,7 +6049,34 @@ impl SearchOutOfCoreReader {
         decode: impl FnOnce(&[u8], u64) -> Result<String>,
         keys: Option<&crate::MetadataKeys>,
     ) -> Result<Vec<SearchMetadataDocument>> {
-        let range = Self::artifact_layout_range(artifact, segment.segment_id)?.metadata;
+        self.read_metadata_segment_unlocated(artifact, segment, metrics, decode, keys)
+            .map_err(|error| artifact.locate(SegmentFile::Metadata, error))
+    }
+
+    fn read_metadata_segment_unlocated(
+        &self,
+        artifact: &SearchOutOfCoreSegmentReader,
+        segment: &SearchSegmentDescriptorEntry,
+        metrics: &mut SearchOutOfCoreMetrics,
+        decode: impl FnOnce(&[u8], u64) -> Result<String>,
+        keys: Option<&crate::MetadataKeys>,
+    ) -> Result<Vec<SearchMetadataDocument>> {
+        let layout = Self::artifact_layout_range(artifact, segment.segment_id)?;
+        if artifact.metadata_encoding == metadata_blocks::MetadataEncoding::Blocks1 {
+            return metadata_blocks::read_all_documents(
+                metadata_blocks::SegmentRef {
+                    artifact,
+                    segment,
+                    layout,
+                    max_uncompressed_bytes: self.config.max_uncompressed_segment_bytes.get(),
+                },
+                keys,
+                metrics,
+                None,
+                None,
+            );
+        }
+        let range = layout.metadata;
         let payload = read_out_of_core_payload_range(
             &artifact.metadata_payload,
             range,
@@ -4538,6 +6109,7 @@ impl SearchOutOfCoreReader {
         Ok(documents)
     }
 
+    #[cfg(any(test, feature = "vector-search"))]
     fn read_vector_segment(
         &self,
         artifact: &SearchOutOfCoreSegmentReader,
@@ -4547,6 +6119,7 @@ impl SearchOutOfCoreReader {
         self.read_vector_segment_selected(artifact, segment, metrics, usize::MAX, |_| true)
     }
 
+    #[cfg(any(test, feature = "vector-search"))]
     fn read_vector_segment_selected(
         &self,
         artifact: &SearchOutOfCoreSegmentReader,
@@ -4612,8 +6185,9 @@ fn open_rabitq_projection(
     manifest: &SearchOutOfCoreSegmentManifest,
     max_working_bytes: usize,
     captured_file: Option<File>,
+    lazy_verify: bool,
 ) -> Result<Option<hawdb_vector_projection::FileProjection>> {
-    if captured_file.is_none() {
+    if captured_file.is_none() && !lazy_verify {
         verify_rabitq_artifact(root, manifest)?;
     }
     let Some(file_name) = manifest.rabitq_artifact_file.as_deref() else {
@@ -4638,6 +6212,26 @@ fn open_rabitq_projection(
                 ));
             }
             hawdb_vector_projection::FileProjection::open_file(file, &root.join(file_name))
+        }
+        None if lazy_verify => {
+            let path = root.join(file_name);
+            let file = File::open(&path)?;
+            if Some(file.metadata()?.len()) != manifest.rabitq_artifact_len {
+                return Err(HawDBError::Storage(
+                    "search out-of-core RaBitQ artifact length does not match its manifest"
+                        .to_string(),
+                ));
+            }
+            hawdb_vector_projection::FileProjection::open_lazy_file(file, &path).map_err(|error| {
+                match error {
+                    hawdb_vector_projection::ProjectionError::CorruptArtifact(_) => {
+                        hawdb_vector_projection::ProjectionError::CorruptArtifact(format!(
+                            "search out-of-core RaBitQ artifact does not match its manifest: {error}"
+                        ))
+                    }
+                    other => other,
+                }
+            })
         }
         None => hawdb_vector_projection::FileProjection::open(root.join(file_name)),
     }
@@ -4722,6 +6316,10 @@ struct ClosureLoadContext<'a, 'execution> {
     lexical_source_policy: SearchLexicalSourcePolicy,
     previous: Option<reuse::View<'a>>,
     admission: Option<&'a crate::build_memory::read::ReadAdmission<'execution>>,
+    fd_pool: Option<(
+        &'a hawdb_storage::file_io::ReadOnlyFilePool,
+        Option<hawdb_storage::file_io::SourceDirectoryIdentity>,
+    )>,
     max_artifact_read_bytes: u64,
 }
 
@@ -4736,6 +6334,7 @@ pub struct SearchOutOfCoreRefreshReport {
     pub reused_content_segments: usize,
 }
 
+#[allow(clippy::too_many_arguments)]
 fn load_artifact_closure_for_manifest(
     root: &Path,
     config: &SearchOutOfCoreConfig,
@@ -4744,6 +6343,10 @@ fn load_artifact_closure_for_manifest(
     lexical_source_policy: SearchLexicalSourcePolicy,
     manifest: SearchOutOfCoreManifestBody,
     previous: Option<reuse::View<'_>>,
+    fd_pool: Option<(
+        &hawdb_storage::file_io::ReadOnlyFilePool,
+        Option<hawdb_storage::file_io::SourceDirectoryIdentity>,
+    )>,
 ) -> Result<LoadedArtifactClosure> {
     load_artifact_closure_with_context(
         ClosureLoadContext {
@@ -4757,16 +6360,398 @@ fn load_artifact_closure_for_manifest(
             lexical_source_policy,
             previous,
             admission: None,
+            fd_pool,
             max_artifact_read_bytes: u64::MAX,
         },
         manifest,
     )
 }
 
+fn validate_closure_context(context: &ClosureLoadContext<'_, '_>) -> Result<()> {
+    if let (Some(source), Some(capture)) = (context.validation_source, context.capture) {
+        source.validate_capture(capture)?;
+    }
+    if context.cleanup_source.is_some()
+        && (context.capture.is_some()
+            || context.previous.is_some()
+            || context
+                .admission
+                .is_some_and(|admission| !admission.is_synchronous()))
+    {
+        return Err(HawDBError::Execution(
+            "captured cleanup cannot use path-based reader reuse".into(),
+        ));
+    }
+    if context
+        .admission
+        .is_some_and(|admission| admission.is_synchronous())
+        && context.cleanup_source.is_none()
+    {
+        return Err(HawDBError::Execution(
+            "synchronous closure requires captured publication custody".into(),
+        ));
+    }
+    closure_checkpoint(context.admission)?;
+    if context.admission.is_some() && context.previous.is_some() {
+        return Err(HawDBError::Execution(
+            "governed reuse requires source-root custody".into(),
+        ));
+    }
+    Ok(())
+}
+
+fn closure_checkpoint(
+    admission: Option<&crate::build_memory::read::ReadAdmission<'_>>,
+) -> Result<()> {
+    admission.map_or(Ok(()), |admission| {
+        crate::build_control::checkpoint(admission.task)
+    })
+}
+
+fn open_closure_segment(
+    context: &ClosureLoadContext<'_, '_>,
+    manifest: &SearchOutOfCoreManifestBody,
+    segment: &SearchOutOfCoreSegmentManifest,
+) -> Result<SearchOutOfCoreSegmentReader> {
+    let verify_vector_only =
+        context.validation_source.is_some() || context.cleanup_source.is_some();
+    match context.admission {
+        Some(_) => SearchOutOfCoreSegmentReader::open_with_read_admission(
+            SegmentOpenContext {
+                cleanup_source: context.cleanup_source,
+                capture: context.capture,
+                root: context.root,
+                config: context.config,
+                analyzer_lexicon: context.analyzer_lexicon,
+                lexical_source_policy: context.lexical_source_policy,
+                lexical_term_policy: context.lexical_term_policy,
+                active_manifest: manifest,
+                admission: context.admission,
+                fd_pool: None,
+                verify_vector_only,
+                max_artifact_read_bytes: context.max_artifact_read_bytes,
+            },
+            segment,
+        ),
+        None => SearchOutOfCoreSegmentReader::open_with_read_admission(
+            SegmentOpenContext {
+                cleanup_source: context.cleanup_source,
+                capture: None,
+                root: context.root,
+                config: context.config,
+                analyzer_lexicon: context.analyzer_lexicon,
+                lexical_source_policy: context.lexical_source_policy,
+                lexical_term_policy: context.lexical_term_policy,
+                active_manifest: manifest,
+                admission: None,
+                fd_pool: context
+                    .cleanup_source
+                    .is_none()
+                    .then_some(context.fd_pool)
+                    .flatten(),
+                verify_vector_only,
+                max_artifact_read_bytes: context.max_artifact_read_bytes,
+            },
+            segment,
+        ),
+    }
+}
+
+fn open_closure_mutation_run(
+    context: &ClosureLoadContext<'_, '_>,
+    run: &SearchOutOfCoreMutationRunManifest,
+    analyzer_digest: u64,
+    mutation_budget: &mut mutation_run::MutationRunBudget,
+) -> Result<mutation_run::SearchMutationRun> {
+    match (context.admission, context.capture) {
+        (Some(_), Some(capture)) => mutation_run::SearchMutationRun::open_for_capture(
+            context.root,
+            run,
+            context.config.max_mutation_run_bytes.get(),
+            analyzer_digest,
+            mutation_budget,
+            capture,
+            context.max_artifact_read_bytes,
+        ),
+        (Some(admission), None) if context.cleanup_source.is_some() => {
+            mutation_run::SearchMutationRun::open_for_cleanup(
+                context.root,
+                run,
+                mutation_budget,
+                context.cleanup_source.unwrap(),
+                admission,
+                (
+                    context.config.max_mutation_run_bytes.get(),
+                    context.max_artifact_read_bytes,
+                ),
+                analyzer_digest,
+            )
+        }
+        (Some(_), None) => mutation_run::SearchMutationRun::open_with_read_admission(
+            context.root,
+            run,
+            context.config.max_mutation_run_bytes.get(),
+            analyzer_digest,
+            mutation_budget,
+            context.admission,
+            context.max_artifact_read_bytes,
+        ),
+        (None, _) if context.cleanup_source.is_some() => {
+            if run.len > context.config.max_mutation_run_bytes.get() {
+                return Err(HawDBError::Execution(
+                    "captured cleanup mutation exceeds read ceiling".into(),
+                ));
+            }
+            mutation_run::SearchMutationRun::open_ordinary_file(
+                context
+                    .cleanup_source
+                    .unwrap()
+                    .open(&run.file, run.object)?,
+                run,
+                context.config.max_mutation_run_bytes.get(),
+                analyzer_digest,
+                mutation_budget,
+            )
+        }
+        (None, _) => mutation_run::SearchMutationRun::open_pooled(
+            context.root,
+            run,
+            context.config.max_mutation_run_bytes.get(),
+            analyzer_digest,
+            mutation_budget,
+            context.fd_pool.map(|(pool, identity)| {
+                (
+                    pool,
+                    identity.map(|id| {
+                        root_registry::OrdinaryReaderPin::eviction_pin_factory(
+                            id,
+                            artifact_key::ArtifactKey::MutationRun(run.generation),
+                        )
+                    }),
+                )
+            }),
+        ),
+    }
+}
+
+fn validate_closure_mutation_metadata(
+    context: &ClosureLoadContext<'_, '_>,
+    manifest: &SearchOutOfCoreManifestBody,
+    mutation_runs: &[mutation_run::SearchMutationRun],
+) -> Result<Option<hawdb_executor::QueryMemoryLease>> {
+    let validation_memory = context
+        .admission
+        .map(|admission| {
+            use crate::build_memory::{
+                btree_entry_bytes, btree_root_bytes, checked_add, checked_mul,
+            };
+            let entries = manifest
+                .mutation_runs
+                .iter()
+                .try_fold(0usize, |count, run| {
+                    closure_checkpoint(context.admission)?;
+                    checked_add(count, run.entry_count)
+                })?;
+            let segments_bytes = checked_add(
+                btree_root_bytes(std::mem::size_of::<u64>(), 0),
+                checked_mul(
+                    manifest.segments.len(),
+                    btree_entry_bytes(std::mem::size_of::<u64>(), 0),
+                )?,
+            )?;
+            let entries_bytes = checked_add(
+                btree_root_bytes(std::mem::size_of::<(u64, &str)>(), 0),
+                checked_mul(
+                    entries,
+                    btree_entry_bytes(std::mem::size_of::<(u64, &str)>(), 0),
+                )?,
+            )?;
+            admission.scratch(checked_add(segments_bytes, entries_bytes)?)
+        })
+        .transpose()?;
+    match context.admission {
+        Some(admission) => mutation_run::validate_closure_with_context(
+            manifest,
+            mutation_runs,
+            Some(admission.task),
+        )?,
+        None => mutation_run::validate_closure(manifest, mutation_runs)?,
+    }
+    Ok(validation_memory)
+}
+
+fn closure_analyzer_digest(
+    context: &ClosureLoadContext<'_, '_>,
+    manifest: &SearchOutOfCoreManifestBody,
+) -> Result<u64> {
+    if manifest.mutation_runs.is_empty() {
+        return Ok(0);
+    }
+    match context.admission {
+        Some(admission) => crate::lexical_projection::analyzer_digest_with_context(
+            context.analyzer_lexicon,
+            admission.task,
+        ),
+        None => Ok(lexical_analyzer_digest(context.analyzer_lexicon)),
+    }
+}
+
+fn allocate_mutation_budget(
+    config: &SearchOutOfCoreConfig,
+    manifest: &SearchOutOfCoreManifestBody,
+    admission: Option<&crate::build_memory::read::ReadAdmission<'_>>,
+) -> Result<mutation_run::MutationRunBudget> {
+    mutation_run::MutationRunBudget::new(
+        config.max_mutation_working_bytes.get(),
+        manifest.mutation_runs.len(),
+        manifest.segments.len(),
+    )
+    .map_err(|error| match (admission.is_some(), error) {
+        (true, HawDBError::Storage(message)) => HawDBError::Execution(message),
+        (_, error) => error,
+    })
+}
+
+/// Validates every segment and mutation run in `manifest` while retaining at
+/// most one `SearchOutOfCoreSegmentReader` at a time, keeping cleanup
+/// verification `O(1)` in segment `blocking_state` memory regardless of
+/// corpus segment count.
+fn validate_closure_analyzer_mode(
+    manifest: &SearchOutOfCoreManifestBody,
+    analyzer_lexicon: &SearchAnalyzerLexicon,
+) -> Result<()> {
+    let expected = manifest.lexical_analyzer_mode;
+    let actual = analyzer_lexicon.lexical_analyzer_mode();
+    let expected_lang = manifest.analyzer_language;
+    let actual_lang = analyzer_lexicon.analyzer_language();
+    let expected_compound = manifest.compound_splitting;
+    let actual_compound = analyzer_lexicon.compound_splitting();
+    if expected_lang.is_some()
+        && (manifest.min_reader_version == manifest_version::LEGACY_LANGUAGE_ANALYZER_VERSION)
+            != analyzer_lexicon.legacy_language
+    {
+        return Err(HawDBError::Semantic("language projection analyzer version mismatch; run an authorized startup migration or rebuild into a new directory".into()));
+    }
+    if expected != actual || expected_lang != actual_lang || expected_compound != actual_compound {
+        return Err(HawDBError::Semantic(format!(
+            "search projection uses lexical analyzer ({expected:?}, {expected_lang:?}, compound={expected_compound}), but ({actual:?}, {actual_lang:?}, compound={actual_compound}) was requested; reopen with matching mode/language, run an authorized startup migration, or rebuild into a new directory with EmbeddedStoreHandle::rebuild_out_of_core_search_projection"
+        )));
+    }
+    Ok(())
+}
+
+fn verify_artifact_closure_with_context(
+    context: ClosureLoadContext<'_, '_>,
+    manifest: &SearchOutOfCoreManifestBody,
+) -> Result<()> {
+    validate_closure_context(&context)?;
+    validate_closure_analyzer_mode(manifest, context.analyzer_lexicon)?;
+    let has_mutations = !manifest.mutation_runs.is_empty();
+    let cache_enabled = context.validation_source.is_some() || context.cleanup_source.is_some();
+    let mut target_keys = BTreeMap::new();
+    for segment_manifest in &manifest.segments {
+        closure_checkpoint(context.admission)?;
+        let opened = open_closure_segment(&context, manifest, segment_manifest)?;
+        if has_mutations && cache_enabled {
+            target_keys.insert(
+                segment_manifest.segment_id,
+                mutation_run::verified_target_segment_key(
+                    &opened,
+                    segment_manifest,
+                    context.max_artifact_read_bytes,
+                ),
+            );
+        }
+    }
+    let mut mutation_budget =
+        allocate_mutation_budget(context.config, manifest, context.admission)?;
+    let analyzer_digest = closure_analyzer_digest(&context, manifest)?;
+    let mut mutation_runs = Vec::with_capacity(manifest.mutation_runs.len());
+    for run in &manifest.mutation_runs {
+        closure_checkpoint(context.admission)?;
+        mutation_runs.push(open_closure_mutation_run(
+            &context,
+            run,
+            analyzer_digest,
+            &mut mutation_budget,
+        )?);
+    }
+    let _validation_memory =
+        validate_closure_mutation_metadata(&context, manifest, &mutation_runs)?;
+    let cache_mode = if cache_enabled {
+        mutation_run::TargetValidationCacheMode::Cleanup
+    } else {
+        mutation_run::TargetValidationCacheMode::Disabled
+    };
+    let mut validated_runs_to_record = Vec::new();
+    let mut runs_to_validate = Vec::new();
+    for (run, reference) in mutation_runs.iter().zip(&manifest.mutation_runs) {
+        closure_checkpoint(context.admission)?;
+        let verified_key = if cache_enabled {
+            mutation_run::build_verified_targets_key_with(
+                run,
+                reference,
+                analyzer_digest,
+                context.lexical_source_policy,
+                |segment_id| target_keys.get(&segment_id).and_then(Clone::clone),
+            )
+        } else {
+            None
+        };
+        if cache_enabled
+            && let Some(count) = verified_key
+                .as_ref()
+                .and_then(mutation_run::known_verified_mutation_targets)
+            && run.record_vector_retraction_count(count).is_ok()
+        {
+            continue;
+        }
+        if let Some(key) = verified_key {
+            validated_runs_to_record.push((run, key));
+        }
+        runs_to_validate.push(run);
+    }
+    if !runs_to_validate.is_empty() {
+        let context_ref = &context;
+        mutation_run::validate_targets_with_source(
+            context.root,
+            mutation_run::SegmentTargetSource::Streaming {
+                segments: &manifest.segments,
+                open_segment: Box::new(move |segment_manifest| {
+                    open_closure_segment(context_ref, manifest, segment_manifest)
+                }),
+            },
+            runs_to_validate.into_iter(),
+            context.config,
+            context.analyzer_lexicon,
+            context.lexical_source_policy,
+            mutation_run::TargetValidationContext {
+                admission: context
+                    .admission
+                    .map(|admission| (admission, context.max_artifact_read_bytes)),
+                source: context.validation_source.or(context.cleanup_source),
+                capture: context.capture,
+                active_manifest: Some(manifest),
+                segment_manifests: Some(&manifest.segments),
+                cache_mode,
+            },
+        )?;
+        for (run, key) in validated_runs_to_record {
+            if let Some(count) = run.recorded_vector_retraction_count() {
+                mutation_run::remember_verified_mutation_targets(key, count);
+            }
+        }
+    }
+    closure_checkpoint(context.admission)?;
+    Ok(())
+}
+
 fn load_artifact_closure_with_context(
     context: ClosureLoadContext<'_, '_>,
     manifest: SearchOutOfCoreManifestBody,
 ) -> Result<LoadedArtifactClosure> {
+    validate_closure_context(&context)?;
+    validate_closure_analyzer_mode(&manifest, context.analyzer_lexicon)?;
     let ClosureLoadContext {
         cleanup_source,
         validation_source,
@@ -4774,40 +6759,14 @@ fn load_artifact_closure_with_context(
         root,
         config,
         analyzer_lexicon,
-        lexical_term_policy,
+        lexical_term_policy: _,
         lexical_source_policy,
         previous,
         admission,
+        fd_pool: _,
         max_artifact_read_bytes,
     } = context;
-    if let (Some(source), Some(capture)) = (validation_source, capture) {
-        source.validate_capture(capture)?;
-    }
-    if cleanup_source.is_some()
-        && (capture.is_some()
-            || previous.is_some()
-            || admission.is_some_and(|admission| !admission.is_synchronous()))
-    {
-        return Err(HawDBError::Execution(
-            "captured cleanup cannot use path-based reader reuse".into(),
-        ));
-    }
-    if admission.is_some_and(|admission| admission.is_synchronous()) && cleanup_source.is_none() {
-        return Err(HawDBError::Execution(
-            "synchronous closure requires captured publication custody".into(),
-        ));
-    }
-    let checkpoint = || {
-        admission.map_or(Ok(()), |admission| {
-            crate::build_control::checkpoint(admission.task)
-        })
-    };
-    checkpoint()?;
-    if admission.is_some() && previous.is_some() {
-        return Err(HawDBError::Execution(
-            "governed reuse requires source-root custody".into(),
-        ));
-    }
+    let checkpoint = || closure_checkpoint(admission);
     let collections_memory = admission
         .map(|admission| {
             use crate::build_memory::{checked_add, checked_mul};
@@ -4836,54 +6795,33 @@ fn load_artifact_closure_with_context(
         opened_content_segments: 0,
         reused_content_segments: 0,
     };
-    let opened_segments = manifest.segments.iter().map(|segment| {
-        checkpoint()?;
-        if let Some(previous) = previous
-            && let Some(position) = previous
+    let previous_segment_index: std::collections::HashMap<u64, usize> = previous
+        .map(|reader| {
+            reader
                 .manifest
                 .segments
                 .iter()
-                .position(|reference| reference == segment)
+                .enumerate()
+                .map(|(index, segment)| (segment.segment_id, index))
+                .collect()
+        })
+        .unwrap_or_default();
+    let mut reused_segment_ids = std::collections::HashSet::new();
+    let opened_segments = manifest.segments.iter().map(|segment| {
+        checkpoint()?;
+        if let Some(previous) = previous
+            && let Some(&position) = previous_segment_index.get(&segment.segment_id)
+            && &previous.manifest.segments[position] == segment
         {
             previous.segments[position].validate_pinned_paths(root, segment)?;
             refresh.reused_content_segments += 1;
+            reused_segment_ids.insert(segment.segment_id);
             // Share immutable descriptor/layout metadata as well as file
             // handles, avoiding a corpus-sized ID-summary copy per refresh.
             return Ok(previous.segments[position].clone());
         }
         refresh.opened_content_segments += 1;
-        match admission {
-            Some(_) => SearchOutOfCoreSegmentReader::open_with_read_admission(
-                SegmentOpenContext {
-                    cleanup_source,
-                    capture,
-                    root,
-                    config,
-                    analyzer_lexicon,
-                    lexical_source_policy,
-                    lexical_term_policy,
-                    active_manifest: &manifest,
-                    admission,
-                    max_artifact_read_bytes,
-                },
-                segment,
-            ),
-            None => SearchOutOfCoreSegmentReader::open_with_read_admission(
-                SegmentOpenContext {
-                    cleanup_source,
-                    capture: None,
-                    root,
-                    config,
-                    analyzer_lexicon,
-                    lexical_source_policy,
-                    lexical_term_policy,
-                    active_manifest: &manifest,
-                    admission: None,
-                    max_artifact_read_bytes,
-                },
-                segment,
-            ),
-        }
+        open_closure_segment(&context, &manifest, segment)
     });
     let segments = if admission.is_some() {
         let mut segments = Vec::new();
@@ -4906,15 +6844,7 @@ fn load_artifact_closure_with_context(
     } else {
         opened_segments.collect::<Result<Vec<_>>>()?
     };
-    let mut mutation_budget = mutation_run::MutationRunBudget::new(
-        config.max_mutation_working_bytes.get(),
-        manifest.mutation_runs.len(),
-        manifest.segments.len(),
-    )
-    .map_err(|error| match (admission.is_some(), error) {
-        (true, HawDBError::Storage(message)) => HawDBError::Execution(message),
-        (_, error) => error,
-    })?;
+    let mut mutation_budget = allocate_mutation_budget(config, &manifest, admission)?;
     let allocation_error = |message| {
         if admission.is_some() {
             HawDBError::Execution(message)
@@ -4935,133 +6865,134 @@ fn load_artifact_closure_with_context(
             "search mutation-run list exceeded admitted capacity".into(),
         ));
     }
-    let analyzer_digest = if manifest.mutation_runs.is_empty() {
-        0
-    } else {
-        match admission {
-            Some(admission) => crate::lexical_projection::analyzer_digest_with_context(
-                analyzer_lexicon,
-                admission.task,
-            )?,
-            None => lexical_analyzer_digest(analyzer_lexicon),
-        }
-    };
-    for run in &manifest.mutation_runs {
-        checkpoint()?;
-        let opened = match (admission, capture) {
-            (Some(_), Some(capture)) => mutation_run::SearchMutationRun::open_for_capture(
-                root,
-                run,
-                config.max_mutation_run_bytes.get(),
-                analyzer_digest,
-                &mut mutation_budget,
-                capture,
-                max_artifact_read_bytes,
-            ),
-            (Some(admission), None) if cleanup_source.is_some() => {
-                mutation_run::SearchMutationRun::open_for_cleanup(
-                    root,
-                    run,
-                    &mut mutation_budget,
-                    cleanup_source.unwrap(),
-                    admission,
-                    (config.max_mutation_run_bytes.get(), max_artifact_read_bytes),
-                    analyzer_digest,
-                )
-            }
-            (Some(_), None) => mutation_run::SearchMutationRun::open_with_read_admission(
-                root,
-                run,
-                config.max_mutation_run_bytes.get(),
-                analyzer_digest,
-                &mut mutation_budget,
-                admission,
-                max_artifact_read_bytes,
-            ),
-            (None, _) if cleanup_source.is_some() => {
-                if run.len > config.max_mutation_run_bytes.get() {
-                    return Err(HawDBError::Execution(
-                        "captured cleanup mutation exceeds read ceiling".into(),
-                    ));
-                }
-                mutation_run::SearchMutationRun::open_ordinary_file(
-                    cleanup_source.unwrap().open(&run.file, run.object)?,
-                    run,
-                    config.max_mutation_run_bytes.get(),
-                    analyzer_digest,
-                    &mut mutation_budget,
-                )
-            }
-            (None, _) => mutation_run::SearchMutationRun::open(
-                root,
-                run,
-                config.max_mutation_run_bytes.get(),
-                analyzer_digest,
-                &mut mutation_budget,
-            ),
-        };
-        mutation_runs.push(opened?);
-    }
-    let _validation_memory = admission
-        .map(|admission| {
-            use crate::build_memory::{checked_add, checked_mul, SET_ENTRY_BYTES};
-            let entries = manifest
+    let analyzer_digest = closure_analyzer_digest(&context, &manifest)?;
+    let previous_run_index: std::collections::HashMap<&str, usize> = previous
+        .map(|reader| {
+            reader
+                .manifest
                 .mutation_runs
                 .iter()
-                .try_fold(0usize, |count, run| {
-                    checkpoint()?;
-                    checked_add(count, run.entry_count)
-                })?;
-            admission.scratch(checked_mul(
-                checked_add(manifest.segments.len(), entries)?,
-                SET_ENTRY_BYTES,
-            )?)
+                .enumerate()
+                .map(|(index, run)| (run.file.as_str(), index))
+                .collect()
         })
-        .transpose()?;
-    match admission {
-        Some(admission) => mutation_run::validate_closure_with_context(
-            &manifest,
-            &mutation_runs,
-            Some(admission.task),
-        )?,
-        None => mutation_run::validate_closure(&manifest, &mutation_runs)?,
+        .unwrap_or_default();
+    let mut reused_runs = Vec::with_capacity(manifest.mutation_runs.len());
+    for run in &manifest.mutation_runs {
+        checkpoint()?;
+        // On ordinary refreshes (`admission.is_none() && cleanup_source.is_none()`),
+        // reuse unchanged immutable mutation runs directly from `previous` instead
+        // of re-opening, re-decoding, and re-checksumming every historical run on
+        // every incremental publish.
+        if admission.is_none()
+            && cleanup_source.is_none()
+            && let Some(previous) = previous
+            && let Some(&position) = previous_run_index.get(run.file.as_str())
+            && &previous.manifest.mutation_runs[position] == run
+            && let Some(existing) = previous.visibility.run(position)
+            && previous
+                .visibility
+                .vector_retraction_count(position)
+                .is_some()
+            && existing
+                .entries()
+                .iter()
+                .all(|entry| reused_segment_ids.contains(&entry.target_segment_id))
+        {
+            if fs::metadata(root.join(&run.file))?.len() != run.len {
+                return Err(HawDBError::Storage(
+                    "pinned mutation-run artifact length changed".into(),
+                ));
+            }
+            existing.retain_reused_in_budget(run, &mut mutation_budget)?;
+            mutation_runs.push(existing.clone());
+            reused_runs.push(true);
+            continue;
+        }
+        let opened =
+            open_closure_mutation_run(&context, run, analyzer_digest, &mut mutation_budget);
+        mutation_runs.push(opened?);
+        reused_runs.push(false);
     }
-    let targets_to_validate = mutation_runs
+    let _validation_memory =
+        validate_closure_mutation_metadata(&context, &manifest, &mutation_runs)?;
+    let target_cache_mode = if validation_source.is_some() || cleanup_source.is_some() {
+        mutation_run::TargetValidationCacheMode::Cleanup
+    } else if previous.is_some() {
+        mutation_run::TargetValidationCacheMode::Refresh
+    } else {
+        mutation_run::TargetValidationCacheMode::Disabled
+    };
+    let allow_verified_target_cache =
+        target_cache_mode == mutation_run::TargetValidationCacheMode::Cleanup;
+    let mut validated_runs_to_record: Vec<(
+        &mutation_run::SearchMutationRun,
+        mutation_run::VerifiedMutationTargetsKey,
+    )> = Vec::new();
+    let mut runs_to_validate: Vec<&mutation_run::SearchMutationRun> = Vec::new();
+    for ((run, reference), &was_reused) in mutation_runs
         .iter()
         .zip(&manifest.mutation_runs)
-        .filter_map(|(run, reference)| {
-            let reusable = previous
-                .and_then(|reader| {
-                    let index = reader
-                        .manifest
-                        .mutation_runs
-                        .iter()
-                        .position(|candidate| candidate == reference)?;
-                    if run.entries().iter().all(|entry| {
-                        let target = manifest
-                            .segments
-                            .iter()
-                            .find(|segment| segment.segment_id == entry.target_segment_id);
-                        target.is_some_and(|target| reader.manifest.segments.contains(target))
-                    }) {
-                        reader.visibility.vector_retraction_count(index)
-                    } else {
-                        None
-                    }
-                })
-                .is_some_and(|count| run.record_vector_retraction_count(count).is_ok());
-            if reusable {
-                refresh.reused_retractions += run.entries().len();
-                None
-            } else {
-                refresh.validated_retractions += run.entries().len();
-                Some(run)
-            }
-        });
+        .zip(&reused_runs)
+    {
+        checkpoint()?;
+        if was_reused {
+            refresh.reused_retractions += run.entries().len();
+            continue;
+        }
+        let reusable = previous
+            .and_then(|reader| {
+                let index = *previous_run_index.get(reference.file.as_str())?;
+                if &reader.manifest.mutation_runs[index] != reference {
+                    return None;
+                }
+                if run
+                    .entries()
+                    .iter()
+                    .all(|entry| reused_segment_ids.contains(&entry.target_segment_id))
+                {
+                    reader.visibility.vector_retraction_count(index)
+                } else {
+                    None
+                }
+            })
+            .is_some_and(|count| run.record_vector_retraction_count(count).is_ok());
+        if reusable {
+            refresh.reused_retractions += run.entries().len();
+            continue;
+        }
+        let verified_key = if allow_verified_target_cache {
+            mutation_run::build_verified_targets_key(
+                run,
+                reference,
+                &segments,
+                &manifest.segments,
+                analyzer_digest,
+                lexical_source_policy,
+                max_artifact_read_bytes,
+            )
+        } else {
+            None
+        };
+        if allow_verified_target_cache
+            && let Some(count) = verified_key
+                .as_ref()
+                .and_then(mutation_run::known_verified_mutation_targets)
+            && run.record_vector_retraction_count(count).is_ok()
+        {
+            refresh.reused_retractions += run.entries().len();
+            continue;
+        }
+        refresh.validated_retractions += run.entries().len();
+        if let Some(key) = verified_key {
+            validated_runs_to_record.push((run, key));
+        }
+        runs_to_validate.push(run);
+    }
     mutation_run::validate_targets_with_admission(
         root,
         &segments,
-        targets_to_validate,
+        runs_to_validate.into_iter(),
         config,
         analyzer_lexicon,
         lexical_source_policy,
@@ -5069,8 +7000,16 @@ fn load_artifact_closure_with_context(
             admission: admission.map(|admission| (admission, max_artifact_read_bytes)),
             source: validation_source.or(cleanup_source),
             capture,
+            active_manifest: Some(&manifest),
+            segment_manifests: Some(&manifest.segments),
+            cache_mode: target_cache_mode,
         },
     )?;
+    for (run, key) in validated_runs_to_record {
+        if let Some(count) = run.recorded_vector_retraction_count() {
+            mutation_run::remember_verified_mutation_targets(key, count);
+        }
+    }
     checkpoint()?;
     Ok(LoadedArtifactClosure {
         manifest,
@@ -5159,6 +7098,7 @@ pub(super) fn validate_registered_artifact_closure(
             lexical_source_policy: Default::default(),
             previous: None,
             admission: None,
+            fd_pool: None,
             max_artifact_read_bytes: u64::MAX,
         },
         manifest,
@@ -5244,8 +7184,9 @@ pub(super) fn published_artifact_generations(
         Default::default(),
         manifest,
         None,
+        None,
     )?;
-    Ok(Some(artifact_generations(&closure)))
+    Ok(Some(artifact_generations_from_manifest(&closure.manifest)))
 }
 
 pub(super) struct CapturedGenerations {
@@ -5253,6 +7194,7 @@ pub(super) struct CapturedGenerations {
     pub(super) memory: Option<crate::build_memory::read::ReaderMemory>,
     pub(super) resident_vector_absence_verified: bool,
     pub(super) resident_vector_receipt_verified: bool,
+    pub(super) resident_snapshot_absent: bool,
     pub(super) work: captured_cleanup::VerificationWork,
 }
 
@@ -5286,6 +7228,7 @@ pub(super) fn captured_artifact_generations(
                     memory: None,
                     resident_vector_absence_verified: true,
                     resident_vector_receipt_verified: false,
+                    resident_snapshot_absent: false,
                     work: source.work(),
                 });
             };
@@ -5317,7 +7260,7 @@ pub(super) fn captured_artifact_generations(
                 records,
                 crate::build_memory::SET_ENTRY_BYTES,
             )?)?;
-            let closure = load_artifact_closure_with_context(
+            verify_artifact_closure_with_context(
                 ClosureLoadContext {
                     cleanup_source: admission.is_synchronous().then_some(&source),
                     validation_source: Some(&source),
@@ -5329,6 +7272,7 @@ pub(super) fn captured_artifact_generations(
                     lexical_source_policy: Default::default(),
                     previous: None,
                     admission: Some(admission),
+                    fd_pool: None,
                     // The verification ceiling bounds re-hashing, which the
                     // source enforces (and which skips files this process
                     // already verified). Opening the closure only needs each
@@ -5338,13 +7282,15 @@ pub(super) fn captured_artifact_generations(
                         .artifact_bytes
                         .max(manifest.largest_closure_artifact()),
                 },
-                manifest,
+                &manifest,
             )?;
             Ok(CapturedGenerations {
-                generations: Some(artifact_generations(&closure)),
+                generations: Some(artifact_generations_from_manifest(&manifest)),
                 memory: Some(memory),
                 resident_vector_absence_verified,
                 resident_vector_receipt_verified,
+                resident_snapshot_absent: manifest.resident_snapshot.is_none()
+                    && manifest.resident_snapshot_absent,
                 work: source.work(),
             })
         }
@@ -5364,6 +7310,7 @@ pub(super) fn captured_artifact_generations(
                     memory: None,
                     resident_vector_absence_verified: true,
                     resident_vector_receipt_verified: false,
+                    resident_snapshot_absent: false,
                     work: source.work(),
                 });
             };
@@ -5374,7 +7321,7 @@ pub(super) fn captured_artifact_generations(
                 None,
             )?;
             let resident_vector_receipt_verified = manifest.resident_snapshot.is_some();
-            let closure = load_artifact_closure_with_context(
+            verify_artifact_closure_with_context(
                 ClosureLoadContext {
                     cleanup_source: Some(&source),
                     validation_source: Some(&source),
@@ -5386,15 +7333,24 @@ pub(super) fn captured_artifact_generations(
                     lexical_source_policy: Default::default(),
                     previous: None,
                     admission: None,
-                    max_artifact_read_bytes: limits.artifact_bytes,
+                    fd_pool: None,
+                    // The verification ceiling bounds re-hashing, which the
+                    // source enforces (and which skips files this process
+                    // already verified). Opening the closure only needs each
+                    // artifact the manifest names (#1755).
+                    max_artifact_read_bytes: limits
+                        .artifact_bytes
+                        .max(manifest.largest_closure_artifact()),
                 },
-                manifest,
+                &manifest,
             )?;
             Ok(CapturedGenerations {
-                generations: Some(artifact_generations(&closure)),
+                generations: Some(artifact_generations_from_manifest(&manifest)),
                 memory: None,
                 resident_vector_absence_verified,
                 resident_vector_receipt_verified,
+                resident_snapshot_absent: manifest.resident_snapshot.is_none()
+                    && manifest.resident_snapshot_absent,
                 work: source.work(),
             })
         }
@@ -5424,8 +7380,9 @@ impl SearchOutOfCoreManifestBody {
     }
 }
 
-fn artifact_generations(closure: &LoadedArtifactClosure) -> PublishedArtifactGenerations {
-    let manifest = &closure.manifest;
+fn artifact_generations_from_manifest(
+    manifest: &SearchOutOfCoreManifestBody,
+) -> PublishedArtifactGenerations {
     let mut lexical_generations = BTreeSet::new();
     let mut out_of_core_generations = BTreeSet::new();
     let mut rabitq_generations = BTreeSet::new();
@@ -5779,6 +7736,9 @@ fn publish_out_of_core_projection(
             descriptor_version: None,
             // The resident snapshot writer frames segments as envelopes.
             content_encoding: content_blocks::ContentEncoding::Stream1,
+            metadata_encoding: metadata_blocks::MetadataEncoding::Stream1,
+            vector_storage: VectorStorageMode::Replicated,
+            vector_quantization: SearchVectorQuantizationMode::default(),
         }],
         mutation_runs: Vec::new(),
         document_count: index.documents.len(),
@@ -5792,6 +7752,10 @@ fn publish_out_of_core_projection(
             .map(|manifest| manifest.dimension)
             .or(index.embedding_dimension),
         vector_scoring: index.vector_scoring,
+        vector_quantization: SearchVectorQuantizationMode::default(),
+        lexical_analyzer_mode: index.analyzer_lexicon.lexical_analyzer_mode(),
+        analyzer_language: index.analyzer_lexicon.analyzer_language(),
+        compound_splitting: index.analyzer_lexicon.compound_splitting(),
         vector_index_binding: index
             .vector_index_descriptor
             .as_ref()
@@ -5825,6 +7789,83 @@ fn publish_out_of_core_projection(
         generation,
         bytes_written: bytes_written.saturating_add(manifest_bytes.len() as u64),
     })
+}
+
+/// Unnumbered v1 compatibility alias filenames linked alongside a resident
+/// snapshot by [`resident_aliases`]. Safe to retire only once no active or
+/// retained fallback selector relies on a resident snapshot or names them.
+pub(crate) const RESIDENT_COMPATIBILITY_ALIASES: [&str; 4] = [
+    crate::SEARCH_SNAPSHOT_FILE,
+    SEARCH_SEGMENT_PAYLOAD_FILE,
+    SEARCH_SEGMENT_DESCRIPTOR_FILE,
+    MANIFEST_FILE,
+];
+
+pub(crate) fn is_resident_compatibility_alias(name: &str) -> bool {
+    RESIDENT_COMPATIBILITY_ALIASES.contains(&name)
+}
+
+fn manifest_allows_retiring_resident_aliases(manifest: &SearchOutOfCoreManifestBody) -> bool {
+    manifest.resident_snapshot.is_none()
+        && manifest.resident_snapshot_absent
+        && !manifest.segments.iter().any(|segment| {
+            [
+                segment.descriptor_file.as_str(),
+                segment.payload_file.as_str(),
+                segment.metadata_payload_file.as_str(),
+                segment.vector_payload_file.as_str(),
+                segment.layout_file.as_str(),
+                segment.lexical_manifest_file.as_str(),
+            ]
+            .into_iter()
+            .chain(segment.rabitq_artifact_file.as_deref())
+            .any(is_resident_compatibility_alias)
+        })
+        && !manifest
+            .mutation_runs
+            .iter()
+            .any(|run| is_resident_compatibility_alias(&run.file))
+}
+
+/// Returns `true` only when no reader holds `publication`, the active selector
+/// exists and decodes cleanly, and every present selector (active, `.prev`,
+/// `.synced`) proves `resident_snapshot` is absent and names none of the
+/// unnumbered compatibility aliases.
+pub(crate) fn captured_selectors_allow_retiring_resident_aliases(
+    publication: &SearchProjectionPublishLease,
+) -> bool {
+    if publication.has_readers() {
+        return false;
+    }
+    let read_selector = |name: &str| -> Result<Option<SearchOutOfCoreManifestBody>> {
+        let file = match publication.open_captured_child(name) {
+            Ok(file) => file,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(error) => return Err(error.into()),
+        };
+        let bytes = crate::bounded_file::read_bounded_open_file(
+            file,
+            name,
+            MAX_OUT_OF_CORE_MANIFEST_BYTES,
+        )?;
+        SearchOutOfCoreManifestBody::decode(&bytes).map(Some)
+    };
+    let Ok(Some(active)) = read_selector(OUT_OF_CORE_MANIFEST_FILE) else {
+        return false;
+    };
+    if !manifest_allows_retiring_resident_aliases(&active) {
+        return false;
+    }
+    for fallback in [PREVIOUS_MANIFEST_FILE, SYNCED_MANIFEST_FILE] {
+        match read_selector(fallback) {
+            Ok(Some(manifest)) if !manifest_allows_retiring_resident_aliases(&manifest) => {
+                return false;
+            }
+            Ok(Some(_) | None) => {}
+            Err(_) => return false,
+        }
+    }
+    true
 }
 
 /// Current (unsuffixed) names and the generation names they alias, in the
@@ -5914,6 +7955,7 @@ pub(crate) fn resident_checkpoint_fault(step: ResidentCheckpointStep) -> Result<
 /// and generations published by other writers keep their existing behavior.
 pub(super) fn recover_resident_aliases(root: &Path) -> Result<()> {
     sweep_resident_scratch(root);
+    sweep_dead_generation_stages(root);
     let manifest_path = root.join(OUT_OF_CORE_MANIFEST_FILE);
     if !fs::try_exists(&manifest_path)? {
         return Ok(());
@@ -6033,6 +8075,258 @@ fn sweep_resident_scratch(root: &Path) {
     }
 }
 
+/// Conservative age required before sweeping a generation stage whose owning
+/// PID namespace differs from the caller's or is unknown.
+#[cfg(target_os = "linux")]
+const STAGE_STALE_GRACE_PERIOD: Duration = Duration::from_secs(60 * 60);
+
+#[cfg(target_os = "linux")]
+struct GenerationStageOwner<'a> {
+    pid: u32,
+    scope: Option<&'a str>,
+}
+
+/// Formats a generation-writer stage directory name.
+///
+/// On Linux, when the current kernel boot id and PID namespace inode are
+/// available, the name includes `<boot_id>-<pid_ns_inode>` so a later sweep in
+/// another PID namespace never mistakes a live foreign writer for a dead local
+/// PID while still allowing immediate reclamation within the same PID
+/// namespace.
+pub(crate) fn generation_stage_dir_name(pid: u32, sequence: u64) -> String {
+    #[cfg(target_os = "linux")]
+    let scope = linux_pid_namespace_scope();
+    #[cfg(not(target_os = "linux"))]
+    let scope: Option<String> = None;
+    generation_stage_dir_name_with_scope(pid, sequence, scope.as_deref())
+}
+
+fn generation_stage_dir_name_with_scope(pid: u32, sequence: u64, scope: Option<&str>) -> String {
+    use std::fmt::Write as _;
+    let mut name = String::with_capacity(128);
+    match scope {
+        Some(scope) => {
+            let _ = write!(name, ".search-generation.{pid}.{sequence}.{scope}.stage");
+        }
+        None => {
+            let _ = write!(name, ".search-generation.{pid}.{sequence}.stage");
+        }
+    }
+    name
+}
+
+#[cfg(target_os = "linux")]
+fn linux_pid_namespace_scope() -> Option<String> {
+    let boot_id = std::fs::read_to_string("/proc/sys/kernel/random/boot_id").ok()?;
+    let mut boot_hex = String::with_capacity(32);
+    for byte in boot_id.trim().bytes() {
+        if byte == b'-' {
+            continue;
+        }
+        if !byte.is_ascii_hexdigit() {
+            return None;
+        }
+        boot_hex.push((byte as char).to_ascii_lowercase());
+    }
+    if boot_hex.len() != 32 {
+        return None;
+    }
+    let ns_link = std::fs::read_link("/proc/self/ns/pid").ok()?;
+    let inode_str = ns_link.to_str()?.strip_prefix("pid:[")?.strip_suffix(']')?;
+    let inode = inode_str.parse::<u64>().ok()?;
+    Some(format!("{boot_hex}-{inode}"))
+}
+
+/// Parses `.search-generation.<pid>.<sequence>[.<scope>].stage`, returning
+/// `None` for any other name.
+#[cfg(target_os = "linux")]
+fn parse_generation_stage_dir_name(name: &str) -> Option<GenerationStageOwner<'_>> {
+    let rest = name
+        .strip_prefix(".search-generation.")?
+        .strip_suffix(".stage")?;
+    let mut parts = rest.split('.');
+    let pid_str = parts.next()?;
+    let sequence_str = parts.next()?;
+    let scope = parts.next();
+    if parts.next().is_some() {
+        return None;
+    }
+    let digits = |value: &str| !value.is_empty() && value.bytes().all(|byte| byte.is_ascii_digit());
+    if !digits(pid_str) || !digits(sequence_str) {
+        return None;
+    }
+    if let Some(scope_str) = scope
+        && (scope_str.is_empty()
+            || !scope_str
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-' || byte == b'_'))
+    {
+        return None;
+    }
+    let pid = pid_str.parse::<u32>().ok()?;
+    Some(GenerationStageOwner { pid, scope })
+}
+
+/// Verifies `/proc` belongs to this process's own PID namespace (for example,
+/// `unshare --pid` without remounting `/proc` leaves `/proc/self` pointing at
+/// the outer namespace's PID).
+#[cfg(target_os = "linux")]
+fn proc_matches_own_pid(own_pid: u32) -> bool {
+    std::fs::read_link("/proc/self")
+        .ok()
+        .and_then(|target| target.to_str().map(|s| s == own_pid.to_string()))
+        .unwrap_or(false)
+}
+
+#[cfg(target_os = "linux")]
+fn stage_exceeds_grace_period(path: &Path, now: SystemTime, grace: Duration) -> bool {
+    let Ok(root_meta) = fs::symlink_metadata(path) else {
+        return false;
+    };
+    if !root_meta.is_dir() {
+        return false;
+    }
+    let Ok(mut newest_mtime) = root_meta.modified() else {
+        return false;
+    };
+    let mut pending_dirs = vec![path.to_path_buf()];
+    while let Some(dir) = pending_dirs.pop() {
+        let Ok(entries) = fs::read_dir(&dir) else {
+            return false;
+        };
+        for entry in entries {
+            let Ok(entry) = entry else {
+                return false;
+            };
+            let entry_path = entry.path();
+            let Ok(meta) = fs::symlink_metadata(&entry_path) else {
+                return false;
+            };
+            let Ok(mtime) = meta.modified() else {
+                return false;
+            };
+            if mtime > newest_mtime {
+                newest_mtime = mtime;
+            }
+            if meta.is_dir() {
+                pending_dirs.push(entry_path);
+            }
+        }
+    }
+    let Ok(age) = now.duration_since(newest_mtime) else {
+        return false;
+    };
+    age >= grace
+}
+
+#[cfg(target_os = "linux")]
+fn should_sweep_stage_owner(
+    owner: GenerationStageOwner<'_>,
+    own_pid: u32,
+    local_scope: Option<&str>,
+    proc_trusted: bool,
+    path: &Path,
+    now: SystemTime,
+    grace: Duration,
+) -> bool {
+    match (owner.scope, local_scope) {
+        // Same boot and PID namespace: `/proc/<pid>` is authoritative, so dead
+        // writers are reclaimed immediately while live writers are always kept.
+        (Some(stage_scope), Some(local)) if stage_scope == local => {
+            owner.pid != own_pid
+                && proc_trusted
+                && !Path::new("/proc").join(owner.pid.to_string()).exists()
+        }
+        // Foreign PID namespace / different boot / unreadable local scope:
+        // local `/proc/<pid>` cannot prove the writer is dead. Require every
+        // entry in the stage to age past the conservative grace window.
+        (Some(_), _) => stage_exceeds_grace_period(path, now, grace),
+        // Unscoped stage (legacy name or namespace metadata unavailable): never
+        // sweep a locally live PID, and still enforce the grace window when the
+        // PID is absent locally in case it belongs to another PID namespace.
+        (None, _) => {
+            if proc_trusted
+                && (owner.pid == own_pid || Path::new("/proc").join(owner.pid.to_string()).exists())
+            {
+                return false;
+            }
+            stage_exceeds_grace_period(path, now, grace)
+        }
+    }
+}
+
+/// Removes `.search-generation.<pid>.<seq>[.<scope>].stage` directories left
+/// by a dead writer process. A stage is private build scratch: its artifacts
+/// are linked into the root before a selector names them, so no selector reads
+/// one.
+///
+/// Conservative by construction. Same-namespace stages are swept immediately
+/// when `/proc/<pid>` is absent; stages from another PID namespace (or unscoped
+/// stages whose owner PID is not live locally) are swept only after their
+/// newest entry mtime is older than [`STAGE_STALE_GRACE_PERIOD`]. Directories
+/// are also kept when not a real directory (never follows a symlink), or when
+/// the active or previous selector mentions their name. Runs only under the
+/// root's publication lease, like [`sweep_resident_scratch`]. Best effort:
+/// failures are retried on the next open.
+#[cfg(target_os = "linux")]
+fn sweep_dead_generation_stages(root: &Path) {
+    sweep_dead_generation_stages_with(root, SystemTime::now(), STAGE_STALE_GRACE_PERIOD);
+}
+
+#[cfg(not(target_os = "linux"))]
+fn sweep_dead_generation_stages(_root: &Path) {}
+
+#[cfg(target_os = "linux")]
+fn sweep_dead_generation_stages_with(root: &Path, now: SystemTime, grace: Duration) {
+    let Ok(entries) = fs::read_dir(root) else {
+        return;
+    };
+    let own_pid = std::process::id();
+    let local_scope = linux_pid_namespace_scope();
+    let proc_trusted = proc_matches_own_pid(own_pid);
+    let mut selectors: Option<Vec<u8>> = None;
+    for entry in entries.flatten() {
+        let file_name = entry.file_name();
+        let Some(name) = file_name.to_str() else {
+            continue;
+        };
+        let Some(owner) = parse_generation_stage_dir_name(name) else {
+            continue;
+        };
+        let path = root.join(name);
+        if !fs::symlink_metadata(&path).is_ok_and(|metadata| metadata.is_dir()) {
+            continue;
+        }
+        if !should_sweep_stage_owner(
+            owner,
+            own_pid,
+            local_scope.as_deref(),
+            proc_trusted,
+            &path,
+            now,
+            grace,
+        ) {
+            continue;
+        }
+        let selectors = selectors.get_or_insert_with(|| {
+            let mut bytes = Vec::new();
+            for file in [OUT_OF_CORE_MANIFEST_FILE, PREVIOUS_MANIFEST_FILE] {
+                if let Ok(contents) = fs::read(root.join(file)) {
+                    bytes.extend_from_slice(&contents);
+                }
+            }
+            bytes
+        });
+        if selectors
+            .windows(name.len())
+            .any(|window| window == name.as_bytes())
+        {
+            continue;
+        }
+        let _ = fs::remove_dir_all(&path);
+    }
+}
+
 #[cfg(unix)]
 pub(super) fn same_file(left: &Path, right: &Path) -> Result<bool> {
     use std::os::unix::fs::MetadataExt;
@@ -6047,12 +8341,7 @@ pub(super) fn same_file(left: &Path, right: &Path) -> Result<bool> {
 
 #[cfg(windows)]
 pub(super) fn same_file(left: &Path, right: &Path) -> Result<bool> {
-    let left = File::open(left)?;
-    match left.matches_native_path(right) {
-        Ok(same) => Ok(same),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
-        Err(error) => Err(error.into()),
-    }
+    hawdb_storage::file_io::same_native_file(left, right).map_err(Into::into)
 }
 
 #[cfg(not(any(unix, windows)))]
@@ -6258,35 +8547,28 @@ fn append_sidecar_payload_with_context(
 }
 
 enum HydratedHits {
+    Empty,
     Documents(hydration::query::Loaded),
     Sidecars(hydration::sidecar::Hits),
 }
 
 enum HydratedHit {
     Document(hydration::query::Document),
-    Sidecar(SearchDocument),
-}
-
-impl std::ops::Deref for HydratedHit {
-    type Target = SearchDocument;
-    fn deref(&self) -> &SearchDocument {
-        match self {
-            Self::Document(document) => document,
-            Self::Sidecar(document) => document,
-        }
-    }
+    Sidecar(hydration::sidecar::SidecarHit),
 }
 
 impl HydratedHits {
     fn remove(&mut self, id: &str) -> Option<HydratedHit> {
         match self {
+            Self::Empty => None,
             Self::Documents(loaded) => loaded.remove(id).map(HydratedHit::Document),
-            Self::Sidecars(hits) => hits.values.remove(id).map(HydratedHit::Sidecar),
+            Self::Sidecars(hits) => hits.remove(id).map(HydratedHit::Sidecar),
         }
     }
 }
 
 struct HitHydrationContext<'a> {
+    overlay: Option<&'a SearchOutOfCoreDeltaOverlay>,
     query_terms: &'a BTreeSet<String>,
     query_embedding: Option<&'a [f32]>,
     mode: SearchMode,
@@ -6374,6 +8656,25 @@ fn validate_out_of_core_range(
     Ok(())
 }
 
+fn select_disk_candidates<'a>(
+    candidates: &'a [SearchScoredCandidate],
+    mut is_superseded: impl FnMut(&str) -> bool,
+) -> std::borrow::Cow<'a, [SearchScoredCandidate]> {
+    if !candidates
+        .iter()
+        .any(|candidate| is_superseded(&candidate.id))
+    {
+        return std::borrow::Cow::Borrowed(candidates);
+    }
+    std::borrow::Cow::Owned(
+        candidates
+            .iter()
+            .filter(|candidate| !is_superseded(&candidate.id))
+            .cloned()
+            .collect(),
+    )
+}
+
 fn read_out_of_core_payload_range(
     file: &File,
     range: SearchOutOfCoreRange,
@@ -6381,23 +8682,47 @@ fn read_out_of_core_payload_range(
     kind: &str,
     metrics: &mut SearchOutOfCoreMetrics,
 ) -> Result<Vec<u8>> {
+    let mut payload = Vec::new();
+    read_out_of_core_payload_range_into(file, range, segment_id, kind, metrics, &mut payload)?;
+    Ok(payload)
+}
+
+fn read_out_of_core_payload_range_into(
+    file: &File,
+    range: SearchOutOfCoreRange,
+    segment_id: u64,
+    kind: &str,
+    metrics: &mut SearchOutOfCoreMetrics,
+    payload: &mut Vec<u8>,
+) -> Result<()> {
+    payload.clear();
     let length = usize::try_from(range.length).map_err(|_| {
         HawDBError::Storage(format!(
             "search segment {segment_id} {kind} payload length exceeds the platform address space"
         ))
     })?;
-    let mut payload = vec![0u8; length];
-    read_search_range(file, range.offset, &mut payload)?;
+    payload.resize(length, 0);
+    if let Err(error) = read_search_range(file, range.offset, payload) {
+        payload.clear();
+        return Err(error);
+    }
     metrics.segment_range_reads = metrics.segment_range_reads.saturating_add(1);
     metrics.segment_bytes_read = metrics.segment_bytes_read.saturating_add(range.length);
-    let actual_checksum = checksum_bytes(&payload);
+    let actual_checksum = checksum_bytes(payload);
     if actual_checksum != range.checksum {
-        return Err(HawDBError::Storage(format!(
-            "search segment {segment_id} {kind} payload checksum mismatch: expected {}, got {actual_checksum}",
-            range.checksum
-        )));
+        payload.clear();
+        return Err(HawDBError::SearchProjectionIntegrity {
+            detail: format!(
+                "search segment {segment_id} {kind} payload checksum mismatch: expected {}, got {actual_checksum}",
+                range.checksum
+            ),
+            artifact: Some(hawdb_core::SearchProjectionArtifact {
+                kind: format!("segment_{kind}_payload"),
+                path: String::new(),
+            }),
+        });
     }
-    Ok(payload)
+    Ok(())
 }
 
 fn decode_metadata_segment(
@@ -6493,6 +8818,48 @@ fn open_exact_length_artifact(path: &Path, expected_len: u64, name: &str) -> Res
         )));
     }
     Ok(file)
+}
+
+fn open_exact_length_artifact_with_pool(
+    path: &Path,
+    expected_len: u64,
+    name: &str,
+    fd_pool: Option<(
+        &hawdb_storage::file_io::ReadOnlyFilePool,
+        Option<hawdb_storage::file_io::SourceDirectoryIdentity>,
+    )>,
+    artifact_key: artifact_key::ArtifactKey,
+) -> Result<File> {
+    match fd_pool {
+        Some((pool, identity)) => {
+            let pin_factory = identity
+                .map(|id| root_registry::OrdinaryReaderPin::eviction_pin_factory(id, artifact_key));
+            File::open_pooled_read_only_with_pin(pool, path, expected_len, pin_factory).map_err(
+                |error| {
+                    if error.kind() == std::io::ErrorKind::InvalidData {
+                        HawDBError::or_stop(&error, || {
+                            HawDBError::Storage(format!("{name}: {error}"))
+                        })
+                    } else if error.kind() == std::io::ErrorKind::NotFound {
+                        // A derived Search artifact that the selector names is
+                        // gone. The graph is untouched, so this is damage to
+                        // the projection (the host degrades Search and
+                        // rebuilds), never a failure of the canonical store.
+                        HawDBError::SearchProjectionIntegrity {
+                            detail: format!("{name} is missing"),
+                            artifact: Some(hawdb_core::SearchProjectionArtifact {
+                                kind: name.to_string(),
+                                path: path.display().to_string(),
+                            }),
+                        }
+                    } else {
+                        error.into()
+                    }
+                },
+            )
+        }
+        None => open_exact_length_artifact(path, expected_len, name),
+    }
 }
 
 fn read_marker_lines_bounded(path: &Path, max_bytes: u64) -> Result<Vec<String>> {
@@ -6613,6 +8980,14 @@ fn read_search_range(file: &File, offset: u64, bytes: &mut [u8]) -> Result<()> {
             Err(error) if error.kind() == std::io::ErrorKind::UnexpectedEof => Err(
                 HawDBError::Storage("search range read reached an unexpected EOF".to_string()),
             ),
+            // A pooled artifact reopened by name after an eviction is gone: the
+            // projection is damaged, the canonical store is not.
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                Err(HawDBError::SearchProjectionIntegrity {
+                    detail: "a search artifact the selector names is missing".into(),
+                    artifact: None,
+                })
+            }
             Err(error) => Err(error.into()),
         }
     }
@@ -6623,6 +8998,24 @@ fn read_search_range(file: &File, offset: u64, bytes: &mut [u8]) -> Result<()> {
             "search out-of-core range reads are unsupported on this platform".to_string(),
         ))
     }
+}
+
+fn descriptor_segment_for_document<'a>(
+    segments: &'a [SearchSegmentDescriptorEntry],
+    id: &str,
+) -> Option<&'a SearchSegmentDescriptorEntry> {
+    let index = segments
+        .binary_search_by(|segment| {
+            if segment.last_document_id.as_str() < id {
+                CmpOrdering::Less
+            } else if segment.first_document_id.as_str() > id {
+                CmpOrdering::Greater
+            } else {
+                CmpOrdering::Equal
+            }
+        })
+        .ok()?;
+    segments.get(index)
 }
 
 #[cfg(feature = "vector-search")]
@@ -6637,3247 +9030,159 @@ pub(super) fn seal_resident_candidate(
 }
 
 #[cfg(test)]
-mod tests {
-    #[cfg(all(feature = "full-text-search", feature = "vector-search"))]
-    mod admitted_working;
-    #[cfg(feature = "full-text-search")]
-    mod bm25_windows;
-    #[cfg(feature = "full-text-search")]
-    mod candidate_budget;
-    #[cfg(feature = "full-text-search")]
-    mod long_query;
-    mod reader_admission;
-    #[cfg(feature = "full-text-search")]
-    mod span_budget;
-    mod target_admission;
-    #[cfg(feature = "full-text-search")]
-    mod text_seed;
-    mod value_summary_bounds;
-    mod vector_segments;
+mod tests;
 
+#[cfg(test)]
+#[path = "out_of_core/recovery_tests.rs"]
+mod recovery_tests;
+
+#[cfg(test)]
+mod slice17_buffer_tests {
     use super::*;
-    use crate::{
-        SearchFusionWeights, SearchLexicalFeasibilityCoverage, SearchLexicalFeasibilityMetrics,
-        SearchLexicalProductionQualificationReport, SearchProjectionCleanupOptions,
-    };
-    use std::io::{Seek, SeekFrom};
+    use std::io::Write;
+    use std::time::{SystemTime, UNIX_EPOCH};
 
-    fn load_artifact_closure(
-        root: &Path,
-        config: &SearchOutOfCoreConfig,
-        analyzer_lexicon: &SearchAnalyzerLexicon,
-        lexical_term_policy: SearchLexicalTermPolicy,
-        lexical_source_policy: SearchLexicalSourcePolicy,
-    ) -> Result<(
-        SearchOutOfCoreManifestBody,
-        Vec<SearchOutOfCoreSegmentReader>,
-        mutation_run::MutationVisibility,
-    )> {
-        let manifest_path = root.join(OUT_OF_CORE_MANIFEST_FILE);
-        let manifest_bytes = read_bounded_file(&manifest_path, MAX_OUT_OF_CORE_MANIFEST_BYTES)?;
-        let manifest = SearchOutOfCoreManifestBody::decode(&manifest_bytes)?;
-        let closure = load_artifact_closure_for_manifest(
-            root,
-            config,
-            analyzer_lexicon,
-            lexical_term_policy,
-            lexical_source_policy,
-            manifest,
-            None,
-        )?;
-        Ok((closure.manifest, closure.segments, closure.visibility))
-    }
-
-    static TEST_SEQUENCE: AtomicU64 = AtomicU64::new(0);
-
-    thread_local! {
-        // Each libtest thread owns its fresh fixture domains through cleanup.
-        // Existing unknown roots on Windows require conservative alias probes;
-        // fixtures must not borrow another concurrent test's exhausted domain.
-        static TEST_PROJECTS: std::cell::RefCell<Vec<hawdb_storage::file_descriptors::ProjectFileDescriptors>> = const { std::cell::RefCell::new(Vec::new()) };
-    }
-
-    pub(super) fn test_dir(name: &str) -> PathBuf {
-        let sequence = TEST_SEQUENCE.fetch_add(1, Ordering::Relaxed);
-        let path = crate::test_temp_dir().join(format!(
-            "hawdb-search-out-of-core-{name}-{}-{sequence}",
-            std::process::id()
+    #[test]
+    fn payload_range_into_reuses_buffer_long_to_short_and_clears_on_errors() {
+        let path = std::env::temp_dir().join(format!(
+            "hawdb_s17_payload_range_{}_{}.bin",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
         ));
-        let files = hawdb_storage::file_descriptors::ProjectFileDescriptors::acquire(
-            &path,
-            hawdb_storage::file_descriptors::DEFAULT_MAX_OPEN_FILES,
-        )
-        .unwrap();
-        TEST_PROJECTS.with_borrow_mut(|owners| owners.push(files));
-        path
-    }
+        let long_bytes = vec![0xA5u8; 4096];
+        let short_bytes = b"tiny".to_vec();
+        {
+            let mut file = File::create(&path).unwrap();
+            file.write_all(&long_bytes).unwrap();
+            file.write_all(&short_bytes).unwrap();
+            file.sync_all().unwrap();
+        }
+        let file = File::open(&path).unwrap();
+        let mut metrics = SearchOutOfCoreMetrics::default();
+        let mut buf = Vec::new();
 
-    pub(super) fn options(limit: usize, rank_window: Option<usize>) -> SearchQueryOptions {
-        SearchQueryOptions {
-            limit,
+        let long_range = SearchOutOfCoreRange {
             offset: 0,
-            rank_window,
-            fusion_weights: SearchFusionWeights::default(),
-            metadata_filters: BTreeMap::new(),
-            policy_epoch: None,
-        }
-    }
-
-    #[test]
-    fn resident_sidecar_producer_references_reject_installed_same_length_changes() {
-        check_resident_producer_changes(0..3);
-    }
-
-    #[test]
-    fn resident_segment_and_lexical_producer_references_reject_installed_same_length_changes() {
-        check_resident_producer_changes(3..7);
-    }
-
-    #[test]
-    fn resident_generation_snapshot_reference_rejects_installed_same_length_changes() {
-        check_resident_producer_changes(7..8);
-    }
-
-    fn check_resident_producer_changes(artifacts: std::ops::Range<usize>) {
-        for artifact in artifacts {
-            let path = test_dir("resident-sidecar-producer-reference");
-            let mut index = SearchIndex::open(&path).unwrap();
-            index.upsert(document(0, "team")).unwrap();
-            index.checkpoint().unwrap();
-            let selected = fs::read(path.join(OUT_OF_CORE_MANIFEST_FILE)).unwrap();
-            AFTER_RESIDENT_SIDECARS.with(|hook| hook.set(Some(artifact)));
-            let error = index.checkpoint().unwrap_err();
-            assert!(
-                error
-                    .to_string()
-                    .contains("differs from its producer reference"),
-                "artifact {artifact}: {error}"
-            );
-            assert_eq!(
-                fs::read(path.join(OUT_OF_CORE_MANIFEST_FILE)).unwrap(),
-                selected
-            );
-            assert_eq!(
-                SearchOutOfCoreReader::open(&path).unwrap().document_count(),
-                1
-            );
-            index.checkpoint().unwrap();
-            let bytes = fs::read(path.join(OUT_OF_CORE_MANIFEST_FILE)).unwrap();
-            let manifest = SearchOutOfCoreManifestBody::decode(&bytes).unwrap();
-            let segment = &manifest.segments[0];
-            let lexical_payload =
-                crate::lexical_projection::artifact_file(segment.objects.lexical_generation);
-            for (name, object) in [
-                (&segment.descriptor_file, segment.objects.descriptor),
-                (&segment.payload_file, segment.objects.payload),
-                (
-                    &segment.lexical_manifest_file,
-                    segment.objects.lexical_manifest,
-                ),
-                (&lexical_payload, segment.objects.lexical_payload),
-                (&segment.metadata_payload_file, segment.objects.metadata),
-                (&segment.vector_payload_file, segment.objects.vector),
-                (&segment.layout_file, segment.objects.layout),
-            ] {
-                assert_eq!(
-                    object,
-                    ArtifactObject::for_bytes(&fs::read(path.join(name)).unwrap())
-                );
-            }
-            assert_eq!(
-                SearchOutOfCoreReader::open(&path).unwrap().document_count(),
-                1
-            );
-            drop(index);
-            fs::remove_dir_all(path).unwrap();
-        }
-    }
-
-    #[test]
-    fn bound_artifact_read_retains_one_encoded_buffer() {
-        let _serial = crate::test_allocation::serial();
-        let root = test_dir("bound-artifact-allocation");
-        let path = root.join("artifact");
-        // Cross the final geometric growth boundary of a large descriptor.
-        let data = vec![b'x'; 17 * 1024 * 1024 + 4096];
-        fs::write(&path, &data).unwrap();
-        let checksum = checksum_bytes(&data);
-        // Shared descriptor state and droppable test hooks are fixture owners,
-        // so initialize them before tracking this read's encoded buffer.
-        drop(
-            read_bound_artifact(
-                &path,
-                data.len() as u64,
-                checksum,
-                64 * 1024 * 1024,
-                "allocation fixture",
-            )
-            .unwrap(),
-        );
-        let baseline = crate::test_allocation::live();
-        let (bytes, peak) = crate::test_allocation::measure(|| {
-            read_bound_artifact(
-                &path,
-                data.len() as u64,
-                checksum,
-                64 * 1024 * 1024,
-                "allocation fixture",
-            )
-            .unwrap()
-        });
-        assert_eq!(bytes, data);
-        let peak = peak.saturating_sub(baseline);
-        assert!(
-            peak <= data.len() + 64 * 1024,
-            "bound artifact retained {peak} allocated bytes for {} encoded bytes",
-            data.len()
-        );
-        drop(bytes);
-        assert_eq!(crate::test_allocation::live(), baseline);
-        fs::remove_dir_all(root).unwrap();
-    }
-
-    #[test]
-    #[cfg(any(unix, windows))]
-    fn search_range_adapter_preserves_exact_reads_and_eof_errors() {
-        let directory = test_dir("positioned-read-adapter");
-        let path = directory.join("range.hawdb");
-        let mut file = OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create_new(true)
-            .open(&path)
-            .unwrap();
-        file.write_all(b"abcdefgh").unwrap();
-        let mut bytes = [0; 4];
-        read_search_range(&file, 2, &mut bytes).unwrap();
-        assert_eq!(&bytes, b"cdef");
-        let error = read_search_range(&file, 6, &mut bytes).unwrap_err();
-        #[cfg(unix)]
-        assert_eq!(
-            error,
-            HawDBError::Storage("failed to fill whole buffer".to_string())
-        );
-        #[cfg(windows)]
-        assert_eq!(
-            error,
-            HawDBError::Storage("search range read reached an unexpected EOF".to_string())
-        );
-        assert_eq!(
-            read_search_range(&file, u64::MAX, &mut bytes).unwrap_err(),
-            HawDBError::Storage("read range end overflows u64".to_string())
-        );
-        drop(file);
-        fs::remove_file(path).unwrap();
-        fs::remove_dir(directory).unwrap();
-    }
-
-    fn document(number: usize, space: &str) -> SearchDocument {
-        SearchDocument {
-            id: format!("memory:{number:03}"),
-            title: std::iter::repeat_n("graph", number % 3 + 1)
-                .collect::<Vec<_>>()
-                .join(" "),
-            content: format!("storage memory document {number}"),
-            embedding: Some(vec![number as f32 + 1.0, (16 - number) as f32]),
-            metadata: BTreeMap::from([
-                ("kind".to_string(), "memory".to_string()),
-                ("external_id".to_string(), number.to_string()),
-                ("space_id".to_string(), space.to_string()),
-            ]),
-        }
-    }
-
-    fn production_identity() -> crate::ProductionQualificationIdentity {
-        crate::ProductionQualificationIdentity {
-            source_revision: "test-revision".to_string(),
-            rust_toolchain: "test-toolchain".to_string(),
-            target_os: "linux".to_string(),
-            target_arch: "x86_64".to_string(),
-            enabled_features: vec!["full-text-search".to_string(), "vector-search".to_string()],
-            durable_format_version: 1,
-            schema_version: 1,
-            configuration_digest: "test-config".to_string(),
-            deployment_profile: "production-replica".to_string(),
-            dataset_fingerprint: "test-dataset".to_string(),
-            canonical_graph_commit_epoch: 42,
-            policy_version: crate::PRODUCTION_QUALIFICATION_POLICY_VERSION,
-        }
-    }
-
-    fn assert_search_parity(expected: &SearchResultSet, actual: &SearchResultSet) {
-        assert_eq!(actual.total_hits, expected.total_hits);
-        assert_eq!(
-            actual.filtered_document_count,
-            expected.filtered_document_count
-        );
-        assert_eq!(actual.hits.len(), expected.hits.len());
-        for (actual, expected) in actual.hits.iter().zip(&expected.hits) {
-            assert_eq!(actual.id, expected.id);
-            assert_eq!(actual.vector_rank, expected.vector_rank);
-            assert_eq!(actual.text_rank, expected.text_rank);
-            assert!((actual.score - expected.score).abs() < 1e-12);
-            assert!((actual.vector_score - expected.vector_score).abs() < 1e-12);
-            assert!((actual.text_score - expected.text_score).abs() < 1e-12);
-            assert_eq!(actual.matched_terms, expected.matched_terms);
-            assert_eq!(actual.matched_spans, expected.matched_spans);
-        }
-    }
-
-    #[test]
-    fn out_of_core_text_vector_and_hybrid_match_resident_search() {
-        let path = test_dir("parity");
-        let mut index = SearchIndex::open(&path).unwrap();
-        for number in 0..12 {
-            index.upsert(document(number, "team")).unwrap();
-        }
-        index.checkpoint().unwrap();
-        let resident = SearchIndex::open(&path).unwrap();
-        let reader = SearchOutOfCoreReader::open(&path).unwrap();
-        assert_eq!(reader.document_count(), 12);
-        assert_eq!(reader.resident_document_count(), 0);
-        let hydrated = reader
-            .hydrate_documents(&["memory:003".to_string(), "memory:001".to_string()])
-            .unwrap();
-        assert_eq!(
-            hydrated
-                .documents
-                .iter()
-                .map(|document| document.id.as_str())
-                .collect::<Vec<_>>(),
-            vec!["memory:003", "memory:001"]
-        );
-        assert_eq!(hydrated.metrics.hydrated_documents, 2);
-
-        let query_embedding = [1.0, 0.5];
-        let modes: &[(SearchMode, Option<usize>)] = &[
-            #[cfg(feature = "full-text-search")]
-            (SearchMode::Text, None),
-            #[cfg(feature = "vector-search")]
-            (SearchMode::Vector, None),
-            #[cfg(all(feature = "full-text-search", feature = "vector-search"))]
-            (SearchMode::Hybrid, Some(6)),
-        ];
-        for &(mode, rank_window) in modes {
-            let options = options(5, rank_window);
-            let expected = resident
-                .try_search_with_options(
-                    "graph storage",
-                    Some(&query_embedding),
-                    mode,
-                    options.clone(),
-                )
-                .unwrap();
-            let actual = reader
-                .search_with_options("graph storage", Some(&query_embedding), mode, options)
-                .unwrap();
-            assert_search_parity(&expected, &actual.result);
-            assert!(actual.metrics.hydrated_documents <= 5);
-        }
-        fs::remove_dir_all(path).unwrap();
-    }
-
-    #[test]
-    #[cfg(feature = "full-text-search")]
-    fn out_of_core_text_search_uses_chinese_word_segmentation() {
-        let path = test_dir("chinese-tokenization");
-        let term = "\u{5206}\u{5e03}\u{5f0f}\u{7cfb}\u{7edf}";
-        let mut index = SearchIndex::open(&path).unwrap();
-        index
-            .upsert(SearchDocument {
-                id: "memory:cn".to_string(),
-                title: "\u{73b0}\u{4ee3}\u{5206}\u{5e03}\u{5f0f}\u{7cfb}\u{7edf}\u{6570}\u{636e}\u{5e93}\u{8bbe}\u{8ba1}".to_string(),
-                content: String::new(),
-                embedding: None,
-                metadata: BTreeMap::new(),
-            })
-            .unwrap();
-        index.checkpoint().unwrap();
-        let reader = SearchOutOfCoreReader::open(&path).unwrap();
-
-        let output = reader
-            .search_with_options(term, None, SearchMode::Text, options(10, None))
-            .unwrap();
-
-        assert_eq!(output.result.hits[0].id, "memory:cn");
-        assert!(output.result.hits[0]
-            .matched_terms
-            .iter()
-            .any(|token| token == term));
-        fs::remove_dir_all(path).unwrap();
-    }
-
-    #[test]
-    #[cfg(feature = "full-text-search")]
-    fn out_of_core_candidate_spill_applies_metadata_before_ranking() {
-        let path = test_dir("metadata");
-        let spill = path.join("spill");
-        let mut index = SearchIndex::open(&path).unwrap();
-        for number in 0..10 {
-            let space = if number < 4 { "team" } else { "private" };
-            index.upsert(document(number, space)).unwrap();
-        }
-        index.checkpoint().unwrap();
-        let config = SearchOutOfCoreConfig {
-            spill_directory: spill.clone(),
-            ..SearchOutOfCoreConfig::default()
-        };
-        let reader = SearchOutOfCoreReader::open_with_config(&path, config).unwrap();
-        let mut options = options(10, None);
-        options
-            .metadata_filters
-            .insert("space_id".to_string(), "team".to_string());
-        let output = reader
-            .search_with_options("graph", None, SearchMode::Text, options)
-            .unwrap();
-        assert_eq!(output.result.filtered_document_count, 4);
-        assert_eq!(output.result.total_hits, 4);
-        assert_eq!(
-            output.result.candidate_set.representation,
-            "spilled_sorted_document_ids"
-        );
-        assert!(output.metrics.candidate_spill_bytes > 0);
-        assert!(fs::read_dir(spill).unwrap().next().is_none());
-        fs::remove_dir_all(path).unwrap();
-    }
-
-    #[test]
-    #[cfg(all(feature = "full-text-search", feature = "vector-search"))]
-    fn out_of_core_filter_and_vector_scoring_do_not_hydrate_full_documents() {
-        let path = test_dir("sidecar-read-paths");
-        let mut index = SearchIndex::open(&path).unwrap();
-        for number in 0..4 {
-            index.upsert(document(number, "team")).unwrap();
-        }
-        index.checkpoint().unwrap();
-        let reader = SearchOutOfCoreReader::open(&path).unwrap();
-
-        let mut filtered = options(0, None);
-        filtered
-            .metadata_filters
-            .insert("space_id".to_string(), "team".to_string());
-        let text = reader
-            .search_with_options("graph", None, SearchMode::Text, filtered)
-            .unwrap();
-        assert_eq!(text.result.total_hits, 4);
-        assert!(text.metrics.metadata_segment_bytes_read > 0);
-        assert_eq!(text.metrics.vector_segment_bytes_read, 0);
-        assert_eq!(text.metrics.hydration_segment_bytes_read, 0);
-        assert_eq!(text.metrics.peak_segment_document_bytes, 0);
-
-        let vector = reader
-            .search_with_options("", Some(&[1.0, 0.5]), SearchMode::Vector, options(0, None))
-            .unwrap();
-        assert_eq!(vector.result.total_hits, 4);
-        assert_eq!(vector.metrics.metadata_segment_bytes_read, 0);
-        assert!(vector.metrics.vector_segment_bytes_read > 0);
-        assert_eq!(vector.metrics.hydration_segment_bytes_read, 0);
-        assert_eq!(vector.metrics.peak_segment_document_bytes, 0);
-        fs::remove_dir_all(path).unwrap();
-    }
-
-    /// Exact vector-only reads larger than a reader cap or their admitted
-    /// score entries are typed budget refusals, never storage faults (#1748).
-    #[test]
-    #[cfg(feature = "vector-search")]
-    fn out_of_core_exact_vector_window_and_hydration_caps_are_typed_budget_errors() {
-        let path = test_dir("exact-vector-caps");
-        let mut index = SearchIndex::open(&path).unwrap();
-        for number in 0..4 {
-            index.upsert(document(number, "team")).unwrap();
-        }
-        index.checkpoint().unwrap();
-        let reader = SearchOutOfCoreReader::open_with_config(
-            &path,
-            SearchOutOfCoreConfig {
-                max_score_entries: NonZeroUsize::new(8).unwrap(),
-                max_hydrated_documents: NonZeroUsize::new(2).unwrap(),
-                ..SearchOutOfCoreConfig::default()
-            },
-        )
-        .unwrap();
-        let exact = |limit: usize, rank_window: Option<usize>, working_bytes: usize| {
-            reader
-                .search_with_options_compressed_vector_projection_execution_options(
-                    "",
-                    Some(&[1.0, 0.5]),
-                    SearchMode::Vector,
-                    options(limit, rank_window),
-                    CompressedVectorSearchMode::Disabled,
-                    VectorSearchExecutionOptions::bounded(NonZeroUsize::MIN, working_bytes, None)
-                        .with_exact_search(),
-                )
-                .unwrap_err()
-        };
-        let assert_entries = |error: HawDBError, budget: u64, option: &str, text: &str| {
-            assert!(error.to_string().contains(text), "{error}");
-            match error {
-                HawDBError::ResourceBudgetExceeded(details) => {
-                    assert_eq!(details.resource, ResourceBudgetKind::MetadataEntries);
-                    assert_eq!(details.budget, budget, "{details:?}");
-                    assert_eq!(details.budget_option, option, "{details:?}");
-                }
-                other => panic!("{other:?}"),
-            }
-        };
-        assert_entries(
-            exact(3, None, 1 << 20),
-            2,
-            "SearchOutOfCoreConfig.max_hydrated_documents",
-            "search hydration requested 3 documents, exceeding 2",
-        );
-        assert_entries(
-            exact(1, Some(9), 1 << 20),
-            8,
-            MAX_SCORE_ENTRIES_OPTION,
-            "search rank window exceeds the admitted 8 score entries",
-        );
-        // 512 working bytes admit 512 / 128 / 2 = 2 scored documents.
-        assert_entries(
-            exact(2, None, 512),
-            2,
-            "VectorSearchExecutionOptions.max_working_bytes",
-            "search vector uniqueness check requires more than 2 document ids",
-        );
-        let unhydrated = SearchOutOfCoreReader::open_with_config(
-            &path,
-            SearchOutOfCoreConfig {
-                max_score_entries: NonZeroUsize::new(2).unwrap(),
-                ..SearchOutOfCoreConfig::default()
-            },
-        )
-        .unwrap();
-        assert_entries(
-            unhydrated
-                .search_with_options("", Some(&[1.0, 0.5]), SearchMode::Vector, options(3, None))
-                .unwrap_err(),
-            2,
-            MAX_SCORE_ENTRIES_OPTION,
-            "search page window requires 3 score entries, exceeding 2",
-        );
-        // An admission below one score entry pair refuses the window itself.
-        assert_entries(
-            exact(1, None, 256),
-            1,
-            "VectorSearchExecutionOptions.max_working_bytes",
-            "search vector uniqueness check requires more than 1 document ids",
-        );
-        assert_entries(
-            exact(2, None, 256),
-            1,
-            "VectorSearchExecutionOptions.max_working_bytes",
-            "search rank window exceeds the admitted 1 score entries",
-        );
-        fs::remove_dir_all(path).unwrap();
-    }
-
-    /// An offset and limit whose sum overflows is a caller mistake, not a
-    /// storage fault (#1754).
-    #[test]
-    #[cfg(feature = "full-text-search")]
-    fn out_of_core_offset_and_limit_overflow_is_a_semantic_error() {
-        let path = test_dir("offset-limit-overflow");
-        let mut index = SearchIndex::open(&path).unwrap();
-        index.upsert(document(0, "team")).unwrap();
-        index.checkpoint().unwrap();
-        let reader = SearchOutOfCoreReader::open(&path).unwrap();
-        let overflowing = SearchQueryOptions {
-            offset: usize::MAX,
-            ..options(1, None)
-        };
-        let error = reader
-            .search_with_options("storage", None, SearchMode::Text, overflowing.clone())
-            .unwrap_err();
-        assert!(matches!(error, HawDBError::Semantic(_)), "{error:?}");
-        let error = reader
-            .search_candidates_with_options("storage", None, SearchMode::Text, overflowing)
-            .unwrap_err();
-        assert!(matches!(error, HawDBError::Semantic(_)), "{error:?}");
-        drop(reader);
-        fs::remove_dir_all(path).unwrap();
-    }
-
-    #[test]
-    #[cfg(feature = "vector-search")]
-    fn out_of_core_vector_execution_options_enforce_memory_and_cancellation() {
-        for diskann in [false, true] {
-            check_vector_execution_options(diskann);
-        }
-    }
-
-    #[cfg(feature = "vector-search")]
-    fn check_vector_execution_options(diskann: bool) {
-        let path = test_dir("vector-execution-options");
-        let mut index = SearchIndex::open(&path).unwrap();
-        if !diskann {
-            index.set_rabitq_projection_build_options(Default::default());
-        }
-        index.upsert(document(0, "team")).unwrap();
-        index.checkpoint().unwrap();
-        let reader = SearchOutOfCoreReader::open(&path).unwrap();
-
-        let memory_error = reader
-            .search_with_options_compressed_vector_projection_execution_options(
-                "",
-                Some(&[1.0, 0.5]),
-                SearchMode::Vector,
-                options(1, None),
-                CompressedVectorSearchMode::Disabled,
-                VectorSearchExecutionOptions::bounded(NonZeroUsize::MIN, 64, None),
-            )
-            .unwrap_err();
-        if diskann {
-            assert!(
-                matches!(&memory_error, HawDBError::ResourceBudgetExceeded(details)
-                    if details.resource == hawdb_core::ResourceBudgetKind::MemoryBytes),
-                "{memory_error:?}"
-            );
-        } else {
-            assert!(
-                matches!(&memory_error, HawDBError::ResourceBudgetExceeded(details)
-                    if details.resource == hawdb_core::ResourceBudgetKind::MetadataEntries
-                        && details.budget == 0
-                        && details.budget_option
-                            == "VectorSearchExecutionOptions.max_working_bytes"),
-                "{memory_error:?}"
-            );
-            assert!(memory_error
-                .to_string()
-                .contains("uniqueness check exceeds the admitted working memory"));
-        }
-
-        let cancellation = crate::RuntimeCancellationToken::new();
-        let task_context = crate::RuntimeTaskContext::without_deadline(cancellation.clone());
-        assert!(cancellation.cancel());
-        let cancellation_error = reader
-            .search_with_options_compressed_vector_projection_execution_options(
-                "",
-                Some(&[1.0, 0.5]),
-                SearchMode::Vector,
-                options(1, None),
-                CompressedVectorSearchMode::Disabled,
-                VectorSearchExecutionOptions::bounded(NonZeroUsize::MIN, 1024, Some(&task_context)),
-            )
-            .unwrap_err();
-        assert!(cancellation_error.to_string().contains("cancelled"));
-        fs::remove_dir_all(path).unwrap();
-    }
-
-    #[cfg(all(feature = "acl", feature = "full-text-search"))]
-    #[test]
-    fn out_of_core_acl_excludes_hidden_documents_from_bm25_candidates() {
-        let path = test_dir("acl");
-        let mut reference = SearchIndex::in_memory();
-        let mut index = SearchIndex::open(&path).unwrap();
-        for number in 0..2 {
-            let allowed = document(number, "team");
-            reference.upsert(allowed.clone()).unwrap();
-            index.upsert(allowed).unwrap();
-        }
-        let mut hidden = document(9, "private");
-        hidden.title = "graph graph graph graph graph graph".to_string();
-        index.upsert(hidden).unwrap();
-        index.checkpoint().unwrap();
-        let expected = reference
-            .try_search_with_options("graph", None, SearchMode::Text, options(10, None))
-            .unwrap();
-        let mut reader = SearchOutOfCoreReader::open(&path).unwrap();
-        reader.set_runtime_capabilities(
-            RuntimeCapabilities::default().with(RuntimeCapability::AccessControl, true),
-        );
-        let actual = reader
-            .search_with_options_access_control(
-                "graph",
-                None,
-                SearchMode::Text,
-                options(10, None),
-                SearchAccessControlContext::visibility_scopes(7, "space_id", ["team"]),
-            )
-            .unwrap();
-        assert_eq!(actual.result.total_hits, expected.total_hits);
-        assert_eq!(actual.result.hits.len(), expected.hits.len());
-        for (actual, expected) in actual.result.hits.iter().zip(&expected.hits) {
-            assert_eq!(actual.id, expected.id);
-            assert_eq!(actual.text_rank, expected.text_rank);
-            assert_eq!(actual.matched_terms, expected.matched_terms);
-            assert_eq!(actual.matched_spans, expected.matched_spans);
-        }
-        assert_eq!(actual.result.candidate_set.filtered_out_count, 1);
-        fs::remove_dir_all(path).unwrap();
-    }
-
-    #[cfg(all(feature = "acl", feature = "full-text-search"))]
-    #[test]
-    fn out_of_core_access_control_caller_mistakes_are_semantic_errors() {
-        let path = test_dir("acl-caller-mistakes");
-        let mut index = SearchIndex::open(&path).unwrap();
-        index.upsert(document(0, "team")).unwrap();
-        index.checkpoint().unwrap();
-        let mut reader = SearchOutOfCoreReader::open(&path).unwrap();
-        reader.set_runtime_capabilities(
-            RuntimeCapabilities::default().with(RuntimeCapability::AccessControl, true),
-        );
-        let search = |policy_epoch, access_control| {
-            reader.search_with_options_access_control(
-                "graph",
-                None,
-                SearchMode::Text,
-                SearchQueryOptions {
-                    policy_epoch,
-                    ..options(10, None)
-                },
-                access_control,
-            )
-        };
-        // A matching epoch and a valid context still search.
-        search(
-            Some(7),
-            SearchAccessControlContext::visibility_scopes(7, "space_id", ["team"]),
-        )
-        .unwrap();
-        // A mismatched epoch or a malformed context is the caller's mistake,
-        // not a storage fault (#1767).
-        for (policy_epoch, access_control) in
-            SearchAccessControlContext::invalid_requests_for_test()
-        {
-            let error = search(policy_epoch, access_control.clone()).unwrap_err();
-            assert!(
-                matches!(error, HawDBError::Semantic(_)),
-                "{access_control:?}: {error:?}"
-            );
-        }
-        drop(reader);
-        fs::remove_dir_all(path).unwrap();
-    }
-
-    #[test]
-    #[cfg(feature = "full-text-search")]
-    fn out_of_core_hydration_and_candidate_budgets_fail_closed() {
-        let path = test_dir("budgets");
-        let mut index = SearchIndex::open(&path).unwrap();
-        let mut large = document(0, "team");
-        large.content = "graph ".repeat(256);
-        index.upsert(large).unwrap();
-        index.checkpoint().unwrap();
-
-        let hydration_config = SearchOutOfCoreConfig {
-            max_hydrated_bytes: NonZeroU64::new(32).unwrap(),
-            ..SearchOutOfCoreConfig::default()
-        };
-        let hydration_reader =
-            SearchOutOfCoreReader::open_with_config(&path, hydration_config).unwrap();
-        let error = hydration_reader
-            .search_with_options("graph", None, SearchMode::Text, options(1, None))
-            .unwrap_err();
-        assert!(error.to_string().contains("search hydration requires"));
-        assert!(matches!(
-            error,
-            HawDBError::ResourceBudgetExceeded(details)
-                if details.budget_option == "SearchOutOfCoreConfig.max_hydrated_bytes"
-        ));
-
-        let span_config = SearchOutOfCoreConfig {
-            max_matched_spans: NonZeroUsize::new(1).unwrap(),
-            ..SearchOutOfCoreConfig::default()
-        };
-        let span_reader = SearchOutOfCoreReader::open_with_config(&path, span_config).unwrap();
-        let error = span_reader
-            .search_with_options("graph", None, SearchMode::Text, options(1, None))
-            .unwrap_err();
-        assert!(error
-            .to_string()
-            .contains("matched-span hydration exceeded"));
-
-        let spill_config = SearchOutOfCoreConfig {
-            spill_directory: path.join("spill-budget"),
-            max_candidate_spill_bytes: NonZeroU64::new(1).unwrap(),
-            ..SearchOutOfCoreConfig::default()
-        };
-        let spill_reader = SearchOutOfCoreReader::open_with_config(&path, spill_config).unwrap();
-        let mut filtered = options(1, None);
-        filtered
-            .metadata_filters
-            .insert("space_id".to_string(), "team".to_string());
-        let error = spill_reader
-            .search_with_options("graph", None, SearchMode::Text, filtered)
-            .unwrap_err();
-        assert!(error.to_string().contains("candidate spill requires"));
-        fs::remove_dir_all(path).unwrap();
-    }
-
-    #[test]
-    fn out_of_core_segment_corruption_fails_during_late_hydration() {
-        let path = test_dir("corruption");
-        let mut index = SearchIndex::open(&path).unwrap();
-        index.upsert(document(0, "team")).unwrap();
-        index.checkpoint().unwrap();
-        let reader = SearchOutOfCoreReader::open(&path).unwrap();
-        let payload_path = path.join(
-            &reader
-                .manifest
-                .segments
-                .first()
-                .expect("manifest has a segment")
-                .payload_file,
-        );
-        let mut file = OpenOptions::new()
-            .read(true)
-            .write(true)
-            .open(payload_path)
-            .unwrap();
-        file.seek(SeekFrom::Start(0)).unwrap();
-        file.write_all(b"X").unwrap();
-        file.sync_all().unwrap();
-        #[cfg(feature = "full-text-search")]
-        {
-            let unhydrated = reader
-                .search_with_options("graph", None, SearchMode::Text, options(0, None))
-                .unwrap();
-            assert_eq!(unhydrated.result.total_hits, 1);
-            assert_eq!(unhydrated.metrics.hydration_segment_bytes_read, 0);
-            let error = reader
-                .search_with_options("graph", None, SearchMode::Text, options(1, None))
-                .unwrap_err();
-            assert!(error.to_string().contains("payload checksum mismatch"));
-        }
-        let error = reader
-            .hydrate_documents(&[document(0, "team").id])
-            .unwrap_err();
-        assert!(error.to_string().contains("payload checksum mismatch"));
-        drop(file);
-        drop(reader);
-        fs::remove_dir_all(path).unwrap();
-    }
-
-    #[test]
-    fn out_of_core_reader_rejects_duplicate_manifest_segment_ids() {
-        let path = test_dir("multiple-manifest-segments");
-        let mut index = SearchIndex::open(&path).unwrap();
-        index.upsert(document(0, "team")).unwrap();
-        index.checkpoint().unwrap();
-
-        let manifest_path = path.join(OUT_OF_CORE_MANIFEST_FILE);
-        let envelope: SearchOutOfCoreManifestEnvelope =
-            serde_json::from_slice(&fs::read(&manifest_path).unwrap()).unwrap();
-        let mut body = envelope.body;
-        let duplicate = body.segments[0].clone();
-        body.segments.push(duplicate);
-        let body_bytes = serde_json::to_vec(&body).unwrap();
-        let bytes = serde_json::to_vec(&SearchOutOfCoreManifestEnvelope {
-            body,
-            checksum: checksum_bytes(&body_bytes),
-        })
-        .unwrap();
-        fs::write(&manifest_path, bytes).unwrap();
-
-        let error = SearchOutOfCoreReader::open(&path).unwrap_err();
-        assert!(error.to_string().contains("duplicate segment ids"));
-        fs::remove_dir_all(path).unwrap();
-    }
-
-    #[test]
-    #[cfg(feature = "full-text-search")]
-    fn out_of_core_reader_and_generation_update_reject_duplicate_manifest_documents() {
-        let path = test_dir("duplicate-segment-documents");
-        let mut index = SearchIndex::open(&path).unwrap();
-        index.upsert(document(0, "team")).unwrap();
-        index.checkpoint().unwrap();
-
-        let manifest_path = path.join(OUT_OF_CORE_MANIFEST_FILE);
-        let envelope: SearchOutOfCoreManifestEnvelope =
-            serde_json::from_slice(&fs::read(&manifest_path).unwrap()).unwrap();
-        let mut body = envelope.body;
-        let mut duplicate = body.segments[0].clone();
-        duplicate.segment_id = 1;
-        body.segments.push(duplicate);
-        body.document_count = 2;
-        let body_bytes = serde_json::to_vec(&body).unwrap();
-        let bytes = serde_json::to_vec(&SearchOutOfCoreManifestEnvelope {
-            body,
-            checksum: checksum_bytes(&body_bytes),
-        })
-        .unwrap();
-        fs::write(&manifest_path, &bytes).unwrap();
-
-        let reader = SearchOutOfCoreReader::open(&path).unwrap();
-        let error = reader
-            .search_with_options("graph", None, SearchMode::Text, options(1, None))
-            .unwrap_err();
-        assert!(error.to_string().contains("duplicate document"));
-        let error = reader
-            .hydrate_documents(&[document(0, "team").id])
-            .unwrap_err();
-        assert!(error.to_string().contains("duplicate document"));
-        #[cfg(feature = "vector-search")]
-        {
-            let error = reader
-                .search_with_options("", Some(&[1.0, 16.0]), SearchMode::Vector, options(1, None))
-                .unwrap_err();
-            assert!(error.to_string().contains("duplicate document"));
-        }
-        let error = SearchOutOfCoreGenerationWriter::prepare_delta(
-            &reader,
-            crate::SearchProjectionDelta::default(),
-            Default::default(),
-        )
-        .unwrap_err();
-        assert!(error
-            .to_string()
-            .contains("duplicate document content artifacts"));
-        assert_eq!(fs::read(&manifest_path).unwrap(), bytes);
-        fs::remove_dir_all(path).unwrap();
-    }
-
-    #[cfg(feature = "full-text-search")]
-    fn publish_two_artifact_manifest(
-        path: &Path,
-        initial_document: SearchDocument,
-        next_document: SearchDocument,
-    ) {
-        publish_two_artifact_manifest_with_options(
-            path,
-            initial_document,
-            Default::default(),
-            next_document,
-            Default::default(),
-        );
-    }
-
-    #[cfg(feature = "full-text-search")]
-    fn publish_two_artifact_manifest_with_options(
-        path: &Path,
-        initial_document: SearchDocument,
-        initial_options: SearchOutOfCoreGenerationBuildOptions,
-        next_document: SearchDocument,
-        next_options: SearchOutOfCoreGenerationBuildOptions,
-    ) {
-        publish_two_artifact_manifest_with_initial_documents(
-            path,
-            vec![initial_document],
-            initial_options,
-            next_document,
-            next_options,
-        );
-    }
-
-    #[cfg(feature = "full-text-search")]
-    fn publish_two_artifact_manifest_with_initial_documents(
-        path: &Path,
-        initial_documents: Vec<SearchDocument>,
-        mut initial_options: SearchOutOfCoreGenerationBuildOptions,
-        next_document: SearchDocument,
-        mut next_options: SearchOutOfCoreGenerationBuildOptions,
-    ) {
-        // This family qualifies legacy layered RaBitQ, including mixed
-        // quantization and budget fallback. Default graphs have their own CRUD
-        // and pin/reopen family in generation_writer::tests::diskann.
-        initial_options.vector_backend = None;
-        next_options.vector_backend = None;
-        let mut initial = SearchOutOfCoreGenerationWriter::create(path, initial_options).unwrap();
-        for document in initial_documents {
-            initial.push(document).unwrap();
-        }
-        initial.finish().unwrap();
-
-        // Ordinary readers do not register GC pins. Retain an admitted private
-        // capture until the combined manifest selects the first closure again.
-        let initial_capture = {
-            use crate::build_memory::read::{ReadAdmission, ReadPermit};
-            let reader = SearchOutOfCoreReader::open(path).unwrap();
-            let governor = crate::build_memory::read::tests::governor();
-            let permit = governor
-                .try_admit(
-                    hawdb_qos::RuntimeWorkRequest::background_maintenance(8 << 20)
-                        .with_io_wave_slots(1),
-                )
-                .unwrap();
-            let task = permit.bind_task_context(Default::default());
-            let memory = crate::build_memory::BuildMemory::new(&task).unwrap();
-            let admission = ReadAdmission {
-                memory: &memory,
-                task: &task,
-                permit: ReadPermit::Governed(&permit),
-            };
-            admitted_root::open(admitted_root::OpenContext {
-                root: path,
-                config: reader.config.clone(),
-                analyzer_lexicon: reader.analyzer_lexicon.clone(),
-                lexical_term_policy: reader.lexical_term_policy,
-                lexical_source_policy: reader.lexical_source_policy,
-                admission: Some(&admission),
-                project: Some(&reader._project_files),
-                max_artifact_read_bytes: 32 << 20,
-                publication: None,
-                stationary: None,
-                expected_stationary_manifest: None,
-            })
-            .unwrap()
-        };
-        let manifest_path = path.join(OUT_OF_CORE_MANIFEST_FILE);
-        let initial_manifest: SearchOutOfCoreManifestEnvelope =
-            serde_json::from_slice(&fs::read(&manifest_path).unwrap()).unwrap();
-        let initial_segment = initial_manifest
-            .body
-            .segments
-            .into_iter()
-            .next()
-            .expect("initial manifest has one segment");
-
-        let mut next = SearchOutOfCoreGenerationWriter::create(path, next_options).unwrap();
-        next.push(next_document).unwrap();
-        next.finish().unwrap();
-        if let Some(name) = &initial_segment.rabitq_artifact_file {
-            assert!(
-                path.join(name).is_file(),
-                "the captured first segment must survive replacement cleanup"
-            );
-        }
-
-        let next_manifest: SearchOutOfCoreManifestEnvelope =
-            serde_json::from_slice(&fs::read(&manifest_path).unwrap()).unwrap();
-        let mut body = next_manifest.body;
-        let mut next_segment = body.segments.pop().expect("next manifest has one segment");
-        next_segment.segment_id = 1;
-        body.segments = vec![initial_segment, next_segment];
-        body.document_count = body
-            .segments
-            .iter()
-            .map(|segment| segment.document_count)
-            .sum();
-        body.documents_digest = body.segments.iter().fold(0, |digest, segment| {
-            crate::lexical_projection::DocumentsDigest::combine(digest, segment.documents_digest)
-        });
-        let body_bytes = serde_json::to_vec(&body).unwrap();
-        fs::write(
-            &manifest_path,
-            serde_json::to_vec(&SearchOutOfCoreManifestEnvelope {
-                body,
-                checksum: checksum_bytes(&body_bytes),
-            })
-            .unwrap(),
-        )
-        .unwrap();
-        drop(initial_capture);
-    }
-
-    fn install_delete_mutation_run(
-        path: &Path,
-        document: &SearchDocument,
-        target_segment_id: u64,
-        run_generation: u64,
-    ) {
-        install_edited_mutation_run(path, document, target_segment_id, run_generation, |_| {});
-    }
-
-    #[cfg(feature = "full-text-search")]
-    fn install_delete_mutation_runs(
-        path: &Path,
-        targets: &[(&SearchDocument, u64)],
-        run_generation: u64,
-    ) {
-        let reader = SearchOutOfCoreReader::open(path).unwrap();
-        let entries = targets
-            .iter()
-            .map(|(document, target_segment_id)| {
-                Ok(mutation_run::SearchMutationRunEntry {
-                    document_id: document.id.clone(),
-                    target_segment_id: *target_segment_id,
-                    operation: mutation_run::SearchMutationOperation::Delete,
-                    retraction: mutation_run::SearchMutationRetraction::from_document(
-                        document,
-                        &reader.segments[0].lexical_projection,
-                        &SearchAnalyzerLexicon::default(),
-                    )?,
-                })
-            })
-            .collect::<Result<Vec<_>>>()
-            .unwrap();
-        let manifest_path = path.join(OUT_OF_CORE_MANIFEST_FILE);
-        let envelope: SearchOutOfCoreManifestEnvelope =
-            serde_json::from_slice(&fs::read(&manifest_path).unwrap()).unwrap();
-        let mut manifest = envelope.body;
-        let mut documents_digest = manifest.segments.iter().fold(0, |digest, segment| {
-            crate::lexical_projection::DocumentsDigest::combine(digest, segment.documents_digest)
-        });
-        for entry in &entries {
-            documents_digest = crate::lexical_projection::DocumentsDigest::replace(
-                documents_digest,
-                entry.retraction.documents_digest,
-                0,
-            );
-        }
-        let analyzer_digest = lexical_analyzer_digest(&SearchAnalyzerLexicon::default());
-        let run_body =
-            mutation_run::SearchMutationRunBody::new(manifest.generation, analyzer_digest, entries)
-                .unwrap();
-        let run_bytes = run_body.encode().unwrap();
-        let run_file = mutation_run::artifact_file(run_generation);
-        fs::write(path.join(&run_file), &run_bytes).unwrap();
-        manifest.mutation_runs = vec![SearchOutOfCoreMutationRunManifest {
-            object: ArtifactObject::for_bytes(&run_bytes),
-            generation: manifest.generation,
-            file: run_file,
-            len: run_bytes.len() as u64,
-            checksum: checksum_bytes(&run_bytes),
-            entry_count: targets.len(),
-            analyzer_digest,
-        }];
-        manifest.document_count = manifest.document_count.checked_sub(targets.len()).unwrap();
-        manifest.documents_digest = documents_digest;
-        let body_bytes = serde_json::to_vec(&manifest).unwrap();
-        fs::write(
-            manifest_path,
-            serde_json::to_vec(&SearchOutOfCoreManifestEnvelope {
-                body: manifest,
-                checksum: checksum_bytes(&body_bytes),
-            })
-            .unwrap(),
-        )
-        .unwrap();
-    }
-
-    fn install_edited_mutation_run(
-        path: &Path,
-        document: &SearchDocument,
-        target_segment_id: u64,
-        run_generation: u64,
-        edit: impl FnOnce(&mut mutation_run::SearchMutationRunEntry),
-    ) {
-        let reader = SearchOutOfCoreReader::open(path).unwrap();
-        let mut entry = mutation_run::SearchMutationRunEntry {
-            document_id: document.id.clone(),
-            target_segment_id,
-            operation: mutation_run::SearchMutationOperation::Delete,
-            retraction: mutation_run::SearchMutationRetraction::from_document(
-                document,
-                &reader.segments[0].lexical_projection,
-                &SearchAnalyzerLexicon::default(),
-            )
-            .unwrap(),
-        };
-        edit(&mut entry);
-        // Recompute both envelope checksums and the manifest aggregate identity.
-        // Invalid fixtures must reach target verification, not fail a checksum.
-        let document_digest = entry.retraction.documents_digest;
-        let manifest_path = path.join(OUT_OF_CORE_MANIFEST_FILE);
-        let envelope: SearchOutOfCoreManifestEnvelope =
-            serde_json::from_slice(&fs::read(&manifest_path).unwrap()).unwrap();
-        let mut manifest = envelope.body;
-        manifest.generation = run_generation;
-        let analyzer_digest = lexical_analyzer_digest(&SearchAnalyzerLexicon::default());
-        let run_body = mutation_run::SearchMutationRunBody::new(
-            manifest.generation,
-            analyzer_digest,
-            vec![entry],
-        )
-        .unwrap();
-        let run_bytes = run_body.encode().unwrap();
-        let run_file = mutation_run::artifact_file(manifest.generation);
-        fs::write(path.join(&run_file), &run_bytes).unwrap();
-        manifest.mutation_runs = vec![SearchOutOfCoreMutationRunManifest {
-            object: ArtifactObject::for_bytes(&run_bytes),
-            generation: manifest.generation,
-            file: run_file,
-            len: run_bytes.len() as u64,
-            checksum: checksum_bytes(&run_bytes),
+            length: long_bytes.len() as u64,
+            checksum: checksum_bytes(&long_bytes),
             entry_count: 1,
-            analyzer_digest,
-        }];
-        manifest.document_count = manifest.document_count.checked_sub(1).unwrap();
-        manifest.documents_digest = crate::lexical_projection::DocumentsDigest::replace(
-            manifest.segments.iter().fold(0, |digest, segment| {
-                crate::lexical_projection::DocumentsDigest::combine(
-                    digest,
-                    segment.documents_digest,
-                )
-            }),
-            document_digest,
-            0,
-        );
-        let body_bytes = serde_json::to_vec(&manifest).unwrap();
-        fs::write(
-            manifest_path,
-            serde_json::to_vec(&SearchOutOfCoreManifestEnvelope {
-                body: manifest,
-                checksum: checksum_bytes(&body_bytes),
-            })
-            .unwrap(),
+        };
+        read_out_of_core_payload_range_into(
+            &file,
+            long_range,
+            1,
+            "postings",
+            &mut metrics,
+            &mut buf,
         )
         .unwrap();
-    }
+        assert_eq!(buf, long_bytes);
+        let orig_ptr = buf.as_ptr();
+        let orig_cap = buf.capacity();
 
-    #[test]
-    fn out_of_core_reader_validates_mutation_run_artifact_closure() {
-        let path = test_dir("mutation-run-artifact-closure");
-        let document = document(0, "team");
-        let mut index = SearchIndex::open(&path).unwrap();
-        index.upsert(document.clone()).unwrap();
-        index.checkpoint().unwrap();
-        let old_reader = SearchOutOfCoreReader::open(&path).unwrap();
-        install_delete_mutation_run(&path, &document, 0, 2);
+        // Short read reuses the exact allocation with no trailing bytes from the long read.
+        let short_range = SearchOutOfCoreRange {
+            offset: long_bytes.len() as u64,
+            length: short_bytes.len() as u64,
+            checksum: checksum_bytes(&short_bytes),
+            entry_count: 1,
+        };
+        read_out_of_core_payload_range_into(
+            &file,
+            short_range,
+            2,
+            "postings",
+            &mut metrics,
+            &mut buf,
+        )
+        .unwrap();
+        assert_eq!(buf.as_ptr(), orig_ptr);
+        assert_eq!(buf.capacity(), orig_cap);
+        assert_eq!(buf, short_bytes);
 
-        // Integrity/cleanup and the public reader must agree on the complete
-        // closure: the deleted physical version is retained for target-bound
-        // validation but is not visible through hydration or search.
-        let manifest: SearchOutOfCoreManifestEnvelope =
-            serde_json::from_slice(&fs::read(path.join(OUT_OF_CORE_MANIFEST_FILE)).unwrap())
-                .unwrap();
-        let limited = SearchOutOfCoreReader::open_with_config(
-            &path,
-            SearchOutOfCoreConfig {
-                max_mutation_run_bytes: NonZeroU64::new(manifest.body.mutation_runs[0].len - 1)
-                    .unwrap(),
-                ..SearchOutOfCoreConfig::default()
-            },
+        // Checksum mismatch clears buffer so stale bytes never remain.
+        let bad_checksum = SearchOutOfCoreRange {
+            checksum: short_range.checksum.wrapping_add(1),
+            ..short_range
+        };
+        let err = read_out_of_core_payload_range_into(
+            &file,
+            bad_checksum,
+            3,
+            "postings",
+            &mut metrics,
+            &mut buf,
         )
         .unwrap_err();
-        assert!(limited
-            .to_string()
-            .contains("mutation-run artifact exceeds the configured read budget"));
-        let reopened = SearchOutOfCoreReader::open(&path).unwrap();
-        assert_eq!(reopened.document_count(), 0);
-        assert!(reopened
-            .hydrate_documents(std::slice::from_ref(&document.id))
-            .is_err());
-        let (validated, _, _) = load_artifact_closure(
-            &path,
-            &SearchOutOfCoreConfig::default(),
-            &SearchAnalyzerLexicon::default(),
-            SearchLexicalTermPolicy::default(),
-            SearchLexicalSourcePolicy::default(),
+        assert!(matches!(err, HawDBError::SearchProjectionIntegrity { .. }));
+        assert!(buf.is_empty());
+
+        // Populate again, then verify short/EOF read error also clears buffer.
+        read_out_of_core_payload_range_into(
+            &file,
+            short_range,
+            4,
+            "postings",
+            &mut metrics,
+            &mut buf,
         )
         .unwrap();
-        assert_eq!(validated.document_count, 0);
-        let generations = published_artifact_generations(&path, &SearchAnalyzerLexicon::default())
-            .unwrap()
-            .unwrap();
-        assert_eq!(generations.active_generation, 2);
-        assert_eq!(generations.lexical_generations, BTreeSet::from([1]));
-        assert_eq!(generations.out_of_core_generations, BTreeSet::from([1]));
-        assert_eq!(generations.mutation_run_generations, BTreeSet::from([2]));
-
-        let cleanup = index.retry_projection_cleanup(SearchProjectionCleanupOptions::default());
-        assert_eq!(cleanup.generation_discovery_failures, 0);
-        assert!(!cleanup.retry_required, "{cleanup:?}");
-        assert!(path.join(&manifest.body.mutation_runs[0].file).is_file());
-        assert_eq!(
-            old_reader
-                .hydrate_documents(std::slice::from_ref(&document.id))
-                .unwrap()
-                .documents,
-            vec![document.clone()]
-        );
-
-        fs::write(
-            path.join(&manifest.body.mutation_runs[0].file),
-            b"corrupt mutation run",
-        )
-        .unwrap();
-        let error = SearchOutOfCoreReader::open(&path).unwrap_err();
-        assert!(error
-            .to_string()
-            .contains("mutation-run artifact length or checksum mismatch"));
-        fs::remove_dir_all(path).unwrap();
-    }
-
-    #[test]
-    fn mutation_publication_recovery_ignores_orphaned_run_after_manifest_failure() {
-        let path = test_dir("mutation-publication-recovery");
-        let document = document(0, "team");
-        let mut index = SearchIndex::open(&path).unwrap();
-        index.upsert(document.clone()).unwrap();
-        index.checkpoint().unwrap();
-
-        install_delete_mutation_run(&path, &document, 0, 2);
-        let active_manifest = path.join(OUT_OF_CORE_MANIFEST_FILE);
-        let published = fs::read(&active_manifest).unwrap();
-        let envelope: SearchOutOfCoreManifestEnvelope = serde_json::from_slice(&published).unwrap();
-        let mutation_run = envelope.body.mutation_runs[0].file.clone();
-        fs::copy(
-            path.join(&mutation_run),
-            path.join(mutation_run::artifact_file(3)),
-        )
-        .unwrap();
-
-        // A process crash after the run file is durable but before the
-        // manifest publish must leave the previous committed generation
-        // selectable. Recovery must not infer a mutation closure from the
-        // orphaned artifact alone.
-        fs::write(&active_manifest, b"torn manifest tail").unwrap();
-        drop(index);
-        let mut retry = SearchOutOfCoreGenerationWriter::create(&path, Default::default()).unwrap();
-        retry.push(document.clone()).unwrap();
-        let report = retry.finish().unwrap();
-        assert_eq!(report.generation, 2);
-        let recovered = SearchOutOfCoreReader::open(&path).unwrap();
-        assert_eq!(recovered.generation(), 2);
-        assert_eq!(recovered.document_count(), 1);
-        assert_eq!(
-            recovered
-                .hydrate_documents(std::slice::from_ref(&document.id))
-                .unwrap()
-                .documents,
-            vec![document]
-        );
-        drop(recovered);
-
-        assert!(path.join(mutation_run::artifact_file(3)).exists());
-        let active: SearchOutOfCoreManifestEnvelope =
-            serde_json::from_slice(&fs::read(&active_manifest).unwrap()).unwrap();
-        assert!(active
-            .body
-            .mutation_runs
-            .iter()
-            .all(|run| run.generation != 3));
-        fs::remove_dir_all(path).unwrap();
-    }
-
-    // Test the shared read implementation through the public constructor. The
-    // mutation writer and compaction lifecycle remain covered separately.
-    #[cfg(feature = "full-text-search")]
-    fn mutation_reader_for_test(path: &Path) -> SearchOutOfCoreReader {
-        SearchOutOfCoreReader::open(path).unwrap()
-    }
-
-    #[test]
-    #[cfg(feature = "full-text-search")]
-    fn reader_refresh_validates_only_new_retractions_without_compaction() {
-        let path = test_dir("refresh-uncompacted-history");
-        let mut writer =
-            SearchOutOfCoreGenerationWriter::create(&path, Default::default()).unwrap();
-        writer.push(document(0, "team")).unwrap();
-        writer.push(document(1, "team")).unwrap();
-        writer.finish().unwrap();
-        let mut reader = SearchOutOfCoreReader::open(&path).unwrap();
-        let original = reader.primary_segment().clone();
-        for round in 0..24 {
-            let row = crate::SearchProjectionRow {
-                kind: crate::SearchProjectionKind::Memory,
-                external_id: "000".into(),
-                title: format!("graph revision {round}"),
-                body: "graph refresh history ".repeat(32),
-                embedding: Some(vec![1.0, round as f32]),
-                source_id: None,
-                metadata: BTreeMap::new(),
-            };
-            SearchOutOfCoreGenerationWriter::prepare_delta(
-                &reader,
-                crate::SearchProjectionDelta {
-                    upserts: vec![row.clone()],
-                    ..Default::default()
-                },
-                Default::default(),
-            )
-            .unwrap()
-            .finish()
-            .unwrap();
-            let report = reader.refresh().unwrap();
-            assert!(report.generation_changed);
-            assert_eq!(report.validated_retractions, 1);
-            assert_eq!(report.reused_retractions, round);
-            assert_eq!(report.opened_content_segments, 1);
-            assert_eq!(report.reused_content_segments, round + 1);
-            assert!(std::ptr::eq(
-                &original.payload,
-                &reader.primary_segment().payload
-            ));
-            assert!(std::ptr::eq(
-                &original.descriptor,
-                &reader.primary_segment().descriptor
-            ));
-            assert!(std::ptr::eq(
-                &original.layout,
-                &reader.primary_segment().layout
-            ));
-            assert_eq!(reader.manifest.mutation_runs.len(), round + 1);
-            assert_eq!(reader.document_count(), 2);
-            assert_eq!(
-                reader
-                    .hydrate_documents(&["memory:000".into()])
-                    .unwrap()
-                    .documents,
-                vec![row.into_document()]
-            );
-            let fresh = SearchOutOfCoreReader::open(&path).unwrap();
-            assert_search_parity(
-                &fresh
-                    .search_with_options("graph", None, SearchMode::Text, options(10, None))
-                    .unwrap()
-                    .result,
-                &reader
-                    .search_with_options("graph", None, SearchMode::Text, options(10, None))
-                    .unwrap()
-                    .result,
-            );
-            let unchanged = reader.refresh().unwrap();
-            assert!(!unchanged.generation_changed);
-            assert_eq!(unchanged.validated_retractions, 0);
-            assert_eq!(unchanged.reused_retractions, round + 1);
-            assert_eq!(unchanged.opened_content_segments, 0);
-            assert_eq!(unchanged.reused_content_segments, round + 2);
-        }
-        drop(reader);
-        fs::remove_dir_all(path).unwrap();
-    }
-
-    #[test]
-    #[cfg(feature = "full-text-search")]
-    fn reader_refresh_rejects_fabricated_new_retractions_and_retains_its_pin() {
-        let path = test_dir("refresh-fabricated-target");
-        let old = document(0, "team");
-        publish_two_artifact_manifest(&path, old.clone(), document(1, "team"));
-        let mut reader = SearchOutOfCoreReader::open(&path).unwrap();
-        let generation = reader.generation();
-        let expected = reader
-            .search_with_options("graph", None, SearchMode::Text, options(10, None))
-            .unwrap()
-            .result;
-        install_edited_mutation_run(&path, &old, 0, generation + 1, |entry| {
-            entry.document_id = "memory:missing".into();
-        });
-        let error = reader.refresh().unwrap_err();
-        assert!(
-            error.to_string().contains("target document is absent"),
-            "{error}"
-        );
-        assert_eq!(reader.generation(), generation);
-        assert_search_parity(
-            &expected,
-            &reader
-                .search_with_options("graph", None, SearchMode::Text, options(10, None))
-                .unwrap()
-                .result,
-        );
-        assert!(SearchOutOfCoreReader::open(&path).is_err());
-        drop(reader);
-        fs::remove_dir_all(path).unwrap();
-    }
-
-    #[test]
-    #[cfg(feature = "full-text-search")]
-    fn reader_refresh_revalidates_a_changed_run_at_a_known_run_generation() {
-        let path = test_dir("refresh-changed-run-identity");
-        let old = document(0, "team");
-        publish_two_artifact_manifest(&path, old.clone(), document(1, "team"));
-        install_delete_mutation_run(&path, &old, 0, 3);
-        let mut reader = SearchOutOfCoreReader::open(&path).unwrap();
-        let generation = reader.generation();
-        let mut manifest = reader.manifest.clone();
-        let reference = &mut manifest.mutation_runs[0];
-        let mut entry = reader.visibility.retractions().next().unwrap().clone();
-        entry.retraction.lexical_document_len += 1;
-        let bytes = mutation_run::SearchMutationRunBody::new(
-            reference.generation,
-            reference.analyzer_digest,
-            vec![entry],
-        )
-        .unwrap()
-        .encode()
-        .unwrap();
-        // Keep the run generation, target and aggregate document identity. Only
-        // the immutable run fingerprint changes in this corruption fixture.
-        fs::write(path.join(&reference.file), &bytes).unwrap();
-        reference.len = bytes.len() as u64;
-        reference.object = ArtifactObject::for_bytes(&bytes);
-        reference.checksum = checksum_bytes(&bytes);
-        manifest.generation += 1;
-        fs::write(
-            path.join(OUT_OF_CORE_MANIFEST_FILE),
-            manifest.encode().unwrap(),
-        )
-        .unwrap();
-        let error = reader.refresh().unwrap_err();
-        assert!(
-            error
-                .to_string()
-                .contains("does not match its target document"),
-            "{error}"
-        );
-        assert_eq!(reader.generation(), generation);
-        assert_eq!(reader.document_count(), 1);
-        assert!(SearchOutOfCoreReader::open(&path).is_err());
-        drop(reader);
-        fs::remove_dir_all(path).unwrap();
-    }
-
-    #[test]
-    fn reader_refresh_revalidates_changed_content_references() {
-        let path = test_dir("refresh-changed-content-reference");
-        let mut writer =
-            SearchOutOfCoreGenerationWriter::create(&path, Default::default()).unwrap();
-        writer.push(document(0, "team")).unwrap();
-        writer.finish().unwrap();
-        let mut reader = SearchOutOfCoreReader::open(&path).unwrap();
-        let generation = reader.generation();
-        let mut manifest = reader.manifest.clone();
-        manifest.generation += 1;
-        manifest.segments[0].payload_len += 1;
-        manifest.segments[0].objects.payload.byte_length += 1;
-        fs::write(
-            path.join(OUT_OF_CORE_MANIFEST_FILE),
-            manifest.encode().unwrap(),
-        )
-        .unwrap();
-        assert!(reader.refresh().is_err());
-        assert_eq!(reader.generation(), generation);
-        assert!(SearchOutOfCoreReader::open(&path).is_err());
-        drop(reader);
-        fs::remove_dir_all(path).unwrap();
-    }
-
-    #[test]
-    fn reader_refresh_rejects_missing_pinned_payload_and_lexical_paths() {
-        let path = test_dir("refresh-missing-pinned-paths");
-        let mut writer =
-            SearchOutOfCoreGenerationWriter::create(&path, Default::default()).unwrap();
-        writer.push(document(0, "team")).unwrap();
-        writer.finish().unwrap();
-        let mut reader = SearchOutOfCoreReader::open(&path).unwrap();
-        let generation = reader.generation();
-        let files = [
-            reader.manifest.segments[0].payload_file.clone(),
-            crate::lexical_projection::artifact_file(
-                reader.primary_segment().lexical_projection.generation(),
-            ),
-        ];
-        for file in files {
-            let original = path.join(file);
-            let retained = path.join("retained-missing-artifact");
-            fs::rename(&original, &retained).unwrap();
-            assert!(reader.refresh().is_err());
-            let mut manifest = reader.manifest.clone();
-            manifest.generation += 1;
-            fs::write(
-                path.join(OUT_OF_CORE_MANIFEST_FILE),
-                manifest.encode().unwrap(),
-            )
-            .unwrap();
-            assert!(reader.refresh().is_err());
-            assert_eq!(reader.generation(), generation);
-            fs::rename(retained, original).unwrap();
-            fs::write(
-                path.join(OUT_OF_CORE_MANIFEST_FILE),
-                reader.manifest.encode().unwrap(),
-            )
-            .unwrap();
-        }
-        drop(reader);
-        fs::remove_dir_all(path).unwrap();
-    }
-
-    #[test]
-    #[cfg(feature = "vector-search")]
-    fn reader_refresh_revalidates_changed_global_embedding_identity() {
-        let path = test_dir("refresh-embedding-identity");
-        let mut writer =
-            SearchOutOfCoreGenerationWriter::create(&path, Default::default()).unwrap();
-        writer.push(document(0, "team")).unwrap();
-        let report = writer.finish().unwrap();
-        assert!(report.rabitq_artifact_bytes > 0);
-        let mut reader = SearchOutOfCoreReader::open(&path).unwrap();
-        let generation = reader.generation();
-        for field in 0..3 {
-            let mut manifest = reader.manifest.clone();
-            manifest.generation += 1;
-            match field {
-                0 => manifest.embedding_model = Some("changed-model".into()),
-                1 => manifest.embedding_version = Some("changed-version".into()),
-                2 => manifest.embedding_dimension = Some(3),
-                _ => unreachable!(),
-            }
-            fs::write(
-                path.join(OUT_OF_CORE_MANIFEST_FILE),
-                manifest.encode().unwrap(),
-            )
-            .unwrap();
-            let error = reader.refresh().unwrap_err();
-            assert!(error.to_string().contains("identity"), "{error}");
-            assert_eq!(reader.generation(), generation);
-            assert!(SearchOutOfCoreReader::open(&path).is_err());
-        }
-        drop(reader);
-        fs::remove_dir_all(path).unwrap();
-    }
-
-    #[test]
-    fn reader_refresh_rejects_regressed_and_reused_head_generations() {
-        let path = test_dir("refresh-head-identity");
-        let mut writer =
-            SearchOutOfCoreGenerationWriter::create(&path, Default::default()).unwrap();
-        writer.push(document(0, "team")).unwrap();
-        writer.finish().unwrap();
-        let manifest_path = path.join(OUT_OF_CORE_MANIFEST_FILE);
-        let old_bytes = fs::read(&manifest_path).unwrap();
-        let mut reader = SearchOutOfCoreReader::open(&path).unwrap();
-        SearchOutOfCoreGenerationWriter::prepare_delta(
-            &reader,
-            crate::SearchProjectionDelta {
-                deletes: vec![document(0, "team").id],
-                ..Default::default()
-            },
-            Default::default(),
-        )
-        .unwrap()
-        .finish()
-        .unwrap();
-        reader.refresh().unwrap();
-        let generation = reader.generation();
-        let current_bytes = fs::read(&manifest_path).unwrap();
-        fs::write(&manifest_path, old_bytes).unwrap();
-        let error = reader.refresh().unwrap_err();
-        assert!(
-            error.to_string().contains("durable head regressed"),
-            "{error}"
-        );
-        assert_eq!(reader.generation(), generation);
-        let mut changed = SearchOutOfCoreManifestBody::decode(&current_bytes).unwrap();
-        changed.source_graph_commit_epoch = Some(123);
-        fs::write(&manifest_path, changed.encode().unwrap()).unwrap();
-        let error = reader.refresh().unwrap_err();
-        assert!(
-            error.to_string().contains("changed an existing generation"),
-            "{error}"
-        );
-        assert_eq!(reader.generation(), generation);
-        fs::write(&manifest_path, current_bytes).unwrap();
-        drop(reader);
-        fs::remove_dir_all(path).unwrap();
-    }
-
-    #[test]
-    #[cfg(feature = "full-text-search")]
-    fn mutation_publication_replacements_match_rebuild_and_can_delete_to_empty() {
-        let path = test_dir("mutation-replace-publication");
-        let merged_path = test_dir("mutation-replace-publication-merged");
-        let old = document(0, "team");
-        publish_two_artifact_manifest_with_initial_documents(
-            &path,
-            vec![old.clone(), document(1, "team")],
-            Default::default(),
-            document(2, "team"),
-            Default::default(),
-        );
-        install_delete_mutation_run(&path, &old, 0, 3);
-        let reader = mutation_reader_for_test(&path);
-        let row = |id: &str, body: &str| crate::SearchProjectionRow {
-            kind: crate::SearchProjectionKind::Memory,
-            external_id: id.into(),
-            title: "graph replacement".into(),
-            body: body.into(),
-            embedding: Some(vec![1.0, 0.0]),
-            source_id: None,
-            metadata: BTreeMap::new(),
+        assert_eq!(buf, short_bytes);
+        let past_eof = SearchOutOfCoreRange {
+            offset: (long_bytes.len() + short_bytes.len()) as u64,
+            length: 16,
+            checksum: 0,
+            entry_count: 1,
         };
-        let revived = row("000", "new graph version");
-        let replacement = row("001", "updated graph memory");
-        let (delta, _, _) = SearchOutOfCoreGenerationWriter::prepare_delta(
-            &reader,
-            crate::SearchProjectionDelta {
-                upserts: vec![replacement.clone(), revived.clone()],
-                deletes: vec!["memory:002".into()],
-                ..Default::default()
-            },
-            Default::default(),
+        assert!(read_out_of_core_payload_range_into(
+            &file,
+            past_eof,
+            5,
+            "postings",
+            &mut metrics,
+            &mut buf,
         )
-        .unwrap()
-        .finish()
-        .unwrap();
-        assert_eq!(delta.before_document_count, 2);
-        assert_eq!(delta.after_document_count, 2);
-        assert_eq!(delta.deleted_documents, 1);
-        let current = mutation_reader_for_test(&path);
-        let mut merged =
-            SearchOutOfCoreGenerationWriter::create(&merged_path, Default::default()).unwrap();
-        merged.push(revived.clone().into_document()).unwrap();
-        merged.push(replacement.into_document()).unwrap();
-        merged.finish().unwrap();
-        let merged = SearchOutOfCoreReader::open(&merged_path).unwrap();
-        let expected = merged
-            .search_with_options("graph", None, SearchMode::Text, options(10, None))
-            .unwrap();
-        let actual = current
-            .search_with_options("graph", None, SearchMode::Text, options(10, None))
-            .unwrap();
-        assert_search_parity(&expected.result, &actual.result);
-        let latest = row("001", "latest graph revision");
-        SearchOutOfCoreGenerationWriter::prepare_delta(
-            &current,
-            crate::SearchProjectionDelta {
-                upserts: vec![latest.clone()],
-                ..Default::default()
-            },
-            Default::default(),
-        )
-        .unwrap()
-        .finish()
-        .unwrap();
-        let replaced = mutation_reader_for_test(&path);
-        assert_eq!(
-            replaced
-                .hydrate_documents(&["memory:001".into()])
-                .unwrap()
-                .documents,
-            vec![latest.into_document()]
-        );
-        assert_eq!(replaced.manifest.mutation_runs.len(), 3);
-        SearchOutOfCoreGenerationWriter::prepare_delta(
-            &replaced,
-            crate::SearchProjectionDelta {
-                deletes: vec!["memory:000".into(), "memory:001".into()],
-                ..Default::default()
-            },
-            Default::default(),
-        )
-        .unwrap()
-        .finish()
-        .unwrap();
-        let empty = mutation_reader_for_test(&path);
-        assert_eq!(empty.document_count(), 0);
-        assert_eq!(empty.manifest.documents_digest, 0);
-        assert!(empty
-            .search_with_options("graph", None, SearchMode::Text, options(10, None))
-            .unwrap()
-            .result
-            .hits
-            .is_empty());
-        drop(empty);
-        drop(replaced);
-        drop(current);
-        drop(reader);
-        drop(merged);
-        fs::remove_dir_all(path).unwrap();
-        fs::remove_dir_all(merged_path).unwrap();
+        .is_err());
+        assert!(buf.is_empty());
+
+        drop(file);
+        let _ = std::fs::remove_file(&path);
     }
 
     #[test]
-    #[cfg(feature = "full-text-search")]
-    fn mutation_publication_budget_and_cancel_leave_active_manifest_unchanged() {
-        let path = test_dir("mutation-publication-rejection");
-        let old = document(0, "team");
-        publish_two_artifact_manifest(&path, old.clone(), document(1, "team"));
-        install_delete_mutation_run(&path, &old, 0, 3);
-        let before = fs::read(path.join(OUT_OF_CORE_MANIFEST_FILE)).unwrap();
-        let delta = || crate::SearchProjectionDelta {
-            deletes: vec!["memory:001".into()],
-            ..Default::default()
+    fn select_disk_candidates_borrows_unless_overlay_supersedes() {
+        let candidate = |id: &str| SearchScoredCandidate {
+            id: id.to_string(),
+            score: 1.0,
+            vector_score: 1.0,
+            text_score: 0.0,
+            rrf_score: 0.0,
+            vector_rrf_score: 0.0,
+            text_rrf_score: 0.0,
+            vector_rank: Some(0),
+            text_rank: None,
         };
-        let mut reader = mutation_reader_for_test(&path);
-        reader.config.max_mutation_run_bytes = NonZeroU64::MIN;
-        assert!(SearchOutOfCoreGenerationWriter::prepare_delta(
-            &reader,
-            delta(),
-            Default::default()
-        )
-        .unwrap_err()
-        .to_string()
-        .contains("mutation term spill exceeds byte admission"));
+        let candidates = vec![candidate("d1"), candidate("d2"), candidate("d3")];
+
+        // No superseded candidates: borrows the input slice without cloning.
+        let borrowed = select_disk_candidates(&candidates, |_| false);
+        assert!(matches!(borrowed, std::borrow::Cow::Borrowed(_)));
+        assert!(std::ptr::eq(borrowed.as_ref(), candidates.as_slice()));
+
+        // Partial supersede: allocates only the surviving subset.
+        let partial = select_disk_candidates(&candidates, |id| id == "d2");
+        assert!(matches!(partial, std::borrow::Cow::Owned(_)));
         assert_eq!(
-            fs::read(path.join(OUT_OF_CORE_MANIFEST_FILE)).unwrap(),
-            before
-        );
-        reader.config.max_mutation_run_bytes =
-            SearchOutOfCoreConfig::default().max_mutation_run_bytes;
-        reader.config.max_mutation_working_bytes = NonZeroU64::MIN;
-        assert!(SearchOutOfCoreGenerationWriter::prepare_delta(
-            &reader,
-            delta(),
-            Default::default()
-        )
-        .unwrap_err()
-        .to_string()
-        .contains("mutation-run working set"));
-        assert_eq!(
-            fs::read(path.join(OUT_OF_CORE_MANIFEST_FILE)).unwrap(),
-            before
-        );
-        reader.config.max_mutation_working_bytes =
-            SearchOutOfCoreConfig::default().max_mutation_working_bytes;
-        let token = crate::RuntimeCancellationToken::new();
-        let task = crate::RuntimeTaskContext::without_deadline(token.clone());
-        let update = SearchOutOfCoreGenerationWriter::prepare_delta_with_context(
-            &reader,
-            delta(),
-            Default::default(),
-            task,
-        )
-        .unwrap();
-        assert!(token.cancel());
-        assert!(update
-            .finish()
-            .unwrap_err()
-            .to_string()
-            .contains("cancelled"));
-        assert_eq!(
-            fs::read(path.join(OUT_OF_CORE_MANIFEST_FILE)).unwrap(),
-            before
-        );
-        drop(reader);
-        let reopened = mutation_reader_for_test(&path);
-        assert_eq!(reopened.document_count(), 1);
-        drop(reopened);
-        fs::remove_dir_all(path).unwrap();
-    }
-
-    #[test]
-    #[cfg(feature = "full-text-search")]
-    fn mutation_delete_publication_reuses_content_and_repeated_delete_is_a_noop() {
-        let path = test_dir("mutation-delete-publication");
-        let old = document(0, "team");
-        let deleted = document(1, "team");
-        let live = document(2, "team");
-        publish_two_artifact_manifest_with_initial_documents(
-            &path,
-            vec![old.clone(), deleted.clone()],
-            Default::default(),
-            live.clone(),
-            Default::default(),
-        );
-        install_delete_mutation_run(&path, &old, 0, 3);
-        let reader = mutation_reader_for_test(&path);
-        let physical = serde_json::to_vec(&reader.manifest.segments).unwrap();
-        let corpus_artifact_bytes: u64 = reader
-            .manifest
-            .segments
-            .iter()
-            .map(|segment| {
-                segment
-                    .descriptor_len
-                    .saturating_add(segment.payload_len)
-                    .saturating_add(segment.metadata_payload_len)
-                    .saturating_add(segment.vector_payload_len)
-                    .saturating_add(segment.layout_len)
-                    .saturating_add(segment.lexical_manifest_len)
-                    .saturating_add(segment.rabitq_artifact_len.unwrap_or_default())
-            })
-            .sum();
-        let before_payloads: Vec<_> = reader
-            .manifest
-            .segments
-            .iter()
-            .map(|segment| {
-                (
-                    segment.payload_file.clone(),
-                    fs::read(path.join(&segment.payload_file)).unwrap(),
-                )
-            })
-            .collect();
-        let prepare = |reader: &SearchOutOfCoreReader| {
-            SearchOutOfCoreGenerationWriter::prepare_delta(
-                reader,
-                crate::SearchProjectionDelta {
-                    deletes: vec![deleted.id.clone(), "memory:missing".into()],
-                    ..Default::default()
-                },
-                Default::default(),
-            )
-            .unwrap()
-        };
-        let update = prepare(&reader);
-        let stale = prepare(&reader);
-        assert_eq!(update.delta_report().deleted_documents, 1);
-        assert_eq!(update.source_read_metrics().hydrated_documents, 0);
-        assert_eq!(update.source_read_metrics().streamed_documents, 1);
-        let (_, build, _) = update.finish().unwrap();
-        assert_eq!(build.document_count, 1);
-        assert_eq!(build.document_payload_bytes, 0);
-        assert_eq!(build.lexical_artifact_bytes, 0);
-        // The tiny fixture's binary vector sidecars make the corpus about as
-        // small as one manifest, so compare the rewritten content bytes instead.
-        let rewritten = build.descriptor_bytes
-            + build.metadata_payload_bytes
-            + build.vector_payload_bytes
-            + build.rabitq_artifact_bytes;
-        assert!(
-            rewritten == 0,
-            "delete-only checkpoint rewrote the corpus: {rewritten} of {corpus_artifact_bytes}"
-        );
-        assert!(stale
-            .finish()
-            .unwrap_err()
-            .to_string()
-            .contains("base changed"));
-        let reopened = mutation_reader_for_test(&path);
-        assert_eq!(
-            serde_json::to_vec(&reopened.manifest.segments).unwrap(),
-            physical
-        );
-        assert_eq!(reopened.manifest.mutation_runs.len(), 2);
-        assert_eq!(
-            build.generation_bytes,
-            build.manifest_bytes + reopened.manifest.mutation_runs[1].len
-        );
-        assert_eq!(
-            reopened
-                .hydrate_documents(std::slice::from_ref(&live.id))
-                .unwrap()
-                .documents,
-            vec![live.clone()]
-        );
-        assert!(reopened
-            .hydrate_documents(std::slice::from_ref(&deleted.id))
-            .is_err());
-        for (name, bytes) in before_payloads {
-            assert_eq!(fs::read(path.join(name)).unwrap(), bytes);
-        }
-        let repeated = prepare(&reopened);
-        assert_eq!(repeated.delta_report().deleted_documents, 0);
-        assert_eq!(repeated.source_read_metrics().hydrated_documents, 0);
-        let (_, repeated_build, _) = repeated.finish().unwrap();
-        let final_reader = mutation_reader_for_test(&path);
-        assert_eq!(final_reader.manifest.mutation_runs.len(), 2);
-        assert_eq!(
-            repeated_build.generation_bytes,
-            repeated_build.manifest_bytes
-        );
-        assert_eq!(final_reader.document_count(), 1);
-        assert_eq!(
-            serde_json::to_vec(&final_reader.manifest.segments).unwrap(),
-            physical
-        );
-        drop(final_reader);
-        drop(reopened);
-        drop(reader);
-        fs::remove_dir_all(path).unwrap();
-    }
-
-    #[test]
-    #[cfg(feature = "full-text-search")]
-    fn mutation_append_preserves_retractions_and_logical_identity() {
-        let path = test_dir("mutation-append-preservation");
-        let old = document(0, "team");
-        let live = document(1, "team");
-        publish_two_artifact_manifest(&path, old.clone(), live.clone());
-        install_delete_mutation_run(&path, &old, 0, 3);
-        let reader = mutation_reader_for_test(&path);
-        let run = reader.manifest.mutation_runs[0].clone();
-        let run_bytes = fs::read(path.join(&run.file)).unwrap();
-        let appended = crate::SearchProjectionRow {
-            kind: crate::SearchProjectionKind::Memory,
-            external_id: "999".into(),
-            title: "appended".into(),
-            body: "graph memory".into(),
-            embedding: None,
-            source_id: None,
-            metadata: BTreeMap::new(),
-        };
-        let update = SearchOutOfCoreGenerationWriter::prepare_delta(
-            &reader,
-            crate::SearchProjectionDelta {
-                upserts: vec![appended.clone()],
-                ..Default::default()
-            },
-            Default::default(),
-        )
-        .unwrap();
-        assert_eq!(update.source_read_metrics().hydrated_documents, 0);
-        let (_, build, _) = update.finish().unwrap();
-        assert_eq!(build.document_count, 2);
-        let reopened = mutation_reader_for_test(&path);
-        assert_eq!(reopened.manifest.mutation_runs.len(), 1);
-        assert_eq!(reopened.manifest.mutation_runs[0].file, run.file);
-        assert_eq!(fs::read(path.join(&run.file)).unwrap(), run_bytes);
-        assert_eq!(reopened.manifest.embedding_dimension, Some(2));
-        assert!(reopened
-            .hydrate_documents(std::slice::from_ref(&old.id))
-            .is_err());
-        let ids = [live.id.clone(), "memory:999".into()];
-        let output = reopened.hydrate_documents(&ids).unwrap();
-        assert_eq!(output.documents, vec![live, appended.into_document()]);
-        assert_eq!(reopened.document_count(), 2);
-        assert!(!reopened.visibility.is_visible(0, &old.id));
-        drop(reopened);
-        drop(reader);
-        fs::remove_dir_all(path).unwrap();
-    }
-
-    #[test]
-    #[cfg(all(feature = "full-text-search", feature = "vector-search"))]
-    fn mutation_rabitq_budget_fallback_is_exact_observable_and_failure_specific() {
-        let path = test_dir("mutation-rabitq-budget-fallback");
-        let old = document(0, "team");
-        let unchanged = document(1, "team");
-        let mut replacement = old.clone();
-        replacement.content = "updated graph memory".into();
-        replacement.embedding = Some(vec![16.0, 1.0]);
-        publish_two_artifact_manifest_with_initial_documents(
-            &path,
-            vec![old.clone(), unchanged],
-            Default::default(),
-            replacement,
-            Default::default(),
-        );
-        install_edited_mutation_run(&path, &old, 0, 3, |entry| {
-            entry.operation = mutation_run::SearchMutationOperation::Replace
-        });
-        let mut reader = mutation_reader_for_test(&path);
-        reader.config.max_vector_candidates = NonZeroUsize::new(4).unwrap();
-        // Enough for the retained headers and scalar scoring of two live IDs,
-        // but only one byte remains for the ordinal allowlist plus its block.
-        let budget = vector_serving::candidate_working_bytes(4).unwrap() + 1;
-        reader.config.max_vector_search_working_bytes = NonZeroUsize::new(budget).unwrap();
-        let search = |reader: &SearchOutOfCoreReader, mode| {
-            reader.search_with_options_compressed_vector_projection_mode(
-                "",
-                Some(&[1.0, 16.0]),
-                SearchMode::Vector,
-                options(1, None),
-                mode,
-            )
-        };
-        let expected = search(&reader, CompressedVectorSearchMode::Disabled).unwrap();
-        // The allowlist working set is a resource refusal naming the option
-        // that bound it, not a storage fault (#1767).
-        let assert_allowlist_refusal = |error: HawDBError, budget_option: &str| match error {
-            HawDBError::ResourceBudgetExceeded(details) => {
-                assert_eq!(details.resource, ResourceBudgetKind::MemoryBytes);
-                assert_eq!(details.budget_option, budget_option, "{details:?}");
-                assert!(details.requested > details.budget, "{details:?}");
-            }
-            other => panic!("{other:?}"),
-        };
-        assert_allowlist_refusal(
-            search(&reader, CompressedVectorSearchMode::Required).unwrap_err(),
-            "SearchOutOfCoreConfig.max_vector_search_working_bytes",
-        );
-        // With a roomy reader cap, the per-query admission binds instead.
-        let mut roomy = mutation_reader_for_test(&path);
-        roomy.config.max_vector_candidates = NonZeroUsize::new(4).unwrap();
-        assert_allowlist_refusal(
-            roomy
-                .search_with_options_compressed_vector_projection_execution_options(
-                    "",
-                    Some(&[1.0, 16.0]),
-                    SearchMode::Vector,
-                    options(1, None),
-                    CompressedVectorSearchMode::Required,
-                    VectorSearchExecutionOptions::bounded(NonZeroUsize::MIN, budget, None),
-                )
-                .unwrap_err(),
-            "VectorSearchExecutionOptions.max_working_bytes",
-        );
-        drop(roomy);
-        let actual = search(&reader, CompressedVectorSearchMode::Preferred).unwrap();
-        assert_search_parity(&expected.result, &actual.result);
-        assert!(actual
-            .result
-            .fallback_reason_codes
-            .contains(&SearchFallbackReasonCode::CompressedVectorBudgetExceeded));
-
-        let cancellation = crate::RuntimeCancellationToken::new();
-        let task = crate::RuntimeTaskContext::without_deadline(cancellation.clone());
-        assert!(cancellation.cancel());
-        let error = reader
-            .search_with_options_compressed_vector_projection_execution_options(
-                "",
-                Some(&[1.0, 16.0]),
-                SearchMode::Vector,
-                options(1, None),
-                CompressedVectorSearchMode::Preferred,
-                VectorSearchExecutionOptions::bounded(NonZeroUsize::MIN, budget, Some(&task)),
-            )
-            .unwrap_err();
-        assert!(error.to_string().contains("cancelled"), "{error}");
-
-        reader.config.max_vector_search_working_bytes =
-            SearchOutOfCoreConfig::default().max_vector_search_working_bytes;
-        let mismatch = reader
-            .search_with_options_compressed_vector_projection_mode(
-                "",
-                Some(&[1.0]),
-                SearchMode::Vector,
-                options(1, None),
-                CompressedVectorSearchMode::Preferred,
-            )
-            .unwrap();
-        assert!(mismatch
-            .result
-            .fallback_reason_codes
-            .contains(&SearchFallbackReasonCode::VectorDimensionMismatch));
-        assert!(!mismatch
-            .result
-            .fallback_reason_codes
-            .contains(&SearchFallbackReasonCode::CompressedVectorBudgetExceeded));
-
-        // Mapped artifacts are immutable for the reader's lifetime. Drop the
-        // mapping before corrupting files, then verify open rejects corruption.
-        let segments = reader.manifest.segments.clone();
-        drop(reader);
-        for segment in &segments {
-            let artifact = segment.rabitq_artifact_file.as_ref().unwrap();
-            fs::write(path.join(artifact), b"truncated projection").unwrap();
-        }
-        let error = SearchOutOfCoreReader::open(&path).unwrap_err();
-        assert!(error.to_string().contains("RaBitQ artifact"), "{error}");
-        fs::remove_dir_all(path).unwrap();
-    }
-
-    #[test]
-    #[cfg(all(feature = "full-text-search", feature = "vector-search"))]
-    fn mutation_rabitq_equal_scores_match_merged_logical_id_order() {
-        let path = test_dir("mutation-rabitq-ties");
-        let merged_path = test_dir("mutation-rabitq-ties-merged");
-        let mut old = document(0, "team");
-        old.embedding = Some(vec![1.0, 1.0]);
-        let mut replacement = old.clone();
-        replacement.content = "updated graph memory".into();
-        let mut unchanged = document(1, "team");
-        unchanged.embedding = replacement.embedding.clone();
-        publish_two_artifact_manifest_with_initial_documents(
-            &path,
-            vec![old.clone(), unchanged.clone()],
-            Default::default(),
-            replacement.clone(),
-            Default::default(),
-        );
-        install_edited_mutation_run(&path, &old, 0, 3, |entry| {
-            entry.operation = mutation_run::SearchMutationOperation::Replace
-        });
-        let mut reader = mutation_reader_for_test(&path);
-        reader.config.max_vector_candidates = NonZeroUsize::new(1).unwrap();
-        let mut writer = SearchOutOfCoreGenerationWriter::create(
-            &merged_path,
-            SearchOutOfCoreGenerationBuildOptions {
-                vector_backend: None,
-                ..Default::default()
-            },
-        )
-        .unwrap();
-        writer.push(replacement).unwrap();
-        writer.push(unchanged).unwrap();
-        writer.finish().unwrap();
-        let mut merged = SearchOutOfCoreReader::open(&merged_path).unwrap();
-        merged.config.max_vector_candidates = NonZeroUsize::new(1).unwrap();
-        let search = |reader: &SearchOutOfCoreReader| {
-            reader
-                .search_with_options_compressed_vector_projection_mode(
-                    "",
-                    Some(&[1.0, 1.0]),
-                    SearchMode::Vector,
-                    options(1, None),
-                    CompressedVectorSearchMode::Required,
-                )
-                .unwrap()
-        };
-        let expected = search(&merged);
-        let actual = search(&reader);
-        assert_eq!(expected.result.hits[0].id, "memory:000");
-        assert_search_parity(&expected.result, &actual.result);
-        fs::remove_dir_all(path).unwrap();
-        fs::remove_dir_all(merged_path).unwrap();
-    }
-
-    #[test]
-    #[cfg(feature = "full-text-search")]
-    fn mutation_visibility_matches_merged_reads_for_delete_and_replace() {
-        for replace in [false, true] {
-            let path = test_dir(&format!("mutation-visible-{replace}"));
-            let merged_path = test_dir(&format!("mutation-merged-{replace}"));
-            let old = document(0, "old-space");
-            let mut live = if replace {
-                old.clone()
-            } else {
-                document(1, "live-space")
-            };
-            live.title = "graph replacement".into();
-            live.content = "memory current version".into();
-            live.metadata.insert("space_id".into(), "live-space".into());
-            live.embedding = Some(vec![16.0, 1.0]);
-            publish_two_artifact_manifest(&path, old.clone(), live.clone());
-            install_edited_mutation_run(&path, &old, 0, 3, |entry| {
-                if replace {
-                    entry.operation = mutation_run::SearchMutationOperation::Replace;
-                }
-            });
-            let reader = SearchOutOfCoreReader::open(&path).unwrap();
-            let mut merged = SearchOutOfCoreGenerationWriter::create(
-                &merged_path,
-                SearchOutOfCoreGenerationBuildOptions {
-                    vector_backend: None,
-                    ..Default::default()
-                },
-            )
-            .unwrap();
-            merged.push(live.clone()).unwrap();
-            merged.finish().unwrap();
-            let merged = SearchOutOfCoreReader::open(&merged_path).unwrap();
-
-            assert_eq!(reader.document_count(), 1);
-            assert_eq!(
-                reader
-                    .hydrate_documents(std::slice::from_ref(&live.id))
-                    .unwrap()
-                    .documents,
-                vec![live.clone()]
-            );
-            // The deleted id is hidden by the mutation run's visibility, not
-            // removed from its content segment.
-            // A replacement keeps the id, so it is requested once.
-            let mut ids = vec![live.id.clone()];
-            if !replace {
-                ids.push(old.id.clone());
-            }
-            ids.push("memory:never".to_string());
-            let lookup = reader.lookup_documents(&ids).unwrap();
-            assert_eq!(lookup.documents, vec![live.clone()]);
-            if replace {
-                assert_eq!(lookup.missing_document_ids, vec!["memory:never"]);
-            } else {
-                // Hydration by id refuses a deleted id as a caller mistake
-                // (#1767); lookup reports it missing (#1786).
-                let deleted = reader
-                    .hydrate_documents(std::slice::from_ref(&old.id))
-                    .unwrap_err();
-                assert!(matches!(deleted, HawDBError::Semantic(_)), "{deleted:?}");
-                assert_eq!(
-                    lookup.missing_document_ids,
-                    vec![old.id.clone(), "memory:never".to_string()]
-                );
-            }
-            let mut modes = vec![SearchMode::Text];
-            #[cfg(feature = "vector-search")]
-            modes.extend([SearchMode::Vector, SearchMode::Hybrid]);
-            for mode in modes.drain(..) {
-                for filter in [None, Some("old-space"), Some("live-space")] {
-                    let mut options = options(10, None);
-                    if let Some(space) = filter {
-                        options
-                            .metadata_filters
-                            .insert("space_id".into(), space.into());
-                    }
-                    let expected = merged
-                        .search_with_options("graph", Some(&[1.0, 16.0]), mode, options.clone())
-                        .unwrap();
-                    let actual = reader
-                        .search_with_options("graph", Some(&[1.0, 16.0]), mode, options)
-                        .unwrap();
-                    assert_search_parity(&expected.result, &actual.result);
-                }
-            }
-            assert_eq!(
-                reader
-                    .search_with_options("storage", None, SearchMode::Text, options(10, None))
-                    .unwrap()
-                    .result
-                    .total_hits,
-                0
-            );
-            #[cfg(feature = "vector-search")]
-            {
-                let actual = reader
-                    .search_with_options_compressed_vector_projection_mode(
-                        "",
-                        Some(&[1.0, 16.0]),
-                        SearchMode::Vector,
-                        options(10, None),
-                        CompressedVectorSearchMode::Required,
-                    )
-                    .unwrap();
-                let expected = merged
-                    .search_with_options_compressed_vector_projection_mode(
-                        "",
-                        Some(&[1.0, 16.0]),
-                        SearchMode::Vector,
-                        options(10, None),
-                        CompressedVectorSearchMode::Required,
-                    )
-                    .unwrap();
-                assert_search_parity(&expected.result, &actual.result);
-            }
-            fs::remove_dir_all(path).unwrap();
-            fs::remove_dir_all(merged_path).unwrap();
-        }
-    }
-
-    #[test]
-    #[cfg(feature = "full-text-search")]
-    fn mutation_compaction_absorbs_a_complete_target_closure() {
-        let path = test_dir("mutation-compaction-guard");
-        let old = document(0, "old-space");
-        let live = document(1, "live-space");
-        publish_two_artifact_manifest(&path, old.clone(), live.clone());
-        install_delete_mutation_run(&path, &old, 0, 3);
-        let reader = SearchOutOfCoreReader::open(&path).unwrap();
-        let policy =
-            crate::out_of_core::generation_writer::SearchOutOfCoreSegmentCompactionPolicy::default(
-            );
-        assert!(
-            SearchOutOfCoreGenerationWriter::segment_compaction_work_plan(
-                &reader,
-                policy,
-                hawdb_qos::BackgroundWorkHint::default(),
-            )
-            .unwrap()
-            .is_some()
-        );
-        let report =
-            SearchOutOfCoreGenerationWriter::compact_segments(&reader, policy, Default::default())
-                .unwrap()
-                .unwrap();
-        assert_eq!(report.build().document_count, 1);
-        drop(reader);
-        let reopened = SearchOutOfCoreReader::open(&path).unwrap();
-        assert!(reopened.manifest.mutation_runs.is_empty());
-        assert_eq!(reopened.manifest.segments.len(), 1);
-        assert_eq!(
-            reopened
-                .hydrate_documents(std::slice::from_ref(&live.id))
-                .unwrap()
-                .documents,
-            vec![live]
-        );
-        fs::remove_dir_all(path).unwrap();
-    }
-
-    #[test]
-    #[cfg(feature = "full-text-search")]
-    fn mutation_compaction_rewrites_entries_outside_the_selected_range() {
-        let path = test_dir("mutation-compaction-partial-closure");
-        let first = document(0, "first-space");
-        let live = document(1, "live-space");
-        let outside = document(2, "outside-space");
-        publish_two_artifact_manifest(&path, first.clone(), live.clone());
-
-        let reader = SearchOutOfCoreReader::open(&path).unwrap();
-        let outside_row = crate::SearchProjectionRow {
-            kind: crate::SearchProjectionKind::Memory,
-            external_id: "002".into(),
-            title: outside.title.clone(),
-            body: outside.content.clone(),
-            embedding: outside.embedding.clone(),
-            source_id: None,
-            metadata: outside.metadata.clone(),
-        };
-        let outside = outside_row.clone().into_document();
-        SearchOutOfCoreGenerationWriter::prepare_delta(
-            &reader,
-            crate::SearchProjectionDelta {
-                upserts: vec![outside_row],
-                ..Default::default()
-            },
-            Default::default(),
-        )
-        .unwrap()
-        .finish()
-        .unwrap();
-        drop(reader);
-
-        install_delete_mutation_runs(&path, &[(&first, 0), (&outside, 2)], 3);
-        let reader = SearchOutOfCoreReader::open(&path).unwrap();
-        // Pairwise, so the outside segment stays unselected (#2116 folds
-        // whole runs by default).
-        let policy =
-            crate::out_of_core::generation_writer::SearchOutOfCoreSegmentCompactionPolicy::default(
-            )
-            .with_max_merge_segments(NonZeroUsize::new(2).unwrap())
-            .unwrap();
-        let report =
-            SearchOutOfCoreGenerationWriter::compact_segments(&reader, policy, Default::default())
-                .unwrap()
-                .unwrap();
-        assert_eq!(report.build().document_count, 1);
-        drop(reader);
-
-        let reopened = SearchOutOfCoreReader::open(&path).unwrap();
-        assert_eq!(reopened.document_count(), 1);
-        assert_eq!(reopened.manifest.mutation_runs.len(), 1);
-        assert_eq!(reopened.manifest.mutation_runs[0].entry_count, 1);
-        assert!(reopened
-            .hydrate_documents(std::slice::from_ref(&live.id))
-            .unwrap()
-            .documents
-            .contains(&live));
-        assert!(reopened
-            .hydrate_documents(std::slice::from_ref(&outside.id))
-            .is_err());
-        fs::remove_dir_all(path).unwrap();
-    }
-
-    #[test]
-    #[cfg(feature = "full-text-search")]
-    fn mutation_compaction_publication_failure_preserves_the_active_closure() {
-        let path = test_dir("mutation-compaction-publication-failure");
-        let old = document(0, "old-space");
-        let live = document(1, "live-space");
-        publish_two_artifact_manifest(&path, old.clone(), live.clone());
-        install_delete_mutation_run(&path, &old, 0, 3);
-        let before = fs::read(path.join(OUT_OF_CORE_MANIFEST_FILE)).unwrap();
-        let reader = SearchOutOfCoreReader::open(&path).unwrap();
-        let error = SearchOutOfCoreGenerationWriter::compact_segments(
-            &reader,
-            SearchOutOfCoreSegmentCompactionPolicy::default(),
-            SearchOutOfCoreGenerationBuildOptions {
-                max_generation_bytes: NonZeroU64::MIN,
-                ..Default::default()
-            },
-        )
-        .unwrap_err();
-        assert!(error.to_string().contains("published bytes"), "{error}");
-        assert_eq!(
-            fs::read(path.join(OUT_OF_CORE_MANIFEST_FILE)).unwrap(),
-            before
-        );
-        drop(reader);
-        let reopened = SearchOutOfCoreReader::open(&path).unwrap();
-        assert_eq!(reopened.document_count(), 1);
-        assert!(reopened.manifest.mutation_runs.len() == 1);
-        assert!(fs::read_dir(&path)
-            .unwrap()
-            .filter_map(|entry| entry.ok())
-            .all(|entry| !entry
-                .file_name()
-                .to_string_lossy()
-                .starts_with(".search-generation.")));
-        fs::remove_dir_all(path).unwrap();
-    }
-
-    #[test]
-    #[cfg(feature = "full-text-search")]
-    fn mutation_sustained_replacements_append_and_compaction_reopen_each_round() {
-        let path = test_dir("mutation-sustained-rounds");
-        let mut initial = SearchOutOfCoreGenerationWriter::create(
-            &path,
-            SearchOutOfCoreGenerationBuildOptions {
-                ..Default::default()
-            },
-        )
-        .unwrap();
-        initial.push(document(0, "team")).unwrap();
-        initial.finish().unwrap();
-        for number in 1..32 {
-            let reader = SearchOutOfCoreReader::open(&path).unwrap();
-            let mut appended = document(number % 16, "team");
-            appended.id = format!("memory:{number:03}");
-            appended
-                .metadata
-                .insert("external_id".to_string(), number.to_string());
-            let row = crate::SearchProjectionRow {
-                kind: crate::SearchProjectionKind::Memory,
-                external_id: format!("{number:03}"),
-                title: appended.title.clone(),
-                body: appended.content.clone(),
-                embedding: appended.embedding.clone(),
-                source_id: None,
-                metadata: appended.metadata.clone(),
-            };
-            SearchOutOfCoreGenerationWriter::prepare_delta(
-                &reader,
-                crate::SearchProjectionDelta {
-                    upserts: vec![row],
-                    ..Default::default()
-                },
-                Default::default(),
-            )
-            .unwrap()
-            .finish()
-            .unwrap();
-        }
-        let initial_reader = SearchOutOfCoreReader::open(&path).unwrap();
-        assert!(
-            initial_reader.manifest.segments.len() >= 2,
-            "the sustained fixture must contain multiple immutable segments"
-        );
-        drop(initial_reader);
-
-        let policy = SearchOutOfCoreSegmentCompactionPolicy::default()
-            .with_level_zero_target_bytes(NonZeroU64::new(8 * 1024).unwrap())
-            .unwrap();
-        let mut compaction_count = 0;
-        for round in 0..4 {
-            let reader = SearchOutOfCoreReader::open(&path).unwrap();
-            let mut replaced = document(round, "replacement-space");
-            replaced
-                .metadata
-                .insert("external_id".to_string(), format!("{round:03}"));
-            let mut appended = document(0, "append-space");
-            appended.id = format!("memory:{:03}", 100 + round);
-            appended
-                .metadata
-                .insert("external_id".to_string(), (100 + round).to_string());
-            let replacement_row = crate::SearchProjectionRow {
-                kind: crate::SearchProjectionKind::Memory,
-                external_id: format!("{round:03}"),
-                title: replaced.title.clone(),
-                body: replaced.content.clone(),
-                embedding: replaced.embedding.clone(),
-                source_id: None,
-                metadata: replaced.metadata.clone(),
-            };
-            let appended_row = crate::SearchProjectionRow {
-                kind: crate::SearchProjectionKind::Memory,
-                external_id: format!("{:03}", 100 + round),
-                title: appended.title.clone(),
-                body: appended.content.clone(),
-                embedding: appended.embedding.clone(),
-                source_id: None,
-                metadata: appended.metadata.clone(),
-            };
-            SearchOutOfCoreGenerationWriter::prepare_delta(
-                &reader,
-                crate::SearchProjectionDelta {
-                    upserts: vec![replacement_row, appended_row],
-                    ..Default::default()
-                },
-                Default::default(),
-            )
-            .unwrap()
-            .finish()
-            .unwrap();
-            drop(reader);
-
-            let reader = SearchOutOfCoreReader::open(&path).unwrap();
-            let compaction = SearchOutOfCoreGenerationWriter::compact_segments(
-                &reader,
-                policy,
-                Default::default(),
-            )
-            .unwrap();
-            if let Some(report) = &compaction {
-                compaction_count += 1;
-                assert!(report.source_segment_count() >= 2);
-                assert!(report.source_bytes() > 0);
-                assert!(report.build().document_count > 0);
-            }
-            drop(reader);
-
-            let reopened = SearchOutOfCoreReader::open(&path).unwrap();
-            assert_eq!(reopened.document_count(), 33 + round);
-            assert_eq!(
-                reopened
-                    .hydrate_documents(&[replaced.id.clone()])
-                    .unwrap()
-                    .documents,
-                vec![replaced]
-            );
-            assert_eq!(
-                reopened
-                    .hydrate_documents(&[appended.id.clone()])
-                    .unwrap()
-                    .documents,
-                vec![appended]
-            );
-            drop(reopened);
-        }
-        assert!(
-            compaction_count > 0,
-            "sustained fixture must compact at least once"
-        );
-        fs::remove_dir_all(path).unwrap();
-    }
-
-    #[test]
-    fn out_of_core_mutation_retractions_must_match_physical_targets() {
-        for corruption in [
-            "missing_id",
-            "id_gap",
-            "other_id",
-            "digest",
-            "length",
-            "missing_term",
-            "extra_term",
-        ] {
-            let path = test_dir(&format!("mutation-retraction-{corruption}"));
-            let previous = document(0, "team");
-            let mut index = SearchIndex::open(&path).unwrap();
-            index.upsert(previous.clone()).unwrap();
-            index.upsert(document(2, "team")).unwrap();
-            index.checkpoint().unwrap();
-            install_edited_mutation_run(&path, &previous, 0, 2, |entry| match corruption {
-                "missing_id" => entry.document_id = "memory:missing".into(),
-                "id_gap" => entry.document_id = "memory:001".into(),
-                "other_id" => entry.document_id = "memory:002".into(),
-                "digest" => entry.retraction.documents_digest ^= 1,
-                "length" => entry.retraction.lexical_document_len += 1,
-                "missing_term" => {
-                    entry.retraction.unique_terms.owned_mut().pop().unwrap();
-                }
-                "extra_term" => {
-                    entry
-                        .retraction
-                        .unique_terms
-                        .owned_mut()
-                        .push("zzzzzz".into());
-                }
-                _ => unreachable!(),
-            });
-            let error = load_artifact_closure(
-                &path,
-                &SearchOutOfCoreConfig::default(),
-                &SearchAnalyzerLexicon::default(),
-                SearchLexicalTermPolicy::default(),
-                SearchLexicalSourcePolicy::default(),
-            )
-            .unwrap_err();
-            let expected = if matches!(corruption, "missing_id" | "id_gap") {
-                "target document is absent"
-            } else {
-                "retraction does not match its target document"
-            };
-            assert!(
-                error.to_string().contains(expected),
-                "{corruption}: {error}"
-            );
-            let cleanup = index.retry_projection_cleanup(SearchProjectionCleanupOptions::default());
-            assert!(cleanup.retry_required, "{corruption}");
-            assert!(cleanup.generation_discovery_failures > 0, "{corruption}");
-            assert!(path.join(mutation_run::artifact_file(2)).is_file());
-            fs::remove_dir_all(path).unwrap();
-        }
-    }
-
-    #[test]
-    #[cfg(feature = "full-text-search")]
-    fn out_of_core_mutation_retraction_binds_same_id_to_exact_content_version() {
-        for target in [0, 1] {
-            let path = test_dir(&format!("mutation-target-version-{target}"));
-            let old = document(0, "team");
-            let mut replacement = old.clone();
-            replacement.content = "a different replacement version".into();
-            publish_two_artifact_manifest(&path, old.clone(), replacement);
-            install_delete_mutation_run(&path, &old, target, 3);
-            let result = load_artifact_closure(
-                &path,
-                &SearchOutOfCoreConfig::default(),
-                &SearchAnalyzerLexicon::default(),
-                SearchLexicalTermPolicy::default(),
-                SearchLexicalSourcePolicy::default(),
-            );
-            if target == 0 {
-                assert_eq!(result.unwrap().0.document_count, 1);
-            } else {
-                let error = result.unwrap_err();
-                assert!(
-                    error
-                        .to_string()
-                        .contains("retraction does not match its target document"),
-                    "{error}"
-                );
-            }
-            fs::remove_dir_all(path).unwrap();
-        }
-    }
-
-    #[test]
-    fn out_of_core_mutation_retraction_uses_weighted_analyzer_contributions() {
-        for stopwords in [false, true] {
-            let path = test_dir(&format!("mutation-analyzer-contribution-{stopwords}"));
-            let analyzer = if stopwords {
-                SearchAnalyzerLexicon::empty().with_stopwords(["memory"])
-            } else {
-                SearchAnalyzerLexicon::empty()
-            };
-            let document = SearchDocument {
-                id: "memory:contribution".into(),
-                title: "graph graph".into(),
-                content: "memory graph".into(),
-                embedding: None,
-                metadata: BTreeMap::new(),
-            };
-            let mut writer = SearchOutOfCoreGenerationWriter::create(
-                &path,
-                SearchOutOfCoreGenerationBuildOptions {
-                    analyzer_lexicon: analyzer.clone(),
-                    ..Default::default()
-                },
-            )
-            .unwrap();
-            writer.push(document.clone()).unwrap();
-            writer.finish().unwrap();
-            let (_, segments, _) = load_artifact_closure(
-                &path,
-                &SearchOutOfCoreConfig::default(),
-                &analyzer,
-                SearchLexicalTermPolicy::default(),
-                SearchLexicalSourcePolicy::default(),
-            )
-            .unwrap();
-            let retraction = mutation_run::SearchMutationRetraction::from_document(
-                &document,
-                &segments[0].lexical_projection,
-                &analyzer,
-            )
-            .unwrap();
-            // Title: graph twice plus graph_graph, each weighted by two.
-            // Body: memory, graph and memory_graph, each weighted by one.
-            // Removing memory leaves the distinct memory_graph phrase intact.
-            assert_eq!(
-                retraction.lexical_document_len,
-                if stopwords { 8 } else { 9 }
-            );
-            assert_eq!(
-                retraction.unique_terms.to_vec(),
-                if stopwords {
-                    vec!["graph", "graph_graph", "memory_graph"]
-                } else {
-                    vec!["graph", "graph_graph", "memory", "memory_graph"]
-                }
-            );
-            assert_eq!(
-                retraction.documents_digest,
-                lexical_documents_digest(&BTreeMap::from([(document.id.clone(), document)]))
-            );
-            fs::remove_dir_all(path).unwrap();
-        }
-    }
-
-    #[test]
-    fn out_of_core_mutation_working_budget_is_enforced_only_for_mutation_closures() {
-        let path = test_dir("mutation-working-budget");
-        let document = document(0, "team");
-        let mut index = SearchIndex::open(&path).unwrap();
-        index.upsert(document.clone()).unwrap();
-        index.checkpoint().unwrap();
-        let config = SearchOutOfCoreConfig {
-            max_mutation_working_bytes: NonZeroU64::MIN,
-            ..Default::default()
-        };
-        SearchOutOfCoreReader::open_with_config(&path, config.clone()).unwrap();
-        install_delete_mutation_run(&path, &document, 0, 2);
-        let error = SearchOutOfCoreReader::open_with_config(&path, config).unwrap_err();
-        assert!(
-            matches!(&error, HawDBError::ResourceBudgetExceeded(cause)
-                if cause.resource == hawdb_core::ResourceBudgetKind::MemoryBytes
-                    && cause.scope == hawdb_core::ResourceBudgetScope::Operator
-                    && cause.owner == "search mutation-run reader"
-                    && cause.budget == 1
-                    && cause.budget_option == "SearchOutOfCoreConfig.max_mutation_working_bytes"),
-            "{error}"
-        );
-        fs::remove_dir_all(path).unwrap();
-    }
-
-    #[test]
-    fn out_of_core_mutation_target_validation_uses_reanalysis_budget() {
-        let path = test_dir("mutation-target-hydration-budget");
-        let document = document(0, "team");
-        let mut index = SearchIndex::open(&path).unwrap();
-        index.upsert(document.clone()).unwrap();
-        index.checkpoint().unwrap();
-        install_delete_mutation_run(&path, &document, 0, 2);
-        SearchOutOfCoreReader::open_with_config(
-            &path,
-            SearchOutOfCoreConfig {
-                max_hydrated_bytes: NonZeroU64::MIN,
-                ..Default::default()
-            },
-        )
-        .unwrap();
-        let error = load_artifact_closure(
-            &path,
-            &SearchOutOfCoreConfig {
-                max_reanalysis_working_bytes: NonZeroU64::MIN,
-                ..SearchOutOfCoreConfig::default()
-            },
-            &SearchAnalyzerLexicon::default(),
-            SearchLexicalTermPolicy::default(),
-            SearchLexicalSourcePolicy::default(),
-        )
-        .unwrap_err();
-        assert!(error.to_string().contains("memory"), "{error}");
-        fs::remove_dir_all(path).unwrap();
-    }
-
-    #[test]
-    fn out_of_core_reader_rejects_mutation_runs_targeting_inactive_segments() {
-        let path = test_dir("mutation-run-inactive-target");
-        let document = document(0, "team");
-        let mut index = SearchIndex::open(&path).unwrap();
-        index.upsert(document.clone()).unwrap();
-        index.checkpoint().unwrap();
-        install_delete_mutation_run(&path, &document, 99, 2);
-
-        let error = SearchOutOfCoreReader::open(&path).unwrap_err();
-        assert!(error
-            .to_string()
-            .contains("targets a segment outside the active manifest"));
-        fs::remove_dir_all(path).unwrap();
-    }
-
-    #[test]
-    #[cfg(feature = "full-text-search")]
-    fn published_artifact_generations_track_every_manifest_artifact() {
-        let path = test_dir("published-artifact-generations");
-        publish_two_artifact_manifest(&path, document(0, "team"), document(1, "team"));
-
-        let generations = published_artifact_generations(&path, &SearchAnalyzerLexicon::default())
-            .unwrap()
-            .unwrap();
-        assert_eq!(generations.active_generation, 2);
-        assert_eq!(generations.lexical_generations, BTreeSet::from([1, 2]));
-        assert_eq!(generations.out_of_core_generations, BTreeSet::from([1, 2]));
-        assert!(generations.mutation_run_generations.is_empty());
-        #[cfg(feature = "vector-search")]
-        assert_eq!(generations.rabitq_generations, BTreeSet::from([1, 2]));
-        #[cfg(not(feature = "vector-search"))]
-        assert!(generations.rabitq_generations.is_empty());
-
-        fs::remove_dir_all(path).unwrap();
-    }
-
-    #[test]
-    #[cfg(feature = "full-text-search")]
-    fn out_of_core_generation_update_retains_every_ordered_manifest_artifact() {
-        let path = test_dir("multi-segment-generation-update");
-        publish_two_artifact_manifest(&path, document(0, "team"), document(1, "team"));
-        let reader = SearchOutOfCoreReader::open(&path).unwrap();
-        let appended = crate::SearchProjectionRow {
-            kind: crate::SearchProjectionKind::Memory,
-            external_id: "002".to_string(),
-            title: "added graph document".to_string(),
-            body: "storage memory document 2".to_string(),
-            embedding: Some(vec![3.0, 14.0]),
-            source_id: None,
-            metadata: BTreeMap::from([("space_id".to_string(), "team".to_string())]),
-        };
-        let expected_appended = appended.clone().into_document();
-        let update = SearchOutOfCoreGenerationWriter::prepare_delta(
-            &reader,
-            crate::SearchProjectionDelta {
-                upserts: vec![appended],
-                ..Default::default()
-            },
-            Default::default(),
-        )
-        .unwrap();
-        assert_eq!(update.delta_report().before_document_count, 2);
-        assert_eq!(update.delta_report().action, "incremental_segment_append");
-        assert_eq!(update.source_read_metrics().hydrated_documents, 0);
-        assert_eq!(update.source_read_metrics().segment_range_reads, 0);
-        let (_, build, _) = update.finish().unwrap();
-        assert_eq!(build.document_count, 3);
-
-        let reader = SearchOutOfCoreReader::open(&path).unwrap();
-        assert_eq!(reader.manifest.segments.len(), 3);
-        assert_eq!(
-            reader
-                .hydrate_documents(&[
-                    "memory:000".to_string(),
-                    "memory:001".to_string(),
-                    "memory:002".to_string(),
-                ])
-                .unwrap()
-                .documents,
-            vec![document(0, "team"), document(1, "team"), expected_appended],
-        );
-        fs::remove_dir_all(path).unwrap();
-    }
-
-    #[test]
-    #[cfg(feature = "full-text-search")]
-    fn out_of_core_multi_segment_metadata_filter_reads_each_artifact() {
-        let path = test_dir("multi-segment-metadata-filter");
-        publish_two_artifact_manifest(&path, document(0, "team"), document(1, "team"));
-
-        let reader = SearchOutOfCoreReader::open(&path).unwrap();
-        let mut filtered = options(10, None);
-        filtered
-            .metadata_filters
-            .insert("space_id".to_string(), "team".to_string());
-        let output = reader
-            .search_with_options("graph", None, SearchMode::Text, filtered)
-            .unwrap();
-        assert_eq!(output.result.filtered_document_count, 2);
-        assert_eq!(output.result.total_hits, 2);
-        assert_eq!(
-            output
-                .result
-                .hits
-                .iter()
-                .map(|hit| hit.id.as_str())
-                .collect::<BTreeSet<_>>(),
-            BTreeSet::from(["memory:000", "memory:001"]),
-        );
-        assert_eq!(
-            output
-                .result
-                .candidate_set
-                .metadata_predicate_pushdown
-                .segment_count,
-            2
-        );
-        assert_eq!(output.metrics.candidate_block_reads, 2);
-        fs::remove_dir_all(path).unwrap();
-    }
-
-    #[test]
-    #[cfg(all(feature = "full-text-search", feature = "vector-search"))]
-    fn out_of_core_multi_segment_vector_and_hybrid_query_all_artifacts() {
-        let path = test_dir("multi-segment-vector");
-        publish_two_artifact_manifest(&path, document(0, "team"), document(1, "team"));
-        let reader = SearchOutOfCoreReader::open(&path).unwrap();
-        let query_embedding = [1.0, 16.0];
-        let mut filtered = options(10, None);
-        filtered
-            .metadata_filters
-            .insert("space_id".to_string(), "team".to_string());
-
-        let vector = reader
-            .search_with_options(
-                "",
-                Some(&query_embedding),
-                SearchMode::Vector,
-                filtered.clone(),
-            )
-            .unwrap();
-        assert_eq!(vector.result.filtered_document_count, 2);
-        assert_eq!(vector.result.total_hits, 2);
-        assert_eq!(
-            vector
-                .result
-                .hits
-                .iter()
-                .map(|hit| hit.id.as_str())
-                .collect::<BTreeSet<_>>(),
-            BTreeSet::from(["memory:000", "memory:001"]),
-        );
-        assert_eq!(vector.metrics.candidate_block_reads, 2);
-        assert!(vector.metrics.vector_segment_bytes_read > 0);
-
-        let limited = reader
-            .search_with_options("", Some(&[16.0, 1.0]), SearchMode::Vector, options(1, None))
-            .unwrap();
-        assert_eq!(limited.result.total_hits, 2);
-        assert_eq!(limited.result.hits.len(), 1);
-        assert_eq!(limited.result.hits[0].id, "memory:001");
-
-        let hybrid = reader
-            .search_with_options(
-                "graph",
-                Some(&query_embedding),
-                SearchMode::Hybrid,
-                filtered.clone(),
-            )
-            .unwrap();
-        assert_eq!(hybrid.result.filtered_document_count, 2);
-        assert_eq!(hybrid.result.total_hits, 2);
-        assert!(hybrid.metrics.vector_segment_bytes_read > 0);
-
-        let preferred = reader
-            .search_with_options_compressed_vector_projection_mode(
-                "",
-                Some(&query_embedding),
-                SearchMode::Vector,
-                filtered.clone(),
-                CompressedVectorSearchMode::Preferred,
-            )
-            .unwrap();
-        assert_eq!(preferred.result.total_hits, 2);
-        assert_eq!(
-            preferred.result.retrievers[0].backend,
-            "hawdb_rabitq_out_of_core_candidate_projection"
-        );
-        assert!(!preferred
-            .result
-            .fallback_reason_codes
-            .contains(&SearchFallbackReasonCode::CompressedVectorProjectionUnavailable));
-        assert_eq!(preferred.metrics.candidate_block_reads, 2);
-        assert!(preferred.metrics.rabitq_payload_bytes_read > 0);
-        let required = reader
-            .search_with_options_compressed_vector_projection_mode(
-                "",
-                Some(&query_embedding),
-                SearchMode::Vector,
-                filtered,
-                CompressedVectorSearchMode::Required,
-            )
-            .unwrap();
-        assert_eq!(required.result.total_hits, 2);
-        assert_eq!(
-            required
-                .result
-                .hits
-                .iter()
-                .map(|hit| hit.id.as_str())
-                .collect::<BTreeSet<_>>(),
-            BTreeSet::from(["memory:000", "memory:001"]),
-        );
-        assert_eq!(required.metrics.candidate_block_reads, 2);
-        assert!(required.metrics.rabitq_payload_bytes_read > 0);
-
-        let limited_config = SearchOutOfCoreConfig {
-            max_vector_candidates: std::num::NonZeroUsize::new(1).unwrap(),
-            ..SearchOutOfCoreConfig::default()
-        };
-        let limited_reader =
-            SearchOutOfCoreReader::open_with_config(&path, limited_config).unwrap();
-        let limited = limited_reader
-            .search_with_options_compressed_vector_projection_mode(
-                "",
-                Some(&[16.0, 1.0]),
-                SearchMode::Vector,
-                options(1, None),
-                CompressedVectorSearchMode::Required,
-            )
-            .unwrap();
-        assert_eq!(limited.result.total_hits, 1);
-        assert_eq!(limited.result.hits.len(), 1);
-        fs::remove_dir_all(path).unwrap();
-    }
-
-    #[test]
-    #[cfg(all(feature = "full-text-search", feature = "vector-search"))]
-    fn out_of_core_multi_segment_rabitq_rejects_mixed_quantization() {
-        let path = test_dir("multi-segment-rabitq-mixed-quantization");
-        publish_two_artifact_manifest_with_options(
-            &path,
-            document(0, "team"),
-            SearchOutOfCoreGenerationBuildOptions {
-                rabitq_transform_seed: 1,
-                ..Default::default()
-            },
-            document(1, "team"),
-            SearchOutOfCoreGenerationBuildOptions {
-                rabitq_transform_seed: 2,
-                ..Default::default()
-            },
-        );
-        let reader = SearchOutOfCoreReader::open(&path).unwrap();
-        let error = reader
-            .search_with_options_compressed_vector_projection_mode(
-                "",
-                Some(&[1.0, 16.0]),
-                SearchMode::Vector,
-                options(1, None),
-                CompressedVectorSearchMode::Required,
-            )
-            .unwrap_err();
-        assert!(error.to_string().contains("matching backend parameters"));
-        fs::remove_dir_all(path).unwrap();
-    }
-
-    #[test]
-    #[cfg(all(feature = "full-text-search", feature = "vector-search"))]
-    fn out_of_core_sidecar_corruption_fails_closed_in_the_consuming_stage() {
-        let metadata_path = test_dir("metadata-corruption");
-        let mut metadata_index = SearchIndex::open(&metadata_path).unwrap();
-        metadata_index.upsert(document(0, "team")).unwrap();
-        metadata_index.checkpoint().unwrap();
-        let metadata_reader = SearchOutOfCoreReader::open(&metadata_path).unwrap();
-        corrupt_first_byte(
-            &metadata_path.join(
-                &metadata_reader
-                    .manifest
-                    .segments
-                    .first()
-                    .expect("manifest has a segment")
-                    .metadata_payload_file,
-            ),
-        );
-        let mut filtered = options(0, None);
-        filtered
-            .metadata_filters
-            .insert("document_id".to_string(), "memory:000".to_string());
-        let error = metadata_reader
-            .search_with_options("graph", None, SearchMode::Text, filtered)
-            .unwrap_err();
-        assert!(error
-            .to_string()
-            .contains("metadata payload checksum mismatch"));
-        fs::remove_dir_all(metadata_path).unwrap();
-
-        let vector_path = test_dir("vector-corruption");
-        let mut vector_index = SearchIndex::open(&vector_path).unwrap();
-        vector_index.upsert(document(0, "team")).unwrap();
-        vector_index.checkpoint().unwrap();
-        let vector_reader = SearchOutOfCoreReader::open(&vector_path).unwrap();
-        corrupt_first_byte(
-            &vector_path.join(
-                &vector_reader
-                    .manifest
-                    .segments
-                    .first()
-                    .expect("manifest has a segment")
-                    .vector_payload_file,
-            ),
-        );
-        let error = vector_reader
-            .search_with_options("", Some(&[1.0, 0.5]), SearchMode::Vector, options(0, None))
-            .unwrap_err();
-        // Binary sidecars verify the head checksum-covered bytes they read.
-        assert!(error
-            .to_string()
-            .contains("vector sidecar has an invalid header"));
-        fs::remove_dir_all(vector_path).unwrap();
-    }
-
-    #[test]
-    fn out_of_core_reader_pins_immutable_generation_across_checkpoint() {
-        let path = test_dir("generation");
-        let mut index = SearchIndex::open(&path).unwrap();
-        index.upsert(document(0, "team")).unwrap();
-        index.checkpoint().unwrap();
-        let old_reader = SearchOutOfCoreReader::open(&path).unwrap();
-
-        index.upsert(document(1, "team")).unwrap();
-        index.checkpoint().unwrap();
-        let new_reader = SearchOutOfCoreReader::open(&path).unwrap();
-        assert_eq!(old_reader.document_count(), 1);
-        assert_eq!(new_reader.document_count(), 2);
-        assert_eq!(
-            old_reader
-                .hydrate_documents(&[document(0, "team").id])
-                .unwrap()
-                .documents,
-            vec![document(0, "team")]
-        );
-        assert!(old_reader
-            .hydrate_documents(&[document(1, "team").id])
-            .is_err());
-        assert_eq!(
-            new_reader
-                .hydrate_documents(&[document(1, "team").id])
-                .unwrap()
-                .documents,
-            vec![document(1, "team")]
-        );
-        #[cfg(feature = "full-text-search")]
-        {
-            let old = old_reader
-                .search_with_options("graph", None, SearchMode::Text, options(10, None))
-                .unwrap();
-            let new = new_reader
-                .search_with_options("graph", None, SearchMode::Text, options(10, None))
-                .unwrap();
-            assert_eq!(old.result.total_hits, 1);
-            assert_eq!(new.result.total_hits, 2);
-        }
-        drop(old_reader);
-        drop(new_reader);
-        fs::remove_dir_all(path).unwrap();
-    }
-
-    #[test]
-    fn out_of_core_reader_survives_generation_retention_cleanup() {
-        let path = test_dir("generation-retention");
-        let mut index = SearchIndex::open(&path).unwrap();
-        index.upsert(document(0, "team")).unwrap();
-        index.checkpoint().unwrap();
-        let oldest_reader = SearchOutOfCoreReader::open(&path).unwrap();
-
-        index.upsert(document(1, "team")).unwrap();
-        index.checkpoint().unwrap();
-        index.upsert(document(2, "team")).unwrap();
-        index.checkpoint().unwrap();
-
-        assert_eq!(oldest_reader.document_count(), 1);
-        assert_eq!(
-            oldest_reader
-                .hydrate_documents(&[document(0, "team").id])
-                .unwrap()
-                .documents,
-            vec![document(0, "team")]
-        );
-        assert!(oldest_reader
-            .hydrate_documents(&[document(2, "team").id])
-            .is_err());
-        let newest_reader = SearchOutOfCoreReader::open(&path).unwrap();
-        assert_eq!(newest_reader.document_count(), 3);
-        assert_eq!(
-            newest_reader
-                .hydrate_documents(&[document(2, "team").id])
-                .unwrap()
-                .documents,
-            vec![document(2, "team")]
-        );
-        drop(newest_reader);
-        #[cfg(feature = "full-text-search")]
-        {
-            let oldest = oldest_reader
-                .search_with_options("graph", None, SearchMode::Text, options(10, None))
-                .unwrap();
-            let newest = SearchOutOfCoreReader::open(&path)
-                .unwrap()
-                .search_with_options("graph", None, SearchMode::Text, options(10, None))
-                .unwrap();
-            assert_eq!(oldest.result.total_hits, 1);
-            assert_eq!(newest.result.total_hits, 3);
-        }
-        drop(oldest_reader);
-        let cleanup = index.retry_projection_cleanup(SearchProjectionCleanupOptions::default());
-        assert!(!cleanup.retry_required, "{cleanup:?}");
-        fs::remove_dir_all(path).unwrap();
-    }
-
-    #[test]
-    #[cfg(feature = "full-text-search")]
-    fn out_of_core_large_payload_only_retains_one_segment_and_final_page() {
-        let path = test_dir("large-payload");
-        let mut index = SearchIndex::open(&path).unwrap();
-        let content = format!("graph {}", "x ".repeat(64 * 1024));
-        for number in 0..8 {
-            let mut document = document(number, "team");
-            document.content = content.clone();
-            index.upsert(document).unwrap();
-        }
-        index.checkpoint().unwrap();
-        let reader = SearchOutOfCoreReader::open(&path).unwrap();
-        let output = reader
-            .search_with_options("graph", None, SearchMode::Text, options(1, None))
-            .unwrap();
-        assert_eq!(reader.resident_document_count(), 0);
-        assert_eq!(output.metrics.hydrated_documents, 1);
-        assert!(output.metrics.hydrated_bytes < 256 * 1024);
-        assert!(output.metrics.peak_segment_document_bytes < 512 * 1024);
-        fs::remove_dir_all(path).unwrap();
-    }
-
-    #[test]
-    #[cfg(feature = "full-text-search")]
-    fn nowledge_out_of_core_facade_uses_the_bounded_reader() {
-        let path = test_dir("nowledge-facade");
-        let mut index = SearchIndex::open(&path).unwrap();
-        index.upsert(document(0, "team")).unwrap();
-        index.checkpoint().unwrap();
-        let projection = SearchOutOfCoreReader::open(&path).unwrap();
-        let output = projection
-            .search_with_options("graph", None, SearchMode::Text, options(1, None))
-            .unwrap();
-        assert_eq!(output.result.hits[0].id, "memory:000");
-        assert_eq!(output.metrics.hydrated_documents, 1);
-        assert_eq!(projection.resident_document_count(), 0);
-        fs::remove_dir_all(path).unwrap();
-    }
-
-    #[test]
-    fn production_facade_rejects_unqualified_or_stale_lexical_evidence() {
-        let path = test_dir("nowledge-production-qualification");
-        let mut index = SearchIndex::open(&path).unwrap();
-        index.upsert(document(0, "team")).unwrap();
-        index.checkpoint().unwrap();
-        let qualification = SearchLexicalProductionQualificationReport::evaluate(
-            999,
-            Some(999),
-            100_000,
-            true,
-            SearchLexicalFeasibilityCoverage::default(),
-            SearchLexicalFeasibilityMetrics::default(),
+            partial.iter().map(|c| c.id.as_str()).collect::<Vec<_>>(),
+            vec!["d1", "d3"]
         );
 
-        let projection = SearchOutOfCoreReader::open(&path).unwrap();
-        let error = qualification
-            .validate_for_projection_and_release(
-                &projection.production_qualification_identity(),
-                &production_identity(),
-            )
-            .unwrap_err();
-        assert!(error.to_string().contains("projection_identity_mismatch"));
-        assert!(error.to_string().contains("workload_coverage_incomplete"));
-        // Not storage damage: the reader opened and verified its files (#1932).
-        assert!(matches!(
-            error,
-            HawDBError::SearchProductionQualificationRefused { .. }
-        ));
-        fs::remove_dir_all(path).unwrap();
-    }
-
-    #[cfg(all(feature = "full-text-search", feature = "vector-search"))]
-    fn corrupt_first_byte(path: &Path) {
-        let mut file = OpenOptions::new()
-            .read(true)
-            .write(true)
-            .open(path)
-            .unwrap();
-        file.seek(SeekFrom::Start(0)).unwrap();
-        file.write_all(b"X").unwrap();
-        file.sync_all().unwrap();
+        // Full supersede: yields an empty owned vec.
+        let empty = select_disk_candidates(&candidates, |_| true);
+        assert!(matches!(empty, std::borrow::Cow::Owned(_)));
+        assert!(empty.is_empty());
     }
 }

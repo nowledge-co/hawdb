@@ -21,7 +21,11 @@ fn git(root: &Path, args: &[&str]) -> Vec<u8> {
 }
 
 fn main() {
-    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    // Cargo may reuse the compiled build script across worktrees sharing a
+    // target directory. Its runtime environment identifies this invocation.
+    let manifest = std::env::var_os("CARGO_MANIFEST_DIR").expect("Cargo manifest directory");
+    let root = Path::new(&manifest).join("../..").canonicalize().unwrap();
+    println!("cargo:rustc-env=QUERY_LAB_BUILD_ROOT={}", root.display());
     let revision = git(&root, &["rev-parse", "HEAD"]);
     println!(
         "cargo:rustc-env=QUERY_LAB_BUILD_REVISION={}",

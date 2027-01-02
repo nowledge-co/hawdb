@@ -15,7 +15,7 @@ use super::*;
 use crate::expression::with_legacy_map_keys;
 use crate::memory_ledger::QueryMemoryLedgerSnapshot;
 use hawdb_plan_cypher::GraphGroupKeys;
-use hawdb_storage::{RelId, RelRecord};
+use hawdb_storage_contracts::{RelId, RelRecord};
 use std::collections::BTreeSet;
 
 /// A deterministic xorshift generator; the graphs only need variety.
@@ -234,6 +234,36 @@ const QUERIES: &[(&str, bool)] = &[
         "MATCH (a)-[r]->(b) WITH b, r.w AS w, count(*) AS c ORDER BY b.name, w, id(b) RETURN b.name AS bn, w, c",
         true,
     ),
+    // Paginated aggregating RETURN defers entity map materialization past
+    // Sort/TopN/Limit (#1615).
+    (
+        "MATCH (a)-[r]->(b) RETURN a, count(*) AS c ORDER BY c DESC, id(a) LIMIT 5",
+        true,
+    ),
+    (
+        "MATCH (a)-[r]->(b) RETURN a, count(*) AS c ORDER BY c DESC, id(a) SKIP 2 LIMIT 5",
+        true,
+    ),
+    (
+        "MATCH (a)-[r]->(b) RETURN a, count(*) AS c ORDER BY a.name, id(a) LIMIT 5",
+        true,
+    ),
+    (
+        "MATCH (a)-[r]->(b) RETURN a, count(*) AS c ORDER BY a LIMIT 5",
+        true,
+    ),
+    (
+        "MATCH (a:A) OPTIONAL MATCH (a)-[:R]->(b:B) RETURN b, count(*) AS c ORDER BY c DESC, b IS NULL, id(b) LIMIT 5",
+        true,
+    ),
+    (
+        "MATCH (a)-[r]->(b) RETURN count(*) AS c, a ORDER BY c DESC, id(a) LIMIT 5",
+        true,
+    ),
+    (
+        "MATCH (a)-[r]->(b) RETURN a AS x, count(*) AS c ORDER BY x.name, id(x) LIMIT 5",
+        true,
+    ),
 ];
 
 pub(super) fn memory_configs(
@@ -244,7 +274,9 @@ pub(super) fn memory_configs(
         (
             "spill",
             ExecutionMemoryConfig {
-                blocking_operator_bytes: NonZeroUsize::new(20 * 1024).unwrap(),
+                // Tight enough to still force spills for compact single-column
+                // inline PartialGroup / GroupKey entries (#2832 R2).
+                blocking_operator_bytes: NonZeroUsize::new(16 * 1024).unwrap(),
                 batch_payload_bytes: NonZeroUsize::new(16 * 1024).unwrap(),
                 batch_rows: NonZeroUsize::new(3).unwrap(),
                 query_memory_bytes: NonZeroUsize::new(512 * 1024).unwrap(),
@@ -268,11 +300,13 @@ pub(super) fn run(graph: &Graph, plan: &PhysicalPlan, memory: &ExecutionMemoryCo
     let store = store::ReadFixture {
         nodes: graph.nodes.clone(),
         relationships: graph.relationships.clone(),
-        definition: Some(hawdb_storage::projection::ProjectedGraphDefinition {
-            node_labels: vec!["A".into(), "B".into()],
-            rel_types: vec!["R".into(), "S".into()],
-            relationship_predicates: BTreeMap::new(),
-        }),
+        definition: Some(
+            hawdb_storage_contracts::projection::ProjectedGraphDefinition {
+                node_labels: vec!["A".into(), "B".into()],
+                rel_types: vec!["R".into(), "S".into()],
+                relationship_predicates: BTreeMap::new(),
+            },
+        ),
         out_of_core: false,
         ..store::ReadFixture::default()
     };
@@ -391,14 +425,15 @@ fn identity_grouping_matches_map_grouping_on_random_graphs() {
                 assert_eq!(actual, expected, "{context}");
             }
         }
-        std::fs::remove_dir_all(&directory).ok();
+        let _ = std::fs::remove_dir_all(&directory);
     }
-    // Every WITH grouping or WITH DISTINCT over a bound variable carries slots;
-    // RETURN and an aggregating WITH DISTINCT keep map columns.
+    // Every WITH grouping, WITH DISTINCT (including aggregating), RETURN
+    // DISTINCT, and paginated aggregating RETURN (unless ORDER BY sorts by the
+    // bare entity column itself) carries slots; unpaginated non-DISTINCT
+    // aggregating RETURN keeps map columns.
     let map_columns = [
-        "MATCH (a)-[]->(b) WITH DISTINCT a, count(*) AS c RETURN a.name AS an, c",
         "MATCH (a)-[]->(b) RETURN a, count(*) AS c",
-        "MATCH (a)-[r]->(b) RETURN DISTINCT r, b",
+        "MATCH (a)-[r]->(b) RETURN a, count(*) AS c ORDER BY a LIMIT 5",
     ];
     for (query, _) in QUERIES {
         assert_eq!(

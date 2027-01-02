@@ -65,6 +65,99 @@ impl Default for Search {
 
 type Paths = Vec<(Vec<u64>, Vec<u64>)>;
 
+#[test]
+fn blocking_limit_preserves_fixed_error_and_types_elastic_refusal() {
+    use hawdb_core::{ResourceBudgetKind, ResourceBudgetScope, RuntimeTaskContext};
+    use hawdb_qos::unstable::{ElasticMemoryPolicy, ElasticMemoryPool};
+    use std::num::NonZeroU64;
+
+    let n = |value| NonZeroU64::new(value).unwrap();
+    let bound = NonZeroUsize::new(64).unwrap();
+    let mut fixed = OperatorMemoryTracker::new(bound);
+    charge(&mut fixed, 48).unwrap();
+    assert!(matches!(
+        charge(&mut fixed, 32),
+        Err(HawDBError::Execution(_))
+    ));
+    assert_eq!(fixed.used_bytes, 48);
+
+    let pool = ElasticMemoryPool::new(n(1024), n(16), NonZeroUsize::MIN).unwrap();
+    let owner = pool
+        .request(ElasticMemoryPolicy::new(n(16), n(16), n(1024)).unwrap())
+        .unwrap()
+        .try_admit()
+        .unwrap()
+        .unwrap();
+    let task = owner
+        .bind_task_context(RuntimeTaskContext::default())
+        .unwrap();
+    let ledger =
+        crate::QueryMemoryLedger::for_query(&crate::ExecutionMemoryConfig::default(), Some(&task))
+            .unwrap();
+    let account = ledger.account(
+        crate::QueryMemoryClass::BlockingState,
+        "shortestPath",
+        bound,
+    );
+    let mut elastic = OperatorMemoryTracker::with_account(bound, account);
+    charge(&mut elastic, 48).unwrap();
+    let Err(HawDBError::ResourceBudgetExceeded(error)) = charge(&mut elastic, 32) else {
+        panic!("expected typed shortest-path refusal");
+    };
+    assert_eq!(error.scope, ResourceBudgetScope::Operator);
+    assert_eq!(error.resource, ResourceBudgetKind::MemoryBytes);
+    assert_eq!(
+        error.budget_option,
+        hawdb_core::ResourceBudgetOption::ExecutionMemoryConfigBlockingOperatorBytes
+    );
+    assert_eq!((error.requested, error.used, error.budget), (32, 48, 64));
+    assert!(!error.retryable);
+    assert_eq!(ledger.snapshot().used_bytes, 48);
+    drop((elastic, owner));
+    assert_eq!(pool.snapshot().granted_bytes, 0);
+}
+
+#[test]
+fn external_visited_preserves_first_path_cycles_and_duplicate_relationships() {
+    let fixture = external_index::tests::Fixture::new(1 << 24);
+    let mut edges = Vec::new();
+    for node in 1..=1024 {
+        edges.push((node, 0, node));
+        edges.push((2048 + node, node, 2048));
+        edges.push((4096 + node, node, 0));
+        edges.push((6144 + node, 0, node));
+        edges.push((8192 + node, node, node));
+    }
+    edges.sort_unstable();
+    let graph = Graph(edges);
+    for direction in [
+        RelationshipDirection::Outgoing,
+        RelationshipDirection::Undirected,
+    ] {
+        let search = Search {
+            direction,
+            ..Search::default()
+        };
+        let expected = search.run(&graph, 0, 2048).unwrap();
+        let bounded = Search {
+            direction,
+            budget: 64 * 1024,
+            ..Search::default()
+        };
+        assert!(bounded
+            .run(&graph, 0, 2048)
+            .unwrap_err()
+            .to_string()
+            .contains("shortestPath search state exceeds blocking_operator_bytes"));
+        let actual = bounded
+            .run_limited_with_spill(&graph, 0, 2048, 1, Some(fixture.spill.clone()))
+            .unwrap();
+        assert_eq!(actual, expected);
+        assert!(fixture.spill.run_count() > 0);
+        fixture.assert_empty();
+    }
+}
+
 impl Search {
     fn run(&self, graph: &Graph, source: u64, target: u64) -> Result<Option<Paths>> {
         self.run_limited(graph, source, target, usize::MAX)
@@ -76,6 +169,17 @@ impl Search {
         source: u64,
         target: u64,
         limit: usize,
+    ) -> Result<Option<Paths>> {
+        self.run_limited_with_spill(graph, source, target, limit, None)
+    }
+
+    fn run_limited_with_spill(
+        &self,
+        graph: &Graph,
+        source: u64,
+        target: u64,
+        limit: usize,
+        spill: Option<std::sync::Arc<crate::kernel::SpillBudgetTracker>>,
     ) -> Result<Option<Paths>> {
         let spec = ShortestPathBfsSpec {
             source: NodeId(source),
@@ -95,37 +199,72 @@ impl Search {
              visit: &mut dyn FnMut(RelId, NodeId) -> Result<ScanControl>| {
                 graph.adjacency(node, direction, visit)
             };
-        let paths =
-            match ShortestPathBfs::search(&spec, &mut adjacency, &mut tracker, &mut checkpoint)? {
-                ShortestPathBfsOutcome::NotFound => None,
-                ShortestPathBfsOutcome::ZeroLength => Some(vec![(vec![source], Vec::new())]),
-                ShortestPathBfsOutcome::Found(search) => {
-                    let mut paths = Vec::new();
-                    search.visit_paths(
-                        &mut tracker,
-                        &mut checkpoint,
-                        &mut |nodes, relationships| {
-                            paths.push((
-                                nodes.iter().map(|node| node.0).collect(),
-                                relationships
-                                    .iter()
-                                    .map(|relationship| relationship.0)
-                                    .collect(),
-                            ));
-                            Ok(if paths.len() == limit {
-                                ScanControl::Stop
-                            } else {
-                                ScanControl::Continue
-                            })
-                        },
-                    )?;
-                    (*search).release(&mut tracker);
-                    Some(paths)
-                }
-            };
+        let paths = match ShortestPathBfs::search(
+            &spec,
+            &mut adjacency,
+            &mut tracker,
+            &mut checkpoint,
+            spill,
+        )? {
+            ShortestPathBfsOutcome::NotFound => None,
+            ShortestPathBfsOutcome::ZeroLength => Some(vec![(vec![source], Vec::new())]),
+            ShortestPathBfsOutcome::Found(search) => {
+                let mut paths = Vec::new();
+                search.visit_paths(
+                    &mut tracker,
+                    &mut checkpoint,
+                    &mut |nodes, relationships| {
+                        paths.push((
+                            nodes.iter().map(|node| node.0).collect(),
+                            relationships
+                                .iter()
+                                .map(|relationship| relationship.0)
+                                .collect(),
+                        ));
+                        Ok(if paths.len() == limit {
+                            ScanControl::Stop
+                        } else {
+                            ScanControl::Continue
+                        })
+                    },
+                )?;
+                (*search).release(&mut tracker);
+                Some(paths)
+            }
+        };
         assert_eq!(tracker.used_bytes, 0, "search state must be released");
         Ok(paths)
     }
+}
+
+#[test]
+fn external_parent_chains_and_unsupported_all_paths_preserve_results() {
+    let fixture = external_index::tests::Fixture::new(1 << 24);
+    let graph = Graph((0..700).map(|node| (node, node, node + 1)).collect());
+    let search = Search {
+        max_hops: 701,
+        ..Search::default()
+    };
+    assert_eq!(
+        search
+            .run_limited_with_spill(&graph, 0, 700, 1, Some(fixture.spill.clone()))
+            .unwrap(),
+        search.run(&graph, 0, 700).unwrap(),
+    );
+    fixture.assert_empty();
+    let previous_runs = fixture.spill.run_count();
+    let all = Search {
+        all: true,
+        max_hops: 701,
+        ..Search::default()
+    };
+    assert_eq!(
+        all.run_limited_with_spill(&graph, 0, 700, 1, Some(fixture.spill.clone()))
+            .unwrap(),
+        all.run(&graph, 0, 700).unwrap(),
+    );
+    assert_eq!(fixture.spill.run_count(), previous_runs);
+    fixture.assert_empty();
 }
 
 fn chain(length: u64) -> Graph {
@@ -325,18 +464,89 @@ fn checkpoints_interrupt_discovery_and_enumeration() {
                 Ok(())
             }
         };
-        let error =
-            match ShortestPathBfs::search(&spec, &mut adjacency, &mut tracker, &mut checkpoint) {
-                Err(error) => error,
-                Ok(ShortestPathBfsOutcome::Found(search)) => {
-                    let result = search.visit_paths(&mut tracker, &mut checkpoint, &mut |_, _| {
-                        Ok(ScanControl::Continue)
-                    });
-                    (*search).release(&mut tracker);
-                    result.unwrap_err()
-                }
-                Ok(_) => panic!("diamond endpoints are connected"),
-            };
+        let error = match ShortestPathBfs::search(
+            &spec,
+            &mut adjacency,
+            &mut tracker,
+            &mut checkpoint,
+            None,
+        ) {
+            Err(error) => error,
+            Ok(ShortestPathBfsOutcome::Found(search)) => {
+                let result = search.visit_paths(&mut tracker, &mut checkpoint, &mut |_, _| {
+                    Ok(ScanControl::Continue)
+                });
+                (*search).release(&mut tracker);
+                result.unwrap_err()
+            }
+            Ok(_) => panic!("diamond endpoints are connected"),
+        };
         assert!(error.to_string().contains("cancelled"));
     }
+}
+
+#[test]
+fn resident_hint_requires_headroom_and_rejects_unknown_or_overflowing_counts() {
+    assert!(ShortestPathBfs::prefer_resident(257, 8 << 20));
+    assert!(!ShortestPathBfs::prefer_resident(257, 64 << 10));
+    assert!(!ShortestPathBfs::prefer_resident(8192, 128 << 10));
+    assert!(!ShortestPathBfs::prefer_resident(0, usize::MAX));
+    assert!(!ShortestPathBfs::prefer_resident(usize::MAX, usize::MAX));
+    assert!(!ShortestPathBfs::prefer_resident(
+        usize::MAX / 2,
+        usize::MAX
+    ));
+}
+
+#[test]
+fn final_hop_filter_skips_dead_end_frontier_inserts_while_preserving_all_meetings() {
+    // 1 -> {2, 3} -> {4 (target), 100..2100 (2000 dead-end leaves on hop 2)}.
+    // With max_hops = 2 and bounded = true, hop 2 is the final hop: the 2000
+    // dead ends must not be inserted into the frontier, while both shortest
+    // paths 1->2->4 and 1->3->4 are preserved under a tight memory budget.
+    let mut edges = vec![(1, 1, 2), (2, 1, 3), (3, 2, 4), (4, 3, 4)];
+    for i in 0..2000u64 {
+        edges.push((100 + i, 2, 1000 + i));
+    }
+    let graph = Graph(edges);
+    let excluded = BTreeSet::new();
+    let spec = ShortestPathBfsSpec {
+        source: NodeId(1),
+        target: NodeId(4),
+        direction: RelationshipDirection::Outgoing,
+        min_hops: 1,
+        max_hops: 2,
+        bounded: true,
+        all: true,
+        excluded: &excluded,
+    };
+    // Budget comfortably fits ~16 vertices but would overflow if 2000 dead ends were inserted.
+    let mut tracker = OperatorMemoryTracker::new(NonZeroUsize::new(16 * 1024).unwrap());
+    let mut adjacency =
+        |node, direction, visit: &mut dyn FnMut(RelId, NodeId) -> Result<ScanControl>| {
+            graph.adjacency(node, direction, visit)
+        };
+    let mut checkpoint = || Ok(());
+    let outcome =
+        ShortestPathBfs::search(&spec, &mut adjacency, &mut tracker, &mut checkpoint, None)
+            .expect("final-hop filter must keep dead ends out of frontier memory");
+    let ShortestPathBfsOutcome::Found(search) = outcome else {
+        panic!("expected shortest paths");
+    };
+    let mut found = Vec::new();
+    search
+        .visit_paths(&mut tracker, &mut checkpoint, &mut |nodes, rels| {
+            found.push((
+                nodes.iter().map(|n| n.0).collect::<Vec<_>>(),
+                rels.iter().map(|r| r.0).collect::<Vec<_>>(),
+            ));
+            Ok(ScanControl::Continue)
+        })
+        .unwrap();
+    (*search).release(&mut tracker);
+    assert_eq!(tracker.used_bytes, 0);
+    assert_eq!(
+        found,
+        vec![(vec![1, 2, 4], vec![1, 3]), (vec![1, 3, 4], vec![2, 4])]
+    );
 }

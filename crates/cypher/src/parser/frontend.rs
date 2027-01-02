@@ -47,23 +47,84 @@ fn check_input(input: &str) -> Result<()> {
 
 pub(super) fn parse(input: &str) -> Result<Statement> {
     check_input(input)?;
-    let tokens = lexer::tokenize(input)?;
-    // Two WITH tokens are necessary for the legacy multi-stage admission.
-    // Property/alias keywords can only cause a conservative extra probe; quoted
-    // strings never contribute. This is syntax dispatch, not parser fallback.
-    let multi_stage = tokens
-        .iter()
-        .filter(|token| token.is_keyword(input, "WITH"))
-        .take(2)
-        .count()
-        == 2;
+    let mut tokens = lexer::tokenize(input)?;
+    // Reuse the dispatch pass for compound queries. String literals, parameters
+    // and quoted identifiers never count as keywords. Nested syntax belongs to
+    // the branch grammar.
+    let mut start = 0;
+    let mut branches = Vec::new();
+    let mut nesting = 0usize;
+    let mut with_count = 0;
+    let mut explain = None;
+    for i in 0..tokens.len() - 1 {
+        use lexer::TokenKind::*;
+        match tokens[i].kind {
+            LeftParen | LeftBracket | LeftBrace => nesting += 1,
+            RightParen | RightBracket | RightBrace => nesting = nesting.saturating_sub(1),
+            Word if tokens[i].is_keyword(input, "WITH") => with_count += 1,
+            Word if nesting == 0
+                && tokens[i].is_keyword(input, "UNION")
+                && tokens[i + 1].is_keyword(input, "ALL") =>
+            {
+                if branches.len() >= MAX_UNION_BRANCHES - 1 {
+                    return Err(parse_error(
+                        input,
+                        tokens[i].span().start,
+                        "too many UNION ALL branches",
+                    ));
+                }
+                if start == 0 && tokens[0].is_keyword(input, "EXPLAIN") {
+                    let analyze = tokens[1].is_keyword(input, "ANALYZE");
+                    start = 1 + usize::from(analyze);
+                    explain = Some(analyze);
+                }
+                // Keep byte offsets in the original input for errors and AST spans.
+                let end = tokens[i].span().start;
+                tokens[i] = Token::new(End, hawdb_sql_syntax::Span::new(end, end));
+                let branch = &tokens[start..=i];
+                if branch.iter().any(|t| t.kind == Semicolon) {
+                    return Err(parse_error(
+                        input,
+                        end,
+                        "unexpected semicolon before UNION ALL",
+                    ));
+                }
+                branches.push(read_branch(parse_tokens(input, branch, with_count >= 2)?)?);
+                start = i + 2;
+                with_count = 0;
+            }
+            _ => {}
+        }
+    }
+    let last = parse_tokens(input, &tokens[start..], with_count >= 2)?;
+    if branches.is_empty() {
+        return Ok(last);
+    }
+    branches.push(read_branch(last)?);
+    let statement = Statement::UnionAll(branches);
+    Ok(match explain {
+        Some(analyze) => Statement::Explain(Box::new(Explain { analyze, statement })),
+        None => statement,
+    })
+}
+
+fn read_branch(statement: Statement) -> Result<QueryPipeline> {
+    match statement {
+        Statement::Pipeline(pipeline) => Ok(*pipeline),
+        _ => Err(HawDBError::Parse(
+            "UNION ALL requires read pipelines".into(),
+        )),
+    }
+}
+
+fn parse_tokens(input: &str, tokens: &[Token], multi_stage: bool) -> Result<Statement> {
     let tree =
-        recognize(input, &tokens, "root", multi_stage).map_err(|error| render(input, error))?;
+        recognize(input, tokens, "root", multi_stage).map_err(|error| render(input, error))?;
     let root = tree.required(tree.root, rule_id!("statement"));
     Transformer {
         tree: &tree,
         input,
-        tokens: &tokens,
+        tokens,
         peak_depth: 0,
     }
     .statement(root, 1)

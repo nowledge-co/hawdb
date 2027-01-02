@@ -47,6 +47,7 @@ impl LogicalRewriteOutput {
     }
 }
 
+#[cfg(test)]
 pub(super) fn rewrite_logical_plan(plan: &LogicalPlan) -> LogicalRewriteOutput {
     rewrite_logical_plan_with_pass_limit(plan, MAX_FIXED_POINT_PASSES)
 }
@@ -60,7 +61,10 @@ pub(super) fn rewrite_logical_plan_with_catalog(
     // lifted conjunct down to the expansion that binds it.
     let mut start_events = Vec::new();
     let started = super::chain_start::rewrite(plan.clone(), catalog, options, &mut start_events);
-    let mut output = rewrite_logical_plan(&started);
+    let mut quantifier_events = Vec::new();
+    let pushed = super::path_quantifier::rewrite(started, options, &mut quantifier_events);
+    let mut output = rewrite_logical_plan_owned(pushed);
+    output.events.splice(0..0, quantifier_events);
     output.events.splice(0..0, start_events);
     output.plan = super::proofs::rewrite(output.plan, catalog, options, &mut output.events);
     let applied = output
@@ -80,29 +84,40 @@ pub(super) fn rewrite_logical_plan_with_catalog(
     output
 }
 
+fn rewrite_logical_plan_owned(plan: LogicalPlan) -> LogicalRewriteOutput {
+    rewrite_logical_plan_owned_with_pass_limit(plan, MAX_FIXED_POINT_PASSES)
+}
+
+#[cfg(test)]
 fn rewrite_logical_plan_with_pass_limit(
     plan: &LogicalPlan,
+    max_passes: usize,
+) -> LogicalRewriteOutput {
+    rewrite_logical_plan_owned_with_pass_limit(plan.clone(), max_passes)
+}
+
+fn rewrite_logical_plan_owned_with_pass_limit(
+    mut current: LogicalPlan,
     max_passes: usize,
 ) -> LogicalRewriteOutput {
     assert!(
         max_passes > 0,
         "logical rewrite pass limit must be non-zero"
     );
-    let input_count = logical_node_count(plan);
-    let mut current = plan.clone();
+    let input_count = logical_node_count(&current);
     let mut events = Vec::new();
 
     for pass in 1..=max_passes {
         let mut pass_events = Vec::new();
-        let next = rewrite_bottom_up(current.clone(), &mut pass_events);
-        if next == current {
+        let next = rewrite_bottom_up(current, &mut pass_events);
+        if pass_events.is_empty() {
             let applied_rules = events.len();
             return LogicalRewriteOutput {
                 trace: LOGICAL_REWRITE_STAGE.trace(
-                    StageStats::new(input_count, logical_node_count(&current))
+                    StageStats::new(input_count, logical_node_count(&next))
                         .with_rule_counts(applied_rules, 0),
                 ),
-                plan: current,
+                plan: next,
                 events,
                 warning: None,
             };
@@ -134,6 +149,7 @@ fn rewrite_logical_plan_with_pass_limit(
     unreachable!("fixed-point loop always returns")
 }
 
+#[cfg_attr(not(target_arch = "wasm32"), stacksafe::stacksafe)]
 fn rewrite_bottom_up(plan: LogicalPlan, events: &mut Vec<RuleEvent>) -> LogicalPlan {
     let plan = match plan {
         LogicalPlan::VectorIndexSearch(scan) => LogicalPlan::VectorIndexSearch(Box::new(
@@ -142,6 +158,10 @@ fn rewrite_bottom_up(plan: LogicalPlan, events: &mut Vec<RuleEvent>) -> LogicalP
         LogicalPlan::GraphMatch { program, input } => LogicalPlan::GraphMatch {
             program,
             input: input.map(|input| Box::new(rewrite_bottom_up(*input, events))),
+        },
+        LogicalPlan::UnionAll { left, right } => LogicalPlan::UnionAll {
+            left: Box::new(rewrite_bottom_up(*left, events)),
+            right: Box::new(rewrite_bottom_up(*right, events)),
         },
         LogicalPlan::NodeCartesianProduct { left, right } => LogicalPlan::NodeCartesianProduct {
             left: Box::new(rewrite_bottom_up(*left, events)),
@@ -458,6 +478,7 @@ fn projection_column_dependencies(items: &[Projection]) -> Option<BTreeSet<Strin
     Some(columns)
 }
 
+#[cfg_attr(not(target_arch = "wasm32"), stacksafe::stacksafe)]
 fn collect_projection_columns(
     expression: &ProjectionExpression,
     columns: &mut BTreeSet<String>,
@@ -471,6 +492,7 @@ fn collect_projection_columns(
         | ProjectionExpression::ListFunction { .. }
         | ProjectionExpression::StringFunction { .. }
         | ProjectionExpression::ListComprehension(_)
+        | ProjectionExpression::ListQuantifier(_)
         | ProjectionExpression::List(_)
         | ProjectionExpression::ListIndex { .. }
         | ProjectionExpression::Conversion { .. }
@@ -530,6 +552,7 @@ fn collect_projection_columns(
     }
 }
 
+#[cfg_attr(not(target_arch = "wasm32"), stacksafe::stacksafe)]
 fn projection_expression_references_column(expression: &ProjectionExpression) -> bool {
     match expression {
         ProjectionExpression::Case { .. }
@@ -540,6 +563,7 @@ fn projection_expression_references_column(expression: &ProjectionExpression) ->
         | ProjectionExpression::ListFunction { .. }
         | ProjectionExpression::StringFunction { .. }
         | ProjectionExpression::ListComprehension(_)
+        | ProjectionExpression::ListQuantifier(_)
         | ProjectionExpression::List(_)
         | ProjectionExpression::ListIndex { .. }
         | ProjectionExpression::Conversion { .. }
@@ -589,6 +613,7 @@ fn projection_expression_references_column(expression: &ProjectionExpression) ->
     }
 }
 
+#[cfg_attr(not(target_arch = "wasm32"), stacksafe::stacksafe)]
 fn rewrite_filter(
     predicate: Predicate,
     input: LogicalPlan,
@@ -754,6 +779,7 @@ fn predicates_from_terms(predicates: Vec<Predicate>) -> Predicate {
     simplify_predicate(Predicate::And(predicates))
 }
 
+#[cfg_attr(not(target_arch = "wasm32"), stacksafe::stacksafe)]
 fn predicate_references_only_input_variables(
     predicate: &Predicate,
     target: &str,
@@ -893,6 +919,7 @@ fn canonical_empty_limit(input: LogicalPlan) -> LogicalPlan {
     }
 }
 
+#[cfg_attr(not(target_arch = "wasm32"), stacksafe::stacksafe)]
 fn simplify_predicate(predicate: Predicate) -> Predicate {
     match predicate {
         Predicate::And(predicates) => simplify_conjunction(predicates),
@@ -1018,88 +1045,89 @@ fn simplify_disjunction(predicates: Vec<Predicate>) -> Predicate {
 }
 
 fn collapse_exact_disjunction(predicates: &[Predicate]) -> Option<Predicate> {
-    let mut id_variable = None;
+    let mut id_variable: Option<&str> = None;
     let mut id_values = Vec::new();
-    let mut property_key = None;
+    let mut property_key: Option<(&str, &str)> = None;
     let mut property_values = Vec::new();
 
     for predicate in predicates {
         match predicate {
             Predicate::IdEq { variable, value } if property_key.is_none() => {
-                if id_variable
-                    .as_ref()
-                    .is_some_and(|current| current != variable)
-                {
+                if id_variable.is_some_and(|current| current != variable.as_str()) {
                     return None;
                 }
-                id_variable.get_or_insert_with(|| variable.clone());
-                push_unique_value(&mut id_values, value.clone());
+                id_variable.get_or_insert(variable.as_str());
+                id_values.push(value.clone());
             }
             Predicate::IdIn { variable, values } if property_key.is_none() => {
-                if id_variable
-                    .as_ref()
-                    .is_some_and(|current| current != variable)
-                {
+                if id_variable.is_some_and(|current| current != variable.as_str()) {
                     return None;
                 }
-                id_variable.get_or_insert_with(|| variable.clone());
-                for value in values {
-                    push_unique_value(&mut id_values, value.clone());
-                }
+                id_variable.get_or_insert(variable.as_str());
+                id_values.extend(values.iter().cloned());
             }
             Predicate::PropertyEq {
                 variable,
                 property,
                 value,
             } if id_variable.is_none() => {
-                let key = (variable.clone(), property.clone());
-                if property_key.as_ref().is_some_and(|current| current != &key) {
+                if property_key.is_some_and(|(cur_var, cur_prop)| {
+                    cur_var != variable.as_str() || cur_prop != property.as_str()
+                }) {
                     return None;
                 }
-                property_key.get_or_insert(key);
-                push_unique_value(&mut property_values, value.clone());
+                property_key.get_or_insert((variable.as_str(), property.as_str()));
+                property_values.push(value.clone());
             }
             Predicate::PropertyIn {
                 variable,
                 property,
                 values,
             } if id_variable.is_none() => {
-                let key = (variable.clone(), property.clone());
-                if property_key.as_ref().is_some_and(|current| current != &key) {
+                if property_key.is_some_and(|(cur_var, cur_prop)| {
+                    cur_var != variable.as_str() || cur_prop != property.as_str()
+                }) {
                     return None;
                 }
-                property_key.get_or_insert(key);
-                for value in values {
-                    push_unique_value(&mut property_values, value.clone());
-                }
+                property_key.get_or_insert((variable.as_str(), property.as_str()));
+                property_values.extend(values.iter().cloned());
             }
             _ => return None,
         }
     }
 
     if let Some(variable) = id_variable {
-        return match id_values.as_slice() {
-            [value] => Some(Predicate::IdEq {
+        let mut id_values = deduplicate_values(id_values);
+        let variable = variable.to_string();
+        return if id_values.len() == 1 {
+            Some(Predicate::IdEq {
                 variable,
-                value: value.clone(),
-            }),
-            _ => Some(Predicate::IdIn {
+                value: id_values.pop().expect("single value checked"),
+            })
+        } else {
+            Some(Predicate::IdIn {
                 variable,
                 values: id_values,
-            }),
+            })
         };
     }
-    property_key.map(|(variable, property)| match property_values.as_slice() {
-        [value] => Predicate::PropertyEq {
-            variable,
-            property,
-            value: value.clone(),
-        },
-        _ => Predicate::PropertyIn {
-            variable,
-            property,
-            values: property_values,
-        },
+    property_key.map(|(variable, property)| {
+        let mut property_values = deduplicate_values(property_values);
+        let variable = variable.to_string();
+        let property = property.to_string();
+        if property_values.len() == 1 {
+            Predicate::PropertyEq {
+                variable,
+                property,
+                value: property_values.pop().expect("single value checked"),
+            }
+        } else {
+            Predicate::PropertyIn {
+                variable,
+                property,
+                values: property_values,
+            }
+        }
     })
 }
 
@@ -1118,11 +1146,28 @@ fn append_unique(output: &mut Vec<Predicate>, predicates: impl IntoIterator<Item
 }
 
 fn deduplicate_values(values: Vec<Value>) -> Vec<Value> {
-    let mut output = Vec::with_capacity(values.len());
-    for value in values {
-        push_unique_value(&mut output, value);
+    if values.len() <= 16 {
+        let mut output = Vec::with_capacity(values.len());
+        for value in values {
+            push_unique_value(&mut output, value);
+        }
+        return output;
     }
-    output
+    // `hawdb_core::Value` implements `Eq + Hash` consistently with `Ord`
+    // (`total_cmp` / `to_bits`), so borrowing from `values` preserves
+    // first-occurrence order in O(N) with zero `Value::clone()`.
+    let mut seen = std::collections::HashSet::with_capacity(values.len());
+    let keep: Vec<bool> = values.iter().map(|value| seen.insert(value)).collect();
+    if seen.len() == values.len() {
+        drop(seen);
+        return values;
+    }
+    drop(seen);
+    values
+        .into_iter()
+        .zip(keep)
+        .filter_map(|(value, keep)| keep.then_some(value))
+        .collect()
 }
 
 fn record(events: &mut Vec<RuleEvent>, rule: &'static str) {
@@ -1132,6 +1177,7 @@ fn record(events: &mut Vec<RuleEvent>, rule: &'static str) {
     ));
 }
 
+#[cfg_attr(not(target_arch = "wasm32"), stacksafe::stacksafe)]
 fn logical_node_count(plan: &LogicalPlan) -> usize {
     match plan {
         LogicalPlan::VectorIndexSearch(scan) => {
@@ -1140,7 +1186,8 @@ fn logical_node_count(plan: &LogicalPlan) -> usize {
         LogicalPlan::GraphMatch { input, .. } => {
             1 + input.as_deref().map(logical_node_count).unwrap_or(0)
         }
-        LogicalPlan::NodeCartesianProduct { left, right } => {
+        LogicalPlan::UnionAll { left, right }
+        | LogicalPlan::NodeCartesianProduct { left, right } => {
             1 + logical_node_count(left) + logical_node_count(right)
         }
         LogicalPlan::NodeColumnLookup { input, .. }
@@ -1228,6 +1275,30 @@ mod tests {
             .events()
             .iter()
             .any(|event| { event.rule() == "transformation:fuse_adjacent_filters" }));
+    }
+
+    #[test]
+    fn rewrite_logical_plan_owned_matches_borrowed_rewrite() {
+        let outer = Predicate::PropertyEq {
+            variable: "n".to_string(),
+            property: "active".to_string(),
+            value: Value::Bool(true),
+        };
+        let plan = LogicalPlan::Filter {
+            predicate: Predicate::And(vec![Predicate::ConstantBool(true), outer]),
+            input: Box::new(LogicalPlan::Filter {
+                predicate: property_eq(2),
+                input: Box::new(scan()),
+            }),
+        };
+
+        let borrowed = rewrite_logical_plan(&plan);
+        let owned = rewrite_logical_plan_owned(plan);
+
+        assert_eq!(owned.plan(), borrowed.plan());
+        assert_eq!(owned.events(), borrowed.events());
+        assert_eq!(owned.warning(), borrowed.warning());
+        assert_eq!(owned.trace(), borrowed.trace());
     }
 
     #[test]
@@ -1715,5 +1786,111 @@ mod tests {
             .events()
             .iter()
             .any(|event| event.rule() == "transformation:prune_unused_aggregates"));
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn deep_filter_rewrite_and_node_count_survive_256k_stack() {
+        const DEPTH: usize = 500;
+        let mut plan = LogicalPlan::NodeScan {
+            variable: "n".into(),
+            label: "Item".into(),
+        };
+        for _ in 0..DEPTH {
+            plan = LogicalPlan::Filter {
+                predicate: Predicate::PropertyIsNotNull {
+                    variable: "n".into(),
+                    property: "id".into(),
+                },
+                input: Box::new(plan),
+            };
+        }
+        let handle = std::thread::Builder::new()
+            .stack_size(256 * 1024)
+            .spawn(move || {
+                let mut events = Vec::new();
+                let count = logical_node_count(&plan);
+                assert_eq!(count, DEPTH + 1);
+                let rewritten = rewrite_bottom_up(plan, &mut events);
+                let mut cur = Some(rewritten);
+                while let Some(node) = cur.take() {
+                    if let LogicalPlan::Filter { input, .. } = node {
+                        cur = Some(*input);
+                    }
+                }
+            })
+            .unwrap();
+        handle.join().unwrap();
+    }
+
+    #[test]
+    fn deduplicate_values_and_collapse_exact_disjunction_preserve_order_and_floats() {
+        let input: Vec<Value> = (0..128_i64).map(|i| Value::Int(i % 64)).collect();
+        let actual = deduplicate_values(input);
+        let expected: Vec<Value> = (0..64_i64).map(Value::Int).collect();
+        assert_eq!(actual, expected);
+
+        // Small-slice fast path preserves first-occurrence order.
+        let small = vec![Value::Int(3), Value::Int(1), Value::Int(3), Value::Int(2)];
+        assert_eq!(
+            deduplicate_values(small),
+            vec![Value::Int(3), Value::Int(1), Value::Int(2)]
+        );
+
+        // All-unique fast path returns identical sequence.
+        let unique: Vec<Value> = (0..64_i64).map(Value::Int).collect();
+        assert_eq!(deduplicate_values(unique.clone()), unique);
+
+        // Float NaN / -0.0 / +0.0 consistency with Value::cmp/total_cmp.
+        let mut floats = vec![
+            Value::Float(-0.0),
+            Value::Float(0.0),
+            Value::Float(-0.0),
+            Value::Float(f64::NAN),
+            Value::Float(f64::NAN),
+        ];
+        floats.extend((0..20_i64).map(Value::Int));
+        let deduped = deduplicate_values(floats);
+        assert_eq!(deduped.len(), 23);
+        assert_eq!(deduped[0], Value::Float(-0.0));
+        assert_eq!(deduped[1], Value::Float(0.0));
+        assert!(matches!(deduped[2], Value::Float(v) if v.is_nan()));
+
+        // Disjunction collapse with duplicate PropertyEq disjuncts and single-value case.
+        let disjuncts: Vec<Predicate> = (0..64_i64)
+            .map(|i| Predicate::PropertyEq {
+                variable: "n".into(),
+                property: "code".into(),
+                value: Value::Int(i % 32),
+            })
+            .collect();
+        assert_eq!(
+            collapse_exact_disjunction(&disjuncts),
+            Some(Predicate::PropertyIn {
+                variable: "n".into(),
+                property: "code".into(),
+                values: (0..32_i64).map(Value::Int).collect(),
+            })
+        );
+        let single_dup = vec![
+            Predicate::PropertyEq {
+                variable: "n".into(),
+                property: "code".into(),
+                value: Value::Int(7),
+            },
+            Predicate::PropertyEq {
+                variable: "n".into(),
+                property: "code".into(),
+                value: Value::Int(7),
+            },
+        ];
+        assert_eq!(
+            collapse_exact_disjunction(&single_dup),
+            Some(Predicate::PropertyEq {
+                variable: "n".into(),
+                property: "code".into(),
+                value: Value::Int(7),
+            })
+        );
     }
 }

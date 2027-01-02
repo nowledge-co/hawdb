@@ -26,18 +26,6 @@ use super::*;
 const FORMAT_2_FIXTURE: &[u8] =
     include_bytes!("../../../tests/fixtures/format_2_relational_checkpoint.bundle");
 
-fn noise(seed: u64, len: usize) -> String {
-    let mut state = seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1;
-    (0..len)
-        .map(|_| {
-            state ^= state << 13;
-            state ^= state >> 7;
-            state ^= state << 17;
-            char::from(b'a' + (state % 26) as u8)
-        })
-        .collect()
-}
-
 fn full_row_files(root: &std::path::Path) -> Vec<std::path::PathBuf> {
     let mut found = Vec::new();
     let mut pending = vec![root.join("branches")];
@@ -59,7 +47,20 @@ fn full_row_files(root: &std::path::Path) -> Vec<std::path::PathBuf> {
             }
         }
     }
+    found.sort();
     found
+}
+
+fn noise(seed: u64, len: usize) -> String {
+    let mut state = seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1;
+    (0..len)
+        .map(|_| {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            char::from(b'a' + (state % 26) as u8)
+        })
+        .collect()
 }
 
 fn expected_events() -> BTreeMap<(i64, i64), String> {
@@ -127,7 +128,7 @@ fn assert_fixture_rows(db: &mut Database, extra: &[(i64, i64, &str)]) {
         .query_sql("INSERT INTO events (thread, seq, body) VALUES (99, 1, 'orphan')")
         .is_err());
     assert!(db
-        .query_sql("INSERT INTO events (thread, seq, body) VALUES (1, 1, 'duplicate')")
+        .query_sql("INSERT INTO events (thread, seq, body) VALUES (1, 1, 'dup')")
         .is_err());
 }
 
@@ -137,26 +138,123 @@ fn format_2_full_row_checkpoint_reopens_and_then_checkpoints_incrementally() {
     super::property_defaults::unpack_fixture(FORMAT_2_FIXTURE, &path);
     let legacy = full_row_files(&path);
     assert!(!legacy.is_empty(), "the fixture carries a full-row file");
+    let before = super::relational_checkpoint_layout_refusal::database_bytes(&path);
 
-    // Read-only open decodes the full-row file and replays the WAL tail.
-    {
-        let mut db = Database::open_with_config(
+    // Pre-v10 checked-in database bundle (v1 canonical manifest) is cleanly
+    // refused on format v10 in both read-only and read-write open modes without
+    // mutating any durable database bytes.
+    for read_only in [true, false] {
+        let result = Database::open_with_config(
             &path,
             DatabaseConfig {
-                read_only: true,
-                recovery_mode: crate::RecoveryMode::Strict,
+                read_only,
+                recovery_mode: if read_only {
+                    crate::RecoveryMode::Strict
+                } else {
+                    crate::RecoveryMode::default()
+                },
                 ..DatabaseConfig::default()
             },
         )
+        .and_then(|mut db| db.query_sql("SELECT COUNT(*) AS n FROM events"));
+        let err = result.unwrap_err();
+        assert!(
+            matches!(
+                err,
+                HawDBError::UnsupportedStorageFormat(
+                    crate::StorageFormatError::UnsupportedVersion {
+                        format: crate::CANONICAL_SEGMENT_FORMAT,
+                        found: 1,
+                        supported: 2,
+                    },
+                )
+            ),
+            "read_only={read_only}: expected typed v9 refusal, got {err:?}"
+        );
+        assert_eq!(err.code(), "unsupported_storage_format");
+        assert!(!err.is_retryable());
+        assert_eq!(
+            super::relational_checkpoint_layout_refusal::database_bytes(&path),
+            before,
+            "read_only={read_only}: refusal mutated durable files"
+        );
+    }
+    assert_eq!(full_row_files(&path), legacy);
+    std::fs::remove_dir_all(path).unwrap();
+}
+
+#[test]
+fn current_format_relational_checkpoint_wal_tail_overflow_reopen_and_incremental_checkpoint() {
+    let path = unique_test_dir("relational_checkpoint_current_format_wal_tail");
+    {
+        let mut db = Database::open(&path).unwrap();
+        db.query_sql("CREATE TABLE threads (id BIGINT PRIMARY KEY, title TEXT NOT NULL UNIQUE)")
+            .unwrap();
+        db.query_sql(
+            "CREATE TABLE events (\
+                thread BIGINT NOT NULL REFERENCES threads(id), \
+                seq BIGINT NOT NULL, \
+                body TEXT NOT NULL, \
+                PRIMARY KEY (thread, seq)\
+            )",
+        )
         .unwrap();
-        let rows = db
-            .query_sql("SELECT COUNT(*) AS n FROM events")
-            .unwrap()
-            .rows;
-        assert_eq!(rows[0]["n"], Value::Int(expected_events().len() as i64));
+        db.query_sql("CREATE INDEX events_seq_idx ON events (seq)")
+            .unwrap();
+        db.query_sql("CREATE TABLE notes (k TEXT NOT NULL, v TEXT NOT NULL)")
+            .unwrap();
+        for thread in 1..=4i64 {
+            db.query_sql_with_params(
+                "INSERT INTO threads (id, title) VALUES ($1, $2)",
+                &[
+                    Value::Int(thread),
+                    Value::String(format!("thread {thread}")),
+                ],
+            )
+            .unwrap();
+            for seq in 1..=10i64 {
+                let body = if seq == 10 && thread <= 2 {
+                    format!(
+                        "large {thread}/{seq} {}",
+                        noise((thread * 100 + seq) as u64, 9000)
+                    )
+                } else {
+                    format!("event {thread}/{seq}")
+                };
+                db.query_sql_with_params(
+                    "INSERT INTO events (thread, seq, body) VALUES ($1, $2, $3)",
+                    &[Value::Int(thread), Value::Int(seq), Value::String(body)],
+                )
+                .unwrap();
+            }
+        }
+        for i in 1..=6i64 {
+            db.query_sql_with_params(
+                "INSERT INTO notes (k, v) VALUES ($1, $2)",
+                &[
+                    Value::String(format!("k{}", (i + 1) / 2)),
+                    Value::String(format!("v{i}")),
+                ],
+            )
+            .unwrap();
+        }
+        db.checkpoint().unwrap();
+
+        // Uncheckpointed WAL tail: update, delete, overflow insert, duplicate keyless row.
+        db.query_sql("UPDATE events SET body = 'updated tail' WHERE thread = 2 AND seq = 5")
+            .unwrap();
+        db.query_sql("DELETE FROM events WHERE thread = 3 AND seq = 7")
+            .unwrap();
+        db.query_sql_with_params(
+            "INSERT INTO events (thread, seq, body) VALUES (4, 11, $1)",
+            &[Value::String(format!("large tail {}", noise(4031, 9000)))],
+        )
+        .unwrap();
+        db.query_sql("INSERT INTO notes (k, v) VALUES ('k1', 'v1')")
+            .unwrap();
     }
 
-    let large = format!("large after upgrade {}", noise(77, 9000));
+    let large = format!("second large {}", noise(9901, 9000));
     {
         let mut db = Database::open(&path).unwrap();
         assert_fixture_rows(&mut db, &[]);
@@ -165,19 +263,12 @@ fn format_2_full_row_checkpoint_reopens_and_then_checkpoints_incrementally() {
             &[Value::String(large.clone())],
         )
         .unwrap();
-        db.checkpoint().unwrap();
-        // No new full-row file is written.
-        let after_first = full_row_files(&path);
-        assert!(after_first.iter().all(|file| legacy.contains(file)));
         db.query_sql("UPDATE events SET body = 'second round' WHERE thread = 4 AND seq = 1")
             .unwrap();
         db.checkpoint().unwrap();
-        // Reclamation removed the old full-row files; the session still reads
-        // every overflow value from the published overflow extents.
         assert!(
             full_row_files(&path).is_empty(),
-            "{:?}",
-            full_row_files(&path)
+            "current format incremental checkpoint must not emit legacy full-row relational files"
         );
         assert_fixture_rows(&mut db, &[(1, 11, &large), (4, 1, "second round")]);
     }

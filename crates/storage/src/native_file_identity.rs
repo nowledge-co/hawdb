@@ -18,10 +18,32 @@ use std::fs::File;
 use std::io;
 
 #[repr(C)]
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub(crate) struct NativeIdentity {
     volume: u64,
     file: [u8; 16],
+}
+
+impl NativeIdentity {
+    pub(crate) const BYTE_LEN: usize = 24;
+
+    pub(crate) fn to_bytes(self) -> [u8; Self::BYTE_LEN] {
+        let mut bytes = [0_u8; Self::BYTE_LEN];
+        bytes[..8].copy_from_slice(&self.volume.to_le_bytes());
+        bytes[8..].copy_from_slice(&self.file);
+        bytes
+    }
+
+    pub(crate) fn from_bytes(bytes: [u8; Self::BYTE_LEN]) -> Self {
+        let mut volume = [0_u8; 8];
+        let mut file = [0_u8; 16];
+        volume.copy_from_slice(&bytes[..8]);
+        file.copy_from_slice(&bytes[8..]);
+        Self {
+            volume: u64::from_le_bytes(volume),
+            file,
+        }
+    }
 }
 
 #[cfg(unix)]
@@ -30,6 +52,17 @@ pub(crate) fn of_metadata(metadata: &std::fs::Metadata) -> NativeIdentity {
     NativeIdentity {
         volume: metadata.dev(),
         file: u128::from(metadata.ino()).to_le_bytes(),
+    }
+}
+
+#[cfg(any(
+    target_os = "android",
+    all(any(test, feature = "test-support"), target_os = "linux")
+))]
+pub(crate) fn of_unix_dev_ino(dev: impl Into<i128>, ino: impl Into<u128>) -> NativeIdentity {
+    NativeIdentity {
+        volume: dev.into() as u64,
+        file: ino.into().to_le_bytes(),
     }
 }
 

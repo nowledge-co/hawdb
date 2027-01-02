@@ -80,7 +80,9 @@ fn build_sized(stream1: bool, size: usize) -> PathBuf {
     ));
     fs::create_dir(&root).unwrap();
     WRITE_STREAM1.set(stream1);
-    let mut writer = SearchOutOfCoreGenerationWriter::create(&root, Default::default()).unwrap();
+    let mut writer = SearchOutOfCoreGenerationWriter::create(&root, Default::default())
+        .unwrap()
+        .with_storage_format(crate::out_of_core::SearchOutOfCoreStorageFormat::Compatible);
     for number in 0..DOCUMENTS {
         writer.push(document_sized(number, size)).unwrap();
     }
@@ -151,7 +153,7 @@ fn corrupt(root: &Path, reader: &SearchOutOfCoreReader, artifact: usize, offset:
 }
 
 fn is_storage(error: &HawDBError) -> bool {
-    matches!(error, HawDBError::Storage(_))
+    matches!(error, HawDBError::SearchProjectionIntegrity { .. })
 }
 
 #[test]
@@ -365,7 +367,13 @@ fn a_damaged_index_fails_every_request_in_its_segment() {
         let error = reader.hydrate_documents(&[id]).unwrap_err();
         assert_eq!(
             error,
-            HawDBError::Storage("search content blocks payload checksum mismatch".into())
+            HawDBError::SearchProjectionIntegrity {
+                detail: "search content blocks payload checksum mismatch".into(),
+                artifact: Some(hawdb_core::SearchProjectionArtifact {
+                    kind: "segment_payload".into(),
+                    path: reader.manifest.segments[artifact].payload_file.clone(),
+                }),
+            }
         );
     }
     assert!(reader
@@ -574,6 +582,118 @@ impl SegmentSource for Bytes<'_> {
         output.copy_from_slice(&self.0[start..start + output.len()]);
         Ok(())
     }
+}
+
+// Layout 2, independently packed in little-endian order with two level-3
+// zstd frames. See docs/SEARCH_CONTENT_BLOCKS.md for the annotated prefix.
+#[test]
+fn blocks1_two_block_golden_vector() {
+    const SEGMENT: &[u8; 206] = b"\x48\x44\x43\x42\x4c\x4b\x30\x31\x02\x00\x01\x00\x00\x00\x00\x00\
+        \x02\x00\x00\x00\x02\x00\x00\x00\x3c\x00\x00\x00\x44\x00\x00\x00\
+        \x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\
+        \x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\
+        \x1e\x00\x00\x00\x19\x00\x00\x00\x15\x30\xb6\x9b\x88\x39\x59\xf6\
+        \x01\x00\x00\x00\x01\x00\x00\x00\x01\x00\x00\x00\x61\x61\
+        \x34\x00\x00\x00\x2b\x00\x00\x00\xb5\x86\x84\x05\x21\x99\x05\xd0\
+        \x01\x00\x00\x00\x01\x00\x00\x00\x01\x00\x00\x00\x62\x62\
+        \x28\xb5\x2f\xfd\x20\x19\xad\x00\x00\x78\x01\x00\x00\x00\x01\x00\
+        \x00\x00\x03\x00\x61\x41\x6f\x6e\x65\x01\x00\x1b\x40\x02\x28\xb5\
+        \x2f\xfd\x20\x2b\x59\x01\x00\x01\x00\x00\x00\x01\x00\x00\x00\x03\
+        \x00\x00\x00\x02\x00\x00\x00\x01\x00\x00\x00\x62\x42\x74\x77\x6f\
+        \x00\x00\x80\x3f\x00\x00\x00\xbf\x01\x00\x00\x00\x01\x00\x00\x00\
+        \x6b\x76";
+    const PREFIX: usize = 124;
+    const DESCRIPTOR_CRC: u64 = 0x58b6_a80c;
+    let blocks = [
+        WrittenBlock {
+            compressed_len: 30,
+            uncompressed_len: 25,
+            compressed_crc: 0x9bb6_3015,
+            uncompressed_crc: 0xf659_3988,
+            document_count: 1,
+            first: "a",
+            last: "a",
+        },
+        WrittenBlock {
+            compressed_len: 52,
+            uncompressed_len: 43,
+            compressed_crc: 0x0584_86b5,
+            uncompressed_crc: 0xd005_9921,
+            document_count: 1,
+            first: "b",
+            last: "b",
+        },
+    ];
+
+    // Encode only the framing. The compressor may choose different frames.
+    let header = Header {
+        block_count: 2,
+        document_count: 2,
+        index_len: 60,
+        uncompressed_len: 68,
+    };
+    let mut encoded = header.encode().to_vec();
+    for block in &blocks {
+        encode_entry(&mut encoded, block).unwrap();
+    }
+    assert_eq!(encoded, &SEGMENT[..PREFIX]);
+
+    let index = Index::parse(
+        &SEGMENT[..PREFIX],
+        Expect {
+            length: SEGMENT.len() as u64,
+            checksum: DESCRIPTOR_CRC,
+            max_uncompressed_bytes: 68,
+            descriptor: Some((2, "a", "b")),
+        },
+        None,
+    )
+    .unwrap();
+    let mut decoder = crate::build_memory::decoder::BlockDecoder::new(None, None).unwrap();
+    let mut documents = Vec::new();
+    assert_eq!(index.entries().len(), blocks.len());
+    for (entry, block) in index.entries().iter().zip(blocks) {
+        assert_eq!(entry.compressed_crc, block.compressed_crc);
+        assert_eq!(entry.uncompressed_crc, block.uncompressed_crc);
+        let body = load_block(
+            &Bytes(SEGMENT),
+            None,
+            0,
+            entry,
+            &mut decoder,
+            None,
+            &mut Reads::default(),
+        )
+        .unwrap();
+        records::scan(
+            &body,
+            crate::out_of_core::hydration::Bounds::of_block(&index, entry),
+            |record| {
+                documents.push(record.decode(true)?);
+                Ok(())
+            },
+        )
+        .unwrap();
+    }
+    assert_eq!(
+        documents,
+        [
+            SearchDocument {
+                id: "a".into(),
+                title: "A".into(),
+                content: "one".into(),
+                embedding: None,
+                metadata: BTreeMap::new(),
+            },
+            SearchDocument {
+                id: "b".into(),
+                title: "B".into(),
+                content: "two".into(),
+                embedding: Some(vec![1.0, -0.5]),
+                metadata: BTreeMap::from([("k".into(), "v".into())]),
+            },
+        ]
+    );
 }
 
 #[test]
@@ -841,4 +961,52 @@ fn streamed_blocks_validate_every_record_id_like_sparse_reads() {
         drop(reader);
         fs::remove_dir_all(root).unwrap();
     }
+}
+
+/// A refusal that is not corruption keeps its original error type: a stored
+/// limit below the segment's declared size is an admission refusal, and an id
+/// or entry size that cannot be encoded is a write-time failure of our own.
+/// Neither is `SearchProjectionIntegrity`, which would let a host rebuild.
+#[test]
+fn admission_and_encode_failures_are_not_projection_integrity() {
+    let root = build(false);
+    let reader = open(&root, 0);
+    let (_, range, index) = locate(&reader, "document:0007");
+    let (bytes, checksum) = reframe(&index, |_| {});
+    let admission = Index::parse(
+        bytes,
+        Expect {
+            length: range.length,
+            checksum,
+            max_uncompressed_bytes: 1,
+            descriptor: None,
+        },
+        None,
+    )
+    .map(drop)
+    .unwrap_err();
+    assert_eq!(admission.code(), "storage", "{admission:?}");
+    assert!(!is_storage(&admission), "{admission:?}");
+
+    let too_long = id_length(u32::MAX as usize + 1).unwrap_err();
+    assert_eq!(too_long.code(), "storage", "{too_long:?}");
+    let overflow = entry_len_of(usize::MAX, 1).unwrap_err();
+    assert_eq!(overflow.code(), "storage", "{overflow:?}");
+
+    // Real damage keeps the typed code.
+    let (damaged, _) = reframe(&index, |bytes| bytes.truncate(bytes.len() - 1));
+    let damage = Index::parse(
+        damaged,
+        Expect {
+            length: range.length,
+            checksum,
+            max_uncompressed_bytes: u64::MAX,
+            descriptor: None,
+        },
+        None,
+    )
+    .map(drop)
+    .unwrap_err();
+    assert_eq!(damage.code(), "search_projection_integrity");
+    fs::remove_dir_all(root).unwrap();
 }

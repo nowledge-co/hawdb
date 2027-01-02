@@ -58,11 +58,18 @@ fn tiered_governor() -> RuntimeGovernor {
 }
 
 fn handle(governor: &RuntimeGovernor) -> EmbeddedStoreHandle {
-    let mut database = Database::new_with_config(DatabaseConfig {
-        max_read_result_rows: Some(16),
-        max_read_result_payload_bytes: Some(16 * 1024),
-        ..DatabaseConfig::default()
-    });
+    handle_with_config(
+        governor,
+        DatabaseConfig {
+            max_read_result_rows: Some(16),
+            max_read_result_payload_bytes: Some(16 * 1024),
+            ..DatabaseConfig::default()
+        },
+    )
+}
+
+fn handle_with_config(governor: &RuntimeGovernor, config: DatabaseConfig) -> EmbeddedStoreHandle {
+    let mut database = Database::new_with_config(config);
     database
         .query("CREATE (:Memory {id: 'seed', title: 'Seed memory'})")
         .unwrap();
@@ -234,16 +241,30 @@ fn admission_wait_deadline_returns_the_typed_retryable_refusal() {
     let governor = one_cpu_governor();
     let handle = handle(&governor);
     let _held = hold_cpu(&governor);
-    let error = count_memories(&handle, &shadow_reader(Duration::from_millis(30))).unwrap_err();
+    let wait = Duration::from_millis(30);
+    let started = Instant::now();
+    let error = count_memories(&handle, &shadow_reader(wait)).unwrap_err();
+    let elapsed = started.elapsed();
     let HawDBError::RuntimeAdmissionRefused(refusal) = &error else {
         panic!("expected an admission refusal, got {error:?}");
     };
     assert!(refusal.retryable);
+    assert!(
+        elapsed >= wait,
+        "admission wait returned before its deadline: elapsed={elapsed:?}, wait={wait:?}"
+    );
     // The wait deadline expired while queued: distinguishable from an
-    // immediate refusal, and reported with the time spent queued.
-    assert!(refusal
+    // immediate refusal, and reported with the time spent queued. Because the
+    // deadline is computed before queueing begins, `waited` can be slightly
+    // shorter than `wait` under scheduling jitter while `elapsed >= wait`
+    // proves the call waited through its deadline.
+    let waited = refusal
         .waited
-        .is_some_and(|waited| waited >= Duration::from_millis(30)));
+        .expect("expired wait refusal must report time spent queued");
+    assert!(
+        waited <= elapsed,
+        "reported queued time {waited:?} cannot exceed elapsed call duration {elapsed:?}"
+    );
     assert!(error.to_string().contains("ms queued"));
     assert_eq!(governor.snapshot().queued_admission_waiters, 0);
     assert_eq!(governor.snapshot().admission_waits, 1);
@@ -1138,6 +1159,21 @@ fn cypher_checkpoint_in_an_admitted_query_runs_under_the_query_permit() {
     let after = governor.snapshot();
     // Only the query's own admissions: the checkpoint never admitted again.
     assert_eq!(after.admissions, before.admissions + query_admissions);
+    let memory_report = handle
+        .read_store()
+        .unwrap()
+        .graph
+        .database()
+        .synchronous_schema_checkpoint_memory_report();
+    assert_eq!(memory_report.explicit_runs, 1);
+    assert_eq!(
+        memory_report.explicit_last_working_ceiling_bytes,
+        crate::CHECKPOINT_WORKING_MEMORY_FLOOR_BYTES
+    );
+    assert!(
+        memory_report.explicit_last_peak_bytes > 0,
+        "CHECKPOINT inside an admitted query must record its working memory: {memory_report:?}"
+    );
     assert_idle(&governor);
     assert!(!handle.storage_handle_poisoned().unwrap());
     drop(handle);
@@ -1287,6 +1323,9 @@ fn typed_checkpoint_refusals_stay_typed_and_never_poison() {
     let mut database = Database::open_with_config(
         &root,
         DatabaseConfig {
+            runtime_capabilities: DatabaseConfig::default()
+                .runtime_capabilities
+                .with(crate::RuntimeCapability::BackgroundMaintenance, false),
             execution_memory: crate::executor::ExecutionMemoryConfig {
                 blocking_operator_bytes: NonZeroUsize::new(32 * 1024).unwrap(),
                 ..DatabaseConfig::default().execution_memory
@@ -1303,10 +1342,8 @@ fn typed_checkpoint_refusals_stay_typed_and_never_poison() {
             ))
             .unwrap();
     }
-    // One oversized node (#2081): a ~12 MB record, beyond one canonical
-    // segment. Its writer buffers need about 24 MB, more than the up-front
-    // working-memory floor covers, so the checkpoint admits the rest partway
-    // through.
+    crate::test_checkpoint_fixture::add_checkpoint_key_delta(&mut database);
+    // Exercise an oversized canonical record before row-page planning.
     let properties = (0..200)
         .map(|index| format!("p{index}: $value"))
         .collect::<Vec<_>>()
@@ -1321,11 +1358,10 @@ fn typed_checkpoint_refusals_stay_typed_and_never_poison() {
     // was the blocking-operator memory plus the columnar shadow allowance).
     let owner = hawdb_storage::background::EXPLICIT_CHECKPOINT_OWNER_MEMORY_BYTES;
     // The owner charge and the working-memory floor fit the budget up front
-    // (#2070; the budget was 1 MiB before the floor); the oversized record's
-    // memory beyond the floor does not while another active task holds the
-    // governor.
+    // (#2070); the row-key charges exceed the floor while another task holds
+    // the governor.
     let floor = crate::CHECKPOINT_WORKING_MEMORY_FLOOR_BYTES;
-    let budget = owner + floor + (4 << 20);
+    let budget = owner + floor + (256 << 10);
     let governor = budget_governor(budget);
     let graph = EmbeddedGraph::from_database_with_runtime_governor(
         database,
@@ -1341,7 +1377,10 @@ fn typed_checkpoint_refusals_stay_typed_and_never_poison() {
         let HawDBError::ResourceBudgetExceeded(budget) = &error else {
             panic!("a mid-checkpoint refusal must stay typed, got {error:?}");
         };
-        assert_eq!(budget.memory_class, Some("checkpoint_working_memory"));
+        assert_eq!(
+            budget.memory_class,
+            Some(hawdb_core::MemoryClass::CheckpointWorkingMemory)
+        );
         assert_eq!(error.code(), "resource_budget_exceeded");
         // The charge fits the governor's capacity and other work holds the
         // memory: the governor's decision is retryable (#2091).
@@ -1615,5 +1654,262 @@ fn handle_lists_active_background_tasks() {
     assert!(second[0].elapsed >= first[0].elapsed);
     drop(holder);
     assert!(handle.active_background_tasks().unwrap().is_empty());
+    assert_idle(&governor);
+}
+
+fn rebuild_governor(memory_budget_bytes: u64, result_budget_bytes: u64) -> RuntimeGovernor {
+    RuntimeGovernor::new(
+        RuntimeGovernorConfig {
+            memory_budget_bytes: Some(memory_budget_bytes),
+            result_budget_bytes,
+            background_task_limit: NonZeroUsize::new(1),
+            ..RuntimeGovernorConfig::shared_host()
+        },
+        RuntimeResourceSnapshot::from_parts(
+            RuntimeResourceBudget::from_limits(NonZeroUsize::new(2).unwrap(), None, None),
+            RuntimeMemorySnapshot::from_limits(Some(8 << 30), Some(6 << 30), None, None, None),
+        ),
+        IoConcurrencyBudget::new(2, 1),
+    )
+}
+
+fn rebuild_target(tag: &str) -> std::path::PathBuf {
+    let target = std::env::temp_dir().join(format!(
+        "hawdb-rebuild-admission-{}-{tag}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&target);
+    target
+}
+
+/// The default host-query result bytes (16 MiB) exceed a small host's static
+/// per-request result budget (mobile: 2 MiB), which the governor refuses as
+/// non-retryable. The rebuild caps the reservation at that budget instead, so
+/// default options still rebuild there, and the report states the effective
+/// value.
+#[test]
+#[cfg(all(feature = "full-text-search", feature = "vector-search"))]
+fn rebuild_host_query_result_bytes_are_capped_at_the_result_budget() {
+    use crate::SearchProjectionRebuildOptions;
+    let budget = 2u64 << 20;
+    assert!(
+        SearchProjectionRebuildOptions::default()
+            .host_query_result_bytes
+            .get()
+            > budget
+    );
+    let governor = rebuild_governor(2 << 30, budget);
+    let target = rebuild_target("capped");
+    let report = handle(&governor)
+        .rebuild_out_of_core_search_projection(
+            &target,
+            SearchProjectionRebuildOptions::default(),
+            &mut crate::GraphOnlySearchProjectionRebuild,
+            RuntimeTaskContext::default(),
+        )
+        .unwrap();
+    assert_eq!(report.host_query_result_bytes, budget);
+    let _ = std::fs::remove_dir_all(&target);
+}
+
+/// Realistic host-query volume under the mobile cap: the host streams more
+/// result bytes than the 2 MiB budget in total, and the rebuild reads them in
+/// bounded batches instead of failing once the total exceeds the reservation.
+#[test]
+#[cfg(all(feature = "full-text-search", feature = "vector-search"))]
+fn rebuild_streams_more_host_rows_than_the_capped_result_budget() {
+    use crate::SearchProjectionRebuildOptions;
+    struct StreamSource {
+        rows: usize,
+        bytes: usize,
+    }
+    impl crate::SearchProjectionRebuildSource for StreamSource {
+        fn visit_host_rows(
+            &mut self,
+            snapshot: &mut crate::DatabaseReadTransaction,
+            _emit: &mut dyn FnMut(SearchProjectionRow) -> crate::Result<()>,
+        ) -> crate::Result<()> {
+            // Page like Mem pages relational rows: each page is one bounded
+            // streaming query (<= 1 MiB payload, under the 2 MiB reservation);
+            // together the pages exceed the reservation.
+            const PAGE: usize = 400;
+            let mut skip = 0usize;
+            loop {
+                let mut page_rows = 0usize;
+                snapshot.query_with_params_streaming(
+                    &format!(
+                        "MATCH (m:Memory) RETURN m.title ORDER BY m.id SKIP {skip} LIMIT {PAGE}"
+                    ),
+                    &BTreeMap::new(),
+                    crate::QueryStreamOptions {
+                        max_rows: Some(PAGE),
+                        max_payload_bytes: Some(1 << 20),
+                    },
+                    |row| {
+                        page_rows += 1;
+                        self.bytes += format!("{row:?}").len();
+                        Ok(())
+                    },
+                )?;
+                self.rows += page_rows;
+                if page_rows < PAGE {
+                    break;
+                }
+                skip += PAGE;
+            }
+            Ok(())
+        }
+    }
+    let budget = 2u64 << 20;
+    let governor = rebuild_governor(2 << 30, budget);
+    let store = handle_with_config(&governor, DatabaseConfig::default());
+    let big = "x".repeat(2048);
+    for i in 0..1500 {
+        store
+            .query_with_report(&format!(
+                "CREATE (:Memory {{id: 'big-{i}', title: '{big}'}})"
+            ))
+            .unwrap();
+    }
+    let target = rebuild_target("streamed");
+    let mut source = StreamSource { rows: 0, bytes: 0 };
+    let report = store
+        .rebuild_out_of_core_search_projection(
+            &target,
+            SearchProjectionRebuildOptions::default(),
+            &mut source,
+            RuntimeTaskContext::default(),
+        )
+        .unwrap();
+    assert!(source.rows >= 1500, "streamed {} rows", source.rows);
+    assert!(
+        source.bytes as u64 > budget,
+        "the host streamed more than the capped result budget: {} bytes",
+        source.bytes
+    );
+    assert_eq!(report.host_query_result_bytes, budget);
+    let _ = std::fs::remove_dir_all(&target);
+}
+
+/// The reservation is admitted as work memory PLUS result bytes. A governor
+/// whose free memory fits the working memory but not working + result
+/// refuses with a typed, retryable capacity refusal (never the static
+/// non-retryable result-budget one).
+#[test]
+#[cfg(all(feature = "full-text-search", feature = "vector-search"))]
+fn rebuild_host_query_result_bytes_are_admitted_with_the_work_memory() {
+    use crate::SearchProjectionRebuildOptions;
+    let options = SearchProjectionRebuildOptions::default();
+    let working = options.maintenance.working_memory_bytes.get();
+    let result = options.host_query_result_bytes.get();
+    // The whole budget could fund the request, but another task already holds
+    // enough that the free capacity fits `working` yet not `working + result`:
+    // a dynamic capacity refusal. (A request larger than the entire budget would
+    // be a static, non-retryable refusal.)
+    let governor = rebuild_governor(working + result + 1, 128 << 20);
+    let _held = governor
+        .try_admit(RuntimeWorkRequest::foreground_query(2, 0).with_blocking(false))
+        .unwrap();
+    let target = rebuild_target("capacity");
+    let error = handle(&governor)
+        .rebuild_out_of_core_search_projection(
+            &target,
+            options,
+            &mut crate::GraphOnlySearchProjectionRebuild,
+            RuntimeTaskContext::default(),
+        )
+        .unwrap_err();
+    match &error {
+        crate::HawDBError::RuntimeAdmissionRefused(refusal) => {
+            assert!(
+                refusal.retryable,
+                "a capacity refusal is retryable: {refusal}"
+            );
+            assert_ne!(refusal.code, "result_budget_exceeded", "{refusal}");
+            eprintln!("capacity refusal code: {}", refusal.code);
+        }
+        other => panic!("expected a typed admission refusal, got {other}"),
+    }
+    let _ = std::fs::remove_dir_all(&target);
+}
+
+/// Kernel-level starvation regression (#2022): a 2s-budget foreground read
+/// arriving during a 256-statement background-ranked replay on a one-CPU
+/// governor completes within its budget without any host `before_admission`
+/// hook, while per-class queue depth and wait-time metrics stay consistent.
+#[test]
+fn foreground_read_with_2s_budget_completes_during_256_statement_background_replay_without_hook() {
+    const STATEMENTS: usize = 256;
+    let governor = one_cpu_governor();
+    let handle = handle(&governor);
+    let committed = Arc::new(AtomicUsize::new(0));
+    let replay_done = Arc::new(AtomicBool::new(false));
+    let replay_thread = thread::spawn({
+        let handle = handle.clone();
+        let committed = Arc::clone(&committed);
+        let replay_done = Arc::clone(&replay_done);
+        move || {
+            let replay = background_replay();
+            for statement in 0..STATEMENTS {
+                handle
+                    .with_transaction_context(&replay, |tx| {
+                        tx.query_with_params(
+                            "CREATE (:Memory {id: $id})",
+                            &BTreeMap::from([("id".to_string(), Value::Int(statement as i64))]),
+                        )
+                        .map(|_| ())
+                    })
+                    .unwrap_or_else(|error| panic!("replay statement {statement} failed: {error}"));
+                committed.fetch_add(1, Ordering::Release);
+            }
+            replay_done.store(true, Ordering::Release);
+        }
+    });
+
+    let wait_start = Instant::now();
+    while committed.load(Ordering::Acquire) < 8 {
+        assert!(wait_start.elapsed() < PROMPT, "replay did not start");
+        thread::yield_now();
+    }
+
+    let read_budget = Duration::from_secs(2);
+    let trace = RuntimeAdmissionTrace::new();
+    let foreground = RuntimeTaskContext::default()
+        .with_admission_wait(read_budget)
+        .with_admission_trace(trace.clone());
+    let read_started = Instant::now();
+    let observed = count_memories(&handle, &foreground)
+        .expect("foreground read must complete within its 2s budget during background replay");
+    let read_elapsed = read_started.elapsed();
+    assert!(
+        read_elapsed < read_budget,
+        "foreground read exceeded 2s budget: {read_elapsed:?}"
+    );
+    assert!(observed >= 9, "observed fewer than 9 memories: {observed}");
+    assert_eq!(trace.admissions(), 1);
+
+    replay_thread.join().unwrap();
+    assert!(replay_done.load(Ordering::Acquire));
+    assert_eq!(
+        count_memories(&handle, &RuntimeTaskContext::default()).unwrap(),
+        STATEMENTS + 1
+    );
+
+    let snapshot = governor.snapshot();
+    assert_eq!(snapshot.queued_admission_waiters, 0);
+    assert_eq!(snapshot.queued_foreground_waiters, 0);
+    assert_eq!(snapshot.queued_background_waiters, 0);
+    assert_eq!(
+        snapshot.foreground_admission_waits + snapshot.background_admission_waits,
+        snapshot.admission_waits
+    );
+    assert!(
+        snapshot.foreground_admission_wait_micros_total
+            >= snapshot.foreground_admission_wait_micros_max
+    );
+    assert!(
+        snapshot.background_admission_wait_micros_total
+            >= snapshot.background_admission_wait_micros_max
+    );
     assert_idle(&governor);
 }

@@ -71,6 +71,10 @@ fn visit(
             program,
             input: input.map(child),
         },
+        LogicalPlan::UnionAll { left, right } => LogicalPlan::UnionAll {
+            left: child(left),
+            right: child(right),
+        },
         LogicalPlan::NodeCartesianProduct { left, right } => {
             let left = child(left);
             LogicalPlan::NodeCartesianProduct {
@@ -278,6 +282,80 @@ impl<'a> Chain<'a> {
         })
     }
 
+    // A point lookup can still lead to a very wide adjacency list. For
+    // one-hop stars compare the observed fanout on each side with the
+    // estimated range cardinality. Missing statistics keep the normal walk.
+    fn selective_range(&self, catalog: &OptimizerCatalog, terms: &[&Predicate]) -> Option<String> {
+        let [edge] = self.expands.as_slice() else {
+            return None;
+        };
+        let [source, target] = self.nodes.as_slice() else {
+            return None;
+        };
+        if edge.min_hops != 1
+            || edge.max_hops != 1
+            || edge.rel_type.is_empty()
+            || !edge.rel_properties.is_empty()
+            || edge.rel_variable.is_some()
+            || source.label != target.label
+            || terms.len() != 2
+        {
+            return None;
+        }
+        let (property, op, value) = terms.iter().find_map(|p| match p {
+            Predicate::PropertyCompare {
+                variable,
+                property,
+                op,
+                value,
+            } if variable == target.variable => Some((property, *op, value)),
+            _ => None,
+        })?;
+        let point_lookup = terms.iter().any(|term| match term {
+            Predicate::PropertyEq {
+                variable,
+                property: key,
+                value,
+            } => {
+                variable == source.variable && key == property && *value != hawdb_core::Value::Null
+            }
+            _ => false,
+        });
+        if !point_lookup || !catalog.has_range_property_index(target.label, property) {
+            return None;
+        }
+        let path = (
+            source.label.to_owned(),
+            edge.rel_type.to_owned(),
+            target.label.to_owned(),
+        );
+        let count = *catalog.path_counts.get(&path)?;
+        let outgoing =
+            catalog.path_source_distinct_count(source.label, edge.rel_type, target.label)?;
+        let incoming =
+            catalog.path_target_distinct_count(source.label, edge.rel_type, target.label)?;
+        use hawdb_core::RelationshipDirection::*;
+        let (hubs, leaves) = match edge.direction {
+            Outgoing => (outgoing, incoming),
+            Incoming => (incoming, outgoing),
+            Undirected => (outgoing.min(incoming), outgoing.max(incoming)),
+        };
+        let forward = count.checked_div(hubs)?;
+        let rows = catalog.estimate_range_rows(target.label, property, op, value);
+        let reverse = rows.saturating_mul(count.div_ceil(leaves.max(1)).saturating_add(1));
+        // Undirected starts may also be leaves. Require a wide margin.
+        if leaves <= hubs
+            || rows > catalog.label_count(target.label) / 16
+            || reverse.saturating_mul(8) >= forward
+        {
+            return None;
+        }
+        Some(format!(
+            "start Expand chain at {} with range seek on {}.{}: estimated {rows} keys and {reverse} work versus hub fanout {forward}",
+            target.variable, target.label, property
+        ))
+    }
+
     /// The chain rebuilt from a clearly cheaper start, or `None` to keep it.
     fn restart(
         &self,
@@ -288,6 +366,18 @@ impl<'a> Chain<'a> {
         let mut conjuncts = Vec::new();
         for predicate in &self.predicates {
             flatten(predicate, &mut conjuncts);
+        }
+        if let Some(detail) = self.selective_range(catalog, &conjuncts) {
+            let rule = OptionalOptimizerRule::CostBasedPatternStart;
+            if options.rule_enabled(rule) {
+                events.push(RuleEvent::applied(rule.as_str(), detail));
+                return Some(self.rebuild(1));
+            }
+            events.push(RuleEvent::skipped(
+                rule.as_str(),
+                format!("disabled by statement qualification: {detail}"),
+            ));
+            return None;
         }
         let nodes = self
             .nodes
@@ -545,6 +635,9 @@ impl<'a> Chain<'a> {
                 min_hops: expand.min_hops,
                 max_hops: expand.max_hops,
                 target: node(index + 1),
+                hop_predicate: None,
+                materialize_relationships: false,
+                path_variable: None,
             });
         }
         LogicalPlan::GraphMatch {

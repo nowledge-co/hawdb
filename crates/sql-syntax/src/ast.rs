@@ -390,6 +390,13 @@ pub struct ExpressionSyntax {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WindowSpecSyntax {
+    pub partition_by: Vec<ExpressionSyntax>,
+    pub order_by: Vec<OrderBySyntax>,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ExpressionKindSyntax {
     Column(QualifiedName),
     Wildcard(Option<QualifiedName>),
@@ -420,6 +427,10 @@ pub enum ExpressionKindSyntax {
     Filtered {
         function: Box<ExpressionSyntax>,
         predicate: Box<ExpressionSyntax>,
+    },
+    Over {
+        function: Box<ExpressionSyntax>,
+        window: WindowSpecSyntax,
     },
     IsNull {
         expression: Box<ExpressionSyntax>,
@@ -494,6 +505,8 @@ pub enum BinaryOperatorSyntax {
     Greater,
     GreaterOrEqual,
     Concat,
+    JsonGet,
+    JsonGetText,
     Add,
     Subtract,
     Multiply,

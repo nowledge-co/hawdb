@@ -1,0 +1,31 @@
+name: Cached native Cargo lint
+description: Cache Cargo downloads without archiving large lint target directories
+inputs:
+  scope:
+    description: Independent target/profile namespace
+    required: true
+runs:
+  using: composite
+  steps:
+    - name: Identify the lint toolchain
+      id: toolchain
+      shell: bash
+      run: |
+        set -euo pipefail
+        identity="$(rustc -Vv | python -c 'import hashlib, sys; print(hashlib.sha256(sys.stdin.buffer.read()).hexdigest())')"
+        if [[ '${{ runner.os }}' == macOS ]]; then
+          identity="$identity-$(xcodebuild -version | tr '\n ' '--')"
+        fi
+        echo "identity=$identity" >> "$GITHUB_OUTPUT"
+    - name: Restore and save Cargo lint inputs and outputs
+      uses: actions/cache@caa296126883cff596d87d8935842f9db880ef25 # v5
+      with:
+        path: |
+          ~/.cargo/registry/index
+          ~/.cargo/registry/cache
+          ~/.cargo/registry/src
+          ~/.cargo/git/db
+        key: native-cargo-downloads-v2-${{ runner.os }}-${{ runner.arch }}-${{ steps.toolchain.outputs.identity }}-${{ inputs.scope }}-${{ hashFiles('**/Cargo.lock', '.cargo/config.toml') }}-${{ github.sha }}-${{ github.run_id }}-${{ github.run_attempt }}
+        restore-keys: |
+          native-cargo-downloads-v2-${{ runner.os }}-${{ runner.arch }}-${{ steps.toolchain.outputs.identity }}-${{ inputs.scope }}-${{ hashFiles('**/Cargo.lock', '.cargo/config.toml') }}-
+          native-cargo-downloads-v2-${{ runner.os }}-${{ runner.arch }}-${{ steps.toolchain.outputs.identity }}-${{ inputs.scope }}-

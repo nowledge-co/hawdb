@@ -91,6 +91,38 @@ impl ListFunction {
     }
 }
 
+/// openCypher list predicate quantifiers: `all(x IN list WHERE p)`,
+/// `any(x IN list WHERE p)`, `none(x IN list WHERE p)`,
+/// `single(x IN list WHERE p)`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub enum ListQuantifier {
+    All,
+    Any,
+    None,
+    Single,
+}
+
+impl ListQuantifier {
+    pub const ALL: [Self; 4] = [Self::All, Self::Any, Self::None, Self::Single];
+
+    pub fn from_function_name(name: &str) -> Option<Self> {
+        Self::ALL
+            .into_iter()
+            .find(|quantifier| name.eq_ignore_ascii_case(quantifier.function_name()))
+    }
+
+    pub const fn function_name(self) -> &'static str {
+        match self {
+            Self::All => "all",
+            Self::Any => "any",
+            Self::None => "none",
+            Self::Single => "single",
+        }
+    }
+}
+
+crate::impl_retained_heap_for_copy!(ListQuantifier);
+
 #[cfg(test)]
 mod tests {
     use super::*;

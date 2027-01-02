@@ -36,11 +36,12 @@ use hawdb_executor::QueryMemoryLease;
 use hawdb_storage::file_io::{self as fs, File, OpenOptions};
 #[cfg(test)]
 use publication::file_len_checksum;
+use publication::{preseal_stage, publish_presealed_generation, PresealedStage};
 use publication::{publish_generation, ActiveManifestUpdate, PublishGenerationInput};
 use rabitq::VectorArtifactBuilder;
-use serde::Serialize;
-pub use spool::SearchStagingCleanupReport;
+use serde::{Deserialize, Serialize};
 pub(in crate::out_of_core) use spool::StageDirectory;
+pub use spool::{SearchStagingCleanupDetails, SearchStagingCleanupReport};
 use spool::{SpoolSource, SPOOL_FRAME_HEADER_BYTES, SPOOL_HEADER};
 use std::collections::BTreeSet;
 use std::io::{BufWriter, Write};
@@ -54,11 +55,11 @@ mod artifacts;
 mod compaction;
 mod consumer;
 mod context_memory;
-mod delta;
-mod discovery;
+pub(in crate::out_of_core) mod delta;
+pub(super) mod discovery;
 mod governed;
 mod initial;
-pub(super) mod io;
+pub(in crate::out_of_core) mod io;
 mod io_phase;
 pub(super) mod mutations;
 pub(super) mod unordered;
@@ -85,6 +86,7 @@ pub use mutations::SearchOutOfCoreMutationWriter;
 mod tests;
 
 pub(super) use compaction::segment_counts;
+pub(in crate::out_of_core) use compaction::stream_all_visible_documents;
 pub use compaction::{
     ScheduledSearchOutOfCoreSegmentCompactionReport, SearchOutOfCoreSegmentCompaction,
     SearchOutOfCoreSegmentCompactionPolicy, SearchOutOfCoreSegmentCompactionReport,
@@ -95,6 +97,7 @@ pub use governed::{
     GovernedSearchGenerationUpdate, GovernedSearchGenerationWriter, SearchGenerationAdmission,
 };
 pub use prepared::{PreparedSearchPublication, SearchOutOfCorePreparedGeneration};
+pub(crate) use publication::PublishedCleanupHint;
 
 const STAGE_METADATA_FILE: &str = "search_projection_metadata_payloads.stage.hawdb";
 const STAGE_VECTOR_FILE: &str = "search_projection_vector_payloads.stage.hawdb";
@@ -158,6 +161,7 @@ pub struct SearchOutOfCoreGenerationBuildOptions {
     pub vector_backend: Option<hawdb_core::VectorIndexBackend>,
     #[cfg(feature = "vector-search")]
     pub rabitq_bit_width: hawdb_vector_projection::RaBitQBitWidth,
+    pub vector_quantization: crate::out_of_core::SearchVectorQuantizationMode,
     pub source_graph_commit_epoch: Option<u64>,
     pub import_source_graph_commit_epoch: Option<u64>,
     pub embedding_manifest: Option<SearchEmbeddingManifest>,
@@ -167,12 +171,14 @@ pub struct SearchOutOfCoreGenerationBuildOptions {
     pub cleanup_options: SearchProjectionCleanupOptions,
 }
 
-/// Default `rabitq_build_memory_bytes`: the vector index build budget. At
-/// d = 1024 a DiskANN build needs about 4.36 KB per vector, so 128 MiB fits
-/// 30,775 vectors: a merge of two full 8,192-document segments and more
-/// (#2098). It is a cap, charged only as needed, inside the build's memory
-/// reservation (`working_memory_bytes`, 256 MiB by default for incremental
-/// maintenance).
+/// Default `rabitq_build_memory_bytes`: the vector index build budget. The
+/// build navigates a memory-mapped spill of the source vectors, so it charges
+/// only graph, scratch and build state (about 241 B per vector at d = 1024 and
+/// degree 32): 128 MiB fits 556,902 vectors by memory alone. Compaction
+/// selection additionally caps one merge by build work
+/// (`MAX_DISKANN_MERGE_VECTORS`). The budget is a cap, charged only as needed,
+/// inside the build's memory reservation (`working_memory_bytes`, 256 MiB by
+/// default for incremental maintenance) (#2098).
 const DEFAULT_RABITQ_BUILD_MEMORY_BYTES: usize = 128 * 1024 * 1024;
 /// Default `lexical_build_memory_bytes`.
 const DEFAULT_LEXICAL_BUILD_MEMORY_BYTES: usize = 32 * 1024 * 1024;
@@ -208,6 +214,7 @@ impl Default for SearchOutOfCoreGenerationBuildOptions {
             vector_backend: Some(Default::default()),
             #[cfg(feature = "vector-search")]
             rabitq_bit_width: hawdb_vector_projection::RaBitQBitWidth::default(),
+            vector_quantization: crate::out_of_core::SearchVectorQuantizationMode::default(),
             source_graph_commit_epoch: None,
             import_source_graph_commit_epoch: None,
             embedding_manifest: None,
@@ -220,7 +227,7 @@ impl Default for SearchOutOfCoreGenerationBuildOptions {
 }
 
 /// Resource and identity evidence emitted by a streaming out-of-core generation build.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SearchOutOfCoreGenerationBuildReport {
     pub generation: u64,
     pub lexical_generation: u64,
@@ -277,6 +284,13 @@ impl SearchOutOfCoreGenerationBuildReport {
     }
 }
 
+#[cfg(feature = "vector-search")]
+struct RawQuantizedCompactionState {
+    sources: Vec<Option<super::vector_reader::QuantizedFileSource>>,
+    spill_path: context_memory::OwnedPath,
+    spill_writer: Option<BufWriter<File>>,
+}
+
 /// Builds an immutable search generation without retaining the full document corpus.
 ///
 /// Documents must be pushed in strictly increasing UTF-8 ID order. The writer
@@ -309,7 +323,12 @@ pub struct SearchOutOfCoreGenerationWriter {
     active_manifest_update: Option<ActiveManifestUpdate>,
     resident_snapshot: Option<super::ResidentSnapshot>,
     resident_snapshot_absent: bool,
+    drop_resident_snapshot: bool,
     mutations: Option<delta::mutation::Prepared>,
+    #[cfg(feature = "vector-search")]
+    incremental_diskann: Option<diskann::IncrementalDiskAnnPlan>,
+    #[cfg(feature = "vector-search")]
+    raw_quantized_compaction: Option<RawQuantizedCompactionState>,
     poisoned: bool,
     needs_chinese_analyzer: bool,
     task_context: RuntimeTaskContext,
@@ -318,6 +337,7 @@ pub struct SearchOutOfCoreGenerationWriter {
     spool_memory: Option<QueryMemoryLease>,
     metadata_memory: QueryMemoryLease,
     last_id_memory: Option<QueryMemoryLease>,
+    reserved_generation: Option<discovery::ReservedGeneration>,
     // Private source handles and leases close before deferred cleanup.
     stage: StageDirectory,
 }
@@ -342,6 +362,166 @@ impl std::fmt::Debug for SearchOutOfCoreGenerationWriter {
 }
 
 impl SearchOutOfCoreGenerationWriter {
+    /// Configures the on-disk storage format profile for newly built segments
+    /// without altering [`SearchOutOfCoreGenerationBuildOptions`]'s public
+    /// struct-literal layout.
+    pub fn with_storage_format(
+        mut self,
+        storage_format: super::SearchOutOfCoreStorageFormat,
+    ) -> Self {
+        self.options.set_storage_format(storage_format);
+        self
+    }
+
+    /// Opts this generation into persisting V5 segment descriptors carrying
+    /// exact `i64` and timestamp-millis typed metadata synopses (manifest
+    /// reader version 10). Default `false` emits byte-identical V3/V4 output.
+    pub fn with_typed_metadata_synopsis(mut self, enabled: bool) -> Self {
+        self.options.set_typed_metadata_synopsis(enabled);
+        self
+    }
+
+    pub fn with_vector_quantization(
+        mut self,
+        vector_quantization: super::SearchVectorQuantizationMode,
+    ) -> Self {
+        self.options.set_vector_quantization(vector_quantization);
+        if let Some(floor) = vector_quantization.min_reader_version() {
+            let next_floor = self
+                .options
+                .min_reader_version_floor()
+                .unwrap_or(0)
+                .max(floor);
+            self.options.set_min_reader_version_floor(next_floor);
+        }
+        self
+    }
+
+    pub(in crate::out_of_core) fn expect_active_generation(&mut self, generation: u64) {
+        self.expected_active_generation = Some(generation);
+    }
+
+    pub(in crate::out_of_core) fn memory_ledger(&self) -> hawdb_executor::QueryMemoryLedger {
+        self.memory.ledger.clone()
+    }
+
+    pub(in crate::out_of_core) fn document_count(&self) -> usize {
+        self.document_count
+    }
+
+    pub(in crate::out_of_core) fn set_min_reader_version_floor(&mut self, floor: u16) {
+        self.options.set_min_reader_version_floor(floor);
+    }
+
+    pub(in crate::out_of_core) fn set_typed_metadata_synopsis(&mut self, enabled: bool) {
+        self.options.set_typed_metadata_synopsis(enabled);
+    }
+
+    pub(in crate::out_of_core) fn set_drop_resident_snapshot(&mut self, drop: bool) {
+        self.drop_resident_snapshot = drop;
+    }
+
+    #[cfg(feature = "vector-search")]
+    pub(super) fn enable_incremental_diskann(&mut self, plan: diskann::IncrementalDiskAnnPlan) {
+        self.incremental_diskann = Some(plan);
+    }
+
+    pub(super) fn record_incremental_base_vector(&mut self, old_ordinal: u64) -> Result<()> {
+        #[cfg(feature = "vector-search")]
+        if let Some(plan) = self.incremental_diskann.as_mut() {
+            plan.record_base(old_ordinal)?;
+        }
+        #[cfg(not(feature = "vector-search"))]
+        let _ = old_ordinal;
+        Ok(())
+    }
+
+    pub(super) fn record_incremental_inserted_vector(&mut self) -> Result<()> {
+        #[cfg(feature = "vector-search")]
+        if let Some(plan) = self.incremental_diskann.as_mut() {
+            plan.record_inserted(&self.memory)?;
+        }
+        Ok(())
+    }
+
+    #[cfg(feature = "vector-search")]
+    pub(super) fn enable_raw_quantized_compaction(
+        &mut self,
+        sources: Vec<Option<super::vector_reader::QuantizedFileSource>>,
+    ) -> Result<()> {
+        if self.raw_quantized_compaction.is_some() {
+            return Ok(());
+        }
+        let spill_path = context_memory::OwnedPath::join(
+            &self.stage.path,
+            Path::new("compaction-quantized.bin"),
+            &self.memory,
+            &self.task_context,
+        )?;
+        let spill_file = OpenOptions::new()
+            .create_new(true)
+            .read(true)
+            .write(true)
+            .open(&spill_path)?;
+        let spill_writer = Some(BufWriter::with_capacity(SPOOL_BUFFER_BYTES, spill_file));
+        self.raw_quantized_compaction = Some(RawQuantizedCompactionState {
+            sources,
+            spill_path,
+            spill_writer,
+        });
+        Ok(())
+    }
+
+    #[cfg(feature = "vector-search")]
+    pub(super) fn record_raw_quantized_source(
+        &mut self,
+        local_segment_index: u32,
+        vector_ordinal: Option<u64>,
+    ) -> Result<()> {
+        if let Some(state) = self.raw_quantized_compaction.as_mut() {
+            let writer = state.spill_writer.as_mut().ok_or_else(|| {
+                HawDBError::Storage("raw quantized compaction spill is already closed".into())
+            })?;
+            self.stage.reserve_additional_disk(12)?;
+            if let Some(ordinal) = vector_ordinal {
+                writer.write_all(&local_segment_index.to_le_bytes())?;
+                writer.write_all(&ordinal.to_le_bytes())?;
+                self.vector_document_count += 1;
+            } else {
+                writer.write_all(&u32::MAX.to_le_bytes())?;
+                writer.write_all(&u64::MAX.to_le_bytes())?;
+            }
+        }
+        Ok(())
+    }
+
+    #[cfg(feature = "vector-search")]
+    pub(super) fn raw_quantized_sources(
+        &self,
+    ) -> Option<(
+        &std::path::Path,
+        &[Option<super::vector_reader::QuantizedFileSource>],
+    )> {
+        self.raw_quantized_compaction
+            .as_ref()
+            .map(|state| (state.spill_path.as_ref(), state.sources.as_slice()))
+    }
+
+    pub(in crate::out_of_core) fn check_expected_active_generation(&self) -> Result<()> {
+        if let Some(expected) = self.expected_active_generation {
+            let actual = discovery::active(&self.root, &self.memory, &self.task_context)?;
+            match actual {
+                Some(active) if active == expected => {}
+                Some(active) => return Err(generation_changed(expected, active)),
+                None => {
+                    return Err(HawDBError::StorageIntegrity(format!(
+                        "search projection active generation {expected} is missing"
+                    )));
+                }
+            }
+        }
+        Ok(())
+    }
     #[cfg(all(test, target_os = "linux", feature = "full-text-search"))]
     pub(in crate::out_of_core) fn memory_for_test(&self) -> BuildMemory {
         self.memory.clone()
@@ -365,14 +545,25 @@ impl SearchOutOfCoreGenerationWriter {
     /// Retry retained private stages using fresh caller memory and I/O capacity.
     /// Captured tickets keep their original native source and metadata funding;
     /// a governed ticket refuses an ungoverned retry instead of bypassing it.
-    /// Pre-effect memory/I/O refusals increment `admission_refusals` without
-    /// replacing the pending disposition. Stopped tasks return a typed error.
+    /// Refusal before native cleanup preserves the pending disposition.
+    /// Stopped tasks return a typed error.
     pub fn retry_staging_cleanup_with_context(
         root: impl AsRef<Path>,
         max_attempts: usize,
         task: &RuntimeTaskContext,
     ) -> Result<SearchStagingCleanupReport> {
         spool::retry_staging_cleanup_with_context(root.as_ref(), max_attempts, task)
+    }
+
+    /// Retry or inspect cleanup and distinguish I/O saturation from other
+    /// blocked stages. Pass zero attempts to inspect without retrying.
+    /// Admission, cancellation and ownership follow [`Self::retry_staging_cleanup_with_context`].
+    pub fn retry_staging_cleanup_detailed(
+        root: impl AsRef<Path>,
+        max_attempts: usize,
+        task: &RuntimeTaskContext,
+    ) -> Result<SearchStagingCleanupDetails> {
+        spool::retry_staging_cleanup_detailed(root.as_ref(), max_attempts, task)
     }
 
     pub fn create(
@@ -588,7 +779,12 @@ impl SearchOutOfCoreGenerationWriter {
             active_manifest_update: None,
             resident_snapshot: None,
             resident_snapshot_absent: false,
+            drop_resident_snapshot: false,
             mutations: None,
+            #[cfg(feature = "vector-search")]
+            incremental_diskann: None,
+            #[cfg(feature = "vector-search")]
+            raw_quantized_compaction: None,
             poisoned: false,
             needs_chinese_analyzer: false,
             task_context,
@@ -596,6 +792,7 @@ impl SearchOutOfCoreGenerationWriter {
             spool_memory: Some(spool_memory),
             metadata_memory,
             last_id_memory: None,
+            reserved_generation: None,
         })
     }
 
@@ -889,6 +1086,23 @@ impl SearchOutOfCoreGenerationWriter {
     /// embedded owner must validate source/target dependencies while excluding
     /// relevant mutations before calling the candidate's `publish` operation.
     pub fn prepare_publication(self) -> Result<SearchOutOfCorePreparedGeneration> {
+        self.prepare_publication_inner(None)
+    }
+
+    /// Prepares a publication while the caller already holds the root's
+    /// exclusive [`super::SearchProjectionPublishLease`] (for example during
+    /// pre-startup storage format migration).
+    pub(in crate::out_of_core) fn prepare_publication_with_held_lease(
+        self,
+        lease: &super::SearchProjectionPublishLease,
+    ) -> Result<SearchOutOfCorePreparedGeneration> {
+        self.prepare_publication_inner(Some(lease))
+    }
+
+    fn prepare_publication_inner(
+        self,
+        held_lease: Option<&super::SearchProjectionPublishLease>,
+    ) -> Result<SearchOutOfCorePreparedGeneration> {
         self.prepare_publication_with_artifacts(
             |writer, source, generation| {
                 if writer.needs_chinese_analyzer {
@@ -909,6 +1123,7 @@ impl SearchOutOfCoreGenerationWriter {
             },
             None,
             false,
+            held_lease,
         )
     }
 
@@ -917,16 +1132,7 @@ impl SearchOutOfCoreGenerationWriter {
         self,
         build: impl FnOnce(&Self, &SpoolSource, u64) -> Result<GenerationArtifacts>,
     ) -> Result<SearchOutOfCoreGenerationBuildReport> {
-        self.finish_publication(build, None, false)
-    }
-
-    fn finish_publication(
-        self,
-        build: impl FnOnce(&Self, &SpoolSource, u64) -> Result<GenerationArtifacts>,
-        generation_override: Option<u64>,
-        private_partition: bool,
-    ) -> Result<SearchOutOfCoreGenerationBuildReport> {
-        self.prepare_publication_with_artifacts(build, generation_override, private_partition)?
+        self.prepare_publication_with_artifacts(build, None, false, None)?
             .publish()
     }
 
@@ -948,8 +1154,11 @@ impl SearchOutOfCoreGenerationWriter {
         let mut spool = self.spool.take().ok_or_else(|| {
             HawDBError::Storage("search generation spool is already closed".into())
         })?;
+        // `input.spool` is a private staging scratch file that is never linked
+        // into `root` and is deleted when this publication finishes; flushing
+        // userspace buffers is sufficient without forcing scratch blocks to
+        // storage before unlinking.
         spool.flush()?;
-        spool.get_ref().sync_all()?;
         let file = spool.into_file();
         self.held_spool = Some(spool::HeldSpool::capture(
             file,
@@ -957,6 +1166,12 @@ impl SearchOutOfCoreGenerationWriter {
             &self.memory,
         )?);
         self.spool_memory.take();
+        #[cfg(feature = "vector-search")]
+        if let Some(state) = self.raw_quantized_compaction.as_mut()
+            && let Some(mut writer) = state.spill_writer.take()
+        {
+            writer.flush()?;
+        }
         Ok(())
     }
 
@@ -965,12 +1180,17 @@ impl SearchOutOfCoreGenerationWriter {
         build: impl FnOnce(&Self, &SpoolSource, u64) -> Result<GenerationArtifacts>,
         generation_override: Option<u64>,
         private_partition: bool,
+        held_lease: Option<&super::SearchProjectionPublishLease>,
     ) -> Result<SearchOutOfCorePreparedGeneration> {
         let original = self.task_context.clone();
         let scope = io_phase::Scope::acquire(&original, &self.memory)?;
         scope.install(&mut self);
-        let mut prepared =
-            self.prepare_publication_in_wave(build, generation_override, private_partition)?;
+        let mut prepared = self.prepare_publication_in_wave(
+            build,
+            generation_override,
+            private_partition,
+            held_lease,
+        )?;
         prepared.restore_io_task(original);
         Ok(prepared)
     }
@@ -980,6 +1200,7 @@ impl SearchOutOfCoreGenerationWriter {
         build: impl FnOnce(&Self, &SpoolSource, u64) -> Result<GenerationArtifacts>,
         generation_override: Option<u64>,
         private_partition: bool,
+        held_lease: Option<&super::SearchProjectionPublishLease>,
     ) -> Result<SearchOutOfCorePreparedGeneration> {
         checkpoint(&self.task_context)?;
         if self.poisoned {
@@ -987,32 +1208,60 @@ impl SearchOutOfCoreGenerationWriter {
                 "cannot finish a poisoned search generation writer".to_string(),
             ));
         }
+        if self
+            .options
+            .vector_quantization
+            .requires_compact_deduplicated()
+            && self.options.storage_format()
+                != super::SearchOutOfCoreStorageFormat::CompactDeduplicated
+        {
+            return Err(HawDBError::Semantic(format!(
+                "vector quantization mode {:?} requires SearchOutOfCoreStorageFormat::CompactDeduplicated",
+                self.options.vector_quantization
+            )));
+        }
         self.seal_input_spool()?;
         checkpoint(&self.task_context)?;
 
-        // Capture the selector and prospective names under publication authority.
-        // Concurrent candidates may use the same names only in distinct private
-        // stages. Activation checks this base again before touching real files.
+        // Capture the selector and allocate a monotonic, collision-free stage
+        // generation under a brief publication fence (#2379). Concurrent
+        // candidates use distinct in-flight generations inside private stages.
         let (base, generation) = {
-            let _lease = super::SearchProjectionPublishLease::acquire_with_context(
-                &self.root,
-                &self.memory,
-                &self.task_context,
-            )?;
-            let base = prepared::CapturedBase::capture(&self)?;
-            let generation = generation_override.map_or_else(
-                || {
-                    discovery::next(
+            let acquired_lease = match held_lease {
+                Some(_) => None,
+                None => Some(
+                    super::SearchProjectionPublishLease::acquire_micro_commit_with_context(
                         &self.root,
-                        self.max_lexical_manifest_bytes.get(),
                         &self.memory,
                         &self.task_context,
-                    )
-                },
-                Ok,
-            )?;
+                    )?,
+                ),
+            };
+            let lease_ref = held_lease
+                .or(acquired_lease.as_ref())
+                .expect("publish lease held or acquired");
+            let base = prepared::CapturedBase::capture(&self)?;
+            let generation = match generation_override {
+                Some(generation) => generation,
+                None => {
+                    let (allocated, reserved) = discovery::allocate_generation(
+                        &self.root,
+                        lease_ref.source_identity(),
+                        base.active,
+                        self.max_lexical_manifest_bytes.get(),
+                        self.active_manifest_update.is_some(),
+                        &self.memory,
+                        &self.task_context,
+                    )?;
+                    self.reserved_generation = reserved;
+                    allocated
+                }
+            };
             (base, generation)
         };
+        if let Some(active_format) = base.storage_format {
+            self.options.inherit_upgraded_profile(active_format);
+        }
         let compacting = matches!(
             self.active_manifest_update,
             Some(ActiveManifestUpdate::Compact { .. })
@@ -1022,6 +1271,7 @@ impl SearchOutOfCoreGenerationWriter {
             && self.document_count > self.options.max_content_documents.get()
         {
             let report = initial::prepare(&self, generation)?;
+            self.held_spool.take();
             return Ok(SearchOutOfCorePreparedGeneration::partitioned(
                 self, base, generation, report,
             ));
@@ -1040,6 +1290,7 @@ impl SearchOutOfCoreGenerationWriter {
                 drop(artifacts);
                 drop(source);
                 let report = initial::prepare(&self, generation)?;
+                self.held_spool.take();
                 return Ok(SearchOutOfCorePreparedGeneration::partitioned(
                     self, base, generation, report,
                 ));
@@ -1059,13 +1310,63 @@ impl SearchOutOfCoreGenerationWriter {
         ))
     }
 
+    fn prepare_presealed(
+        &self,
+        generation: u64,
+        artifacts: &GenerationArtifacts,
+    ) -> Result<Option<PresealedStage>> {
+        checkpoint(&self.task_context)?;
+        let presealed = preseal_stage(
+            &self.stage.path,
+            generation,
+            &artifacts.segment.layout,
+            &artifacts.lexical_artifact_name,
+            artifacts.rabitq.as_ref(),
+            artifacts.segment.document_payload_bytes,
+            artifacts.segment.metadata_payload_bytes,
+            artifacts.segment.vector_payload_bytes,
+            self.mutations.as_ref(),
+            self.active_manifest_update.as_ref(),
+            &self.memory,
+            &self.task_context,
+        )?;
+        Ok(Some(presealed))
+    }
+
     fn publish_artifacts(
-        mut self,
+        self,
         generation: u64,
         private_partition: bool,
         artifacts: GenerationArtifacts,
         publication: &super::SearchProjectionPublishLease,
+        active_manifest: Option<discovery::ActiveManifest>,
     ) -> Result<SearchOutOfCoreGenerationBuildReport> {
+        let (report, _) = self.publish_artifacts_under_lease(
+            generation,
+            private_partition,
+            artifacts,
+            None,
+            false,
+            publication,
+            active_manifest,
+        )?;
+        Ok(report)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn publish_artifacts_under_lease(
+        mut self,
+        generation: u64,
+        private_partition: bool,
+        artifacts: GenerationArtifacts,
+        presealed: Option<PresealedStage>,
+        defer_cleanup: bool,
+        publication: &super::SearchProjectionPublishLease,
+        active_manifest: Option<discovery::ActiveManifest>,
+    ) -> Result<(
+        SearchOutOfCoreGenerationBuildReport,
+        Option<DeferredOffLeasePublish>,
+    )> {
         let GenerationArtifacts {
             segment: segment_output,
             lexical_artifact_name,
@@ -1084,35 +1385,47 @@ impl SearchOutOfCoreGenerationWriter {
                 &self.task_context,
             )?)
         };
-        let published = publish_generation(
-            PublishGenerationInput {
-                root: &self.root,
-                stage: &self.stage.path,
-                resident_snapshot: self.resident_snapshot,
-                resident_snapshot_absent: self.resident_snapshot_absent,
-                generation,
-                document_count: self.document_count,
-                documents_digest: self.documents_digest.finish(),
-                active_manifest_update: self.active_manifest_update.as_ref(),
-                mutations: self.mutations.as_ref(),
-                source_graph_commit_epoch: self.options.source_graph_commit_epoch,
-                import_source_graph_commit_epoch: self.options.import_source_graph_commit_epoch,
-                embedding_manifest: self.options.embedding_manifest.as_ref(),
-                vector_index_descriptor: self.options.vector_index_descriptor.as_ref(),
-                vector_scoring: self.options.vector_scoring,
-                embedding_dimension: self.embedding_dimension,
-                layout: &segment_output.layout,
-                descriptor_version: segment_output.descriptor_version,
-                lexical_artifact_name: &lexical_artifact_name,
-                rabitq: rabitq.as_ref(),
-                payload_bytes: segment_output.document_payload_bytes,
-                metadata_payload_bytes: segment_output.metadata_payload_bytes,
-                vector_payload_bytes: segment_output.vector_payload_bytes,
-                max_generation_bytes: self.options.max_generation_bytes.get(),
-            },
-            &self.memory,
-            &self.task_context,
-        )?;
+        let publish_input = PublishGenerationInput {
+            root: &self.root,
+            stage: &self.stage.path,
+            resident_snapshot: self.resident_snapshot,
+            resident_snapshot_absent: self.resident_snapshot_absent,
+            generation,
+            document_count: self.document_count,
+            documents_digest: self.documents_digest.finish(),
+            active_manifest_update: self.active_manifest_update.as_ref(),
+            active_manifest,
+            mutations: self.mutations.as_ref(),
+            source_graph_commit_epoch: self.options.source_graph_commit_epoch,
+            import_source_graph_commit_epoch: self.options.import_source_graph_commit_epoch,
+            embedding_manifest: self.options.embedding_manifest.as_ref(),
+            vector_index_descriptor: self.options.vector_index_descriptor.as_ref(),
+            vector_scoring: self.options.vector_scoring,
+            embedding_dimension: self.embedding_dimension,
+            layout: &segment_output.layout,
+            descriptor_version: segment_output.descriptor_version,
+            lexical_artifact_name: &lexical_artifact_name,
+            rabitq: rabitq.as_ref(),
+            payload_bytes: segment_output.document_payload_bytes,
+            metadata_payload_bytes: segment_output.metadata_payload_bytes,
+            vector_payload_bytes: segment_output.vector_payload_bytes,
+            max_generation_bytes: self.options.max_generation_bytes.get(),
+            storage_format: self.options.storage_format(),
+            vector_quantization: self.options.vector_quantization,
+            lexical_analyzer_mode: self.options.analyzer_lexicon.lexical_analyzer_mode(),
+            analyzer_language: self.options.analyzer_lexicon.analyzer_language(),
+            compound_splitting: self.options.analyzer_lexicon.compound_splitting(),
+            min_reader_version_floor: self.options.min_reader_version_floor(),
+        };
+        let published = match presealed {
+            Some(presealed) => publish_presealed_generation(
+                publish_input,
+                presealed,
+                &self.memory,
+                &self.task_context,
+            )?,
+            None => publish_generation(publish_input, &self.memory, &self.task_context)?,
+        };
 
         let lexical_generation = published.lexical_generation;
         let content_bytes = |bytes| {
@@ -1135,29 +1448,18 @@ impl SearchOutOfCoreGenerationWriter {
                 &self.memory,
             );
         }
-        let cleanup_admission = self.memory.host_admission.as_deref().map(|permit| {
-            crate::build_memory::read::ReadAdmission {
-                memory: &self.memory,
-                task: &self.task_context,
-                permit: crate::build_memory::read::ReadPermit::Governed(permit),
-            }
-        });
-        let cleanup = cleanup.map(|cleanup| {
-            cleanup.run_under_publication(
+        let keep_previous = if self.drop_resident_snapshot {
+            !retire_resident_snapshot_after_publish(
                 &self.root,
-                self.options.cleanup_options,
-                &self.task_context,
                 publication,
-                &self.options.analyzer_lexicon,
-                cleanup_admission.as_ref(),
-            )
-        });
-
-        self.mutations.take();
-        self.active_manifest_update.take();
-        let cleanup_pending_stages = usize::from(self.stage.cleanup());
-        Ok(SearchOutOfCoreGenerationBuildReport {
-            generation,
+                &self.memory,
+                &self.task_context,
+            )?
+        } else {
+            true
+        };
+        let mut report = SearchOutOfCoreGenerationBuildReport {
+            generation: published.generation,
             lexical_generation,
             document_count: published.document_count,
             vector_document_count: self.vector_document_count,
@@ -1186,21 +1488,64 @@ impl SearchOutOfCoreGenerationWriter {
             manifest_bytes: published.manifest_bytes,
             generation_bytes: published.generation_bytes,
             published_content_segments: usize::from(published.content_published),
-            source_graph_commit_epoch: self.options.source_graph_commit_epoch,
+            source_graph_commit_epoch: published.source_graph_commit_epoch,
             embedding_dimension: self.embedding_dimension,
             resident_document_count: 0,
             active_manifest_published_last: true,
-            cleanup_deleted_files: cleanup.as_ref().map_or(0, |cleanup| cleanup.deleted_files),
-            cleanup_pending_files: cleanup.as_ref().map_or(0, |cleanup| cleanup.pending_files),
-            cleanup_pending_stages,
-            cleanup_retry_required: cleanup
-                .as_ref()
-                .is_some_and(|cleanup| cleanup.retry_required)
-                || cleanup_pending_stages != 0,
-            cleanup_closure_unverified: cleanup
-                .as_ref()
-                .is_some_and(|cleanup| cleanup.closure_unverified),
-        })
+            cleanup_deleted_files: 0,
+            cleanup_pending_files: 0,
+            cleanup_pending_stages: 0,
+            cleanup_retry_required: false,
+            cleanup_closure_unverified: false,
+        };
+        if defer_cleanup {
+            self.mutations.take();
+            self.active_manifest_update.take();
+            return Ok((
+                report,
+                Some(DeferredOffLeasePublish {
+                    writer: self,
+                    cleanup,
+                    cleanup_hint: published.cleanup_hint,
+                    keep_previous,
+                }),
+            ));
+        }
+        let active_permit = self.memory.current_host_admission();
+        let cleanup_admission =
+            active_permit
+                .as_deref()
+                .map(|permit| crate::build_memory::read::ReadAdmission {
+                    memory: &self.memory,
+                    task: &self.task_context,
+                    permit: crate::build_memory::read::ReadPermit::Governed(permit),
+                });
+        let cleanup = cleanup.map(|cleanup| {
+            cleanup.run_under_publication_after_publish(
+                crate::generation_cleanup::once::PublicationCleanupContext {
+                    root: &self.root,
+                    options: self.options.cleanup_options,
+                    task: &self.task_context,
+                    publication,
+                    analyzer: &self.options.analyzer_lexicon,
+                    admission: cleanup_admission.as_ref(),
+                    keep_previous,
+                },
+                &published.cleanup_hint,
+            )
+        });
+
+        self.mutations.take();
+        self.active_manifest_update.take();
+        self.reserved_generation.take();
+        let cleanup_pending_stages = usize::from(self.stage.cleanup());
+        report.cleanup_deleted_files = cleanup.as_ref().map_or(0, |c| c.deleted_files);
+        report.cleanup_pending_files = cleanup.as_ref().map_or(0, |c| c.pending_files);
+        report.cleanup_pending_stages = cleanup_pending_stages;
+        report.cleanup_retry_required =
+            cleanup.as_ref().is_some_and(|c| c.retry_required) || cleanup_pending_stages != 0;
+        report.cleanup_closure_unverified = cleanup.as_ref().is_some_and(|c| c.closure_unverified);
+        Ok((report, None))
     }
 
     fn build_artifacts(
@@ -1229,6 +1574,21 @@ impl SearchOutOfCoreGenerationWriter {
         workspace: Option<&crate::analyzer_workspace::Workspace>,
         scan: impl FnOnce(&mut dyn FnMut(u64, spool::SpoolRecord) -> Result<()>) -> Result<()>,
     ) -> Result<GenerationArtifacts> {
+        let mut vectors = VectorArtifactBuilder::new(self, generation)?;
+        let storage_format = self.options.storage_format();
+        if self
+            .options
+            .vector_quantization
+            .requires_compact_deduplicated()
+            && storage_format != super::SearchOutOfCoreStorageFormat::CompactDeduplicated
+        {
+            return Err(HawDBError::Semantic(format!(
+                "vector quantization mode {:?} requires CompactDeduplicated storage format",
+                self.options.vector_quantization
+            )));
+        }
+        let id_only_vectors = storage_format.uses_deduplicated_vectors()
+            && (vectors.uses_diskann() || self.options.vector_quantization.drops_raw_vectors());
         let mut segments = SegmentArtifactBuilder::new_with_context(
             &self.stage.path,
             generation,
@@ -1236,12 +1596,24 @@ impl SearchOutOfCoreGenerationWriter {
             &self.options,
             self.memory.clone(),
             self.task_context.clone(),
-        )?;
-        let mut vectors = VectorArtifactBuilder::new(self, generation)?;
+        )?
+        .with_storage_format(storage_format)
+        .with_typed_metadata_synopsis(self.options.typed_metadata_synopsis())
+        .with_id_only_vectors(id_only_vectors)
+        .with_embedding_dimension(self.embedding_dimension);
+        #[cfg(feature = "vector-search")]
+        let mut quantized_reader = match self.raw_quantized_compaction.as_ref() {
+            Some(state) => Some(std::io::BufReader::with_capacity(
+                SPOOL_BUFFER_BYTES,
+                File::open(&state.spill_path)?,
+            )),
+            None => None,
+        };
         let mut completed = None;
         let lexical_config = LexicalProjectionConfig {
             max_manifest_bytes: self.max_lexical_manifest_bytes,
             max_term_bytes: self.lexical_term_policy.max_term_bytes(),
+            oversized_term_policy: self.lexical_term_policy.oversized_term_policy(),
             build_memory_bytes: self.options.lexical_build_memory_bytes,
             max_spill_bytes: self.options.lexical_max_spill_bytes,
             max_spill_runs: self.options.lexical_max_spill_runs,
@@ -1251,17 +1623,64 @@ impl SearchOutOfCoreGenerationWriter {
             ..LexicalProjectionConfig::default()
         };
         let lexical = LexicalProjectionWriter::new(lexical_config)
+            .without_parent_dir_sync()
             .with_context(self.memory.clone(), self.task_context.clone())
             .with_analyzer_workspace(workspace)
             .write_scanned(
                 &self.stage.path,
-                generation,
-                self.options.source_graph_commit_epoch,
-                lexical_analyzer_digest(&self.options.analyzer_lexicon),
-                self.documents_digest.finish(),
+                crate::lexical_projection::LexicalProjectionIdentity {
+                    generation,
+                    source_graph_commit_epoch: self.options.source_graph_commit_epoch,
+                    analyzer_digest: lexical_analyzer_digest(&self.options.analyzer_lexicon),
+                    documents_digest: self.documents_digest.finish(),
+                },
                 |consume| {
                     scan(&mut |ordinal, document| {
                         consume(ordinal, &document)?;
+                        #[cfg(feature = "vector-search")]
+                        if let Some(reader) = quantized_reader.as_mut() {
+                            use std::io::Read as _;
+                            let mut entry = [0u8; 12];
+                            reader.read_exact(&mut entry)?;
+                            let seg_idx = u32::from_le_bytes(entry[..4].try_into().unwrap());
+                            let vec_ord = u64::from_le_bytes(entry[4..12].try_into().unwrap());
+                            if seg_idx != u32::MAX {
+                                let source = self
+                                    .raw_quantized_compaction
+                                    .as_ref()
+                                    .and_then(|state| state.sources.get(seg_idx as usize))
+                                    .and_then(Option::as_ref)
+                                    .ok_or_else(|| HawDBError::SearchProjectionIntegrity {
+                                        detail: format!(
+                                            "missing RaBitQ projection for segment {seg_idx}"
+                                        ),
+                                        artifact: None,
+                                    })?;
+                                let raw = source
+                                    .read_raw_quantized_by_id(vec_ord)
+                                    .map_err(|err| {
+                                        crate::rabitq_projection::map_projection_error(
+                                            err,
+                                            "compaction RaBitQ read",
+                                        )
+                                    })?
+                                    .ok_or_else(|| HawDBError::SearchProjectionIntegrity {
+                                        detail: format!(
+                                            "missing pre-quantized vector ordinal {vec_ord}"
+                                        ),
+                                        artifact: None,
+                                    })?;
+                                vectors.push_raw_quantized(Some((
+                                    raw.scale,
+                                    raw.offset,
+                                    raw.original_norm,
+                                    raw.codes,
+                                )))?;
+                                return segments.push_record_with_vector(ordinal, document, true);
+                            }
+                            vectors.push_raw_quantized(None)?;
+                            return segments.push_record_with_vector(ordinal, document, false);
+                        }
                         vectors.push_embedding(document.header.embedding.as_deref())?;
                         segments.push_record(ordinal, document)
                     })?;
@@ -1348,10 +1767,20 @@ impl SearchOutOfCoreGenerationWriter {
             .transpose()?
             .unwrap_or(false);
         if record_bytes > self.options.max_record_bytes.get() {
-            return Err(HawDBError::Storage(format!(
-                "search generation document {} requires {record_bytes} encoded bytes, exceeding {}",
-                document.id, self.options.max_record_bytes
-            )));
+            return Err(crate::build_control::ConfiguredBudgetRefusal {
+                resource: hawdb_core::ResourceBudgetKind::MemoryBytes,
+                scope: hawdb_core::ResourceBudgetScope::Operator,
+                owner: "search generation document",
+                requested: record_bytes,
+                used: 0,
+                budget: self.options.max_record_bytes.get(),
+                budget_option: hawdb_core::ResourceBudgetOption::SearchOutOfCoreGenerationBuildOptionsMaxRecordBytes,
+                message: format!(
+                    "search generation document {} requires {record_bytes} encoded bytes, exceeding {}",
+                    document.id, self.options.max_record_bytes
+                ),
+            }
+            .into_error());
         }
         let logical_document_bytes = self
             .logical_document_bytes
@@ -1360,10 +1789,20 @@ impl SearchOutOfCoreGenerationWriter {
                 HawDBError::Storage("search generation byte count overflow".to_string())
             })?;
         if logical_document_bytes > self.options.max_logical_document_bytes.get() {
-            return Err(HawDBError::Storage(format!(
-                "search generation requires {logical_document_bytes} logical bytes, exceeding {}",
-                self.options.max_logical_document_bytes
-            )));
+            return Err(crate::build_control::ConfiguredBudgetRefusal {
+                resource: hawdb_core::ResourceBudgetKind::MemoryBytes,
+                scope: hawdb_core::ResourceBudgetScope::Operator,
+                owner: "search generation logical documents",
+                requested: record_bytes,
+                used: self.logical_document_bytes,
+                budget: self.options.max_logical_document_bytes.get(),
+                budget_option: hawdb_core::ResourceBudgetOption::SearchOutOfCoreGenerationBuildOptionsMaxLogicalDocumentBytes,
+                message: format!(
+                    "search generation requires {logical_document_bytes} logical bytes, exceeding {}",
+                    self.options.max_logical_document_bytes
+                ),
+            }
+            .into_error());
         }
         let spool_bytes = self
             .spool_bytes
@@ -1373,10 +1812,20 @@ impl SearchOutOfCoreGenerationWriter {
                 HawDBError::Storage("search generation spool size overflow".to_string())
             })?;
         if spool_bytes > self.options.max_spool_bytes.get() {
-            return Err(HawDBError::Storage(format!(
-                "search generation spool requires {spool_bytes} bytes, exceeding {}",
-                self.options.max_spool_bytes
-            )));
+            return Err(crate::build_control::ConfiguredBudgetRefusal {
+                resource: hawdb_core::ResourceBudgetKind::SpillBytes,
+                scope: hawdb_core::ResourceBudgetScope::Operator,
+                owner: "search generation spool",
+                requested: SPOOL_FRAME_HEADER_BYTES.saturating_add(record_bytes),
+                used: self.spool_bytes,
+                budget: self.options.max_spool_bytes.get(),
+                budget_option: hawdb_core::ResourceBudgetOption::SearchOutOfCoreGenerationBuildOptionsMaxSpoolBytes,
+                message: format!(
+                    "search generation spool requires {spool_bytes} bytes, exceeding {}",
+                    self.options.max_spool_bytes
+                ),
+            }
+            .into_error());
         }
         let mut next_field_count = self.metadata_fields.len();
         let mut next_field_bytes = self.metadata_field_bytes;
@@ -1389,10 +1838,38 @@ impl SearchOutOfCoreGenerationWriter {
         if next_field_count > self.options.max_metadata_fields.get()
             || next_field_bytes > self.options.max_metadata_field_bytes.get()
         {
-            return Err(HawDBError::Storage(format!(
-                "search generation metadata fields require {next_field_count} fields and {next_field_bytes} bytes, exceeding {} fields or {} bytes",
-                self.options.max_metadata_fields, self.options.max_metadata_field_bytes
-            )));
+            let fields_exceeded = next_field_count > self.options.max_metadata_fields.get();
+            let (resource, requested, used, budget, budget_option) = if fields_exceeded {
+                (
+                    hawdb_core::ResourceBudgetKind::MetadataEntries,
+                    next_field_count.saturating_sub(self.metadata_fields.len()) as u64,
+                    self.metadata_fields.len() as u64,
+                    self.options.max_metadata_fields.get() as u64,
+                    hawdb_core::ResourceBudgetOption::SearchOutOfCoreGenerationBuildOptionsMaxMetadataFields,
+                )
+            } else {
+                (
+                    hawdb_core::ResourceBudgetKind::MemoryBytes,
+                    next_field_bytes.saturating_sub(self.metadata_field_bytes),
+                    self.metadata_field_bytes,
+                    self.options.max_metadata_field_bytes.get(),
+                    hawdb_core::ResourceBudgetOption::SearchOutOfCoreGenerationBuildOptionsMaxMetadataFieldBytes,
+                )
+            };
+            return Err(crate::build_control::ConfiguredBudgetRefusal {
+                resource,
+                scope: hawdb_core::ResourceBudgetScope::Operator,
+                owner: "search generation metadata fields",
+                requested,
+                used,
+                budget,
+                budget_option,
+                message: format!(
+                    "search generation metadata fields require {next_field_count} fields and {next_field_bytes} bytes, exceeding {} fields or {} bytes",
+                    self.options.max_metadata_fields, self.options.max_metadata_field_bytes
+                ),
+            }
+            .into_error());
         }
 
         let last_id_memory = self.memory.retained.reserve(document.id.len())?;
@@ -1429,7 +1906,7 @@ impl SearchOutOfCoreGenerationWriter {
         {
             let _wave = crate::out_of_core::scratch_directory::io_scope(
                 &self.task_context,
-                self.memory.host_admission.is_some(),
+                self.memory.is_host_governed(),
             )?;
             output.write_all(&record_bytes.to_le_bytes())?;
             output.write_all(&record.checksum().to_le_bytes())?;
@@ -1444,20 +1921,46 @@ impl SearchOutOfCoreGenerationWriter {
     }
 
     fn push_inner(&mut self, document: AdmittedDocument) -> Result<()> {
-        let encoding = DocumentEncoding::new_with_context(&document, Some(&self.task_context))?;
-        let record_bytes = encoding.len() as u64;
+        let binary_spool =
+            self.options.storage_format() != super::SearchOutOfCoreStorageFormat::Compatible;
+        let encoding = if binary_spool {
+            None
+        } else {
+            Some(DocumentEncoding::new_with_context(
+                &document,
+                Some(&self.task_context),
+            )?)
+        };
+        let record_bytes = match &encoding {
+            Some(encoding) => encoding.len() as u64,
+            None => crate::document_encoding::streamed::binary_record_len(
+                document.header(),
+                document.content.len() as u64,
+            )?,
+        };
         let prepared = self.prepare_record(document.header(), record_bytes)?;
         let spool = self.spool.as_mut().ok_or_else(|| {
             HawDBError::Storage("search generation spool is already closed".to_string())
         })?;
         let mut documents_digest = self.documents_digest;
-        spool::write_frame_with_context(
-            spool,
-            &encoding,
-            &mut documents_digest,
-            &self.memory,
-            &self.task_context,
-        )?;
+        match &encoding {
+            Some(encoding) => spool::write_frame_with_context(
+                spool,
+                encoding,
+                &mut documents_digest,
+                &self.memory,
+                &self.task_context,
+            )?,
+            None => spool::write_binary_frame_with_quantization(
+                spool,
+                document.header(),
+                &document.content,
+                self.options.vector_quantization,
+                &mut documents_digest,
+                &self.memory,
+                &self.task_context,
+            )?,
+        }
         checkpoint(&self.task_context)?;
         self.documents_digest = documents_digest;
         self.needs_chinese_analyzer |=
@@ -1500,6 +2003,99 @@ impl SearchOutOfCoreGenerationWriter {
         self.metadata_field_bytes = prepared.next_field_bytes;
         self.last_id_memory = Some(prepared.last_id_memory);
     }
+}
+
+pub(super) struct DeferredOffLeasePublish {
+    writer: SearchOutOfCoreGenerationWriter,
+    cleanup: Option<PreparedCleanup>,
+    cleanup_hint: PublishedCleanupHint,
+    keep_previous: bool,
+}
+
+impl DeferredOffLeasePublish {
+    pub(super) fn finish(mut self, report: &mut SearchOutOfCoreGenerationBuildReport) {
+        let cleanup = self.cleanup.take().map(|cleanup| {
+            cleanup.run_off_lease_after_publish(
+                &self.writer.root,
+                self.writer.options.cleanup_options,
+                &self.writer.task_context,
+                &self.writer.options.analyzer_lexicon,
+                &self.cleanup_hint,
+                self.keep_previous,
+            )
+        });
+        self.writer.reserved_generation.take();
+        let cleanup_pending_stages = usize::from(self.writer.stage.cleanup());
+        report.cleanup_deleted_files = cleanup.as_ref().map_or(0, |c| c.deleted_files);
+        report.cleanup_pending_files = cleanup.as_ref().map_or(0, |c| c.pending_files);
+        report.cleanup_pending_stages = cleanup_pending_stages;
+        report.cleanup_retry_required =
+            cleanup.as_ref().is_some_and(|c| c.retry_required) || cleanup_pending_stages != 0;
+        report.cleanup_closure_unverified = cleanup.as_ref().is_some_and(|c| c.closure_unverified);
+    }
+}
+
+pub(super) fn retire_resident_snapshot_after_publish(
+    root: &Path,
+    publication: &super::SearchProjectionPublishLease,
+    memory: &BuildMemory,
+    task: &RuntimeTaskContext,
+) -> Result<bool> {
+    if publication.has_readers() {
+        return Ok(false);
+    }
+    if root.join(super::SYNCED_MANIFEST_FILE).exists()
+        && hawdb_storage::durability::deferred_pending_for(root)
+            .is_none_or(|(pending, _)| pending == 0)
+    {
+        super::recovery::record_synced_selector(root)?;
+    }
+    match std::fs::remove_file(root.join(super::PREVIOUS_MANIFEST_FILE)) {
+        Ok(()) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error.into()),
+    }
+    if !super::captured_selectors_allow_retiring_resident_aliases(publication) {
+        return Ok(false);
+    }
+    publication.with_eviction_unlink_lock(|| -> Result<()> {
+        publication.with_captured_directory(|directory| -> Result<()> {
+            let context = directory.operation_context();
+            for alias in super::RESIDENT_COMPATIBILITY_ALIASES {
+                match directory.remove_child(&context, alias) {
+                    Ok(()) => {}
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(error) => return Err(error.into()),
+                }
+            }
+            for entry in std::fs::read_dir(root)? {
+                let entry = entry?;
+                let Some(name) = entry.file_name().to_str().map(str::to_owned) else {
+                    continue;
+                };
+                if is_versioned_resident_snapshot_file(&name) {
+                    match directory.remove_child(&context, &name) {
+                        Ok(()) => {}
+                        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                        Err(error) => return Err(error.into()),
+                    }
+                }
+            }
+            Ok(())
+        })
+    })?;
+    io::GenerationIo::new(memory, task).sync_directory(root)?;
+    Ok(true)
+}
+
+fn is_versioned_resident_snapshot_file(name: &str) -> bool {
+    let Some(middle) = name
+        .strip_prefix("search_projection.")
+        .and_then(|rest| rest.strip_suffix(".hawdb"))
+    else {
+        return false;
+    };
+    !middle.is_empty() && middle.bytes().all(|byte| byte.is_ascii_digit())
 }
 
 struct PreparedRecord {

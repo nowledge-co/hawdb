@@ -47,6 +47,7 @@ pub enum TokenKind {
     Concat,
     ArrowLeft,
     ArrowRight,
+    DoubleArrowRight,
     Pipe,
     Ampersand,
     Caret,

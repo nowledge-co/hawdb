@@ -1,6 +1,8 @@
 // Copyright 2026 Nowledge
 // SPDX-License-Identifier: Apache-2.0
 
+#![cfg_attr(not(test), warn(clippy::print_stdout, clippy::print_stderr))]
+
 mod graph_match;
 mod predicate_variables;
 pub mod sql;
@@ -250,11 +252,13 @@ pub enum ProjectionExpression {
     JsonString {
         expression: Box<ProjectionExpression>,
         path: String,
+        null_on_error: bool,
     },
     JsonValue {
         expression: Box<ProjectionExpression>,
         path: String,
         null_on_non_scalar: bool,
+        null_on_error: bool,
     },
     Left {
         expression: Box<ProjectionExpression>,
@@ -358,6 +362,8 @@ pub enum ProjectionExpression {
     },
     /// `[variable IN list WHERE predicate | projection]`.
     ListComprehension(Box<ListComprehensionProjection>),
+    /// `all|any|none|single(variable IN list WHERE predicate)`.
+    ListQuantifier(Box<ListQuantifierProjection>),
     /// The element bound by an enclosing list comprehension, optionally
     /// followed by a map-key lookup (`x.key`). It reads no row column.
     LocalVariable {
@@ -446,6 +452,9 @@ pub const ENDPOINT_VISIBILITY_VARIABLE: &str = "#endpoint";
 /// nothing, so the predicate is false and the list empty.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PatternProjection {
+    /// A correlated CALL projects [sort key, output] pairs. Ordinary pattern
+    /// comprehensions never pass through the bounded heap.
+    pub per_input_top: Option<(SortDirection, usize)>,
     /// Introduces the variables the pattern binds first; its imports read
     /// the `arguments` columns.
     pub program: GraphMatchProgram,
@@ -551,6 +560,15 @@ pub struct ListComprehensionProjection {
     pub projection: Option<ProjectionExpression>,
 }
 
+/// `all|any|none|single(variable IN list WHERE predicate)`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ListQuantifierProjection {
+    pub quantifier: hawdb_core::ListQuantifier,
+    pub variable: String,
+    pub list: ProjectionExpression,
+    pub predicate: ProjectionExpression,
+}
+
 /// Functions evaluated over a path value.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PathFunction {
@@ -592,6 +610,8 @@ pub enum ScalarBinaryOp {
     Gt,
     Gte,
     Contains,
+    StartsWith,
+    EndsWith,
     ListContains,
     /// `element IN list` with openCypher three-valued semantics.
     In,
@@ -690,6 +710,9 @@ impl ProjectionExpression {
             .into_iter()
             .flatten()
             .all(visit),
+            Self::ListQuantifier(quantifier) => {
+                visit(&quantifier.list) && visit(&quantifier.predicate)
+            }
             Self::ListIndex { list, index } => visit(list) && visit(index),
             Self::ListSlice { list, start, end } => [Some(list), start.as_ref(), end.as_ref()]
                 .into_iter()
@@ -795,6 +818,13 @@ impl ProjectionExpression {
                 if let Some(projection) = projection {
                     visit(projection)?;
                 }
+            }
+            Self::ListQuantifier(quantifier) => {
+                let ListQuantifierProjection {
+                    list, predicate, ..
+                } = quantifier.as_mut();
+                visit(list)?;
+                visit(predicate)?;
             }
             Self::ListIndex { list, index } => {
                 visit(list)?;
@@ -1161,7 +1191,9 @@ impl hawdb_core::RetainedHeapBytes for ProjectionExpression {
             Self::JsonValue {
                 expression, path, ..
             }
-            | Self::JsonString { expression, path } => hawdb_core::checked_retained_heap_sum([
+            | Self::JsonString {
+                expression, path, ..
+            } => hawdb_core::checked_retained_heap_sum([
                 hawdb_core::RetainedHeapBytes::retained_heap_bytes(expression),
                 hawdb_core::RetainedHeapBytes::retained_heap_bytes(path),
             ]),
@@ -1324,6 +1356,9 @@ impl hawdb_core::RetainedHeapBytes for ProjectionExpression {
             Self::ListComprehension(comprehension) => {
                 hawdb_core::RetainedHeapBytes::retained_heap_bytes(comprehension)
             }
+            Self::ListQuantifier(quantifier) => {
+                hawdb_core::RetainedHeapBytes::retained_heap_bytes(quantifier)
+            }
             Self::LocalVariable { name, property } => hawdb_core::checked_retained_heap_sum([
                 hawdb_core::RetainedHeapBytes::retained_heap_bytes(name),
                 hawdb_core::RetainedHeapBytes::retained_heap_bytes(property),
@@ -1377,6 +1412,7 @@ impl hawdb_core::RetainedHeapBytes for ProjectionExpression {
 
 // Retained query ownership: PatternProjection.
 hawdb_core::impl_retained_heap_for_struct!(PatternProjection {
+    per_input_top,
     program,
     graph_variables,
     arguments,
@@ -1413,6 +1449,14 @@ hawdb_core::impl_retained_heap_for_struct!(ListComprehensionProjection {
     list,
     predicate,
     projection,
+});
+
+// Retained query ownership: ListQuantifierProjection.
+hawdb_core::impl_retained_heap_for_struct!(ListQuantifierProjection {
+    quantifier,
+    variable,
+    list,
+    predicate,
 });
 
 // Retained query ownership: ReduceProjection.

@@ -36,68 +36,80 @@ impl Database {
         consumer: &mut SearchProjectionConsumer,
         mut build: VectorIndexBuildOptions,
     ) -> std::result::Result<VectorIndexUpdateReport, VectorIndexBuildError> {
-        self.ensure_runtime_capability(hawdb_core::RuntimeCapability::VectorSearch)?;
-        build.bind_memory_limit()?;
-        checkpoint(&build.task)?;
-        self.search_projection_consumer_readiness(consumer, None)
-            .map_err(VectorIndexBuildError::Consumer)?;
-        let base_epoch = consumer.canonical_vector_source_epoch()?.ok_or_else(|| {
-            invalid("incremental vector maintenance requires a fixed canonical baseline")
-        })?;
-        let definition = consumer
-            .vector_index_descriptor()?
-            .ok_or_else(|| invalid("Consumer has no vector definition"))?;
-        if definition.backend() != build.backend || definition.distance() != build.distance {
-            return Err(invalid(
-                "incremental maintenance cannot change the bound vector algorithm",
-            )
-            .into());
-        }
-        if self.commit_epoch()? == base_epoch {
-            return Ok(VectorIndexUpdateReport {
-                base_epoch,
-                source_epoch: base_epoch,
-                mapped_candidates: 0,
-                upserted_vectors: 0,
-                retraction_candidates: 0,
-                feed_work: 0,
-                feed_items: 0,
-                feed_bytes: 0,
-            });
-        }
-        let mut input_error = None;
-        let mut producer_memory = None;
-        let mut report = None;
-        let mut admission_error = None;
-        let result = self.rebuild_consumer_with_initializer(
-            consumer,
-            build.task.clone(),
-            &mut admission_error,
-            |source, index, permit, definition| {
-                let mapped = (|| {
-                    producer_memory = Some(
-                        permit
-                            .reserve_retained_memory(build.memory_bytes.get() as u64)
-                            .map_err(VectorIndexBuildError::Admission)?,
-                    );
-                    report = Some(build_delta(source, index, definition, base_epoch, &build)?);
-                    Ok(())
-                })();
-                mapped.map_err(|error| {
-                    input_error = Some(error);
-                    HawDBError::Execution("incremental canonical vector mapping failed".into())
-                })
-            },
-        );
-        drop(producer_memory);
-        if let Some(error) = input_error {
-            return Err(error);
-        }
-        if let Some(error) = admission_error {
-            return Err(VectorIndexBuildError::Admission(error));
-        }
-        result.map_err(VectorIndexBuildError::Consumer)?;
-        report.ok_or_else(|| invalid("completed vector update has no mapping report").into())
+        let scope = build.task.clone();
+        let derived = build.max_generation_bytes.is_none();
+        hawdb_storage::branch_project::with_catalog_lock_wait(Some(&scope), || {
+            self.ensure_runtime_capability(hawdb_core::RuntimeCapability::VectorSearch)?;
+            build.bind_memory_limit()?;
+            checkpoint(&build.task)?;
+            self.search_projection_consumer_readiness(consumer, None)
+                .map_err(VectorIndexBuildError::Consumer)?;
+            let base_epoch = consumer.canonical_vector_source_epoch()?.ok_or_else(|| {
+                invalid("incremental vector maintenance requires a fixed canonical baseline")
+            })?;
+            let definition = consumer
+                .vector_index_descriptor()?
+                .ok_or_else(|| invalid("Consumer has no vector definition"))?;
+            if definition.backend() != build.backend || definition.distance() != build.distance {
+                return Err(invalid(
+                    "incremental maintenance cannot change the bound vector algorithm",
+                )
+                .into());
+            }
+            if self.commit_epoch()? == base_epoch {
+                return Ok(VectorIndexUpdateReport {
+                    base_epoch,
+                    source_epoch: base_epoch,
+                    mapped_candidates: 0,
+                    upserted_vectors: 0,
+                    retraction_candidates: 0,
+                    feed_work: 0,
+                    feed_items: 0,
+                    feed_bytes: 0,
+                });
+            }
+            if derived {
+                let published = consumer.projection().published_generation_bytes()?;
+                build.max_generation_bytes = Some(grown_generation_bytes(published));
+            }
+            let mut input_error = None;
+            let mut producer_memory = None;
+            let mut report = None;
+            let mut admission_error = None;
+            let result = self.rebuild_consumer_with_initializer(
+                consumer,
+                build.task.clone(),
+                build.publication_limits(),
+                &mut admission_error,
+                |source, index, permit, definition| {
+                    let mapped = (|| {
+                        producer_memory = Some(
+                            permit
+                                .reserve_retained_memory(build.memory_bytes.get() as u64)
+                                .map_err(VectorIndexBuildError::Admission)?,
+                        );
+                        report = Some(build_delta(source, index, definition, base_epoch, &build)?);
+                        Ok(())
+                    })();
+                    mapped.map_err(|error| {
+                        input_error = Some(error);
+                        HawDBError::Execution("incremental canonical vector mapping failed".into())
+                    })
+                },
+            );
+            drop(producer_memory);
+            if let Some(error) = input_error {
+                return Err(name_generation_limit(error, derived));
+            }
+            if let Some(error) = admission_error {
+                return Err(VectorIndexBuildError::Admission(error));
+            }
+            result
+                .map_err(VectorIndexBuildError::Consumer)
+                .map_err(|error| name_generation_limit(error, derived))?;
+            self.note_reopen_memory(consumer);
+            report.ok_or_else(|| invalid("completed vector update has no mapping report").into())
+        })
     }
 }
 
@@ -114,10 +126,16 @@ fn build_delta(
         "incremental vector source",
         options.memory_bytes,
     );
-    let _metadata = account.reserve(add(
+    let metadata_bytes = add(
         options.source.metadata_bytes.get(),
         hawdb_core::vector_index::MAX_VECTOR_INDEX_DESCRIPTOR_BYTES * 4,
-    )?)?;
+    )?;
+    let _metadata = build_memory(
+        account.reserve(metadata_bytes),
+        metadata_bytes,
+        &account,
+        options,
+    )?;
     let field = VectorIndexField::from_target(previous.target());
     let binding = source.resolve_vector_index(
         previous.name(),
@@ -128,14 +146,18 @@ fn build_delta(
     if &binding != previous {
         return Err(invalid("canonical vector schema changed; rebuild required").into());
     }
+    let hydration_bytes = bound_hydration_memory(source, &binding, options)?;
     let (statement, _statement_memory) = source_statement(source, &binding, &account)?;
     index.bind_vector_index(binding.clone())?;
     let mut cursor = source
         .store
-        .capture_projection_feed(base_epoch, options.feed)?;
+        .capture_projection_feed(base_epoch, options.feed_limits())?;
     let mut candidates = BTreeMap::<String, bool>::new();
     let mut candidate_memory = account.reserve(0)?;
-    let mut documents = account.reserve(0)?;
+    let mut documents = DocumentMemory {
+        lease: account.reserve(0)?,
+        account: &account,
+    };
     let mut upserts = 0;
     let row_bytes = add(
         options
@@ -154,7 +176,7 @@ fn build_delta(
         )?,
     )?;
     while !cursor.is_complete() {
-        cursor.visit_next(options.feed, |item| {
+        cursor.visit_next(options.feed_limits(), |item| {
             checkpoint(&options.task)?;
             if let ProjectionFeedItem::End { source_epoch } = item {
                 if source_epoch != source.commit_epoch() {
@@ -177,7 +199,7 @@ fn build_delta(
             if !applicable {
                 return Ok(());
             }
-            let _row = account.reserve(row_bytes)?;
+            let _row = build_memory(account.reserve(row_bytes), row_bytes, &account, options)?;
             let id = match (binding.target(), item) {
                 (
                     VectorIndexTarget::NodeProperty { .. },
@@ -201,13 +223,23 @@ fn build_delta(
                     requested: 1,
                     used: candidates.len() as u64,
                     budget: options.max_documents.get() as u64,
-                    budget_option: "VectorIndexBuildOptions.max_documents",
+                    budget_option:
+                        hawdb_core::ResourceBudgetOption::VectorIndexBuildOptionsMaxDocuments,
                     message: "complete vector delta exceeds candidate admission".into(),
                     retryable: false,
                 }
                 .into());
             }
-            candidate_memory.grow(add(2048, id.len().checked_mul(3).ok_or_else(overflow)?)?)?;
+            let candidate_bytes = add(2048, id.len().checked_mul(3).ok_or_else(overflow)?)?;
+            build_memory(
+                candidate_memory.grow(candidate_bytes),
+                candidate_bytes,
+                &account,
+                options,
+            )?;
+            if let Some(required) = hydration_bytes {
+                require_hydration_memory(required, &account, options)?;
+            }
             let task = options
                 .task
                 .clone()
@@ -315,7 +347,7 @@ fn relational_id(key: &hawdb_storage::relational::RelationalKey, limit: usize) -
             requested: bytes as u64,
             used: 0,
             budget: limit as u64,
-            budget_option: "VectorIndexBuildOptions.source.key_bytes",
+            budget_option: hawdb_core::ResourceBudgetOption::VectorIndexBuildOptionsSourceKeyBytes,
             message: "vector key exceeds pre-encoding admission".into(),
             retryable: false,
         }

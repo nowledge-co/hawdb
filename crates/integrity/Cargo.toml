@@ -11,3 +11,6 @@ homepage.workspace = true
 [dependencies]
 crc32c = "0.6.8"
 sha2 = { version = "0.11", default-features = false }
+
+[lints]
+workspace = true

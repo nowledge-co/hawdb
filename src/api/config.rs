@@ -19,6 +19,20 @@ use super::*;
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DatabaseConfig {
     pub read_only: bool,
+    /// Explicit policy governing writable opens of older supported storage
+    /// manifest revisions whose first checkpoint upgrades the format one-way
+    /// (#2008). Defaults to [`hawdb_storage::upgrade::StorageUpgradePolicy::Upgrade`]
+    /// for backward compatibility.
+    pub storage_upgrade_policy: hawdb_storage::upgrade::StorageUpgradePolicy,
+    /// Strictly read-only recovery opt-in that tolerates planned format-v9
+    /// graph checkpoint artifacts (canonical segments, canonical adjacency,
+    /// and checkpoint blocks) while still validating the outer manifest,
+    /// relational artifacts, and WAL integrity and replaying non-graph WAL
+    /// records in memory. Requires `read_only = true` and
+    /// `recovery_mode = RecoveryMode::Strict`. Graph/Cypher operations and
+    /// writes fail closed, and no files in the database directory are created
+    /// or modified.
+    pub relational_only_v9_recovery: bool,
     /// An existing, already durable ancestor whose own name and ancestry are
     /// guaranteed by the host. Writable open synchronizes every directory from
     /// the project through this anchor, inclusive. The host must keep that
@@ -59,6 +73,10 @@ pub struct DatabaseConfig {
     pub max_read_result_payload_bytes: Option<usize>,
     pub execution_memory: executor::ExecutionMemoryConfig,
     pub mutation_limits: hawdb_storage::mutation::MutationLimits,
+    /// Typed foreground relational-work policy applied to SQL staging,
+    /// foreground commit admission, and search-index backfill work (#1332).
+    /// Recovery, reclamation, and checkpoint replay ignore this policy.
+    pub relational_work_policy: hawdb_storage::relational::RelationalWorkPolicy,
     /// Directory Cypher `LOAD CSV` may read from. `None` (the default)
     /// refuses every `LOAD CSV` statement. When set, each source must resolve,
     /// after `..` components and symbolic links, to a regular file inside
@@ -87,6 +105,9 @@ pub struct DatabaseConfig {
     /// met by evicting idle handles. Defaults to false. Internal control I/O,
     /// recovery and maintenance admission always use a non-strict policy.
     pub strict_capacity_limit: bool,
+    /// Optional volume-percentage admission policy. No disk space is allocated.
+    /// None retains only the existing operation-specific space checks.
+    pub disk_capacity_policy: Option<hawdb_storage::pressure::DiskCapacityPolicy>,
     pub max_wal_quarantine_bytes: u64,
     /// Largest encoded WAL record one commit may write (persistent
     /// databases). A larger commit is refused before anything is written with
@@ -134,9 +155,15 @@ pub struct DatabaseConfig {
     pub graph_columnar_shadow_checkpoint: bool,
     /// Persistent relational-index publication and read activation mode.
     pub relational_index_mode: hawdb_storage::config::RelationalIndexMode,
+    /// Live overlay bounds for authoritative relational index capture and admission.
+    pub relational_index_live_limits: hawdb_storage::relational::RelationalIndexChangeCaptureLimits,
     /// Enables the metadata-only monotonic INSERT fast path for RowPage tables.
     /// Disabled by default until workload qualification explicitly activates it.
     pub relational_monotonic_append_fast_path: bool,
+    /// Opt-in advisory release (`MADV_DONTNEED` on Unix) of clean resident pages
+    /// mapped from immutable read-only vector artifacts (`FileProjection`,
+    /// `FileDiskAnn`) after each vector search completes. Default `false`.
+    pub release_mapped_pages_after_search: bool,
     /// Also write the legacy full-row `relational.N.hawdb` file at every
     /// checkpoint. Off by default: the canonical row-page and overflow roots
     /// carry the complete relational state, so a checkpoint writes only the
@@ -150,8 +177,16 @@ pub struct DatabaseConfig {
     pub max_search_projection_change_log_bytes: Option<usize>,
     pub search_projection_relational_change_limits:
         hawdb_storage::relational::RelationalPrimaryKeyChangeCaptureLimits,
+    /// Opt-in capture of relationship mutation identities for the optional v2
+    /// edge search projection changefeed. Off by default.
+    pub capture_relationship_search_changes: bool,
+    /// Per-commit key and byte limits for optional v2 relationship change capture.
+    pub relationship_change_capture_limits:
+        hawdb_storage::projection::RelationshipChangeCaptureLimits,
     /// Maximum entries per graph physical-plan, parameter-binding-template,
-    /// or relational SQL-template cache.
+    /// or relational SQL-template cache. Defaults to 1,024 per cache.
+    /// Set `Some(0)` to disable retention or `None` to remove the shared
+    /// count limit. Separate byte limits and the DML ceiling still apply.
     pub max_plan_cache_entries: Option<usize>,
     /// Requested-heap budget for the shared logical parameter-binding cache,
     /// including its keys and table capacity. Defaults to 16 MiB; zero disables
@@ -214,6 +249,51 @@ impl SessionConfig {
 }
 
 impl DatabaseConfig {
+    /// Synchronizes an existing directory and its ancestors once, then sets
+    /// it as the inclusive namespace durability anchor for subsequent opens.
+    /// The host must keep this directory and its ancestry stable from this
+    /// call through the last use of every clone. Prepare again after changes.
+    /// This performs real directory I/O and propagates failures, including
+    /// Windows volume-root access errors. It does not create directories.
+    pub fn with_synced_namespace_anchor(
+        mut self,
+        directory: impl AsRef<std::path::Path>,
+    ) -> Result<Self> {
+        self.namespace_durability_anchor = Some(
+            hawdb_storage::durability::prepare_namespace_anchor(directory.as_ref())?,
+        );
+        Ok(self)
+    }
+
+    /// Sets the per-cache plan entry limit before opening a database.
+    /// Zero disables retention. Existing byte budgets and the separate
+    /// 256-entry mutation-template ceiling still apply.
+    pub fn with_max_plan_cache_entries(mut self, entries: usize) -> Self {
+        self.max_plan_cache_entries = Some(entries);
+        self
+    }
+
+    pub(super) fn ensure_write_mode(&self) -> Result<()> {
+        if self.read_only {
+            return Err(HawDBError::ReadOnly {
+                operation: "database_write",
+            });
+        }
+        Ok(())
+    }
+
+    /// Enables or disables strictly read-only relational recovery for format-v9
+    /// stores. When enabled, callers must also configure `read_only = true` and
+    /// `recovery_mode = RecoveryMode::Strict`.
+    pub fn with_relational_only_v9_recovery(mut self, enabled: bool) -> Self {
+        self.relational_only_v9_recovery = enabled;
+        self
+    }
+
+    pub fn relational_only_v9_recovery(&self) -> bool {
+        self.relational_only_v9_recovery
+    }
+
     /// Effective host row-count ceiling. Both zero and `None` disable it.
     pub fn read_result_row_limit(&self) -> Option<usize> {
         self.max_read_result_rows.filter(|rows| *rows != 0)
@@ -240,6 +320,7 @@ impl DatabaseConfig {
         WalReplayConfig {
             max_open_files: self.max_open_files,
             strict_capacity_limit: self.strict_capacity_limit,
+            disk_capacity_policy: self.disk_capacity_policy,
             recovery_mode: self.recovery_mode,
             max_entries: self.max_wal_replay_entries,
             max_bytes: self.max_wal_replay_bytes,
@@ -256,8 +337,12 @@ impl DatabaseConfig {
             max_out_of_core_delta_bytes: self.max_out_of_core_delta_bytes,
             graph_columnar_shadow_checkpoint: self.graph_columnar_shadow_checkpoint,
             relational_index_mode: self.relational_index_mode,
+            relational_index_live_limits: self.relational_index_live_limits,
             checkpoint_generation_retention: self.checkpoint_generation_retention,
             checkpoint_block_mode: self.checkpoint_block_mode,
+            relational_only_v9_recovery: self.relational_only_v9_recovery,
+            capture_relationship_search_changes: self.capture_relationship_search_changes,
+            relationship_change_capture_limits: self.relationship_change_capture_limits,
         }
     }
 }
@@ -266,6 +351,8 @@ impl Default for DatabaseConfig {
     fn default() -> Self {
         Self {
             read_only: false,
+            storage_upgrade_policy: hawdb_storage::upgrade::StorageUpgradePolicy::default(),
+            relational_only_v9_recovery: false,
             namespace_durability_anchor: None,
             automatic_checkpoint_max_age: std::time::Duration::from_secs(60),
             branch_create_recovery_limits: BranchCreateRecoveryLimits::default(),
@@ -274,6 +361,7 @@ impl Default for DatabaseConfig {
             max_read_result_payload_bytes: Some(DEFAULT_MAX_READ_RESULT_PAYLOAD_BYTES),
             execution_memory: executor::ExecutionMemoryConfig::default(),
             mutation_limits: hawdb_storage::mutation::MutationLimits::default(),
+            relational_work_policy: hawdb_storage::relational::RelationalWorkPolicy::default(),
             csv_import_root: None,
             csv_import_limits: executor::CsvImportLimits::default(),
             max_optimizer_groups: None,
@@ -285,6 +373,7 @@ impl Default for DatabaseConfig {
                 hawdb_storage::config::DEFAULT_MAX_BRANCH_SEALED_WAL_INTERVALS,
             max_open_files: hawdb_storage::file_descriptors::DEFAULT_MAX_OPEN_FILES,
             strict_capacity_limit: false,
+            disk_capacity_policy: None,
             max_wal_quarantine_bytes: hawdb_storage::config::DEFAULT_MAX_WAL_QUARANTINE_BYTES,
             max_wal_record_bytes: Some(hawdb_storage::config::DEFAULT_MAX_WAL_RECORD_BYTES),
             max_wal_batch_operations: Some(hawdb_storage::config::DEFAULT_MAX_WAL_BATCH_OPERATIONS),
@@ -317,7 +406,10 @@ impl Default for DatabaseConfig {
             ),
             graph_columnar_shadow_checkpoint: false,
             relational_index_mode: hawdb_storage::config::RelationalIndexMode::default(),
+            relational_index_live_limits:
+                hawdb_storage::relational::RelationalIndexChangeCaptureLimits::default(),
             relational_monotonic_append_fast_path: false,
+            release_mapped_pages_after_search: false,
             legacy_relational_checkpoint_file: false,
             max_search_projection_change_log_entries: Some(
                 DEFAULT_SEARCH_PROJECTION_CHANGE_LOG_MAX_ENTRIES,
@@ -326,6 +418,8 @@ impl Default for DatabaseConfig {
                 DEFAULT_SEARCH_PROJECTION_CHANGE_LOG_MAX_BYTES,
             ),
             search_projection_relational_change_limits: Default::default(),
+            capture_relationship_search_changes: false,
+            relationship_change_capture_limits: Default::default(),
             max_plan_cache_entries: Some(DEFAULT_PLAN_CACHE_MAX_ENTRIES),
             max_parameter_binding_cache_bytes: 16 * 1024 * 1024,
             max_physical_plan_cache_bytes: 16 * 1024 * 1024,
@@ -440,6 +534,97 @@ pub(super) fn relational_query_limits_with_payload(
     }
 }
 
+/// Typed per-transaction execution options (#3074).
+///
+/// Defaults derive transaction-wide authoritative relational index read bounds
+/// from [`DatabaseConfig`]: per-statement logical traversal limits (`max_rows`,
+/// `max_pages`, `max_bytes`, intermediate rows, output rows, hydration, and
+/// operator memory) remain enforced independently on each statement, while
+/// transaction-wide physical index file I/O stays bounded by
+/// `DatabaseConfig::max_relational_index_read_bytes`.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct TransactionOptions {
+    /// Optional explicit cumulative authoritative relational index read budget
+    /// spanning all statements and constraint checks in this transaction.
+    /// When `None`, derived from [`DatabaseConfig`].
+    pub relational_index_read_limits: Option<hawdb_storage::relational::RelationalIndexReadLimits>,
+}
+
+impl TransactionOptions {
+    /// Sets an explicit cumulative transaction-wide authoritative relational
+    /// index read budget (rows, logical pages, logical bytes, physical file
+    /// bytes, and tree height).
+    pub fn with_relational_index_read_limits(
+        mut self,
+        limits: hawdb_storage::relational::RelationalIndexReadLimits,
+    ) -> Self {
+        self.relational_index_read_limits = Some(limits);
+        self
+    }
+}
+
+/// Derives the default transaction-wide authoritative relational index read
+/// limits from [`DatabaseConfig`] (#3074).
+///
+/// Each statement inside an explicit transaction still enforces its own
+/// statement-scoped [`hawdb_storage::relational_index_view::RelationalIndexReadContext`]:
+/// `SELECT` statements use [`crate::relational_sql::RelationalQueryLimits`],
+/// and DML constraint probes use
+/// [`dml_constraint_index_read_limits_from_database_config`]. Uncommitted
+/// writes stay bounded by `relational_index_live_limits`. The transaction-wide
+/// ledger therefore avoids capping multi-statement snapshot reads at the
+/// single-probe 4,096-row / 256-page default while preserving physical index
+/// I/O (`max_file_bytes`) and tree-height bounds across the transaction.
+pub(super) fn transaction_relational_index_read_limits_from_database_config(
+    config: &DatabaseConfig,
+) -> hawdb_storage::relational::RelationalIndexReadLimits {
+    hawdb_storage::relational::RelationalIndexReadLimits {
+        max_pages: NonZeroUsize::MAX,
+        max_rows: NonZeroUsize::MAX,
+        max_bytes: NonZeroUsize::MAX,
+        max_file_bytes: config.max_relational_index_read_bytes.get(),
+        ..hawdb_storage::relational::RelationalIndexReadLimits::default()
+    }
+}
+
+/// Derives the per-statement authoritative index read limits shared by all
+/// primary-key, unique-index, UPSERT, and foreign-key constraint probes of one
+/// DML statement inside an explicit transaction (#3074).
+///
+/// Keeps the finite default logical guards (`256` pages, `4,096` rows, `16 MiB`
+/// logical bytes) even under default `DatabaseConfig` (where `max_read_result_rows`
+/// is unset), applies `DatabaseConfig::max_relational_index_read_bytes` to
+/// statement-scoped physical I/O, and tightens logical caps further if
+/// `DatabaseConfig::read_intermediate_row_limit` is smaller than the default.
+pub(super) fn dml_constraint_index_read_limits_from_database_config(
+    config: &DatabaseConfig,
+) -> hawdb_storage::relational::RelationalIndexReadLimits {
+    let defaults = hawdb_storage::relational::RelationalIndexReadLimits::default();
+    let mut limits = hawdb_storage::relational::RelationalIndexReadLimits {
+        max_file_bytes: config.max_relational_index_read_bytes.get(),
+        ..defaults
+    };
+    if let Some(max_intermediate_rows) = config.read_intermediate_row_limit() {
+        let max_rows = max_intermediate_rows.max(1);
+        let max_pages = max_rows
+            .saturating_mul(
+                hawdb_storage::relational::DEFAULT_RELATIONAL_INDEX_READ_TREE_HEIGHT as usize,
+            )
+            .max(1);
+        let max_bytes = max_pages
+            .saturating_mul(hawdb_storage::index_page::DEFAULT_IMMUTABLE_INDEX_PAGE_BYTES)
+            .max(1);
+        limits.max_rows = NonZeroUsize::new(max_rows.min(defaults.max_rows.get()))
+            .expect("dml constraint index row budget is non-zero");
+        limits.max_pages = NonZeroUsize::new(max_pages.min(defaults.max_pages.get()))
+            .expect("dml constraint index page budget is non-zero");
+        limits.max_bytes = NonZeroUsize::new(max_bytes.min(defaults.max_bytes.get()))
+            .expect("dml constraint index byte budget is non-zero");
+    }
+    limits
+}
+
 pub(super) fn relational_join_enumeration_config_from_database_config(
     config: &DatabaseConfig,
 ) -> hawdb_optimizer::RelationalJoinEnumerationConfig {
@@ -478,10 +663,10 @@ pub(super) fn relational_index_read_mode<
     'a,
     R: hawdb_relational::index_runtime::RelationalIndexStoreReader,
 >(
-    config: &DatabaseConfig,
+    mode: hawdb_storage::config::RelationalIndexMode,
     store: &'a R,
 ) -> hawdb_relational::index_runtime::RelationalIndexReadMode<'a, R> {
-    match config.relational_index_mode {
+    match mode {
         hawdb_storage::config::RelationalIndexMode::Materialized => {
             hawdb_relational::index_runtime::RelationalIndexReadMode::Materialized
         }

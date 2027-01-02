@@ -172,6 +172,36 @@ fn lowercase_bounds_cover_every_unicode_scalar_and_contextual_sigma() {
 }
 
 #[test]
+fn fold_diacritics_releases_admitted_memory_and_skips_ascii() {
+    let memory = memory();
+    let control = Control {
+        memory: Some(crate::analyzer_memory::Memory::Build(&memory)),
+        ..Default::default()
+    };
+    let ascii = Text::Borrowed("plain_ascii");
+    assert!(ascii.fold_diacritics(control).unwrap().is_none());
+    assert_eq!(memory.ledger.snapshot().used_bytes, 0);
+
+    let accented = Text::Borrowed("verla\u{0308}ngern");
+    let folded = accented.fold_diacritics(control).unwrap().unwrap();
+    assert_eq!(folded.as_str(), "verlangern");
+    assert!(memory.ledger.snapshot().used_bytes > 0);
+    drop(folded);
+    assert_eq!(memory.ledger.snapshot().used_bytes, 0);
+
+    // Exhausting remaining budget causes fold_diacritics to refuse before allocating.
+    let before = memory.ledger.snapshot();
+    let competing = memory
+        .input
+        .reserve(before.budget_bytes - before.used_bytes)
+        .unwrap();
+    let error = accented.fold_diacritics(control).err().unwrap();
+    assert!(error.to_string().contains("query_memory_bytes"), "{error}");
+    drop(competing);
+    assert_eq!(memory.ledger.snapshot().used_bytes, 0);
+}
+
+#[test]
 fn rejected_term_materialization_keeps_the_replacement_admitted_for_retry() {
     let memory = memory();
     let control = Control {

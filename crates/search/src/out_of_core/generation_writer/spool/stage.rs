@@ -49,7 +49,7 @@ struct Owner {
     slot: Slot,
     last_retry: u64,
     _memory: QueryMemoryLease,
-    _host_memory: Option<hawdb_qos::RuntimeRetainedMemory>,
+    _host_memory: Option<crate::build_memory::HostMemoryReservation>,
     captured_funding: Option<crate::out_of_core::scratch_directory::Funding>,
 }
 
@@ -193,6 +193,8 @@ impl Drop for CleanupAttempt {
     }
 }
 
+/// Summary returned by the original cleanup APIs. The field set is stable
+/// for callers using exhaustive Rust literals and destructuring patterns.
 #[derive(Debug, Default)]
 pub struct SearchStagingCleanupReport {
     pub attempted_stages: usize,
@@ -202,17 +204,24 @@ pub struct SearchStagingCleanupReport {
     pub reserved_disk_bytes: u64,
     pub retained_memory_bytes: usize,
     pub descriptor_denials: usize,
-    /// Pending tickets whose nonblocking cleanup yielded to an occupied I/O wave.
-    pub io_capacity_denials: usize,
-    /// Attempts in this call refused fresh memory or I/O admission before native
-    /// cleanup. Their previous pending disposition and custody remain intact.
-    pub admission_refusals: usize,
     /// Tickets that used their bounded retry work without finishing.
     pub progress_limited_stages: usize,
-    /// Persistent or unknown native failures, including interrupted cleanup.
-    /// I/O saturation and pre-effect admission refusals are reported separately.
+    /// Non-descriptor failures, including stages waiting for I/O capacity.
     pub blocked_stages: usize,
     pub descriptor_error: Option<hawdb_core::error::FileDescriptorError>,
+}
+
+/// One cleanup attempt or inspection, with a breakdown of admission outcomes.
+#[derive(Debug, Default)]
+#[non_exhaustive]
+pub struct SearchStagingCleanupDetails {
+    /// The same aggregate counts returned by the original cleanup APIs.
+    pub summary: SearchStagingCleanupReport,
+    /// Subset of `summary.blocked_stages` waiting for an occupied I/O wave.
+    pub io_capacity_denials: usize,
+    /// Attempts refused fresh memory or I/O admission in this call. These
+    /// preserve the previous pending disposition and may overlap its counts.
+    pub admission_refusals: usize,
 }
 
 pub(in crate::out_of_core) fn retry_staging_cleanup(
@@ -227,6 +236,14 @@ pub(in crate::out_of_core) fn retry_staging_cleanup_with_context(
     max_attempts: usize,
     task: &RuntimeTaskContext,
 ) -> Result<SearchStagingCleanupReport> {
+    retry_staging_cleanup_detailed(root, max_attempts, task).map(|details| details.summary)
+}
+
+pub(in crate::out_of_core) fn retry_staging_cleanup_detailed(
+    root: &Path,
+    max_attempts: usize,
+    task: &RuntimeTaskContext,
+) -> Result<SearchStagingCleanupDetails> {
     let _descriptor_operation =
         hawdb_storage::file_descriptors::FileOpenContext::for_path(root)?.internal_operation()?;
     let memory = BuildMemory::new(task)?;
@@ -245,7 +262,7 @@ pub(in crate::out_of_core) fn retry_staging_cleanup_with_context(
         )
     };
     if !pending {
-        return Ok(SearchStagingCleanupReport::default());
+        return Ok(SearchStagingCleanupDetails::default());
     }
     if exact {
         retry_registered(&root, max_attempts, usize::MAX, &memory, task)
@@ -261,8 +278,9 @@ fn retry_registered(
     max_batches: usize,
     memory: &BuildMemory,
     task: &RuntimeTaskContext,
-) -> Result<SearchStagingCleanupReport> {
-    let mut report = SearchStagingCleanupReport::default();
+) -> Result<SearchStagingCleanupDetails> {
+    let mut details = SearchStagingCleanupDetails::default();
+    let report = &mut details.summary;
     checkpoint(task)?;
     let _selection_memory = memory
         .spool
@@ -353,7 +371,7 @@ fn retry_registered(
                 Err(_) => {
                     // No native cleanup started. A refused caller must not
                     // replace the existing evidence of a blocked or yielded stage.
-                    report.admission_refusals += 1;
+                    details.admission_refusals += 1;
                     continue;
                 }
             };
@@ -412,13 +430,16 @@ fn retry_registered(
                     report.descriptor_denials += 1;
                     report.descriptor_error = Some(error.clone());
                 }
-                Some(CleanupFailure::IoCapacity) => report.io_capacity_denials += 1,
+                Some(CleanupFailure::IoCapacity) => {
+                    report.blocked_stages += 1;
+                    details.io_capacity_denials += 1;
+                }
                 Some(CleanupFailure::Other) => report.blocked_stages += 1,
                 None => report.progress_limited_stages += 1,
             }
         }
     }
-    Ok(report)
+    Ok(details)
 }
 
 impl Ticket {
@@ -481,7 +502,7 @@ pub(in crate::out_of_core) struct StageDirectory {
     ticket: Option<Ticket>,
     cleanup_memory: Option<QueryMemoryLease>,
     project: Option<ProjectFileDescriptors>,
-    admission: Option<Arc<hawdb_qos::RuntimePermit>>,
+    admission: Option<crate::build_memory::HostAdmission>,
     native: Option<Arc<crate::out_of_core::ScratchDirectory>>,
     captured_task: Option<RuntimeTaskContext>,
     io_task: Option<RuntimeTaskContext>,
@@ -546,11 +567,7 @@ impl StageDirectory {
             checkpoint(task)?;
             let _name_memory = memory.retained.reserve(3 * 128)?;
             let sequence = GENERATION_WRITER_SEQUENCE.fetch_add(1, Ordering::Relaxed);
-            let name = format!(
-                ".search-generation.{}.{}.stage",
-                std::process::id(),
-                sequence
-            );
+            let name = crate::out_of_core::generation_stage_dir_name(std::process::id(), sequence);
             if name.capacity() > 128 {
                 return Err(HawDBError::Execution(
                     "search stage name exceeds preflight capacity".into(),
@@ -584,12 +601,14 @@ impl StageDirectory {
                 )?,
             )?;
             let host_memory = memory
-                .host_admission
+                .current_host_admission()
                 .as_ref()
                 .map(|permit| {
-                    permit
-                        .reserve_retained_memory(retained_bytes as u64)
-                        .map_err(HawDBError::from_execution_error)
+                    crate::build_memory::HostMemoryReservation::reserve(
+                        permit,
+                        retained_bytes as u64,
+                    )
+                    .map_err(HawDBError::from_execution_error)
                 })
                 .transpose()?;
             let registration = Registration::acquire(Owner {
@@ -612,7 +631,7 @@ impl StageDirectory {
                                 path: ticket_path,
                                 source_root,
                                 disk_reservation: 0,
-                                governed: memory.host_admission.is_some(),
+                                governed: memory.is_host_governed(),
                                 error: None,
                                 captured: None,
                             }),

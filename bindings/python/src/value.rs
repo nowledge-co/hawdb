@@ -18,8 +18,21 @@ use std::fmt::{self, Formatter};
 use hawdb::{Uuid, Value};
 use pyo3::exceptions::{PyOverflowError, PyTypeError, PyValueError};
 use pyo3::prelude::*;
-use pyo3::types::{PyByteArray, PyBytes, PyDict, PyFloat, PyList, PySequence, PyString, PyTuple};
+use pyo3::sync::PyOnceLock;
+use pyo3::types::{
+    PyBool, PyByteArray, PyBytes, PyDict, PyFloat, PyInt, PyList, PySequence, PyString, PyTuple,
+};
 use pyo3::IntoPyObjectExt;
+
+static DECIMAL_TYPE: PyOnceLock<Py<PyAny>> = PyOnceLock::new();
+
+fn decimal_type(py: Python<'_>) -> PyResult<&Bound<'_, PyAny>> {
+    DECIMAL_TYPE
+        .get_or_try_init(py, || {
+            Ok(py.import("decimal")?.getattr("Decimal")?.unbind())
+        })
+        .map(|obj| obj.bind(py))
+}
 
 /// How deep lists, tuples, and dicts may nest in one parameter: the
 /// executor's limit for spilled values. It bounds the conversion's recursion,
@@ -43,11 +56,7 @@ pub fn value_to_py(py: Python<'_>, value: &Value) -> PyResult<Py<PyAny>> {
         Value::Bool(item) => item.into_py_any(py),
         Value::Int(item) => item.into_py_any(py),
         Value::Float(item) => item.into_py_any(py),
-        Value::Decimal(item) => Ok(py
-            .import("decimal")?
-            .getattr("Decimal")?
-            .call1((item.to_string(),))?
-            .unbind()),
+        Value::Decimal(item) => Ok(decimal_type(py)?.call1((item.to_string(),))?.unbind()),
         Value::String(item) => item.as_str().into_py_any(py),
         Value::Binary(item) => Ok(PyBytes::new(py, item).unbind().into()),
         Value::Uuid(item) => item.to_string().into_py_any(py),
@@ -108,46 +117,28 @@ fn py_to_value(object: &Bound<'_, PyAny>, path: &ParamPath<'_>, depth: usize) ->
     if object.is_none() {
         return Ok(Value::Null);
     }
-    if let Ok(item) = object.extract::<bool>() {
-        return Ok(Value::Bool(item));
+    // Check CPython built-in types by fast pointer/type-check before falling
+    // back to `__index__` extraction or module/name lookups, avoiding
+    // PyTypeError churn on every `str`/`float`/`list`/`tuple`/`dict` param.
+    if let Ok(item) = object.cast::<PyBool>() {
+        return Ok(Value::Bool(item.is_true()));
     }
-    match object.extract::<i64>() {
-        Ok(item) => return Ok(Value::Int(item)),
-        Err(error) if error.is_instance_of::<PyOverflowError>(object.py()) => {
-            return Err(PyOverflowError::new_err(format!(
-                "{path}: integer parameter is outside the signed 64-bit range"
-            )));
-        }
-        Err(_) => {}
-    }
-    if let Ok(item) = object.cast::<PyFloat>() {
-        return Ok(Value::Float(item.value()));
-    }
-    if let Ok(item) = object.cast::<PyBytes>() {
-        return Ok(Value::Binary(item.as_bytes().to_vec()));
-    }
-    if object.get_type().name()? == "Decimal"
-        && object.is_instance(&object.py().import("decimal")?.getattr("Decimal")?)?
-    {
-        let text = object.str()?.to_string();
-        return text
-            .parse::<hawdb::Decimal>()
-            .map(Value::Decimal)
-            .map_err(|error| {
-                PyValueError::new_err(format!("{path}: invalid Decimal parameter: {error}"))
-            });
-    }
-    if object.get_type().name()? == "UUID" {
-        let text = object.str()?.to_string();
-        return Uuid::parse_str(&text)
-            .map(Value::Uuid)
-            .map_err(|_| PyTypeError::new_err(format!("{path}: invalid uuid.UUID value: {text}")));
-    }
-    if let Some(value) = py_to_temporal(object, path)? {
-        return Ok(value);
+    if object.is_instance_of::<PyInt>() {
+        return object.extract::<i64>().map(Value::Int).map_err(|error| {
+            if error.is_instance_of::<PyOverflowError>(object.py()) {
+                PyOverflowError::new_err(format!(
+                    "{path}: integer parameter is outside the signed 64-bit range"
+                ))
+            } else {
+                error
+            }
+        });
     }
     if let Ok(text) = object.cast::<PyString>() {
         return Ok(Value::String(text.to_str()?.to_owned()));
+    }
+    if let Ok(item) = object.cast::<PyFloat>() {
+        return Ok(Value::Float(item.value()));
     }
     if let Ok(list) = object.cast::<PyList>() {
         let depth = nest(path, depth)?;
@@ -206,13 +197,49 @@ fn py_to_value(object: &Bound<'_, PyAny>, path: &ParamPath<'_>, depth: usize) ->
         }
         return Ok(Value::Map(map));
     }
-    // Checked last so common parameter types skip the type lookup.
+    if let Ok(item) = object.cast::<PyBytes>() {
+        return Ok(Value::Binary(item.as_bytes().to_vec()));
+    }
+    // Non-built-in types: numpy `bool_`, `__index__` integers (e.g. numpy
+    // integer scalars), `decimal.Decimal`, `uuid.UUID`, `datetime.*`, and
+    // narrow NumPy floats.
+    if let Ok(item) = object.extract::<bool>() {
+        return Ok(Value::Bool(item));
+    }
+    match object.extract::<i64>() {
+        Ok(item) => return Ok(Value::Int(item)),
+        Err(error) if error.is_instance_of::<PyOverflowError>(object.py()) => {
+            return Err(PyOverflowError::new_err(format!(
+                "{path}: integer parameter is outside the signed 64-bit range"
+            )));
+        }
+        Err(_) => {}
+    }
+    let ty = object.get_type();
+    let type_name = ty.name()?;
+    if type_name == "Decimal" && object.is_instance(decimal_type(object.py())?)? {
+        let text = object.str()?.to_string();
+        return text
+            .parse::<hawdb::Decimal>()
+            .map(Value::Decimal)
+            .map_err(|error| {
+                PyValueError::new_err(format!("{path}: invalid Decimal parameter: {error}"))
+            });
+    }
+    if type_name == "UUID" {
+        let text = object.str()?.to_string();
+        return Uuid::parse_str(&text)
+            .map(Value::Uuid)
+            .map_err(|_| PyTypeError::new_err(format!("{path}: invalid uuid.UUID value: {text}")));
+    }
+    if let Some(value) = py_to_temporal(object, path)? {
+        return Ok(value);
+    }
     if is_numpy_narrow_float(object)? {
         return object.extract::<f64>().map(Value::Float);
     }
     Err(PyTypeError::new_err(format!(
-        "{path}: unsupported parameter type: {}",
-        object.get_type().name()?
+        "{path}: unsupported parameter type: {type_name}"
     )))
 }
 
@@ -359,6 +386,16 @@ pub fn parameter_sequence<'a, 'py>(
 
 /// Batch SQL rows accept the sequence protocol while sharing scalar conversion.
 pub fn py_sequence_to_params(sequence: &Bound<'_, PySequence>) -> PyResult<Vec<Value>> {
+    if let Ok(tuple) = sequence.cast::<PyTuple>() {
+        return tuple
+            .iter()
+            .enumerate()
+            .map(|(index, item)| py_to_value(&item, &ParamPath::Position(index + 1), 0))
+            .collect();
+    }
+    if let Ok(list) = sequence.cast::<PyList>() {
+        return py_list_to_params(list);
+    }
     sequence
         .try_iter()?
         .enumerate()

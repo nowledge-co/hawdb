@@ -11,23 +11,22 @@ homepage.workspace = true
 [dependencies]
 bitpacking = { version = "=0.9.3", default-features = false, features = ["bitpacker4x"] }
 fst = "=0.4.7"
-regex = { version = "=1.13.1", default-features = false }
+regex = { version = "=1.13.2", default-features = false }
 regex-automata = { version = "=0.4.19", default-features = false }
 regex-syntax = { version = "=0.8.12", default-features = false }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
-zstd = "0.14.3"
-hawdb-core = { path = "../core", version = "0.43.1" }
-hawdb-evidence = { path = "../evidence", version = "0.43.1" }
-hawdb-executor = { path = "../executor", version = "0.43.1" }
-hawdb-integrity = { path = "../integrity", version = "0.43.1" }
-hawdb-cascades = { path = "../cascades", version = "0.43.1" }
-hawdb-optimizer-predicate = { path = "../optimizer-predicate", version = "0.43.1" }
-hawdb-vector-planning = { path = "../vector-planning", version = "0.43.1" }
-hawdb-qos = { path = "../qos", version = "0.43.1" }
-hawdb-storage = { path = "../storage", version = "0.43.1" }
-hawdb-telemetry = { path = "../telemetry", version = "0.43.1" }
-hawdb-vector-projection = { path = "../vector-projection", version = "0.43.1", optional = true }
+hawdb-core = { path = "../core", version = "0.59.0" }
+hawdb-evidence = { path = "../evidence", version = "0.59.0" }
+hawdb-executor = { path = "../executor", version = "0.59.0" }
+hawdb-integrity = { path = "../integrity", version = "0.59.0" }
+hawdb-cascades = { path = "../cascades", version = "0.59.0" }
+hawdb-optimizer-predicate = { path = "../optimizer-predicate", version = "0.59.0" }
+hawdb-vector-planning = { path = "../vector-planning", version = "0.59.0" }
+hawdb-qos = { path = "../qos", version = "0.59.0" }
+hawdb-storage = { path = "../storage", version = "0.59.0", default-features = false }
+hawdb-telemetry = { path = "../telemetry", version = "0.59.0" }
+hawdb-vector-projection = { path = "../vector-projection", version = "0.59.0", optional = true }
 
 # Jieba is native-only. Browser WASM builds keep the cheap Han n-gram
 # fallback but omit the dependency and its 2.1 MB dictionary. This keeps
@@ -37,6 +36,7 @@ hawdb-vector-projection = { path = "../vector-projection", version = "0.43.1", o
 jieba-rs = { version = "=0.11.0", default-features = false }
 
 [features]
+test-zstd = ["hawdb-storage/test-zstd"]
 default = [
     "background-maintenance",
     "full-text-search",
@@ -53,4 +53,19 @@ test-support = []
 vector-search = ["dep:hawdb-vector-projection", "hawdb-vector-projection/storage-io"]
 
 [dev-dependencies]
-hawdb-vector-projection = { path = "../vector-projection", version = "0.43.1" }
+zstd = "0.14.3"
+hawdb-storage = { path = "../storage", version = "0.59.0", default-features = false, features = ["test-zstd"] }
+hawdb-vector-projection = { path = "../vector-projection", version = "0.59.0" }
+
+[[bench]]
+name = "diskann_search_hotpaths"
+harness = false
+required-features = ["vector-search"]
+
+[[bench]]
+name = "lexical_bm25_hotpaths"
+harness = false
+required-features = ["full-text-search"]
+
+[lints]
+workspace = true

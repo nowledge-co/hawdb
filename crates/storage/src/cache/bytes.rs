@@ -12,11 +12,20 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use super::{lock_unpoisoned, SegmentCacheShard};
 use std::fmt;
 use std::ops::Deref;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, Weak};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::Arc;
+
+// Packed pin state: low 2 bits hold lifecycle tag, upper bits hold external
+// SegmentBytes handle count.
+const STATE_UNPINNED: usize = 0;
+const STATE_PINNED: usize = 1;
+const STATE_RELEASING: usize = 2;
+const STATE_ACQUIRING: usize = 3;
+const STATE_TAG_MASK: usize = 0b11;
+const HANDLE_COUNT_SHIFT: u32 = 2;
+const HANDLE_COUNT_ONE: usize = 1 << HANDLE_COUNT_SHIFT;
 
 /// Immutable owned bytes whose cached payload remains pinned across every clone.
 /// The backing allocation is never exported; use `to_vec` for a detached copy.
@@ -26,30 +35,60 @@ pub struct SegmentBytes {
 
 #[derive(Debug)]
 pub(super) struct SegmentPayload {
-    bytes: Box<[u8]>,
+    bytes: Vec<u8>,
     pin: Option<ResidentPin>,
+    _memory: Option<hawdb_qos::unstable::ElasticMemoryLease>,
 }
 
 #[derive(Debug)]
 struct ResidentPin {
-    shard: Weak<Mutex<SegmentCacheShard>>,
-    external_handles: AtomicUsize,
-    // Protected by the owning shard lock. Atomic storage lets handles keep the
-    // state in their payload without another mutex or unsafe interior mutation.
-    accounted: AtomicBool,
+    shard_pinned_bytes: Arc<AtomicU64>,
+    state: AtomicUsize,
+}
+
+pub(super) const fn payload_control_bytes() -> usize {
+    std::mem::size_of::<SegmentPayload>() + 2 * std::mem::size_of::<usize>()
+}
+
+fn payload_bytes(bytes: Vec<u8>, elastic: bool) -> Vec<u8> {
+    if elastic {
+        bytes
+    } else {
+        bytes.into_boxed_slice().into_vec()
+    }
+}
+
+pub(super) fn admit_payload_capacity(
+    capacity: usize,
+    memory: &mut Option<hawdb_qos::unstable::ElasticMemoryLease>,
+) -> Result<(), hawdb_qos::unstable::ElasticMemoryError> {
+    if let Some(memory) = memory {
+        let required = capacity
+            .checked_add(payload_control_bytes())
+            .and_then(|bytes| u64::try_from(bytes).ok())
+            .ok_or(hawdb_qos::unstable::ElasticMemoryError::Capacity)?;
+        if required > memory.bytes() {
+            memory.grow(required - memory.bytes())?;
+        }
+    }
+    Ok(())
 }
 
 impl SegmentPayload {
-    pub(super) fn cached(bytes: Vec<u8>, shard: Weak<Mutex<SegmentCacheShard>>) -> Arc<Self> {
+    pub(super) fn cached(
+        bytes: Vec<u8>,
+        shard_pinned_bytes: Arc<AtomicU64>,
+        memory: Option<hawdb_qos::unstable::ElasticMemoryLease>,
+    ) -> Arc<Self> {
         Arc::new(Self {
-            // Discard spare Vec capacity only after admission has succeeded;
-            // the resident payload budget accounts for this exact byte extent.
-            bytes: bytes.into_boxed_slice(),
+            // Elastic custody covers capacity, avoiding a shrinking reallocation.
+            // Fixed caches retain their existing exact-extent backing behavior.
+            bytes: payload_bytes(bytes, memory.is_some()),
             pin: Some(ResidentPin {
-                shard,
-                external_handles: AtomicUsize::new(0),
-                accounted: AtomicBool::new(false),
+                shard_pinned_bytes,
+                state: AtomicUsize::new(STATE_UNPINNED),
             }),
+            _memory: memory,
         })
     }
 
@@ -57,27 +96,76 @@ impl SegmentPayload {
         &self.bytes
     }
 
-    /// Called under the owning shard lock; the caller adds the returned charge.
-    pub(super) fn lease(self: &Arc<Self>) -> (SegmentBytes, u64) {
-        let payload = Arc::clone(self);
-        let pin = self.pin.as_ref().expect("resident payload has pin state");
-        // Clone the Arc first: its reference-count limit also bounds this count.
-        let previous = pin.external_handles.fetch_add(1, Ordering::Relaxed);
-        let charge = if previous == 0 && !pin.accounted.swap(true, Ordering::Relaxed) {
-            self.bytes.len() as u64
-        } else {
-            0
-        };
-        (SegmentBytes { payload }, charge)
+    pub(super) fn elastic_bytes(&self) -> u64 {
+        self._memory
+            .as_ref()
+            .map_or(self.bytes.len() as u64, |lease| lease.bytes())
     }
 
-    /// Called under the owning shard lock, including while a final drop waits.
+    /// Called under the owning shard read or write lock. Updates
+    /// `shard_pinned_bytes` on the `0 -> 1` external-handle transition without
+    /// requiring `SegmentBytes::drop` to acquire any shard lock, and serializes
+    /// concurrent `UNPINNED -> PINNED` readers via `STATE_ACQUIRING`.
+    pub(super) fn lease(self: &Arc<Self>) -> SegmentBytes {
+        let payload = Arc::clone(self);
+        let pin = self.pin.as_ref().expect("resident payload has pin state");
+        loop {
+            let cur = pin.state.load(Ordering::Acquire);
+            match cur & STATE_TAG_MASK {
+                STATE_UNPINNED => {
+                    debug_assert_eq!(cur, STATE_UNPINNED);
+                    // Only one reader may claim the UNPINNED -> ACQUIRING
+                    // transition; charge pinned_bytes before publishing PINNED.
+                    if pin
+                        .state
+                        .compare_exchange_weak(
+                            STATE_UNPINNED,
+                            STATE_ACQUIRING,
+                            Ordering::AcqRel,
+                            Ordering::Acquire,
+                        )
+                        .is_ok()
+                    {
+                        pin.shard_pinned_bytes
+                            .fetch_add(self.bytes.len() as u64, Ordering::SeqCst);
+                        pin.state
+                            .store(HANDLE_COUNT_ONE | STATE_PINNED, Ordering::Release);
+                        return SegmentBytes { payload };
+                    }
+                }
+                STATE_PINNED => {
+                    debug_assert!(cur >= HANDLE_COUNT_ONE);
+                    let next = cur
+                        .checked_add(HANDLE_COUNT_ONE)
+                        .expect("segment pin handle count overflow");
+                    if pin
+                        .state
+                        .compare_exchange_weak(cur, next, Ordering::AcqRel, Ordering::Acquire)
+                        .is_ok()
+                    {
+                        return SegmentBytes { payload };
+                    }
+                }
+                STATE_RELEASING | STATE_ACQUIRING => {
+                    // A concurrent final drop or initial acquire is executing
+                    // two wait-free atomics (fetch_add/sub + store).
+                    std::hint::spin_loop();
+                }
+                _ => unreachable!("invalid segment pin state tag"),
+            }
+        }
+    }
+
+    /// Called under the owning shard lock. Treats both `PINNED` and in-flight
+    /// `RELEASING` transitions as pinned so eviction never races ahead of a
+    /// final drop's `pinned_bytes` decrement.
     pub(super) fn is_pinned(&self) -> bool {
         self.pin
             .as_ref()
             .expect("resident payload has pin state")
-            .accounted
-            .load(Ordering::Relaxed)
+            .state
+            .load(Ordering::Acquire)
+            != STATE_UNPINNED
     }
 }
 
@@ -99,7 +187,12 @@ impl Clone for SegmentBytes {
     fn clone(&self) -> Self {
         let payload = Arc::clone(&self.payload);
         if let Some(pin) = &payload.pin {
-            pin.external_handles.fetch_add(1, Ordering::Relaxed);
+            let prev = pin.state.fetch_add(HANDLE_COUNT_ONE, Ordering::Relaxed);
+            debug_assert_eq!(prev & STATE_TAG_MASK, STATE_PINNED);
+            debug_assert!(prev >= HANDLE_COUNT_ONE);
+            if prev.checked_add(HANDLE_COUNT_ONE).is_none() {
+                std::process::abort();
+            }
         }
         Self { payload }
     }
@@ -110,20 +203,43 @@ impl Drop for SegmentBytes {
         let Some(pin) = &self.payload.pin else {
             return;
         };
-        if pin.external_handles.fetch_sub(1, Ordering::AcqRel) != 1 {
+        // Fast path for the common unshared handle (count == 1 -> RELEASING).
+        if pin
+            .state
+            .compare_exchange(
+                HANDLE_COUNT_ONE | STATE_PINNED,
+                STATE_RELEASING,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            )
+            .is_ok()
+        {
+            pin.shard_pinned_bytes
+                .fetch_sub(self.payload.bytes.len() as u64, Ordering::SeqCst);
+            pin.state.store(STATE_UNPINNED, Ordering::Release);
             return;
         }
-        if let Some(shard) = pin.shard.upgrade() {
-            let mut shard = lock_unpoisoned(&shard);
-            // A new get can repin the same payload while final drop waits for
-            // the lock. That get inherits the existing charge; only an empty
-            // external handle set releases it. Eviction uses the same flag.
-            if pin.external_handles.load(Ordering::Acquire) == 0
-                && pin.accounted.swap(false, Ordering::Relaxed)
+        loop {
+            let cur = pin.state.load(Ordering::Acquire);
+            debug_assert_eq!(cur & STATE_TAG_MASK, STATE_PINNED);
+            debug_assert!(cur >= HANDLE_COUNT_ONE);
+            let is_last = cur == (HANDLE_COUNT_ONE | STATE_PINNED);
+            let next = if is_last {
+                STATE_RELEASING
+            } else {
+                cur - HANDLE_COUNT_ONE
+            };
+            if pin
+                .state
+                .compare_exchange_weak(cur, next, Ordering::AcqRel, Ordering::Acquire)
+                .is_ok()
             {
-                shard.pinned_bytes = shard
-                    .pinned_bytes
-                    .saturating_sub(self.payload.bytes.len() as u64);
+                if is_last {
+                    pin.shard_pinned_bytes
+                        .fetch_sub(self.payload.bytes.len() as u64, Ordering::SeqCst);
+                    pin.state.store(STATE_UNPINNED, Ordering::Release);
+                }
+                return;
             }
         }
     }
@@ -133,17 +249,41 @@ impl From<Vec<u8>> for SegmentBytes {
     fn from(bytes: Vec<u8>) -> Self {
         Self {
             payload: Arc::new(SegmentPayload {
-                bytes: bytes.into_boxed_slice(),
+                bytes: payload_bytes(bytes, false),
                 pin: None,
+                _memory: None,
             }),
         }
+    }
+}
+
+impl SegmentBytes {
+    pub(crate) fn from_admitted(
+        bytes: Vec<u8>,
+        mut memory: Option<hawdb_qos::unstable::ElasticMemoryLease>,
+    ) -> Result<Self, hawdb_qos::unstable::ElasticMemoryError> {
+        if let Err(error) = admit_payload_capacity(bytes.capacity(), &mut memory) {
+            drop(bytes);
+            return Err(error);
+        }
+        Ok(Self {
+            payload: Arc::new(SegmentPayload {
+                bytes: payload_bytes(bytes, memory.is_some()),
+                pin: None,
+                _memory: memory,
+            }),
+        })
     }
 }
 
 impl From<Box<[u8]>> for SegmentBytes {
     fn from(bytes: Box<[u8]>) -> Self {
         Self {
-            payload: Arc::new(SegmentPayload { bytes, pin: None }),
+            payload: Arc::new(SegmentPayload {
+                bytes: bytes.into_vec(),
+                pin: None,
+                _memory: None,
+            }),
         }
     }
 }

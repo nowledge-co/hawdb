@@ -13,11 +13,12 @@
 // limitations under the License.
 
 use super::{
-    parse, parse_profiled, AggregateExpression, AlterPropertyState, AlterTableState, ClauseKind,
-    ComparisonOp, CreateCompositeIndex, CreateIndex, CreateProperty, GraphAlgorithm,
-    GraphAlgorithmKind, GraphAlgorithmOptions, OrderDirection, OrderExpression, ProjectGraph,
-    PropertyPredicate, RelationshipDirection, SchemaObjectState, SchemaPropertyType,
-    SchemaTableKind, SetValueExpression, Statement, VectorSearch,
+    parse, parse_profiled, AggregateExpression, AlterPropertyDefault, AlterPropertyState,
+    AlterTableState, ClauseKind, ComparisonOp, CreateCompositeIndex, CreateIndex, CreateNodeTable,
+    CreateProperty, GraphAlgorithm, GraphAlgorithmKind, GraphAlgorithmOptions, NodeTableColumn,
+    OrderDirection, OrderExpression, ProjectGraph, PropertyPredicate, RelationshipDirection,
+    SchemaObjectState, SchemaPropertyType, SchemaTableKind, SetValueExpression, Statement,
+    VectorSearch,
 };
 use crate::parser::MAX_CYPHER_INPUT_BYTES;
 use crate::ScalarBinaryOp;
@@ -172,6 +173,7 @@ fn assert_grouped_count(
     assert_eq!(projection.items[1].alias.as_deref(), Some(alias));
 }
 
+mod backtick_identifiers;
 mod backtracking;
 mod comparison_chains;
 mod default_pipeline;
@@ -199,15 +201,33 @@ fn scalar_contexts_reject_nested_aggregates() {
         "max(m.id)",
         "avg(m.id)",
     ] {
+        // Projection and ORDER BY expressions may now nest aggregates (#2147).
         for query in [
             format!("MATCH (m:Memory) RETURN coalesce({aggregate}, 0)"),
             format!("MATCH (m:Memory) RETURN lower({aggregate})"),
+            format!("MATCH (m:Memory) RETURN CASE WHEN {aggregate} IS NOT NULL THEN {aggregate} ELSE 0 END"),
             format!("MATCH (m:Memory) RETURN m.id ORDER BY coalesce({aggregate}, 0)"),
         ] {
-            assert!(parse(&query).is_err(), "accepted nested aggregate: {query}");
+            assert!(parse(&query).is_ok(), "rejected nested aggregate: {query}");
+        }
+        // Non-projection scalar contexts continue to reject aggregates.
+        for query in [
+            format!("MATCH (m:Memory) WHERE {aggregate} > 0 RETURN m"),
+            format!("MATCH (m:Memory) WHERE coalesce({aggregate}, 0) > 0 RETURN m"),
+            format!("MATCH (m:Memory) SET m.x = {aggregate}"),
+            format!("MATCH (m:Memory) SET m.x = coalesce({aggregate}, 0)"),
+        ] {
+            assert!(
+                parse(&query).is_err(),
+                "accepted aggregate in non-projection context: {query}"
+            );
         }
         assert!(parse(&format!("MATCH (m:Memory) RETURN {aggregate}")).is_ok());
     }
+    // Aggregates nested inside another aggregate parse so the planner emits a
+    // typed HawDBError::Semantic instead of a Parse error.
+    assert!(parse("MATCH (m:Memory) RETURN max(count(m.id))").is_ok());
+    assert!(parse("MATCH (m:Memory) RETURN max(coalesce(count(m.id), 0))").is_ok());
 }
 
 #[test]
@@ -913,6 +933,25 @@ fn parses_schema_ddl() {
             state: SchemaObjectState::Validating,
         })
     );
+    assert_eq!(
+        parse("ALTER PROPERTY ON NODE TABLE Memory(score) SET DEFAULT 1.5").unwrap(),
+        Statement::AlterPropertyDefault(AlterPropertyDefault {
+            table_kind: SchemaTableKind::Node,
+            table: "Memory".to_string(),
+            property: "score".to_string(),
+            default: hawdb_core::PropertyDefault::Value(hawdb_core::Value::Float(1.5)),
+        })
+    );
+    assert_eq!(
+        parse("ALTER PROPERTY ON RELATIONSHIP TABLE Edge(seen_at) SET DEFAULT current_timestamp()")
+            .unwrap(),
+        Statement::AlterPropertyDefault(AlterPropertyDefault {
+            table_kind: SchemaTableKind::Relationship,
+            table: "Edge".to_string(),
+            property: "seen_at".to_string(),
+            default: hawdb_core::PropertyDefault::CurrentTimestamp,
+        })
+    );
 }
 
 #[test]
@@ -1074,10 +1113,13 @@ fn parses_graph_algorithm_calls() {
     );
 
     assert!(
-        parse("CALL PROJECT_GRAPH('g', ['Entity'], {'RELATES_TO': 'r.confidence < 0.7'})")
+        parse("CALL PROJECT_GRAPH('g', ['Entity'], {'RELATES_TO': 'r.confidence < 0.7'})").is_ok()
+    );
+    assert!(
+        parse("CALL PROJECT_GRAPH('g', ['Entity'], {'RELATES_TO': 'r.a = 1 OR r.b = 2'})")
             .unwrap_err()
             .to_string()
-            .contains("support only literal r.property comparisons")
+            .contains("open-end")
     );
     assert!(parse("CALL page_rank('g', unsupported := 1)")
         .unwrap_err()
@@ -3413,6 +3455,66 @@ fn parses_json_value_null_on_nonscalar_as_an_explicit_mode() {
 }
 
 #[test]
+fn parses_try_json_selectors_without_error_suppression_clauses() {
+    for function in ["try_json_string", "TRY_JSON_STRING", "Try_Json_String"] {
+        let statement = parse(&format!(
+            "MATCH (m:Memory) WHERE {function}(m.metadata, $path) = 'active' RETURN {function}(m.metadata, '$.state') AS state"
+        ))
+        .unwrap();
+        let Statement::Pipeline(query) = statement else {
+            panic!("expected pipeline");
+        };
+        let ReturnExpressionKind::Value(value) = &pipeline_return(&query).items[0].expression.kind
+        else {
+            panic!("expected scalar return");
+        };
+        assert!(matches!(
+            &value.kind,
+            ScalarExpressionKind::JsonString {
+                null_on_error: true,
+                ..
+            }
+        ));
+    }
+    for function in ["try_json_value", "TRY_JSON_VALUE", "Try_Json_Value"] {
+        let statement = parse(&format!(
+            "MATCH (m:Memory) WHERE {function}(m.metadata, $path) = 'active' RETURN {function}(m.metadata, '$.state') AS state"
+        ))
+        .unwrap();
+        let Statement::Pipeline(query) = statement else {
+            panic!("expected pipeline");
+        };
+        let ReturnExpressionKind::Value(value) = &pipeline_return(&query).items[0].expression.kind
+        else {
+            panic!("expected scalar return");
+        };
+        assert!(matches!(
+            &value.kind,
+            ScalarExpressionKind::JsonValue {
+                null_on_non_scalar: false,
+                null_on_error: true,
+                ..
+            }
+        ));
+    }
+    for expression in [
+        "try_json_string(m.metadata)",
+        "try_json_string(m.metadata, '$.state', 1)",
+        "try_json_string(m.metadata, '$.state' NULL ON NONSCALAR)",
+        "try_json_string(m.metadata, '$.state' NULL ON ERROR)",
+        "try_json_value(m.metadata)",
+        "try_json_value(m.metadata, '$.state', 1)",
+        "try_json_value(m.metadata, '$.state' NULL ON NONSCALAR)",
+        "try_json_value(m.metadata, '$.state' NULL ON ERROR)",
+    ] {
+        assert!(
+            parse(&format!("MATCH (m:Memory) RETURN {expression}")).is_err(),
+            "{expression}"
+        );
+    }
+}
+
+#[test]
 fn parses_coalesce_and_left_predicates() {
     let statement = parse(
         "MATCH (m:Memory) WHERE COALESCE(m.created_at, m.last_accessed_at) >= $cutoff AND LEFT(COALESCE(m.title, ''), 4) = 'Graph' RETURN m.id",
@@ -3963,6 +4065,110 @@ fn parses_string_prefix_and_suffix_predicates() {
 }
 
 #[test]
+fn parses_expression_string_prefix_suffix_and_contains_predicates() {
+    for (query, expected_op) in [
+        (
+            "MATCH (b:Memory) WHERE lower(b.title) STARTS WITH 'a' RETURN b",
+            ScalarBinaryOp::StartsWith,
+        ),
+        (
+            "MATCH (b:Memory) WHERE b.title STARTS WITH lower($p) RETURN b",
+            ScalarBinaryOp::StartsWith,
+        ),
+        (
+            "MATCH (b:Memory) WHERE b.title STARTS WITH 'a' + 'b' RETURN b",
+            ScalarBinaryOp::StartsWith,
+        ),
+        (
+            "MATCH (b:Memory) WHERE b.title + b.kind ENDS WITH lower($s) RETURN b",
+            ScalarBinaryOp::EndsWith,
+        ),
+        (
+            "MATCH (b:Memory) WHERE $p ENDS WITH 'db' RETURN b",
+            ScalarBinaryOp::EndsWith,
+        ),
+        (
+            "MATCH (b:Memory) WHERE (lower(b.title)) ENDS WITH $s RETURN b",
+            ScalarBinaryOp::EndsWith,
+        ),
+    ] {
+        let Statement::Pipeline(query_ast) = parse(query).unwrap() else {
+            panic!("expected pipeline for {query}");
+        };
+        assert!(
+            matches!(
+                pipeline_predicate(&query_ast, 0),
+                Some(PropertyPredicate::ExpressionEq {
+                    expression: AstNode {
+                        kind: ScalarExpressionKind::Binary { op, .. },
+                        ..
+                    },
+                    value: AstNode {
+                        kind: ScalarExpressionKind::Value(AstNode {
+                            kind: ValueExpressionKind::Literal(Value::Bool(true)),
+                            ..
+                        }),
+                        ..
+                    },
+                }) if op == expected_op
+            ),
+            "unexpected predicate for {query}: {:?}",
+            pipeline_predicate(&query_ast, 0)
+        );
+    }
+
+    let Statement::Pipeline(contains_query) =
+        parse("MATCH (b:Memory) WHERE b.title CONTAINS 'a' + 'b' RETURN b").unwrap()
+    else {
+        panic!("expected pipeline");
+    };
+    assert!(matches!(
+        pipeline_predicate(&contains_query, 0),
+        Some(PropertyPredicate::ExpressionContains { .. })
+    ));
+
+    let Statement::Pipeline(return_query) = parse(
+        "MATCH (b:Memory) RETURN lower(b.title) STARTS WITH 'a' AS p, lower(b.title) ENDS WITH $s AS e",
+    )
+    .unwrap() else {
+        panic!("expected pipeline");
+    };
+    let returns = &pipeline_return(&return_query).items;
+    assert!(
+        matches!(
+            &returns[0].expression.kind,
+            ReturnExpressionKind::Value(AstNode {
+                kind: ScalarExpressionKind::Binary {
+                    op: ScalarBinaryOp::StartsWith,
+                    ..
+                },
+                ..
+            })
+        ),
+        "unexpected return[0]: {:?}",
+        returns[0].expression.kind
+    );
+    assert!(
+        matches!(
+            &returns[1].expression.kind,
+            ReturnExpressionKind::Value(AstNode {
+                kind: ScalarExpressionKind::Binary {
+                    op: ScalarBinaryOp::EndsWith,
+                    ..
+                },
+                ..
+            })
+        ),
+        "unexpected return[1]: {:?}",
+        returns[1].expression.kind
+    );
+
+    // Invalid missing WITH must still fail to parse.
+    assert!(parse("MATCH (b:Memory) WHERE lower(b.title) STARTS 'a' RETURN b").is_err());
+    assert!(parse("MATCH (b:Memory) WHERE b.title ENDS 'a' RETURN b").is_err());
+}
+
+#[test]
 fn parses_regex_match_predicate() {
     let statement =
         parse("MATCH (m:Memory)-[:HAS_LABEL]->(l:Label) WHERE l.name =~ $pattern RETURN m")
@@ -4336,4 +4542,162 @@ fn parses_relationship_type_disjunctions() {
             && debug.contains("rel_type_disjunction: [\"A\", \"B\"]"),
         "{debug}"
     );
+}
+
+#[test]
+fn parses_create_node_table_with_columns_and_primary_key() {
+    let stmt = parse("CREATE NODE TABLE Person(id STRING, age INT64, score DOUBLE DEFAULT 0.0, PRIMARY KEY(id));").unwrap();
+    assert_eq!(
+        stmt,
+        Statement::CreateNodeTableWithSchema(CreateNodeTable {
+            name: "Person".to_string(),
+            if_not_exists: false,
+            columns: vec![
+                NodeTableColumn {
+                    name: "id".to_string(),
+                    value_type: SchemaPropertyType::String,
+                    nullable: false,
+                    default: None,
+                },
+                NodeTableColumn {
+                    name: "age".to_string(),
+                    value_type: SchemaPropertyType::Int,
+                    nullable: true,
+                    default: None,
+                },
+                NodeTableColumn {
+                    name: "score".to_string(),
+                    value_type: SchemaPropertyType::Float,
+                    nullable: true,
+                    default: Some(hawdb_core::PropertyDefault::Value(Value::Float(0.0))),
+                },
+            ],
+            primary_key: Some("id".to_string()),
+        })
+    );
+
+    let stmt = parse("CREATE NODE TABLE IF NOT EXISTS Probe(id STRING, PRIMARY KEY(id))").unwrap();
+    assert!(matches!(
+        stmt,
+        Statement::CreateNodeTableWithSchema(CreateNodeTable {
+            name,
+            if_not_exists: true,
+            primary_key: Some(pk),
+            ..
+        }) if name == "Probe" && pk == "id"
+    ));
+
+    // Unsupported types, composite PK, multiple PK, unknown PK column, empty body must fail closed.
+    for (bad, needle) in [
+        (
+            "CREATE NODE TABLE T(id STRING, ts TIMESTAMP, PRIMARY KEY(id))",
+            "unsupported column type 'TIMESTAMP'",
+        ),
+        (
+            "CREATE NODE TABLE T(a STRING, b STRING, PRIMARY KEY(a, b))",
+            "composite PRIMARY KEY",
+        ),
+        (
+            "CREATE NODE TABLE T(a STRING PRIMARY KEY, b STRING PRIMARY KEY)",
+            "multiple PRIMARY KEY",
+        ),
+        (
+            "CREATE NODE TABLE T(a STRING, PRIMARY KEY(missing))",
+            "unknown column 'missing'",
+        ),
+        ("CREATE NODE TABLE T()", "cannot be empty"),
+        (
+            "CREATE NODE TABLE T(id STRING, UNIQUE(id))",
+            "not supported",
+        ),
+        (
+            "CREATE NODE TABLE T(id STRING, created INT DEFAULT $x)",
+            "DEFAULT",
+        ),
+    ] {
+        let err = parse(bad).unwrap_err().to_string();
+        assert!(
+            err.contains(needle),
+            "expected '{needle}' in error for `{bad}`, got: {err}"
+        );
+    }
+}
+
+#[test]
+fn parses_inline_relationship_where_predicates() {
+    for query in [
+        "MATCH (a)-[r:RELATES_TO*1..3 WHERE r.rel_start <= $t AND (r.rel_end IS NULL OR r.rel_end > $t)]->(b) RETURN b",
+        "MATCH (a)-[r:A|B*1..3 {active: true} WHERE r.w >= 2]->(b) RETURN b",
+        "MATCH (a)-[r:T WHERE r.w > 0]->(b) RETURN b",
+        "MATCH (a)-[:T*1..2 WHERE true]->(b) RETURN b",
+    ] {
+        let parsed = parse(query).unwrap_or_else(|err| panic!("{query}: {err}"));
+        let debug = format!("{parsed:?}");
+        assert!(debug.contains("predicate: AstNode {"), "{query}: {debug}");
+    }
+    // Without an inline WHERE, Debug omits the new field for corpus stability.
+    let plain = format!("{:?}", parse("MATCH (a)-[r:T]->(b) RETURN b").unwrap());
+    assert!(!plain.contains("predicate: AstNode"), "{plain}");
+
+    // Inline WHERE is rejected in EXISTS relationship subqueries and does not
+    // mis-lower one-hop existence predicates.
+    assert!(
+        parse("MATCH (a), (b) WHERE EXISTS { MATCH (a)-[:T WHERE true]->(b) } RETURN a").is_err()
+    );
+    let one_hop_where = format!(
+        "{:?}",
+        parse("MATCH (a) WHERE (a)-[:T WHERE true]->() RETURN a").unwrap()
+    );
+    assert!(
+        !one_hop_where.contains("RelationshipExists"),
+        "{one_hop_where}"
+    );
+}
+
+#[test]
+fn parses_list_quantifier_expressions() {
+    for (query, expected) in [
+        (
+            "UNWIND [1] AS _ RETURN all(x IN [1, 2] WHERE x > 0) AS ok",
+            "quantifier: All",
+        ),
+        (
+            "UNWIND [1] AS _ RETURN any(x IN [1, 2] WHERE x > 1) AS ok",
+            "quantifier: Any",
+        ),
+        (
+            "UNWIND [1] AS _ RETURN none(x IN [1, 2] WHERE x < 0) AS ok",
+            "quantifier: None",
+        ),
+        (
+            "UNWIND [1] AS _ RETURN single(x IN [1, 2] WHERE x = 2) AS ok",
+            "quantifier: Single",
+        ),
+        (
+            "MATCH p = (a:N)-[:T*1..3]->(b:N) WHERE all(r IN relationships(p) WHERE r.rel_start <= $t) RETURN b.id",
+            "quantifier: All",
+        ),
+        (
+            "MATCH p = (a:N)-[:T*1..3]->(b:N) WHERE NOT all(r IN relationships(p) WHERE r.active = true) RETURN b.id",
+            "quantifier: All",
+        ),
+        (
+            "UNWIND [1] AS _ RETURN all(xs IN [[1, 2], [3, 4]] WHERE any(x IN xs WHERE x > 2)) AS ok",
+            "quantifier: Any",
+        ),
+    ] {
+        let parsed = parse(query).unwrap_or_else(|err| panic!("{query}: {err}"));
+        let debug = format!("{parsed:?}");
+        assert!(debug.contains(expected), "{query}: {debug}");
+    }
+
+    // Quantifier names remain valid identifiers and aliases.
+    for query in [
+        "MATCH (all:N) RETURN all.id AS any",
+        "MATCH (any:N) RETURN any.id AS none, 1 AS single, 2 AS all",
+    ] {
+        let parsed = parse(query).unwrap_or_else(|err| panic!("{query}: {err}"));
+        let debug = format!("{parsed:?}");
+        assert!(!debug.contains("ListQuantifier"), "{query}: {debug}");
+    }
 }

@@ -403,19 +403,29 @@ fn refused_admission_applies_nothing_and_never_waits_unboundedly() {
     assert_eq!(refusal.waited, None);
 
     // A bounded wait ends with the typed refusal and the time queued.
+    let wait = Duration::from_millis(30);
     let started = Instant::now();
     let error = apply(
         &handle,
-        &RuntimeTaskContext::default().with_admission_wait(Duration::from_millis(30)),
+        &RuntimeTaskContext::default().with_admission_wait(wait),
     )
     .unwrap_err();
+    let elapsed = started.elapsed();
     let HawDBError::RuntimeAdmissionRefused(refusal) = error else {
         panic!("expected an admission refusal, got {error:?}");
     };
-    assert!(refusal
+    assert!(
+        elapsed >= wait,
+        "admission wait returned before its deadline: elapsed={elapsed:?}, wait={wait:?}"
+    );
+    let waited = refusal
         .waited
-        .is_some_and(|waited| waited >= Duration::from_millis(30)));
-    assert!(started.elapsed() < PROMPT);
+        .expect("expired wait refusal must report time spent queued");
+    assert!(
+        waited <= elapsed,
+        "reported queued time {waited:?} cannot exceed elapsed call duration {elapsed:?}"
+    );
+    assert!(elapsed < PROMPT);
 
     drop(held);
     assert_eq!(installed(&handle), 0);
@@ -839,17 +849,11 @@ fn resize(governor: &RuntimeGovernor, cpus: usize, capacity: u64) {
     assert_eq!(governor.snapshot().limits.memory_capacity_bytes, capacity);
 }
 
-/// The apply's requirement on a default configuration: the blocking-operator
-/// memory of the migration batch plus the checkpoint working-memory floor.
+/// The apply's requirement on a default configuration: the checkpoint
+/// working-memory floor alone (no fixed `blocking_operator_bytes` migration
+/// share, #2101).
 fn apply_requirement() -> u64 {
-    u64::try_from(
-        DatabaseConfig::default()
-            .execution_memory
-            .blocking_operator_bytes
-            .get(),
-    )
-    .unwrap()
-        + crate::CHECKPOINT_WORKING_MEMORY_FLOOR_BYTES
+    crate::CHECKPOINT_WORKING_MEMORY_FLOOR_BYTES
 }
 
 fn commit_epoch(handle: &EmbeddedStoreHandle) -> u64 {
@@ -893,8 +897,11 @@ fn apply_capacity_requirement_is_the_refusal_line() {
             .unwrap(),
         required
     );
-    // More than a plain explicit checkpoint, by the migration share.
-    assert!(required > handle.explicit_checkpoint_capacity_required_bytes());
+    // Matches a plain explicit checkpoint: no fixed migration share (#2101).
+    assert_eq!(
+        required,
+        handle.explicit_checkpoint_capacity_required_bytes()
+    );
     let epoch = commit_epoch(&handle);
     let started = Instant::now();
     let refusal = admission_refusal(
@@ -919,6 +926,16 @@ fn apply_capacity_requirement_is_the_refusal_line() {
     let report = apply(&handle, &RuntimeTaskContext::default()).unwrap();
     assert_eq!(applied(&report), [1, 2]);
     assert!(report.checkpointed, "{report:?}");
+    let memory_report = handle
+        .read_store()
+        .unwrap()
+        .graph
+        .database()
+        .synchronous_schema_checkpoint_memory_report();
+    assert!(
+        memory_report.explicit_last_peak_bytes > 0,
+        "expected incremental working-memory charge during apply: {memory_report:?}"
+    );
     assert_eq!(unserved(&handle), Vec::new());
     assert!(uses_key_index(&handle));
 }
@@ -938,23 +955,31 @@ fn apply_under_memory_pressure_is_refused_retryably_and_applies_nothing() {
     let crowd = governor
         .try_admit(RuntimeWorkRequest::foreground_query(32 << 20, 0).with_blocking(false))
         .unwrap();
+    let wait = Duration::from_millis(30);
+    let started = Instant::now();
     let refusal = admission_refusal(
         apply(
             &handle,
-            &RuntimeTaskContext::default().with_admission_wait(Duration::from_millis(30)),
+            &RuntimeTaskContext::default().with_admission_wait(wait),
         )
         .unwrap_err(),
     );
+    let elapsed = started.elapsed();
     assert_eq!(refusal.code, "memory_saturated");
     assert!(refusal.retryable, "{refusal:?}");
-    // The deadline is set before the wait's own clock starts, so `waited`
-    // can fall a few microseconds short of the configured 30 ms; a 1 ms
-    // tolerance still catches a refusal that did not wait at all.
+    // The deadline is set before queueing begins, so `waited` can be shorter
+    // than `wait` under scheduling jitter while `elapsed >= wait` proves the
+    // call waited through its deadline and `waited.is_some()` proves it queued.
     assert!(
-        refusal
-            .waited
-            .is_some_and(|waited| waited >= Duration::from_millis(29)),
-        "{refusal:?}"
+        elapsed >= wait,
+        "admission wait returned before its deadline: elapsed={elapsed:?}, wait={wait:?}, {refusal:?}"
+    );
+    let waited = refusal
+        .waited
+        .expect("expired wait refusal must report time spent queued");
+    assert!(
+        waited <= elapsed,
+        "reported queued time {waited:?} cannot exceed elapsed call duration {elapsed:?}, {refusal:?}"
     );
     // The default context refuses at once.
     let refusal = admission_refusal(apply(&handle, &RuntimeTaskContext::default()).unwrap_err());
@@ -967,6 +992,16 @@ fn apply_under_memory_pressure_is_refused_retryably_and_applies_nothing() {
     let report = apply(&handle, &RuntimeTaskContext::default()).unwrap();
     assert_eq!(applied(&report), [1, 2]);
     assert!(report.checkpointed, "{report:?}");
+    let memory_report = handle
+        .read_store()
+        .unwrap()
+        .graph
+        .database()
+        .synchronous_schema_checkpoint_memory_report();
+    assert!(
+        memory_report.explicit_last_peak_bytes > 0,
+        "expected incremental working-memory charge during apply: {memory_report:?}"
+    );
     assert_eq!(unserved(&handle), Vec::new());
     assert!(uses_key_index(&handle));
 }
@@ -1109,7 +1144,7 @@ fn apply_waiting_for_a_held_io_slot_suspends_nothing_and_lets_writers_commit() {
     assert_eq!(count_k3(&handle).unwrap(), NODES / 8 + 1);
 }
 
-/// An oversized record makes the post-schema checkpoint's charge beyond the
+/// Row-key planning makes the post-schema checkpoint's charge beyond the
 /// admitted floor be refused partway through: the apply still returns `Ok`
 /// with the migrations applied, `checkpointed == false` and a typed,
 /// retryable `ResourceBudgetExceeded` (never `Storage`); the handle is not
@@ -1120,8 +1155,12 @@ fn oversized_record_checkpoint_refusal_is_typed_and_retried() {
     let required = apply_requirement();
     let governor = pinned_governor(4, 2, 2 << 30);
     let handle = open_with_governor(&root, &governor);
-    // One ~12 MB node (#2081), beyond one canonical segment: its writer
-    // buffers need about 24 MB, more than the floor covers.
+    {
+        let mut store = handle.write_store().unwrap();
+        let db = store.graph_mut().database_mut();
+        crate::test_checkpoint_fixture::add_checkpoint_key_delta(db);
+    }
+    // Exercise an oversized canonical record before row-page planning.
     let properties = (0..200)
         .map(|index| format!("p{index}: $value"))
         .collect::<Vec<_>>()
@@ -1136,12 +1175,13 @@ fn oversized_record_checkpoint_refusal_is_typed_and_retried() {
             &BTreeMap::from([("value".into(), Value::String("o".repeat(60_000)))]),
         )
         .unwrap();
-    // The capacity covers the apply's admission and the oversized record's
-    // memory beyond the floor, but other work holds all of it except 4 MiB
-    // beside the admission: the governor refuses that charge retryably.
+    // Other work leaves only 256 KiB beyond the apply's admission and floor,
+    // so the row-key planning charge is refused retryably.
     resize(&governor, 4, required + (32 << 20));
     let other = governor
-        .try_admit(RuntimeWorkRequest::foreground_query(28 << 20, 0).with_blocking(false))
+        .try_admit(
+            RuntimeWorkRequest::foreground_query((32 << 20) - (256 << 10), 0).with_blocking(false),
+        )
         .unwrap();
     let report = apply(&handle, &RuntimeTaskContext::default()).unwrap();
     assert_eq!(applied(&report), [1, 2], "{report:?}");
@@ -1152,7 +1192,10 @@ fn oversized_record_checkpoint_refusal_is_typed_and_retried() {
     let HawDBError::ResourceBudgetExceeded(refused) = error else {
         panic!("a mid-checkpoint refusal must stay typed, got {error:?}");
     };
-    assert_eq!(refused.memory_class, Some("checkpoint_working_memory"));
+    assert_eq!(
+        refused.memory_class,
+        Some(hawdb_core::MemoryClass::CheckpointWorkingMemory)
+    );
     assert_eq!(error.code(), "resource_budget_exceeded");
     assert!(refused.retryable, "{refused:?}");
     assert!(error.is_retryable());

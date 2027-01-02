@@ -58,6 +58,7 @@ impl Binder<'_> {
         }
     }
 
+    #[cfg_attr(not(target_arch = "wasm32"), stacksafe::stacksafe)]
     fn expression(&mut self, expression: &Expr, depth: usize) -> Result<Value> {
         self.admit(depth)?;
         match &expression.kind {

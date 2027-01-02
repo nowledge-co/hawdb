@@ -309,3 +309,33 @@ fn load_csv_plans_report_their_retained_heap_bytes() {
         Some(source_bytes + operation_bytes)
     );
 }
+
+#[test]
+fn batch_temporal_values_fingerprint_and_report_retained_bytes() {
+    use hawdb_core::{RetainedHeapBytes, TemporalFunction, TemporalKind};
+    let value = BatchMutationValue::Temporal {
+        function: TemporalFunction::Construct(TemporalKind::DateTime),
+        arguments: vec![BatchMutationValue::Map(BTreeMap::from([(
+            "epochMillis".to_string(),
+            to_integer(row("ms")),
+        )]))],
+    };
+    assert!(value.retained_heap_bytes().unwrap() > 0);
+    let plan = crate::PhysicalPlan::LoadCsvMutation {
+        source: LoadCsvSource {
+            location: CsvLocation::Parameter("f".to_string()),
+            with_headers: true,
+            field_terminator: b',',
+            variable: "row".to_string(),
+        },
+        operation: BatchMutationOperation::CreateNode {
+            label: "Event".to_string(),
+            properties: BTreeMap::from([("at".to_string(), value)]),
+        },
+    };
+    let fingerprint = plan.instance_fingerprint();
+    assert!(
+        fingerprint.contains("datetime({11:epochMillis:toInteger(row.2:ms)})"),
+        "{fingerprint}"
+    );
+}

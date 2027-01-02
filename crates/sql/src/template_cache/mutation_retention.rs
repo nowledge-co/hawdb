@@ -14,7 +14,7 @@ use std::mem::{align_of, size_of};
 
 pub(super) fn heap_charge(key: &String, template: &PreparedPostgresStatement) -> Option<usize> {
     let statement = match &template.statement {
-        SqlStatement::Insert(insert) => sum([
+        SqlStatement::Insert(insert) | SqlStatement::InsertOverriding { insert, .. } => sum([
             table(&insert.table),
             vector(&insert.columns, string),
             vector(&insert.rows, |row| vector(row, value)),
@@ -46,12 +46,17 @@ pub(super) fn heap_charge(key: &String, template: &PreparedPostgresStatement) ->
     };
     sum([
         Some(key.capacity()),
-        // Arc owns its two counters and the complete inline template.
+        // Arc owns its two counters, the inline template, and the lazy
+        // identity slot + conservative QueryIdentity reservation.
         Some(
-            size_of::<PreparedPostgresStatement>()
-                + 2 * size_of::<usize>()
+            size_of::<super::CachedMutationTemplate>()
+                + size_of::<super::BoundRelationalPlanSlot>()
+                + size_of::<PreparedPostgresStatement>()
+                + size_of::<std::sync::OnceLock<std::sync::Arc<dyn std::any::Any + Send + Sync>>>()
+                + 4 * size_of::<usize>()
                 + align_of::<PreparedPostgresStatement>()
-                - 1,
+                - 1
+                + key.len().saturating_mul(2).saturating_add(256),
         ),
         template
             .parameters
@@ -93,12 +98,23 @@ fn column(value: &SqlColumnRef) -> Option<usize> {
 fn value(value: &SqlValue) -> Option<usize> {
     match value {
         SqlValue::Literal(Value::String(text)) => string(text),
+        SqlValue::Literal(Value::Binary(bytes)) => Some(bytes.capacity()),
+        SqlValue::Literal(Value::Duration(_)) => Some(size_of::<hawdb_core::temporal::Duration>()),
         SqlValue::Literal(
-            Value::Null | Value::Bool(_) | Value::Int(_) | Value::Float(_) | Value::Uuid(_),
+            Value::Null
+            | Value::Bool(_)
+            | Value::Int(_)
+            | Value::Float(_)
+            | Value::Decimal(_)
+            | Value::Uuid(_)
+            | Value::Date(_)
+            | Value::LocalTime(_)
+            | Value::LocalDateTime(_)
+            | Value::DateTime(_),
         )
         | SqlValue::Parameter(_) => Some(0),
         SqlValue::Expression(expr) => boxed_expression(expr),
-        SqlValue::Literal(_) => None,
+        SqlValue::Literal(Value::Vector(_) | Value::List(_) | Value::Map(_)) => None,
     }
 }
 
@@ -131,8 +147,9 @@ fn expression(expr: &Expr) -> Option<usize> {
     match &expr.kind {
         ExprKind::Column(item) => column(item),
         ExprKind::Value(item) => value(item),
-        ExprKind::CurrentTimestamp(_) => Some(0),
+        ExprKind::CurrentTimestamp(_) | ExprKind::Default => Some(0),
         ExprKind::Arithmetic { left, right, .. }
+        | ExprKind::JsonExtract { left, right, .. }
         | ExprKind::And(left, right)
         | ExprKind::Or(left, right)
         | ExprKind::Compare { left, right, .. } => {
@@ -164,6 +181,14 @@ fn expression(expr: &Expr) -> Option<usize> {
                 SqlFunctionArgument::Wildcard => Some(0),
             }),
             optional(filter, |expr| boxed_expression(expr)),
+        ]),
+        ExprKind::Window {
+            arguments, window, ..
+        } => sum([
+            Some(size_of::<crate::SqlWindowSpec>()),
+            vector(arguments, expression),
+            vector(&window.partition_by, expression),
+            vector(&window.order_by, |item| expression(&item.expression)),
         ]),
         ExprKind::InList { left, values, .. } => {
             sum([boxed_expression(left), vector(values, expression)])
@@ -199,5 +224,82 @@ mod tests {
         let ddl =
             crate::prepare_postgres_sql("CREATE TABLE items (id BIGINT PRIMARY KEY)").unwrap();
         assert!(heap_charge(&key, &ddl).is_none());
+    }
+
+    #[test]
+    fn value_heap_charge_accepts_decimal_temporal_binary_duration_and_rejects_composites() {
+        let insert = "INSERT INTO order_line VALUES ($1, $2, $3, $4, $5, 1, 1, 10.5)";
+        let template = crate::prepare_postgres_sql(insert).unwrap();
+        assert!(heap_charge(&insert.to_string(), &template).is_some());
+
+        assert_eq!(
+            value(&SqlValue::Literal(Value::Decimal(
+                hawdb_core::Decimal::new(105, 1).unwrap()
+            ))),
+            Some(0)
+        );
+        assert_eq!(
+            value(&SqlValue::Literal(Value::Date(
+                hawdb_core::temporal::Date::from_calendar_date(
+                    2026,
+                    hawdb_core::temporal::Month::December,
+                    28
+                )
+                .unwrap()
+            ))),
+            Some(0)
+        );
+        assert_eq!(
+            value(&SqlValue::Literal(Value::LocalTime(
+                hawdb_core::temporal::Time::from_hms(12, 30, 0).unwrap()
+            ))),
+            Some(0)
+        );
+        assert_eq!(
+            value(&SqlValue::Literal(Value::LocalDateTime(
+                hawdb_core::temporal::PlainDateTime::new(
+                    hawdb_core::temporal::Date::from_calendar_date(
+                        2026,
+                        hawdb_core::temporal::Month::December,
+                        28
+                    )
+                    .unwrap(),
+                    hawdb_core::temporal::Time::from_hms(12, 30, 0).unwrap(),
+                )
+            ))),
+            Some(0)
+        );
+        assert_eq!(
+            value(&SqlValue::Literal(Value::DateTime(
+                hawdb_core::temporal::OffsetDateTime::UNIX_EPOCH
+            ))),
+            Some(0)
+        );
+        let mut bytes = Vec::with_capacity(64);
+        bytes.extend_from_slice(b"abc");
+        assert_eq!(value(&SqlValue::Literal(Value::Binary(bytes))), Some(64));
+        assert_eq!(
+            value(&SqlValue::Literal(Value::Duration(Box::new(
+                hawdb_core::temporal::Duration::from_parts(0, 0, 1_000_000_000).unwrap()
+            )))),
+            Some(size_of::<hawdb_core::temporal::Duration>())
+        );
+
+        assert_eq!(
+            value(&SqlValue::Literal(Value::List(vec![Value::Int(1)]))),
+            None
+        );
+        assert_eq!(
+            value(&SqlValue::Literal(Value::Map(
+                std::collections::BTreeMap::new()
+            ))),
+            None
+        );
+        assert_eq!(
+            value(&SqlValue::Literal(Value::Vector(
+                hawdb_core::Vector::new(&[1.0]).unwrap()
+            ))),
+            None
+        );
     }
 }

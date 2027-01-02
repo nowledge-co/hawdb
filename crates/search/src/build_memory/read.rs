@@ -37,12 +37,22 @@ impl hawdb_core::RuntimeMemoryPermit for ReaderMemory {
 
 impl ReaderMemory {
     pub(crate) fn shares_governor_with(&self, permit: &RuntimePermit) -> bool {
-        matches!(&self._host, ReadMemoryFunding::Retained(host) if host.shares_governor_with(permit))
+        match &self._host {
+            ReadMemoryFunding::Retained(host) => host.shares_governor_with(permit),
+            ReadMemoryFunding::Incremental { governor, .. } => {
+                governor.shares_governor_with(permit)
+            }
+            ReadMemoryFunding::Scoped { .. } => false,
+        }
     }
 }
 
 enum ReadMemoryFunding {
     Retained(RuntimeRetainedMemory),
+    Incremental {
+        governor: hawdb_qos::RuntimeGovernor,
+        _working: Box<dyn hawdb_core::RuntimeMemoryPermit>,
+    },
     Scoped {
         _working: Option<Box<dyn hawdb_core::RuntimeMemoryPermit>>,
     },
@@ -51,13 +61,17 @@ impl std::fmt::Debug for ReadMemoryFunding {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(match self {
             Self::Retained(_) => "retained governor capacity",
+            Self::Incremental { .. } => "incremental maintenance floor capacity",
             Self::Scoped { .. } => "scoped operation capacity",
         })
     }
 }
 impl ReaderMemory {
     pub(crate) fn requires_execution(&self) -> bool {
-        matches!(self._host, ReadMemoryFunding::Retained(_))
+        matches!(
+            self._host,
+            ReadMemoryFunding::Retained(_) | ReadMemoryFunding::Incremental { .. }
+        )
     }
 }
 
@@ -114,7 +128,7 @@ impl ReadAdmission<'_> {
     pub(crate) fn validate_mode(&self) -> Result<()> {
         if self.is_synchronous()
             && (self.task.has_resource_controllers()
-                || self.memory.host_admission.is_some()
+                || self.memory.is_host_governed()
                 || self.task.memory_reservation().is_none())
         {
             return Err(HawDBError::Execution(
@@ -130,11 +144,21 @@ impl ReadAdmission<'_> {
         let host_bytes = u64::try_from(host_bytes)
             .map_err(|_| HawDBError::Execution("reader capacity exceeds u64".into()))?;
         let host = match self.permit {
-            ReadPermit::Governed(permit) => ReadMemoryFunding::Retained(
-                permit
-                    .reserve_retained_memory(host_bytes)
-                    .map_err(HawDBError::from_execution_error)?,
-            ),
+            ReadPermit::Governed(permit) => {
+                match super::HostMemoryReservation::reserve(permit, host_bytes)
+                    .map_err(HawDBError::from_execution_error)?
+                {
+                    super::HostMemoryReservation::Retained(retained) => {
+                        ReadMemoryFunding::Retained(retained)
+                    }
+                    super::HostMemoryReservation::Incremental(incremental) => {
+                        ReadMemoryFunding::Incremental {
+                            governor: permit.governor(),
+                            _working: incremental,
+                        }
+                    }
+                }
+            }
             ReadPermit::Synchronous(_) => ReadMemoryFunding::Scoped {
                 _working: self
                     .task
@@ -287,7 +311,10 @@ impl<'execution> ReadAdmission<'execution> {
                 Some(self.task),
             )? != range.checksum
             {
-                return Err(HawDBError::Storage("reader range checksum mismatch".into()));
+                return Err(HawDBError::SearchProjectionIntegrity {
+                    detail: "reader range checksum mismatch".into(),
+                    artifact: None,
+                });
             }
             Ok(())
         })?;

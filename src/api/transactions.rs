@@ -4,6 +4,7 @@
 //! Transaction execution, commit and SQL session control.
 
 use super::*;
+use hawdb_executor::runtime_admission::RuntimeAdmissionPlan;
 
 impl DatabaseTransactionRuntime {
     pub(super) fn from_database(db: &Database) -> Result<Self> {
@@ -24,16 +25,15 @@ impl DatabaseTransactionRuntime {
             instance_identity: db.instance_identity()?,
             session_config,
             optimizer: runtime.optimizer.clone(),
-            plan_cache: SharedState::new(PlanCache::with_byte_limits(
-                db.config.max_plan_cache_entries,
-                Some(db.config.max_physical_plan_cache_bytes),
-                Some(db.config.max_physical_plan_cache_entry_bytes),
-            )),
+            plan_cache: std::sync::OnceLock::new(),
             relational_plan_template_cache: Arc::clone(&runtime.relational_plan_template_cache),
-            optimizer_planning_cache: SharedState::new(
-                runtime.optimizer_planning_cache.borrow().clone(),
-            ),
-            config: db.config.clone(),
+            source_optimizer_planning_cache: Arc::clone(&runtime.optimizer_planning_cache),
+            optimizer_planning_cache: std::sync::OnceLock::new(),
+            config: {
+                let mut config = db.config.clone();
+                config.relational_index_mode = runtime.store.relational_index_mode();
+                config
+            },
             system_variables,
             branch_catalog_path: db.branch_catalog_path_from_runtime(&runtime).ok(),
             current_branch: db.current_branch_from_runtime(&runtime),
@@ -77,39 +77,74 @@ impl DatabaseTransactionRuntime {
         Ok(())
     }
 
+    pub(super) fn plan_cache(&self) -> &SharedState<PlanCache> {
+        self.plan_cache.get_or_init(|| {
+            SharedState::new(PlanCache::with_byte_limits(
+                self.config.max_plan_cache_entries,
+                Some(self.config.max_physical_plan_cache_bytes),
+                Some(self.config.max_physical_plan_cache_entry_bytes),
+            ))
+        })
+    }
+
+    pub(super) fn optimizer_planning_cache(&self) -> &SharedState<OptimizerPlanningCache> {
+        self.optimizer_planning_cache
+            .get_or_init(|| SharedState::new(self.source_optimizer_planning_cache.borrow().clone()))
+    }
+
     pub(super) fn ensure_writable(&self, store: &GraphStore) -> Result<()> {
         store.ensure_usable()?;
-        if self.config.read_only {
-            return Err(HawDBError::Execution(
-                "database is opened in read-only mode".to_string(),
-            ));
-        }
-        Ok(())
+        store.ensure_writes_allowed()?;
+        self.config.ensure_write_mode()
     }
 }
 
 impl DatabaseTransactionState {
     pub(super) fn from_database(db: &Database) -> Result<Self> {
+        Self::from_database_with_options(db, &TransactionOptions::default())
+    }
+
+    pub(super) fn from_database_with_options(
+        db: &Database,
+        options: &TransactionOptions,
+    ) -> Result<Self> {
         let runtime = db.runtime.get()?;
         let (_, pin) = Database::pin_runtime_read_view(&runtime);
+        let transaction_index_read_limits =
+            options.relational_index_read_limits.unwrap_or_else(|| {
+                transaction_relational_index_read_limits_from_database_config(&db.config)
+            });
+        let relational_index = runtime
+            .store
+            .begin_authoritative_relational_transaction_index_with_limits(
+                transaction_index_read_limits,
+            )
+            .map_err(|error| error.to_string());
+        let relational_rows = runtime
+            .store
+            .begin_authoritative_relational_transaction_rows()
+            .map_err(|error| error.to_string());
+        let pre_staged_eligible = relational_index.as_ref().is_ok_and(Option::is_none)
+            && relational_rows.as_ref().is_ok_and(Option::is_none)
+            && runtime.store.supports_pre_staged_relational_commit();
         Ok(Self {
             snapshot_pin: Some(pin),
             read_dependencies: None,
-            graph_transaction: Some(runtime.store.begin_mutation_transaction(&runtime.catalog)),
+            graph_transaction: Some(Box::new(
+                runtime.store.begin_mutation_transaction(&runtime.catalog),
+            )),
             relational_transaction: hawdb_storage::relational::RelationalTransaction::default(),
+            pending_relational: Vec::new(),
             relational_state: runtime.store.relational_state().clone(),
+            pre_staged_eligible,
+            pre_staged_changed_keys: Vec::new(),
+            pre_staged_outcomes: Vec::new(),
             append_transaction: hawdb_storage::append_table::AppendTransaction::default(),
             append_state: runtime.store.append_state().clone(),
             pending_generated_append_tables: BTreeSet::new(),
             relational_returning: Vec::new(),
-            relational_index: runtime
-                .store
-                .begin_authoritative_relational_transaction_index()
-                .map_err(|error| error.to_string()),
-            relational_rows: runtime
-                .store
-                .begin_authoritative_relational_transaction_rows()
-                .map_err(|error| error.to_string()),
+            relational_index,
+            relational_rows,
             sql_clock: hawdb_core::temporal::statement_now(),
             base_graph_change_commit_epoch: runtime.store.graph_change_commit_epoch_unchecked(),
             graph_change_guard: None,
@@ -137,6 +172,10 @@ impl DatabaseTransactionState {
         self.read_dependencies.take();
         self.graph_transaction.take();
         self.relational_transaction.writes.clear();
+        self.pending_relational.clear();
+        self.pre_staged_eligible = false;
+        self.pre_staged_changed_keys.clear();
+        self.pre_staged_outcomes.clear();
         self.append_transaction.writes.clear();
         self.pending_generated_append_tables.clear();
         self.relational_returning.clear();
@@ -152,13 +191,21 @@ impl DatabaseTransactionState {
             .restore(savepoint);
     }
 
+    pub(super) fn take_for_commit_boxed(&mut self) -> Box<Self> {
+        Box::new(self.take_for_commit())
+    }
+
     pub(super) fn take_for_commit(&mut self) -> Self {
         Self {
             read_dependencies: self.read_dependencies.take(),
             snapshot_pin: self.snapshot_pin.take(),
             graph_transaction: self.graph_transaction.take(),
             relational_transaction: std::mem::take(&mut self.relational_transaction),
+            pending_relational: std::mem::take(&mut self.pending_relational),
             relational_state: std::mem::take(&mut self.relational_state),
+            pre_staged_eligible: std::mem::replace(&mut self.pre_staged_eligible, false),
+            pre_staged_changed_keys: std::mem::take(&mut self.pre_staged_changed_keys),
+            pre_staged_outcomes: std::mem::take(&mut self.pre_staged_outcomes),
             append_transaction: std::mem::take(&mut self.append_transaction),
             append_state: std::mem::take(&mut self.append_state),
             pending_generated_append_tables: std::mem::take(
@@ -189,7 +236,11 @@ impl DatabaseTransactionState {
 
     pub(super) fn stage_sparse_authoritative_relational_statement(
         &self,
-        transaction: hawdb_storage::relational::RelationalTransaction,
+        transaction: &hawdb_storage::relational::RelationalTransaction,
+        statement_index_context: &hawdb_storage::relational_index_view::RelationalIndexReadContext,
+        shared_statement_context: Option<
+            &hawdb_storage::relational_index_view::RelationalIndexReadContext,
+        >,
         capture_mutation_rows: bool,
     ) -> Result<Option<SparseRelationalStatementStage>> {
         let rows = match &self.relational_rows {
@@ -201,18 +252,10 @@ impl DatabaseTransactionState {
                 )));
             }
         };
-        let index = match &self.relational_index {
-            Ok(Some(index)) => index,
-            Ok(None) => {
-                return Err(HawDBError::StorageIntegrity(
-                    "authoritative transaction index view is unavailable".to_string(),
-                ));
-            }
-            Err(error) => {
-                return Err(HawDBError::StorageIntegrity(format!(
-                    "authoritative transaction index view could not be pinned: {error}"
-                )));
-            }
+        let index = self.authoritative_relational_index()?;
+        let constraint_index = match shared_statement_context {
+            Some(outer) => statement_index_context.paired_constraint_index(index, outer),
+            None => statement_index_context.constraint_index(index),
         };
         let store = self
             .graph_transaction
@@ -220,11 +263,11 @@ impl DatabaseTransactionState {
             .expect("database transaction must own a graph workspace")
             .store();
         let (next, index_capture, row_capture, mutation_outcomes) = store
-            .stage_sparse_relational_transaction_statement(
+            .stage_sparse_relational_transaction_statement_ref(
                 &self.relational_state,
                 rows,
                 transaction,
-                index,
+                &constraint_index,
                 capture_mutation_rows,
             )
             .map_err(map_transaction_relational_error)?;
@@ -268,8 +311,8 @@ pub(super) fn prepare_graph_transaction_plan(
             store: transaction.store(),
             optimizer: &runtime.optimizer,
             config: &runtime.config,
-            cache: &runtime.plan_cache,
-            planning_cache: &runtime.optimizer_planning_cache,
+            cache: runtime.plan_cache(),
+            planning_cache: runtime.optimizer_planning_cache(),
             access_control: execution.access_control,
             optimizer_search,
             scoring: execution.scoring,
@@ -332,7 +375,7 @@ pub(super) fn execute_graph_transaction_plan(
         runtime.ensure_writable(transaction.store())?;
         let is_mutation_return =
             hawdb_executor::mutation::mutation_returns_rows(&optimized.physical_plan);
-        let mut mutation_limits = match &optimized.physical_plan {
+        let mut mutation_limits = match &*optimized.physical_plan {
             PhysicalPlan::SetNodePropertiesReturn {
                 returns: crate::planner::SetNodePropertiesReturnMode::Count { .. },
                 ..
@@ -395,18 +438,20 @@ pub(super) fn execute_graph_transaction_plan(
             ))
         };
         let execute = || {
-            if let PhysicalPlan::MatchSetExec(set) = &optimized.physical_plan {
+            if let PhysicalPlan::MatchSetExec(set) = &*optimized.physical_plan {
                 let mut outcome = executor::resolve_match_set(
                     set,
                     parameters,
                     transaction.catalog(),
                     transaction.store(),
+                    Some(transaction.creation_clock()),
                     mutation_limits,
                     hawdb_executor::result_delivery::OutputLimits::default(),
                     &runtime.config.execution_memory,
                     task_context,
                 )?;
                 let mut committed = executor::QueryCounters::default();
+                let mut returned_rows = std::mem::take(&mut outcome.rows);
                 let mutations = std::mem::take(&mut outcome.mutations);
                 if !mutations.is_empty() {
                     let summary = if is_mutation_return {
@@ -417,37 +462,47 @@ pub(super) fn execute_graph_transaction_plan(
                         transaction
                             .stage_mutations_without_commit_rows(mutations, staging_limits)?
                     } else {
-                        transaction.stage_mutations_with_limits(mutations, mutation_limits)?
+                        let summary =
+                            transaction.stage_mutations_with_limits(mutations, mutation_limits)?;
+                        returned_rows = summary.rows.clone();
+                        summary
                     };
                     committed = summary.counters;
                 }
                 let counters = outcome.counters(committed);
-                return finish(transaction, outcome.rows, counters);
+                return finish(transaction, returned_rows, counters);
             }
-            let staged = executor::stage_row_mutations(
-                &optimized.physical_plan,
-                parameters,
-                runtime.config.csv_import_policy().as_ref(),
-                mutation_limits,
-                &runtime.config.execution_memory,
-                task_context,
-            )?;
+            // Match autocommit: row-evaluated temporal values staged before
+            // commit observe the planning instant.
+            let staged =
+                hawdb_core::temporal::with_statement_clock(optimized.statement_clock, || {
+                    executor::stage_row_mutations(
+                        &optimized.physical_plan,
+                        parameters,
+                        runtime.config.csv_import_policy().as_ref(),
+                        mutation_limits,
+                        &runtime.config.execution_memory,
+                        task_context,
+                    )
+                })?;
             let summary = match staged {
                 Some(mut staged) => {
                     // Endpoints resolve against this transaction's working
                     // store, which already holds its earlier statements.
                     // Relationship CREATE and MERGE endpoints both resolve
                     // here.
+                    let read_store = crate::executor::store_adapter::GraphStoreExecutionAdapter(
+                        transaction.store(),
+                    );
                     staged.resolve_endpoints(
                         transaction.catalog(),
-                        transaction.store(),
+                        &read_store,
                         mutation_limits,
-                        &runtime.config.execution_memory,
                         task_context,
                     )?;
                     let (mutations, _charge) = staged.into_parts();
                     if matches!(
-                        &optimized.physical_plan,
+                        &*optimized.physical_plan,
                         PhysicalPlan::MutationReturn { .. }
                     ) {
                         transaction.stage_mutations_without_commit_rows(
@@ -462,21 +517,27 @@ pub(super) fn execute_graph_transaction_plan(
                 }
                 None => {
                     let command = if let PhysicalPlan::MutationReturn { mutation, .. } =
-                        &optimized.physical_plan
+                        &*optimized.physical_plan
                     {
+                        let read_store = crate::executor::store_adapter::GraphStoreExecutionAdapter(
+                            transaction.store(),
+                        );
                         Some(hawdb_executor::mutation::mutation_return_command(
                             mutation,
                             transaction.catalog(),
-                            transaction.store(),
+                            &read_store,
                             mutation_limits,
                             &runtime.config.execution_memory,
                             task_context,
                         )?)
                     } else if is_mutation_return {
+                        let read_store = crate::executor::store_adapter::GraphStoreExecutionAdapter(
+                            transaction.store(),
+                        );
                         hawdb_executor::mutation::materialize_node_mutation(
                             &optimized.physical_plan,
                             transaction.catalog(),
-                            transaction.store(),
+                            &read_store,
                             mutation_limits,
                             &runtime.config.execution_memory,
                             task_context,
@@ -485,10 +546,14 @@ pub(super) fn execute_graph_transaction_plan(
                         match executor::mutation_command(&optimized.physical_plan) {
                             Ok(command) => command,
                             Err(error) => {
+                                let read_store =
+                                    crate::executor::store_adapter::GraphStoreExecutionAdapter(
+                                        transaction.store(),
+                                    );
                                 match hawdb_executor::mutation::materialize_node_mutation(
                                     &optimized.physical_plan,
                                     transaction.catalog(),
-                                    transaction.store(),
+                                    &read_store,
                                     mutation_limits,
                                     &runtime.config.execution_memory,
                                     task_context,
@@ -512,15 +577,21 @@ pub(super) fn execute_graph_transaction_plan(
                     }
                 }
             };
-            let returned_rows = match &optimized.physical_plan {
+            let returned_rows = match &*optimized.physical_plan {
                 PhysicalPlan::CreateNodes { .. } => Some(summary.rows.clone()),
                 PhysicalPlan::MutationReturn { .. } => {
+                    let before_store = crate::executor::store_adapter::GraphStoreExecutionAdapter(
+                        statement_savepoint.store(),
+                    );
+                    let after_store = crate::executor::store_adapter::GraphStoreExecutionAdapter(
+                        transaction.store(),
+                    );
                     Some(hawdb_executor::mutation::project_mutation_plan_return_rows(
                         &optimized.physical_plan,
                         transaction.catalog(),
                         hawdb_executor::store::MutationReturnStores {
-                            before: statement_savepoint.store(),
-                            after: transaction.store(),
+                            before: &before_store,
+                            after: &after_store,
                         },
                         &summary.rows,
                         runtime.config.mutation_limits,
@@ -528,13 +599,18 @@ pub(super) fn execute_graph_transaction_plan(
                         task_context,
                     )?)
                 }
-                _ => executor::project_staged_mutation_return_rows(
-                    &optimized.physical_plan,
-                    transaction.catalog(),
-                    transaction.store(),
-                    &summary.rows,
-                    runtime.config.mutation_limits,
-                )?,
+                _ => {
+                    let read_store = crate::executor::store_adapter::GraphStoreExecutionAdapter(
+                        transaction.store(),
+                    );
+                    executor::project_staged_mutation_return_rows(
+                        &optimized.physical_plan,
+                        transaction.catalog(),
+                        &read_store,
+                        &summary.rows,
+                        runtime.config.mutation_limits,
+                    )?
+                }
             };
             finish(
                 transaction,
@@ -585,7 +661,8 @@ pub(super) fn execute_graph_transaction_plan(
                 execution
                     .scoring
                     .and_then(query_request::BoundScoringRequest::host_scorer),
-            ),
+            )
+            .with_process_memory_sampling(false),
             executor::ExecutionResources::new(catalog, store, &mut external),
         );
         profiled.map(|profiled| QueryOutput::from_query_rows(profiled.rows))
@@ -601,7 +678,7 @@ pub(super) fn execute_graph_transaction_plan(
 /// One statement-local preparation. Its borrowed request keeps parameters,
 /// authorization, scoring and the combined task context identical during replay.
 /// The transaction's admission remains held while locks are acquired.
-pub(super) struct PreparedGraphTransactionRequest<'a> {
+pub(crate) struct PreparedGraphTransactionRequest<'a> {
     pub(super) request: QueryRequest<'a>,
     pub(super) statement: cypher::Statement,
     pub(super) optimized: OptimizedQueryPlan,
@@ -692,16 +769,82 @@ impl<'a> PreparedGraphTransactionRequest<'a> {
         })
     }
 
+    pub(super) fn runtime_admission_plan(
+        &self,
+        runtime: &DatabaseTransactionRuntime,
+        state: &DatabaseTransactionState,
+    ) -> Result<RuntimeAdmissionPlan> {
+        let transaction = state
+            .graph_transaction
+            .as_ref()
+            .expect("database transaction must own a graph workspace");
+        let work_request =
+            query_work_request_for_statement(&runtime.system_variables, &self.statement)?;
+        let is_mutation = executor::is_mutation_plan(&self.optimized.physical_plan)?;
+        let streaming_eligible = !executor::requires_write_access(&self.optimized.physical_plan);
+        let estimated_memory_bytes = if is_mutation {
+            executor::estimated_mutation_memory_bytes(
+                runtime.config.mutation_limits,
+                runtime.config.max_wal_record_bytes,
+            )
+        } else {
+            executor::estimated_execution_memory(
+                &self.optimized.physical_plan,
+                &runtime.config.execution_memory,
+            )
+            .total_bytes
+        };
+        let mut required_io_slots = 0;
+        hawdb_plan_cypher::visit_plan(self.optimized.physical_plan.as_ref(), &mut |node| {
+            if node.kind() == hawdb_plan_cypher::PhysicalPlanKind::SourceSegmentScan {
+                required_io_slots =
+                    required_io_slots.max(crate::executor::SOURCE_SEGMENT_SCAN_IO_DEPTH);
+            }
+        });
+        let parallel_morsel_eligible = !is_mutation
+            && executor::supports_default_morsel_parallelism(
+                &self.optimized.physical_plan,
+                transaction.catalog(),
+            );
+        let morsel_parallelism = if parallel_morsel_eligible {
+            let read_store =
+                crate::executor::store_adapter::GraphStoreExecutionAdapter(transaction.store());
+            executor::default_morsel_parallelism(
+                &self.optimized.physical_plan,
+                transaction.catalog(),
+                &read_store,
+                &runtime.config.execution_memory,
+            )
+        } else {
+            1
+        };
+        let external_read_parallelism = if is_mutation {
+            1
+        } else {
+            executor::max_external_read_parallelism(&self.optimized.physical_plan)
+        };
+        Ok(RuntimeAdmissionPlan {
+            work_request,
+            is_mutation,
+            reserves_result_memory: true,
+            estimated_memory_bytes,
+            streaming_eligible,
+            required_io_slots,
+            parallel_execution_eligible: parallel_morsel_eligible || external_read_parallelism > 1,
+            max_parallelism: morsel_parallelism.max(external_read_parallelism),
+        })
+    }
+
     pub(super) fn returns_statement_rows(&self) -> bool {
         hawdb_executor::mutation::mutation_returns_rows(&self.optimized.physical_plan)
     }
 
-    pub(super) fn into_trace(self, capture_trace: bool) -> QueryExecutionTrace {
+    pub(super) fn into_trace(mut self, capture_trace: bool) -> QueryExecutionTrace {
         QueryExecutionTrace {
             statement: self.statement,
             optimizer_cardinality_estimate_scope: capture_trace
                 .then_some(self.optimized.cardinality_estimate_scope),
-            optimizer_trace: capture_trace.then_some(self.optimized.trace),
+            optimizer_trace: capture_trace.then(|| self.optimized.take_trace()),
             plan_cache_lookup: Some(self.optimized.plan_cache_lookup),
             execution_profile: None,
         }
@@ -730,6 +873,46 @@ impl<'a> PreparedGraphTransactionRequest<'a> {
     }
 }
 
+pub(crate) fn prepare_graph_transaction_request_for_admission<'a>(
+    runtime: &DatabaseTransactionRuntime,
+    state: &mut DatabaseTransactionState,
+    request: QueryRequest<'a>,
+) -> Result<(PreparedGraphTransactionRequest<'a>, RuntimeAdmissionPlan)> {
+    let prepared = PreparedGraphTransactionRequest::prepare(runtime, state, request)?;
+    let admission = prepared.runtime_admission_plan(runtime, state)?;
+    Ok((prepared, admission))
+}
+
+impl<'a> PreparedGraphTransactionRequest<'a> {
+    pub(crate) fn execute_with_limits(
+        &self,
+        runtime: &DatabaseTransactionRuntime,
+        state: &mut DatabaseTransactionState,
+        task_context: &hawdb_core::RuntimeTaskContext,
+        output_limits: QueryStreamOptions,
+    ) -> Result<GraphTransactionStatementOutcome> {
+        let transaction = state
+            .graph_transaction
+            .as_mut()
+            .expect("database transaction must own a graph workspace");
+        let request = self
+            .request
+            .with_task_context(task_context)
+            .with_restrictive_output_limits(output_limits);
+        execute_graph_transaction_plan(
+            runtime,
+            transaction,
+            &self.statement,
+            &self.optimized,
+            request.parameters.unwrap_or(&BTreeMap::new()),
+            GraphTransactionStatementOptions {
+                execution: query_runtime::QueryExecutionOptions::for_request(request, None),
+                read_dependencies: state.read_dependencies.as_mut(),
+            },
+        )
+    }
+}
+
 pub(crate) fn execute_concurrent_graph_transaction_request(
     runtime: &DatabaseTransactionRuntime,
     state: &mut DatabaseTransactionState,
@@ -742,42 +925,6 @@ pub(crate) fn execute_concurrent_graph_transaction_request(
         ..request
     };
     PreparedGraphTransactionRequest::prepare(runtime, state, request)?.execute(runtime, state)
-}
-
-pub(crate) fn execute_database_transaction_sql_request(
-    runtime: &DatabaseTransactionRuntime,
-    state: &mut DatabaseTransactionState,
-    request: SqlQueryRequest<'_>,
-    parent_context: Option<&hawdb_core::RuntimeTaskContext>,
-) -> Result<SqlStatementResult> {
-    let result = (|| {
-        let task = query_request::bind_request_context(parent_context, request.task_context)?;
-        query_runtime::query_runtime_checkpoint(task.as_ref())?;
-        if let Some(dependencies) = &mut state.read_dependencies {
-            dependencies.admit_sql(request.sql, request.parameters)?;
-        }
-        let prepared = runtime
-            .relational_plan_template_cache
-            .prepare(request.sql)?;
-        execute_database_transaction_prepared_sql(
-            runtime,
-            state,
-            request.sql,
-            prepared,
-            request.parameters,
-            DatabaseTransactionSqlOptions {
-                allow_system_schema_registry_write: false,
-                allow_locking_select: false,
-                task_context: task.as_ref(),
-                output_limits: request.output_limits,
-                join_planning: request.join_planning,
-            },
-        )
-    })();
-    if result.is_err() {
-        state.fail_read_dependencies();
-    }
-    result
 }
 
 /// Runs one SQL statement of an explicit transaction that `db` owns, with
@@ -823,6 +970,7 @@ pub(crate) fn execute_recorded_database_transaction_sql_request(
                 | crate::sql::SqlStatement::Query(_)
                 | crate::sql::SqlStatement::Explain(_)
         );
+        let bound_plan = prepared.bound_plan.clone();
         let result = execute_database_transaction_prepared_sql(
             runtime,
             state,
@@ -840,13 +988,23 @@ pub(crate) fn execute_recorded_database_transaction_sql_request(
         if reads && let Ok(branch_runtime) = db.runtime.get() {
             branch_runtime.store.poison_on_storage_error(&result);
         }
+        let query_identity = observability::resolve_cached_sql_query_identity(
+            bound_plan.as_deref(),
+            Some(&runtime.relational_plan_template_cache),
+            request.sql,
+        );
         db.record_statement_execution(
             "sql",
             request.sql,
             statement_kind,
             started,
             result.as_ref().map(|result| &result.output),
-            StatementExecutionContext::default(),
+            StatementExecutionContext {
+                query_identity: query_identity
+                    .as_ref()
+                    .and_then(|cached| cached.as_ref(request.sql)),
+                ..StatementExecutionContext::default()
+            },
         );
         result
     })();
@@ -854,36 +1012,6 @@ pub(crate) fn execute_recorded_database_transaction_sql_request(
         state.fail_read_dependencies();
     }
     result
-}
-
-pub(super) fn execute_database_transaction_sql(
-    runtime: &DatabaseTransactionRuntime,
-    state: &mut DatabaseTransactionState,
-    sql_text: &str,
-    parameters: &[Value],
-    allow_system_schema_registry_write: bool,
-    allow_locking_select: bool,
-    task_context: Option<&hawdb_core::RuntimeTaskContext>,
-) -> Result<SqlStatementResult> {
-    if let Some(dependencies) = &mut state.read_dependencies {
-        query_runtime::query_runtime_checkpoint(task_context)?;
-        dependencies.admit_sql(sql_text, parameters)?;
-    }
-    let prepared = runtime.relational_plan_template_cache.prepare(sql_text)?;
-    execute_database_transaction_prepared_sql(
-        runtime,
-        state,
-        sql_text,
-        prepared,
-        parameters,
-        DatabaseTransactionSqlOptions {
-            allow_system_schema_registry_write,
-            allow_locking_select,
-            task_context,
-            output_limits: QueryStreamOptions::default(),
-            join_planning: RelationalJoinPlanningDirective::Auto,
-        },
-    )
 }
 
 pub(super) fn transaction_relational_read_modes<'a>(
@@ -947,8 +1075,12 @@ struct StagedRelationalSqlTransaction {
 fn stage_relational_sql_transaction(
     runtime: &DatabaseTransactionRuntime,
     state: &mut DatabaseTransactionState,
-    transaction: hawdb_storage::relational::RelationalTransaction,
+    transaction: &hawdb_storage::relational::RelationalTransaction,
     capture_mutation_rows: bool,
+    task_context: Option<&hawdb_core::RuntimeTaskContext>,
+    shared_statement_context: Option<
+        &hawdb_storage::relational_index_view::RelationalIndexReadContext,
+    >,
 ) -> Result<StagedRelationalSqlTransaction> {
     let mut index_capture = None;
     let mut row_capture = None;
@@ -957,35 +1089,43 @@ fn stage_relational_sql_transaction(
         .relational_index_mode
         .requires_authoritative_indexes()
     {
-        if let Some(staged) = state.stage_sparse_authoritative_relational_statement(
-            transaction.clone(),
-            capture_mutation_rows,
-        )? {
+        let statement_index_limits =
+            dml_constraint_index_read_limits_from_database_config(&runtime.config);
+        let statement_index_context =
+            hawdb_storage::relational_index_view::RelationalIndexReadContext::with_task(
+                statement_index_limits,
+                task_context.cloned().unwrap_or_default(),
+            );
+        if matches!(&state.relational_rows, Ok(Some(_))) {
+            let staged = state
+                .stage_sparse_authoritative_relational_statement(
+                    transaction,
+                    &statement_index_context,
+                    shared_statement_context,
+                    capture_mutation_rows,
+                )?
+                .expect("sparse authoritative rows view was checked above");
             index_capture = Some(staged.index_capture);
             row_capture = Some(staged.row_capture);
             (staged.state, staged.mutation_outcomes)
+        } else if let Err(error) = &state.relational_rows {
+            return Err(HawDBError::StorageIntegrity(format!(
+                "authoritative transaction row view could not be pinned: {error}"
+            )));
         } else {
-            let index = match &mut state.relational_index {
-                Ok(Some(index)) => index,
-                Ok(None) => {
-                    return Err(HawDBError::StorageIntegrity(
-                        "authoritative transaction index view is unavailable".to_string(),
-                    ));
-                }
-                Err(error) => {
-                    return Err(HawDBError::StorageIntegrity(format!(
-                        "authoritative transaction index view could not be pinned: {error}"
-                    )));
-                }
+            let index = state.authoritative_relational_index()?;
+            let constraint_index = match shared_statement_context {
+                Some(outer) => statement_index_context.paired_constraint_index(index, outer),
+                None => statement_index_context.constraint_index(index),
             };
             let (next, capture, outcomes) = state
                 .relational_state
-                .stage_transaction_with_authoritative_index_outcomes_and_row_capture(
+                .stage_transaction_with_authoritative_index_outcomes_and_row_capture_ref(
                     transaction,
-                    hawdb_storage::relational::RelationalMutationLimits::default(),
+                    runtime.config.relational_work_policy.mutation_limits(),
                     hawdb_storage::relational::RelationalOverflowConfig::default(),
                     index.capture_limits(),
-                    index,
+                    &constraint_index,
                     capture_mutation_rows,
                 )
                 .map_err(map_transaction_relational_error)?;
@@ -995,11 +1135,12 @@ fn stage_relational_sql_transaction(
     } else {
         state
             .relational_state
-            .stage_transaction_with_outcomes_and_row_capture(
+            .stage_transaction_with_outcomes_row_capture_and_context_ref(
                 transaction,
-                hawdb_storage::relational::RelationalMutationLimits::default(),
+                runtime.config.relational_work_policy.mutation_limits(),
                 hawdb_storage::relational::RelationalOverflowConfig::default(),
                 capture_mutation_rows,
+                task_context,
             )
             .map_err(map_transaction_relational_error)?
     };
@@ -1060,11 +1201,59 @@ fn publish_staged_relational_sql_transaction(
         state.relational_rows = Ok(Some(next_relational_rows));
     }
     state.relational_state = staged.state;
-    state
-        .relational_transaction
-        .writes
-        .extend(transaction.writes);
+    state.pre_staged_eligible = false;
+    state.pre_staged_changed_keys.clear();
+    state.pre_staged_outcomes.clear();
+    if !state.pending_relational.is_empty() {
+        state.pending_relational.extend(
+            transaction
+                .writes
+                .into_iter()
+                .map(hawdb_storage::relational::PendingRelationalWrite::Write),
+        );
+    } else {
+        state
+            .relational_transaction
+            .writes
+            .extend(transaction.writes);
+    }
     state.relational_returning.extend(returning);
+    Ok(())
+}
+
+fn publish_staged_bound_relational_write(
+    state: &mut DatabaseTransactionState,
+    next_state: Option<hawdb_storage::relational::RelationalState>,
+    write: hawdb_storage::relational::BoundRelationalWrite,
+    returning: Option<crate::relational_sql::RelationalReturningProjection>,
+) -> Result<()> {
+    if let Some(next_state) = next_state {
+        state.relational_state = next_state;
+        state.pre_staged_eligible = false;
+        state.pre_staged_changed_keys.clear();
+        state.pre_staged_outcomes.clear();
+    }
+    if !state.relational_transaction.writes.is_empty() {
+        state.pre_staged_eligible = false;
+        state.pre_staged_changed_keys.clear();
+        state.pre_staged_outcomes.clear();
+        state
+            .pending_relational
+            .reserve(state.relational_transaction.writes.len().saturating_add(1));
+        state.pending_relational.extend(
+            state
+                .relational_transaction
+                .writes
+                .drain(..)
+                .map(hawdb_storage::relational::PendingRelationalWrite::Write),
+        );
+    }
+    state
+        .pending_relational
+        .push(hawdb_storage::relational::PendingRelationalWrite::Bound(
+            write,
+        ));
+    state.relational_returning.push(returning);
     Ok(())
 }
 
@@ -1148,12 +1337,21 @@ fn execute_database_transaction_prepared_sql_at_clock(
         crate::sql::SqlStatement::Select(select)
             if system_sql::is_virtual_catalog_select(select)
     ) {
+        if let crate::sql::SqlStatement::Select(select) = prepared.statement()
+            && select.from_table().schema.as_deref() == Some("system")
+            && select.from_table().name == "branch_changes"
+        {
+            return Err(HawDBError::Semantic(
+                "system.branch_changes cannot be queried inside an uncommitted write transaction; commit or use a read snapshot"
+                    .to_string(),
+            ));
+        }
         let graph_transaction = state
             .graph_transaction
             .as_ref()
             .expect("database transaction must own a graph workspace");
-        let plan_cache_stats = runtime.plan_cache.borrow().stats();
-        return system_sql::query_sql_with_params(
+        let plan_cache_stats = runtime.plan_cache().borrow().stats();
+        return system_sql::query_sql_with_params_context(
             sql_text,
             parameters,
             max_rows,
@@ -1163,11 +1361,15 @@ fn execute_database_transaction_prepared_sql_at_clock(
                 store: graph_transaction.store(),
                 relational_state: &state.relational_state,
                 append_state: &state.append_state,
-                runtime: system_runtime_snapshot(&runtime.config),
+                runtime: system_runtime_snapshot(
+                    &runtime.config,
+                    runtime.config.relational_index_mode,
+                ),
                 plan_cache_stats: &plan_cache_stats,
                 slow_queries: &[],
                 statement_summaries: &[],
             },
+            options.task_context,
         )
         .map(sql_query_result);
     }
@@ -1301,7 +1503,31 @@ fn execute_database_transaction_prepared_sql_at_clock(
                 .store(),
         )?;
         let transaction = plan.transaction;
-        let staged = stage_relational_sql_transaction(runtime, state, transaction.clone(), true)?;
+        let outer_resources = relational_query_resource_context(
+            &runtime.config,
+            max_rows,
+            max_read_result_payload_bytes,
+            options.task_context,
+        )
+        .with_join_planning(options.join_planning);
+        let shared_statement_context = runtime
+            .config
+            .relational_index_mode
+            .requires_authoritative_indexes()
+            .then(|| {
+                hawdb_storage::relational_index_view::RelationalIndexReadContext::with_task(
+                    outer_resources.limits().index_read,
+                    options.task_context.cloned().unwrap_or_default(),
+                )
+            });
+        let staged = stage_relational_sql_transaction(
+            runtime,
+            state,
+            &transaction,
+            true,
+            options.task_context,
+            shared_statement_context.as_ref(),
+        )?;
         if staged.mutation_outcomes.len() != plan.ctes.len() {
             return Err(HawDBError::StorageIntegrity(format!(
                 "data-modifying CTE statement planned {} mutations but staging produced {} outcomes",
@@ -1329,21 +1555,21 @@ fn execute_database_transaction_prepared_sql_at_clock(
                 parameters: prepared.template.parameters.clone(),
             }),
             parse_nanos: prepared.parse_nanos,
+            bound_plan: None,
+            bound_mutation: None,
         };
         let read_modes = transaction_relational_read_modes(runtime, state)?;
+        let outer_resources = match shared_statement_context.as_ref() {
+            Some(shared) => outer_resources.with_index_read_context(shared),
+            None => outer_resources,
+        };
         let output =
             crate::relational_sql::execute_prepared_relational_query_with_ephemeral_tables(
                 query,
                 parameters,
                 &state.relational_state,
                 read_modes,
-                relational_query_resource_context(
-                    &runtime.config,
-                    max_rows,
-                    max_read_result_payload_bytes,
-                    options.task_context,
-                )
-                .with_join_planning(options.join_planning),
+                outer_resources,
                 tables,
             )?;
         let returning = plan
@@ -1430,8 +1656,146 @@ fn execute_database_transaction_prepared_sql_at_clock(
             create.table.name
         )));
     }
-    let compiled = crate::relational_sql::compile_prepared_relational_statement_with_result(
-        &prepared.template,
+    if !runtime
+        .config
+        .relational_index_mode
+        .requires_authoritative_indexes()
+        && let Some(bound) = crate::relational_sql::compile_prepared_relational_statement_bound(
+            &prepared,
+            parameters,
+            &state.relational_state,
+        )?
+    {
+        let pending = hawdb_storage::relational::PendingRelationalWrite::Bound(bound.write);
+        let mutation_limits = runtime.config.relational_work_policy.mutation_limits();
+        let overflow_config = hawdb_storage::relational::RelationalOverflowConfig::default();
+        if bound.returning.is_none()
+            && let Some((mutation_outcomes, changed_key)) = state
+                .relational_state
+                .try_stage_pending_write_in_place_with_changed_key(
+                    &pending,
+                    mutation_limits,
+                    overflow_config,
+                    Some(runtime.config.mutation_limits.max_affected_rows),
+                    options.task_context,
+                    state.pre_staged_eligible,
+                )
+                .map_err(map_transaction_relational_error)?
+        {
+            if mutation_outcomes.len() > 1 {
+                return Err(HawDBError::StorageIntegrity(
+                    "one SQL statement produced multiple relational mutation outcomes".to_string(),
+                ));
+            }
+            let mutation = mutation_outcomes
+                .first()
+                .map(|outcome| {
+                    project_relational_mutation_outcome(
+                        outcome,
+                        None,
+                        &state.relational_state,
+                        runtime.config.mutation_limits,
+                        true,
+                    )
+                })
+                .transpose()?;
+            let hawdb_storage::relational::PendingRelationalWrite::Bound(write) = pending else {
+                unreachable!()
+            };
+            let table_arc = state
+                .pre_staged_eligible
+                .then(|| Arc::clone(write.table_arc()));
+            publish_staged_bound_relational_write(state, None, write, None)?;
+            if state.pre_staged_eligible {
+                match changed_key {
+                    hawdb_storage::relational::InPlaceChangedKey::None => {}
+                    hawdb_storage::relational::InPlaceChangedKey::One(pk) => {
+                        if let Some(table_arc) = table_arc {
+                            state.pre_staged_changed_keys.push((table_arc, pk));
+                        }
+                    }
+                    hawdb_storage::relational::InPlaceChangedKey::Multiple => {
+                        state.pre_staged_eligible = false;
+                        state.pre_staged_changed_keys.clear();
+                        state.pre_staged_outcomes.clear();
+                    }
+                }
+                if state.pre_staged_eligible {
+                    if let Some(outcome) = mutation_outcomes.into_iter().next() {
+                        state.pre_staged_outcomes.push(outcome);
+                    } else {
+                        state.pre_staged_eligible = false;
+                        state.pre_staged_changed_keys.clear();
+                        state.pre_staged_outcomes.clear();
+                    }
+                }
+            }
+            return Ok(SqlStatementResult {
+                output: QueryOutput::from_query_rows(Default::default()),
+                mutation,
+            });
+        }
+        state.pre_staged_eligible = false;
+        state.pre_staged_changed_keys.clear();
+        state.pre_staged_outcomes.clear();
+        let (next, mutation_outcomes) = state
+            .relational_state
+            .stage_pending_write_with_outcomes_row_capture_and_context(
+                &pending,
+                mutation_limits,
+                overflow_config,
+                bound.returning.is_some(),
+                options.task_context,
+            )
+            .map_err(map_transaction_relational_error)?;
+        if mutation_outcomes.len() > 1 {
+            return Err(HawDBError::StorageIntegrity(
+                "one SQL statement produced multiple relational mutation outcomes".to_string(),
+            ));
+        }
+        let mutation = mutation_outcomes
+            .first()
+            .map(|outcome| {
+                project_relational_mutation_outcome(
+                    outcome,
+                    bound.returning.as_ref(),
+                    &next,
+                    runtime.config.mutation_limits,
+                    true,
+                )
+            })
+            .transpose()?;
+        if let Some(mutation) = &mutation {
+            runtime.validate_result_rows(mutation.rows.len())?;
+            if let Some(limit) = max_rows
+                && mutation.rows.len() > limit
+            {
+                return Err(HawDBError::read_budget_exceeded(
+                    crate::ReadBudgetResource::Rows,
+                    limit,
+                    "SQL mutation result exceeds the request row ceiling",
+                ));
+            }
+            runtime.validate_result_payload(
+                mutation.rows.payload_bytes(),
+                max_read_result_payload_bytes,
+            )?;
+        }
+        let hawdb_storage::relational::PendingRelationalWrite::Bound(write) = pending else {
+            unreachable!()
+        };
+        publish_staged_bound_relational_write(state, Some(next), write, bound.returning)?;
+        let rows = mutation
+            .as_ref()
+            .map(|mutation| mutation.rows.clone())
+            .unwrap_or_default();
+        return Ok(SqlStatementResult {
+            output: QueryOutput::from_query_rows(rows),
+            mutation,
+        });
+    }
+    let compiled = crate::relational_sql::compile_prepared_relational_statement_cached(
+        &prepared,
         parameters,
         &state.relational_state,
     )?;
@@ -1439,8 +1803,10 @@ fn execute_database_transaction_prepared_sql_at_clock(
     let staged = stage_relational_sql_transaction(
         runtime,
         state,
-        transaction.clone(),
+        &transaction,
         compiled.returning.is_some(),
+        options.task_context,
+        None,
     )?;
     if staged.mutation_outcomes.len() > 1 {
         return Err(HawDBError::StorageIntegrity(
@@ -1476,11 +1842,7 @@ fn execute_database_transaction_prepared_sql_at_clock(
             max_read_result_payload_bytes,
         )?;
     }
-    let returning = staged
-        .mutation_outcomes
-        .iter()
-        .map(|_| compiled.returning.clone())
-        .collect::<Vec<_>>();
+    let returning = std::iter::repeat_n(compiled.returning, staged.mutation_outcomes.len());
     publish_staged_relational_sql_transaction(state, staged, transaction, returning)?;
     let rows = mutation
         .as_ref()
@@ -1632,10 +1994,22 @@ pub(super) fn map_transaction_append_error(
         | hawdb_storage::append_table::AppendTableError::Durability(message) => {
             HawDBError::StorageIntegrity(message)
         }
-        error @ (hawdb_storage::append_table::AppendTableError::Admission(_)
-        | hawdb_storage::append_table::AppendTableError::Schema(_)
-        | hawdb_storage::append_table::AppendTableError::Constraint(_)) => {
-            HawDBError::Execution(error.to_string())
+        error @ (hawdb_storage::append_table::AppendTableError::Schema(_)
+        | hawdb_storage::append_table::AppendTableError::Constraint(_)) => match error.kind() {
+            // A statement in an explicit transaction keeps the execution surface.
+            Some(kind) => HawDBError::relational(
+                kind,
+                hawdb_core::RelationalErrorSurface::Execution,
+                error.to_string(),
+            ),
+            None => HawDBError::Execution(error.to_string()),
+        },
+        error @ hawdb_storage::append_table::AppendTableError::Admission(_) => {
+            HawDBError::ResourceBudgetExceeded(Box::new(
+                error
+                    .admission_budget_error()
+                    .expect("admission variant produces budget error"),
+            ))
         }
     }
 }
@@ -1715,15 +2089,16 @@ pub(crate) fn commit_database_transaction_state_with_context(
     task_context: Option<&hawdb_core::RuntimeTaskContext>,
 ) -> Result<TransactionCommitResult> {
     let result = (|| {
-        let prepared = state
+        let mut prepared = state
             .graph_transaction
             .take()
             .expect("database transaction must own a graph workspace")
-            .prepare_commit(
-                db.config.mutation_limits,
-                state.relational_transaction.writes.is_empty()
-                    && state.append_transaction.writes.is_empty(),
-            )?;
+            .compact_boxed_for_commit(db.config.mutation_limits)?;
+        prepared.encode_graph_wal(
+            state.relational_transaction.writes.is_empty()
+                && state.pending_relational.is_empty()
+                && state.append_transaction.writes.is_empty(),
+        )?;
         commit_database_transaction_state_inner(
             db,
             state,
@@ -1731,6 +2106,7 @@ pub(crate) fn commit_database_transaction_state_with_context(
             allow_stale_rebase,
             task_context,
             false,
+            None,
         )?
         .committed()
     })();
@@ -1766,12 +2142,13 @@ impl TransactionCommitAttempt {
 /// that needs a live-overlay drain first returns
 /// [`TransactionCommitAttempt::NeedsDrain`] instead of waiting while other
 /// writers queue behind the sequencer.
-pub(super) fn commit_prepared_database_transaction_state(
+pub(super) fn commit_prepared_database_transaction_state_with_boundary(
     db: &mut Database,
     state: &mut DatabaseTransactionState,
     prepared: crate::store::PreparedGraphMutationTransaction,
     allow_stale_rebase: bool,
     task_context: Option<&hawdb_core::RuntimeTaskContext>,
+    durable_committed: Option<&std::sync::atomic::AtomicBool>,
 ) -> Result<TransactionCommitAttempt> {
     let result = commit_database_transaction_state_inner(
         db,
@@ -1780,6 +2157,7 @@ pub(super) fn commit_prepared_database_transaction_state(
         allow_stale_rebase,
         task_context,
         true,
+        durable_committed,
     );
     db.poison_on_storage_error(&result);
     result
@@ -1792,6 +2170,7 @@ pub(super) fn commit_database_transaction_state_inner(
     allow_stale_rebase: bool,
     task_context: Option<&hawdb_core::RuntimeTaskContext>,
     yield_for_drain: bool,
+    durable_committed: Option<&std::sync::atomic::AtomicBool>,
 ) -> Result<TransactionCommitAttempt> {
     db.ensure_writable()?;
     if let Some(dependencies) = &state.read_dependencies {
@@ -1812,7 +2191,19 @@ pub(super) fn commit_database_transaction_state_inner(
     let returning = std::mem::take(&mut state.relational_returning);
     let capture_relational_mutation_rows = returning.iter().any(Option::is_some);
     let relational_transaction = std::mem::take(&mut state.relational_transaction);
+    let pending_relational = std::mem::take(&mut state.pending_relational);
     let append_transaction = std::mem::take(&mut state.append_transaction);
+    let pre_staged_relational = (state.pre_staged_eligible
+        && !capture_relational_mutation_rows
+        && relational_transaction.writes.is_empty()
+        && append_transaction.writes.is_empty()
+        && !pending_relational.is_empty()
+        && state.pre_staged_outcomes.len() == pending_relational.len())
+    .then(|| crate::store::PreStagedRelationalCommit {
+        state: std::mem::take(&mut state.relational_state),
+        changed_keys: std::mem::take(&mut state.pre_staged_changed_keys),
+        mutation_outcomes: std::mem::take(&mut state.pre_staged_outcomes),
+    });
     let mutation_limits = db.config.mutation_limits;
     // A commit that fits an empty live overlay but not its remaining headroom
     // waits for a drain and is committed again, unchanged (#1479).
@@ -1820,6 +2211,8 @@ pub(super) fn commit_database_transaction_state_inner(
         crate::store::PreparedTransactionCommit {
             transaction: graph_transaction,
             relational: relational_transaction,
+            pending_relational,
+            pre_staged_relational,
             append: append_transaction,
             capture_relational_mutation_rows,
         },
@@ -1836,10 +2229,25 @@ pub(super) fn commit_database_transaction_state_inner(
                 )
         },
     )? {
-        super::runtime_cell::HeadroomCommit::Committed(summary) => summary,
+        super::runtime_cell::HeadroomCommit::Committed(summary) => {
+            if let Some(flag) = durable_committed {
+                flag.store(true, std::sync::atomic::Ordering::Release);
+            }
+            summary
+        }
         super::runtime_cell::HeadroomCommit::Yielded { shortfall, inputs } => {
             // Nothing was applied: hand the writes back for the next attempt.
             state.relational_transaction = inputs.relational;
+            state.pending_relational = inputs.pending_relational;
+            if let Some(pre) = inputs.pre_staged_relational {
+                state.relational_state = pre.state;
+                state.pre_staged_changed_keys = pre.changed_keys;
+                state.pre_staged_outcomes = pre.mutation_outcomes;
+            } else {
+                state.pre_staged_eligible = false;
+                state.pre_staged_changed_keys.clear();
+                state.pre_staged_outcomes.clear();
+            }
             state.append_transaction = inputs.append;
             state.relational_returning = returning;
             return Ok(TransactionCommitAttempt::NeedsDrain {
@@ -1969,12 +2377,27 @@ impl DatabaseTransaction<'_> {
         &mut self,
         request: SqlQueryRequest<'_>,
     ) -> Result<SqlStatementResult> {
-        execute_database_transaction_sql_request(
+        let task =
+            query_request::bind_request_context(self.task_context.as_ref(), request.task_context)?;
+        let request = SqlQueryRequest {
+            task_context: task.as_ref(),
+            ..request
+        };
+        execute_recorded_database_transaction_sql_request(
+            self.db,
             &self.runtime,
             &mut self.state,
             request,
-            self.task_context.as_ref(),
+            None,
         )
+    }
+
+    /// Executes an internal SQL statement (for example an application-owner
+    /// schema migration) without recording it in user-facing statement summary
+    /// or slow-query observability. Fail-closed usability and read integrity
+    /// poisoning still apply.
+    pub(super) fn query_internal_sql(&mut self, sql_text: &str) -> Result<QueryOutput> {
+        self.query_unrecorded_sql_with_params(sql_text, &[], false)
     }
 
     pub(super) fn query_system_schema_sql(&mut self, sql_text: &str) -> Result<QueryOutput> {
@@ -1986,16 +2409,52 @@ impl DatabaseTransaction<'_> {
         sql_text: &str,
         parameters: &[Value],
     ) -> Result<QueryOutput> {
-        execute_database_transaction_sql(
+        self.query_unrecorded_sql_with_params(sql_text, parameters, true)
+    }
+
+    fn query_unrecorded_sql_with_params(
+        &mut self,
+        sql_text: &str,
+        parameters: &[Value],
+        allow_system_schema_registry_write: bool,
+    ) -> Result<QueryOutput> {
+        query_runtime::query_runtime_checkpoint(self.task_context.as_ref())?;
+        self.db.runtime.get()?.store.ensure_usable()?;
+        if let Some(dependencies) = &mut self.state.read_dependencies {
+            query_runtime::query_runtime_checkpoint(self.task_context.as_ref())?;
+            dependencies.admit_sql(sql_text, parameters)?;
+        }
+        let prepared = self
+            .runtime
+            .relational_plan_template_cache
+            .prepare(sql_text)?;
+        let reads = matches!(
+            prepared.statement(),
+            crate::sql::SqlStatement::Select(_)
+                | crate::sql::SqlStatement::Query(_)
+                | crate::sql::SqlStatement::Explain(_)
+        );
+        let result = execute_database_transaction_prepared_sql(
             &self.runtime,
             &mut self.state,
             sql_text,
+            prepared,
             parameters,
-            true,
-            false,
-            self.task_context.as_ref(),
-        )
-        .map(|result| result.output)
+            DatabaseTransactionSqlOptions {
+                allow_system_schema_registry_write,
+                allow_locking_select: false,
+                task_context: self.task_context.as_ref(),
+                output_limits: QueryStreamOptions::default(),
+                join_planning: RelationalJoinPlanningDirective::Auto,
+            },
+        );
+        if reads && let Ok(branch_runtime) = self.db.runtime.get() {
+            branch_runtime.store.poison_on_storage_error(&result);
+        }
+        if result.is_err() {
+            self.state.fail_read_dependencies();
+        }
+        result.map(|result| result.output)
     }
 
     /// Commits the transaction.
@@ -2158,12 +2617,13 @@ impl DatabaseSession<'_> {
         }
         let statement = cypher::parse(cypher_text)?;
         let work_request = query_work_request_for_statement(&self.system_variables, &statement)?;
-        let optimized =
+        let mut optimized =
             self.db
                 .optimized_explain_query_plan(cypher_text, &statement, parameters)?;
+        let trace = optimized.take_trace();
         Ok(ExplainOutput {
-            physical_plan: optimized.physical_plan,
-            trace: optimized.trace,
+            physical_plan: Arc::unwrap_or_clone(optimized.physical_plan),
+            trace,
             work_request,
             plan_cache_lookup: optimized.plan_cache_lookup,
             statement_kind: statement_kind(statement_body(&statement)),
@@ -2321,7 +2781,7 @@ impl DatabaseSession<'_> {
             query_runtime::QueryExecutionOptions::for_bounded_read(self.row_limit(), None, None);
         let inner_statement_kind = statement_kind(statement_body(&explain.statement));
         if explain.analyze {
-            if executor::is_mutation_plan(&optimized.physical_plan)? {
+            if executor::requires_write_access(&optimized.physical_plan) {
                 return Err(HawDBError::Execution(
                     "EXPLAIN ANALYZE only supports read queries".to_string(),
                 ));
@@ -2378,5 +2838,117 @@ pub(super) fn reject_transaction_control_parameters(
         Err(HawDBError::Semantic(format!(
             "{statement} does not accept parameters"
         )))
+    }
+}
+
+#[cfg(test)]
+mod append_error_tests {
+    use super::map_transaction_append_error;
+    use crate::{Database, HawDBError, Value};
+    use hawdb_core::{RelationalErrorSurface, ResourceBudgetKind};
+    use hawdb_storage::append_table::AppendTableError;
+
+    #[test]
+    fn transaction_append_errors_map_to_typed_variants() {
+        let constraint =
+            map_transaction_append_error(AppendTableError::Constraint("duplicate key".into()));
+        assert!(matches!(
+            constraint,
+            HawDBError::Constraint {
+                surface: RelationalErrorSurface::Execution,
+                ref message,
+            } if message == "append constraint violation: duplicate key"
+        ));
+        assert!(!constraint.is_retryable());
+
+        let schema = map_transaction_append_error(AppendTableError::Schema("wrong type".into()));
+        assert!(matches!(
+            schema,
+            HawDBError::Schema {
+                surface: RelationalErrorSurface::Execution,
+                ref message,
+            } if message == "append schema error: wrong type"
+        ));
+        assert!(!schema.is_retryable());
+
+        let admission = map_transaction_append_error(AppendTableError::Admission(
+            "transaction contains 5 payload bytes, exceeding max_payload_bytes 4".into(),
+        ));
+        assert!(matches!(
+            admission,
+            HawDBError::ResourceBudgetExceeded(ref budget)
+                if !budget.retryable
+                    && budget.resource == ResourceBudgetKind::MemoryBytes
+                    && budget.message == "append admission failed: transaction contains 5 payload bytes, exceeding max_payload_bytes 4"
+        ));
+    }
+
+    #[test]
+    fn strict_append_sql_refusals_preserve_typed_errors_across_autocommit_and_tx() {
+        const CREATE: &str =
+            "CREATE TABLE obs_events (stream_id TEXT NOT NULL, sequence BIGINT NOT NULL, payload TEXT NOT NULL) \
+             WITH (storage_mode = 'strict_append', partition_key = 'stream_id', order_key = 'sequence')";
+        const INSERT: &str =
+            "INSERT INTO obs_events (stream_id, sequence, payload) VALUES ($1, $2, $3)";
+
+        for autocommit in [true, false] {
+            let mut db = Database::new();
+            db.query_sql(CREATE).unwrap();
+            db.query_sql_with_params(
+                INSERT,
+                &[
+                    Value::String("s1".into()),
+                    Value::Int(1),
+                    Value::String("first".into()),
+                ],
+            )
+            .unwrap();
+
+            // Strict append SQL routes result-bearing INSERT through the
+            // transaction staging path even in autocommit mode (see
+            // `src/api/observability.rs`), so both surfaces report Execution.
+            let expected_surface = RelationalErrorSurface::Execution;
+            let run = |db: &mut Database, params: &[Value]| {
+                if autocommit {
+                    db.query_sql_with_params(INSERT, params).unwrap_err()
+                } else {
+                    let mut tx = db.begin_transaction().unwrap();
+                    let err = tx.query_sql_with_params(INSERT, params).unwrap_err();
+                    tx.rollback();
+                    err
+                }
+            };
+
+            let dup = run(
+                &mut db,
+                &[
+                    Value::String("s1".into()),
+                    Value::Int(1),
+                    Value::String("dup".into()),
+                ],
+            );
+            assert!(
+                matches!(dup, HawDBError::Constraint { surface, .. } if surface == expected_surface),
+                "autocommit={autocommit} dup={dup:?}"
+            );
+
+            let not_null = run(
+                &mut db,
+                &[Value::String("s1".into()), Value::Int(2), Value::Null],
+            );
+            assert!(
+                matches!(not_null, HawDBError::Constraint { surface, .. } if surface == expected_surface),
+                "autocommit={autocommit} not_null={not_null:?}"
+            );
+
+            let wrong_type = run(
+                &mut db,
+                &[Value::String("s1".into()), Value::Int(3), Value::Int(99)],
+            );
+            assert!(
+                matches!(wrong_type, HawDBError::Schema { surface, .. } if surface == expected_surface),
+                "autocommit={autocommit} wrong_type={wrong_type:?}"
+            );
+        }
     }
 }

@@ -58,6 +58,55 @@ pub(super) fn work_error(error: CheckpointWorkError) -> AppendTableError {
 }
 
 impl AppendState {
+    // Timeline writers typically append a contiguous range to one partition
+    // per transaction. Order bounded batch references instead of building
+    // another complete row array. Overlapping ranges or unsorted batches
+    // still use the general merge on the same captured rows.
+    fn capture_ordered_batches(
+        &self,
+        rows: &mut CheckpointAppendRows,
+        work: &CheckpointWorkContext,
+    ) -> Result<bool, AppendTableError> {
+        let mut batch = self.live_head.as_deref();
+        let mut count = 0;
+        while let Some(current) = batch {
+            work.checkpoint().map_err(work_error)?;
+            count += 1;
+            if count > SORT_ROWS_PER_UNIT || current.rows.is_empty() {
+                return Ok(false);
+            }
+            batch = current.previous.as_deref();
+        }
+        if count == 0 {
+            return Ok(false);
+        }
+        let mut scratch = CheckpointAllocationOwner::default();
+        let unit = work.start_unit().map_err(work_error)?;
+        let mut batches = scratch_capacity(count, &mut scratch, work, true)?;
+        let mut batch = self.live_head.as_deref();
+        while let Some(current) = batch {
+            batches.push(current.rows.as_ref());
+            batch = current.previous.as_deref();
+        }
+        batches.sort_unstable_by(|a, b| compare_rows(&a[0], &b[0]));
+        unit.finish();
+        let mut ordered = true;
+        for batch in batches {
+            for row in batch {
+                if ordered && let Some(last) = rows.last() {
+                    let unit = work.start_unit().map_err(work_error)?;
+                    ordered = compare_rows(last, row).is_lt();
+                    unit.finish();
+                }
+                rows.push_clone(row, work)?;
+            }
+        }
+        if rows.len() != self.live_rows {
+            return Err(inconsistent_batches());
+        }
+        Ok(ordered)
+    }
+
     pub(crate) fn checkpoint_rows_with_work_context(
         &self,
         max_rows: usize,
@@ -71,14 +120,20 @@ impl AppendState {
             )));
         }
         let mut rows = CheckpointAppendRows::new(self.live_rows, work)?;
-        let mut batch = self.live_head.as_deref();
-        while let Some(current) = batch {
-            let unit = work.start_unit().map_err(work_error)?;
-            let input = current.rows.iter();
-            batch = current.previous.as_deref();
-            unit.finish();
-            for row in input {
-                rows.push_clone(row, work)?;
+        if self.capture_ordered_batches(&mut rows, work)? {
+            work.checkpoint().map_err(work_error)?;
+            return Ok(rows);
+        }
+        if rows.is_empty() {
+            let mut batch = self.live_head.as_deref();
+            while let Some(current) = batch {
+                let unit = work.start_unit().map_err(work_error)?;
+                let input = current.rows.iter();
+                batch = current.previous.as_deref();
+                unit.finish();
+                for row in input {
+                    rows.push_clone(row, work)?;
+                }
             }
         }
         let rows = sort_captured_rows(rows, work, true)?;
@@ -164,6 +219,10 @@ fn sort_captured_rows(
         runs.push(run.into_iter());
         unit.finish();
     }
+    // Release the input backing array and its permit before allocating the
+    // merge heap and output array, cutting peak row-buffer residency from 3x to 2x.
+    drop(input);
+    drop(rows.memory.take());
     let mut heap = BinaryHeap::new();
     for (run, rows) in runs.iter_mut().enumerate() {
         let unit = work.start_unit().map_err(work_error)?;
@@ -194,7 +253,6 @@ fn sort_captured_rows(
     }
     drop(heap);
     drop(runs);
-    drop(input);
     drop(scratch);
     rows.rows = sorted;
     rows.memory = memory;

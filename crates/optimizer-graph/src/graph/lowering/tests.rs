@@ -209,3 +209,83 @@ fn generated_plan(seed: u64, depth: usize) -> LogicalPlan {
         },
     }
 }
+
+#[test]
+fn noop_post_processor_preserves_plan_trace_and_fingerprint_verbatim() {
+    let optimizer = CascadesOptimizer::default();
+    let catalog = OptimizerCatalog::optimistic();
+    let root = LogicalPlanRoot::new(LogicalPlan::NodeScan {
+        variable: "n".to_string(),
+        label: "Item".to_string(),
+    });
+
+    let (baseline_plan, baseline_trace) = optimizer
+        .optimize_root_with_catalog(&root, &catalog)
+        .into_parts();
+    let (noop_plan, noop_trace) = optimizer
+        .optimize_root_with_post_processor(&root, &catalog, &NoopPhysicalPlanPostProcessor)
+        .into_parts();
+
+    assert_eq!(noop_plan, baseline_plan);
+    assert_eq!(noop_trace, baseline_trace);
+
+    // Confirm dynamic dispatch (`&dyn PhysicalPlanPostProcessor`) works too.
+    let dynamic_noop: &dyn PhysicalPlanPostProcessor = &NoopPhysicalPlanPostProcessor;
+    let (dyn_plan, dyn_trace) = optimizer
+        .optimize_root_with_post_processor(&root, &catalog, dynamic_noop)
+        .into_parts();
+    assert_eq!(dyn_plan, baseline_plan);
+    assert_eq!(dyn_trace, baseline_trace);
+}
+
+#[test]
+fn rewriting_post_processor_refreshes_trace_and_fingerprint() {
+    struct WrapWithLimit(usize);
+
+    impl PhysicalPlanPostProcessor for WrapWithLimit {
+        fn post_process(
+            &self,
+            plan: &mut PhysicalPlan,
+            _catalog: &OptimizerCatalog,
+            _context: &OptimizerContext,
+            _trace: &mut OptimizerTrace,
+        ) -> bool {
+            let input = std::mem::replace(plan, PhysicalPlan::EmptyExec);
+            *plan = PhysicalPlan::LimitExec {
+                offset: 0,
+                limit: Some(self.0),
+                input: Box::new(input),
+            };
+            true
+        }
+    }
+
+    let optimizer = CascadesOptimizer::default();
+    let catalog = OptimizerCatalog::optimistic();
+    let root = LogicalPlanRoot::new(LogicalPlan::NodeScan {
+        variable: "n".to_string(),
+        label: "Item".to_string(),
+    });
+
+    let (_baseline_plan, baseline_trace) = optimizer
+        .optimize_root_with_catalog(&root, &catalog)
+        .into_parts();
+    let (rewritten_plan, rewritten_trace) = optimizer
+        .optimize_root_with_post_processor(&root, &catalog, &WrapWithLimit(5))
+        .into_parts();
+
+    assert!(matches!(
+        rewritten_plan,
+        PhysicalPlan::LimitExec {
+            offset: 0,
+            limit: Some(5),
+            ..
+        }
+    ));
+    assert_ne!(
+        rewritten_trace.selected_plan_fingerprint,
+        baseline_trace.selected_plan_fingerprint
+    );
+    assert_ne!(rewritten_trace.selected_plan, baseline_trace.selected_plan);
+    assert!(rewritten_trace.selected_plan.contains("Limit"));
+}

@@ -13,7 +13,6 @@
 // limitations under the License.
 
 use super::*;
-use std::sync::Arc;
 
 const COMPACT_AGGREGATE_ROW: &str = "__hawdb_compact_aggregate";
 
@@ -46,13 +45,16 @@ pub(super) fn encode_group_key(key: Vec<GroupKeyValue>, binding: &mut Binding) -
             .map(|(position, value)| match value {
                 GroupKeyValue::Value(value) => value,
                 GroupKeyValue::Node(node) => {
-                    binding.nodes.insert_arc(position.to_string(), node);
+                    binding
+                        .nodes
+                        .insert_shared_record(&std::sync::Arc::from(position.to_string()), node);
                     Value::Null
                 }
                 GroupKeyValue::Relationship(relationship) => {
-                    binding
-                        .relationships
-                        .insert_arc(position.to_string(), relationship);
+                    binding.relationships.insert_shared_record(
+                        &std::sync::Arc::from(position.to_string()),
+                        relationship,
+                    );
                     Value::Null
                 }
             })
@@ -84,15 +86,18 @@ pub(super) fn decode_group_key(
         Ok(())
     };
     for name in binding.nodes.keys() {
-        let node = binding.nodes.get_shared(name).expect("listed slot exists");
-        place(name, GroupKeyValue::Node(Arc::clone(node)))?;
+        let node = binding
+            .nodes
+            .get_shared_record(name)
+            .expect("listed slot exists");
+        place(name, GroupKeyValue::Node(node))?;
     }
     for name in binding.relationships.keys() {
         let relationship = binding
             .relationships
-            .get_shared(name)
+            .get_shared_record(name)
             .expect("listed slot exists");
-        place(name, GroupKeyValue::Relationship(Arc::clone(relationship)))?;
+        place(name, GroupKeyValue::Relationship(relationship))?;
     }
     Ok(decoded)
 }

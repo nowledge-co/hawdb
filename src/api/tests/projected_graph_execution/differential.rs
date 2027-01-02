@@ -227,20 +227,24 @@ impl Fixture {
         let epoch = self.db().commit_epoch();
         let expected = self.records();
         let db = self.db.as_ref().unwrap();
-        for rel_type in [
+        let rel_types = [
             None,
             db.runtime.get().unwrap().catalog.rel_type_id("LINK"),
             db.runtime.get().unwrap().catalog.rel_type_id("OTHER"),
             Some(RelTypeId(u32::MAX)),
-        ] {
+        ];
+        for rel_type in rel_types {
             let selected: Vec<_> = expected
                 .iter()
                 .filter(|record| rel_type.is_none_or(|kind| kind == record.rel_type))
                 .cloned()
                 .collect();
             let mut actual = Vec::new();
+            let runtime = db.runtime.get().unwrap();
+            let read_store =
+                crate::executor::store_adapter::GraphStoreExecutionAdapter(&runtime.store);
             let control = GraphExecutionRead::visit_relationships_owned(
-                &db.runtime.get().unwrap().store,
+                &read_store,
                 rel_type,
                 &mut |record| {
                     actual.push(record);
@@ -253,7 +257,7 @@ impl Fixture {
             for fail in [false, true] {
                 let mut prefix = Vec::new();
                 let result = GraphExecutionRead::visit_relationships_owned(
-                    &db.runtime.get().unwrap().store,
+                    &read_store,
                     rel_type,
                     &mut |record| {
                         prefix.push(record);
@@ -597,9 +601,11 @@ fn projected_graph_registration_and_admission_include_canonical_edges() {
                 .memory_estimate()
                 .estimated_bytes;
             let runtime = fixture.db.as_ref().unwrap().runtime.get().unwrap();
+            let read_store =
+                crate::executor::store_adapter::GraphStoreExecutionAdapter(&runtime.store);
             let resident_error = hawdb_executor::analytics::try_projected_graph_with_node_filter(
                 &runtime.catalog,
-                &runtime.store,
+                &read_store,
                 &["Memory".into()],
                 &["LINK".into()],
                 |_| true,
@@ -682,15 +688,14 @@ fn projected_graph_relationship_corruption_fails_without_partial_results() {
         let length = std::fs::metadata(&canonical).unwrap().len();
         super::super::flip_test_file_byte(&canonical, length - 1, None);
         let mut nodes = 0;
-        GraphExecutionRead::visit_nodes_owned(
-            &fixture.db().runtime.get().unwrap().store,
-            None,
-            &mut |_| {
-                nodes += 1;
-                Ok(ScanControl::Continue)
-            },
-        )
+        let runtime = fixture.db().runtime.get().unwrap();
+        let read_store = crate::executor::store_adapter::GraphStoreExecutionAdapter(&runtime.store);
+        GraphExecutionRead::visit_nodes_owned(&read_store, None, &mut |_| {
+            nodes += 1;
+            Ok(ScanControl::Continue)
+        })
         .unwrap();
+        drop(runtime);
         assert_eq!(nodes, NODE_COUNT);
         let error = fixture
             .db()

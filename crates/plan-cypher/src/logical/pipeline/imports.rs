@@ -6,10 +6,23 @@
 use super::*;
 
 pub(super) fn restore(input: LogicalPlan, scope: &Scope, needed: &BTreeSet<String>) -> LogicalPlan {
+    if needed.is_empty() || !scope.has_graph_imports() {
+        return input;
+    }
     let imports = scope
-        .imports()
-        .into_iter()
-        .filter(|import| needed.contains(&import.variable))
+        .0
+        .iter()
+        .filter_map(|(variable, binding)| match binding {
+            BindingType::Graph {
+                kind,
+                column: Some(column),
+            } if needed.contains(variable) => Some(GraphBindingImport {
+                variable: variable.clone(),
+                column: column.clone(),
+                kind: *kind,
+            }),
+            _ => None,
+        })
         .collect::<Vec<_>>();
     if imports.is_empty() {
         return input;
@@ -34,6 +47,9 @@ pub(super) fn restore(input: LogicalPlan, scope: &Scope, needed: &BTreeSet<Strin
 }
 
 pub(super) fn for_returns(returns: &mut PlannedReturns, scope: &Scope) -> Result<BTreeSet<String>> {
+    if !scope.has_graph_imports() {
+        return Ok(BTreeSet::new());
+    }
     let mut needed = BTreeSet::new();
     match returns {
         PlannedReturns::Projections(items) => projections(items, scope, &mut needed)?,
@@ -58,6 +74,9 @@ pub(super) fn for_expression(
     expression: &mut ProjectionExpression,
     scope: &Scope,
 ) -> Result<BTreeSet<String>> {
+    if !scope.has_graph_imports() {
+        return Ok(BTreeSet::new());
+    }
     let mut needed = BTreeSet::new();
     projection(expression, scope, &mut needed)?;
     Ok(needed)
@@ -94,7 +113,7 @@ fn aggregations(
         if let AggregateTarget::Variable(variable) | AggregateTarget::Property { variable, .. } =
             &item.target
         {
-            needed.insert(variable.clone());
+            insert_unique_variable(needed, variable);
         }
     }
     Ok(())
@@ -171,14 +190,16 @@ fn native_projection_self(expression: &ProjectionExpression, needed: &mut BTreeS
         | ProjectionExpression::CasePropertyEqualsRank { variable, .. }
         | ProjectionExpression::CaseLowerPropertyDefault { variable, .. }
         | ProjectionExpression::CaseCoalesceDifferenceFloorZero { variable, .. } => {
-            needed.insert(variable.clone());
+            insert_unique_variable(needed, variable);
         }
         ProjectionExpression::CaseEntitySearchRank(rank) => {
-            needed.insert(rank.variable.clone());
+            insert_unique_variable(needed, &rank.variable);
         }
         // The subquery row copies these from the enclosing row's records.
         ProjectionExpression::Pattern(pattern) => {
-            needed.extend(pattern.graph_variables.iter().cloned());
+            for variable in &pattern.graph_variables {
+                insert_unique_variable(needed, variable);
+            }
         }
         ProjectionExpression::Literal(_)
         | ProjectionExpression::Coalesce(_)
@@ -200,6 +221,7 @@ fn native_projection_self(expression: &ProjectionExpression, needed: &mut BTreeS
         | ProjectionExpression::ListFunction { .. }
         | ProjectionExpression::StringFunction { .. }
         | ProjectionExpression::ListComprehension(_)
+        | ProjectionExpression::ListQuantifier(_)
         | ProjectionExpression::LocalVariable { .. }
         | ProjectionExpression::List(_)
         | ProjectionExpression::ListIndex { .. }
@@ -235,8 +257,8 @@ fn collect_predicate(predicate: &Predicate, needed: &mut BTreeSet<String>) {
             target_variable,
             ..
         } => {
-            needed.insert(source_variable.clone());
-            needed.insert(target_variable.clone());
+            insert_unique_variable(needed, source_variable);
+            insert_unique_variable(needed, target_variable);
         }
         Predicate::ExpressionEq { expression, value }
         | Predicate::ExpressionNotEq { expression, value }
@@ -268,17 +290,20 @@ fn collect_predicate(predicate: &Predicate, needed: &mut BTreeSet<String>) {
         | Predicate::PropertyIsNull { variable, .. }
         | Predicate::PropertyIsNotNull { variable, .. }
         | Predicate::PropertyIn { variable, .. } => {
-            needed.insert(variable.clone());
+            insert_unique_variable(needed, variable);
         }
     }
 }
 
 pub(super) fn for_sort(items: &mut [SortItem], scope: &Scope) -> Result<BTreeSet<String>> {
+    if !scope.has_graph_imports() {
+        return Ok(BTreeSet::new());
+    }
     let mut needed = BTreeSet::new();
     for item in items {
         match &mut item.key {
             SortKey::Property { variable, .. } | SortKey::Id { variable } => {
-                needed.insert(variable.clone());
+                insert_unique_variable(&mut needed, variable);
             }
             SortKey::Expression(expression) => projection(expression, scope, &mut needed)?,
             SortKey::Column(_) => {}

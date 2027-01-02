@@ -21,10 +21,9 @@
 //! requested, materialized index postings.
 
 use super::{
-    rebuild_indexes, validate_checkpoint_overflow_reachability, validate_foreign_keys,
-    validate_row, validate_table_schema, RelationalCheckpoint, RelationalCheckpointIndexLoad,
-    RelationalDecodeLimits, RelationalError, RelationalOverflowSegment, RelationalState,
-    RelationalTableSegment, RelationalValue,
+    validate_foreign_keys, validate_overflow_digests, validate_row, validate_table_schema,
+    RelationalCheckpoint, RelationalCheckpointIndexLoad, RelationalDecodeLimits, RelationalError,
+    RelationalOverflowSegment, RelationalState, RelationalTableSegment, RelationalValue,
 };
 use crate::cache::ContentDigest;
 use crate::relational::{
@@ -105,10 +104,23 @@ impl RowRootDecodeAdmission {
         Ok(())
     }
 
-    fn row(&mut self, row: &super::RelationalRow) -> Result<(), RelationalError> {
+    fn row(
+        &mut self,
+        row: &super::RelationalRow,
+        reachable: &mut BTreeMap<Sha256Digest, RelationalOverflowRef>,
+    ) -> Result<(), RelationalError> {
         self.charge_values(row.values().len())?;
         for value in row.values() {
             self.value_bytes(value)?;
+            if let RelationalValue::Overflow(reference) = value
+                && let Some(previous) = reachable.insert(reference.digest, *reference)
+                && previous != *reference
+            {
+                return Err(RelationalError::Corruption(format!(
+                    "overflow digest {} has conflicting reference metadata",
+                    reference.digest
+                )));
+            }
         }
         Ok(())
     }
@@ -479,7 +491,7 @@ pub fn decode_relational_checkpoint_from_row_root(
             Ok(())
         })
         .map_err(row_page_error)?;
-        let mut table_rows = BTreeMap::new();
+        let mut builder = super::super::resident_rows::SortedRowPageBuilder::default();
         for descriptor in &descriptors {
             let page = rows.read_page(descriptor).map_err(row_page_error)?;
             if page.schema_digest != table.schema_digest {
@@ -495,16 +507,17 @@ pub fn decode_relational_checkpoint_from_row_root(
                     // from their rows. Declared primary keys are derived from
                     // row values and must not be charged twice.
                     admission.key(&entry.primary_key)?;
+                    super::super::validate_hidden_row_handle(
+                        &entry.primary_key,
+                        table.last_row_id,
+                    )?;
                 }
-                admission.row(&entry.row)?;
-                if table_rows.insert(entry.primary_key, entry.row).is_some() {
-                    return Err(RelationalError::Corruption(format!(
-                        "relational row root table {} repeats a primary key",
-                        table.table
-                    )));
-                }
+                admission.row(&entry.row, &mut reachable)?;
+                validate_row(schema, &entry.row)?;
+                builder.push(entry.primary_key, entry.row)?;
             }
         }
+        let table_rows = builder.finish();
         if table_rows.len() != expected_rows {
             return Err(RelationalError::Corruption(format!(
                 "relational row root table {} contains {} rows, expected {expected_rows}",
@@ -512,31 +525,14 @@ pub fn decode_relational_checkpoint_from_row_root(
                 table_rows.len()
             )));
         }
-        for (key, row) in &table_rows {
-            if schema.primary_key.is_empty() {
-                super::super::validate_hidden_row_handle(key, table.last_row_id)?;
-            }
-            validate_row(schema, row)?;
-            for value in row.values() {
-                if let RelationalValue::Overflow(reference) = value
-                    && let Some(previous) = reachable.insert(reference.digest, *reference)
-                    && previous != *reference
-                {
-                    return Err(RelationalError::Corruption(format!(
-                        "overflow digest {} has conflicting reference metadata",
-                        reference.digest
-                    )));
-                }
-            }
-        }
         state
             .schemas
             .insert(table.table.clone(), Arc::new(schema.clone().into()));
         state.segments.insert(
-            table.table.clone(),
+            Arc::from(table.table.as_str()),
             Arc::new(RelationalTableSegment {
                 last_row_id: table.last_row_id,
-                rows: super::super::RelationalRowPages::from_map(table_rows),
+                rows: table_rows,
                 indexes: BTreeMap::new(),
                 _memory: Default::default(),
             }),
@@ -549,11 +545,15 @@ pub fn decode_relational_checkpoint_from_row_root(
             limits.max_overflow_segments
         )));
     }
-    state.overflow_segments = overflow_segments_from_root(directory, overflow, &reachable)?;
-    validate_checkpoint_overflow_reachability(&state)?;
+    state.overflow_segments = overflow_segments_from_root(directory, overflow, &reachable)?.into();
+    // The map already covers every decoded row. Reuse its distinct keys
+    // instead of walking resident values again and building a second set.
+    validate_overflow_digests(&state, reachable.keys())?;
+    drop(reachable);
     for schema in state.table_schemas() {
         super::super::materialized_view::validate_definition(&state, schema)?;
         if schema.materialized_view.is_some()
+            && schema.search_index().is_none()
             && index_load == RelationalCheckpointIndexLoad::OmitMaterializedPostings
         {
             return Err(RelationalError::Admission(
@@ -564,7 +564,7 @@ pub fn decode_relational_checkpoint_from_row_root(
     if index_load == RelationalCheckpointIndexLoad::MaterializedPostings {
         let table_names = state.schemas.keys().cloned().collect::<Vec<_>>();
         for table in table_names {
-            rebuild_indexes(&mut state, &table)?;
+            super::super::prepare_indexes(&mut state, &table, true)?;
         }
     } else {
         state.materialized_index_postings_resident = false;

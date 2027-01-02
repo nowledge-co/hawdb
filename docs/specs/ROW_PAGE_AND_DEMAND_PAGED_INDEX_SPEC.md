@@ -2184,11 +2184,11 @@ non-empty live batch as one strictly ordered source. Source count is admitted
 before run files are opened. Recovery sources share a configurable LRU handle
 pool, so retained run descriptors are bounded independently of the number of
 intersecting runs; eviction never changes positioned-read state or integrity
-hashing. Each source contributes at most one projected head
-to a min-heap, and advancing a source replaces that head instead of retaining
-the rest of the run or batch. Equal keys are coalesced at the heap frontier; a
-higher commit epoch replaces a lower one and an equal-epoch duplicate is
-corruption. The selected head then merges directly with the checkpoint page
+hashing. Each source contributes at most one head. A single source
+uses an inline slot and multiple sources use a min-heap. Advancing a source
+replaces its head instead of retaining the rest of the run or batch. For
+equal keys at the heap frontier, a higher commit epoch replaces a lower one.
+An equal-epoch duplicate is corruption. The selected head then merges directly with the checkpoint page
 cursor. A tombstone consumes the matching checkpoint key, and an insertion
 after the final checkpoint page remains visible.
 
@@ -2197,10 +2197,13 @@ fields in a head. A recovery cursor reads and hashes the exact encoded key and
 complete encoded row, verifies the entry binding, walks the complete value
 directory, checks every value's bounds and encoding, and constructs owned
 `RelationalValue` objects only for requested ordinals. It MUST NOT first build a
-full `RelationalRow` and then project it. Live values are already owned by their
-immutable batch and are projected before heap insertion. An unselected inline
-TEXT, BYTEA, JSON, or vector payload therefore has one bounded encoded-row read
-but no second owned value allocation. The resident envelope is one projected
+full `RelationalRow` and then project it. The cursor borrows live keys and
+rows from the pinned immutable overlay. It validates shape and reserves the
+projected byte cost before buffering each head, including unconsumed
+lookahead. Only a selected live head handed to the page merge needs an
+owned key and projected fields. An unselected inline TEXT, BYTEA, JSON, or
+vector payload therefore has one bounded encoded-row read but no second
+owned value allocation. The resident envelope is one projected
 head per source, one selected/working head, and one pinned checkpoint page; it
 is independent of the total number of overlay rows in the requested range. A
 callback may observe the first ordered row after source heads are primed,
@@ -2605,3 +2608,22 @@ reader, differential oracle, corruption tests, formal model, and resource
 evidence are present. Relational and graph activation are separate so either
 path can remain on the current oracle without changing durable canonical
 bytes.
+
+### Demand-local overflow reuse
+
+One foreground demand operation may retain up to 16 verified payloads in FIFO order
+(64 KiB combined logical bytes), one encoded window of up to 64 KiB
+and one successfully completed decompression
+context (up to 512 KiB reported retained bytes). A hit requires the same
+pinned immutable manifest and exact reference, which uniquely identify the
+verified descriptor without another shared cache lookup. Every occurrence
+still incurs admission, logical byte counts and task cancellation checks.
+Each miss validates the individual envelope CRC and digest and the decoded
+content. Only immutable files reuse a logical handle and length. A contiguous
+request may extend the read into adjacent bytes within the available budget.
+Prefetched bytes remain unverified until requested. The underlying native
+lease ends at each refill. Large envelopes use a temporary allocation.
+Optional retained payloads and window capacity yield to transient admission.
+The decoder is reset between frames. No scratch is shared between queries
+or transferred from checkpoint-owned allocation contexts. An external change
+to a cached immutable extent can be detected on the next physical read.

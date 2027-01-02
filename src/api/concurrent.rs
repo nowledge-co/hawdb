@@ -28,8 +28,12 @@ mod key_range_tests;
 mod lock_dependency_tests;
 mod metrics;
 mod owner;
+mod prepared;
+pub use prepared::PreparedSql;
 mod publication;
 mod range_locks;
+mod retry_gate;
+pub use retry_gate::{TransactionAttemptPermit, TransactionRetryGate};
 
 pub use metrics::{ConcurrentDatabaseMetrics, ConcurrentPhaseMetrics};
 pub(crate) use owner::{SharedDatabaseGuard, SharedDatabaseOwner};
@@ -42,10 +46,11 @@ use super::transaction_locks::{
     DEFAULT_LOCK_ESCALATION_ENTRIES_PER_TABLE,
 };
 use super::{
-    commit_prepared_database_transaction_state, execute_database_transaction_prepared_sql,
-    Database, DatabaseConfig, DatabaseReadTransaction, DatabaseTransactionRuntime,
-    DatabaseTransactionSqlOptions, DatabaseTransactionState, PreparedGraphTransactionRequest,
-    QueryOutput, StatementExecutionContext, TransactionCommitAttempt, TransactionCommitResult,
+    commit_prepared_database_transaction_state_with_boundary,
+    execute_database_transaction_prepared_sql, Database, DatabaseConfig, DatabaseReadTransaction,
+    DatabaseTransactionRuntime, DatabaseTransactionSqlOptions, DatabaseTransactionState,
+    PreparedGraphTransactionRequest, QueryOutput, StatementExecutionContext,
+    TransactionCommitAttempt, TransactionCommitResult,
 };
 use crate::error::{HawDBError, Result};
 use crate::sql::{
@@ -185,6 +190,13 @@ struct AutocommitReadGate {
     release: Arc<(Mutex<bool>, Condvar)>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CurrentRead {
+    Pinned,
+    Initial,
+    ValidateReads,
+}
+
 #[derive(Debug)]
 pub struct ConcurrentDatabaseTransaction {
     inner: Arc<ConcurrentDatabaseInner>,
@@ -196,12 +208,14 @@ pub struct ConcurrentDatabaseTransaction {
     // Registered from the canonical owner before any future write can omit
     // read summaries. Retains the original epoch through incremental locking.
     lock_dependencies: Option<crate::store::GraphReadDependencies>,
+    current_read: CurrentRead,
     successful_statements: usize,
     abort_reason: Option<TransactionAbortReason>,
     finished: bool,
     task_context: Option<hawdb_core::RuntimeTaskContext>,
     // Dropped after workspace fields; queued requests retain another owner.
     admission: Option<Arc<hawdb_qos::RuntimePermit>>,
+    recorder: super::StatementRecorder,
 }
 
 impl ConcurrentDatabase {
@@ -438,6 +452,14 @@ impl ConcurrentDatabase {
     /// guard or store lock, and the automatic checkpoint is not suspended.
     /// Anyone changing the admission order must keep that (#2070; pinned by
     /// `unbounded_checkpoint_queued_behind_handoff_memory_completes`).
+    #[cfg(feature = "nowledge-integration")]
+    pub(crate) fn lock_checkpoint_serial(&self) -> Result<std::sync::MutexGuard<'_, ()>> {
+        self.inner
+            .checkpoint_serial
+            .lock()
+            .map_err(|_| checkpoint_coordinator_poisoned_error())
+    }
+
     pub fn checkpoint_context(&self, task: &hawdb_core::RuntimeTaskContext) -> Result<()> {
         task.checkpoint()?;
         let _checkpoint_serial = self
@@ -622,6 +644,19 @@ impl ConcurrentDatabase {
             .cloned())
     }
 
+    /// Reads the legacy bootstrap retirement outcome of writable main admission
+    /// (#2170); see `Database::legacy_bootstrap_retirement_report`.
+    pub fn legacy_bootstrap_retirement_report(
+        &self,
+    ) -> Result<Option<super::LegacyBootstrapRetirementReport>> {
+        Ok(self
+            .inner
+            .commits
+            .lock()?
+            .legacy_bootstrap_retirement_report()
+            .cloned())
+    }
+
     /// Retries pending child receipts under the writer coordinator. Existing
     /// data publications and reader pins are unaffected by metadata recovery.
     pub fn recover_pending_branch_creates(
@@ -640,6 +675,49 @@ impl ConcurrentDatabase {
     ) -> Result<ConcurrentDatabaseTransaction> {
         let transaction_id = self.inner.transaction_ids.allocate()?;
         self.begin_transaction_with_id(options, transaction_id)
+    }
+
+    /// Begins a pessimistic transaction whose first locking SQL statement can
+    /// establish its snapshot after acquiring locks. This includes UPDATE,
+    /// DELETE, INSERT and SELECT FOR UPDATE/SHARE. An ordinary first read
+    /// pins the begin-time view. A later lock never refreshes prior results.
+    ///
+    /// With Serializable, the initial epoch and dependency usage are provisional
+    /// until that first statement. The refreshed view retains the requested
+    /// dependency limits and final validation. Snapshot isolation already
+    /// supports this behavior. Optimistic options are rejected.
+    pub fn begin_transaction_with_current_read(
+        &self,
+        options: ConcurrentTransactionOptions,
+    ) -> Result<ConcurrentDatabaseTransaction> {
+        if options.mode != ConcurrentTransactionMode::Pessimistic {
+            return Err(HawDBError::Semantic(
+                "initial current read requires a pessimistic transaction".into(),
+            ));
+        }
+        let mut transaction = self.begin_transaction(options)?;
+        transaction.current_read = CurrentRead::Initial;
+        Ok(transaction)
+    }
+
+    /// Like [Self::begin_transaction_with_current_read], but permits ordinary
+    /// SQL SELECTs before the first locking statement. Requires pessimistic
+    /// Serializable options. On an epoch change, the complete read set must
+    /// still be valid under the commit owner. A conflict aborts the transaction
+    /// at lock acquisition. The original reads remain protected through commit.
+    /// A write, locking read or Cypher statement pins the view.
+    pub fn begin_transaction_with_validated_current_read(
+        &self,
+        options: ConcurrentTransactionOptions,
+    ) -> Result<ConcurrentDatabaseTransaction> {
+        if options.isolation != super::TransactionIsolation::Serializable {
+            return Err(HawDBError::Semantic(
+                "validated current read requires serializable isolation".into(),
+            ));
+        }
+        let mut transaction = self.begin_transaction_with_current_read(options)?;
+        transaction.current_read = CurrentRead::ValidateReads;
+        Ok(transaction)
     }
 
     fn begin_transaction_with_id(
@@ -662,11 +740,13 @@ impl ConcurrentDatabase {
                 options.read_dependency_limits,
             )?,
             lock_dependencies,
+            current_read: CurrentRead::Pinned,
             successful_statements: 0,
             abort_reason: None,
             finished: false,
             task_context: None,
             admission: None,
+            recorder: database.statement_recorder(),
         })
     }
 
@@ -773,9 +853,7 @@ impl ConcurrentDatabase {
                 parse_nanos,
             },
         );
-        self.inner
-            .commits
-            .finish_read(&view, result.map(|profiled| profiled.output))
+        result.map(|profiled| profiled.output)
     }
 
     pub fn query_sql(&self, sql_text: &str) -> Result<QueryOutput> {
@@ -794,8 +872,8 @@ impl ConcurrentDatabase {
         super::query_runtime::query_runtime_checkpoint(request.task_context)?;
         let sql_text = request.sql;
         let started = Instant::now();
-        let prepared = self.inner.commits.prepare_sql(sql_text)?;
-        self.query_prepared_sql_request(request, prepared, started)
+        let (prepared, cached_view) = self.inner.commits.prepare_sql_with_cached_view(sql_text)?;
+        self.query_prepared_sql_request_with_view(request, prepared, cached_view, started)
     }
 
     pub(crate) fn query_prepared_sql_request(
@@ -804,9 +882,20 @@ impl ConcurrentDatabase {
         prepared: crate::relational_sql::PreparedRelationalSql,
         started: Instant,
     ) -> Result<QueryOutput> {
+        self.query_prepared_sql_request_with_view(request, prepared, None, started)
+    }
+
+    fn query_prepared_sql_request_with_view(
+        &self,
+        request: super::SqlQueryRequest<'_>,
+        prepared: crate::relational_sql::PreparedRelationalSql,
+        cached_view: Option<Arc<PublishedConcurrentRead>>,
+        started: Instant,
+    ) -> Result<QueryOutput> {
         super::query_runtime::query_runtime_checkpoint(request.task_context)?;
         let sql_text = request.sql;
         if let SqlStatement::Branch(statement) = prepared.statement() {
+            drop(cached_view);
             if matches!(statement, crate::sql::BranchSqlStatement::UseBranch(_)) {
                 return Err(HawDBError::BranchCommandUnsupported {
                     command: "USE BRANCH",
@@ -823,26 +912,43 @@ impl ConcurrentDatabase {
                 database.query_sql_with_prepared_request(request, prepared)
             });
         }
-        let view = self.inner.commits.read_view()?;
+        let view = match cached_view {
+            Some(view) => view,
+            None => self.inner.commits.read_view()?,
+        };
         if !sql_statement_uses_snapshot(prepared.statement()) {
             return self.query_prepared_sql_mutation(request, prepared, view, started);
         }
         let statement_kind = super::observability::sql_statement_kind(prepared.statement());
+        let identity_slot = prepared
+            .bound_plan
+            .clone()
+            .or_else(|| prepared.bound_mutation.clone());
         #[cfg(test)]
         self.wait_after_autocommit_read_snapshot()?;
         let result = self
             .inner
             .commits
             .finish_read(&view, view.query_sql(request, prepared));
+        let query_identity = super::observability::resolve_cached_sql_query_identity(
+            identity_slot.as_deref(),
+            None,
+            sql_text,
+        );
         view.recorder.record_statement_execution(
             "sql",
             sql_text,
             statement_kind,
             started,
             result.as_ref(),
-            StatementExecutionContext::default(),
+            StatementExecutionContext {
+                query_identity: query_identity
+                    .as_ref()
+                    .and_then(|identity| identity.as_ref(sql_text)),
+                ..StatementExecutionContext::default()
+            },
         );
-        self.inner.commits.finish_read(&view, result)
+        result
     }
 
     /// Commits one strict append transaction through the same serialized WAL
@@ -896,6 +1002,7 @@ impl ConcurrentDatabase {
     /// Like [`Self::exclusive_database_lease`], but the wait also stops when
     /// `task` is cancelled or passes its deadline, with
     /// `HawDBError::RuntimeTaskStopped`.
+    #[cfg(feature = "nowledge-integration")]
     pub(crate) fn exclusive_database_lease_with_task(
         &self,
         task: &hawdb_core::RuntimeTaskContext,
@@ -912,6 +1019,34 @@ impl ConcurrentDatabase {
             inner: Arc::clone(&self.inner),
             transaction_id,
         })
+    }
+
+    /// Acquires the exclusive database lease like
+    /// [`Self::exclusive_database_lease_with_task`], returning `Ok(None)` if
+    /// `deadline` passes before the lease is granted (#2145).
+    #[cfg(feature = "nowledge-integration")]
+    pub(crate) fn exclusive_database_lease_with_deadline(
+        &self,
+        task: &hawdb_core::RuntimeTaskContext,
+        deadline: Instant,
+    ) -> Result<Option<ExclusiveDatabaseLease>> {
+        let transaction_id = self.inner.transaction_ids.allocate()?;
+        let started = Instant::now();
+        let timeout = deadline.saturating_duration_since(started);
+        match self.inner.locks.acquire_with_task(
+            transaction_id,
+            &[LockRequest::database(LockMode::Exclusive)],
+            started,
+            timeout,
+            Some(task),
+        ) {
+            Ok(()) => Ok(Some(ExclusiveDatabaseLease {
+                inner: Arc::clone(&self.inner),
+                transaction_id,
+            })),
+            Err(coordinator::LockAcquireError::Retryable(_)) => Ok(None),
+            Err(error) => Err(error.into()),
+        }
     }
 
     pub(crate) fn exclusive_database_lease(&self) -> Result<ExclusiveDatabaseLease> {
@@ -996,6 +1131,18 @@ impl ConcurrentDatabaseTransaction {
         self.options.mode
     }
 
+    #[cfg(test)]
+    pub(super) fn poison_storage_handle_for_test(&self) {
+        self.state
+            .graph_transaction
+            .as_ref()
+            .expect("concurrent transaction owns graph workspace")
+            .store()
+            .poison_on_storage_error::<()>(&Err(HawDBError::StorageIntegrity(
+                "test-injected integrity failure".to_string(),
+            )));
+    }
+
     pub fn query(&mut self, cypher_text: &str) -> Result<QueryOutput> {
         self.query_with_params(cypher_text, &BTreeMap::new())
     }
@@ -1009,6 +1156,7 @@ impl ConcurrentDatabaseTransaction {
     }
 
     pub fn query_request(&mut self, request: super::QueryRequest<'_>) -> Result<QueryOutput> {
+        self.current_read = CurrentRead::Pinned;
         let result = self.query_request_inner(request);
         if result.is_err() {
             self.state.fail_read_dependencies();
@@ -1109,6 +1257,24 @@ impl ConcurrentDatabaseTransaction {
         Ok(outcome.output)
     }
 
+    /// Prepare a single DML template and stage its parameter sets atomically.
+    /// See [`PreparedSql::execute_many`] for the count and rollback contract.
+    /// A preparation error also aborts this transaction.
+    pub fn execute_many<P: AsRef<[Value]>>(
+        &mut self,
+        sql: &str,
+        parameters: impl IntoIterator<Item = P>,
+    ) -> Result<usize> {
+        self.ensure_active()?;
+        match self.prepare_sql(sql) {
+            Ok(mut statement) => statement.execute_many(parameters),
+            Err(error) => {
+                self.abort_transaction(&error);
+                Err(error)
+            }
+        }
+    }
+
     pub fn query_sql(&mut self, sql_text: &str) -> Result<QueryOutput> {
         self.query_sql_with_params(sql_text, &[])
     }
@@ -1150,7 +1316,15 @@ impl ConcurrentDatabaseTransaction {
         &mut self,
         request: super::SqlQueryRequest<'_>,
     ) -> Result<super::SqlStatementResult> {
-        let result = self.query_sql_request_inner(request);
+        self.run_sql_request(request, None)
+    }
+
+    fn run_sql_request(
+        &mut self,
+        request: super::SqlQueryRequest<'_>,
+        prepared: Option<crate::relational_sql::PreparedRelationalSql>,
+    ) -> Result<super::SqlStatementResult> {
+        let result = self.query_sql_request_inner(request, prepared);
         if result.is_err() {
             self.state.fail_read_dependencies();
         }
@@ -1160,29 +1334,85 @@ impl ConcurrentDatabaseTransaction {
     fn query_sql_request_inner(
         &mut self,
         request: super::SqlQueryRequest<'_>,
+        prepared: Option<crate::relational_sql::PreparedRelationalSql>,
     ) -> Result<super::SqlStatementResult> {
+        let started = Instant::now();
         self.ensure_active()?;
         let task = super::query_request::bind_request_context(
             self.task_context.as_ref(),
             request.task_context,
         )?;
         super::query_runtime::query_runtime_checkpoint(task.as_ref())?;
+        if let Some(graph_tx) = &self.state.graph_transaction {
+            graph_tx.store().ensure_usable()?;
+        }
         let sql_text = request.sql;
         let parameters = request.parameters;
-        if let Some(dependencies) = &mut self.state.read_dependencies {
-            super::query_runtime::query_runtime_checkpoint(task.as_ref())?;
-            dependencies.admit_sql(sql_text, parameters)?;
-        }
-        let prepared = self
-            .runtime
-            .relational_plan_template_cache
-            .prepare(sql_text)?;
+        let prepared = match prepared {
+            Some(template) => {
+                if let Some(dependencies) = &mut self.state.read_dependencies {
+                    super::query_runtime::query_runtime_checkpoint(task.as_ref())?;
+                    if template.is_transaction_syntax_admitted() {
+                        dependencies.admit_sql_parameters_only(sql_text, parameters)?;
+                    } else {
+                        dependencies.admit_sql(sql_text, parameters)?;
+                        template.mark_transaction_syntax_admitted();
+                    }
+                }
+                template
+            }
+            None => {
+                if let Some(dependencies) = &mut self.state.read_dependencies {
+                    super::query_runtime::query_runtime_checkpoint(task.as_ref())?;
+                    dependencies.admit_sql_parameters_only(sql_text, parameters)?;
+                    if let Some(cached) = self
+                        .runtime
+                        .relational_plan_template_cache
+                        .get_cached(sql_text)
+                    {
+                        if !cached.is_transaction_syntax_admitted() {
+                            dependencies.admit_sql(sql_text, parameters)?;
+                            cached.mark_transaction_syntax_admitted();
+                        }
+                        cached
+                    } else {
+                        // Fail-closed pre-parse admission for uncached SQL.
+                        dependencies.admit_sql(sql_text, parameters)?;
+                        let template = self
+                            .runtime
+                            .relational_plan_template_cache
+                            .prepare(sql_text)?;
+                        template.mark_transaction_syntax_admitted();
+                        template
+                    }
+                } else {
+                    self.runtime
+                        .relational_plan_template_cache
+                        .prepare(sql_text)?
+                }
+            }
+        };
         if self.options.mode == ConcurrentTransactionMode::Pessimistic {
             self.acquire_sql_locks(&prepared, parameters, task.as_ref())?;
         } else {
             reject_optimistic_locking_select(&prepared)?;
         }
         self.ensure_active()?;
+        let statement_kind = super::observability::sql_statement_kind(prepared.statement());
+        let identity_slot = prepared
+            .bound_plan
+            .clone()
+            .or_else(|| prepared.bound_mutation.clone());
+        let reads = matches!(
+            prepared.statement(),
+            SqlStatement::Select(_) | SqlStatement::Query(_) | SqlStatement::Explain(_)
+        );
+        // Lock discovery can repeat for a single statement. Close the window
+        // before execution unless this is another ordinary SELECT.
+        if !matches!(prepared.statement(), SqlStatement::Select(select) if select.lock_strength.is_none())
+        {
+            self.current_read = CurrentRead::Pinned;
+        }
         let result = execute_database_transaction_prepared_sql(
             &self.runtime,
             &mut self.state,
@@ -1195,6 +1425,27 @@ impl ConcurrentDatabaseTransaction {
                 task_context: task.as_ref(),
                 output_limits: request.output_limits,
                 join_planning: request.join_planning,
+            },
+        );
+        if reads && let Some(graph_tx) = &self.state.graph_transaction {
+            graph_tx.store().poison_on_storage_error(&result);
+        }
+        let query_identity = super::observability::resolve_cached_sql_query_identity(
+            identity_slot.as_deref(),
+            Some(self.runtime.relational_plan_template_cache.as_ref()),
+            sql_text,
+        );
+        self.recorder.record_statement_execution(
+            "sql",
+            sql_text,
+            statement_kind,
+            started,
+            result.as_ref().map(|result| &result.output),
+            StatementExecutionContext {
+                query_identity: query_identity
+                    .as_ref()
+                    .and_then(|identity| identity.as_ref(sql_text)),
+                ..StatementExecutionContext::default()
             },
         );
         if result.is_ok() {
@@ -1235,10 +1486,104 @@ impl ConcurrentDatabaseTransaction {
     }
 
     /// Commits and returns outcomes recomputed by the serialized commit sequencer.
-    pub fn commit_with_result(mut self) -> Result<TransactionCommitResult> {
-        self.ensure_active()?;
+    pub fn commit_with_result(self) -> Result<TransactionCommitResult> {
+        self.commit_with_boundary().map_err(|(error, _)| error)
+    }
+
+    /// Commits while distinguishing pre-commit refusals (`outcome_unknown = false`)
+    /// from failures after entering the WAL/publication boundary (`outcome_unknown = true`).
+    pub(crate) fn commit_with_boundary(
+        mut self,
+    ) -> std::result::Result<TransactionCommitResult, (HawDBError, bool)> {
+        self.ensure_active().map_err(|error| (error, false))?;
         if let Some(dependencies) = &self.state.read_dependencies {
-            dependencies.ensure_complete()?;
+            dependencies
+                .ensure_complete()
+                .map_err(|error| (error, false))?;
+        }
+        let has_test_commit_hook = {
+            #[cfg(test)]
+            {
+                GRAPH_COMMIT_PREPARATION_HOOK.with(|hook| hook.borrow().is_some())
+                    || COMMIT_BOUNDARY_HOOK.with(|hook| hook.borrow().is_some())
+            }
+            #[cfg(not(test))]
+            {
+                false
+            }
+        };
+        let is_read_only = !has_test_commit_hook
+            && self.state.relational_transaction.writes.is_empty()
+            && self.state.pending_relational.is_empty()
+            && self.state.relational_returning.is_empty()
+            && self.state.append_transaction.writes.is_empty()
+            && self.state.pending_generated_append_tables.is_empty()
+            && self
+                .state
+                .graph_transaction
+                .as_deref()
+                .is_none_or(crate::store::GraphMutationTransaction::is_read_only);
+        if is_read_only {
+            let validation = (|| -> Result<()> {
+                super::query_runtime::query_runtime_checkpoint(self.task_context.as_ref())?;
+                self.runtime.config.ensure_write_mode()?;
+                if let Some(graph_tx) = &self.state.graph_transaction {
+                    graph_tx.store().ensure_usable()?;
+                }
+                let view = self.inner.commits.read_view()?;
+                let store = &view.snapshot.0.store;
+                store.ensure_usable()?;
+                store.ensure_writes_allowed()?;
+                let published_epoch = store.commit_epoch();
+                let deps_valid_without_lock = match &self.state.read_dependencies {
+                    None => true,
+                    Some(dependencies) => {
+                        published_epoch == dependencies.source_epoch()
+                            && dependencies.shares_source(store)
+                    }
+                };
+                let guard_valid_without_lock = match self.state.graph_change_guard {
+                    None => true,
+                    Some(expected) => {
+                        published_epoch == self.base_commit_epoch
+                            && store.graph_change_commit_epoch_unchecked() == expected
+                    }
+                };
+                if deps_valid_without_lock && guard_valid_without_lock {
+                    return Ok(());
+                }
+                drop(view);
+                let database = self.inner.commits.lock()?;
+                let result = (|| -> Result<()> {
+                    database.ensure_writable()?;
+                    if let Some(dependencies) = &self.state.read_dependencies {
+                        dependencies.validate(&database)?;
+                    }
+                    if let Some(expected) = self.state.graph_change_guard {
+                        let current = database.graph_change_commit_epoch()?;
+                        if current != expected {
+                            return Err(HawDBError::TransactionConflict {
+                                read_epoch: expected,
+                                committed_epoch: current,
+                                key: crate::GRAPH_CHANGE_COMMIT_EPOCH_CONFLICT_KEY.to_string(),
+                            });
+                        }
+                    }
+                    Ok(())
+                })();
+                database.poison_on_storage_error(&result);
+                result
+            })();
+            self.inner.locks.release(self.transaction_id);
+            self.finished = true;
+            return match validation {
+                Ok(()) => Ok(TransactionCommitResult {
+                    output: QueryOutput::from_query_rows(Vec::new().into()),
+                    mutations: Vec::new(),
+                    append_mutations: Vec::new(),
+                }),
+                Err(error) => Err((error, false)),
+            };
         }
         let started = Instant::now();
         if self.options.mode == ConcurrentTransactionMode::Optimistic
@@ -1251,7 +1596,7 @@ impl ConcurrentDatabaseTransaction {
             )
         {
             self.finished = true;
-            return Err(error.into());
+            return Err((error.into(), false));
         }
 
         let retry_safe_conflict_noop = self.options.mode == ConcurrentTransactionMode::Optimistic
@@ -1259,46 +1604,62 @@ impl ConcurrentDatabaseTransaction {
             && self
                 .state
                 .graph_transaction
-                .as_ref()
+                .as_deref()
                 .is_some_and(crate::store::GraphMutationTransaction::is_read_only)
             && self.state.append_transaction.writes.is_empty()
             && self.state.relational_transaction.is_conflict_noop_only();
         let allow_stale_rebase =
             self.options.mode == ConcurrentTransactionMode::Pessimistic || retry_safe_conflict_noop;
         let inner = Arc::clone(&self.inner);
-        let mut state = self.state.take_for_commit();
-        super::query_runtime::query_runtime_checkpoint(self.task_context.as_ref())?;
+        struct PendingConcurrentCommit {
+            state: Box<DatabaseTransactionState>,
+            prepared: crate::store::PreparedGraphMutationTransaction,
+        }
+        let mut state = self.state.take_for_commit_boxed();
+        super::query_runtime::query_runtime_checkpoint(self.task_context.as_ref())
+            .map_err(|error| (error, false))?;
         let graph_only = state.relational_transaction.writes.is_empty()
             && state.append_transaction.writes.is_empty();
         let mut prepared = state
             .graph_transaction
             .take()
             .expect("concurrent transaction owns a graph workspace")
-            .compact_for_commit(self.runtime.config.mutation_limits)?;
+            .compact_boxed_for_commit(self.runtime.config.mutation_limits)
+            .map_err(|error| (error, false))?;
         #[cfg(test)]
         GRAPH_COMMIT_PREPARATION_HOOK.with(|hook| {
             if let Some(hook) = hook.borrow_mut().take() {
                 hook();
             }
         });
-        prepared.encode_graph_wal(graph_only)?;
-        super::query_runtime::query_runtime_checkpoint(self.task_context.as_ref())?;
+        prepared
+            .encode_graph_wal(graph_only)
+            .map_err(|error| (error, false))?;
+        super::query_runtime::query_runtime_checkpoint(self.task_context.as_ref())
+            .map_err(|error| (error, false))?;
         let committed_result = Arc::new(Mutex::new(None));
+        let entered_commit = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let durable_committed = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let mut drain =
             super::automatic_checkpoint::HeadroomDrainWait::new(self.task_context.as_ref());
-        let mut pending = Some((state, prepared));
+        let mut pending = Some(Box::new(PendingConcurrentCommit { state, prepared }));
         let result = loop {
-            let Some((mut state, prepared)) = pending.take() else {
+            let Some(mut commit_state) = pending.take() else {
                 break Err(HawDBError::StorageIntegrity(
                     "concurrent commit lost its yielded transaction".into(),
                 ));
             };
             let result_slot = Arc::clone(&committed_result);
+            let entered_slot = Arc::clone(&entered_commit);
+            let durable_slot = Arc::clone(&durable_committed);
             let yielded = Arc::new(Mutex::new(None));
             let yield_slot = Arc::clone(&yielded);
+            let yield_flag = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let task_yield_flag = Arc::clone(&yield_flag);
             let task_context = self.task_context.clone();
-            let result = inner.commits.execute_grouped_with_admission(
+            let result = inner.commits.execute_grouped_with_admission_and_yield(
                 self.admission.clone(),
+                yield_flag,
                 move |database| {
                     // Cancellation before the commit boundary rejects without WAL.
                     // Never turn a durable success into cancellation afterward.
@@ -1309,12 +1670,14 @@ impl ConcurrentDatabaseTransaction {
                             hook();
                         }
                     });
-                    let result = match commit_prepared_database_transaction_state(
+                    entered_slot.store(true, std::sync::atomic::Ordering::Release);
+                    let result = match commit_prepared_database_transaction_state_with_boundary(
                         database,
-                        &mut state,
-                        prepared,
+                        &mut commit_state.state,
+                        commit_state.prepared,
                         allow_stale_rebase,
                         task_context.as_ref(),
+                        Some(&durable_slot),
                     )? {
                         TransactionCommitAttempt::Committed(result) => result,
                         TransactionCommitAttempt::NeedsDrain {
@@ -1323,12 +1686,22 @@ impl ConcurrentDatabaseTransaction {
                         } => {
                             // Nothing was applied. Hand the transaction back
                             // so it waits for the drain without holding the
-                            // sequencer other writers need (#1933).
+                            // sequencer other writers need (#1933). Mark it as
+                            // yielded so group commit metrics do not count it
+                            // as a failed task (#2106).
+                            entered_slot.store(false, std::sync::atomic::Ordering::Release);
+                            task_yield_flag.store(true, std::sync::atomic::Ordering::Release);
                             *yield_slot.lock().map_err(|_| {
                                 HawDBError::Execution(
                                     "concurrent transaction yield slot is poisoned".to_string(),
                                 )
-                            })? = Some((state, *prepared, shortfall));
+                            })? = Some((
+                                Box::new(PendingConcurrentCommit {
+                                    state: commit_state.state,
+                                    prepared: *prepared,
+                                }),
+                                shortfall,
+                            ));
                             return Err(HawDBError::branch_busy(
                                 super::automatic_checkpoint::AUTOMATIC_CHECKPOINT_CAPACITY,
                             ));
@@ -1343,15 +1716,15 @@ impl ConcurrentDatabaseTransaction {
                     Ok(output)
                 },
             );
-            let yielded = yielded
-                .lock()
-                .map_err(|_| {
-                    HawDBError::Execution(
+            let yielded = match yielded.lock() {
+                Ok(mut guard) => guard.take(),
+                Err(_) => {
+                    break Err(HawDBError::Execution(
                         "concurrent transaction yield slot is poisoned".to_string(),
-                    )
-                })?
-                .take();
-            let Some((state, prepared, shortfall)) = yielded else {
+                    ));
+                }
+            };
+            let Some((yielded_commit, shortfall)) = yielded else {
                 break result;
             };
             // Wait with no sequencer, runtime or publication barrier held;
@@ -1363,22 +1736,36 @@ impl ConcurrentDatabaseTransaction {
             {
                 break Err(error);
             }
-            pending = Some((state, prepared));
+            pending = Some(yielded_commit);
         };
         self.inner.locks.release(self.transaction_id);
         self.finished = true;
-        result?;
-        committed_result
+        let entered = entered_commit.load(std::sync::atomic::Ordering::Acquire);
+        let durable = durable_committed.load(std::sync::atomic::Ordering::Acquire);
+        if let Err(error) = result {
+            let outcome_unknown = is_outcome_unknown_after_boundary(durable, entered, &error);
+            return Err((error, outcome_unknown));
+        }
+        let outcome = committed_result
             .lock()
             .map_err(|_| {
-                HawDBError::Execution("concurrent transaction result slot is poisoned".to_string())
+                (
+                    HawDBError::Execution(
+                        "concurrent transaction result slot is poisoned".to_string(),
+                    ),
+                    true,
+                )
             })?
             .take()
             .ok_or_else(|| {
-                HawDBError::Execution(
-                    "concurrent transaction completed without a commit result".to_string(),
+                (
+                    HawDBError::Execution(
+                        "concurrent transaction completed without a commit result".to_string(),
+                    ),
+                    true,
                 )
-            })
+            })?;
+        Ok(outcome)
     }
 
     pub fn rollback(mut self) {
@@ -1389,7 +1776,20 @@ impl ConcurrentDatabaseTransaction {
     fn acquire_locks(&mut self, requests: &[LockRequest]) -> Result<()> {
         let started = Instant::now();
         let inner = Arc::clone(&self.inner);
-        let requests_already_covered = inner.locks.covers_all(self.transaction_id, requests)?;
+        let first = self.successful_statements == 0;
+        let serializable = self.options.isolation == super::TransactionIsolation::Serializable;
+        let refresh = if serializable {
+            match self.current_read {
+                CurrentRead::Pinned => false,
+                CurrentRead::Initial => first,
+                CurrentRead::ValidateReads => true,
+            }
+        } else {
+            first
+        };
+        // Repeated discovery of a covered scope must not force another
+        // refresh. Later SI statements still validate newly protected ranges.
+        let covered = refresh && inner.locks.covers_all(self.transaction_id, requests)?;
         if let Err(error) = inner.locks.acquire_with_task(
             self.transaction_id,
             requests,
@@ -1398,31 +1798,63 @@ impl ConcurrentDatabaseTransaction {
             self.task_context.as_ref(),
         ) {
             let error: HawDBError = error.into();
-            self.abort_after_lock_failure(&error);
+            self.abort_transaction(&error);
             return Err(error);
+        }
+
+        // Pinned serializable statements use the private view and validate
+        // their full read set at commit. Do not queue behind unrelated WAL
+        // flushes with these locks held just to read an unused epoch.
+        if (serializable && !refresh) || covered {
+            let health = inner.commits.ensure_read_owner_healthy().and_then(|()| {
+                self.state
+                    .graph_transaction
+                    .as_ref()
+                    .expect("active transaction owns its workspace")
+                    .store()
+                    .ensure_usable()
+            });
+            if let Err(error) = &health {
+                self.abort_transaction(error);
+            }
+            return health;
         }
 
         let database = match inner.commits.lock() {
             Ok(database) => database,
             Err(error) => {
-                self.abort_after_lock_failure(&error);
+                self.abort_transaction(&error);
                 return Err(error);
             }
         };
         let current_epoch = database.commit_epoch()?;
-        if current_epoch != self.base_commit_epoch
-            // A lock escalation can cover keys that were not validated when
-            // the table guard was granted. Coverage alone is not proof that a
-            // later statement's key still belongs to the original snapshot.
-            && (!requests_already_covered || self.successful_statements != 0)
-            && self.options.isolation == super::TransactionIsolation::SnapshotIsolation
-        {
-            if self.successful_statements == 0 {
+        if current_epoch != self.base_commit_epoch {
+            if refresh {
                 // Construct the complete replacement before releasing the old
                 // history lease or changing any part of the transaction view.
                 let dependencies = capture_lock_dependencies(&database, self.options)?;
                 let runtime = DatabaseTransactionRuntime::from_database(&database)?;
-                let mut state = DatabaseTransactionState::from_database(&database)?;
+                let mut state = if first {
+                    DatabaseTransactionState::from_database_with_isolation(
+                        &database,
+                        self.options.isolation,
+                        self.options.read_dependency_limits,
+                    )?
+                } else {
+                    let mut next = DatabaseTransactionState::from_database(&database)?;
+                    let reads = self
+                        .state
+                        .read_dependencies
+                        .as_mut()
+                        .expect("validated current reads own a serializable capture");
+                    if let Err(error) = reads.advance(&database) {
+                        drop(database);
+                        self.abort_transaction(&error);
+                        return Err(error);
+                    }
+                    next.read_dependencies = self.state.read_dependencies.take();
+                    next
+                };
                 // A graph change epoch the caller already read stays the
                 // commit condition; the refreshed snapshot must not reset it.
                 state.keep_graph_change_guard(&self.state);
@@ -1457,7 +1889,7 @@ impl ConcurrentDatabaseTransaction {
                         }
                     };
                     drop(database);
-                    self.abort_after_lock_failure(&error);
+                    self.abort_transaction(&error);
                     return Err(error);
                 }
             }
@@ -1486,7 +1918,7 @@ impl ConcurrentDatabaseTransaction {
                 inner.locks.restore(self.transaction_id, lock_savepoint);
             }
             if abort_transaction {
-                self.abort_after_lock_failure(&error);
+                self.abort_transaction(&error);
             }
             return Err(error);
         }
@@ -1494,7 +1926,7 @@ impl ConcurrentDatabaseTransaction {
         let database = match inner.commits.lock() {
             Ok(database) => database,
             Err(error) => {
-                self.abort_after_lock_failure(&error);
+                self.abort_transaction(&error);
                 return Err(error);
             }
         };
@@ -1513,13 +1945,13 @@ impl ConcurrentDatabaseTransaction {
                 already_aborted: false,
             }));
             drop(database);
-            self.abort_after_lock_failure(&error);
+            self.abort_transaction(&error);
             return Err(error);
         }
         Ok(())
     }
 
-    fn abort_after_lock_failure(&mut self, error: &HawDBError) {
+    fn abort_transaction(&mut self, error: &HawDBError) {
         self.state.rollback();
         self.lock_dependencies = None;
         self.abort_reason = Some(match error {
@@ -1605,12 +2037,13 @@ fn reject_optimistic_locking_select(
     Ok(())
 }
 
-pub(super) fn sql_statement_uses_snapshot(statement: &SqlStatement) -> bool {
+pub(crate) fn sql_statement_uses_snapshot(statement: &SqlStatement) -> bool {
     match statement {
         SqlStatement::Select(select) => select.lock_strength.is_none(),
         SqlStatement::Query(query) => !query.contains_locking_clause(),
         SqlStatement::Explain(explain) => sql_statement_uses_snapshot(&explain.statement),
         SqlStatement::Insert(_)
+        | SqlStatement::InsertOverriding { .. }
         | SqlStatement::CreateMaterializedView(_)
         | SqlStatement::DropMaterializedView(_)
         | SqlStatement::CreateSearchIndex(_)
@@ -1618,8 +2051,13 @@ pub(super) fn sql_statement_uses_snapshot(statement: &SqlStatement) -> bool {
         | SqlStatement::Update(_)
         | SqlStatement::Delete(_)
         | SqlStatement::CreateTable(_)
+        | SqlStatement::DropTable(_)
         | SqlStatement::CreateIndex(_)
-        | SqlStatement::AlterTableAddColumn(_) => false,
+        | SqlStatement::DropIndex(_)
+        | SqlStatement::AlterTableAddColumn(_)
+        | SqlStatement::AlterTableRenameTable(_)
+        | SqlStatement::AlterTableRenameColumn(_)
+        | SqlStatement::AlterTableDropColumn(_) => false,
         // Branch catalog inspection uses the immutable read view. Lifecycle
         // mutations use the exclusive sequencer; USE BRANCH is rejected before
         // routing because a shared runtime cannot change its branch context.
@@ -1714,6 +2152,40 @@ fn graph_lock_requests(footprint: &crate::store::GraphMutationLockFootprint) -> 
     requests
 }
 
+pub(crate) fn is_outcome_unknown_after_boundary(
+    durable_committed: bool,
+    entered_commit: bool,
+    error: &HawDBError,
+) -> bool {
+    if durable_committed {
+        // Once HeadroomCommit::Committed returns, the WAL write is durable;
+        // any later failure (e.g. required relational row checkpoint or
+        // returning projection) must never be reported as safely rolled back.
+        return true;
+    }
+    entered_commit && !is_pre_append_commit_refusal(error)
+}
+
+fn is_pre_append_commit_refusal(error: &HawDBError) -> bool {
+    // DiskCapacity, FileDescriptors, and StoragePermissionDenied are excluded
+    // intentionally: once entered_commit is true, WAL append/sync can raise
+    // them mid-write when durability is no longer guaranteed to be absent.
+    matches!(
+        error,
+        HawDBError::TransactionConflict { .. }
+            | HawDBError::TransactionRetryRequired(_)
+            | HawDBError::RuntimeTaskStopped(_)
+            | HawDBError::BranchBusy { .. }
+            | HawDBError::LiveOverlayLimitExceeded { .. }
+            | HawDBError::ResourceBudgetExceeded(_)
+            | HawDBError::ReadOnly { .. }
+            | HawDBError::Semantic(_)
+            | HawDBError::Parse(_)
+            | HawDBError::Constraint { .. }
+            | HawDBError::Schema { .. }
+    )
+}
+
 impl Drop for ConcurrentDatabaseTransaction {
     fn drop(&mut self) {
         if !self.finished {
@@ -1776,7 +2248,9 @@ fn sql_lock_requests(
             }
             _ => None,
         },
-        SqlStatement::Insert(insert) if append_state.schema(&insert.table.name).is_some() => {
+        SqlStatement::Insert(insert) | SqlStatement::InsertOverriding { insert, .. }
+            if append_state.schema(&insert.table.name).is_some() =>
+        {
             Some(LockMode::Exclusive)
         }
         SqlStatement::Update(update) if append_state.schema(&update.table.name).is_some() => {
@@ -1788,7 +2262,29 @@ fn sql_lock_requests(
         SqlStatement::CreateIndex(create) if append_state.schema(&create.table.name).is_some() => {
             Some(LockMode::Exclusive)
         }
+        SqlStatement::DropTable(drop) if append_state.schema(&drop.name.name).is_some() => {
+            Some(LockMode::Exclusive)
+        }
+        SqlStatement::DropIndex(drop) if append_state.schema(&drop.name.name).is_some() => {
+            Some(LockMode::Exclusive)
+        }
         SqlStatement::AlterTableAddColumn(alter)
+            if append_state.schema(&alter.table.name).is_some() =>
+        {
+            Some(LockMode::Exclusive)
+        }
+        SqlStatement::AlterTableRenameTable(alter)
+            if append_state.schema(&alter.table.name).is_some()
+                || append_state.schema(&alter.new_name).is_some() =>
+        {
+            Some(LockMode::Exclusive)
+        }
+        SqlStatement::AlterTableRenameColumn(alter)
+            if append_state.schema(&alter.table.name).is_some() =>
+        {
+            Some(LockMode::Exclusive)
+        }
+        SqlStatement::AlterTableDropColumn(alter)
             if append_state.schema(&alter.table.name).is_some() =>
         {
             Some(LockMode::Exclusive)
@@ -1838,7 +2334,7 @@ fn sql_lock_requests(
                 _ => Ok(Vec::new()),
             }
         }
-        SqlStatement::Insert(_) => {
+        SqlStatement::Insert(_) | SqlStatement::InsertOverriding { .. } => {
             let compiled =
                 crate::relational_sql::compile_prepared_relational_statement_with_result(
                     &prepared.template,
@@ -1865,12 +2361,17 @@ fn sql_lock_requests(
             Ok(delete_lock_requests(delete, parameters, state))
         }
         SqlStatement::CreateTable(_)
+        | SqlStatement::DropTable(_)
         | SqlStatement::CreateMaterializedView(_)
         | SqlStatement::DropMaterializedView(_)
         | SqlStatement::CreateSearchIndex(_)
         | SqlStatement::DropSearchIndex(_)
         | SqlStatement::CreateIndex(_)
-        | SqlStatement::AlterTableAddColumn(_) => {
+        | SqlStatement::DropIndex(_)
+        | SqlStatement::AlterTableAddColumn(_)
+        | SqlStatement::AlterTableRenameTable(_)
+        | SqlStatement::AlterTableRenameColumn(_)
+        | SqlStatement::AlterTableDropColumn(_) => {
             Ok(vec![LockRequest::database(LockMode::Exclusive)])
         }
         SqlStatement::Branch(statement) if statement.changes_context_or_catalog() => {

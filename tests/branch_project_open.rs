@@ -56,6 +56,32 @@ impl Drop for Project {
     }
 }
 
+#[test]
+fn synced_namespace_anchor_reuses_the_host_boundary_and_rejects_missing_paths() {
+    let project = Project::new();
+    std::fs::create_dir(&project.0).unwrap();
+    let path = project.0.join("store");
+    assert!(DatabaseConfig::default()
+        .with_synced_namespace_anchor(&path)
+        .is_err());
+    assert!(!path.exists());
+    let config = DatabaseConfig::default()
+        .with_synced_namespace_anchor(&project.0)
+        .unwrap();
+    assert_eq!(
+        config.namespace_durability_anchor,
+        Some(project.0.canonicalize().unwrap())
+    );
+    let id = main_id(&Database::open_with_config(&path, config.clone()).unwrap());
+    assert_eq!(
+        main_id(&Database::open_with_config(&path, config).unwrap()),
+        id
+    );
+    assert!(DatabaseConfig::default()
+        .namespace_durability_anchor
+        .is_none());
+}
+
 fn main_id(database: &Database) -> hawdb::Uuid {
     database
         .describe_branch(BranchSelector::Name("main".into()))
@@ -77,6 +103,7 @@ fn values(database: &mut Database) -> Vec<BTreeMap<String, Value>> {
         .into_rows()
 }
 
+#[cfg(feature = "nowledge-integration")]
 #[test]
 fn namespace_durability_anchor_round_trips_the_embedded_graph_sql_and_search_stores() {
     let project = Project::new();
@@ -142,6 +169,7 @@ fn namespace_durability_anchor_round_trips_the_embedded_graph_sql_and_search_sto
         .unwrap();
 }
 
+#[cfg(feature = "nowledge-integration")]
 #[test]
 fn namespace_durability_anchor_does_not_create_an_absent_incremental_projection() {
     let project = Project::new();
@@ -206,10 +234,8 @@ fn default_project_remains_usable_under_a_host_owned_descriptor_limit() {
         rlim_max: 0,
     };
     // SAFETY: observed is writable and remains live through the call.
-    assert_eq!(
-        unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut observed) },
-        0
-    );
+    let rc = unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut observed) };
+    assert_eq!(rc, 0);
     assert_eq!((observed.rlim_cur, observed.rlim_max), (soft, soft));
 }
 

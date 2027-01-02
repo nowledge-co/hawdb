@@ -33,7 +33,7 @@ impl Transformer<'_> {
                 self.expression_budget(postfix, depth.max(2) + index)?;
                 let kind = ScalarExpressionKind::PropertyAccess {
                     expression: Box::new(expression),
-                    key: self.text(key).to_owned(),
+                    key: self.ident(key).into_owned(),
                 };
                 expression = AstNode::from_source(
                     kind,
@@ -102,8 +102,8 @@ impl Transformer<'_> {
             "x_temporal" => self.temporal_scalar(node, depth)?,
             "x_map" => ScalarExpressionKind::MapLiteral(self.scalar_map(node, depth)?),
             "x_variable" => ScalarExpressionKind::Variable(
-                self.text(self.tree.required(node, rule_id!("v_identifier")))
-                    .to_owned(),
+                self.ident(self.tree.required(node, rule_id!("v_identifier")))
+                    .into_owned(),
             ),
             "x_ref" => {
                 let (variable, property) = self.identifier_pair(node);
@@ -119,8 +119,8 @@ impl Transformer<'_> {
             }
             "x_identity" => {
                 let variable = self
-                    .text(self.tree.required(node, rule_id!("v_identifier")))
-                    .to_owned();
+                    .ident(self.tree.required(node, rule_id!("v_identifier")))
+                    .into_owned();
                 let name = self.text(self.tree.required(node, rule_id!("x_identity_name")));
                 if name.eq_ignore_ascii_case("ID") {
                     ScalarExpressionKind::Id(variable)
@@ -155,22 +155,38 @@ impl Transformer<'_> {
                         .rev()
                         .nth(1)
                         .is_some_and(|token| token.is_keyword(self.input, "NONSCALAR"));
-                    if self.tokens[self.tree.node(node).start].is_keyword(self.input, "JSON_STRING")
-                    {
+                    let keyword = &self.tokens[self.tree.node(node).start];
+                    let is_string = keyword.is_keyword(self.input, "JSON_STRING")
+                        || keyword.is_keyword(self.input, "TRY_JSON_STRING");
+                    let null_on_error = keyword.is_keyword(self.input, "TRY_JSON_STRING")
+                        || keyword.is_keyword(self.input, "TRY_JSON_VALUE");
+                    if is_string {
                         if null_on_non_scalar {
-                            return Err(
-                                self.error(node, "JSON_STRING does not accept NULL ON NONSCALAR")
-                            );
+                            let name = if null_on_error {
+                                "TRY_JSON_STRING"
+                            } else {
+                                "JSON_STRING"
+                            };
+                            return Err(self.error(
+                                node,
+                                &format!("{name} does not accept NULL ON NONSCALAR"),
+                            ));
                         }
                         ScalarExpressionKind::JsonString {
                             expression,
                             path: value,
+                            null_on_error,
                         }
                     } else {
+                        if null_on_error && null_on_non_scalar {
+                            return Err(self
+                                .error(node, "TRY_JSON_VALUE does not accept NULL ON NONSCALAR"));
+                        }
                         ScalarExpressionKind::JsonValue {
                             expression,
                             path: value,
                             null_on_non_scalar,
+                            null_on_error,
                         }
                     }
                 } else {
@@ -214,6 +230,9 @@ impl Transformer<'_> {
                 let name = self.text(self.tree.required(node, rule_id!("x_list_function_name")));
                 if name.eq_ignore_ascii_case("reduce") {
                     return self.reduce(node, depth);
+                }
+                if let Some(quantifier) = hawdb_core::ListQuantifier::from_function_name(name) {
+                    return self.list_quantifier(node, quantifier, depth);
                 }
                 let string_function = hawdb_core::StringFunction::from_function_name(name);
                 let numeric_function = hawdb_core::NumericFunction::from_function_name(name);
@@ -313,8 +332,8 @@ impl Transformer<'_> {
                     }
                     Some("x_comprehension") => {
                         let variable = self
-                            .text(self.tree.required(list, rule_id!("v_identifier")))
-                            .to_owned();
+                            .ident(self.tree.required(list, rule_id!("v_identifier")))
+                            .into_owned();
                         let contents = self
                             .tree
                             .required(list, rule_id!("x_comprehension_contents"));
@@ -352,6 +371,12 @@ impl Transformer<'_> {
                 }
             }
             "x_case" => self.case_expression(node, depth)?,
+            "r_aggregate" => {
+                return Err(self.error(
+                    node,
+                    "aggregate functions are not supported in this expression position",
+                ));
+            }
             _ => unreachable!("scalar primary"),
         })
     }
@@ -361,8 +386,8 @@ impl Transformer<'_> {
         depth: usize,
     ) -> Result<ShortestPathReturnExpression> {
         let variable = self
-            .text(self.tree.required(node, rule_id!("v_identifier")))
-            .to_owned();
+            .ident(self.tree.required(node, rule_id!("v_identifier")))
+            .into_owned();
         if self.tree.rule_id(node) == rule_id!("x_path_properties") {
             let value = self.value(self.tree.required(node, rule_id!("v_value")), depth)?;
             let ValueExpressionKind::Literal(Value::String(property)) = value.kind else {
@@ -423,11 +448,42 @@ impl Transformer<'_> {
         }
         Ok(Some(ScalarExpressionKind::List(elements)))
     }
+    /// `all|any|none|single(variable IN list WHERE predicate)`.
+    fn list_quantifier(
+        &mut self,
+        node: NodeId,
+        quantifier: hawdb_core::ListQuantifier,
+        depth: usize,
+    ) -> Result<ScalarExpressionKind> {
+        let variable = self
+            .iter_named_children(node, rule_id!("v_identifier"))
+            .next()
+            .map(|id| self.ident(id).into_owned());
+        let list = self
+            .iter_named_children(node, rule_id!("x_case_scalar"))
+            .next();
+        let predicate = self.iter_named_children(node, rule_id!("x_or")).next();
+        let (Some(variable), Some(list), Some(predicate)) = (variable, list, predicate) else {
+            return Err(self.error(
+                node,
+                &format!(
+                    "{}() requires `variable IN list WHERE predicate`",
+                    quantifier.function_name()
+                ),
+            ));
+        };
+        Ok(ScalarExpressionKind::ListQuantifier {
+            quantifier,
+            variable,
+            list: Box::new(self.case_scalar(list, depth)?),
+            predicate: Box::new(self.case_boolean(predicate, depth)?),
+        })
+    }
     /// `reduce(accumulator = initial, variable IN list | expression)`.
     fn reduce(&mut self, node: NodeId, depth: usize) -> Result<ScalarExpressionKind> {
         let names = self
             .iter_named_children(node, rule_id!("v_identifier"))
-            .map(|id| self.text(id).to_owned())
+            .map(|id| self.ident(id).into_owned())
             .collect::<Vec<_>>();
         let operands = self
             .iter_named_children(node, rule_id!("x_case_scalar"))
@@ -509,6 +565,27 @@ impl Transformer<'_> {
             ),
         ))
     }
+    fn case_branch_result(&mut self, node: NodeId, depth: usize) -> Result<ScalarExpression> {
+        if self.tree.child(node, rule_id!("x_or_rest")).is_none() {
+            let and = self.tree.required(node, rule_id!("x_and"));
+            if self.tree.child(and, rule_id!("x_and_rest")).is_none() {
+                let condition = self.tree.required(and, rule_id!("x_condition"));
+                if self.tree.child(condition, rule_id!("x_not")).is_none()
+                    && self
+                        .tree
+                        .child(condition, rule_id!("x_condition_tail"))
+                        .is_none()
+                {
+                    let base = self.tree.required(condition, rule_id!("x_condition_base"));
+                    let selected = self.tree.children(base)[0];
+                    if self.tree.node(selected).name == Some("x_case_scalar") {
+                        return self.case_scalar(selected, depth);
+                    }
+                }
+            }
+        }
+        self.case_boolean(node, depth)
+    }
     pub(super) fn case_boolean(&mut self, node: NodeId, depth: usize) -> Result<ScalarExpression> {
         let ands = self.iter_named_children(node, rule_id!("x_and"));
         let mut terms = BooleanTerms::default();
@@ -524,7 +601,7 @@ impl Transformer<'_> {
         }
         Ok(join_boolean(terms, ScalarBinaryOp::Or))
     }
-    fn case_and(&mut self, node: NodeId, depth: usize) -> Result<ScalarExpression> {
+    pub(super) fn case_and(&mut self, node: NodeId, depth: usize) -> Result<ScalarExpression> {
         let mut terms = BooleanTerms::default();
         terms.push(self.case_condition(self.tree.required(node, rule_id!("x_condition")), depth)?);
         for rest in self.iter_named_children(node, rule_id!("x_and_rest")) {
@@ -537,7 +614,11 @@ impl Transformer<'_> {
         }
         Ok(join_boolean(terms, ScalarBinaryOp::And))
     }
-    fn case_condition(&mut self, node: NodeId, depth: usize) -> Result<ScalarExpression> {
+    pub(super) fn case_condition(
+        &mut self,
+        node: NodeId,
+        depth: usize,
+    ) -> Result<ScalarExpression> {
         self.expression_budget(node, depth + 1)?;
         if let Some(not) = self.tree.child(node, rule_id!("x_not")) {
             let expression = self.case_condition(
@@ -594,14 +675,8 @@ impl Transformer<'_> {
                     self.tree.required(tail, rule_id!("x_case_scalar")),
                     depth + 1,
                 )?;
-                let op = if self
-                    .text(self.tree.required(tail, rule_id!("x_contains_op")))
-                    .eq_ignore_ascii_case("IN")
-                {
-                    ScalarBinaryOp::In
-                } else {
-                    ScalarBinaryOp::Contains
-                };
+                let op =
+                    self.contains_binary_op(self.tree.required(tail, rule_id!("x_contains_op")));
                 self.source(
                     node,
                     ScalarExpressionKind::Binary {
@@ -649,6 +724,18 @@ impl Transformer<'_> {
         depth: usize,
     ) -> Result<MatchPattern> {
         self.pattern(node, depth, &mut 0)
+    }
+    pub(super) fn contains_binary_op(&self, node: NodeId) -> ScalarBinaryOp {
+        let first = self.tokens[self.tree.node(node).start];
+        if first.is_keyword(self.input, "IN") {
+            ScalarBinaryOp::In
+        } else if first.is_keyword(self.input, "STARTS") {
+            ScalarBinaryOp::StartsWith
+        } else if first.is_keyword(self.input, "ENDS") {
+            ScalarBinaryOp::EndsWith
+        } else {
+            ScalarBinaryOp::Contains
+        }
     }
     pub(super) fn comparison_operator(&self, node: NodeId) -> ScalarBinaryOp {
         match self.text(node) {
@@ -778,8 +865,8 @@ impl Transformer<'_> {
             };
             let mut names = self.iter_named_children(reference, rule_id!("v_identifier"));
             let pair = (
-                self.text(names.next().expect("matched variable")),
-                self.text(names.next().expect("matched property")),
+                self.ident(names.next().expect("matched variable")),
+                self.ident(names.next().expect("matched property")),
             );
             if binding.is_some_and(|old| old != pair) {
                 return Ok(None);
@@ -903,15 +990,15 @@ impl Transformer<'_> {
             },
         ) {
             let (condition, result) = if simple {
-                let children = self.named_children(branch, rule_id!("x_case_scalar"));
                 (
-                    self.case_scalar(children[0], depth)?,
-                    self.case_scalar(children[1], depth)?,
+                    self.case_scalar(self.tree.required(branch, rule_id!("x_case_scalar")), depth)?,
+                    self.case_branch_result(self.tree.required(branch, rule_id!("x_or")), depth)?,
                 )
             } else {
+                let ors = self.named_children(branch, rule_id!("x_or"));
                 (
-                    self.case_boolean(self.tree.required(branch, rule_id!("x_or")), depth)?,
-                    self.case_scalar(self.tree.required(branch, rule_id!("x_case_scalar")), depth)?,
+                    self.case_boolean(ors[0], depth)?,
+                    self.case_branch_result(ors[1], depth)?,
                 )
             };
             branches.push((condition, result));
@@ -920,7 +1007,7 @@ impl Transformer<'_> {
             .tree
             .child(body, rule_id!("x_else"))
             .map(|id| {
-                self.case_scalar(self.tree.required(id, rule_id!("x_case_scalar")), depth)
+                self.case_branch_result(self.tree.required(id, rule_id!("x_or")), depth)
                     .map(Box::new)
             })
             .transpose()?;

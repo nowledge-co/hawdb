@@ -3,69 +3,16 @@
 
 //! Provider-attested coverage and actual grouped selection work.
 
-use hawdb_plan_cypher::PhysicalOperatorId;
-
-/// Optional native source evidence. A generation is diagnostic identity, not
-/// permission to combine this source with a different canonical snapshot.
-#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
-pub struct TextSeedSourceReport {
-    pub generation: Option<u64>,
-    pub source_commit_epoch: Option<u64>,
-    pub corpus_documents: Option<usize>,
-    pub matching_documents: Option<usize>,
-    pub postings_visited: Option<u64>,
-    pub bytes_read: Option<u64>,
-    pub document_bytes_read: Option<u64>,
-}
-
-#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
-pub struct TextSeedExecutionReport {
-    pub operator_id: Option<PhysicalOperatorId>,
-    pub complete_requested: bool,
-    pub executed: bool,
-    pub source_exhausted: bool,
-    pub candidate_limit: usize,
-    /// The provider's result before canonical filtering or a downstream LIMIT.
-    pub candidate_count: usize,
-    pub retained_result_bytes: usize,
-    pub source: Option<TextSeedSourceReport>,
-}
-
-impl TextSeedExecutionReport {
-    pub fn status(&self) -> &'static str {
-        if !self.executed {
-            "skipped"
-        } else if !self.complete_requested {
-            "window"
-        } else if self.source_exhausted {
-            "complete"
-        } else {
-            "incomplete"
-        }
-    }
-}
-
-#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
-pub struct GroupedEvidenceExecutionReport {
-    pub operator_id: Option<PhysicalOperatorId>,
-    pub executed: bool,
-    /// Exhaustion of the aggregate's declared input, including semantic LIMITs.
-    pub input_exhausted: bool,
-    pub input_rows: usize,
-    /// Repeated empty or single scalar-column keys reused without an owned copy.
-    pub borrowed_group_key_rows: usize,
-    pub groups_considered: usize,
-    pub retained_evidence: usize,
-    pub output_groups: usize,
-    pub peak_state_bytes: usize,
-    pub spilled_bytes: u64,
-}
+pub use hawdb_plan_cypher::execution_reports::{
+    GroupedEvidenceExecutionReport, TextSeedExecutionReport, TextSeedSourceReport,
+};
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::observer::{grouped_evidence_report_value, text_seed_execution_report_value};
     use hawdb_core::Value;
+    use hawdb_plan_cypher::PhysicalOperatorId;
 
     #[test]
     fn coverage_status_and_value_encoding_preserve_unknown_source_evidence() {

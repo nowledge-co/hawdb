@@ -29,6 +29,8 @@ fn entry(number: u64) -> SearchSegmentDescriptorEntry {
             length: 32,
             checksum: 19,
         }),
+        has_typed_synopsis: false,
+        typed_synopsis: BTreeMap::new(),
         metadata: BTreeMap::from([(
             "space_id".into(),
             SearchSegmentFieldSummary {

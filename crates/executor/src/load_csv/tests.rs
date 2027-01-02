@@ -450,7 +450,7 @@ mod mutations {
     use crate::mutation::materialize_load_csv_mutations;
     use hawdb_core::ConversionFunction;
     use hawdb_plan_cypher::{BatchMatchedRelationship, BatchMutationOperation, BatchMutationValue};
-    use hawdb_storage::mutation::{GraphMutation, MutationLimits};
+    use hawdb_storage_contracts::mutation::{GraphMutation, MutationLimits};
     use std::num::NonZeroUsize;
 
     fn ledger() -> crate::QueryMemoryLedger {
@@ -700,4 +700,59 @@ mod mutations {
         .unwrap_err();
         assert!(error.to_string().contains("cancel"), "{error}");
     }
+}
+
+#[test]
+fn reader_bulk_scan_handles_chunked_boundaries_quotes_empty_and_crlf() {
+    struct ChunkedReader<'a> {
+        data: &'a [u8],
+        chunk: usize,
+    }
+    impl std::io::Read for ChunkedReader<'_> {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            let take = buf.len().min(self.chunk).min(self.data.len());
+            buf[..take].copy_from_slice(&self.data[..take]);
+            self.data = &self.data[take..];
+            Ok(take)
+        }
+    }
+
+    let input = b"\xEF\xBB\xBFid|name|bio|empty\r\n1|alice|\"line1\r\n\"\"quoted\"\" line2\"|\r\n2||\"\"|tail\"raw\n";
+    let mut reader = CsvRecordReader::new(
+        ChunkedReader {
+            data: input,
+            chunk: 3,
+        },
+        b'|',
+        CsvImportLimits::default(),
+    )
+    .unwrap();
+    let mut records = Vec::new();
+    while let Some(record) = reader.next_record().unwrap() {
+        records.push(record);
+    }
+    assert_eq!(
+        records,
+        vec![
+            vec![
+                Some("id".into()),
+                Some("name".into()),
+                Some("bio".into()),
+                Some("empty".into()),
+            ],
+            vec![
+                Some("1".into()),
+                Some("alice".into()),
+                Some("line1\r\n\"quoted\" line2".into()),
+                None,
+            ],
+            vec![
+                Some("2".into()),
+                None,
+                Some("".into()),
+                Some("tail\"raw".into()),
+            ],
+        ]
+    );
+    assert_eq!(reader.records(), 3);
 }

@@ -4,15 +4,19 @@
 //! Bounded rebuild of an incremental search projection from the graph (#1738).
 
 use super::*;
+#[cfg(all(feature = "full-text-search", feature = "vector-search"))]
 use crate::search::{
-    SearchDocumentSetDigest, SearchEmbeddingManifest, SearchOutOfCoreGenerationWriter,
-    SearchProjectionKind, SearchProjectionRow, SearchProjectionScanBudget, SearchRebuildOptions,
+    SearchDocumentSetDigest, SearchOutOfCoreGenerationWriter, SearchProjectionScanBudget,
+    SearchRebuildOptions,
 };
+use crate::search::{SearchEmbeddingManifest, SearchProjectionKind, SearchProjectionRow};
+#[cfg(all(feature = "full-text-search", feature = "vector-search"))]
+use crate::SearchProjectionCatchUpReport;
 use crate::{
     DatabaseReadTransaction, GraphOnlySearchProjectionRebuild, IncrementalSearchMaintenanceOptions,
-    Result, RuntimeCancellationToken, RuntimeTaskContext, SearchProjectionCatchUpReport,
-    SearchProjectionRebuildOptions, SearchProjectionRebuildPhase, SearchProjectionRebuildProgress,
-    SearchProjectionRebuildRefusal, SearchProjectionRebuildReport, SearchProjectionRebuildSource,
+    Result, RuntimeCancellationToken, RuntimeTaskContext, SearchProjectionRebuildOptions,
+    SearchProjectionRebuildPhase, SearchProjectionRebuildProgress, SearchProjectionRebuildRefusal,
+    SearchProjectionRebuildReport, SearchProjectionRebuildSource,
 };
 use std::num::{NonZeroU64, NonZeroUsize};
 use std::path::{Path, PathBuf};
@@ -204,6 +208,7 @@ fn old_library(name: &str, memories: usize) -> (PathBuf, EmbeddedStoreHandle, Da
     (root, handle, config)
 }
 
+#[cfg(all(feature = "full-text-search", feature = "vector-search"))]
 fn digest(path: &Path) -> SearchDocumentSetDigest {
     let reader = crate::SearchOutOfCoreReader::open(path).unwrap();
     let mut digest = SearchDocumentSetDigest::default();
@@ -228,6 +233,7 @@ fn digest(path: &Path) -> SearchDocumentSetDigest {
 /// rebuild's documents, given the host's embeddings except `unhydrated`
 /// (written after the rebuild epoch and maintained only by graph catch-up),
 /// pushed in ID order through the ordered out-of-core writer.
+#[cfg(all(feature = "full-text-search", feature = "vector-search"))]
 fn fresh_build(handle: &EmbeddedStoreHandle, path: &Path, unhydrated: &[&str]) {
     let resident_path = path.with_extension("resident");
     let mut index = SearchIndex::open(&resident_path).unwrap();
@@ -271,8 +277,10 @@ fn fresh_build(handle: &EmbeddedStoreHandle, path: &Path, unhydrated: &[&str]) {
     std::fs::remove_dir_all(resident_path).unwrap();
 }
 
+#[cfg(all(feature = "full-text-search", feature = "vector-search"))]
 type Ranked = Vec<(String, u64, u64)>;
 
+#[cfg(all(feature = "full-text-search", feature = "vector-search"))]
 fn query_results(handle: &EmbeddedStoreHandle) -> Vec<(&'static str, Ranked)> {
     let query = embedding_for("memory:m0003");
     [
@@ -328,6 +336,7 @@ fn stage_names(root: &Path) -> Vec<String> {
         .collect()
 }
 
+#[cfg(all(feature = "full-text-search", feature = "vector-search"))]
 fn catch_up(handle: &EmbeddedStoreHandle) -> Result<SearchProjectionCatchUpReport> {
     handle.catch_up_search_projection_with_batch_hydrator(64, 64, 64, |_, _| {
         Ok(SearchProjectionRelationalDelta::default())
@@ -466,6 +475,52 @@ fn rebuild_recovers_a_trimmed_change_log_and_matches_a_fresh_build() {
     assert_eq!(query_results(&fresh_handle), rebuilt_results);
     drop(fresh_handle);
     std::fs::remove_dir_all(root).unwrap();
+}
+
+/// A host source may run its own read queries while it emits host rows (Mem
+/// pages relational rows into documents): the rebuild's task reservation has
+/// to fund query results (`host_query_result_bytes`), not only working memory.
+#[test]
+#[cfg(all(feature = "full-text-search", feature = "vector-search"))]
+fn rebuild_host_rows_may_run_read_queries() {
+    struct QuerySource {
+        queried: bool,
+    }
+    impl SearchProjectionRebuildSource for QuerySource {
+        fn visit_host_rows(
+            &mut self,
+            snapshot: &mut DatabaseReadTransaction,
+            emit: &mut dyn FnMut(SearchProjectionRow) -> Result<()>,
+        ) -> Result<()> {
+            // The Cypher streaming read Mem's Thread metadata hydration uses.
+            let mut rows = 0usize;
+            snapshot.query_with_params_streaming(
+                "MATCH (m:Memory) RETURN m.id LIMIT 3",
+                &std::collections::BTreeMap::new(),
+                crate::QueryStreamOptions {
+                    max_rows: Some(3),
+                    max_payload_bytes: Some(64 << 10),
+                },
+                |_| {
+                    rows += 1;
+                    Ok(())
+                },
+            )?;
+            self.queried = rows > 0;
+            emit(host_row())
+        }
+    }
+    let (root, handle, _config) = old_library("projection_rebuild_host_query", 12);
+    let target = root.join("rebuilt-host-query");
+    let mut source = QuerySource { queried: false };
+    let report = rebuild(&handle, &target, &mut source, RuntimeTaskContext::default()).unwrap();
+    assert!(source.queried, "the host query ran inside the rebuild");
+    assert_eq!(report.host_documents, 1);
+    // The reservation is reported: min(16 MiB default, working memory).
+    assert_eq!(
+        report.host_query_result_bytes,
+        (16u64 << 20).min(report.working_memory_bytes)
+    );
 }
 
 #[test]

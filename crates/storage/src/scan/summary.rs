@@ -52,6 +52,313 @@ impl DateTimeMinMax {
     }
 }
 
+pub(crate) const MAX_TIME_OF_DAY_NANOS: u64 = 86_400 * 1_000_000_000;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DateMinMax {
+    pub min_ce_days: i32,
+    pub max_ce_days: i32,
+}
+
+impl DateMinMax {
+    pub fn new(min_ce_days: i32, max_ce_days: i32) -> Option<Self> {
+        (min_ce_days <= max_ce_days).then_some(Self {
+            min_ce_days,
+            max_ce_days,
+        })
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LocalTimeMinMax {
+    pub min_nanos: u64,
+    pub max_nanos: u64,
+}
+
+impl LocalTimeMinMax {
+    pub fn new(min_nanos: u64, max_nanos: u64) -> Option<Self> {
+        (min_nanos <= max_nanos && max_nanos < MAX_TIME_OF_DAY_NANOS).then_some(Self {
+            min_nanos,
+            max_nanos,
+        })
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LocalDateTimeMinMax {
+    pub min: (i32, u64),
+    pub max: (i32, u64),
+}
+
+impl LocalDateTimeMinMax {
+    pub fn new(min: (i32, u64), max: (i32, u64)) -> Option<Self> {
+        (min <= max && min.1 < MAX_TIME_OF_DAY_NANOS && max.1 < MAX_TIME_OF_DAY_NANOS)
+            .then_some(Self { min, max })
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DateTimeUtcMinMax {
+    pub min_utc: (i32, u64),
+    pub max_utc: (i32, u64),
+}
+
+impl DateTimeUtcMinMax {
+    pub fn new(min_utc: (i32, u64), max_utc: (i32, u64)) -> Option<Self> {
+        (min_utc <= max_utc
+            && min_utc.1 < MAX_TIME_OF_DAY_NANOS
+            && max_utc.1 < MAX_TIME_OF_DAY_NANOS)
+            .then_some(Self { min_utc, max_utc })
+    }
+}
+
+/// Per-tag temporal segment bounds. Each temporal kind is tracked separately
+/// so mixed-tag blocks never cross-prune, and `DateTime` bounds store UTC
+/// instants only (boundary blocks with equal UTC instants are never pruned).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct TemporalZoneMap {
+    pub date: Option<DateMinMax>,
+    pub local_time: Option<LocalTimeMinMax>,
+    pub local_datetime: Option<LocalDateTimeMinMax>,
+    pub datetime_utc: Option<DateTimeUtcMinMax>,
+    pub complete: bool,
+}
+
+impl TemporalZoneMap {
+    pub const fn empty_complete() -> Self {
+        Self {
+            date: None,
+            local_time: None,
+            local_datetime: None,
+            datetime_utc: None,
+            complete: true,
+        }
+    }
+
+    pub const fn is_empty(&self) -> bool {
+        self.date.is_none()
+            && self.local_time.is_none()
+            && self.local_datetime.is_none()
+            && self.datetime_utc.is_none()
+    }
+
+    pub fn observe(&mut self, value: &Value) {
+        use hawdb_core::temporal::codec::{
+            date_ce_days, datetime_utc_key, local_datetime_key, local_time_nanos,
+        };
+        match value {
+            Value::Date(date) => {
+                let key = date_ce_days(*date);
+                self.date = Some(match self.date {
+                    Some(range) => DateMinMax {
+                        min_ce_days: range.min_ce_days.min(key),
+                        max_ce_days: range.max_ce_days.max(key),
+                    },
+                    None => DateMinMax {
+                        min_ce_days: key,
+                        max_ce_days: key,
+                    },
+                });
+            }
+            Value::LocalTime(time) => {
+                let key = local_time_nanos(*time);
+                self.local_time = Some(match self.local_time {
+                    Some(range) => LocalTimeMinMax {
+                        min_nanos: range.min_nanos.min(key),
+                        max_nanos: range.max_nanos.max(key),
+                    },
+                    None => LocalTimeMinMax {
+                        min_nanos: key,
+                        max_nanos: key,
+                    },
+                });
+            }
+            Value::LocalDateTime(value) => {
+                let key = local_datetime_key(*value);
+                self.local_datetime = Some(match self.local_datetime {
+                    Some(range) => LocalDateTimeMinMax {
+                        min: range.min.min(key),
+                        max: range.max.max(key),
+                    },
+                    None => LocalDateTimeMinMax { min: key, max: key },
+                });
+            }
+            Value::DateTime(value) => {
+                let key = datetime_utc_key(*value);
+                self.datetime_utc = Some(match self.datetime_utc {
+                    Some(range) => DateTimeUtcMinMax {
+                        min_utc: range.min_utc.min(key),
+                        max_utc: range.max_utc.max(key),
+                    },
+                    None => DateTimeUtcMinMax {
+                        min_utc: key,
+                        max_utc: key,
+                    },
+                });
+            }
+            _ => {}
+        }
+    }
+
+    /// Returns `Some(false)` only when `value` is a supported temporal instant
+    /// (`Date`, `LocalTime`, `LocalDateTime`, `DateTime`) proven absent from
+    /// this segment. `DateTime` compares UTC instants only and never excludes
+    /// equal-UTC boundary instants. `Duration` and non-temporals return `None`.
+    pub fn may_match_eq(&self, value: &Value) -> Option<bool> {
+        use hawdb_core::temporal::codec::{
+            date_ce_days, datetime_utc_key, local_datetime_key, local_time_nanos,
+        };
+        match value {
+            Value::Date(date) => {
+                let key = date_ce_days(*date);
+                match self.date {
+                    Some(range) => Some(range.min_ce_days <= key && key <= range.max_ce_days),
+                    None => self.complete.then_some(false),
+                }
+            }
+            Value::LocalTime(time) => {
+                let key = local_time_nanos(*time);
+                match self.local_time {
+                    Some(range) => Some(range.min_nanos <= key && key <= range.max_nanos),
+                    None => self.complete.then_some(false),
+                }
+            }
+            Value::LocalDateTime(value) => {
+                let key = local_datetime_key(*value);
+                match self.local_datetime {
+                    Some(range) => Some(range.min <= key && key <= range.max),
+                    None => self.complete.then_some(false),
+                }
+            }
+            Value::DateTime(value) => {
+                let key = datetime_utc_key(*value);
+                match self.datetime_utc {
+                    Some(range) => Some(range.min_utc <= key && key <= range.max_utc),
+                    None => self.complete.then_some(false),
+                }
+            }
+            _ => None,
+        }
+    }
+
+    /// Returns `Some(true)` only when a temporal range predicate is proven
+    /// disjoint from this segment.
+    ///
+    /// Normative `DateTime` offset boundary rule: because `Value::cmp` orders
+    /// equal UTC instants by fixed UTC offset, `DateTime` bounds never prune
+    /// when `range.max_utc == query_utc` or `range.min_utc == query_utc`.
+    pub fn range_disjoint(
+        &self,
+        lower: Option<&super::RangeBound>,
+        upper: Option<&super::RangeBound>,
+    ) -> Option<bool> {
+        let mut saw_temporal = false;
+        if let Some(bound) = lower
+            && let Some(disjoint) = self.lower_disjoint(bound)
+        {
+            saw_temporal = true;
+            if disjoint {
+                return Some(true);
+            }
+        }
+        if let Some(bound) = upper
+            && let Some(disjoint) = self.upper_disjoint(bound)
+        {
+            saw_temporal = true;
+            if disjoint {
+                return Some(true);
+            }
+        }
+        saw_temporal.then_some(false)
+    }
+
+    fn lower_disjoint(&self, bound: &super::RangeBound) -> Option<bool> {
+        use hawdb_core::temporal::codec::{
+            date_ce_days, datetime_utc_key, local_datetime_key, local_time_nanos,
+        };
+        match &bound.value {
+            Value::Date(date) => {
+                let key = date_ce_days(*date);
+                match self.date {
+                    Some(range) => Some(
+                        key > range.max_ce_days || (!bound.inclusive && key == range.max_ce_days),
+                    ),
+                    None => self.complete.then_some(true),
+                }
+            }
+            Value::LocalTime(time) => {
+                let key = local_time_nanos(*time);
+                match self.local_time {
+                    Some(range) => {
+                        Some(key > range.max_nanos || (!bound.inclusive && key == range.max_nanos))
+                    }
+                    None => self.complete.then_some(true),
+                }
+            }
+            Value::LocalDateTime(value) => {
+                let key = local_datetime_key(*value);
+                match self.local_datetime {
+                    Some(range) => Some(key > range.max || (!bound.inclusive && key == range.max)),
+                    None => self.complete.then_some(true),
+                }
+            }
+            Value::DateTime(value) => {
+                let key = datetime_utc_key(*value);
+                match self.datetime_utc {
+                    // Strict UTC inequality only: equal-UTC boundary blocks
+                    // must remain candidates because offsets break ties.
+                    Some(range) => Some(range.max_utc < key),
+                    None => self.complete.then_some(true),
+                }
+            }
+            _ => None,
+        }
+    }
+
+    fn upper_disjoint(&self, bound: &super::RangeBound) -> Option<bool> {
+        use hawdb_core::temporal::codec::{
+            date_ce_days, datetime_utc_key, local_datetime_key, local_time_nanos,
+        };
+        match &bound.value {
+            Value::Date(date) => {
+                let key = date_ce_days(*date);
+                match self.date {
+                    Some(range) => Some(
+                        key < range.min_ce_days || (!bound.inclusive && key == range.min_ce_days),
+                    ),
+                    None => self.complete.then_some(true),
+                }
+            }
+            Value::LocalTime(time) => {
+                let key = local_time_nanos(*time);
+                match self.local_time {
+                    Some(range) => {
+                        Some(key < range.min_nanos || (!bound.inclusive && key == range.min_nanos))
+                    }
+                    None => self.complete.then_some(true),
+                }
+            }
+            Value::LocalDateTime(value) => {
+                let key = local_datetime_key(*value);
+                match self.local_datetime {
+                    Some(range) => Some(key < range.min || (!bound.inclusive && key == range.min)),
+                    None => self.complete.then_some(true),
+                }
+            }
+            Value::DateTime(value) => {
+                let key = datetime_utc_key(*value);
+                match self.datetime_utc {
+                    // Strict UTC inequality only: equal-UTC boundary blocks
+                    // must remain candidates because offsets break ties.
+                    Some(range) => Some(range.min_utc > key),
+                    None => self.complete.then_some(true),
+                }
+            }
+            _ => None,
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum ScanScalar {
     Bool(bool),
@@ -249,6 +556,7 @@ pub struct FieldSummary {
     pub missing_count: u64,
     pub numeric_min_max: Option<NumericMinMax>,
     pub datetime_min_max: Option<DateTimeMinMax>,
+    pub temporal_zone_map: Option<TemporalZoneMap>,
     pub enum_dictionary: Option<EnumDictionaryStats>,
     pub membership: Option<MembershipFilterSummary>,
     pub exact_values: BTreeMap<ScanScalar, RoaringTreemap>,
@@ -263,6 +571,7 @@ impl FieldSummary {
             missing_count: 0,
             numeric_min_max: None,
             datetime_min_max: None,
+            temporal_zone_map: None,
             enum_dictionary: None,
             membership: None,
             exact_values: BTreeMap::new(),
@@ -294,6 +603,11 @@ impl FieldSummary {
     pub fn with_datetime_min_max(mut self, min: i64, max: i64) -> Option<Self> {
         self.datetime_min_max = DateTimeMinMax::new(min, max);
         self.datetime_min_max.map(|_| self)
+    }
+
+    pub fn with_temporal_zone_map(mut self, map: TemporalZoneMap) -> Self {
+        self.temporal_zone_map = Some(map);
+        self
     }
 
     pub fn with_enum_dictionary(mut self, dictionary: EnumDictionaryStats) -> Self {

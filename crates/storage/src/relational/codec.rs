@@ -326,20 +326,160 @@ pub fn encode_relational_wal_batch_with_captures(
     replay_access: Option<&RelationalReplayAccessSet>,
     primary_key_changes: &RelationalPrimaryKeyChangeCapture,
 ) -> Result<EncodedRelationalWalBatch, RelationalError> {
-    match encode_relational_wal_batch_inner(
+    encode_wal_with_captures(
         epoch,
         transaction,
         replay_access,
-        Some(primary_key_changes),
-        RelationalDecodeLimits::wal(),
+        std::borrow::Cow::Borrowed(primary_key_changes),
+    )
+}
+
+/// Like [`encode_relational_wal_batch_with_captures`], consuming
+/// `primary_key_changes` by value so callers avoid cloning captured key vectors
+/// on the hot commit path.
+pub fn encode_relational_wal_batch_with_owned_captures(
+    epoch: u64,
+    transaction: &RelationalTransaction,
+    replay_access: Option<&RelationalReplayAccessSet>,
+    primary_key_changes: RelationalPrimaryKeyChangeCapture,
+) -> Result<EncodedRelationalWalBatch, RelationalError> {
+    encode_wal_with_captures(
+        epoch,
+        transaction,
+        replay_access,
+        std::borrow::Cow::Owned(primary_key_changes),
+    )
+}
+
+#[doc(hidden)]
+pub fn encode_relational_wal_batch_with_pending(
+    epoch: u64,
+    writes: &[super::bound_write::PendingRelationalWrite],
+    replay_access: Option<&RelationalReplayAccessSet>,
+    primary_key_changes: RelationalPrimaryKeyChangeCapture,
+) -> Result<EncodedRelationalWalBatch, RelationalError> {
+    let limits = RelationalDecodeLimits::wal();
+    match encode_relational_wal_batch_pending_inner(
+        epoch,
+        writes,
+        replay_access,
+        Some(&primary_key_changes),
+        limits,
     ) {
         Ok(record) => Ok(EncodedRelationalWalBatch {
             record,
-            primary_key_changes: primary_key_changes.clone(),
+            primary_key_changes,
         }),
         Err(exact_error @ RelationalError::Admission(_))
             if matches!(
                 primary_key_changes,
+                RelationalPrimaryKeyChangeCapture::Captured { .. }
+            ) =>
+        {
+            let fallback = RelationalPrimaryKeyChangeCapture::RequiresRebuild {
+                reason: RelationalPrimaryKeyChangeRebuildReason::WalEncodingLimitExceeded,
+            };
+            match encode_relational_wal_batch_pending_inner(
+                epoch,
+                writes,
+                replay_access,
+                Some(&fallback),
+                limits,
+            ) {
+                Ok(record) => Ok(EncodedRelationalWalBatch {
+                    record,
+                    primary_key_changes: fallback,
+                }),
+                Err(_) => Err(exact_error),
+            }
+        }
+        Err(error) => Err(error),
+    }
+}
+
+fn encode_relational_wal_batch_pending_inner(
+    epoch: u64,
+    writes: &[super::bound_write::PendingRelationalWrite],
+    replay_access: Option<&RelationalReplayAccessSet>,
+    primary_key_changes: Option<&RelationalPrimaryKeyChangeCapture>,
+    limits: RelationalDecodeLimits,
+) -> Result<Vec<u8>, RelationalError> {
+    if writes.len() > limits.max_writes {
+        return Err(RelationalError::Admission(format!(
+            "WAL contains {} writes, exceeding decoder limit {}",
+            writes.len(),
+            limits.max_writes
+        )));
+    }
+    let rows = super::estimated_pending_mutation_rows(writes);
+    if rows > limits.max_rows {
+        return Err(RelationalError::Admission(format!(
+            "WAL contains {rows} rows, exceeding decoder limit {} before WAL append",
+            limits.max_rows
+        )));
+    }
+    if replay_access.is_some_and(|access| access.entries().len() > limits.max_rows) {
+        return Err(RelationalError::Admission(format!(
+            "WAL replay access set exceeds decoder entry limit {} before WAL append",
+            limits.max_rows
+        )));
+    }
+    let mut payload = Encoder::with_reserved_header();
+    payload.count(writes.len(), "WAL writes")?;
+    for entry in writes {
+        match entry {
+            super::bound_write::PendingRelationalWrite::Write(write) => payload.write(write)?,
+            super::bound_write::PendingRelationalWrite::Bound(bound) => {
+                payload.bound_write(bound)?
+            }
+        }
+    }
+    payload.u8(u8::from(replay_access.is_some()));
+    if let Some(replay_access) = replay_access {
+        payload.count(replay_access.entries().len(), "WAL replay access entries")?;
+        for entry in replay_access.entries() {
+            payload.string(&entry.table)?;
+            payload.key(&entry.primary_key)?;
+        }
+    }
+    encode_primary_key_changes(&mut payload, primary_key_changes, limits)?;
+    if payload.value_count > limits.max_values {
+        return Err(RelationalError::Admission(format!(
+            "WAL contains {} values, exceeding decoder limit {} before WAL append",
+            payload.value_count, limits.max_values
+        )));
+    }
+    let record = payload.finish();
+    let record_bytes = record.len();
+    if record_bytes > limits.max_record_bytes {
+        return Err(RelationalError::Admission(format!(
+            "relational WAL record contains {record_bytes} bytes, exceeding decoder limit {} before WAL append",
+            limits.max_record_bytes
+        )));
+    }
+    encode_envelope_in_place(WAL_MAGIC, epoch, record)
+}
+
+fn encode_wal_with_captures(
+    epoch: u64,
+    transaction: &RelationalTransaction,
+    replay_access: Option<&RelationalReplayAccessSet>,
+    primary_key_changes: std::borrow::Cow<'_, RelationalPrimaryKeyChangeCapture>,
+) -> Result<EncodedRelationalWalBatch, RelationalError> {
+    match encode_relational_wal_batch_inner(
+        epoch,
+        transaction,
+        replay_access,
+        Some(primary_key_changes.as_ref()),
+        RelationalDecodeLimits::wal(),
+    ) {
+        Ok(record) => Ok(EncodedRelationalWalBatch {
+            record,
+            primary_key_changes: primary_key_changes.into_owned(),
+        }),
+        Err(exact_error @ RelationalError::Admission(_))
+            if matches!(
+                primary_key_changes.as_ref(),
                 RelationalPrimaryKeyChangeCapture::Captured { .. }
             ) =>
         {
@@ -391,7 +531,7 @@ pub(super) fn encode_relational_wal_batch_inner(
             limits.max_rows
         )));
     }
-    let mut payload = Encoder::default();
+    let mut payload = Encoder::with_reserved_header();
     payload.count(transaction.writes.len(), "WAL writes")?;
     for write in &transaction.writes {
         payload.write(write)?;
@@ -411,17 +551,15 @@ pub(super) fn encode_relational_wal_batch_inner(
             payload.value_count, limits.max_values
         )));
     }
-    let payload = payload.finish();
-    let record_bytes = HEADER_BYTES.checked_add(payload.len()).ok_or_else(|| {
-        RelationalError::Admission("relational WAL record size overflow".to_string())
-    })?;
+    let record = payload.finish();
+    let record_bytes = record.len();
     if record_bytes > limits.max_record_bytes {
         return Err(RelationalError::Admission(format!(
             "relational WAL record contains {record_bytes} bytes, exceeding decoder limit {} before WAL append",
             limits.max_record_bytes
         )));
     }
-    encode_envelope(WAL_MAGIC, epoch, payload)
+    encode_envelope_in_place(WAL_MAGIC, epoch, record)
 }
 
 fn encode_primary_key_changes(
@@ -612,9 +750,8 @@ fn decode_relational_wal_payload<I: DecodeInput>(
                             })?
                             .encoded_len()
                     } else {
-                        super::ordered_key::encode_ordered_relational_key(&primary_key)
+                        super::ordered_key::encoded_ordered_relational_key_len(&primary_key)
                             .map_err(|error| RelationalError::Corruption(error.to_string()))?
-                            .len()
                     };
                     encoded_bytes = encoded_bytes
                         .checked_add(KEY_FIXED_BYTES)
@@ -700,8 +837,8 @@ pub fn encode_relational_checkpoint_to_writer<W: Write + Seek>(
     let mut tables = Encoder::default();
     tables.count(state.schemas.len(), "checkpoint tables")?;
     payload.write_all(&tables.finish())?;
-    for (name, schema) in &state.schemas {
-        let segment = state.segments.get(name).ok_or_else(|| {
+    for (name, schema) in state.schemas.iter() {
+        let segment = state.segments.get(name.as_str()).ok_or_else(|| {
             RelationalError::Corruption(format!("table {name} is missing its row segment"))
         })?;
         let mut table = Encoder::default();
@@ -726,7 +863,7 @@ pub fn encode_relational_checkpoint_to_writer<W: Write + Seek>(
         "checkpoint overflow segments",
     )?;
     payload.write_all(&overflow_count.finish())?;
-    for (digest, envelope) in &state.overflow_segments {
+    for (digest, envelope) in state.overflow_segments.iter() {
         let envelope = envelope.read()?;
         if integrity_digest(envelope.as_ref()).sha256 != *digest {
             return Err(RelationalError::Corruption(format!(
@@ -1021,8 +1158,9 @@ fn decode_relational_checkpoint_from_decoder<I: DecodeInput>(
             .map(|work| work.start_unit().map_err(checkpoint::work_error))
             .transpose()?;
         state.schemas.insert(schema_name, Arc::new(schema.into()));
+        state.bump_schema_epoch();
         state.segments.insert(
-            name,
+            Arc::from(name.as_str()),
             Arc::new(RelationalTableSegment {
                 last_row_id,
                 rows,
@@ -1105,6 +1243,7 @@ fn decode_relational_checkpoint_from_decoder<I: DecodeInput>(
     for schema in state.table_schemas() {
         super::materialized_view::validate_definition(&state, schema)?;
         if schema.materialized_view.is_some()
+            && schema.search_index().is_none()
             && index_load == RelationalCheckpointIndexLoad::OmitMaterializedPostings
         {
             return Err(RelationalError::Admission(
@@ -1153,14 +1292,23 @@ fn validate_checkpoint_overflow_reachability(
             _ => None,
         })
         .collect::<BTreeSet<_>>();
-    for digest in &reachable {
-        if !state.overflow_segments.contains_key(*digest) {
+    validate_overflow_digests(state, reachable.into_iter())
+}
+
+/// Each caller supplies distinct digests from the rows it validated.
+fn validate_overflow_digests<'a>(
+    state: &RelationalState,
+    reachable: impl ExactSizeIterator<Item = &'a Sha256Digest>,
+) -> Result<(), RelationalError> {
+    let count = reachable.len();
+    for digest in reachable {
+        if !state.overflow_segments.contains_key(digest) {
             return Err(RelationalError::Corruption(format!(
                 "checkpoint row references missing overflow segment {digest}"
             )));
         }
     }
-    if reachable.len() != state.overflow_segments.len() {
+    if count != state.overflow_segments.len() {
         return Err(RelationalError::Corruption(
             "checkpoint contains unreachable overflow segments".to_string(),
         ));
@@ -1208,22 +1356,38 @@ impl<'a, W: Write> CheckpointPayloadWriter<'a, W> {
     }
 }
 
+fn encode_envelope_in_place(
+    magic: &[u8; 8],
+    epoch: u64,
+    mut record: Vec<u8>,
+) -> Result<Vec<u8>, RelationalError> {
+    debug_assert!(record.len() >= HEADER_BYTES);
+    let payload_len = u64::try_from(record.len() - HEADER_BYTES).map_err(|_| {
+        RelationalError::Admission("relational durable payload is too large".to_string())
+    })?;
+    let digest = integrity_digest(&record[HEADER_BYTES..]);
+    let mut header = [0u8; HEADER_BYTES];
+    header[..8].copy_from_slice(magic);
+    header[8..10].copy_from_slice(&CODEC_VERSION.to_le_bytes());
+    header[10..12].copy_from_slice(&0_u16.to_le_bytes());
+    header[12..20].copy_from_slice(&epoch.to_le_bytes());
+    header[20..28].copy_from_slice(&payload_len.to_le_bytes());
+    header[28..32].copy_from_slice(&digest.crc32c.get().to_le_bytes());
+    header[32..HEADER_BYTES].copy_from_slice(digest.sha256.as_bytes());
+    record[..HEADER_BYTES].copy_from_slice(&header);
+    Ok(record)
+}
+
+#[cfg(test)]
 fn encode_envelope(
     magic: &[u8; 8],
     epoch: u64,
     payload: Vec<u8>,
 ) -> Result<Vec<u8>, RelationalError> {
-    let payload_len = u64::try_from(payload.len()).map_err(|_| {
-        RelationalError::Admission("relational durable payload is too large".to_string())
-    })?;
-    let digest = integrity_digest(&payload);
-    let total = HEADER_BYTES.checked_add(payload.len()).ok_or_else(|| {
-        RelationalError::Admission("relational durable record size overflow".to_string())
-    })?;
-    let mut output = Vec::with_capacity(total);
-    encode_envelope_header(&mut output, magic, epoch, payload_len, digest);
-    output.extend_from_slice(&payload);
-    Ok(output)
+    let mut record = Vec::with_capacity(HEADER_BYTES + payload.len());
+    record.resize(HEADER_BYTES, 0);
+    record.extend_from_slice(&payload);
+    encode_envelope_in_place(magic, epoch, record)
 }
 
 fn encode_envelope_header(
@@ -1342,6 +1506,13 @@ struct Encoder {
 }
 
 impl Encoder {
+    fn with_reserved_header() -> Self {
+        Self {
+            bytes: vec![0_u8; HEADER_BYTES],
+            value_count: 0,
+        }
+    }
+
     fn finish(self) -> Vec<u8> {
         self.bytes
     }
@@ -1458,6 +1629,12 @@ impl Encoder {
                     self.u8(byte);
                 }
             }
+            Some(RelationalColumnDefault::Identity(spec)) => {
+                self.u8(4);
+                for byte in super::identity_default_bytes(*spec) {
+                    self.u8(byte);
+                }
+            }
         }
         Ok(())
     }
@@ -1480,9 +1657,76 @@ impl Encoder {
                 self.u8(9);
                 self.string(table)?;
             }
+            RelationalWrite::DropTable { table } => {
+                self.u8(12);
+                self.string(table)?;
+            }
+            RelationalWrite::DropIndex { table, index } => {
+                self.u8(13);
+                self.string(table)?;
+                self.string(index)?;
+            }
+            RelationalWrite::RenameTable { table, new_name } => {
+                self.u8(14);
+                self.string(table)?;
+                self.string(new_name)?;
+            }
+            RelationalWrite::RenameColumn {
+                table,
+                old_name,
+                new_name,
+            } => {
+                self.u8(15);
+                self.string(table)?;
+                self.string(old_name)?;
+                self.string(new_name)?;
+            }
+            RelationalWrite::DropColumn { table, column } => {
+                self.u8(16);
+                self.string(table)?;
+                self.string(column)?;
+            }
+            RelationalWrite::AdvanceIdentity {
+                table,
+                column,
+                next_value,
+            } => {
+                self.u8(17);
+                self.string(table)?;
+                self.string(column)?;
+                match next_value {
+                    Some(value) => {
+                        self.u8(1);
+                        self.u64(*value as u64);
+                    }
+                    None => {
+                        self.u8(0);
+                    }
+                }
+            }
             RelationalWrite::CreateTable(schema) => {
                 self.u8(1);
                 self.table_schema(schema)?;
+            }
+            RelationalWrite::CreateSearchIndexDeferred(schema) => {
+                self.u8(10);
+                self.table_schema(schema)?;
+            }
+            RelationalWrite::BackfillSearchIndexChunk {
+                table,
+                max_rows,
+                max_work_units,
+            } => {
+                self.u8(11);
+                self.string(table)?;
+                self.u64(u64::try_from(*max_rows).map_err(|_| {
+                    RelationalError::Corruption("search index backfill max_rows overflow".into())
+                })?);
+                self.u64(u64::try_from(*max_work_units).map_err(|_| {
+                    RelationalError::Corruption(
+                        "search index backfill max_work_units overflow".into(),
+                    )
+                })?);
             }
             RelationalWrite::AddColumn { table, column } => {
                 self.u8(8);
@@ -1650,6 +1894,216 @@ impl Encoder {
 
     fn predicate(&mut self, predicate: &RelationalPredicate) -> Result<(), RelationalError> {
         schema_encoding::predicate(self, predicate)
+    }
+
+    fn bound_write(
+        &mut self,
+        write: &super::bound_write::BoundRelationalWrite,
+    ) -> Result<(), RelationalError> {
+        use super::bound_write::{BoundUpdateValue, BoundWritePlan};
+        let params = &write.params;
+        match write.plan.as_ref() {
+            BoundWritePlan::Insert { table, mode } => {
+                self.u8(3);
+                self.string(table.as_ref())?;
+                self.u8(match mode {
+                    RelationalInsertMode::Error => 0,
+                    RelationalInsertMode::Replace => 1,
+                });
+                let row_count = usize::from(write.insert_row.is_some());
+                self.count(row_count, "insert rows")?;
+                if let Some(row) = write.insert_row.as_ref() {
+                    if row
+                        .values()
+                        .iter()
+                        .any(|value| matches!(value, RelationalValue::Overflow(_)))
+                    {
+                        return Err(RelationalError::Durability(
+                            "WAL transactions must contain logical values, not overflow references"
+                                .to_string(),
+                        ));
+                    }
+                    self.row(row)?;
+                }
+            }
+            BoundWritePlan::DeleteWhere { table, predicate } => {
+                self.u8(6);
+                self.string(table.as_ref())?;
+                self.bound_predicate(predicate, params)?;
+            }
+            BoundWritePlan::UpdateWhere {
+                table,
+                assignments,
+                predicate,
+            } => {
+                self.u8(7);
+                self.string(table.as_ref())?;
+                self.count(assignments.len(), "update assignments")?;
+                for assignment in assignments.iter() {
+                    self.string(assignment.column.as_ref())?;
+                    match &assignment.value {
+                        BoundUpdateValue::Numeric(expression) => {
+                            self.u8(3);
+                            expression.node_count()?;
+                            self.bound_numeric_node(expression, params)?;
+                        }
+                        BoundUpdateValue::Column(column) => {
+                            self.u8(0);
+                            self.string(column.as_ref())?;
+                        }
+                        BoundUpdateValue::Value(value) => {
+                            self.u8(1);
+                            self.logical_value(value)?;
+                        }
+                        BoundUpdateValue::Param(slot) => {
+                            self.u8(1);
+                            self.logical_value(params.get(*slot))?;
+                        }
+                        BoundUpdateValue::BigIntArithmetic {
+                            left,
+                            operator,
+                            right,
+                        } => {
+                            self.u8(2);
+                            self.bound_bigint_arithmetic_operand(left, params)?;
+                            self.u8(match operator {
+                                RelationalBigIntArithmeticOperator::Add => 0,
+                                RelationalBigIntArithmeticOperator::Subtract => 1,
+                            });
+                            self.bound_bigint_arithmetic_operand(right, params)?;
+                        }
+                    }
+                }
+                self.bound_predicate(predicate, params)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn bound_bigint_arithmetic_operand(
+        &mut self,
+        operand: &super::bound_write::BoundBigIntOperand,
+        params: &super::bound_write::BoundParams,
+    ) -> Result<(), RelationalError> {
+        use super::bound_write::BoundBigIntOperand as O;
+        match operand {
+            O::Column(column) => {
+                self.u8(0);
+                self.string(column.as_ref())
+            }
+            O::Value(value) => {
+                self.u8(1);
+                self.logical_value(value)
+            }
+            O::Param(slot) => {
+                self.u8(1);
+                self.logical_value(params.get(*slot))
+            }
+        }
+    }
+
+    fn bound_numeric_node(
+        &mut self,
+        expression: &super::bound_write::BoundNumericExpr,
+        params: &super::bound_write::BoundParams,
+    ) -> Result<(), RelationalError> {
+        use super::bound_write::BoundNumericExpr as B;
+        match expression {
+            B::Value(value) => self.bound_numeric_value(value),
+            B::Param(slot) => self.bound_numeric_value(params.get(*slot)),
+            B::Column(column) => {
+                self.u8(1);
+                self.string(column.as_ref())
+            }
+            B::Binary { left, op, right } => {
+                self.u8(2);
+                self.u8(match op {
+                    hawdb_core::numeric::NumericBinaryOp::Add => 0,
+                    hawdb_core::numeric::NumericBinaryOp::Subtract => 1,
+                    hawdb_core::numeric::NumericBinaryOp::Multiply => 2,
+                    hawdb_core::numeric::NumericBinaryOp::Divide => 3,
+                    hawdb_core::numeric::NumericBinaryOp::Remainder => 4,
+                });
+                self.bound_numeric_node(left, params)?;
+                self.bound_numeric_node(right, params)
+            }
+            B::Negate(inner) => {
+                self.u8(3);
+                self.bound_numeric_node(inner, params)
+            }
+            B::Cast { expression, target } => {
+                self.u8(4);
+                match target {
+                    hawdb_core::numeric::NumericType::BigInt => self.u8(0),
+                    hawdb_core::numeric::NumericType::DoublePrecision => self.u8(1),
+                    hawdb_core::numeric::NumericType::Decimal(kind) => {
+                        self.u8(2);
+                        self.u8(kind.precision());
+                        self.u8(kind.scale());
+                    }
+                }
+                self.bound_numeric_node(expression, params)
+            }
+        }
+    }
+
+    fn bound_numeric_value(&mut self, value: &RelationalValue) -> Result<(), RelationalError> {
+        if !matches!(
+            value,
+            RelationalValue::Null
+                | RelationalValue::BigInt(_)
+                | RelationalValue::DoublePrecision(_)
+                | RelationalValue::Decimal(_)
+                | RelationalValue::Text(_)
+        ) {
+            return Err(RelationalError::Durability(
+                "numeric expression contains an unsupported value".into(),
+            ));
+        }
+        self.u8(0);
+        self.value(value)
+    }
+
+    fn bound_predicate(
+        &mut self,
+        predicate: &super::bound_write::BoundPredicate,
+        params: &super::bound_write::BoundParams,
+    ) -> Result<(), RelationalError> {
+        use super::bound_write::BoundPredicate as P;
+        match predicate {
+            P::And(left, right) => {
+                self.u8(0);
+                self.bound_predicate(left, params)?;
+                self.bound_predicate(right, params)
+            }
+            P::Or(left, right) => {
+                self.u8(1);
+                self.bound_predicate(left, params)?;
+                self.bound_predicate(right, params)
+            }
+            P::Not(inner) => {
+                self.u8(2);
+                self.bound_predicate(inner, params)
+            }
+            P::CompareConst { column, op, value } => {
+                self.u8(3);
+                self.string(column.as_ref())?;
+                self.u8(schema_encoding::comparison_tag(*op));
+                self.logical_value(value)
+            }
+            P::CompareParam { column, op, slot } => {
+                self.u8(3);
+                self.string(column.as_ref())?;
+                self.u8(schema_encoding::comparison_tag(*op));
+                self.logical_value(params.get(*slot))
+            }
+            P::IsNull { column, negated } => {
+                self.u8(4);
+                self.string(column.as_ref())?;
+                self.u8(u8::from(*negated));
+                Ok(())
+            }
+        }
     }
 }
 
@@ -2371,15 +2825,41 @@ impl<I: DecodeInput> Decoder<I> {
                     )
                 })?;
             let layout = self.u8()?;
-            if layout != super::materialized_view::SEARCH_INDEX_LAYOUT_TAG {
-                return Err(RelationalError::UnsupportedFormat(
-                    hawdb_core::StorageFormatError::UnsupportedFeature {
-                        format: hawdb_core::RELATIONAL_SCHEMA_FORMAT,
-                        feature: "search index layout",
-                        tag: u64::from(layout),
-                    },
-                ));
-            }
+            let (filter_columns, backfill_pending) = match layout {
+                super::materialized_view::SEARCH_INDEX_LAYOUT_TAG => (Vec::new(), false),
+                super::materialized_view::SEARCH_INDEX_FILTERED_LAYOUT_TAG => {
+                    let columns = self.string_list()?;
+                    if columns.is_empty() {
+                        return Err(RelationalError::Corruption(
+                            "filtered search index definition must declare at least one filter column"
+                                .into(),
+                        ));
+                    }
+                    (columns, false)
+                }
+                super::materialized_view::SEARCH_INDEX_PENDING_BACKFILL_LAYOUT_TAG => {
+                    (Vec::new(), true)
+                }
+                super::materialized_view::SEARCH_INDEX_FILTERED_PENDING_BACKFILL_LAYOUT_TAG => {
+                    let columns = self.string_list()?;
+                    if columns.is_empty() {
+                        return Err(RelationalError::Corruption(
+                            "filtered search index definition must declare at least one filter column"
+                                .into(),
+                        ));
+                    }
+                    (columns, true)
+                }
+                _ => {
+                    return Err(RelationalError::UnsupportedFormat(
+                        hawdb_core::StorageFormatError::UnsupportedFeature {
+                            format: hawdb_core::RELATIONAL_SCHEMA_FORMAT,
+                            feature: "search index layout",
+                            tag: u64::from(layout),
+                        },
+                    ));
+                }
+            };
             if let Some(context) = self.input.checkpoint_allocation_context() {
                 context
                     .reserve(std::mem::size_of::<MaterializedViewDefinition>())
@@ -2390,7 +2870,12 @@ impl<I: DecodeInput> Decoder<I> {
                 group_by: Vec::new(),
                 columns: Vec::new(),
                 filter: None,
-                search: Some(super::materialized_view::SearchIndexSpec { column, analyzer }),
+                search: Some(super::materialized_view::SearchIndexSpec {
+                    column,
+                    analyzer,
+                    filter_columns,
+                    backfill_pending,
+                }),
             }))
         } else if derived_relation > 1 {
             return Err(RelationalError::UnsupportedFormat(
@@ -2472,6 +2957,13 @@ impl<I: DecodeInput> Decoder<I> {
             1 => Ok(Some(RelationalColumnDefault::Literal(self.value()?))),
             2 => Ok(Some(RelationalColumnDefault::UuidV7)),
             3 => super::decode_clock_default(self.u8()?, self.u8()?).map(Some),
+            4 => {
+                let mut bytes = [0u8; 26];
+                for byte in &mut bytes {
+                    *byte = self.u8()?;
+                }
+                super::decode_identity_default(bytes).map(Some)
+            }
             tag => Err(RelationalError::Corruption(format!(
                 "invalid column default tag {tag} (corrupt, or written by a newer HawDB)"
             ))),
@@ -2488,6 +2980,13 @@ impl<I: DecodeInput> Decoder<I> {
             ))),
             2 => Ok(Some(RelationalColumnDefault::UuidV7)),
             3 => super::decode_clock_default(self.u8()?, self.u8()?).map(Some),
+            4 => {
+                let mut bytes = [0u8; 26];
+                for byte in &mut bytes {
+                    *byte = self.u8()?;
+                }
+                super::decode_identity_default(bytes).map(Some)
+            }
             tag => Err(RelationalError::Corruption(format!(
                 "invalid column default tag {tag} (corrupt, or written by a newer HawDB)"
             ))),
@@ -2541,6 +3040,68 @@ impl<I: DecodeInput> Decoder<I> {
             9 => Ok(RelationalWrite::DropMaterializedView {
                 table: self.string()?,
             }),
+            12 => Ok(RelationalWrite::DropTable {
+                table: self.string()?,
+            }),
+            13 => Ok(RelationalWrite::DropIndex {
+                table: self.string()?,
+                index: self.string()?,
+            }),
+            14 => Ok(RelationalWrite::RenameTable {
+                table: self.string()?,
+                new_name: self.string()?,
+            }),
+            15 => Ok(RelationalWrite::RenameColumn {
+                table: self.string()?,
+                old_name: self.string()?,
+                new_name: self.string()?,
+            }),
+            16 => Ok(RelationalWrite::DropColumn {
+                table: self.string()?,
+                column: self.string()?,
+            }),
+            17 => {
+                let table = self.string()?;
+                let column = self.string()?;
+                let next_value = match self.u8()? {
+                    0 => None,
+                    1 => Some(self.u64()? as i64),
+                    tag => {
+                        return Err(RelationalError::Corruption(format!(
+                            "invalid AdvanceIdentity state tag {tag}"
+                        )));
+                    }
+                };
+                Ok(RelationalWrite::AdvanceIdentity {
+                    table,
+                    column,
+                    next_value,
+                })
+            }
+            10 => Ok(RelationalWrite::CreateSearchIndexDeferred(
+                self.table_schema()?,
+            )),
+            11 => {
+                let table = self.string()?;
+                let max_rows = usize::try_from(self.u64()?).map_err(|_| {
+                    RelationalError::Corruption("invalid search index backfill max_rows".into())
+                })?;
+                let max_work_units = usize::try_from(self.u64()?).map_err(|_| {
+                    RelationalError::Corruption(
+                        "invalid search index backfill max_work_units".into(),
+                    )
+                })?;
+                if max_rows == 0 || max_work_units == 0 {
+                    return Err(RelationalError::Corruption(
+                        "search index backfill limits must be positive".into(),
+                    ));
+                }
+                Ok(RelationalWrite::BackfillSearchIndexChunk {
+                    table,
+                    max_rows,
+                    max_work_units,
+                })
+            }
             1 => Ok(RelationalWrite::CreateTable(self.table_schema()?)),
             2 => Ok(RelationalWrite::CreateIndex {
                 table: self.string()?,

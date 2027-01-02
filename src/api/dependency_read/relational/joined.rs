@@ -70,7 +70,7 @@ pub(super) fn keys(
     }
     let root = primary_key(select, child, parameters)?;
     let root = if matches!(root, VersionKey::Database) {
-        indexed::prefix_key(select, child, parameters)?.unwrap_or(root)
+        indexed::prefix_key(select, child, parameters, state)?.unwrap_or(root)
     } else {
         root
     };
@@ -207,7 +207,7 @@ fn parent_key(schema: &RelationalTableSchema, values: &[Value]) -> Result<Option
         tuple.push(value);
     }
     Ok(Some(VersionKey::RelationalRow {
-        table: schema.name.clone(),
+        table: std::sync::Arc::from(schema.name.as_str()),
         primary_key: RelationalKey(tuple),
     }))
 }

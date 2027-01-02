@@ -50,8 +50,14 @@ on replacement: 0 instead of 2).
 Both suppress the debug assertions with a thread-local test hook
 (`expect_maintained_weight_drift_for_test`) and also pass in release.
 
+The initial load checks creation of both endpoint indexes. The delta reuses them.
 `storage_pressure_snapshot_cost_does_not_grow_with_relationships` is
 `#[ignore]`d (it loads 200,000 relationships, release only): it prints the
 p50 of 400 snapshots at 10k, 50k and 200k relationships, checkpointed and with
 a 2,000-relationship delta, and requires 200k within 4x of 10k. No new lane,
 profile or timeout.
+
+The rollback comparison suspends automatic checkpointing through the first
+close. An out-of-core checkpoint adopted between samples can legitimately
+clear the debt. The test still exercises bounded consolidation, an explicit
+checkpoint, WAL recovery, full consolidation and branch selection.

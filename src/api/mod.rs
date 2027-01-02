@@ -32,45 +32,45 @@ use crate::schema::{
     CompositeIndexDescriptor, ConstraintDescriptor, IndexDescriptor, PropertyDescriptor,
     TableDescriptor,
 };
+#[cfg(feature = "nowledge-integration")]
+use crate::search::SearchProjectionFreshness;
 use crate::search::{
-    projection_row_from_node_with_graph_metadata, search_metadata_predicate_pushdown,
-    AdaptiveVectorSearchOptions, CompressedVectorSearchMode, MetadataRepairOptions,
-    MetadataRepairSummary, SearchCandidateSetReport, SearchDerivedArtifactReport,
-    SearchEmptyReasonCode, SearchFusionWeights, SearchIndex, SearchMatchedSpan,
-    SearchPredicatePushdownReport, SearchProjectionDelta, SearchProjectionDeltaReport,
-    SearchProjectionFreshness, SearchProjectionKind, SearchQueryOptions, SearchRebuildOptions,
-    SearchRebuildSummary, SearchResultSet, SearchRetrieverCandidateSetReport,
+    projection_row_from_node_with_graph_metadata, CompressedVectorSearchMode,
+    MetadataRepairOptions, MetadataRepairSummary, SearchDerivedArtifactReport, SearchIndex,
+    SearchProjectionDelta, SearchProjectionDeltaReport, SearchProjectionKind, SearchRebuildOptions,
+    SearchRebuildSummary,
 };
 use crate::store::{
-    restore_storage_backup, AdjacencyConsistencyReport, AdjacencyConsolidationPlan,
-    AdjacencyConsolidationReport, AdjacencyDirection, AdjacencyLayout, AppendSegmentReadOutput,
-    AppendTableSchema, AppendTransaction, BasicStatisticsConsistencyReport,
-    DegreeStatisticsConsistencyReport, DistinctValueStatisticsConsistencyReport, DurabilityPolicy,
-    GraphMutationLockFootprint, GraphMutationSavepoint, GraphMutationTransaction,
-    GraphSnapshotNodeImport, GraphSnapshotRelationshipImport, GraphStore, HawDBSnapshotRowsImport,
-    KernelWriteBatch, MutationSummary, NodeId, NodeRecord, OptimizerStatisticsRefreshWork,
-    PreparedCheckpoint, PropertyIndexConsistencyReport, PropertyIndexProjectionRebuildAction,
-    PublishedReadView, RecoveryMode, RelId, RelRecord, SchemaMaintenanceAction,
-    SegmentCacheSnapshot, StorageBackupReport, StoragePressureSnapshot,
-    StorageReclamationWatermark, StorageRecoveryReport, StorageRestoreReport, StorageScrubReport,
-    StoreStableIdMapping, WalReplayConfig,
+    probe_storage, restore_storage_backup, AdjacencyConsistencyReport, AdjacencyConsolidationPlan,
+    AdjacencyConsolidationReport, AdjacencyDirection, AppendSegmentReadOutput, AppendTableSchema,
+    AppendTransaction, BasicStatisticsConsistencyReport, DegreeStatisticsConsistencyReport,
+    DistinctValueStatisticsConsistencyReport, DurabilityPolicy, GraphMutationLockFootprint,
+    GraphMutationSavepoint, GraphMutationTransaction, GraphStore, KernelWriteBatch,
+    MutationSummary, NodeId, OptimizerStatisticsRefreshWork, PreparedCheckpoint,
+    PropertyIndexConsistencyReport, PropertyIndexProjectionRebuildAction, PublishedReadView,
+    RecoveryMode, RelId, SchemaMaintenanceAction, SegmentCacheSnapshot, StorageBackupReport,
+    StoragePressureSnapshot, StorageProbe, StorageReclamationWatermark, StorageRecoveryReport,
+    StorageRestoreReport, StorageScrubReport, WalReplayConfig,
+};
+#[cfg(feature = "nowledge-integration")]
+use crate::store::{
+    GraphSnapshotNodeImport, GraphSnapshotRelationshipImport, HawDBSnapshotRowsImport,
+    StoreStableIdMapping,
 };
 use crate::telemetry::{
     operations_telemetry_readiness, qos_telemetry_sink, runtime_telemetry_sink, KernelTelemetry,
     KernelTelemetryOperation, OperationsTelemetryReadiness, TelemetrySink,
 };
 use crate::value::Value;
+#[cfg(feature = "nowledge-integration")]
 use canonical_snapshot::export_canonical_graph_snapshot_for;
 use explain::{empty_read_execution_profile, explain_analyze_output_row, explain_output_row};
-use hawdb_optimizer::{
-    search_field_is_enum_like, SearchPredicate, SearchPredicateOp, SearchPredicateSet,
-};
 use plan_cache::{
     optimized_query_plan_for, statement_uses_plan_cache, OptimizedQueryPlan,
     OptimizerEnvironmentKey, OptimizerPlanningCache, PlanCache, PlanCacheContext, PlanCacheMode,
     PlanTraceMode, DEFAULT_PLAN_CACHE_MAX_ENTRIES,
 };
-use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet};
 use std::num::NonZeroUsize;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -84,31 +84,44 @@ mod access_control;
 mod config;
 use config::*;
 pub use config::{
-    DatabaseConfig, SessionConfig, DEFAULT_MAX_READ_INTERMEDIATE_ROWS,
+    DatabaseConfig, SessionConfig, TransactionOptions, DEFAULT_MAX_READ_INTERMEDIATE_ROWS,
     DEFAULT_MAX_READ_RESULT_PAYLOAD_BYTES, DEFAULT_MAX_READ_RESULT_ROWS,
 };
 mod database_lifecycle;
 mod database_maintenance;
 mod database_projection;
 pub use database_projection::SearchProjectionEpochAdvanceVerification;
+mod graph_node_changes;
+pub use graph_node_changes::{GraphNodeChanges, GraphNodeChangesRead};
 mod database_query;
 mod database_transactions;
-mod retrieval;
-pub(crate) use retrieval::search_hit_payload_bytes;
 mod transactions;
-pub(crate) use observability::sql_statement_kind;
-use retrieval::*;
+pub(crate) use observability::{sql_statement_kind, StatementRecorder};
 use transactions::*;
 pub(crate) use transactions::{
     commit_database_transaction_state, execute_concurrent_graph_transaction_request,
     execute_recorded_database_transaction_sql_request,
+    prepare_graph_transaction_request_for_admission,
 };
 mod graph_adapter;
 mod graph_fold;
 mod logical_dump_access;
 mod read;
+mod retention;
+mod search_index;
 pub use graph_fold::{
-    GraphReadFoldLimits, GraphReadFoldOutput, GraphReadFoldRequest, GraphReadFoldState,
+    GraphReadFoldAdmittedOutput, GraphReadFoldLimits, GraphReadFoldMemoryLease,
+    GraphReadFoldOutput, GraphReadFoldRequest, GraphReadFoldState,
+};
+pub use retention::{
+    RegisteredRetentionRule, RetentionBatchReport, RetentionBatchRequest, RetentionCandidateRow,
+    RetentionDecision, RetentionDecisionOutcome, RetentionDependencyCheck, RetentionReasonCode,
+    RetentionRuleDescriptor, RetentionRuleEvaluator, RetentionRunBudgets, RetentionRunMode,
+    RetentionRunReport, RetentionRunRequest, RetentionTableIdentity, TableRetentionRegistry,
+};
+pub use search_index::{
+    SearchIndexBackfillOptions, SearchIndexBackfillProgress,
+    DEFAULT_SEARCH_INDEX_BACKFILL_CHUNK_ROWS, DEFAULT_SEARCH_INDEX_BACKFILL_CHUNK_WORK_UNITS,
 };
 
 mod artifact_jobs;
@@ -124,20 +137,28 @@ pub use automatic_checkpoint::{
     AutomaticCheckpointBacklog, AutomaticCheckpointCapacityFence, AutomaticCheckpointLimit,
     AutomaticCheckpointReport, AutomaticCheckpointStall, CHECKPOINT_WORKING_MEMORY_FLOOR_BYTES,
 };
+pub(crate) use database_maintenance::CheckpointAdmission;
 pub use database_maintenance::SynchronousSchemaCheckpointMemoryReport;
+#[cfg(feature = "nowledge-integration")]
 pub(crate) use database_maintenance::{
-    admit_explicit_checkpoint, explicit_checkpoint_capacity_required_bytes, CheckpointAdmission,
+    admit_explicit_checkpoint, explicit_checkpoint_capacity_required_bytes, ExplicitAdmissionRef,
+    ExplicitCheckpointWork,
 };
 pub use hawdb_storage::background::CheckpointOversizedRecord;
+#[cfg(test)]
+mod branch_changes_tests;
 mod branch_lifecycle;
+#[cfg(feature = "nowledge-integration")]
 mod canonical_snapshot;
 mod concurrent;
 #[cfg(test)]
 pub(crate) use concurrent::set_commit_boundary_hook;
 #[cfg(test)]
 pub(crate) use concurrent::AutocommitMutationPhase;
+#[cfg(feature = "nowledge-integration")]
+pub(crate) use concurrent::ExclusiveDatabaseLease;
 pub(crate) use concurrent::{
-    ExclusiveDatabaseLease, PublishedConcurrentRead, SharedDatabaseGuard, SharedDatabaseOwner,
+    sql_statement_uses_snapshot, PublishedConcurrentRead, SharedDatabaseGuard, SharedDatabaseOwner,
 };
 mod vector_index;
 pub use vector_index::{
@@ -169,8 +190,6 @@ pub use dependency_read::{
 };
 mod explain;
 mod graph_analytics;
-mod knowledge_graph_filters;
-mod knowledge_graph_read;
 pub use graph_analytics::{
     GraphAnalyticsAlgorithm, GraphAnalyticsFreshness, GraphAnalyticsPublicationStatus,
     GraphAnalyticsRequest, PreparedGraphAnalytics,
@@ -203,7 +222,7 @@ pub use query_preparation_metrics::{query_preparation_metrics, QueryPreparationM
 mod sql_runtime;
 #[cfg(feature = "tokio-runtime")]
 pub(crate) use sql_runtime::PreparedRuntimeSql;
-pub(crate) use sql_runtime::RuntimeSqlPlanningSnapshot;
+pub(crate) use sql_runtime::{sql_work_request, RuntimeSqlPlanningSnapshot};
 mod retained_query;
 pub(crate) use retained_query::EmbeddedRuntimeBinding;
 pub use retained_query::{
@@ -214,14 +233,14 @@ pub use retained_query::{
     RetainedQueryBatch, RetainedQueryCursor, RetainedQueryError, RetainedQueryOptions,
     RetainedQueryProfile, RetainedQueryStatus,
 };
+mod relationship_search;
 mod resource_profile;
 mod runtime_cell;
-mod schema_guidance;
 mod search_projection_catch_up;
 mod search_projection_consumer;
 mod statement_shape;
+pub use relationship_search::*;
 pub use search_projection_consumer::*;
-mod source_candidates;
 mod system_schema;
 mod system_variables;
 mod transaction_locks;
@@ -235,8 +254,8 @@ pub use branch_lifecycle::{
     BranchLifecycleState, BranchReclamationLimits, BranchReclamationReport, BranchSelector,
 };
 pub use hawdb_core::graph_rag::{
-    MissingScoringFeature, ScoringCombination, ScoringProgram, ScoringProgramError,
-    ScoringProgramShape,
+    MissingScoringFeature, ScoringCombination, ScoringProgram, ScoringProgramBuildError,
+    ScoringProgramError, ScoringProgramShape, StabilityModulator, TermTransform, TimestampIntUnit,
 };
 pub(crate) use hawdb_executor::runtime_admission::runtime_planning_request;
 #[cfg(feature = "tokio-runtime")]
@@ -244,6 +263,9 @@ pub(crate) use hawdb_executor::runtime_admission::RuntimeAdmissionPlan;
 pub use hawdb_storage::branch_create_recovery::{
     BranchCreateRecoveryEntry, BranchCreateRecoveryLimits, BranchCreateRecoveryReport,
     BranchCreateRecoveryStatus,
+};
+pub use hawdb_storage::legacy_bootstrap::{
+    LegacyBootstrapRetirementError, LegacyBootstrapRetirementReport,
 };
 use query_request::BoundScoringRequest;
 pub use query_request::{
@@ -262,6 +284,7 @@ pub use artifact_jobs::{
     ExternalContentArtifactJobCompletion, ExternalContentArtifactJobSummary,
     ExternalContentArtifactRuntimeManifest,
 };
+#[cfg(feature = "nowledge-integration")]
 pub use canonical_snapshot::{
     hawdb_lightning_initial_import_advance_checkpoint,
     hawdb_lightning_initial_import_advance_durable_state_streaming,
@@ -310,20 +333,25 @@ pub use canonical_snapshot::{
     HAWDB_LIGHTNING_INITIAL_IMPORT_DURABLE_STATE_PROTOCOL,
     HAWDB_LIGHTNING_RELATIONAL_STREAM_FORMAT_VERSION,
 };
+#[cfg(test)]
+pub(crate) use concurrent::is_outcome_unknown_after_boundary;
 pub use concurrent::{
     ConcurrentDatabase, ConcurrentDatabaseMetrics, ConcurrentDatabaseTransaction,
-    ConcurrentPhaseMetrics, ConcurrentTransactionMode, ConcurrentTransactionOptions,
-    WalGroupCommitActivation, WalGroupCommitAdaptiveColdStartEvidence,
-    WalGroupCommitAdaptivePolicyEvidence, WalGroupCommitAdaptiveSteadyStateEvidence,
-    WalGroupCommitConfig, WalGroupCommitDelayPolicy, WalGroupCommitEvidence,
-    WalGroupCommitSnapshot, WalGroupCommitTailLatencyEvidence, WalGroupCommitWaitDecision,
-    DEFAULT_PESSIMISTIC_LOCK_TIMEOUT, DEFAULT_WAL_GROUP_COMMIT_MAX_BYTES,
-    DEFAULT_WAL_GROUP_COMMIT_MAX_DELAY, DEFAULT_WAL_GROUP_COMMIT_MAX_ENTRIES,
+    ConcurrentPhaseMetrics, ConcurrentTransactionMode, ConcurrentTransactionOptions, PreparedSql,
+    TransactionAttemptPermit, TransactionRetryGate, WalGroupCommitActivation,
+    WalGroupCommitAdaptiveColdStartEvidence, WalGroupCommitAdaptivePolicyEvidence,
+    WalGroupCommitAdaptiveSteadyStateEvidence, WalGroupCommitConfig, WalGroupCommitDelayPolicy,
+    WalGroupCommitEvidence, WalGroupCommitSnapshot, WalGroupCommitTailLatencyEvidence,
+    WalGroupCommitWaitDecision, DEFAULT_PESSIMISTIC_LOCK_TIMEOUT,
+    DEFAULT_WAL_GROUP_COMMIT_MAX_BYTES, DEFAULT_WAL_GROUP_COMMIT_MAX_DELAY,
+    DEFAULT_WAL_GROUP_COMMIT_MAX_ENTRIES,
 };
 pub use hawdb_core::QueryAccessControlContext;
 pub use hawdb_evidence::AccessControlPolicyReadiness;
 pub use hawdb_executor::{BoundedReadQueryOutput, QueryStreamOptions, QueryStreamReport};
-pub use hawdb_explain::{ExplainAnalyzeOutput, ExplainOutput, NowledgeGraphExplainOutput};
+pub use hawdb_explain::{ExplainOutput, NowledgeGraphExplainOutput};
+pub type ExplainAnalyzeOutput = hawdb_explain::ExplainAnalyzeOutput<QueryOutput>;
+pub use hawdb_storage::relational::RelationalWorkPolicy;
 pub use hawdb_system_sql::{
     SlowQueryLogExportOptions, SlowQueryLogRecordSummary, SLOW_QUERY_LOG_EVENT_PROTOCOL,
 };
@@ -335,21 +363,20 @@ pub use search_projection_catch_up::{
     ScheduledSearchProjectionCatchUpReport, SearchProjectionCatchUpReport,
     SearchProjectionCatchUpStopReason,
 };
-pub use source_candidates::{
-    KnowledgeSourceCandidateRow, KnowledgeSourceCandidateScanOrigin,
-    KnowledgeSourceCandidateScanOutput, KnowledgeSourceCandidateScanRequest,
-};
+pub(crate) use system_schema::validate_system_schema_registries;
 #[cfg(any(test, feature = "test-support", debug_assertions))]
 #[doc(hidden)]
 pub use system_schema::FailSystemSchemaCheckpoint;
+#[cfg(feature = "nowledge-integration")]
+pub(crate) use system_schema::PostSchemaCheckpoint;
 pub use system_schema::{
     engine_system_schema_expected_version, SchemaMigration, SchemaMigrationApplyReport,
     SchemaMigrationRegistry, SchemaMigrationReport, SchemaMigrationStatus, SystemSchemaMigration,
     SystemSchemaRegistry, SystemSchemaStatus, SystemSchemaUpgradeReport,
 };
-pub(crate) use system_schema::{validate_system_schema_registries, PostSchemaCheckpoint};
 pub use system_variables::QuerySystemVariables;
 
+#[cfg(feature = "nowledge-integration")]
 fn hawdb_lightning_initial_import_source_fingerprint_key(
     manifest: &HawDBLightningBootstrapManifest,
 ) -> String {
@@ -398,6 +425,7 @@ impl Eq for DatabaseInstanceIdentity {}
 pub struct Database {
     runtime: runtime_cell::BranchRuntimeCell,
     project_root_path: Option<PathBuf>,
+    branch_catalog_path: Option<Arc<Path>>,
     branch_create_recovery: Option<BranchCreateRecoveryReport>,
     durability: DurabilityPolicy,
     slow_query_log: Arc<SharedState<system_sql::SlowQueryLog>>,
@@ -406,9 +434,14 @@ pub struct Database {
     local_qos_scheduler: LocalQosScheduler,
     system_variables: QuerySystemVariables,
     derived_artifact_jobs: hawdb_artifact::DerivedArtifactJobQueue,
+    /// What this handle saw each Consumer's reader admitted with, by Consumer
+    /// name. Not persisted.
+    reopen_memory: BTreeMap<String, u64>,
     derived_artifact_root_pins:
         BTreeMap<u64, Option<Arc<hawdb_storage::branch_root_pins::RootPin>>>,
     telemetry: Option<Arc<dyn TelemetrySink>>,
+    wal_sync_telemetry_enabled: bool,
+    disk_capacity_observer: Option<Arc<dyn hawdb_storage::pressure::DiskCapacityObserver>>,
     runtime_governor: Option<hawdb_qos::RuntimeGovernor>,
     retained_runtime: Arc<retained_query::RetainedRuntime>,
     synchronous_schema_checkpoint_memory:
@@ -443,9 +476,9 @@ impl DatabaseCheckpointSource {
             database_maintenance::ExplicitCheckpointWork::Measured(memory) => self
                 .store
                 .prepare_checkpoint_with_work_context(&self.catalog, &memory.work_context())?,
-            database_maintenance::ExplicitCheckpointWork::CallerPermit(work) => self
+            database_maintenance::ExplicitCheckpointWork::CallerPermit(caller) => self
                 .store
-                .prepare_explicit_checkpoint(&self.catalog, work, "explicit checkpoint")?,
+                .prepare_explicit_checkpoint(&self.catalog, caller.work(), "explicit checkpoint")?,
             database_maintenance::ExplicitCheckpointWork::Admitted(admission) => {
                 let admission = admission.get_mut();
                 self.store.refresh_explicit_checkpoint_ceiling(admission)?;
@@ -494,13 +527,14 @@ impl<T> SharedState<T> {
 
 pub(crate) fn system_runtime_snapshot(
     config: &DatabaseConfig,
+    effective_relational_index_mode: hawdb_storage::config::RelationalIndexMode,
 ) -> system_sql::SystemRuntimeSnapshot {
     system_sql::SystemRuntimeSnapshot::new(
         config.read_only,
         config.read_result_row_limit(),
         config.max_read_result_payload_bytes,
         config.storage_residency_mode,
-        config.relational_index_mode,
+        effective_relational_index_mode,
         config.runtime_capabilities,
     )
 }
@@ -648,21 +682,26 @@ pub(super) struct DatabaseTransactionRuntime {
     instance_identity: DatabaseInstanceIdentity,
     session_config: SessionConfig,
     optimizer: CascadesOptimizer,
-    plan_cache: SharedState<PlanCache>,
+    plan_cache: std::sync::OnceLock<SharedState<PlanCache>>,
     relational_plan_template_cache: Arc<crate::relational_sql::RelationalPlanTemplateCache>,
-    optimizer_planning_cache: SharedState<OptimizerPlanningCache>,
+    source_optimizer_planning_cache: Arc<SharedState<OptimizerPlanningCache>>,
+    optimizer_planning_cache: std::sync::OnceLock<SharedState<OptimizerPlanningCache>>,
     config: DatabaseConfig,
     system_variables: QuerySystemVariables,
-    branch_catalog_path: Option<PathBuf>,
+    branch_catalog_path: Option<Arc<Path>>,
     current_branch: Option<branch_lifecycle::CurrentBranch>,
 }
 
 #[derive(Debug)]
 pub(super) struct DatabaseTransactionState {
     read_dependencies: Option<transaction_read_dependencies::TransactionReadDependencies>,
-    graph_transaction: Option<GraphMutationTransaction>,
+    graph_transaction: Option<Box<GraphMutationTransaction>>,
     relational_transaction: hawdb_storage::relational::RelationalTransaction,
+    pending_relational: Vec<hawdb_storage::relational::PendingRelationalWrite>,
     relational_state: hawdb_storage::relational::RelationalState,
+    pre_staged_eligible: bool,
+    pre_staged_changed_keys: Vec<(Arc<str>, hawdb_storage::relational::RelationalKey)>,
+    pre_staged_outcomes: Vec<hawdb_storage::relational::RelationalMutationOutcome>,
     append_transaction: hawdb_storage::append_table::AppendTransaction,
     append_state: hawdb_storage::append_table::AppendState,
     pending_generated_append_tables: BTreeSet<String>,
@@ -728,17 +767,22 @@ impl std::ops::Deref for ReadPlanCache {
 pub struct DatabaseReadTransaction<S: crate::executor::ExecutionStore = GraphStore> {
     session_config: SessionConfig,
     system_variables: QuerySystemVariables,
-    catalog: Catalog,
-    store: S,
+    // SQL readers share the complete pinned catalog, including its parsed
+    // schemas. Detach before lending mutable access to the graph executor.
+    catalog: Arc<Catalog>,
+    // SQL forks share the immutable publication. Mutable graph executors
+    // detach using the same read-only snapshot semantics as the original pin.
+    store: Arc<S>,
+    snapshot_store: fn(&S) -> S,
     published_read_view: PublishedReadView,
     optimizer: CascadesOptimizer,
     plan_cache: ReadPlanCache,
     relational_plan_template_cache: Arc<crate::relational_sql::RelationalPlanTemplateCache>,
     optimizer_planning_cache: Arc<SharedState<OptimizerPlanningCache>>,
-    slow_query_snapshot: Vec<system_sql::SlowQueryRecord>,
-    statement_summary_snapshot: Vec<system_sql::StatementSummaryRecord>,
+    slow_query_snapshot: Arc<[system_sql::SlowQueryRecord]>,
+    statement_summary_snapshot: Arc<[system_sql::StatementSummaryRecord]>,
     config: DatabaseConfig,
-    branch_catalog_path: Option<PathBuf>,
+    branch_catalog_path: Option<Arc<Path>>,
     current_branch: Option<branch_lifecycle::CurrentBranch>,
     projection_relational: Option<ProjectionRelationalReadSnapshot>,
     task_context: Option<hawdb_core::RuntimeTaskContext>,
@@ -746,6 +790,13 @@ pub struct DatabaseReadTransaction<S: crate::executor::ExecutionStore = GraphSto
     retained_runtime: Arc<retained_query::RetainedRuntime>,
     /// The read transaction's start instant, pinned for its SQL statements.
     sql_clock: hawdb_core::temporal::OffsetDateTime,
+}
+
+fn detached_read_store<S>(store: &mut Arc<S>, snapshot: fn(&S) -> S) -> &mut S {
+    if Arc::get_mut(store).is_none() {
+        *store = Arc::new(snapshot(store));
+    }
+    Arc::get_mut(store).expect("exclusive read store")
 }
 
 /// An immutable canonical view that can create independent query contexts.
@@ -793,8 +844,9 @@ impl DatabaseReadTransaction {
         Ok(DatabaseReadTransaction {
             session_config: source.session_config,
             system_variables: source.system_variables.clone(),
-            catalog: source.catalog.clone(),
-            store: source.store.snapshot_for_read(),
+            catalog: Arc::clone(&source.catalog),
+            store: Arc::clone(&source.store),
+            snapshot_store: source.snapshot_store,
             published_read_view: source.published_read_view,
             optimizer: source.optimizer.clone(),
             plan_cache: ReadPlanCache::Private(SharedState::new(PlanCache::with_byte_limits(
@@ -857,6 +909,8 @@ fn configure_search_projection_changefeed(store: &mut GraphStore, config: &Datab
         config.max_search_projection_change_log_entries,
     );
     store.set_max_search_projection_change_log_bytes(config.max_search_projection_change_log_bytes);
+    store.set_capture_relationship_search_changes(config.capture_relationship_search_changes);
+    store.set_relationship_change_capture_limits(config.relationship_change_capture_limits);
 }
 
 fn configure_relational_fast_paths(store: &mut GraphStore, config: &DatabaseConfig) {
@@ -864,6 +918,7 @@ fn configure_relational_fast_paths(store: &mut GraphStore, config: &DatabaseConf
         config.relational_monotonic_append_fast_path,
     );
     store.set_legacy_relational_checkpoint_file_enabled(config.legacy_relational_checkpoint_file);
+    store.set_relational_mutation_limits(config.relational_work_policy.mutation_limits());
 }
 
 impl Default for Database {
@@ -898,6 +953,7 @@ impl Default for Database {
                 },
             ),
             project_root_path: None,
+            branch_catalog_path: None,
 
             durability: DurabilityPolicy::default(),
 
@@ -912,8 +968,11 @@ impl Default for Database {
             system_variables: QuerySystemVariables::default(),
 
             derived_artifact_jobs: hawdb_artifact::DerivedArtifactJobQueue::default(),
+            reopen_memory: Default::default(),
             derived_artifact_root_pins: BTreeMap::new(),
             telemetry: None,
+            wal_sync_telemetry_enabled: false,
+            disk_capacity_observer: None,
             runtime_governor: None,
             synchronous_schema_checkpoint_memory: Default::default(),
             retained_runtime: Arc::new(retained_query::RetainedRuntime::default()),
@@ -927,12 +986,7 @@ impl Database {
         let runtime = self.runtime.get()?;
         runtime.store.ensure_usable()?;
         runtime.store.ensure_writes_allowed()?;
-        if self.config.read_only {
-            return Err(HawDBError::Execution(
-                "database is opened in read-only mode".to_string(),
-            ));
-        }
-        Ok(())
+        self.config.ensure_write_mode()
     }
 
     pub fn project_graph(&self, rel_type: Option<&str>) -> Result<ProjectedGraph> {
@@ -1027,19 +1081,12 @@ fn search_projection_commit_lag(
     search_index: &SearchIndex,
     required_projection_commit_epoch: u64,
 ) -> u64 {
-    search_projection_freshness_commit_lag(
-        &search_index.projection_freshness(),
-        required_projection_commit_epoch,
+    required_projection_commit_epoch.saturating_sub(
+        search_index
+            .projection_freshness()
+            .source_graph_commit_epoch
+            .unwrap_or(0),
     )
-}
-
-fn knowledge_entity_from_node(catalog: &Catalog, node: &NodeRecord) -> KnowledgeEntity {
-    KnowledgeEntity {
-        node_id: node.id.0,
-        labels: node_label_names(catalog, node),
-        external_id: Some(projected_node_external_id(node)),
-        properties: node.properties.clone(),
-    }
 }
 
 impl ReaderPins {
@@ -1081,49 +1128,7 @@ impl Drop for ReaderPin {
     }
 }
 
-fn search_kind_to_label(kind: &str) -> Option<&'static str> {
-    match kind {
-        "Memory" | "memory" => Some("Memory"),
-        "Message" | "message" => Some("Message"),
-        "Entity" | "entity" => Some("Entity"),
-        "Source" | "source" => Some("Source"),
-        "SourceChunk" | "source_chunk" | "sourcechunk" | "chunk" => Some("SourceChunk"),
-        "Community" | "community" => Some("Community"),
-        _ => None,
-    }
-}
-
-fn search_label_to_kind(label: &str) -> Option<&'static str> {
-    match label {
-        "Memory" | "memory" => Some("memory"),
-        "Message" | "message" => Some("message"),
-        "Entity" | "entity" => Some("entity"),
-        "Source" | "source" => Some("source"),
-        "SourceChunk" | "source_chunk" | "sourcechunk" | "chunk" => Some("source_chunk"),
-        "Community" | "community" => Some("community"),
-        _ => None,
-    }
-}
-
-fn node_label_names(catalog: &Catalog, node: &NodeRecord) -> Vec<String> {
-    node.labels
-        .iter()
-        .filter_map(|label_id| catalog.label_name(*label_id))
-        .map(str::to_string)
-        .collect()
-}
-
-fn node_external_id(node: &NodeRecord) -> Option<String> {
-    node.properties
-        .get("id")
-        .map(value_to_external_id)
-        .filter(|external_id| !external_id.is_empty())
-}
-
-fn projected_node_external_id(node: &NodeRecord) -> String {
-    node_external_id(node).unwrap_or_else(|| node.id.0.to_string())
-}
-
+#[cfg(test)]
 fn value_to_external_id(value: &Value) -> String {
     match value {
         Value::Null => String::new(),
@@ -1245,6 +1250,7 @@ fn statement_body(statement: &cypher::Statement) -> &cypher::Statement {
 pub(crate) fn statement_kind(statement: &cypher::Statement) -> &'static str {
     match statement {
         cypher::Statement::AlterPropertyState(_) => "alter_property_state",
+        cypher::Statement::AlterPropertyDefault(_) => "alter_property_default",
         cypher::Statement::AlterTableState(_) => "alter_table_state",
         cypher::Statement::BeginTransaction => "begin_transaction",
         cypher::Statement::Checkpoint => "checkpoint",
@@ -1257,7 +1263,9 @@ pub(crate) fn statement_kind(statement: &cypher::Statement) -> &'static str {
         cypher::Statement::CreateNodePropertyExistsConstraint(_) => {
             "create_node_property_exists_constraint"
         }
-        cypher::Statement::CreateNodeTable(_) => "create_node_table",
+        cypher::Statement::CreateNodeTable(_) | cypher::Statement::CreateNodeTableWithSchema(_) => {
+            "create_node_table"
+        }
         cypher::Statement::CreateProperty(_) => "create_property",
         cypher::Statement::CreateRangeIndex(_) => "create_range_index",
         cypher::Statement::CreateRelationship(_) => "create_relationship",
@@ -1280,6 +1288,7 @@ pub(crate) fn statement_kind(statement: &cypher::Statement) -> &'static str {
         }
         cypher::Statement::GraphAlgorithm(_) => "graph_algorithm",
         cypher::Statement::VectorSearch(_) => "vector_search",
+        cypher::Statement::UnionAll(_) => "union_all",
         cypher::Statement::Pipeline(query) => statement_shape::pipeline_statement_kind(query),
         cypher::Statement::MergeNode(_) => "merge_node",
         cypher::Statement::MergeRelationship(_) => "merge_relationship",
@@ -1290,6 +1299,7 @@ pub(crate) fn statement_kind(statement: &cypher::Statement) -> &'static str {
     }
 }
 
+#[cfg(feature = "nowledge-integration")]
 fn single_import_label(node: &CanonicalSnapshotNode) -> Result<String> {
     match node.labels.as_slice() {
         [label] => Ok(label.clone()),
@@ -1302,6 +1312,7 @@ fn single_import_label(node: &CanonicalSnapshotNode) -> Result<String> {
     }
 }
 
+#[cfg(feature = "nowledge-integration")]
 fn relational_state_counts(state: &hawdb_storage::relational::RelationalState) -> (usize, usize) {
     let table_count = state.table_schemas().count();
     let row_count = state
@@ -1313,6 +1324,3 @@ fn relational_state_counts(state: &hawdb_storage::relational::RelationalState) -
 
 #[cfg(test)]
 mod tests;
-
-#[cfg(test)]
-mod legacy_graph_seed_budget_tests;

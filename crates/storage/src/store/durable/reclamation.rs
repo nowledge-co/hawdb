@@ -31,7 +31,8 @@ use crate::error::{HawDBError, Result};
 use crate::file_io as fs;
 use crate::store::{
     parse_append_segment_generation_file, parse_relational_overflow_extent_generation_file,
-    parse_relational_row_page_artifact_generation_file, read_branch_head_for_wal_sweep,
+    parse_relational_row_page_artifact_generation_file,
+    parse_relational_row_page_dir_blocks_generation_file, read_branch_head_for_wal_sweep,
     remove_generation_reclamation_candidate, storage_generation_for_file,
     sync_branch_directory_for_wal_sweep, sync_parent_dir,
 };
@@ -76,7 +77,37 @@ fn object_debt_from_report(
     }
 }
 
+fn discover_previous_checkpoint_generation_from_names<I>(
+    current_generation: u64,
+    names: I,
+) -> std::io::Result<u64>
+where
+    I: IntoIterator<Item = std::io::Result<std::ffi::OsString>>,
+{
+    let mut previous = 0u64;
+    for name in names {
+        let name = name?;
+        let Some(name) = name.to_str() else {
+            continue;
+        };
+        if let Some(generation) = parse_generation_file(name, "checkpoint.")
+            && generation < current_generation
+        {
+            previous = previous.max(generation);
+        }
+    }
+    Ok(previous)
+}
+
 impl DurableStore {
+    fn discover_previous_checkpoint_generation(&self) -> std::io::Result<u64> {
+        let entries = fs::read_dir(&self.root_path)?;
+        discover_previous_checkpoint_generation_from_names(
+            self.checkpoint_epoch,
+            entries.map(|entry| entry.map(|entry| entry.file_name())),
+        )
+    }
+
     pub(in crate::store) fn obsolete_generation_bytes(
         &self,
         oldest_reader_commit_epoch: Option<u64>,
@@ -99,6 +130,22 @@ impl DurableStore {
             .retains_previous()
             .then_some(self.previous_adjacency_generation)
             .flatten();
+        let previous_property_projection = self
+            .checkpoint_generation_retention
+            .retains_previous()
+            .then_some(self.previous_property_projection_generation)
+            .flatten();
+        let retain_unknown_previous_graph = self.checkpoint_generation_retention.retains_previous()
+            && self.checkpoint_epoch > 1
+            && self.previous_graph_generation.is_none();
+        let retain_unknown_previous_adjacency =
+            self.checkpoint_generation_retention.retains_previous()
+                && self.checkpoint_epoch > 1
+                && self.previous_adjacency_generation.is_none();
+        let retain_unknown_previous_property_projection =
+            self.checkpoint_generation_retention.retains_previous()
+                && self.checkpoint_epoch > 1
+                && self.previous_property_projection_generation.is_none();
         fs::read_dir(&self.root_path)
             .into_iter()
             .flatten()
@@ -112,9 +159,19 @@ impl DurableStore {
                 {
                     adjacency == self.adjacency_generation()
                         || Some(adjacency) == previous_adjacency
+                        || (retain_unknown_previous_adjacency && adjacency <= retain_from)
+                } else if let Some(projection) =
+                    crate::artifact_files::parse_property_projection_generation_file(name)
+                {
+                    projection == self.property_projection_generation()
+                        || Some(projection) == previous_property_projection
+                        || (retain_unknown_previous_property_projection
+                            && projection <= retain_from)
                 } else {
                     crate::artifact_files::parse_graph_generation_file(name).is_some_and(|graph| {
-                        graph == self.graph_generation() || Some(graph) == previous_graph
+                        graph == self.graph_generation()
+                            || Some(graph) == previous_graph
+                            || (retain_unknown_previous_graph && graph <= retain_from)
                     })
                 };
                 (generation < retain_from && !retained_graph)
@@ -135,7 +192,7 @@ impl DurableStore {
         owner: Option<&DatabaseDirectoryLease>,
         work: Option<&crate::background::CheckpointWorkContext>,
     ) {
-        let mut debt = self.try_reclaim_old_generations(
+        let (mut debt, _reclaimed_bytes) = self.try_reclaim_old_generations(
             current_generation,
             previous_checkpoint_generation,
             pinned_reader_generations,
@@ -150,6 +207,55 @@ impl DurableStore {
             .generation_reclamation_debt
             .lock()
             .unwrap_or_else(|error| error.into_inner()) = debt;
+    }
+
+    /// Retries obsolete data-root generation and superseded branch-WAL
+    /// reclamation without performing any checkpoint or WAL allocation.
+    /// Returns the total bytes unlinked by this pass.
+    pub(in crate::store) fn reclaim_old_generations_zero_wal(
+        &mut self,
+        pinned_reader_generations: Option<&crate::read_view::PhysicalGenerationPins>,
+    ) -> u64 {
+        if self.read_only || self.checkpoint_epoch == 0 {
+            return 0;
+        }
+        let previous_checkpoint_generation =
+            if self.checkpoint_generation_retention.retains_previous() {
+                let Ok(_descriptor_operation) = self.file_descriptor_context().internal_operation()
+                else {
+                    self.generation_reclamation_debt
+                        .lock()
+                        .unwrap_or_else(|error| error.into_inner())
+                        .retry_required = true;
+                    return 0;
+                };
+                match self.discover_previous_checkpoint_generation() {
+                    Ok(previous) => previous,
+                    Err(_) => {
+                        // Fail closed: an unreadable directory or entry error must
+                        // never be flattened into "no predecessor", which would
+                        // allow unlinking the retained rollback checkpoint.
+                        self.generation_reclamation_debt
+                            .lock()
+                            .unwrap_or_else(|error| error.into_inner())
+                            .retry_required = true;
+                        return 0;
+                    }
+                }
+            } else {
+                0
+            };
+        let (mut debt, reclaimed_bytes) = self.try_reclaim_old_generations(
+            self.checkpoint_epoch,
+            previous_checkpoint_generation,
+            pinned_reader_generations,
+        );
+        debt.objects = self.generation_reclamation_debt().objects;
+        *self
+            .generation_reclamation_debt
+            .lock()
+            .unwrap_or_else(|error| error.into_inner()) = debt;
+        reclaimed_bytes
     }
 
     pub(in crate::store) fn finish_generation_reclamation_for_job(
@@ -334,18 +440,20 @@ impl DurableStore {
         current_generation: u64,
         previous_checkpoint_generation: u64,
         pinned_reader_generations: Option<&crate::read_view::PhysicalGenerationPins>,
-    ) -> GenerationReclamationDebt {
+    ) -> (GenerationReclamationDebt, u64) {
         let mut debt = GenerationReclamationDebt::default();
+        let mut reclaimed_bytes = 0u64;
         let Ok(_descriptor_operation) = self.file_descriptor_context().internal_operation() else {
             debt.retry_required = true;
-            return debt;
+            return (debt, 0);
         };
         if self.oldest_reader_commit_epoch.is_some() && pinned_reader_generations.is_none() {
             // An open reader with an unknown pin set may still read any older
             // data-root generation, so that scan waits for a known pin set.
             // Readers never open a branch-private WAL, so its sweep proceeds.
-            self.reclaim_superseded_branch_wals(None, &mut debt);
-            return debt;
+            reclaimed_bytes = reclaimed_bytes
+                .saturating_add(self.reclaim_superseded_branch_wals(None, &mut debt));
+            return (debt, reclaimed_bytes);
         }
 
         let mut retained_generations = pinned_reader_generations
@@ -359,37 +467,58 @@ impl DurableStore {
             .map(|pins| pins.adjacency_generations().clone())
             .unwrap_or_default();
         retained_adjacencies.insert(self.adjacency_generation());
+        let mut retained_property_projections = pinned_reader_generations
+            .map(|pins| pins.property_projection_generations().clone())
+            .unwrap_or_default();
+        retained_property_projections.insert(self.property_projection_generation());
         retained_generations.insert(current_generation);
+        let retain_previous = self.checkpoint_generation_retention.retains_previous()
+            && previous_checkpoint_generation > 0;
+        // After reopen, `previous_graph_generation` / `previous_adjacency_generation`
+        // / `previous_property_projection_generation` are unknown until the next
+        // checkpoint adoption. Conservatively retain older artifacts at or below
+        // the rollback checkpoint so carried bundles and independently carried
+        // families survive until the rollback checkpoint ages out.
+        let retain_unknown_previous_graph =
+            retain_previous && self.previous_graph_generation.is_none();
+        let retain_unknown_previous_adjacency =
+            retain_previous && self.previous_adjacency_generation.is_none();
+        let retain_unknown_previous_property_projection =
+            retain_previous && self.previous_property_projection_generation.is_none();
         if self.checkpoint_generation_retention.retains_previous() {
             retained_graph_generations.extend(self.previous_graph_generation);
             retained_adjacencies.extend(self.previous_adjacency_generation);
+            retained_property_projections.extend(self.previous_property_projection_generation);
             // WAL rotations share the namespace and may leave gaps between
             // checkpoints. Preserve the actual preceding recovery generation.
             if previous_checkpoint_generation > 0 {
                 retained_generations.insert(previous_checkpoint_generation);
             }
         }
-        let (retained_row_page_generations, retained_overflow_extent_generations) =
-            match self.retained_relational_physical_generations(&retained_generations) {
-                Ok(generations) => generations,
-                Err(_) => {
-                    debt.retry_required = true;
-                    return debt;
-                }
-            };
+        let (
+            retained_row_page_generations,
+            retained_dir_block_generations,
+            retained_overflow_extent_generations,
+        ) = match self.retained_relational_physical_generations(&retained_generations) {
+            Ok(generations) => generations,
+            Err(_) => {
+                debt.retry_required = true;
+                return (debt, reclaimed_bytes);
+            }
+        };
         let retained_append_segment_generations =
             match self.retained_append_physical_generations(&retained_generations) {
                 Ok(generations) => generations,
                 Err(_) => {
                     debt.retry_required = true;
-                    return debt;
+                    return (debt, reclaimed_bytes);
                 }
             };
         let entries = match fs::read_dir(&self.root_path) {
             Ok(entries) => entries,
             Err(_) => {
                 debt.retry_required = true;
-                return debt;
+                return (debt, reclaimed_bytes);
             }
         };
         for entry in entries {
@@ -406,11 +535,24 @@ impl DurableStore {
             };
             let generation = storage_generation_for_file(name);
             if let Some(adjacency) = crate::artifact_files::parse_adjacency_generation_file(name) {
-                if retained_adjacencies.contains(&adjacency) {
+                if retained_adjacencies.contains(&adjacency)
+                    || (retain_unknown_previous_adjacency
+                        && adjacency <= previous_checkpoint_generation)
+                {
                     continue;
                 }
-            } else if crate::artifact_files::parse_graph_generation_file(name)
-                .is_some_and(|graph| retained_graph_generations.contains(&graph))
+            } else if let Some(projection) =
+                crate::artifact_files::parse_property_projection_generation_file(name)
+            {
+                if retained_property_projections.contains(&projection)
+                    || (retain_unknown_previous_property_projection
+                        && projection <= previous_checkpoint_generation)
+                {
+                    continue;
+                }
+            } else if let Some(graph) = crate::artifact_files::parse_graph_generation_file(name)
+                && (retained_graph_generations.contains(&graph)
+                    || (retain_unknown_previous_graph && graph <= previous_checkpoint_generation))
             {
                 continue;
             }
@@ -419,6 +561,9 @@ impl DurableStore {
             }) {
                 if parse_relational_row_page_artifact_generation_file(name)
                     .is_some_and(|generation| retained_row_page_generations.contains(&generation))
+                    || parse_relational_row_page_dir_blocks_generation_file(name).is_some_and(
+                        |generation| retained_dir_block_generations.contains(&generation),
+                    )
                     || parse_relational_overflow_extent_generation_file(name).is_some_and(
                         |generation| retained_overflow_extent_generations.contains(&generation),
                     )
@@ -433,14 +578,18 @@ impl DurableStore {
                     debt.retry_required = true;
                     debt.pending_file_count = debt.pending_file_count.saturating_add(1);
                     debt.pending_bytes = debt.pending_bytes.saturating_add(pending_bytes);
+                } else {
+                    reclaimed_bytes = reclaimed_bytes.saturating_add(pending_bytes);
                 }
             }
         }
         if sync_parent_dir(&self.manifest_path).is_err() {
             debt.retry_required = true;
         }
-        self.reclaim_superseded_branch_wals(pinned_reader_generations, &mut debt);
-        debt
+        reclaimed_bytes = reclaimed_bytes.saturating_add(
+            self.reclaim_superseded_branch_wals(pinned_reader_generations, &mut debt),
+        );
+        (debt, reclaimed_bytes)
     }
 
     /// Removes branch-private WAL files that the durable branch head no longer
@@ -478,23 +627,23 @@ impl DurableStore {
         &self,
         pinned_reader_generations: Option<&crate::read_view::PhysicalGenerationPins>,
         debt: &mut GenerationReclamationDebt,
-    ) {
+    ) -> u64 {
         if self.read_only {
-            return;
+            return 0;
         }
         let Some(branch) = &self.branch_runtime else {
-            return;
+            return 0;
         };
         let Some(directory) = branch.head_path().parent() else {
             debt.retry_required = true;
-            return;
+            return 0;
         };
         let selected_generation = branch.head.active_wal.generation;
         let entries = match fs::read_dir(directory) {
             Ok(entries) => entries,
             Err(_) => {
                 debt.retry_required = true;
-                return;
+                return 0;
             }
         };
         let mut superseded = Vec::new();
@@ -527,7 +676,7 @@ impl DurableStore {
             }
         }
         if superseded.is_empty() {
-            return;
+            return 0;
         }
         let record_pending = |debt: &mut GenerationReclamationDebt, bytes: u64| {
             debt.retry_required = true;
@@ -540,23 +689,28 @@ impl DurableStore {
             for (_, bytes) in superseded {
                 record_pending(debt, bytes);
             }
-            return;
+            return 0;
         }
+        let mut reclaimed_bytes = 0u64;
         for (path, bytes) in superseded {
             if remove_generation_reclamation_candidate(&path).is_err() {
                 record_pending(debt, bytes);
+            } else {
+                reclaimed_bytes = reclaimed_bytes.saturating_add(bytes);
             }
         }
         if crate::durability::sync_directory(directory).is_err() {
             debt.retry_required = true;
         }
+        reclaimed_bytes
     }
 
     fn retained_relational_physical_generations(
         &self,
         retained_generations: &BTreeSet<u64>,
-    ) -> Result<(BTreeSet<u64>, BTreeSet<u64>)> {
+    ) -> Result<(BTreeSet<u64>, BTreeSet<u64>, BTreeSet<u64>)> {
         let mut row_page_generations = BTreeSet::new();
+        let mut dir_block_generations = BTreeSet::new();
         let mut overflow_extent_generations = BTreeSet::new();
 
         for &generation in retained_generations {
@@ -589,6 +743,7 @@ impl DurableStore {
                     hawdb_storage::relational::RelationalRowPagePublicationConfig::default(),
                 )
                 .map_err(HawDBError::from_storage_error)?;
+                dir_block_generations.extend(rows.dir_block_generations());
                 let tables = rows
                     .manifest()
                     .tables
@@ -605,7 +760,11 @@ impl DurableStore {
             }
         }
 
-        Ok((row_page_generations, overflow_extent_generations))
+        Ok((
+            row_page_generations,
+            dir_block_generations,
+            overflow_extent_generations,
+        ))
     }
 
     fn retained_append_physical_generations(
@@ -629,5 +788,222 @@ impl DurableStore {
             segment_generations.extend(manifest.segments.iter().map(|segment| segment.generation));
         }
         Ok(segment_generations)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::ffi::OsString;
+
+    #[test]
+    fn discover_previous_checkpoint_generation_fails_closed_on_entry_error() {
+        let names = vec![
+            Ok(OsString::from("checkpoint.1.hawdb")),
+            Ok(OsString::from("wal.2.hawdb")),
+            Ok(OsString::from("checkpoint.3.hawdb")),
+            Ok(OsString::from("checkpoint.4.hawdb")),
+        ];
+        assert_eq!(
+            discover_previous_checkpoint_generation_from_names(4, names).unwrap(),
+            3
+        );
+
+        let failing = vec![
+            Ok(OsString::from("checkpoint.1.hawdb")),
+            Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                "injected read_dir entry failure",
+            )),
+            Ok(OsString::from("checkpoint.3.hawdb")),
+        ];
+        assert!(discover_previous_checkpoint_generation_from_names(4, failing).is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn zero_wal_reclamation_fails_closed_when_data_directory_is_unreadable() {
+        use crate::store::{Catalog, GraphStore};
+        use hawdb_core::Value;
+        use std::collections::BTreeMap;
+        use std::os::unix::fs::PermissionsExt;
+
+        let path = std::env::temp_dir().join(format!(
+            "hawdb-zero-wal-unreadable-{}",
+            hawdb_core::generate_uuidv7().unwrap()
+        ));
+        let mut catalog = Catalog::default();
+        let mut store = GraphStore::open(&path, &mut catalog).unwrap();
+        for id in 0..3 {
+            store
+                .create_node(
+                    &mut catalog,
+                    "Note",
+                    BTreeMap::from([("id".into(), Value::Int(id))]),
+                )
+                .unwrap();
+            store.checkpoint(&catalog).unwrap();
+        }
+        drop(store);
+
+        let mut store = GraphStore::open(&path, &mut catalog).unwrap();
+        let previous = path.join("checkpoint.2.hawdb");
+        assert!(previous.exists());
+
+        // Make the data directory unreadable (if running as non-root) and verify
+        // zero-WAL reclamation fails closed instead of flattening to predecessor=0.
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o000)).unwrap();
+        let unreadable = std::fs::read_dir(&path).is_err();
+        let reclaimed = if unreadable {
+            store.reclaim_obsolete_generations(None).unwrap()
+        } else {
+            0
+        };
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        if unreadable {
+            assert_eq!(reclaimed, 0);
+            assert!(previous.exists());
+            assert!(
+                store
+                    .storage_pressure_snapshot(None)
+                    .generation_reclamation_retry_required
+            );
+        }
+        drop(store);
+        std::fs::remove_dir_all(path).unwrap();
+    }
+
+    #[test]
+    fn reclaim_old_generations_preserves_pinned_recovery_deltas_and_reclaims_unpinned() {
+        use crate::config::{CheckpointGenerationRetention, DurabilityPolicy, WalReplayConfig};
+        use crate::read_view::PhysicalGenerationPins;
+        use crate::store::{Catalog, GraphStore};
+        use hawdb_core::Value;
+        use std::collections::BTreeMap;
+
+        let path = std::env::temp_dir().join(format!(
+            "hawdb-recovery-delta-pin-{}",
+            hawdb_core::generate_uuidv7().unwrap()
+        ));
+        let mut catalog = Catalog::default();
+        let replay = WalReplayConfig {
+            checkpoint_generation_retention: CheckpointGenerationRetention::CurrentOnly,
+            ..WalReplayConfig::default()
+        };
+        let mut store = GraphStore::open_with_durability_and_replay_config(
+            &path,
+            &mut catalog,
+            DurabilityPolicy::default(),
+            replay,
+        )
+        .unwrap();
+        let mut pinned_view = None;
+        for id in 0..3 {
+            store
+                .create_node(
+                    &mut catalog,
+                    "Note",
+                    BTreeMap::from([("id".into(), Value::Int(id))]),
+                )
+                .unwrap();
+            store.checkpoint(&catalog).unwrap();
+            if id == 0 {
+                pinned_view = Some(store.published_read_view());
+            }
+        }
+        let pinned_view = pinned_view.unwrap();
+        let pinned_gen = pinned_view.physical_generation().unwrap().0;
+        let current = store.durable.as_ref().unwrap().checkpoint_epoch;
+        assert!(current >= 3);
+        let stale_gen = pinned_gen + 1;
+        assert!(stale_gen < current);
+
+        let pinned_files = [
+            format!("relational-row-delta-{pinned_gen}-111-0.run.hawdb"),
+            format!("relational-row-delta-{pinned_gen}-111.manifest.hawdb"),
+            format!("relational-row-delta-{pinned_gen}-111-9.prefix.hawdb"),
+            format!("relational-index-recovery-{pinned_gen}-222-0.delta.hawdb"),
+            format!("relational-index-recovery-{pinned_gen}-222.manifest.hawdb"),
+            format!("relational-index-recovery-{pinned_gen}-222-9.prefix.hawdb"),
+        ];
+        let stale_files = [
+            format!("relational-row-delta-{stale_gen}-333-0.run.hawdb"),
+            format!("relational-row-delta-{stale_gen}-333.manifest.hawdb"),
+            format!("relational-row-delta-{stale_gen}-333-9.prefix.hawdb"),
+            format!("relational-index-recovery-{stale_gen}-444-0.delta.hawdb"),
+            format!("relational-index-recovery-{stale_gen}-444.manifest.hawdb"),
+            format!("relational-index-recovery-{stale_gen}-444-9.prefix.hawdb"),
+        ];
+        let current_files = [
+            format!("relational-row-delta-{current}-555-0.run.hawdb"),
+            format!("relational-index-recovery-{current}-666-0.delta.hawdb"),
+        ];
+        let selectors = [
+            "relational-row-delta.manifest.hawdb",
+            "relational-row-delta.lock",
+            "relational-index-recovery.manifest.hawdb",
+        ];
+        for name in pinned_files
+            .iter()
+            .chain(&stale_files)
+            .chain(&current_files)
+        {
+            std::fs::write(path.join(name), b"delta payload").unwrap();
+        }
+        for name in selectors {
+            std::fs::write(path.join(name), b"selector").unwrap();
+        }
+
+        let pins = PhysicalGenerationPins::from_views([pinned_view]);
+        let durable = store.durable.as_mut().unwrap();
+        durable.reclaim_old_generations_zero_wal(Some(&pins));
+
+        for name in &pinned_files {
+            assert!(path.join(name).exists(), "pinned {name} must survive");
+        }
+        for name in &current_files {
+            assert!(path.join(name).exists(), "current {name} must survive");
+        }
+        for name in selectors {
+            assert!(path.join(name).exists(), "selector {name} must survive");
+        }
+        for name in &stale_files {
+            assert!(!path.join(name).exists(), "unpinned {name} must be removed");
+        }
+
+        // Cooperative reclamation honors the same pin set and removes the
+        // previously pinned recovery deltas once the pin is released.
+        for name in &stale_files {
+            std::fs::write(path.join(name), b"delta payload").unwrap();
+        }
+        let empty_pins = PhysicalGenerationPins::default();
+        let mut cursor =
+            GenerationReclamationCursor::new(durable, current, 0, &empty_pins).unwrap();
+        let work = crate::background::CheckpointWorkContext::default();
+        while let crate::branch_reclamation::ReclamationStep::Yield =
+            cursor.advance(durable, &work).unwrap()
+        {}
+        for name in pinned_files.iter().chain(&stale_files) {
+            assert!(
+                !path.join(name).exists(),
+                "unpinned {name} must be removed by cooperative reclamation"
+            );
+        }
+        for name in &current_files {
+            assert!(
+                path.join(name).exists(),
+                "current {name} must survive cooperative reclamation"
+            );
+        }
+        for name in selectors {
+            assert!(
+                path.join(name).exists(),
+                "selector {name} must survive cooperative reclamation"
+            );
+        }
+
+        drop(store);
+        std::fs::remove_dir_all(path).unwrap();
     }
 }

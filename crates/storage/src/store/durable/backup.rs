@@ -31,8 +31,8 @@ use crate::store::{
     property_projection_artifact_generation_file, property_projection_manifest_generation_file,
     property_spill_artifact_generation_file, property_spill_manifest_generation_file,
     relational_checkpoint_generation_file, sync_parent_dir, validate_backup_files,
-    validate_new_backup_destination, wal_generation_file, BackupManifest, BACKUP_MANIFEST_FILE,
-    MANIFEST_FILE, STABLE_ID_MAPPING_FILE,
+    wal_generation_file, BackupManifest, BACKUP_MANIFEST_FILE, MANIFEST_FILE,
+    STABLE_ID_MAPPING_FILE,
 };
 use hawdb_storage::backup::{backup_entry_path, logical_backup_name};
 use hawdb_storage::{
@@ -224,16 +224,19 @@ impl DurableStore {
                 .map_err(HawDBError::from_storage_error)?;
         }
         if manifest.property_projection_manifest_encoded_len.is_some() {
+            let projection_generation = manifest
+                .property_projection_generation()
+                .unwrap_or(graph_generation);
             add(
                 &mut plan,
                 CheckpointArtifactFamily::PropertyProjection,
                 map_paths(vec![
-                    property_projection_artifact_generation_file(graph_generation),
+                    property_projection_artifact_generation_file(projection_generation),
                     hawdb_storage::property_projection::property_projection_descriptor_page_file(
-                        graph_generation,
+                        projection_generation,
                     ),
                     hawdb_storage::property_projection::property_projection_descriptor_root_file(
-                        graph_generation,
+                        projection_generation,
                     ),
                 ])?,
             )?;
@@ -288,18 +291,25 @@ impl DurableStore {
                 })
                 .map_err(HawDBError::from_storage_error)?;
             }
-            let mut inputs = vec![
-                input(self.root_path.join(
+            let mut inputs = Vec::new();
+            if rows.manifest().format_version == 6 {
+                for dir_gen in rows.dir_block_generations() {
+                    inputs.push(input(self.root_path.join(
+                        hawdb_storage::relational::relational_row_page_dir_blocks_file(dir_gen),
+                    ))?);
+                }
+            } else {
+                inputs.push(input(self.root_path.join(
                     hawdb_storage::relational::relational_row_page_root_descriptor_file(
                         binding.generation,
                     ),
-                ))?,
-                input(self.root_path.join(
+                ))?);
+                inputs.push(input(self.root_path.join(
                     hawdb_storage::relational::relational_row_page_root_key_file(
                         binding.generation,
                     ),
-                ))?,
-            ];
+                ))?);
+            }
             inputs.extend(
                 generations
                     .into_iter()
@@ -359,7 +369,18 @@ impl DurableStore {
                 "storage must have a published checkpoint before backup".to_string(),
             ));
         }
-        validate_new_backup_destination(&self.root_path, destination)?;
+        let parent = crate::backup::validated_backup_parent(&self.root_path, destination)?;
+        if let Some(policy) = self.disk_capacity_policy() {
+            // Backup volumes need not share the source WAL's hysteresis or observer.
+            let probe = || crate::pressure::disk_capacity::probe(&parent);
+            #[cfg(test)]
+            let sample = self.backup_capacity_sample_override.unwrap_or_else(probe);
+            #[cfg(not(test))]
+            let sample = probe();
+            let capacity = crate::pressure::disk_capacity::DiskCapacityMonitor::default()
+                .observe(policy, sample);
+            Self::check_disk_capacity("storage_backup", capacity)?;
+        }
         fs::create_dir(destination)?;
 
         let result = (|| {
@@ -390,18 +411,38 @@ impl DurableStore {
                 sources.insert(manifest_name.clone(), self.root_path.join(manifest_name));
             }
             if let Some(binding) = self.relational_row_generation_artifacts {
-                for name in [
-                    hawdb_storage::relational::relational_row_page_root_descriptor_file(
-                        binding.generation,
-                    ),
-                    hawdb_storage::relational::relational_row_page_root_key_file(
-                        binding.generation,
-                    ),
+                let manifest_name =
                     hawdb_storage::relational::relational_row_page_manifest_generation_file(
                         binding.generation,
-                    ),
-                ] {
-                    sources.insert(name.clone(), self.root_path.join(name));
+                    );
+                let manifest_path = self.root_path.join(&manifest_name);
+                let row_reader =
+                    hawdb_storage::relational::RelationalRowPageRootReader::open_generation(
+                        &self.root_path,
+                        binding.generation,
+                        hawdb_storage::relational::RelationalRowPagePublicationConfig::default(),
+                    )
+                    .ok();
+                sources.insert(manifest_name, manifest_path);
+                if let Some(row_reader) = row_reader
+                    && row_reader.manifest().format_version == 6
+                {
+                    for dir_gen in row_reader.dir_block_generations() {
+                        let name =
+                            hawdb_storage::relational::relational_row_page_dir_blocks_file(dir_gen);
+                        sources.insert(name.clone(), self.root_path.join(name));
+                    }
+                } else {
+                    for name in [
+                        hawdb_storage::relational::relational_row_page_root_descriptor_file(
+                            binding.generation,
+                        ),
+                        hawdb_storage::relational::relational_row_page_root_key_file(
+                            binding.generation,
+                        ),
+                    ] {
+                        sources.insert(name.clone(), self.root_path.join(name));
+                    }
                 }
             }
             if let Some(binding) = self.relational_overflow_generation_artifacts {
@@ -567,26 +608,27 @@ impl DurableStore {
                 }
             }
             if self.property_projection_manifest_encoded_len.is_some() {
+                let projection_generation = self.property_projection_generation();
                 sources.insert(
-                    property_projection_artifact_generation_file(graph_generation),
+                    property_projection_artifact_generation_file(projection_generation),
                     self.root_path
                         .join(property_projection_artifact_generation_file(
-                            graph_generation,
+                            projection_generation,
                         )),
                 );
                 sources.insert(
-                    property_projection_manifest_generation_file(graph_generation),
+                    property_projection_manifest_generation_file(projection_generation),
                     self.root_path
                         .join(property_projection_manifest_generation_file(
-                            graph_generation,
+                            projection_generation,
                         )),
                 );
                 for name in [
                     hawdb_storage::property_projection::property_projection_descriptor_page_file(
-                        graph_generation,
+                        projection_generation,
                     ),
                     hawdb_storage::property_projection::property_projection_descriptor_root_file(
-                        graph_generation,
+                        projection_generation,
                     ),
                 ] {
                     sources.insert(name.clone(), self.root_path.join(name));
@@ -626,15 +668,40 @@ impl DurableStore {
                 (false, None) => {}
             }
             let mut files = Vec::with_capacity(sources.len());
+            let mut nested_dirs = BTreeSet::new();
             for (name, source) in sources {
                 let target = backup_entry_path(destination, &name)?;
                 if let Some(parent) = target.parent() {
                     fs::create_dir_all(parent)?;
+                    let mut dir = parent;
+                    while dir != destination {
+                        if !nested_dirs.insert(dir.to_path_buf()) {
+                            break;
+                        }
+                        let Some(ancestor) = dir.parent() else {
+                            break;
+                        };
+                        dir = ancestor;
+                    }
                 }
                 files.push(copy_backup_file(&source, &target, &name)?);
             }
             if self.branch_runtime.is_some() {
                 files.push(self.write_checkpoint_backup_wal(destination)?);
+            }
+            // Persist nested backup subdirectories bottom-up before publishing
+            // `backup.hawdb`, so power loss cannot retain the manifest while
+            // dropping subdirectory entries (e.g. `objects/checkpoint-block/`).
+            let mut ordered_dirs: Vec<PathBuf> = nested_dirs.into_iter().collect();
+            ordered_dirs.sort_by(|left, right| {
+                right
+                    .components()
+                    .count()
+                    .cmp(&left.components().count())
+                    .then_with(|| left.cmp(right))
+            });
+            for dir in &ordered_dirs {
+                crate::durability::sync_directory(dir)?;
             }
             files.sort_by(|left, right| left.name.cmp(&right.name));
             validate_backup_files(destination, &files, generation)?;
@@ -645,6 +712,12 @@ impl DurableStore {
                 files,
             )?;
             sync_parent_dir(&destination.join(BACKUP_MANIFEST_FILE))?;
+            // Persist the newly created backup directory entry in its parent.
+            let destination_parent = match destination.parent() {
+                Some(parent) if !parent.as_os_str().is_empty() => parent,
+                _ => Path::new("."),
+            };
+            crate::durability::sync_directory(destination_parent)?;
             let total_bytes = backup_manifest
                 .files
                 .iter()

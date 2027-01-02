@@ -46,10 +46,11 @@ fn deallocated(size: usize) {
 
 struct CountingAllocator;
 
-// All raw memory operations preserve System's allocator contract. Counters
+// SAFETY: All raw memory operations preserve System's allocator contract. Counters
 // never allocate, take locks, format strings, or call back into the allocator.
 unsafe impl GlobalAlloc for CountingAllocator {
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+        // SAFETY: forwards caller's validated `GlobalAlloc::alloc` contract unchanged to `System`.
         let pointer = unsafe { System.alloc(layout) };
         if !pointer.is_null() {
             allocated(layout.size());
@@ -58,6 +59,7 @@ unsafe impl GlobalAlloc for CountingAllocator {
     }
 
     unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
+        // SAFETY: forwards caller's validated `GlobalAlloc::alloc_zeroed` contract unchanged to `System`.
         let pointer = unsafe { System.alloc_zeroed(layout) };
         if !pointer.is_null() {
             allocated(layout.size());
@@ -66,11 +68,13 @@ unsafe impl GlobalAlloc for CountingAllocator {
     }
 
     unsafe fn dealloc(&self, pointer: *mut u8, layout: Layout) {
+        // SAFETY: forwards caller's validated `GlobalAlloc::dealloc` contract unchanged to `System`.
         unsafe { System.dealloc(pointer, layout) };
         deallocated(layout.size());
     }
 
     unsafe fn realloc(&self, pointer: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
+        // SAFETY: forwards caller's validated `GlobalAlloc::realloc` contract unchanged to `System`.
         let next = unsafe { System.realloc(pointer, layout, new_size) };
         if !next.is_null() {
             REALLOCATIONS.fetch_add(1, Ordering::Relaxed);

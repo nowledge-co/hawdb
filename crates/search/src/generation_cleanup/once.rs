@@ -41,6 +41,25 @@ pub(crate) struct CleanupResult {
     pub(crate) closure_unverified: bool,
 }
 
+pub(crate) struct PublicationCleanupContext<'a, 'admission> {
+    pub root: &'a Path,
+    pub options: SearchProjectionCleanupOptions,
+    pub task: &'a RuntimeTaskContext,
+    pub publication: &'a crate::out_of_core::SearchProjectionPublishLease,
+    pub analyzer: &'a crate::SearchAnalyzerLexicon,
+    pub admission: Option<&'a crate::build_memory::read::ReadAdmission<'admission>>,
+    pub keep_previous: bool,
+}
+
+struct PolicyWindowContext<'a> {
+    root: &'a Path,
+    generations: SearchProjectionGenerations,
+    options: SearchProjectionCleanupOptions,
+    task: &'a RuntimeTaskContext,
+    source: Option<super::source::CleanupSource<'a>>,
+    keep_previous: bool,
+}
+
 impl PreparedCleanup {
     pub(crate) fn prepare(
         root: &Path,
@@ -62,14 +81,122 @@ impl PreparedCleanup {
         })
     }
 
-    pub(crate) fn run_under_publication(
+    /// Fast-path for synchronous post-publication cleanup immediately after a
+    /// verified commit under `publication`. Scans the captured directory once
+    /// against `published` to check whether any candidate file is actually
+    /// obsolete before paying for full closure re-verification. If any obsolete
+    /// file (or uncertain standalone vector artifact) exists, delegates to
+    /// complete `VerifiedRetention::verify`.
+    /// (`[`[`Self::run_under_publication_with_previous_retention`]`]`)
+    pub(crate) fn run_under_publication_after_publish(
+        self,
+        context: PublicationCleanupContext<'_, '_>,
+        published: &crate::out_of_core::PublishedCleanupHint,
+    ) -> CleanupResult {
+        let PublicationCleanupContext {
+            root,
+            task,
+            publication,
+            keep_previous,
+            ..
+        } = context;
+        let descriptor_operation = hawdb_storage::file_descriptors::FileOpenContext::for_path(root)
+            .and_then(|context| context.internal_operation());
+        let Ok(_descriptor_operation) = descriptor_operation else {
+            return CleanupResult {
+                retry_required: true,
+                ..Default::default()
+            };
+        };
+        if self.memory.is_none() || task.checkpoint().is_err() {
+            return CleanupResult {
+                retry_required: true,
+                ..Default::default()
+            };
+        }
+        let rabitq = published.generations.rabitq_generations.last().copied();
+        // The previous selector's closure stays reachable for open-time fallback.
+        let mut retained = crate::out_of_core::PublishedArtifactGenerations {
+            active_generation: published.generations.active_generation,
+            lexical_generations: published.generations.lexical_generations.clone(),
+            out_of_core_generations: published.generations.out_of_core_generations.clone(),
+            mutation_run_generations: published.generations.mutation_run_generations.clone(),
+            rabitq_generations: published.generations.rabitq_generations.clone(),
+        };
+        crate::out_of_core::recovery::merge_previous_closure(root, &mut retained);
+        let generations = SearchProjectionGenerations {
+            lexical: published.generations.lexical_generations.last().copied(),
+            out_of_core: Some(published.generations.active_generation),
+            retained_lexical: retained.lexical_generations,
+            retained_out_of_core: retained.out_of_core_generations,
+            retained_mutation_runs: retained.mutation_run_generations,
+            rabitq,
+            retained_rabitq: retained.rabitq_generations,
+            rabitq_remove_all: published.resident_snapshot_absent,
+            out_of_core_discovery_failed: false,
+            rabitq_discovery_failed: !published.resident_snapshot_absent
+                && (!published.has_resident_snapshot || rabitq.is_none()),
+            unnumbered_resident_aliases_obsolete: false,
+            reclaim_unreferenced_previous: false,
+        };
+        let check_aliases = published.resident_snapshot_absent && !publication.has_readers();
+        let mut needs_full_cleanup = false;
+        let scan = publication.with_captured_directory(|directory| {
+            directory
+                .visit_children(&directory.operation_context(), usize::MAX, |name| {
+                    if needs_full_cleanup {
+                        return Ok(());
+                    }
+                    if task.checkpoint().is_err() {
+                        return Err(io::Error::new(
+                            io::ErrorKind::Interrupted,
+                            "cleanup cancelled",
+                        ));
+                    }
+                    let Some(candidate) = CleanupCandidate::parse(name) else {
+                        if check_aliases
+                            && crate::out_of_core::is_resident_compatibility_alias(name)
+                        {
+                            needs_full_cleanup = true;
+                        }
+                        return Ok(());
+                    };
+                    if candidate.is_obsolete_with_previous_retention(&generations, keep_previous)
+                        || (generations.rabitq_discovery_failed
+                            && candidate.kind == super::CleanupArtifactKind::RaBitQ)
+                    {
+                        needs_full_cleanup = true;
+                    }
+                    Ok(())
+                })
+                .map_err(crate::HawDBError::from)
+        });
+        if scan.is_err() || task.checkpoint().is_err() {
+            return CleanupResult {
+                retry_required: true,
+                ..Default::default()
+            };
+        }
+        if !needs_full_cleanup {
+            return CleanupResult::default();
+        }
+        drop(_descriptor_operation);
+        self.run_under_publication_with_previous_retention(context)
+    }
+
+    /// Post-publication cleanup outside the publish lease (#2379): checks
+    /// obsolescence and runs any uncached closure verification off-lease, then
+    /// briefly takes the cleanup lease only to re-read the active/previous/synced
+    /// closures and unlink obsolete files while respecting live reader pins.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn run_off_lease_after_publish(
         self,
         root: &Path,
         options: SearchProjectionCleanupOptions,
         task: &RuntimeTaskContext,
-        publication: &crate::out_of_core::SearchProjectionPublishLease,
         analyzer: &crate::SearchAnalyzerLexicon,
-        admission: Option<&crate::build_memory::read::ReadAdmission<'_>>,
+        published: &crate::out_of_core::PublishedCleanupHint,
+        keep_previous: bool,
     ) -> CleanupResult {
         let descriptor_operation = hawdb_storage::file_descriptors::FileOpenContext::for_path(root)
             .and_then(|context| context.internal_operation());
@@ -79,14 +206,176 @@ impl PreparedCleanup {
                 ..Default::default()
             };
         };
-        let memory = self.verification_memory.clone();
-        let governed = memory.host_admission.as_deref().map(|permit| {
-            crate::build_memory::read::ReadAdmission {
-                memory: &memory,
-                task,
-                permit: crate::build_memory::read::ReadPermit::Governed(permit),
+        if self.memory.is_none() || task.checkpoint().is_err() {
+            return CleanupResult {
+                retry_required: true,
+                ..Default::default()
+            };
+        }
+        let rabitq = published.generations.rabitq_generations.last().copied();
+        let mut retained = crate::out_of_core::PublishedArtifactGenerations {
+            active_generation: published.generations.active_generation,
+            lexical_generations: published.generations.lexical_generations.clone(),
+            out_of_core_generations: published.generations.out_of_core_generations.clone(),
+            mutation_run_generations: published.generations.mutation_run_generations.clone(),
+            rabitq_generations: published.generations.rabitq_generations.clone(),
+        };
+        crate::out_of_core::recovery::merge_previous_closure(root, &mut retained);
+        let generations = SearchProjectionGenerations {
+            lexical: published.generations.lexical_generations.last().copied(),
+            out_of_core: Some(published.generations.active_generation),
+            retained_lexical: retained.lexical_generations,
+            retained_out_of_core: retained.out_of_core_generations,
+            retained_mutation_runs: retained.mutation_run_generations,
+            rabitq,
+            retained_rabitq: retained.rabitq_generations,
+            rabitq_remove_all: published.resident_snapshot_absent,
+            out_of_core_discovery_failed: false,
+            rabitq_discovery_failed: !published.resident_snapshot_absent
+                && (!published.has_resident_snapshot || rabitq.is_none()),
+            unnumbered_resident_aliases_obsolete: false,
+            reclaim_unreferenced_previous: false,
+        };
+        let mut needs_full_cleanup = false;
+        let scan_entries = hawdb_storage::file_io::read_dir(root);
+        let Ok(entries) = scan_entries else {
+            return CleanupResult {
+                retry_required: true,
+                ..Default::default()
+            };
+        };
+        for entry in entries {
+            if task.checkpoint().is_err() {
+                return CleanupResult {
+                    retry_required: true,
+                    ..Default::default()
+                };
             }
-        });
+            let Ok(entry) = entry else {
+                return CleanupResult {
+                    retry_required: true,
+                    ..Default::default()
+                };
+            };
+            let file_name = entry.file_name();
+            let Some(name) = file_name.to_str() else {
+                continue;
+            };
+            let Some(candidate) = CleanupCandidate::parse(name) else {
+                if published.resident_snapshot_absent
+                    && crate::out_of_core::is_resident_compatibility_alias(name)
+                {
+                    needs_full_cleanup = true;
+                    break;
+                }
+                continue;
+            };
+            if candidate.is_obsolete_with_previous_retention(&generations, keep_previous)
+                || (generations.rabitq_discovery_failed
+                    && candidate.kind == super::CleanupArtifactKind::RaBitQ)
+            {
+                needs_full_cleanup = true;
+                break;
+            }
+        }
+        if !needs_full_cleanup {
+            return CleanupResult::default();
+        }
+        drop(_descriptor_operation);
+
+        let Ok(true) = crate::out_of_core::recovery::verify_current_closure_for_cleanup(root, task)
+        else {
+            return CleanupResult {
+                retry_required: true,
+                closure_unverified: true,
+                ..Default::default()
+            };
+        };
+        let Ok(publication) =
+            crate::out_of_core::SearchProjectionPublishLease::acquire_for_cleanup_with_context(
+                root,
+                &self.verification_memory,
+                task,
+            )
+        else {
+            return CleanupResult {
+                retry_required: true,
+                ..Default::default()
+            };
+        };
+        let memory = self.verification_memory.clone();
+        let active_permit = memory.current_host_admission();
+        let governed =
+            active_permit
+                .as_deref()
+                .map(|permit| crate::build_memory::read::ReadAdmission {
+                    memory: &memory,
+                    task,
+                    permit: crate::build_memory::read::ReadPermit::Governed(permit),
+                });
+        self.run_under_publication_with_previous_retention(PublicationCleanupContext {
+            root,
+            options,
+            task,
+            publication: &publication,
+            analyzer,
+            admission: governed.as_ref(),
+            keep_previous,
+        })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn run_under_publication(
+        self,
+        root: &Path,
+        options: SearchProjectionCleanupOptions,
+        task: &RuntimeTaskContext,
+        publication: &crate::out_of_core::SearchProjectionPublishLease,
+        analyzer: &crate::SearchAnalyzerLexicon,
+        admission: Option<&crate::build_memory::read::ReadAdmission<'_>>,
+    ) -> CleanupResult {
+        self.run_under_publication_with_previous_retention(PublicationCleanupContext {
+            root,
+            options,
+            task,
+            publication,
+            analyzer,
+            admission,
+            keep_previous: true,
+        })
+    }
+
+    pub(crate) fn run_under_publication_with_previous_retention(
+        self,
+        context: PublicationCleanupContext<'_, '_>,
+    ) -> CleanupResult {
+        let PublicationCleanupContext {
+            root,
+            options,
+            task,
+            publication,
+            analyzer,
+            admission,
+            keep_previous,
+        } = context;
+        let descriptor_operation = hawdb_storage::file_descriptors::FileOpenContext::for_path(root)
+            .and_then(|context| context.internal_operation());
+        let Ok(_descriptor_operation) = descriptor_operation else {
+            return CleanupResult {
+                retry_required: true,
+                ..Default::default()
+            };
+        };
+        let memory = self.verification_memory.clone();
+        let active_permit = memory.current_host_admission();
+        let governed =
+            active_permit
+                .as_deref()
+                .map(|permit| crate::build_memory::read::ReadAdmission {
+                    memory: &memory,
+                    task,
+                    permit: crate::build_memory::read::ReadPermit::Governed(permit),
+                });
         let synchronous = (!task.has_resource_controllers() && task.memory_reservation().is_some())
             .then_some(crate::build_memory::read::ReadAdmission {
                 memory: &memory,
@@ -104,9 +393,19 @@ impl PreparedCleanup {
         )
         .and_then(|verified| {
             verified.with_source(|source, generations| {
-                self.run_with_policy(root, generations, options, task, Some(source), |name| {
-                    source.remove(name)
-                })
+                let effective_keep_previous =
+                    keep_previous && !generations.reclaim_unreferenced_previous;
+                self.run_with_policy_window(
+                    PolicyWindowContext {
+                        root,
+                        generations,
+                        options,
+                        task,
+                        source: Some(source),
+                        keep_previous: effective_keep_previous,
+                    },
+                    |name| source.remove(name),
+                )
             })
         })
         .unwrap_or(CleanupResult {
@@ -164,6 +463,7 @@ impl PreparedCleanup {
         })
     }
 
+    #[cfg(test)]
     fn run_with_policy(
         self,
         root: &Path,
@@ -171,8 +471,34 @@ impl PreparedCleanup {
         options: SearchProjectionCleanupOptions,
         task: &RuntimeTaskContext,
         source: Option<super::source::CleanupSource<'_>>,
+        remove: impl FnMut(&str) -> io::Result<()>,
+    ) -> CleanupResult {
+        self.run_with_policy_window(
+            PolicyWindowContext {
+                root,
+                generations,
+                options,
+                task,
+                source,
+                keep_previous: true,
+            },
+            remove,
+        )
+    }
+
+    fn run_with_policy_window(
+        self,
+        context: PolicyWindowContext<'_>,
         mut remove: impl FnMut(&str) -> io::Result<()>,
     ) -> CleanupResult {
+        let PolicyWindowContext {
+            root,
+            generations,
+            options,
+            task,
+            source,
+            keep_previous,
+        } = context;
         let descriptor_operation = hawdb_storage::file_descriptors::FileOpenContext::for_path(root)
             .and_then(|context| context.internal_operation());
         let Ok(_descriptor_operation) = descriptor_operation else {
@@ -198,6 +524,28 @@ impl PreparedCleanup {
                 ));
             }
             let Some(candidate) = CleanupCandidate::parse(name) else {
+                if super::is_obsolete_unnumbered_alias(name, &generations) {
+                    if attempts == options.max_delete_attempts.get() {
+                        result.defer(options);
+                        return Ok(());
+                    }
+                    let removal = match source {
+                        Some(source) => match source.try_remove_unnumbered_alias(|| remove(name)) {
+                            Some(outcome) => outcome,
+                            None => {
+                                result.defer(options);
+                                return Ok(());
+                            }
+                        },
+                        None => remove(name),
+                    };
+                    attempts += 1;
+                    match removal {
+                        Ok(()) => result.deleted_files = result.deleted_files.saturating_add(1),
+                        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+                        Err(_) => result.defer(options),
+                    }
+                }
                 return Ok(());
             };
             if generations.rabitq_discovery_failed
@@ -205,19 +553,26 @@ impl PreparedCleanup {
             {
                 result.retry_required = true;
             }
-            if !candidate.is_obsolete(&generations) {
-                return Ok(());
-            }
-            if source.is_some_and(|source| source.protects(&candidate)) {
-                result.defer(options);
+            if !candidate.is_obsolete_with_previous_retention(&generations, keep_previous) {
                 return Ok(());
             }
             if attempts == options.max_delete_attempts.get() {
                 result.defer(options);
                 return Ok(());
             }
+            let removal = match source {
+                Some(source) => match source.try_remove_if_unprotected(&candidate, || remove(name))
+                {
+                    Some(outcome) => outcome,
+                    None => {
+                        result.defer(options);
+                        return Ok(());
+                    }
+                },
+                None => remove(name),
+            };
             attempts += 1;
-            match remove(name) {
+            match removal {
                 Ok(()) => result.deleted_files = result.deleted_files.saturating_add(1),
                 Err(error) if error.kind() == io::ErrorKind::NotFound => {}
                 Err(_) => result.defer(options),

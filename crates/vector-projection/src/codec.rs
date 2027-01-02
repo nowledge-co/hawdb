@@ -14,7 +14,7 @@
 
 use crate::error::Result;
 use crate::model::RaBitQBitWidth;
-use crate::rabitq::{self, RaBitQEncoding};
+use crate::rabitq::{self, RaBitQEncoding, RaBitQScratch};
 use crate::transform::normalize_and_transform;
 
 pub(crate) fn encode_vector(
@@ -23,9 +23,13 @@ pub(crate) fn encode_vector(
     bit_width: RaBitQBitWidth,
     transformed: &mut [f32],
     packed: &mut Vec<u8>,
+    scratch: &mut RaBitQScratch,
 ) -> Result<(RaBitQEncoding, f64)> {
     let norm = normalize_and_transform(vector, transform_seed, transformed)?;
-    Ok((rabitq::encode(transformed, bit_width, packed)?, norm))
+    Ok((
+        rabitq::encode_with_scratch(transformed, bit_width, packed, scratch)?,
+        norm,
+    ))
 }
 
 pub(crate) use rabitq::code_at;

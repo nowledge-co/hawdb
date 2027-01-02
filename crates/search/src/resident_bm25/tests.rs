@@ -329,7 +329,7 @@ fn resident_hybrid_query_preserves_legacy_bm25_fusion_windows_and_pages() {
                     let rank =
                         |rank: Option<usize>| rank.filter(|r| window.is_none_or(|w| *r <= w));
                     let vr = rank(vector.vector_rank);
-                    let tr = rank(text_ranks.get(&vector.id).copied());
+                    let tr = rank(text_ranks.get(vector.id.as_str()).copied());
                     let score = crate::weighted_rrf_score(
                         crate::rrf_child_score(vr),
                         crate::rrf_child_score(tr),
@@ -442,6 +442,40 @@ fn resident_statistics_peak_drops_for_a_large_non_query_vocabulary() {
         "resident peak legacy={} query={}",
         old_peak - baseline,
         new_peak - baseline
+    );
+}
+
+#[test]
+fn scorer_score_honors_skip_term_bytes_above_consistently_with_average_len() {
+    let analyzer = SearchAnalyzerLexicon::empty();
+    let terms = BTreeSet::from(["graph".to_string()]);
+    let clean_docs = [
+        document(0, "graph", "alpha", false),
+        document(1, "other", "beta", false),
+    ];
+    let oversized_docs = [
+        document(0, "graph", &format!("alpha {}", "A".repeat(5202)), false),
+        document(1, "other", "beta", false),
+    ];
+
+    let mut clean_scorer = Scorer::from_documents(&terms, clean_docs.iter(), &analyzer).unwrap();
+    let mut skip_scorer = Scorer::from_documents_with_control(
+        &terms,
+        oversized_docs.iter(),
+        &analyzer,
+        Control {
+            skip_term_bytes_above: Some(std::num::NonZeroU64::new(4096).unwrap()),
+            ..Control::default()
+        },
+    )
+    .unwrap();
+
+    let clean_score = clean_scorer.score(&clean_docs[0], &analyzer).unwrap();
+    let skip_score = skip_scorer.score(&oversized_docs[0], &analyzer).unwrap();
+    assert_eq!(
+        skip_score.to_bits(),
+        clean_score.to_bits(),
+        "Scorer::score must skip >4096B tokens consistently with average_document_len"
     );
 }
 

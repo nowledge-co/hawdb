@@ -26,6 +26,20 @@ pub(crate) mod utf8;
 
 const BUFFER_BYTES: usize = 8192;
 
+enum OwnedPreviousPart {
+    Lower(Term),
+    FoldedOnly(Term),
+}
+
+impl OwnedPreviousPart {
+    fn as_ref(&self) -> PreviousPart<'_> {
+        match self {
+            Self::Lower(term) => PreviousPart::Lower(term.as_str()),
+            Self::FoldedOnly(term) => PreviousPart::FoldedOnly(term.as_str()),
+        }
+    }
+}
+
 pub(crate) fn visit_reader(
     reader: &mut impl Read,
     analyzer: &SearchAnalyzerLexicon,
@@ -36,6 +50,15 @@ pub(crate) fn visit_reader(
 ) -> Result<u64> {
     let checkpoints = CheckpointThrottle::new();
     let control = control.with_checkpoint_throttle(&checkpoints);
+    if let Some(language) = analyzer.shared_language() {
+        return visit_language_chunks(
+            analyzer,
+            language,
+            control,
+            |consume| utf8::visit(reader, control, max_source_bytes, consume),
+            |_, _, term| emit(term, TokenOccurrence::Repeated),
+        );
+    }
     let mut raw = IdentifierBuffer {
         bytes: Vec::new(),
         memory: control
@@ -44,13 +67,27 @@ pub(crate) fn visit_reader(
             .transpose()?,
         limit: max_identifier_bytes,
     };
-    let mut previous = None::<Term>;
+    let unicode_folding = analyzer.unicode_folding();
+    let mut previous = None::<OwnedPreviousPart>;
+    let mut in_mark_word = false;
     let bytes = utf8::visit(reader, control, max_source_bytes, |text| {
         for ch in text.chars() {
             control.check()?;
-            if ch.is_alphanumeric() || ch == '_' {
+            if ch == '_' {
                 raw.push(ch)?;
+                in_mark_word = false;
+            } else if unicode_folding && hawdb_core::text_analysis::is_word_combining_mark(ch) {
+                if in_mark_word {
+                    raw.push(ch)?;
+                } else {
+                    in_mark_word = false;
+                    raw.emit(&mut previous, analyzer, control, &mut emit)?;
+                }
+            } else if ch.is_alphanumeric() {
+                raw.push(ch)?;
+                in_mark_word = unicode_folding && !hawdb_core::text_analysis::is_ideographic(ch);
             } else {
+                in_mark_word = false;
                 raw.emit(&mut previous, analyzer, control, &mut emit)?;
             }
         }
@@ -96,7 +133,7 @@ impl IdentifierBuffer {
 
     fn emit(
         &mut self,
-        previous: &mut Option<Term>,
+        previous: &mut Option<OwnedPreviousPart>,
         analyzer: &SearchAnalyzerLexicon,
         control: Control<'_>,
         emit: &mut impl FnMut(Term, TokenOccurrence) -> Result<()>,
@@ -107,9 +144,9 @@ impl IdentifierBuffer {
         let raw = std::str::from_utf8(&self.bytes).expect("identifier assembled from characters");
         let mut seen = Dedup::new();
         let mut in_phrase = true;
-        let last = visit_raw_identifier(
+        match visit_raw_identifier(
             raw,
-            previous.as_ref().map(Term::as_str),
+            previous.as_ref().map(OwnedPreviousPart::as_ref),
             analyzer,
             control,
             |token, phrase| {
@@ -129,9 +166,15 @@ impl IdentifierBuffer {
                 }
                 Ok(())
             },
-        )?;
-        if let Some(last) = last {
-            *previous = Some(last.materialize(control)?);
+        )? {
+            RawIdentifierTail::Empty => {}
+            RawIdentifierTail::Skipped => *previous = None,
+            RawIdentifierTail::Lower(last) => {
+                *previous = Some(OwnedPreviousPart::Lower(last.materialize(control)?))
+            }
+            RawIdentifierTail::FoldedOnly(last) => {
+                *previous = Some(OwnedPreviousPart::FoldedOnly(last.materialize(control)?))
+            }
         }
         drop(seen);
         self.bytes.clear();

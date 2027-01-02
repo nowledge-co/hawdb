@@ -11,6 +11,7 @@ under `dev` or `nightly`, and a draft, a tag/version mismatch or a prerelease
 flag that disagrees with the version reaches no build, upload or npm job.
 """
 
+import ast
 import importlib.util
 import json
 import os
@@ -30,7 +31,7 @@ SPEC = importlib.util.spec_from_file_location("native_release_mode", ROOT / "scr
 release_mode = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(release_mode)
 
-SHIPPING_JOBS = {"build", "assets", "npm", "npm-not-configured"}
+SHIPPING_JOBS = {"build", "compatibility", "assets", "npm", "npm-not-configured"}
 UPLOAD_STEP = "Upload to the GitHub Release, refusing different existing bytes"
 PUBLISH_STEP = "Publish platform packages, then the main package"
 
@@ -153,6 +154,10 @@ def release_event(version, prerelease, draft=False):
 
 
 class ReleaseModeMappingTests(unittest.TestCase):
+    def test_publishing_requires_manual_dispatch(self):
+        triggers = WORKFLOW.read_text().split("\non:\n", 1)[1].split("\npermissions:", 1)[0]
+        self.assertEqual(re.findall(r"^  ([a-z_]+):$", triggers, re.MULTILINE), ["workflow_dispatch", "pull_request"])
+
     def test_each_release_kind_uploads_and_publishes_under_its_dist_tag(self):
         for version, prerelease, npm_tag in (
             ("0.31.0", False, "latest"),
@@ -160,19 +165,19 @@ class ReleaseModeMappingTests(unittest.TestCase):
             ("0.31.0-nightly.20261112", True, "nightly"),
         ):
             payload, metadata, tag = release_event(version, prerelease)
-            ran = simulate("release", payload, metadata, version, tag)
-            self.assertEqual(set(ran), {"source", "build", "assets", "npm"}, version)
+            ran = simulate("workflow_dispatch", payload, metadata, version, tag)
+            self.assertEqual(set(ran), {"source", "build", "compatibility", "assets", "npm"}, version)
             self.assertIn(UPLOAD_STEP, ran["assets"])
             self.assertIn(PUBLISH_STEP, ran["npm"])
             self.assertEqual(
-                release_mode.resolve("release", version, tag, metadata),
+                release_mode.resolve("workflow_dispatch", version, tag, metadata),
                 {"mode": "release", "tag": tag, "npm_tag": npm_tag},
             )
 
     def test_replaying_a_stable_tag_by_workflow_dispatch_ships_under_latest(self):
         _, metadata, tag = release_event("0.30.0", prerelease=False)
         ran = simulate("workflow_dispatch", {"inputs": {"tag": tag}}, metadata, "0.30.0", tag)
-        self.assertEqual(set(ran), {"source", "build", "assets", "npm"})
+        self.assertEqual(set(ran), {"source", "build", "compatibility", "assets", "npm"})
         self.assertEqual(release_mode.resolve("workflow_dispatch", "0.30.0", tag, metadata)["npm_tag"], "latest")
 
     def test_refused_releases_ship_nothing(self):
@@ -185,7 +190,7 @@ class ReleaseModeMappingTests(unittest.TestCase):
         }
         for label, (version, flags, tag_override) in cases.items():
             payload, metadata, tag = release_event(version, **flags)
-            ran = simulate("release", payload, metadata, version, tag_override or tag)
+            ran = simulate("workflow_dispatch", payload, metadata, version, tag_override or tag)
             self.assertEqual(ran, {"source": ["refused"]}, label)
             self.assertEqual(SHIPPING_JOBS & set(ran), set(), label)
 
@@ -193,6 +198,7 @@ class ReleaseModeMappingTests(unittest.TestCase):
         jobs = parse_jobs(WORKFLOW.read_text(encoding="utf-8"))
         self.assertEqual(set(jobs), SHIPPING_JOBS | {"source"})
         self.assertIsNone(jobs["source"]["if"])
+        self.assertIn("compatibility", jobs["assets"]["needs"])
         for name in SHIPPING_JOBS:
             self.assertIn("source", jobs[name]["needs"], name)
             self.assertIn("needs.source.outputs.mode", jobs[name]["if"] or "", name)
@@ -208,12 +214,12 @@ class ReleaseModeMappingTests(unittest.TestCase):
     def test_release_without_npm_variable_only_reports_skip(self):
         for version, prerelease in (("0.31.0", False), ("0.31.0-dev.2", True)):
             payload, metadata, tag = release_event(version, prerelease)
-            ran = simulate("release", payload, metadata, version, tag, npm_enabled=False)
-            self.assertEqual(set(ran), {"source", "build", "assets", "npm-not-configured"}, version)
+            ran = simulate("workflow_dispatch", payload, metadata, version, tag, npm_enabled=False)
+            self.assertEqual(set(ran), {"source", "build", "compatibility", "assets", "npm-not-configured"}, version)
 
     def test_pull_request_builds_without_upload_or_publish(self):
         ran = simulate("pull_request", version="0.30.0")
-        self.assertEqual(set(ran), {"source", "build", "assets"})
+        self.assertEqual(set(ran), {"source", "build", "compatibility", "assets"})
         self.assertNotIn(UPLOAD_STEP, ran["assets"])
 
 
@@ -352,6 +358,24 @@ class NpmDistTagTests(unittest.TestCase):
             self.assertEqual(result.returncode, 1, (version, tag))
             self.assertIn("refusing to publish", result.stderr)
             self.assertEqual(published, [], (version, tag))
+
+
+class BazelFacadeVersionTests(unittest.TestCase):
+    def test_bazel_facade_versions_match_cargo(self):
+        manifest = (ROOT / "Cargo.toml").read_text()
+        version = re.search(r'^version = "([^"\n]+)"$', manifest, re.MULTILINE).group(1)
+        facades = {"hawdb", "hawdb_graph_text", "hawdb_minimal"}
+        found = {}
+        for node in ast.walk(ast.parse((ROOT / "BUILD.bazel").read_text())):
+            if not isinstance(node, ast.Call) or not isinstance(node.func, ast.Name):
+                continue
+            if node.func.id != "rust_library":
+                continue
+            fields = {field.arg: field.value for field in node.keywords}
+            name = ast.literal_eval(fields["name"])
+            if name in facades:
+                found[name] = ast.literal_eval(fields["version"]) if "version" in fields else None
+        self.assertEqual(found, {name: version for name in facades})
 
 
 if __name__ == "__main__":

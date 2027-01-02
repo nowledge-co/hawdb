@@ -16,10 +16,10 @@ use super::super::OUT_OF_CORE_MANIFEST_FILE;
 use super::*;
 use crate::checksum_bytes;
 #[cfg(feature = "vector-search")]
-use crate::{CompressedVectorSearchMode, SearchMode, SearchQueryOptions};
+use crate::CompressedVectorSearchMode;
 use crate::{
-    SearchProjectionDelta, SearchProjectionKind, SearchProjectionRow,
-    SEARCH_FILTER_SEGMENT_TARGET_DOCUMENTS,
+    SearchMode, SearchProjectionDelta, SearchProjectionKind, SearchProjectionRow,
+    SearchQueryOptions, SEARCH_FILTER_SEGMENT_TARGET_DOCUMENTS,
 };
 #[cfg(feature = "vector-search")]
 use hawdb_core::{RuntimeCancellationToken, RuntimeTaskContext};
@@ -79,6 +79,9 @@ fn descriptor_file_budget_preserves_previous_generation_and_accepts_exact_size()
             SearchOutOfCoreGenerationWriter::create(&root, Default::default()).unwrap();
         initial.push(previous.clone()).unwrap();
         let initial = initial.finish().unwrap();
+        // Establish the serving reader's coordination state before comparing the
+        // full root byte-for-byte across writer failures.
+        drop(crate::SearchOutOfCoreReader::open(&root).unwrap());
         let before = published_files(&root);
         let limit = report.descriptor_bytes - u64::from(!exact);
         let mut replacement = SearchOutOfCoreGenerationWriter::create(
@@ -168,7 +171,9 @@ fn large_record_is_rejected_without_materializing_its_hex_copy() {
     use crate::document_encoding::ENCODING_ATTEMPTS;
 
     let root = test_dir("large_record_preallocation");
-    let mut writer = SearchOutOfCoreGenerationWriter::create(&root, Default::default()).unwrap();
+    let mut writer = SearchOutOfCoreGenerationWriter::create(&root, Default::default())
+        .unwrap()
+        .with_storage_format(crate::out_of_core::SearchOutOfCoreStorageFormat::Compatible);
     let mut source = document(0);
     source.content = " ".repeat(8 * 1024 * 1024);
     let attempts = ENCODING_ATTEMPTS.get();
@@ -181,6 +186,37 @@ fn large_record_is_rejected_without_materializing_its_hex_copy() {
     assert_eq!(writer.spool_bytes, SPOOL_HEADER.len() as u64);
     drop(writer);
     assert_eq!(stage_directories(&root), 0);
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn default_record_admission_counts_binary_spool_bytes() {
+    let root = test_dir("default_binary_record_admission");
+    let source = SearchDocument {
+        id: "a".into(),
+        title: "b".into(),
+        content: "\u{e9}".into(),
+        embedding: Some(vec![1.0, 0.25]),
+        metadata: BTreeMap::from([("k".into(), "v".into())]),
+    };
+    // 44 fixed bytes, 4 UTF-8 bytes, two f32s and one length-prefixed pair.
+    const BYTES: u64 = 44 + 4 + 8 + 10;
+    let mut options = SearchOutOfCoreGenerationBuildOptions {
+        max_record_bytes: NonZeroU64::new(BYTES - 1).unwrap(),
+        max_logical_document_bytes: NonZeroU64::new(BYTES).unwrap(),
+        ..Default::default()
+    };
+    let mut rejected = SearchOutOfCoreGenerationWriter::create(&root, options.clone()).unwrap();
+    let error = rejected.push(source.clone()).unwrap_err();
+    assert!(error.to_string().contains("encoded bytes"), "{error}");
+    drop(rejected);
+
+    options.max_record_bytes = NonZeroU64::new(BYTES).unwrap();
+    let mut writer = SearchOutOfCoreGenerationWriter::create(&root, options).unwrap();
+    writer.push(source).unwrap();
+    let report = writer.finish().unwrap();
+    assert_eq!(report.logical_document_bytes, BYTES);
+    assert_eq!(report.peak_record_bytes, BYTES);
     fs::remove_dir_all(root).unwrap();
 }
 
@@ -224,7 +260,9 @@ fn record_admission_checks_all_byte_limits_before_encoding() {
             }
             _ => unreachable!(),
         }
-        let mut writer = SearchOutOfCoreGenerationWriter::create(&root, options).unwrap();
+        let mut writer = SearchOutOfCoreGenerationWriter::create(&root, options)
+            .unwrap()
+            .with_storage_format(crate::out_of_core::SearchOutOfCoreStorageFormat::Compatible);
         let attempts = ENCODING_ATTEMPTS.get();
         let streamed = STREAMING_ATTEMPTS.get();
         assert!(writer
@@ -280,7 +318,9 @@ fn record_admission_accepts_exact_limits_and_rejects_cumulative_overflow() {
         } else {
             options.max_logical_document_bytes = NonZeroU64::new(bytes).unwrap();
         }
-        let mut writer = SearchOutOfCoreGenerationWriter::create(&root, options).unwrap();
+        let mut writer = SearchOutOfCoreGenerationWriter::create(&root, options)
+            .unwrap()
+            .with_storage_format(crate::out_of_core::SearchOutOfCoreStorageFormat::Compatible);
         let attempts = ENCODING_ATTEMPTS.get();
         let streamed = STREAMING_ATTEMPTS.get();
         writer.push(source.clone()).unwrap();
@@ -398,10 +438,12 @@ fn three_pass_artifacts(
     };
     let lexical = LexicalProjectionWriter::new(config).write_scanned(
         &input.stage.path,
-        generation,
-        input.options.source_graph_commit_epoch,
-        lexical_analyzer_digest(&input.options.analyzer_lexicon),
-        input.documents_digest.finish(),
+        crate::lexical_projection::LexicalProjectionIdentity {
+            generation,
+            source_graph_commit_epoch: input.options.source_graph_commit_epoch,
+            analyzer_digest: lexical_analyzer_digest(&input.options.analyzer_lexicon),
+            documents_digest: input.documents_digest.finish(),
+        },
         |consume| source.scan(&mut |ordinal, document| consume(ordinal, &document)),
         &input.options.analyzer_lexicon,
     )?;

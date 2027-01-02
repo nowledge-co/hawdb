@@ -162,9 +162,9 @@ fn expression_bytes(expression: &ProjectionExpression) -> Option<usize> {
         E::JsonValue {
             expression, path, ..
         }
-        | E::JsonString { expression, path } => {
-            boxed(expression.as_ref(), expression_bytes)?.checked_add(path.capacity())
-        }
+        | E::JsonString {
+            expression, path, ..
+        } => boxed(expression.as_ref(), expression_bytes)?.checked_add(path.capacity()),
         E::Case {
             operand,
             branches,
@@ -278,6 +278,13 @@ fn expression_bytes(expression: &ProjectionExpression) -> Option<usize> {
                     .projection
                     .as_ref()
                     .map_or(Some(0), expression_bytes),
+            ])
+        }),
+        E::ListQuantifier(quantifier) => boxed(quantifier.as_ref(), |quantifier| {
+            sum([
+                Some(quantifier.variable.capacity()),
+                expression_bytes(&quantifier.list),
+                expression_bytes(&quantifier.predicate),
             ])
         }),
         E::RelationshipValueEndpoint {
@@ -464,7 +471,7 @@ fn logical_bytes(plan: &LogicalPlan) -> Option<usize> {
     use LogicalPlan as L;
     match plan {
         L::NodeScan { variable, label } => variable.capacity().checked_add(label.capacity()),
-        L::NodeCartesianProduct { left, right } => sum([
+        L::UnionAll { left, right } | L::NodeCartesianProduct { left, right } => sum([
             boxed(left.as_ref(), logical_bytes),
             boxed(right.as_ref(), logical_bytes),
         ]),

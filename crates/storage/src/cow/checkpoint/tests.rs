@@ -725,3 +725,45 @@ fn retained_node_pressure_tracks_snapshot_mutations_and_removal() {
         Value::String("small".into())
     );
 }
+
+#[test]
+fn sequential_single_inserts_reuse_transient_pillar_without_overcharging() {
+    let mut map = CowSegmentedMap::<NodeId, NodeId>::default();
+    let (governor, admission, work) =
+        admitted(2 * 1024 * 1024, RuntimeTaskContext::default(), scheduler());
+    let count = 200usize;
+    for id in 0..count {
+        map.prepare_checkpoint_insertions_for_key(&NodeId(id as u64), 1, &work)
+            .unwrap();
+        map.insert(NodeId(id as u64), NodeId(id as u64 + 1));
+    }
+    let live = admission.memory_report().live_accounted_bytes;
+    let per_insert_full = CowSegmentedMap::<NodeId, NodeId>::checkpoint_growth_bytes(
+        64,
+        1,
+        size_of::<NodeId>(),
+        &work,
+    )
+    .unwrap() as u64;
+    // Before reusing the transient pillar, 200 sequential single-record inserts
+    // charged `~200 * per_insert_full`. With reuse, total charge stays far
+    // below half that (dominated by steady tree_bytes(200) + one transient pillar).
+    assert!(
+        live < per_insert_full * (count as u64 / 3),
+        "live={live}, per_insert_full={per_insert_full}, old_naive={}",
+        per_insert_full * count as u64
+    );
+    assert_eq!(map.len(), count);
+    // Cloning a snapshot forces a fresh copy_page and fresh growth reservation.
+    let snapshot = map.clone();
+    map.prepare_checkpoint_insertions_for_key(&NodeId(count as u64), 1, &work)
+        .unwrap();
+    map.insert(NodeId(count as u64), NodeId(count as u64 + 1));
+    assert_eq!(snapshot.len(), count);
+    assert_eq!(map.len(), count + 1);
+    drop(work);
+    drop(admission);
+    drop(map);
+    drop(snapshot);
+    assert_eq!(governor.snapshot().admitted_memory_bytes, 0);
+}

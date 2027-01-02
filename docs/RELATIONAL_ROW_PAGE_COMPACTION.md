@@ -39,17 +39,22 @@ Pinned or cleanup-pending historical files are separate from active allocation.
   cap is 128 GiB. Exceeding either fails before canonical selection.
 - Dirty input defaults to 128 pages / 16 MiB, independently of relocated pages.
   The row-change capture is capped before grouping and dirty-page planning.
-- Configured runtime governance admits one background task with CPU, memory,
-  and I/O capacity before checkpoint work. The permit lasts through publication
-  and reclamation. Raw `Database` without a governor remains host-governed.
-- `admission_bytes()` estimates transient row planning, manifest/page buffers,
-  adjacency/projection writers and canonical record/segment buffers. The operation
-  adds a bounded materialized-checkpoint allowance where applicable and the
-  enabled columnar shadow's own allowance. Shadow uses the same admission, not a
-  nested permit. This is reservation estimation, not allocator/RSS accounting;
-  existing checkpoint sidecar builders retain their own limits.
+- Configured runtime governance admits row-page compaction like an ordinary
+  explicit checkpoint: a 64 KiB owner charge plus the checkpoint working-memory
+  floor (64 MiB default) and one I/O slot before checkpoint work (#2070,
+  #2099). Transient buffers and materialized sidecars charge incrementally
+  under the owner's memory controller rather than being held unused in the
+  owner charge. An enabled columnar shadow acquires its own non-waiting
+  reservation after publication. Exceeding `max_materialized_checkpoint_bytes`
+  on a materialized store returns a non-retryable `ResourceBudgetExceeded`
+  naming `RelationalRowPageCompactionConfig.max_materialized_checkpoint_bytes`,
+  the estimated bytes, and the configured limit. Raw `Database` without a
+  governor remains host-governed.
+- `RelationalRowPageCompactionConfig::admission_bytes()` remains the
+  configuration's conservative buffer estimate (not allocator/RSS accounting
+  and not the fixed upfront owner charge).
 - `RelationalRowPageCompactionReport` reports dirty/relocated/reused pages, old
-  and new active allocation, publication identity, and requested memory.
+  and new active allocation, publication identity, and upfront admitted memory.
 - Typed residency and resource-profile JSON expose `physical_generation_count`,
   `allocated_page_count`, `live_page_bytes`, and `allocated_page_bytes`.
   `page_artifact_bytes` still describes only the current generation's file;
@@ -78,7 +83,7 @@ with 17 live pages. It verifies old pinned reads, exact 17-page allocation after
 compaction, actual file-byte reclamation after unpin/checkpoint, scrub, and reopen
 in both materialized and authoritative out-of-core modes. Other regressions
 exercise canonical publication failpoints, failed-candidate retries, governor
-denial/release, one-permit shadow work, and authenticated occupancy corruption.
+denial/release, post-publication shadow admission, and authenticated occupancy corruption.
 
 The COW TLA model permits clean-page relocation without a new logical commit and
 checks source-epoch preservation, manifest-last selection and pinned closure.

@@ -1,0 +1,38 @@
+{
+  "link.title.Documentation": {
+    "message": "文档"
+  },
+  "link.title.Resources": {
+    "message": "资源"
+  },
+  "link.title.Community": {
+    "message": "社区"
+  },
+  "link.item.label.What is HawDB": {
+    "message": "什么是 HawDB"
+  },
+  "link.item.label.Quick Start": {
+    "message": "快速开始"
+  },
+  "link.item.label.Configuration Reference": {
+    "message": "配置参考"
+  },
+  "link.item.label.FAQ": {
+    "message": "常见问题"
+  },
+  "link.item.label.Browser Playground": {
+    "message": "浏览器 Playground"
+  },
+  "link.item.label.Rust API (docs.rs)": {
+    "message": "Rust API (docs.rs)"
+  },
+  "link.item.label.Issues": {
+    "message": "问题反馈"
+  },
+  "link.item.label.Releases": {
+    "message": "版本发布"
+  },
+  "link.item.label.Apache-2.0 License": {
+    "message": "Apache-2.0 协议"
+  }
+}

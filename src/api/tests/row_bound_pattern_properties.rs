@@ -561,8 +561,8 @@ fn unwind_read_source_enforces_payload_and_result_budgets() {
         matches!(error, HawDBError::ResourceBudgetExceeded(ref cause)
             if cause.resource == hawdb_core::ResourceBudgetKind::MemoryBytes
                 && cause.scope == hawdb_core::ResourceBudgetScope::Operator
-                && cause.memory_class == Some("pipeline_batch")
-                && cause.budget_option == "ExecutionMemoryConfig.batch_payload_bytes"
+                && cause.memory_class == Some(hawdb_core::MemoryClass::PipelineBatch)
+                && cause.budget_option == hawdb_core::ResourceBudgetOption::ExecutionMemoryConfigBatchPayloadBytes
                 && cause.budget == 1024 && cause.requested > cause.budget
                 && cause.message.contains("batch_payload_bytes")),
         "{error}"

@@ -16,6 +16,7 @@ use super::ordered_key::{
     decode_ordered_relational_key, decode_ordered_relational_key_into,
     encode_ordered_relational_key, validate_ordered_relational_key,
 };
+use super::RelationalValueRefCheckpointExt;
 #[cfg(test)]
 use super::{RelationalColumnSchema, RelationalTableSchema};
 use super::{
@@ -59,6 +60,7 @@ pub use delta::{
     DEFAULT_RELATIONAL_ROW_DELTA_RUNS, DEFAULT_RELATIONAL_ROW_DELTA_RUN_BYTES,
     RELATIONAL_ROW_DELTA_MANIFEST_FILE,
 };
+pub use demand::ReadCacheUse;
 pub use demand::{
     RelationalRowPageCumulativeReadRemaining, RelationalRowPageCumulativeReadReport,
     RelationalRowPageDemandReadError, RelationalRowPageDemandReadLimits,
@@ -68,6 +70,8 @@ pub use demand::{
     DEFAULT_RELATIONAL_ROW_PAGE_READ_PAGES, DEFAULT_RELATIONAL_ROW_PAGE_READ_PINS,
     DEFAULT_RELATIONAL_ROW_PAGE_READ_ROWS, DEFAULT_RELATIONAL_ROW_PAGE_READ_TREE_HEIGHT,
 };
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+pub(crate) use encoding::encoded_row_len;
 pub use live::{
     RelationalLiveOverlayKind, RelationalLiveOverlayLimitRefusal, RelationalLiveOverlayShortfall,
     RelationalRowPageCheckpointError, RelationalRowPageLiveError, RelationalRowPageReadView,
@@ -78,21 +82,26 @@ pub use mutation::{
     RelationalRowPageMutationError, RelationalRowPageMutationPlan,
     RelationalRowPageMutationPlanner,
 };
+pub(crate) use publication::ServingCache;
 pub use publication::{
-    relational_row_page_artifact_file, relational_row_page_manifest_generation_file,
-    relational_row_page_root_descriptor_file, relational_row_page_root_key_file,
-    RelationalRowPageArtifactMetadata, RelationalRowPageGenerationArtifacts,
-    RelationalRowPageGenerationRequest, RelationalRowPageIntegrity,
-    RelationalRowPagePhysicalGeneration, RelationalRowPagePublicationConfig,
-    RelationalRowPagePublicationError, RelationalRowPagePublicationPhase,
-    RelationalRowPagePublicationReport, RelationalRowPagePublisher, RelationalRowPageRewriteConfig,
-    RelationalRowPageRootDescriptor, RelationalRowPageRootManifest, RelationalRowPageRootReader,
-    RelationalRowPageTableDelta, RelationalRowPageTableRoot,
-    DEFAULT_RELATIONAL_ROW_PAGE_DIRTY_BYTES, DEFAULT_RELATIONAL_ROW_PAGE_DIRTY_PAGES,
-    DEFAULT_RELATIONAL_ROW_PAGE_MANIFEST_BYTES, DEFAULT_RELATIONAL_ROW_PAGE_ROOT_KEY_BYTES,
-    DEFAULT_RELATIONAL_ROW_PAGE_ROOT_PAGES, DEFAULT_RELATIONAL_ROW_PAGE_TABLES,
-    DEFAULT_RELATIONAL_ROW_PAGE_TARGET_BYTES, RELATIONAL_ROW_PAGE_MANIFEST_FILE,
+    relational_row_page_artifact_file, relational_row_page_dir_blocks_file,
+    relational_row_page_manifest_generation_file, relational_row_page_root_descriptor_file,
+    relational_row_page_root_key_file, PrebuiltChunkedBase, RelationalRowPageArtifactMetadata,
+    RelationalRowPageGenerationArtifacts, RelationalRowPageGenerationRequest,
+    RelationalRowPageIntegrity, RelationalRowPagePhysicalGeneration,
+    RelationalRowPagePublicationConfig, RelationalRowPagePublicationError,
+    RelationalRowPagePublicationPhase, RelationalRowPagePublicationReport,
+    RelationalRowPagePublisher, RelationalRowPageRewriteConfig, RelationalRowPageRootDescriptor,
+    RelationalRowPageRootManifest, RelationalRowPageRootReader, RelationalRowPageTableDelta,
+    RelationalRowPageTableRoot, RowPageDirMigrateStep, RowPageDirMigrator,
+    DEFAULT_MIGRATE_LEAVES_PER_STEP, DEFAULT_RELATIONAL_ROW_PAGE_DIRTY_BYTES,
+    DEFAULT_RELATIONAL_ROW_PAGE_DIRTY_PAGES, DEFAULT_RELATIONAL_ROW_PAGE_MANIFEST_BYTES,
+    DEFAULT_RELATIONAL_ROW_PAGE_ROOT_KEY_BYTES, DEFAULT_RELATIONAL_ROW_PAGE_ROOT_PAGES,
+    DEFAULT_RELATIONAL_ROW_PAGE_TABLES, DEFAULT_RELATIONAL_ROW_PAGE_TARGET_BYTES,
+    RELATIONAL_ROW_PAGE_MANIFEST_FILE, ROW_DIR_MIGRATE_DIR,
 };
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+pub(crate) use publication::{BulkTableRootInput, StreamingRowPageBulkWriter};
 pub use recovery::RelationalRowPageRecoveryStatus;
 pub(crate) use snapshot::ProjectedPointReadRequest as CheckpointSnapshotPointRequest;
 pub use snapshot::{
@@ -143,10 +152,11 @@ pub(crate) fn test_row_page_schema_digest(table: &str, column_count: usize) -> S
 }
 use value::{decode_row_field_refs, decode_row_fields, validate_requested_fields};
 
+const ROW_PAGE_MAGIC_PREFIX: &[u8; 7] = b"SKINROW";
 const ROW_PAGE_MAGIC: &[u8; 8] = b"SKINROW1";
 const ROW_PAGE_VERSION: u16 = 1;
-const ROW_PAGE_HEADER_BYTES: usize = 140;
-const ROW_SLOT_BYTES: usize = 16;
+pub(crate) const ROW_PAGE_HEADER_BYTES: usize = 140;
+pub(crate) const ROW_SLOT_BYTES: usize = 16;
 const VALUE_SLOT_BYTES: usize = 8;
 const INTEGRITY_PREFIX_BYTES: usize = 104;
 
@@ -395,6 +405,7 @@ impl<'a> RelationalProjectedRowView<'a> {
 pub enum RelationalRowPageError {
     Admission(String),
     Stopped(hawdb_core::RuntimeCancellationReason),
+    UnsupportedFormat(hawdb_core::StorageFormatError),
     Corrupt(String),
 }
 
@@ -405,6 +416,7 @@ impl fmt::Display for RelationalRowPageError {
                 write!(formatter, "relational row page admission failed: {message}")
             }
             Self::Stopped(reason) => write!(formatter, "relational row page stopped: {reason}"),
+            Self::UnsupportedFormat(error) => fmt::Display::fmt(error, formatter),
             Self::Corrupt(message) => write!(formatter, "corrupt relational row page: {message}"),
         }
     }
@@ -414,6 +426,7 @@ impl std::error::Error for RelationalRowPageError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
             Self::Stopped(reason) => Some(reason),
+            Self::UnsupportedFormat(error) => Some(error),
             Self::Admission(_) | Self::Corrupt(_) => None,
         }
     }
@@ -447,8 +460,7 @@ impl ImmutableRelationalRowPage {
         limits: RelationalRowPageLimits,
     ) -> Result<u64, RelationalRowPageError> {
         let key_len = |key: &RelationalKey| {
-            encode_ordered_relational_key(key)
-                .map(|key| key.len())
+            super::ordered_key::encoded_ordered_relational_key_len(key)
                 .map_err(|error| RelationalRowPageError::Admission(error.to_string()))
         };
         let mut total = ROW_PAGE_HEADER_BYTES as u64;
@@ -589,6 +601,11 @@ impl VerifiedRowPage {
             bytes: VerifiedRowPageBytes::Checkpoint(bytes),
             metadata,
         }
+    }
+
+    /// The page's verified encoding, without any trailing read-buffer space.
+    pub(crate) fn encoded_bytes(&self) -> &[u8] {
+        &self.bytes[..self.metadata.encoded_len]
     }
 
     pub(crate) fn view(&self) -> RelationalRowPageView<'_> {
@@ -1187,6 +1204,17 @@ fn decode_header(
     encoded: &[u8],
     limits: RelationalRowPageLimits,
 ) -> Result<DecodedHeader, RelationalRowPageError> {
+    if let hawdb_core::VersionedMagic::Newer(found) =
+        hawdb_core::parse_versioned_magic(ROW_PAGE_MAGIC_PREFIX, 1, encoded, ROW_PAGE_VERSION)
+    {
+        return Err(RelationalRowPageError::UnsupportedFormat(
+            hawdb_core::StorageFormatError::unsupported_version(
+                hawdb_core::RELATIONAL_ROW_PAGE_FORMAT,
+                found,
+                ROW_PAGE_VERSION,
+            ),
+        ));
+    }
     if encoded.len() < ROW_PAGE_HEADER_BYTES || &encoded[..8] != ROW_PAGE_MAGIC {
         return Err(RelationalRowPageError::Corrupt(
             "invalid relational row page header".to_string(),
@@ -1194,6 +1222,15 @@ fn decode_header(
     }
     let version = read_u16(&encoded[8..10]);
     let flags = read_u16(&encoded[10..12]);
+    if version > ROW_PAGE_VERSION {
+        return Err(RelationalRowPageError::UnsupportedFormat(
+            hawdb_core::StorageFormatError::unsupported_version(
+                hawdb_core::RELATIONAL_ROW_PAGE_FORMAT,
+                version,
+                ROW_PAGE_VERSION,
+            ),
+        ));
+    }
     if version != ROW_PAGE_VERSION || flags != 0 {
         return Err(RelationalRowPageError::Corrupt(format!(
             "unsupported row page version {version} or flags {flags}"
@@ -1440,3 +1477,25 @@ fn read_u64(bytes: &[u8]) -> u64 {
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod version_tests {
+    use super::*;
+
+    #[test]
+    fn newer_row_page_magic_returns_typed_unsupported_format() {
+        let error = decode_header(b"SKINROW2", RelationalRowPageLimits::default())
+            .err()
+            .expect("newer row page magic must refuse");
+        assert_eq!(
+            error,
+            RelationalRowPageError::UnsupportedFormat(
+                hawdb_core::StorageFormatError::UnsupportedVersion {
+                    format: hawdb_core::RELATIONAL_ROW_PAGE_FORMAT,
+                    found: 2,
+                    supported: 1,
+                }
+            )
+        );
+    }
+}

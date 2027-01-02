@@ -265,27 +265,26 @@ fn effective_watermarks(
             unit.finish();
             for descriptor in segment.descriptors() {
                 let unit = work.start_unit().map_err(work_error)?;
-                watermarks
-                    .entry(descriptor.table.clone())
-                    .or_default()
-                    .insert(
-                        descriptor.partition_key.clone(),
-                        descriptor.max_order_key.clone(),
-                    );
+                let partitions = match watermarks.get_mut(&descriptor.table) {
+                    Some(partitions) => partitions,
+                    None => watermarks.entry(descriptor.table.clone()).or_default(),
+                };
+                partitions.insert(
+                    descriptor.partition_key.clone(),
+                    descriptor.max_order_key.clone(),
+                );
                 unit.finish();
             }
         }
     }
     for row in rows {
         let unit = work.start_unit().map_err(work_error)?;
-        let watermark = watermarks
-            .entry(row.table.clone())
-            .or_default()
-            .entry(row.partition_key.clone())
-            .or_insert_with(|| row.order_key.clone());
-        if row.order_key > *watermark {
-            *watermark = row.order_key.clone();
-        }
+        record_watermark(
+            &mut watermarks,
+            &row.table,
+            &row.partition_key,
+            &row.order_key,
+        );
         unit.finish();
     }
     work.checkpoint().map_err(work_error)?;

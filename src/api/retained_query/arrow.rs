@@ -100,6 +100,7 @@ impl RetainedArrowSchema {
 impl Drop for RetainedArrowSchema {
     fn drop(&mut self) {
         if let Some(release) = self.0.release {
+            // SAFETY: `self.0` is an unreleased Arrow C schema owned exclusively by `self`.
             unsafe { release(&mut self.0) };
         }
     }
@@ -156,6 +157,7 @@ impl RetainedArrowExport {
 impl Drop for RetainedArrowExport {
     fn drop(&mut self) {
         if let Some(release) = self.array.release {
+            // SAFETY: `self.array` is an unreleased Arrow C array owned exclusively by `self`.
             unsafe { release(&mut self.array) };
         }
     }
@@ -249,6 +251,7 @@ impl Drop for SchemaOwner {
     fn drop(&mut self) {
         for child in &mut self.children {
             if let Some(release) = child.release {
+                // SAFETY: each child schema in `self.children` is exclusively owned by this `SchemaOwner`.
                 unsafe { release(child) };
             }
         }
@@ -256,10 +259,12 @@ impl Drop for SchemaOwner {
 }
 unsafe extern "C" fn release_schema(schema: *mut ArrowSchema) {
     let _ = catch_unwind(AssertUnwindSafe(|| {
+        // SAFETY: Arrow C Data contract guarantees `schema` is null or exclusively writable for release.
         if let Some(schema) = unsafe { schema.as_mut() }
             && schema.release.take().is_some()
         {
             let owner = std::mem::replace(&mut schema.private_data, ptr::null_mut());
+            // SAFETY: `release` was taken once above, transferring sole ownership of `Box<SchemaOwner>`.
             unsafe {
                 drop(Box::from_raw(owner.cast::<SchemaOwner>()));
             }
@@ -400,6 +405,7 @@ impl Drop for ArrayOwner {
     fn drop(&mut self) {
         for child in &mut self.children {
             if let Some(release) = child.release {
+                // SAFETY: each child array in `self.children` is exclusively owned by this `ArrayOwner`.
                 unsafe { release(child) };
             }
         }
@@ -407,10 +413,12 @@ impl Drop for ArrayOwner {
 }
 unsafe extern "C" fn release_array(array: *mut ArrowArray) {
     let _ = catch_unwind(AssertUnwindSafe(|| {
+        // SAFETY: Arrow C Data contract guarantees `array` is null or exclusively writable for release.
         if let Some(array) = unsafe { array.as_mut() }
             && array.release.take().is_some()
         {
             let owner = std::mem::replace(&mut array.private_data, ptr::null_mut());
+            // SAFETY: `release` was taken once above, transferring sole ownership of `Box<ArrayOwner>`.
             unsafe {
                 drop(Box::from_raw(owner.cast::<ArrayOwner>()));
             }

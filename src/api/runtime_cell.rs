@@ -59,12 +59,16 @@ pub(super) struct DeferredBranchAdmission {
     pub(super) durability: DurabilityPolicy,
     pub(super) scheduler: LocalQosScheduler,
     pub(super) telemetry: Option<Arc<dyn TelemetrySink>>,
+    pub(super) wal_sync_telemetry_enabled: bool,
+    pub(super) disk_capacity_observer:
+        Option<Arc<dyn hawdb_storage::pressure::DiskCapacityObserver>>,
     pub(super) governor: Option<hawdb_qos::RuntimeGovernor>,
 }
 
 #[derive(Debug)]
 pub(super) struct BranchRuntimeCell {
     admitted: Arc<SharedBranchRuntime>,
+    pub(super) legacy_bootstrap_retirement: OnceLock<super::LegacyBootstrapRetirementReport>,
     pending: Option<DeferredBranchAdmission>,
     project: Option<CapturedProject>,
     admission: Mutex<()>,
@@ -187,6 +191,7 @@ impl BranchRuntimeCell {
         publication.attach_frontend(&admitted);
         Self {
             admitted,
+            legacy_bootstrap_retirement: OnceLock::new(),
             pending: None,
             project: None,
             admission: Mutex::new(()),
@@ -203,6 +208,7 @@ impl BranchRuntimeCell {
         publication.attach_frontend(&admitted);
         Self {
             admitted,
+            legacy_bootstrap_retirement: OnceLock::new(),
             pending: Some(pending),
             project: Some(project),
             admission: Mutex::new(()),
@@ -234,7 +240,8 @@ impl BranchRuntimeCell {
         let admission = self.admission.lock().map_err(|_| {
             HawDBError::StorageIntegrity("deferred branch admission lock is poisoned".into())
         })?;
-        if let Some(runtime) = self.admitted.read(&self.publication)? {
+        let runtime = self.admitted.read(&self.publication)?;
+        if let Some(runtime) = runtime {
             return Ok(runtime);
         }
         let pending = self.pending.as_ref().ok_or_else(|| {
@@ -243,7 +250,12 @@ impl BranchRuntimeCell {
         let project = self.project.as_ref().ok_or_else(|| {
             HawDBError::StorageIntegrity("database has no captured project".into())
         })?;
-        let candidate = recover_default_branch(pending, project)?;
+        let (candidate, retirement) = recover_default_branch(pending, project)?;
+        // Admission and retirement have completed. Publish their diagnostic
+        // before the runtime becomes visible to concurrent fast-path readers.
+        if let Some(report) = retirement {
+            let _ = self.legacy_bootstrap_retirement.set(report);
+        }
         self.admitted.initialize(candidate)?;
         drop(admission);
         self.arm_automatic(
@@ -284,14 +296,27 @@ impl BranchRuntimeCell {
     /// ([`hawdb_core::RuntimeTaskContext::wait_deadline`]) ends a bounded
     /// automatic-checkpoint capacity wait early with the same retryable
     /// `BranchBusy { resource: "automatic checkpoint capacity", .. }` that
-    /// `CAPACITY_WAIT_TOTAL_LIMIT` (30 s) returns otherwise. With `None` it
-    /// is exactly [`Self::get_mut`]. On any error nothing is held: neither
-    /// the runtime nor the publication barrier.
+    /// `CAPACITY_WAIT_TOTAL_LIMIT` (30 s) returns otherwise. Non-capacity
+    /// publication fences are bounded by the caller's wait deadline, or
+    /// `HEADROOM_DRAIN_WAIT_LIMIT` (5 s) when none is set and the caller did
+    /// not request `RuntimeAdmissionWait::Unbounded` (#2104). On any error
+    /// nothing is held: neither the runtime nor the publication barrier.
     pub(super) fn get_mut_for_task(
         &mut self,
         task: Option<&hawdb_core::RuntimeTaskContext>,
     ) -> Result<AdmittedBranchRuntimeMut<'_>> {
         self.get_mut_waiting(FrontendWait::new(task))
+    }
+
+    /// Like [`Self::get_mut_for_task`], but skips the timed 10 ms
+    /// `PREPARATION_BACKOFF_LIMIT` pause during `Phase::Preparing` (#1637).
+    /// Publication, capacity, and finalizing fences remain unchanged, and
+    /// commit-time paths still enforce the preparation backoff.
+    pub(super) fn get_mut_for_begin_transaction(
+        &mut self,
+        task: Option<&hawdb_core::RuntimeTaskContext>,
+    ) -> Result<AdmittedBranchRuntimeMut<'_>> {
+        self.get_mut_waiting(FrontendWait::new(task).without_preparation_backoff())
     }
 
     /// Like [`Self::get_mut`], for a commit whose caller's task bounds its
@@ -351,6 +376,7 @@ impl BranchRuntimeCell {
         let wait = FrontendWait::new(task_context);
         let mut drain = HeadroomDrainWait::new(task_context);
         let mut drained = false;
+        let mut synced_once = false;
         loop {
             let outcome = {
                 let mut access = self.get_mut_waiting(wait)?;
@@ -376,6 +402,18 @@ impl BranchRuntimeCell {
                     if !self.needs_publication_barrier()
                         || !self.publication.can_drain_for_headroom()
                     {
+                        let can_sync_drain = !self.needs_publication_barrier()
+                            || self.publication.can_sync_drain_when_unowned();
+                        if !synced_once && can_sync_drain {
+                            let mut access = self.get_mut_waiting(wait)?;
+                            if access.store.storage_recovery_report().durable {
+                                let runtime = &mut *access;
+                                runtime.store.checkpoint(&runtime.catalog)?;
+                                synced_once = true;
+                                inputs = retained;
+                                continue;
+                            }
+                        }
                         return Err(error);
                     }
                     if yield_for_drain {
@@ -405,18 +443,31 @@ impl BranchRuntimeCell {
         self.admitted.read(&self.publication).ok().flatten()
     }
 
+    pub(super) fn try_peek(&self) -> Result<Option<RuntimeRead<'_>>> {
+        self.admitted.read(&self.publication)
+    }
+
     pub(super) fn peek_mut(&mut self) -> Option<AdmittedBranchRuntimeMut<'_>> {
-        let mut publication =
-            Self::publication_barrier(&self.publication, self.needs_publication_barrier()).ok()?;
-        let mut runtime = self.admitted.write(&self.publication).ok()?;
-        if let Some(state) = &mut publication {
-            self.publication.adopt(state, &mut runtime.store).ok()?;
+        self.try_peek_mut().ok().flatten()
+    }
+
+    /// Distinguishes deferred admission (`Ok(None)`) from a failed publication
+    /// barrier or adoption on an already admitted runtime (`Err(_)`).
+    pub(super) fn try_peek_mut(&mut self) -> Result<Option<AdmittedBranchRuntimeMut<'_>>> {
+        if self.admitted.read(&self.publication)?.is_none() {
+            return Ok(None);
         }
-        Some(AdmittedBranchRuntimeMut {
+        let mut publication =
+            Self::publication_barrier(&self.publication, self.needs_publication_barrier())?;
+        let mut runtime = self.admitted.write(&self.publication)?;
+        if let Some(state) = &mut publication {
+            self.publication.adopt(state, &mut runtime.store)?;
+        }
+        Ok(Some(AdmittedBranchRuntimeMut {
             runtime,
             publication,
             control: &self.publication,
-        })
+        }))
     }
 
     fn needs_publication_barrier(&self) -> bool {
@@ -511,6 +562,15 @@ impl BranchRuntimeCell {
         self.publication
             .unarmed_stall(pending.governor.clone())
             .map(Some)
+    }
+
+    /// Suspends automatic checkpointing before branch admission can arm the
+    /// background worker, and waits idle if a worker is already active.
+    #[cfg(any(test, feature = "nowledge-integration"))]
+    pub(super) fn suspend_automatic_checkpoint_for_startup(&self) -> Result<Suspension> {
+        let suspension = self.publication.suspend()?;
+        suspension.wait_idle()?;
+        Ok(suspension)
     }
 
     pub(super) fn suspend_automatic_checkpoint(&mut self) -> Result<Option<Suspension>> {
@@ -624,7 +684,10 @@ pub(super) fn record_recovery_telemetry(store: &GraphStore, telemetry: &dyn Tele
 fn recover_default_branch(
     pending: &DeferredBranchAdmission,
     project: &CapturedProject,
-) -> Result<AdmittedBranchRuntime> {
+) -> Result<(
+    AdmittedBranchRuntime,
+    Option<super::LegacyBootstrapRetirementReport>,
+)> {
     let _descriptor_operation = project
         .file_descriptors()
         .io_context()
@@ -634,6 +697,7 @@ fn recover_default_branch(
     project.require_original_namespace()?;
     let metadata = project.metadata()?;
     let record = metadata.main().clone();
+    let branch_id = record.id;
     drop(metadata);
     let root = project.file_descriptors().root();
     let admitted =
@@ -662,6 +726,7 @@ fn recover_default_branch(
         runtime.branch_selection = Some(BranchSelection { record });
     }
     candidate.project_root_path = Some(root.to_path_buf());
+    candidate.branch_catalog_path = Some(super::branch_lifecycle::join_branch_catalog_path(root));
     candidate.durability = pending.durability;
     candidate.local_qos_scheduler = pending.scheduler.clone();
     if let Some(governor) = &pending.governor {
@@ -670,7 +735,9 @@ fn recover_default_branch(
     if !pending.config.read_only {
         candidate.complete_required_relational_row_checkpoint("default branch recovery")?;
     }
-    candidate.apply_engine_system_schema()?;
+    if !pending.config.relational_only_v9_recovery {
+        candidate.apply_engine_system_schema()?;
+    }
     {
         let mut runtime_access = candidate.runtime.get_mut()?;
         let runtime = &mut *runtime_access;
@@ -683,5 +750,20 @@ fn recover_default_branch(
         &mut candidate.runtime.get_mut()?.store,
         pending.telemetry.clone(),
     );
-    candidate.runtime.into_admitted()
+    crate::store::StoreTelemetry::set_wal_sync_telemetry_enabled(
+        &mut candidate.runtime.get_mut()?.store,
+        pending.wal_sync_telemetry_enabled,
+    );
+    candidate
+        .runtime
+        .get_mut()?
+        .store
+        .set_disk_capacity_observer(pending.disk_capacity_observer.clone());
+    let admitted = candidate.runtime.into_admitted()?;
+    let retirement = if pending.config.read_only {
+        None
+    } else {
+        project.retire_admitted_legacy_bootstrap_artifacts(branch_id)
+    };
+    Ok((admitted, retirement))
 }

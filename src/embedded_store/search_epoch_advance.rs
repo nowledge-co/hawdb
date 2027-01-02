@@ -18,7 +18,7 @@ impl EmbeddedStoreHandle {
         &self,
         target_graph_commit_epoch: u64,
     ) -> Result<SearchProjectionEpochAdvanceReport> {
-        let _permit = self.admit_typed_maintenance(RuntimeWorkPriority::Background, 0, 1)?;
+        let _permit = self.admit_metadata_epoch_advance()?;
         self.write_store()?
             .advance_search_projection_source_epoch(target_graph_commit_epoch)
     }
@@ -40,7 +40,9 @@ impl EmbeddedStore {
     /// search change log for `(S, T]`. The log must cover the whole range, and
     /// every commit in it must have an empty projection capture:
     /// - no node that exists at `T` with a label that maps to a search
-    ///   projection kind;
+    ///   projection kind, unless that kind was declared with
+    ///   [`EmbeddedStoreOpenOptions::with_externally_owned_search_kinds`]
+    ///   (deletions of externally owned nodes are still refused);
     /// - no search document deletion;
     /// - no relational primary-key change, except to tables declared with
     ///   [`EmbeddedStoreOpenOptions::with_non_projection_relational_tables`]
@@ -77,22 +79,96 @@ impl EmbeddedStore {
     ) -> Result<SearchProjectionEpochAdvanceReport> {
         let target = target_graph_commit_epoch;
         if self.incremental_search_enabled() {
-            // A previous response may have been lost after publication.
-            self.refresh_incremental_search_reader()?;
-            let projection = self.out_of_core_search_projection.as_ref().ok_or_else(|| {
-                HawDBError::Semantic("incremental search maintenance is not configured".into())
-            })?;
-            let source = projection.reader.source_graph_commit_epoch();
-            let checked = self.verify_search_projection_epoch_range(source, target)?;
-            let result = projection.reader.advance_source_graph_commit_epoch(target);
-            // Refresh even on error: never infer rollback from an error alone.
-            self.refresh_incremental_search_reader()?;
-            let mut report = result?;
-            report.checked_change_log_entries = checked.checked_change_log_entries;
-            report.allowed_relational_change_count = checked.allowed_relational_change_count;
-            return Ok(report);
+            if self.has_pending_search_delta_batch() {
+                self.graph
+                    .check_runtime_context(&RuntimeTaskContext::default())?;
+                let projection = self.out_of_core_search_projection_mut().ok_or_else(|| {
+                    HawDBError::Semantic("incremental search maintenance is not configured".into())
+                })?;
+                let source = projection
+                    .pending_overlay
+                    .as_deref()
+                    .and_then(|overlay| overlay.source_graph_commit_epoch())
+                    .or_else(|| projection.reader.source_graph_commit_epoch());
+                if let Some(current) = source
+                    && target == current
+                {
+                    return Ok(SearchProjectionEpochAdvanceReport {
+                        source_graph_commit_epoch_before: current,
+                        source_graph_commit_epoch_after: current,
+                        advanced: false,
+                        projection_generation: projection.reader.generation(),
+                        content_source_graph_commit_epoch: projection
+                            .reader
+                            .source_graph_commit_epoch()
+                            .unwrap_or(0),
+                        metadata_bytes_written: 0,
+                        checked_change_log_entries: 0,
+                        allowed_relational_change_count: 0,
+                    });
+                }
+                let checked = self.verify_search_projection_epoch_range(source, target)?;
+                let projection = self.out_of_core_search_projection_mut().ok_or_else(|| {
+                    HawDBError::Semantic("incremental search maintenance is not configured".into())
+                })?;
+                let generation = projection.reader.generation();
+                let disk_epoch = projection.reader.source_graph_commit_epoch().unwrap_or(0);
+                let batch = projection
+                    .pending_batch
+                    .as_mut()
+                    .expect("has_pending_search_delta_batch guarantees pending_batch");
+                batch.overlay.set_source_graph_commit_epoch(Some(target));
+                projection.pending_overlay = Some(Arc::new(batch.overlay.clone()));
+                return Ok(SearchProjectionEpochAdvanceReport {
+                    source_graph_commit_epoch_before: source.unwrap_or(0),
+                    source_graph_commit_epoch_after: target,
+                    advanced: source != Some(target),
+                    projection_generation: generation,
+                    content_source_graph_commit_epoch: disk_epoch,
+                    metadata_bytes_written: 0,
+                    checked_change_log_entries: checked.checked_change_log_entries,
+                    allowed_relational_change_count: checked.allowed_relational_change_count,
+                });
+            }
+            const MAX_REBASE_RETRIES: usize = 8;
+            for attempt in 0..=MAX_REBASE_RETRIES {
+                // A previous response may have been lost after publication.
+                self.refresh_incremental_search_reader()?;
+                let projection = self.out_of_core_search_projection().ok_or_else(|| {
+                    HawDBError::Semantic("incremental search maintenance is not configured".into())
+                })?;
+                let source = projection.reader.source_graph_commit_epoch();
+                let checked = self.verify_search_projection_epoch_range(source, target)?;
+                if source != Some(target) {
+                    self.ensure_out_of_core_search_projection_capacity(
+                        "search_projection_epoch_advance",
+                        0,
+                    )?;
+                }
+                let projection = self.out_of_core_search_projection().ok_or_else(|| {
+                    HawDBError::Semantic("incremental search maintenance is not configured".into())
+                })?;
+                let result = projection.reader.advance_source_graph_commit_epoch(target);
+                // Refresh even on error: never infer rollback from an error alone.
+                self.refresh_incremental_search_reader()?;
+                match result {
+                    Ok(mut report) => {
+                        report.checked_change_log_entries = checked.checked_change_log_entries;
+                        report.allowed_relational_change_count =
+                            checked.allowed_relational_change_count;
+                        return Ok(report);
+                    }
+                    Err(HawDBError::TransactionConflict { .. }) if attempt < MAX_REBASE_RETRIES => {
+                        // Concurrent compaction published a new manifest between
+                        // refresh and selector commit; refresh and retry against
+                        // the new head under write_store exclusion (#2379).
+                        continue;
+                    }
+                    Err(error) => return Err(error),
+                }
+            }
         }
-        let projection = require_search_projection_mut(&mut self.search_projection)?;
+        let projection = require_search_projection_mut(&mut self.active_search_projection)?;
         let durable = projection
             .index()
             .projection_freshness()
@@ -120,7 +196,10 @@ impl EmbeddedStore {
             });
         }
         let checked = self.verify_search_projection_epoch_range(source, target)?;
-        let projection = require_search_projection_mut(&mut self.search_projection)?;
+        if source != Some(target) {
+            self.ensure_resident_search_projection_capacity("search_projection_epoch_advance", 0)?;
+        }
+        let projection = require_search_projection_mut(&mut self.active_search_projection)?;
         let mut report = projection
             .index_mut()
             .advance_source_graph_commit_epoch(target)?;
@@ -150,10 +229,11 @@ impl EmbeddedStore {
         }
         self.graph
             .database()
-            .verify_search_projection_epoch_advance(
+            .verify_search_projection_epoch_advance_excluding(
                 source,
                 target,
                 &self.non_projection_relational_tables,
+                &self.externally_owned_search_kinds,
             )
     }
 }

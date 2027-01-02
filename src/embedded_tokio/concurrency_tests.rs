@@ -104,6 +104,510 @@ fn read(engine: &HawDBTokioEmbedded, sql: bool, id: i64) -> Value {
     output.rows[0]["counter"].clone()
 }
 
+fn elastic_read_policy(
+    engine: &HawDBTokioEmbedded,
+) -> (
+    crate::experimental::ElasticMemoryPool,
+    crate::experimental::ElasticQueryOptions,
+) {
+    use crate::experimental::{ElasticMemoryPool, ElasticQueryOptions};
+    let n = |bytes| std::num::NonZeroU64::new(bytes).unwrap();
+    let pool = ElasticMemoryPool::new_governed(
+        engine.runtime().governor().clone(),
+        n(8 << 20),
+        n(4096),
+        NonZeroUsize::new(4).unwrap(),
+    )
+    .unwrap();
+    let options = ElasticQueryOptions::new(n(4096), n(4 << 20), Duration::from_secs(5)).unwrap();
+    (pool, options)
+}
+
+#[test]
+fn elastic_prepared_batch_reads_keep_private_limits_and_generations() {
+    use crate::experimental::query_elastic_tokio;
+    let fixture = Fixture::new();
+    let engine = &fixture.engine;
+    let (pool, options) = elastic_read_policy(engine);
+    // A borrowed generation must not retain query-local limits or memory
+    // controllers. Old results keep their values after a new publication.
+    let scan = "MATCH (n:Counter) WHERE n.counter > 0 RETURN n.counter AS counter";
+    assert!(engine
+        .embedded
+        .view()
+        .unwrap()
+        .prepare(crate::QueryRequest::new(scan))
+        .unwrap()
+        .uses_borrowed_read());
+    for limits in [
+        QueryStreamOptions {
+            max_rows: Some(1),
+            max_payload_bytes: None,
+        },
+        QueryStreamOptions {
+            max_rows: None,
+            max_payload_bytes: Some(1),
+        },
+    ] {
+        let rejected = engine
+            .runtime()
+            .block_on(query_elastic_tokio(
+                engine,
+                OwnedQueryRequest::new(scan).with_output_limits(limits),
+                &pool,
+                options,
+            ))
+            .unwrap();
+        let expected = if limits.max_rows.is_some() {
+            crate::ReadBudgetResource::Rows
+        } else {
+            crate::ReadBudgetResource::PayloadBytes
+        };
+        assert!(matches!(
+            rejected,
+            Err(crate::experimental::ElasticTokioQueryError::Task(
+                TokioTaskError::Operation(crate::experimental::ElasticQueryError::Query(
+                    HawDBError::ReadBudgetExceeded(cause)
+                ))
+            )) if cause.resource == expected && cause.limit == 1
+        ));
+        assert_eq!(pool.snapshot().granted_bytes, 0);
+    }
+    let run = || {
+        engine
+            .runtime()
+            .block_on(query_elastic_tokio(
+                engine,
+                OwnedQueryRequest::new(scan),
+                &pool,
+                options,
+            ))
+            .unwrap()
+            .unwrap()
+    };
+    let old = run();
+    write(engine, false, 1, 30).unwrap();
+    let new = run();
+    for (result, expected) in [(&old, [10, 20]), (&new, [20, 30])] {
+        assert_eq!(result.output.rows.len(), 2);
+        for value in expected {
+            assert!(result
+                .output
+                .rows
+                .iter()
+                .any(|row| row["counter"] == Value::Int(value)));
+        }
+    }
+    drop(new);
+    assert!(pool.snapshot().granted_bytes > 0);
+    drop(old);
+    assert_eq!(pool.snapshot().granted_bytes, 0);
+    fixture.close();
+}
+
+#[test]
+fn elastic_prepared_reads_keep_scheduler_and_retained_result_ownership() {
+    use crate::experimental::{
+        query_elastic_tokio, query_elastic_tokio_observed, ElasticQueryObservation,
+        ElasticQueryOutcome, ElasticQueryPhase,
+    };
+    let fixture = Fixture::new();
+    let engine = &fixture.engine;
+    let (pool, options) = elastic_read_policy(engine);
+    let before = engine.runtime().query_scheduling_snapshot();
+    let observation = ElasticQueryObservation::default();
+    let output = engine
+        .runtime()
+        .block_on(query_elastic_tokio_observed(
+            engine,
+            OwnedQueryRequest::new("MATCH (n:Counter) WHERE id(n) = 0 RETURN n.counter AS counter"),
+            &pool,
+            options,
+            &observation,
+        ))
+        .unwrap()
+        .unwrap();
+    let report = observation.report();
+    assert_eq!(report.phase, ElasticQueryPhase::Finished);
+    assert_eq!(report.outcome, Some(ElasticQueryOutcome::Succeeded));
+    assert!(!report.caller_abandoned);
+    assert!(report.execution.is_some());
+    assert!(report.memory.unwrap().retained_charge_bytes > 0);
+    assert_eq!(output.output.rows[0]["counter"], Value::Int(10));
+    assert_eq!(
+        engine.runtime().query_scheduling_snapshot().high,
+        before.high + 1
+    );
+    let snapshot = engine.runtime_snapshot();
+    assert_eq!(snapshot.active_cpu_slots, 0);
+    assert_eq!(snapshot.active_blocking_tasks, 0);
+    assert!(pool.snapshot().granted_bytes > 0);
+    assert_eq!(
+        snapshot.admitted_memory_bytes,
+        pool.snapshot().granted_bytes
+    );
+    drop(output);
+    assert_eq!(pool.snapshot().granted_bytes, 0);
+    let released = observation.report();
+    assert_eq!(released.elapsed, report.elapsed);
+    assert_eq!(released.outcome, report.outcome);
+    assert_eq!(released.memory.unwrap().retained_charge_bytes, 0);
+    let error = engine
+        .runtime()
+        .block_on(query_elastic_tokio(
+            engine,
+            OwnedQueryRequest::new("CREATE (:Counter {id: 3, counter: 30})"),
+            &pool,
+            options,
+        ))
+        .unwrap()
+        .unwrap_err();
+    assert!(matches!(
+        error,
+        crate::experimental::ElasticTokioQueryError::Query(
+            crate::experimental::ElasticQueryError::UnsupportedStatement
+        )
+    ));
+    let count = engine
+        .runtime()
+        .block_on(engine.query(
+            "MATCH (n:Counter) RETURN count(n) AS total",
+            RuntimeTaskContext::default(),
+        ))
+        .unwrap()
+        .unwrap();
+    assert_eq!(count.rows[0]["total"], Value::Int(2));
+    drop(count);
+    fixture.close();
+}
+
+#[test]
+fn elastic_prepared_queue_waits_before_taking_cpu_or_governor_memory() {
+    use crate::experimental::{
+        query_elastic_tokio_observed, ElasticMemoryPool, ElasticQueryObservation,
+        ElasticQueryOptions, ElasticQueryPhase,
+    };
+    use std::future::Future;
+    use std::task::Poll;
+    let mut fixture = Fixture::new();
+    // Keep fixture initialization independent of the scheduling threshold.
+    let mut limits = fixture.engine.runtime_snapshot().limits;
+    limits.memory_capacity_bytes = 4 << 20;
+    limits.foreground_task_limit = NonZeroUsize::new(4).unwrap();
+    fixture.engine.elastic_planning =
+        hawdb_runtime_tokio::ElasticPlanningGate::for_governor(&limits);
+    let engine = &fixture.engine;
+    let n = |bytes| std::num::NonZeroU64::new(bytes).unwrap();
+    let pool = ElasticMemoryPool::new_governed(
+        engine.runtime().governor().clone(),
+        n(8 << 20),
+        n(4096),
+        NonZeroUsize::new(4).unwrap(),
+    )
+    .unwrap();
+    let options = ElasticQueryOptions::new(n(4096), n(4 << 20), Duration::from_secs(5)).unwrap();
+    engine
+        .runtime()
+        .block_on(async {
+            enum Action {
+                DropPreparing,
+                DropQueued,
+                CompleteDirect,
+                CompleteRebuilt,
+            }
+            for action in [
+                Action::DropPreparing,
+                Action::DropQueued,
+                Action::CompleteDirect,
+                Action::CompleteRebuilt,
+            ] {
+                let before = engine.runtime_snapshot();
+                let held = engine
+                    .clone()
+                    .elastic_planning
+                    .acquire(u64::MAX, &RuntimeTaskContext::default(), Duration::ZERO)
+                    .await
+                    .unwrap()
+                    .0;
+                let observation = ElasticQueryObservation::default();
+                let mut pending = Box::pin(query_elastic_tokio_observed(
+                    engine,
+                    OwnedQueryRequest::new("MATCH (n:Counter) RETURN n.id AS id ORDER BY id"),
+                    &pool,
+                    options,
+                    &observation,
+                ));
+                std::future::poll_fn(|cx| {
+                    assert!(pending.as_mut().poll(cx).is_pending());
+                    Poll::Ready(())
+                })
+                .await;
+                assert_eq!(observation.report().phase, ElasticQueryPhase::Preparing);
+                let queued = engine.runtime_snapshot();
+                assert_eq!(queued.admissions, before.admissions);
+                assert_eq!(queued.active_cpu_slots, 0);
+                assert_eq!(queued.admitted_memory_bytes, before.admitted_memory_bytes);
+                assert_eq!(pool.snapshot().pending_queries, 0);
+                assert_eq!(pool.snapshot().granted_bytes, 0);
+                if matches!(action, Action::DropPreparing) {
+                    drop(pending);
+                    assert!(observation.report().caller_abandoned);
+                    continue;
+                }
+                if matches!(action, Action::CompleteDirect) {
+                    drop(held);
+                } else {
+                    let bytes = n(8 << 20);
+                    let other = pool
+                        .request(
+                            crate::experimental::ElasticMemoryPolicy::new(bytes, bytes, bytes)
+                                .unwrap(),
+                        )
+                        .unwrap()
+                        .try_admit()
+                        .unwrap()
+                        .unwrap();
+                    drop(held);
+                    std::future::poll_fn(|cx| {
+                        assert!(pending.as_mut().poll(cx).is_pending());
+                        if pool.snapshot().pending_queries == 1 {
+                            Poll::Ready(())
+                        } else {
+                            Poll::Pending
+                        }
+                    })
+                    .await;
+                    // The pending query released its plan and CPU but still needs
+                    // a slot to rebuild. The only byte charge is the other owner.
+                    let blocked = engine.runtime_snapshot();
+                    assert_eq!(blocked.admitted_memory_bytes, bytes.get());
+                    assert_eq!(blocked.active_cpu_slots, 0);
+                    assert!(matches!(
+                        engine
+                            .elastic_planning
+                            .acquire(u64::MAX, &RuntimeTaskContext::default(), Duration::ZERO)
+                            .await,
+                        Err(crate::experimental::ElasticMemoryError::TimedOut)
+                    ));
+                    if matches!(action, Action::DropQueued) {
+                        drop(pending);
+                        assert!(observation.report().caller_abandoned);
+                        assert_eq!(pool.snapshot().pending_queries, 0);
+                        drop(other);
+                        assert_eq!(pool.snapshot().granted_bytes, 0);
+                        // The next iteration immediately needs the entire gate.
+                        continue;
+                    }
+                    drop(other);
+                }
+                let result = pending.await.unwrap();
+                assert_eq!(
+                    result
+                        .output
+                        .rows
+                        .iter()
+                        .map(|row| row["id"].clone())
+                        .collect::<Vec<_>>(),
+                    vec![Value::Int(1), Value::Int(2)]
+                );
+                let _all = engine
+                    .elastic_planning
+                    .acquire(u64::MAX, &RuntimeTaskContext::default(), Duration::ZERO)
+                    .await
+                    .unwrap();
+                drop(result);
+                assert_eq!(pool.snapshot().granted_bytes, 0);
+            }
+        })
+        .unwrap();
+    fixture.close();
+}
+
+#[test]
+fn elastic_prepared_wait_releases_plans_and_rebuilds_after_capacity_returns() {
+    use crate::experimental::{
+        query_elastic_tokio_observed, ElasticMemoryPolicy, ElasticMemoryPool,
+        ElasticQueryObservation, ElasticQueryOptions, ElasticQueryOutcome, ElasticQueryPhase,
+    };
+    use std::future::Future;
+    use std::task::Poll;
+    let fixture = Fixture::new();
+    let engine = &fixture.engine;
+    let n = |bytes| std::num::NonZeroU64::new(bytes).unwrap();
+    let pool = ElasticMemoryPool::new_governed(
+        engine.runtime().governor().clone(),
+        n(8 << 20),
+        n(4096),
+        NonZeroUsize::new(4).unwrap(),
+    )
+    .unwrap();
+    let options = ElasticQueryOptions::new(n(4096), n(4 << 20), Duration::from_secs(5)).unwrap();
+    let cypher = "MATCH (n:Counter) RETURN n.id AS id ORDER BY id";
+    let planning_bytes =
+        crate::api::runtime_planning_request(cypher.len(), RuntimeWorkPriority::Foreground)
+            .memory_bytes;
+    engine
+        .runtime()
+        .block_on(async {
+            for action in ["drop", "cancel", "release", "refuse", "advance"] {
+                let full_pool = 8 << 20;
+                let competing_floor = if action == "release" {
+                    full_pool - 4096
+                } else {
+                    full_pool
+                };
+                let other = pool
+                    .request(
+                        ElasticMemoryPolicy::new(n(competing_floor), n(full_pool), n(full_pool))
+                            .unwrap(),
+                    )
+                    .unwrap()
+                    .try_admit()
+                    .unwrap()
+                    .unwrap();
+                let context = RuntimeTaskContext::default();
+                let options = if action == "refuse" {
+                    ElasticQueryOptions::new(n(4096), n(64 << 10), Duration::from_secs(5)).unwrap()
+                } else {
+                    options
+                };
+                let observation = ElasticQueryObservation::default();
+                let mut pending = Box::pin(query_elastic_tokio_observed(
+                    engine,
+                    OwnedQueryRequest::new(cypher).with_task_context(context.clone()),
+                    &pool,
+                    options,
+                    &observation,
+                ));
+                std::future::poll_fn(|cx| {
+                    assert!(pending.as_mut().poll(cx).is_pending());
+                    if pool.snapshot().pending_queries == 1 {
+                        Poll::Ready(())
+                    } else {
+                        Poll::Pending
+                    }
+                })
+                .await;
+                // Only the competing grant may remain: neither preparation nor
+                // a CPU permit belongs to the queued query.
+                assert_eq!(engine.runtime_snapshot().admitted_memory_bytes, 8 << 20);
+                assert_eq!(engine.runtime_snapshot().active_cpu_slots, 0);
+                let queued = observation.report();
+                assert_eq!(queued.phase, ElasticQueryPhase::Queued);
+                let queued_floor = queued.memory.unwrap().protected_floor_bytes;
+                match action {
+                    "drop" => {
+                        drop(pending);
+                        let report = observation.report();
+                        assert!(report.caller_abandoned);
+                        assert_eq!(report.phase, ElasticQueryPhase::Finished);
+                        assert_eq!(report.outcome, Some(ElasticQueryOutcome::Abandoned));
+                    }
+                    "cancel" => {
+                        context.cancellation().cancel();
+                        assert!(matches!(
+                            pending.await,
+                            Err(crate::experimental::ElasticTokioQueryError::Query(
+                                crate::experimental::ElasticQueryError::Memory(
+                                    crate::experimental::ElasticMemoryError::Stopped(_)
+                                )
+                            ))
+                        ));
+                        let report = observation.report();
+                        assert_eq!(report.phase, ElasticQueryPhase::Finished);
+                        assert_eq!(
+                            report.outcome,
+                            Some(ElasticQueryOutcome::Stopped(
+                                context.checkpoint().unwrap_err()
+                            ))
+                        );
+                        assert!(!report.caller_abandoned);
+                    }
+                    "release" | "refuse" | "advance" => {
+                        if action == "release" {
+                            // The execution floor alone fits after the refund.
+                            // Preparation must remain queued with no CPU slot.
+                            assert_eq!(other.reclaim_to_floor(), 4096);
+                            std::future::poll_fn(|cx| {
+                                assert!(pending.as_mut().poll(cx).is_pending());
+                                Poll::Ready(())
+                            })
+                            .await;
+                            assert_eq!(pool.snapshot().pending_queries, 1);
+                            assert_eq!(engine.runtime_snapshot().active_cpu_slots, 0);
+                        }
+                        if action == "advance" {
+                            for statement in [
+                                "CREATE (:Counter {id: 3, counter: 30})",
+                                "CREATE INDEX ON :Counter(counter)",
+                            ] {
+                                engine
+                                    .query(statement, RuntimeTaskContext::default())
+                                    .await
+                                    .unwrap();
+                            }
+                            assert_eq!(pool.snapshot().pending_queries, 1);
+                        }
+                        drop(other);
+                        let outcome = pending.await;
+                        if action == "refuse" {
+                            assert!(matches!(
+                                outcome,
+                                Err(crate::experimental::ElasticTokioQueryError::Task(
+                                    TokioTaskError::Operation(
+                                        crate::experimental::ElasticQueryError::Memory(
+                                            crate::experimental::ElasticMemoryError::HardLimit
+                                        )
+                                    )
+                                ))
+                            ));
+                            assert_eq!(
+                                observation.report().outcome,
+                                Some(ElasticQueryOutcome::Memory(
+                                    crate::experimental::ElasticMemoryError::HardLimit
+                                ))
+                            );
+                            assert_eq!(pool.snapshot().granted_bytes, 0);
+                            continue;
+                        }
+                        let output = outcome.unwrap();
+                        assert_eq!(
+                            queued_floor,
+                            output.requirements.startup_bytes().max(1) + planning_bytes
+                        );
+                        if action == "release" {
+                            assert!(output.requirements.startup_bytes() <= 4096);
+                        }
+                        assert_eq!(
+                            output
+                                .output
+                                .rows
+                                .iter()
+                                .map(|row| row["id"].clone())
+                                .collect::<Vec<_>>(),
+                            if action == "advance" {
+                                vec![Value::Int(1), Value::Int(2), Value::Int(3)]
+                            } else {
+                                vec![Value::Int(1), Value::Int(2)]
+                            }
+                        );
+                        // A discarded plan must be re-admitted before rebuilding.
+                        assert!(output.memory.peak_bytes >= 1 << 20);
+                        drop(output);
+                        assert_eq!(pool.snapshot().granted_bytes, 0);
+                        continue;
+                    }
+                    _ => unreachable!(),
+                }
+                assert_eq!(pool.snapshot().pending_queries, 0);
+                drop(other);
+                assert_eq!(pool.snapshot().granted_bytes, 0);
+            }
+        })
+        .unwrap();
+    fixture.close();
+}
+
 #[test]
 fn point_read_and_general_queries_enter_distinct_scheduling_levels() {
     let fixture = Fixture::new();

@@ -133,6 +133,13 @@ pub(super) enum ColumnDefault {
         zoned: bool,
         precision: u8,
     },
+    /// PostgreSQL 18.0 `GENERATED { ALWAYS | BY DEFAULT } AS IDENTITY`.
+    Identity {
+        always: bool,
+        start: i64,
+        increment: i64,
+        next_value: Option<i64>,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -205,8 +212,12 @@ pub(super) struct SearchIndex {
     /// The indexed TEXT column.
     pub column: String,
     /// The analyzer name as `CREATE SEARCH INDEX ... WITH (analyzer = ...)`
-    /// spells it, e.g. `cjk_ngram`.
+    /// spells it, e.g. `cjk_ngram`, `unicode_fold`, or a language name such as
+    /// `german`, `english`, `chinese`, `japanese`, `korean`, `malayalam`, `tamil`, or `hindi`.
     pub analyzer: String,
+    /// Optional `INCLUDE (...)` filter columns for in-index pre-filtering.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub filter_columns: Vec<String>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]

@@ -713,7 +713,7 @@ fn epoch_zero_rejects_a_non_empty_overflow_root_before_artifact_creation() {
     assert!(!directory.exists());
 }
 
-fn encoded_input(
+pub(super) fn encoded_input(
     scalar_type: RelationalScalarType,
     raw: &[u8],
 ) -> (RelationalOverflowExtentInput, RelationalOverflowRef) {
@@ -747,7 +747,7 @@ fn flip_byte(path: &std::path::Path, offset: u64) {
     file.sync_all().unwrap();
 }
 
-fn unique_test_dir(name: &str) -> PathBuf {
+pub(super) fn unique_test_dir(name: &str) -> PathBuf {
     let sequence = TEST_SEQUENCE.fetch_add(1, Ordering::Relaxed);
     std::env::temp_dir().join(format!(
         "hawdb-relational-overflow-{name}-{}-{sequence}",
@@ -872,4 +872,72 @@ fn controlled_root_hydration_admits_input_and_retains_only_decoded_output() {
         drop(root);
         fs::remove_dir_all(directory).unwrap();
     }
+}
+
+#[test]
+fn read_scratch_preserves_admission_and_is_scoped_to_the_reader() {
+    let directory = unique_test_dir("scratch");
+    let config = RelationalOverflowPublicationConfig::default();
+    let (a, first) = encoded_input(RelationalScalarType::Text, &vec![b'x'; 8192]);
+    let (b, second) = encoded_input(RelationalScalarType::Text, &vec![b'y'; 8192]);
+    RelationalOverflowPublisher::new(config)
+        .publish(&directory, 1, 10, None, vec![a, b])
+        .unwrap();
+    let open = || {
+        RelationalOverflowRootReader::open_latest(&directory, config)
+            .unwrap()
+            .unwrap()
+    };
+    let reader = open();
+    let other = open();
+    let mut scratch = OverflowReadScratch::default();
+    let task = RuntimeTaskContext::default();
+    let mut budget = RelationalHydrationBudget::default();
+    for (reference, expected) in [(&first, "x"), (&second, "y"), (&second, "y")] {
+        let value = reader
+            .hydrate_for_read(reference, &mut budget, &task, &mut scratch)
+            .unwrap();
+        assert_eq!(value, RelationalValue::Text(expected.repeat(8192)));
+    }
+    assert_eq!(budget.decompressed_bytes, 3 * 8192);
+    let mut forged = first;
+    forged.uncompressed_bytes -= 1;
+    let before = budget;
+    assert!(matches!(
+        reader.hydrate_for_read(&forged, &mut budget, &task, &mut scratch),
+        Err(RelationalOverflowPublicationError::Corrupt(_))
+    ));
+    assert_eq!(budget, before);
+    let mut limited = RelationalHydrationBudget {
+        max_decompressed_bytes: 8191,
+        ..Default::default()
+    };
+    assert!(reader
+        .hydrate_for_read(&second, &mut limited, &task, &mut scratch)
+        .is_err());
+    assert_eq!(limited.decompressed_bytes, 0);
+    let path = directory.join(relational_overflow_extent_file(1));
+    OpenOptions::new()
+        .write(true)
+        .truncate(true)
+        .open(path)
+        .unwrap();
+    assert!(reader
+        .hydrate_for_read(&second, &mut budget, &task, &mut scratch)
+        .is_ok());
+    assert!(reader
+        .hydrate_for_read(&first, &mut budget, &task, &mut scratch)
+        .is_ok());
+    assert!(other
+        .hydrate_for_read(&second, &mut budget, &task, &mut scratch)
+        .is_err());
+    assert!(reader
+        .hydrate_for_read(
+            &second,
+            &mut budget,
+            &task,
+            &mut OverflowReadScratch::default()
+        )
+        .is_err());
+    fs::remove_dir_all(directory).unwrap();
 }

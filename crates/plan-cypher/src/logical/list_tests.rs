@@ -22,8 +22,14 @@ fn returns(query: &str, scope: &[&str], columns: &[&str]) -> Result<PlannedRetur
         panic!("expected RETURN");
     };
     plan_return_items_with_columns(
-        &scope.iter().map(|name| name.to_string()).collect(),
-        &columns.iter().map(|name| name.to_string()).collect(),
+        &scope
+            .iter()
+            .map(|name| name.to_string())
+            .collect::<BTreeSet<_>>(),
+        &columns
+            .iter()
+            .map(|name| name.to_string())
+            .collect::<BTreeSet<_>>(),
         &projection.items,
         &BTreeMap::from([
             ("limit".to_string(), Value::Int(2)),
@@ -199,7 +205,7 @@ fn list_functions_over_aggregates_project_after_aggregation() {
         panic!("expected aggregate projection");
     };
     assert_eq!(group_keys.len(), 1);
-    assert_eq!(items.len(), 2);
+    assert_eq!(items.len(), 1);
     assert_eq!(
         projections[1].expression,
         ProjectionExpression::ListFunction {
@@ -208,13 +214,13 @@ fn list_functions_over_aggregates_project_after_aggregation() {
         }
     );
     assert_eq!(projections[1].name, "total");
-    assert!(matches!(
-        &projections[2].expression,
+    assert_eq!(
+        projections[2].expression,
         ProjectionExpression::ListFunction {
             function: ListFunction::Head,
-            ..
+            arguments: vec![ProjectionExpression::Column(items[0].name.clone())],
         }
-    ));
+    );
 }
 
 #[test]

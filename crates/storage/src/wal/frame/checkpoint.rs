@@ -81,6 +81,31 @@ impl CheckpointWalFragment<'_> {
     }
 }
 
+pub(crate) fn framed_record_encoded_len(payload_len: usize, position: u64) -> Option<usize> {
+    let remaining_block = WAL_BLOCK_BYTES - (position % WAL_BLOCK_BYTES as u64) as usize;
+    let padding = if remaining_block < WAL_FRAGMENT_HEADER_BYTES {
+        remaining_block
+    } else {
+        0
+    };
+    let first_capacity = if padding != 0 {
+        WAL_BLOCK_BYTES - WAL_FRAGMENT_HEADER_BYTES
+    } else {
+        remaining_block - WAL_FRAGMENT_HEADER_BYTES
+    };
+    let remainder = payload_len.saturating_sub(first_capacity);
+    let more_fragments = if remainder == 0 {
+        0
+    } else {
+        (remainder - 1) / (WAL_BLOCK_BYTES - WAL_FRAGMENT_HEADER_BYTES) + 1
+    };
+    more_fragments
+        .checked_add(1)
+        .and_then(|fragments| fragments.checked_mul(WAL_FRAGMENT_HEADER_BYTES))
+        .and_then(|headers| headers.checked_add(payload_len))
+        .and_then(|bytes| bytes.checked_add(padding))
+}
+
 impl<'a> CheckpointWalFrameStream<'a> {
     pub(crate) fn new(
         generation: u64,
@@ -99,23 +124,12 @@ impl<'a> CheckpointWalFrameStream<'a> {
         } else {
             remaining_block - WAL_FRAGMENT_HEADER_BYTES
         };
-        let remainder = payload.len().saturating_sub(first_capacity);
-        let more_fragments = if remainder == 0 {
-            0
-        } else {
-            (remainder - 1) / (WAL_BLOCK_BYTES - WAL_FRAGMENT_HEADER_BYTES) + 1
-        };
-        let encoded_len = more_fragments
-            .checked_add(1)
-            .and_then(|fragments| fragments.checked_mul(WAL_FRAGMENT_HEADER_BYTES))
-            .and_then(|headers| headers.checked_add(payload.len()))
-            .and_then(|bytes| bytes.checked_add(padding))
-            .ok_or_else(|| {
-                work.record_failure(CheckpointWorkError::Allocation {
-                    bytes: u64::MAX,
-                    reason: "framed WAL byte capacity overflows usize".into(),
-                })
-            })?;
+        let encoded_len = framed_record_encoded_len(payload.len(), position).ok_or_else(|| {
+            work.record_failure(CheckpointWorkError::Allocation {
+                bytes: u64::MAX,
+                reason: "framed WAL byte capacity overflows usize".into(),
+            })
+        })?;
         Ok(Self {
             generation,
             remaining: payload,

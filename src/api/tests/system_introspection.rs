@@ -263,3 +263,117 @@ fn system_sql_fails_closed_when_result_row_budget_is_exceeded() {
         .unwrap();
     assert_eq!(bounded.rows.len(), 2);
 }
+
+#[test]
+fn system_relationship_changefeed_persists_across_reopen_and_enforces_limits() {
+    let disabled_path = unique_test_dir("hawdb_system_rel_changefeed_disabled");
+    {
+        let mut db = Database::open(&disabled_path).unwrap();
+        db.query("CREATE (:Entity {id: 'a'})-[:LINKS {id: 'e1'}]->(:Entity {id: 'b'})")
+            .unwrap();
+        let rows = db
+            .query_sql(
+                "SELECT enabled, retained_mutation_count \
+                 FROM system.search_projection_relationship_changefeed",
+            )
+            .unwrap();
+        assert_eq!(rows.rows[0].get("enabled"), Some(&Value::Bool(false)));
+        assert_eq!(
+            rows.rows[0].get("retained_mutation_count"),
+            Some(&Value::Int(0))
+        );
+        db.checkpoint().unwrap();
+    }
+    let _ = std::fs::remove_dir_all(&disabled_path);
+
+    let enabled_path = unique_test_dir("hawdb_system_rel_changefeed_enabled");
+    let config = DatabaseConfig {
+        capture_relationship_search_changes: true,
+        relationship_change_capture_limits:
+            hawdb_storage::projection::RelationshipChangeCaptureLimits::new(
+                std::num::NonZeroUsize::new(2).unwrap(),
+                std::num::NonZeroUsize::new(1024).unwrap(),
+            ),
+        ..DatabaseConfig::default()
+    };
+    let expected_retained;
+    {
+        let mut db = Database::open_with_config(&enabled_path, config.clone()).unwrap();
+        db.query("CREATE (:Entity {id: 'a'})-[:LINKS {id: 'e1'}]->(:Entity {id: 'b'})")
+            .unwrap();
+        // Updating `id` emits delete of old document id + upsert of physical rel id.
+        db.query("MATCH (:Entity {id: 'a'})-[r:LINKS {id: 'e1'}]->(:Entity {id: 'b'}) SET r.id = 'e1-v2'")
+            .unwrap();
+        let after_rename = db
+            .search_projection_relationship_changes_after(0)
+            .unwrap()
+            .unwrap();
+        assert_eq!(after_rename.len(), 2);
+        match &after_rename[1].changes {
+            hawdb_storage::projection::RelationshipChangeCapture::Captured {
+                upsert_rel_ids,
+                delete_rel_document_ids,
+                ..
+            } => {
+                assert_eq!(upsert_rel_ids.len(), 1);
+                assert_eq!(
+                    delete_rel_document_ids,
+                    &vec!["relationship:LINKS:e1".to_string()]
+                );
+            }
+            other => panic!("expected Captured rename, got {other:?}"),
+        }
+
+        // Exceeding per-commit entry limit (2) produces atomic RequiresRebuild without failing commit.
+        let mut tx = db.begin_transaction().unwrap();
+        tx.query("CREATE (:Entity {id: 'c'})-[:LINKS {id: 'e2'}]->(:Entity {id: 'd'})")
+            .unwrap();
+        tx.query("CREATE (:Entity {id: 'e'})-[:LINKS {id: 'e3'}]->(:Entity {id: 'f'})")
+            .unwrap();
+        tx.query("CREATE (:Entity {id: 'g'})-[:LINKS {id: 'e4'}]->(:Entity {id: 'h'})")
+            .unwrap();
+        tx.commit().unwrap();
+        let status = db
+            .search_projection_relationship_changefeed_status()
+            .unwrap();
+        assert!(status.enabled);
+        assert!(status.first_rebuild_required_mutation_id.is_some());
+        expected_retained = status.retained_mutation_count;
+        db.checkpoint().unwrap();
+    }
+    {
+        let mut db = Database::open_with_config(&enabled_path, config).unwrap();
+        let view = db
+            .query_sql(
+                "SELECT enabled, retained_mutation_count, first_rebuild_required_mutation_id, restart_recoverable \
+                 FROM system.search_projection_relationship_changefeed",
+            )
+            .unwrap();
+        assert_eq!(view.rows.len(), 1);
+        assert_eq!(view.rows[0].get("enabled"), Some(&Value::Bool(true)));
+        assert_eq!(
+            view.rows[0].get("retained_mutation_count"),
+            Some(&Value::Int(expected_retained as i64))
+        );
+        assert!(matches!(
+            view.rows[0].get("first_rebuild_required_mutation_id"),
+            Some(Value::Int(_))
+        ));
+        assert_eq!(
+            view.rows[0].get("restart_recoverable"),
+            Some(&Value::Bool(true))
+        );
+        for dml in [
+            "INSERT INTO system.search_projection_relationship_changefeed (enabled) VALUES (true)",
+            "UPDATE system.search_projection_relationship_changefeed SET enabled = false",
+            "DELETE FROM system.search_projection_relationship_changefeed",
+        ] {
+            let err = db.query_sql(dml).unwrap_err();
+            assert!(
+                err.to_string().contains("read-only"),
+                "expected read-only refusal for {dml}, got: {err}"
+            );
+        }
+    }
+    let _ = std::fs::remove_dir_all(&enabled_path);
+}

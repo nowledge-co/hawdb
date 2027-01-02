@@ -94,6 +94,7 @@ pub(super) fn ready_report() -> SearchCandidateReport {
         retriever_candidate_score_sources: BTreeMap::new(),
         retriever_final_score_sources: BTreeMap::new(),
         fallback_reason_codes: vec!["fixture_fallback".to_string()],
+        text_query_terms_reduced: false,
         empty_reason_codes: Vec::new(),
         truncation_reason_codes: Vec::new(),
         projection_full_reindex_needed: false,

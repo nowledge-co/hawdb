@@ -7,18 +7,27 @@ package(default_visibility = ["//visibility:public"])
 # Cargo dependency resolution or second engine compilation.
 _MOONBIT_DEPS = [
     "//:hawdb",
+    "//bindings/compression-zstd:hawdb_binding_zstd",
     "@crate_index//:serde",
     "@crate_index//:serde_json",
     "@ffi_crates//:base64",
 ]
 
+_MOONBIT_SRCS = [
+    "src/lib.rs",
+    "src/mainline.rs",
+    "src/maintenance.rs",
+    "src/schema.rs",
+    "src/wire.rs",
+]
+
 rust_static_library(
     name = "hawdb_moonbit_static",
-    version = "0.43.1",
+    version = "0.59.0",
     crate_name = "hawdb_moonbit",
     crate_root = "src/lib.rs",
     edition = "2024",
-    srcs = ["src/lib.rs"],
+    srcs = _MOONBIT_SRCS,
     deps = _MOONBIT_DEPS,
 )
 
@@ -26,10 +35,10 @@ rust_static_library(
 # MoonBit objects; actual FFI execution is checked by the MoonBit binary tests.
 rust_test(
     name = "hawdb_moonbit_rust_tests",
-    version = "0.43.1",
+    version = "0.59.0",
     crate_name = "hawdb_moonbit",
     crate_root = "src/lib.rs",
     edition = "2024",
-    srcs = ["src/lib.rs"],
+    srcs = _MOONBIT_SRCS,
     deps = _MOONBIT_DEPS,
 )

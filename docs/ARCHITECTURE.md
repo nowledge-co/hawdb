@@ -712,56 +712,43 @@ labels, properties, correlated columns, and output schema. It is intentionally
 not wired into production SQL lowering until shared logical-plan lowering and
 execution qualification are complete.
 
-### Schema-guided GraphRAG queries
+### Composing host- and LLM-generated graph queries
 
-GraphRAG callers obtain a bounded `GraphRagSchemaContext` from `Database` or a
-pinned `DatabaseReadTransaction`. The context is built only from catalog tokens
-and aggregate graph statistics. It contains ranked labels, relationship types,
-public or observed properties, one-hop routes, and common two-hop paths. It
-never reads node payloads, embeddings, content values, or histogram samples.
+HawDB does not embed an LLM, does not provide a separate GraphRAG interpreter,
+and no longer exposes the removed pre-query schema-context / draft-generation
+wrappers (`GraphRagSchemaContext`, `GraphRagQueryDraft`,
+`graph_rag_schema_context`, `read_generated_graph_rag`, removed in #2504).
+Hosts that generate or compose Cypher or SQL queries submit parameterized
+statements through the normal embedded query runtime (`Database`,
+`DatabaseReadTransaction`, or `EmbeddedStoreHandle`), so parsing, optimization,
+execution profiling, slow-query logging, blackbox aggregation, and
+`EmbeddedReadOptions` / `EmbeddedReadSnapshotBudget` row and payload budgets
+retain their normal ownership.
 
-The default context limits every collection and properties per subject. A
-stable fingerprint covers the returned snapshot and truncation state so a host
-can cache prompt context without confusing two schema views. The compact
-renderer tells a query generator to:
+Because HawDB does not perform stale-schema-context fingerprinting or
+authorization rewriting inside a GraphRAG wrapper, callers composing queries
+must enforce four invariants themselves:
 
-- generate read-only Cypher;
-- parameterize values;
-- use only identifiers present in the context;
-- keep generated traversal bounded to at most two hops.
-
-For callers that can produce structured output, `GraphRagQueryDraft` is the
-preferred boundary. It describes a node, an observed one-hop route, or two
-composable observed routes, plus predicates, projections, and a bounded result
-limit. `GraphRagSchemaContext::generate_query` checks the schema fingerprint,
-identifiers, every route leg, properties, binding scope, predicate shape, and
-limit before rendering parameterized Cypher. The result contains the required
-parameter names and schema-derived scalar or list type requirements. Generated
-queries are opaque outside the core crate, and generation recomputes the
-context fingerprint so callers cannot mutate a returned schema context and
-smuggle invented identifiers into the execution boundary.
-`DatabaseReadTransaction::query_generated_graph_rag` rejects stale schema
-context snapshots and invalid parameter maps before submitting the generated
-Cypher through the normal query runtime.
-
-Application-bound hosts use the same contract through
-`EmbeddedStoreHandle::graph_rag_schema_context` and
-`read_generated_graph_rag`. The handle releases its read lock while the host or
-LLM prepares a draft, then opens a fresh pinned read transaction for execution.
-An intervening graph commit therefore fails closed as a stale schema context.
-The generated query remains subject to `EmbeddedReadOptions` row and payload
-budgets.
-
-Typed two-hop generation validates both one-hop legs independently, including
-the shared intermediate label and both relationship types. It does not infer
-topology from `GraphRagCommonPathSummary`, because that compact summary does not
-preserve the intermediate node and both edge types.
-
-HawDB does not embed an LLM and does not execute generated queries through a
-special GraphRAG interpreter. The host submits generated Cypher through the
-normal query runtime, or through a read transaction when it needs an enforced
-read-only snapshot. Parsing, optimization, execution profiling, slow-query
-logging, and blackbox aggregation therefore retain their normal ownership.
+- **Read-only snapshot pinning and freshness checks**: Run multi-statement
+  read flows inside a single pinned snapshot
+  (`Database::begin_read_transaction` or
+  `EmbeddedStoreHandle::with_bounded_read_snapshot` /
+  `with_bounded_graph_read_snapshot`) so every lookup, expansion, and hydration
+  phase observes one immutable commit epoch. When a host or LLM prepares a
+  query outside the snapshot (releasing the read lock in between), the host
+  must compare `commit_epoch` explicitly or tolerate intervening commits
+  instead of expecting the engine to reject a stale schema context.
+- **Schema and identifier validation**: Validate host- or LLM-produced labels,
+  relationship types, and property identifiers against the application's known
+  catalog/schema allowlist before submitting Cypher or SQL, and bind all
+  untrusted values through query parameters rather than string interpolation.
+- **Canonical authorization and scope predicates**: Include tenant, workspace,
+  space, and visibility predicates in every composed read statement—including
+  on traversed hop endpoints—evaluated against canonical graph properties.
+- **Explicit traversal and output bounds**: Keep variable-length hops bounded,
+  push `LIMIT` into each statement phase, and set explicit row and payload
+  budgets (`EmbeddedReadOptions` / `EmbeddedReadSnapshotBudget`) so oversized
+  results fail closed instead of returning partial context.
 
 ### Cloud semantic seam
 
@@ -1384,117 +1371,68 @@ same rebuild through `LocalQosPolicy` or database-owned `LocalQosScheduler`
 admission for host-owned maintenance loops. `DatabaseReadTransaction::rebuild_search_projection`
 and `DatabaseReadTransaction::repair_search_projection_metadata` derive the same
 projection maintenance inputs from a pinned catalog and graph snapshot.
-`Database::retrieve_knowledge`
-combines the projection report with the current graph commit epoch and a compact
-diagnostics summary. `DatabaseReadTransaction::retrieve_knowledge` uses the same
-caller-owned `SearchIndex` while resolving graph seeds and graph context against
-the pinned catalog and graph snapshot, so retrieval can stay snapshot-stable
-without moving search projection state into the graph store.
-Retrieval callers can pass a rank window through
-`KnowledgeRetrievalRequest` to bound hybrid child retriever participation, pass
-search fusion weights to bias vector or text child retrievers before graph
-context expansion, and pass metadata filters that scope both search hits and
-graph-native seed candidates. Filter keys align with graph-derived
-projection metadata:
-`kind` accepts canonical node labels or lowercase projection names, `external_id`
-maps to the projected node identity (non-empty `id` when present, otherwise the
-canonical node id string) used by search hits and graph context path endpoints,
-`source_id` maps through the same non-empty `source_id`/`thread_id`/`source`
-projection fallback as search documents, and other keys map to same-name scalar
-node properties. `space_id` follows the Nowledge normalized-space rule: missing,
-`NULL`, and empty-string values are scoped as `default`. Returned diagnostics
-preserve the search limit, rank window, search fusion weights, graph seed budget, graph
-context budget, candidate budget, filtered candidate counts, search document
-scope, exact search candidate-set report, search hit count, search truncation flag and reasons, search fallback reasons, graph seed counts,
-graph-seed truncation flag and reasons, graph context path count, fan-out reason
-count, final candidate count, pre-limit merged candidate count, response-level
-candidate truncation flag and reasons, graph-context truncation flag and
-reasons, projection source graph commit epoch, stale projection warnings,
-projection marker warnings, structured projection stale/full-reindex/
-metadata-repair flags and marker reasons, and empty-result reasons. Empty-result reasons
-reuse the search projection report's own empty-result reasons, distinguishing
-empty projections, metadata-filter misses, no matching rows, search fallback
-causes such as empty text queries, missing or incompatible query embeddings, or
-empty vector rows, and request-budget causes such as search limit zero, disabled
-graph seed retrievers, or response-level candidate limit zero. This keeps
-Knowledge Retrieval as the
-primary application-facing path while preserving the rule that search artifacts
-are rebuildable and outside the graph WAL.
 
-`Database::retrieve_knowledge` also includes a bounded graph-native seed
-retriever over canonical nodes. `KnowledgeRetrievalRequest::graph_seed_limit`
-controls the budget. A limit of zero disables the graph seed leg; otherwise the
-facade matches query tokens against stable graph properties such as `id`,
-`title`, `name`, `summary`, `content`, `body`, and `text`, then returns
-deterministically scored `KnowledgeGraphSeed` entries with canonical entity
-snapshots and matched property names. This gives the retriever DAG an explicit
-graph child even when the caller has no usable search projection.
-At the knowledge facade level, `KnowledgeRetrieverReport` normalizes child
-retriever diagnostics for vector, text, and graph seed legs: availability,
-candidate count, optional limit, optional rank window, optional fusion weight,
-child output candidate set, fallback reasons, truncation flag, truncation
-reasons, and top candidate rank, score, provenance metadata, canonical node ID,
-matched spans, and graph context path count are exposed in one place.
-Retrieval diagnostics also report distinct graph-context node count and
-relationship count, matching the bounded traversal diagnostics used by typed
-knowledge navigation, and distinguish disabled graph-context budgets from
-runtime fan-out truncation through graph-context fallback reasons.
-Search child top candidates also carry projection freshness, while graph seed
-top candidates leave it empty because they are read directly from canonical
-graph state. Search child reports distinguish rank-window trimming from
-search-limit truncation and expose their vector/text fusion weights, while graph
-seed reports record graph-seed limit truncation and disabled-by-limit fallback
-reasons.
-`KnowledgeCandidate` then projects returned search hits and graph-native seeds
-into one application-facing candidate surface. Each candidate records its source
-leg, source-local rank, merged source legs, combined score, score breakdown,
-optional canonical node ID, optional canonical entity snapshot, optional search
-evidence summary, matched projection spans, matched graph properties, and
-graph-context path count. The canonical node ID is explicit so callers do not
-treat search projection hit IDs as stable graph identity.
-Search-hit and graph-seed
-candidates that resolve to the same canonical node are merged by graph identity,
-with the search hit kept as the primary leg and the graph seed recorded in
-`merged_sources`. `KnowledgeCandidateScoringPolicy` currently supports default
-max scoring and weighted sum scoring over search and graph-seed scores, giving
-future rerank policies a stable hook while preserving per-leg score provenance.
-`KnowledgeRetrievalRequest::candidate_limit` applies a response-level candidate
-budget after this merge and reports a fan-out reason when the budget truncates
-the merged candidate set. This gives the future retriever DAG a typed candidate
-boundary without making the search projection part of canonical graph state.
-The execution contract is an explicit
-`search_candidate -> metadata_filter -> authorized_graph_expand -> rerank ->
-top_k -> canonical_hydration` pipeline. Search identities and graph-seed
-candidates retain only compact canonical IDs through reranking. Canonical
-entity snapshots and graph-context payloads are constructed after TopK, under
-one query-rooted retained-memory ledger and one result-payload budget. Graph
-expansion rechecks canonical scope metadata and propagates `space_id`,
-`tenant_id`, `workspace_id`, and `visibility` boundaries to adjacent nodes.
-`KnowledgeRetrievalPipelineReport` makes the completed stage order, graph
-snapshot epoch, tracked peak, result bytes, and post-TopK hydration counts
-observable. The full contract and its formal refinement are specified in
-`docs/specs/KNOWLEDGE_RETRIEVAL_PIPELINE_SPEC.md` and
-`docs/tla/HawDBKnowledgeRetrievalPipeline.tla`.
+Application-facing retrieval composes typed projection candidate reads with
+parameterized Cypher/SQL over one pinned canonical snapshot rather than routing
+through a hardcoded multi-stage facade:
 
-The same facade performs bounded multi-hop graph context
-expansion for returned search hits whose projection metadata maps back to a
-canonical graph node and for graph-native seeds matched directly from canonical
-nodes. The result includes hop number, source/target node labels, external IDs,
-relationship type, path direction, and fan-out reasons when the configured graph
-context limit cuts expansion short. Graph context relationship de-duplication is
-scoped by retriever seed ID, so the same canonical relationship may explain a
-search-hit seed and a graph-native seed independently when both map to the same
-canonical node. This keeps per-retriever explanation counts stable while the
-global graph-context budget still bounds emitted paths. This gives RAG callers
-graph evidence paths without issuing ad hoc Cypher for common neighborhood and
-short-path context, including pure graph-seed retrieval when no search
-projection is available. Graph context path segments carry relationship
-properties so source-provenance, weight, and temporal edge metadata remain
-available to callers. It also returns `KnowledgeEvidence` summaries that bind each
-search hit to its projection kind, external ID, source ID, canonical node ID,
-matched terms, score components, ranks, and graph context path count. This keeps
-raw evidence provenance explicit even though the search projection remains
-outside canonical graph storage.
+- **Candidate generation**: Callers execute bounded lexical, vector, or hybrid
+  candidate reads through `EmbeddedStoreHandle::search_candidates` /
+  `EmbeddedReadSnapshot::search_candidates` (with `SearchCandidateRequest`,
+  projection metadata filters, optional rank windows, fusion weights, and
+  explicit `SearchCandidateOutput` coverage/truncation reporting) or inline
+  search procedures (`CALL text_search(...)` / `CALL vector_search(...)` /
+  `CALL hybrid_search(...)`). Search projection reports expose
+  `SearchProjectionFreshness` (`source_graph_commit_epoch`, lifecycle markers,
+  and backend/truncation diagnostics) while keeping search artifacts rebuildable
+  and outside the canonical graph WAL.
+- **Canonical rebinding, expansion, scoring, and hydration**: Callers compose
+  small, bounded, parameterized Cypher/SQL statements inside
+  `EmbeddedStoreHandle::with_bounded_read_snapshot` (or a pinned
+  `DatabaseReadTransaction`) using `QueryRequest` (with declarative
+  `ScoringSpec` / `ScoringProgram` or a host-supplied `HostScorer` where custom
+  scoring is needed) so candidate rebinding, neighborhood/path expansion, and
+  post-TopK hydration run through the shared planner, optimizer, executor, and
+  cumulative `EmbeddedReadSnapshotBudget` / `QueryStreamOptions` budgets.
+
+When composing projection candidate reads with canonical graph queries, callers
+must implement the following snapshot and authorization checks explicitly:
+
+- **Single-snapshot pinning and freshness checks**: Run search candidate
+  generation and canonical graph hydration inside one
+  `EmbeddedStoreHandle::with_bounded_read_snapshot` callback (which pins both
+  the immutable graph/relational snapshot and the published search projection
+  generation under one cumulative budget). Because the search projection is
+  asynchronous derived state, compare the projection's
+  `source_graph_commit_epoch` against the pinned graph snapshot's `commit_epoch`
+  whenever freshness guarantees or stale-projection warnings matter, and treat
+  any search hit that fails to match a canonical node in the pinned graph
+  snapshot as projection residue to discard rather than canonical state.
+- **Canonical authorization-scope enforcement**: Projection metadata filters
+  narrow candidate generation, but stale or mismatched projection metadata must
+  never authorize graph reads. Re-check canonical scope predicates (`space_id`
+  with Nowledge's normalized-space rule where missing, `NULL`, and empty string
+  map to `default`, plus `tenant_id`, `workspace_id`, and `visibility`) against
+  canonical graph nodes both when rebinding search seeds and on every neighbor
+  reached during graph expansion.
+- **Bounded TopK before hydration and fail-closed budgets**: Push explicit
+  `LIMIT` and hop bounds into each Cypher/SQL phase, hydrate canonical node and
+  relationship payloads only after candidate selection/TopK, and configure
+  `EmbeddedReadSnapshotBudget` / `EmbeddedReadOptions` /
+  `DatabaseConfig::max_read_result_payload_bytes` so memory or payload budget
+  exhaustion fails closed without returning partial context.
+
+> **Historical note**: Earlier revisions exposed a fixed six-stage
+> `Database::retrieve_knowledge` / `DatabaseReadTransaction::retrieve_knowledge`
+> / `EmbeddedStoreHandle::retrieve_knowledge` facade (`KnowledgeRetrievalRequest`,
+> `KnowledgeCandidate`, `KnowledgeEvidence`, `KnowledgeGraphSeed`,
+> `KnowledgeRetrieverReport`, `KnowledgeRetrievalPipelineReport`), which was
+> removed in #2504 in favor of composable `search_candidates` + parameterized
+> Cypher/SQL. The old six-stage contract in
+> `docs/specs/KNOWLEDGE_RETRIEVAL_PIPELINE_SPEC.md` and
+> `docs/tla/HawDBKnowledgeRetrievalPipeline.tla` is retained as a historical
+> specification and formal reference for stage ordering, snapshot binding,
+> authorization re-checking, and fail-closed budgets.
 
 For resource-constrained embedded deployments, the application can update the
 caller-owned search projection incrementally from canonical graph changes.

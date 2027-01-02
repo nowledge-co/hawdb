@@ -1,6 +1,6 @@
 [package]
 name = "hawdb"
-version = "0.43.1"
+version = "0.59.0"
 edition = "2024"
 rust-version = "1.97.1"
 license = "Apache-2.0"
@@ -9,13 +9,19 @@ repository = "https://github.com/nowledge-co/hawdb"
 homepage = "https://hawdb.ai"
 readme = "README.md"
 exclude = [
+  "/bindings/compression-zstd/**",
   "/bindings/node/**",
   "/experiments/bftree-mvcc/**",
   "/tools/mvcc-fuzz/**",
   "/tools/shiro/**",
   "/tools/query-workloads/**",
   "/tools/query-lab/**",
+  "/tools/perf-bench/**",
+  "/tools/oltp/**",
+  "/tools/graph-bench/**",
   "/tests/pg-regress/**",
+  "/tests/zstd-consumer/**",
+  "/tests/compression-consumer/**",
   "/crates/fuzz/**",
   "/crates/test-contracts/**",
   # Python integration packages build from their own directories, outside the
@@ -23,49 +29,50 @@ exclude = [
   "/integrations/**",
   # Benchmark evidence stays in the repository, outside the crates.io archive.
   "/docs/benchmarks/**",
+  # Docusaurus documentation site stays outside the crates.io archive.
+  "/doc/**",
 ]
 
 [dependencies]
 getrandom = "0.4"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
-hawdb-core = { path = "crates/core", version = "0.43.1" }
-hawdb-bootstrap = { path = "crates/bootstrap", version = "0.43.1" }
-hawdb-artifact = { path = "crates/artifact", version = "0.43.1" }
-hawdb-compat = { path = "crates/compat", version = "0.43.1" }
-hawdb-nowledge-contracts = { path = "crates/nowledge-contracts", version = "0.43.1" }
-hawdb-analytics = { path = "crates/analytics", version = "0.43.1" }
-hawdb-cypher = { path = "crates/cypher", version = "0.43.1" }
-hawdb-ddl = { path = "crates/ddl", version = "0.43.1" }
-hawdb-evidence = { path = "crates/evidence", version = "0.43.1" }
-hawdb-explain = { path = "crates/explain", version = "0.43.1" }
-hawdb-executor = { path = "crates/executor", version = "0.43.1" }
-hawdb-fuzz-contracts = { path = "crates/fuzz-contracts", version = "0.43.1" }
-hawdb-integrity = { path = "crates/integrity", version = "0.43.1" }
-hawdb-optimizer = { path = "crates/optimizer", version = "0.43.1" }
-hawdb-optimizer-relational = { path = "crates/optimizer-relational", version = "0.43.1" }
-hawdb-plan-cache = { path = "crates/plan-cache", version = "0.43.1" }
-hawdb-plan-cypher = { path = "crates/plan-cypher", version = "0.43.1" }
-hawdb-qos = { path = "crates/qos", version = "0.43.1" }
-hawdb-query = { path = "crates/query", version = "0.43.1" }
-hawdb-readiness = { path = "crates/readiness", version = "0.43.1" }
-hawdb-relational = { path = "crates/relational", version = "0.43.1" }
-hawdb-resource-profile = { path = "crates/resource-profile", version = "0.43.1" }
-hawdb-route-ownership = { path = "crates/route-ownership", version = "0.43.1" }
-hawdb-scheduler = { path = "crates/scheduler", version = "0.43.1" }
-hawdb-search = { path = "crates/search", version = "0.43.1", default-features = false }
-hawdb-runtime-tokio = { path = "crates/runtime-tokio", version = "0.43.1", optional = true }
-hawdb-sql = { path = "crates/sql", version = "0.43.1" }
-hawdb-storage = { path = "crates/storage", version = "0.43.1" }
-hawdb-system-sql = { path = "crates/system-sql", version = "0.43.1" }
-hawdb-vector-projection = { path = "crates/vector-projection", version = "0.43.1", optional = true }
-zstd = "0.14.3"
+hawdb-core = { path = "crates/core", version = "0.59.0" }
+hawdb-bootstrap = { path = "crates/bootstrap", version = "0.59.0", optional = true }
+hawdb-artifact = { path = "crates/artifact", version = "0.59.0" }
+hawdb-compat = { path = "crates/compat", version = "0.59.0", optional = true }
+hawdb-analytics = { path = "crates/analytics", version = "0.59.0" }
+hawdb-cypher = { path = "crates/cypher", version = "0.59.0" }
+hawdb-ddl = { path = "crates/ddl", version = "0.59.0" }
+hawdb-evidence = { path = "crates/evidence", version = "0.59.0" }
+hawdb-explain = { path = "crates/explain", version = "0.59.0" }
+hawdb-executor = { path = "crates/executor", version = "0.59.0" }
+hawdb-fuzz-contracts = { path = "crates/fuzz-contracts", version = "0.59.0", optional = true }
+hawdb-integrity = { path = "crates/integrity", version = "0.59.0" }
+hawdb-optimizer = { path = "crates/optimizer", version = "0.59.0" }
+hawdb-optimizer-relational = { path = "crates/optimizer-relational", version = "0.59.0" }
+hawdb-plan-cache = { path = "crates/plan-cache", version = "0.59.0" }
+hawdb-plan-cypher = { path = "crates/plan-cypher", version = "0.59.0" }
+hawdb-qos = { path = "crates/qos", version = "0.59.0" }
+hawdb-query = { path = "crates/query", version = "0.59.0" }
+hawdb-readiness = { path = "crates/readiness", version = "0.59.0", optional = true }
+hawdb-relational = { path = "crates/relational", version = "0.59.0" }
+hawdb-resource-profile = { path = "crates/resource-profile", version = "0.59.0" }
+hawdb-route-ownership = { path = "crates/route-ownership", version = "0.59.0", optional = true }
+hawdb-scheduler = { path = "crates/scheduler", version = "0.59.0" }
+hawdb-search = { path = "crates/search", version = "0.59.0", default-features = false }
+hawdb-runtime-tokio = { path = "crates/runtime-tokio", version = "0.59.0", optional = true }
+hawdb-sql = { path = "crates/sql", version = "0.59.0" }
+hawdb-storage = { path = "crates/storage", version = "0.59.0", default-features = false }
+hawdb-system-sql = { path = "crates/system-sql", version = "0.59.0" }
+hawdb-vector-projection = { path = "crates/vector-projection", version = "0.59.0", optional = true }
 unicode-width = "0.2"
-hawdb-telemetry = { path = "crates/telemetry", version = "0.43.1" }
+hawdb-telemetry = { path = "crates/telemetry", version = "0.59.0" }
 
 [dev-dependencies]
+zstd = "0.14.3"
 libc = "0.2"
-hawdb-storage = { path = "crates/storage", version = "0.43.1", features = ["test-support"] }
+hawdb-storage = { path = "crates/storage", version = "0.59.0", default-features = false, features = ["test-support", "test-zstd"] }
 
 [target.'cfg(any(target_os = "linux", target_os = "macos", windows))'.dev-dependencies]
 memmap2 = "0.9.11"
@@ -75,10 +82,13 @@ wasm-bindgen = "0.2.126"
 wasm-bindgen-test = "0.3"
 
 [features]
+# Test fixtures only. Production hosts register their own implementation.
+test-zstd = ["hawdb-storage/test-zstd"]
 default = [
   "background-maintenance",
   "full-text-search",
   "graph-analytics",
+  "nowledge-integration",
   "tokio-runtime",
   "vector-search",
 ]
@@ -86,6 +96,13 @@ acl = ["hawdb-search/acl"]
 background-maintenance = ["hawdb-search/background-maintenance"]
 full-text-search = ["hawdb-search/full-text-search"]
 graph-analytics = ["hawdb-search/graph-analytics"]
+nowledge-integration = [
+  "dep:hawdb-bootstrap",
+  "dep:hawdb-compat",
+  "dep:hawdb-fuzz-contracts",
+  "dep:hawdb-readiness",
+  "dep:hawdb-route-ownership",
+]
 vector-search = ["hawdb-search/vector-search", "dep:hawdb-vector-projection", "hawdb-vector-projection/storage-io"]
 loom-tests = ["hawdb-system-sql/loom-tests"]
 opentelemetry = ["hawdb-telemetry/opentelemetry"]
@@ -99,7 +116,6 @@ members = [
   "crates/bootstrap",
   "crates/artifact",
   "crates/compat",
-  "crates/nowledge-contracts",
   "crates/core",
   "crates/cypher",
   "crates/ddl",
@@ -129,6 +145,8 @@ members = [
   "crates/sql",
   "crates/sql-syntax",
   "crates/storage",
+  "crates/storage-codec",
+  "crates/storage-contracts",
   "crates/system-sql",
   "crates/telemetry",
   "crates/runtime-tokio",
@@ -139,7 +157,7 @@ members = [
 resolver = "2"
 
 [workspace.package]
-version = "0.43.1"
+version = "0.59.0"
 edition = "2024"
 rust-version = "1.97.1"
 license = "Apache-2.0"
@@ -147,12 +165,58 @@ description = "An embedded Rust graph database for local data-plane workloads"
 repository = "https://github.com/nowledge-co/hawdb"
 homepage = "https://hawdb.ai"
 
+[lints]
+workspace = true
+
+[workspace.lints.rust]
+unfulfilled_lint_expectations = "warn"
+
+[workspace.lints.clippy]
+await_holding_lock = "warn"
+await_holding_refcell_ref = "warn"
+cloned_instead_of_copied = "warn"
+dbg_macro = "warn"
+empty_drop = "warn"
+float_cmp_const = "warn"
+imprecise_flops = "warn"
+large_futures = "warn"
+large_stack_frames = "warn"
+mixed_read_write_in_expression = "warn"
+non_send_fields_in_send_ty = "warn"
+rc_mutex = "warn"
+read_zero_byte_vec = "warn"
+rest_pat_in_fully_bound_structs = "warn"
+significant_drop_in_scrutinee = "warn"
+todo = "warn"
+undocumented_unsafe_blocks = "warn"
+unimplemented = "warn"
+unused_peekable = "warn"
+unused_result_ok = "warn"
+
+[[bin]]
+name = "hawdb"
+path = "src/main.rs"
+required-features = ["nowledge-integration"]
+
+[[bin]]
+name = "hawdb-shadow-self"
+path = "src/bin/hawdb-shadow-self.rs"
+required-features = ["nowledge-integration"]
+
+[[example]]
+name = "nowledge_previous_wrapper_shadow_adapter"
+required-features = ["nowledge-integration"]
+
 [[bench]]
 name = "optimizer_smoke"
 harness = false
 
 [[bench]]
 name = "property_proofs"
+harness = false
+
+[[bench]]
+name = "plan_cache_hit_hotpath"
 harness = false
 
 [[example]]
@@ -200,6 +264,11 @@ harness = false
 [[bench]]
 name = "search_mutation"
 harness = false
+
+[[bench]]
+name = "search_burst_write"
+harness = false
+required-features = ["nowledge-integration"]
 
 [[bench]]
 name = "search_generation"
@@ -351,6 +420,7 @@ harness = false
 [[bench]]
 name = "mem_query_concurrency"
 harness = false
+required-features = ["nowledge-integration"]
 
 [[bench]]
 name = "mem_query_resources"
@@ -371,3 +441,12 @@ harness = false
 [[bench]]
 name = "joint_ndv_planning"
 harness = false
+
+[[bench]]
+name = "concurrent_read_hotpaths"
+harness = false
+
+[[bench]]
+name = "embedded_store_checkpoint_tail"
+harness = false
+required-features = ["nowledge-integration"]

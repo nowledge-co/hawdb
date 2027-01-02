@@ -145,8 +145,8 @@ fn set<'a>(context: QueryContext<'a>, scratch: &'a ScratchDirectory) -> SpilledC
         blocks.push(CandidateBlock {
             layer: 0,
             segment_id: segment_id as u64,
-            first_document_id: id.into(),
-            last_document_id: id.into(),
+            first_document_id: id,
+            last_document_id: id,
             offset,
             length: bytes.len() as u64,
             cardinality: 1,
@@ -159,7 +159,7 @@ fn set<'a>(context: QueryContext<'a>, scratch: &'a ScratchDirectory) -> SpilledC
         blocks,
         cardinality: 2,
         max_block_bytes: 1024,
-        cache: Mutex::new(None),
+        cache: Mutex::new(CacheState::default()),
         _memory: None,
     }
 }
@@ -197,13 +197,13 @@ fn candidate_ordinals_over_working_budget_are_a_typed_refusal() {
     with_query(|_, _, _, context, scratch| {
         let set = set(context, scratch);
         let mut metrics = SearchOutOfCoreMetrics::default();
-        let (_, required) = set.vector_allowlist_layout(0).unwrap();
+        let (_, _, required) = set.vector_allowlist_layout(0).unwrap();
         // One byte short of the allowlist and its largest block is a resource
         // refusal naming the option the caller says bound it (#1767).
         let Err(error) = set.vector_ordinals_for_layer(
             0,
             required - 1,
-            "VectorSearchExecutionOptions.max_working_bytes",
+            hawdb_core::ResourceBudgetOption::VectorSearchExecutionOptionsMaxWorkingBytes,
             Some(context.task),
             &mut metrics,
         ) else {
@@ -219,7 +219,7 @@ fn candidate_ordinals_over_working_budget_are_a_typed_refusal() {
                 assert_eq!(details.budget, required - 1);
                 assert_eq!(
                     details.budget_option,
-                    "VectorSearchExecutionOptions.max_working_bytes"
+                    hawdb_core::ResourceBudgetOption::VectorSearchExecutionOptionsMaxWorkingBytes
                 );
             }
             other => panic!("{other:?}"),
@@ -238,7 +238,7 @@ fn candidate_ordinals_keep_funding_after_spill_closes() {
             .vector_ordinals_for_layer(
                 0,
                 1024,
-                "SearchOutOfCoreConfig.max_vector_search_working_bytes",
+                hawdb_core::ResourceBudgetOption::SearchOutOfCoreConfigMaxVectorSearchWorkingBytes,
                 Some(context.task),
                 &mut metrics,
             )
@@ -344,4 +344,286 @@ fn cancelled_candidate_spill_retains_funded_debt_until_fresh_original_cleanup() 
     }
     drop(parent);
     assert_eq!(project.metrics().open, 0);
+}
+
+#[test]
+fn visibility_only_all_vector_candidate_scan_skips_metadata_blocks() {
+    let dir = Directory(crate::test_temp_dir().join(format!(
+        "candidate-vec-head-{}",
+        hawdb_core::generate_uuidv7().unwrap()
+    )));
+    std::fs::create_dir(&dir.0).unwrap();
+    let row = |id: u64, seed: f32| crate::SearchProjectionRow {
+        kind: crate::SearchProjectionKind::Memory,
+        external_id: format!("{id:04}"),
+        title: format!("doc {id}"),
+        body: format!("body {id}"),
+        embedding: Some(vec![seed, 1.0 - seed, 0.5, 0.25]),
+        source_id: None,
+        metadata: BTreeMap::from([("team".to_string(), "alpha".to_string())]),
+    };
+    let mut writer = SearchOutOfCoreGenerationWriter::create(&dir.0, Default::default()).unwrap();
+    let mut expected_ids = BTreeSet::new();
+    for id in 0..8u64 {
+        let doc = row(id, (id as f32 + 1.0) / 10.0).into_document();
+        expected_ids.insert(doc.id.clone());
+        writer.push(doc).unwrap();
+    }
+    writer.finish().unwrap();
+
+    // Update doc 1 and delete doc 2 so visibility retractions are non-empty.
+    let updated = row(1, 0.9);
+    expected_ids.remove("memory:0002");
+    let reader = SearchOutOfCoreReader::open(&dir.0).unwrap();
+    SearchOutOfCoreGenerationWriter::prepare_delta(
+        &reader,
+        crate::SearchProjectionDelta {
+            upserts: vec![updated],
+            deletes: vec!["memory:0002".to_string()],
+            ..Default::default()
+        },
+        Default::default(),
+    )
+    .unwrap()
+    .finish()
+    .unwrap();
+    drop(reader);
+
+    let reader = SearchOutOfCoreReader::open(&dir.0).unwrap();
+    assert!(!reader.visibility.is_empty());
+    let empty_filters = BTreeMap::new();
+    let predicates =
+        hawdb_optimizer_predicate::SearchPredicateSet::from_metadata_filters(&empty_filters)
+            .unwrap();
+    let mut report = SearchPredicatePushdownReport::default();
+    let mut metrics = SearchOutOfCoreMetrics::default();
+    let set = reader
+        .build_candidate_set(
+            CandidateFilter {
+                predicates: &predicates,
+                typed_predicates: None,
+                eligible: None,
+                overlay: None,
+            },
+            &mut report,
+            &mut metrics,
+            None,
+            None,
+            super::super::query_output::Memory(None),
+        )
+        .unwrap();
+    assert_eq!(metrics.metadata_segment_bytes_read, 0);
+    assert!(metrics.vector_segment_bytes_read > 0);
+    let actual_ids = set
+        .entries_for_test()
+        .into_iter()
+        .map(|(_, _, id, ordinal)| {
+            assert!(ordinal.is_some());
+            id
+        })
+        .collect::<BTreeSet<_>>();
+    assert_eq!(actual_ids, expected_ids);
+}
+
+#[test]
+#[cfg(feature = "vector-search")]
+fn candidate_block_reads_reuse_single_buffer_across_multiple_blocks() {
+    with_query(|_, _, memory, context, scratch| {
+        let baseline = memory.ledger.snapshot().used_bytes;
+        let mut buffer = BlockBuffer::default();
+        let first_ptr = buffer.prepare(18, Some(context)).unwrap().as_ptr();
+        let shrunk_ptr = buffer.prepare(14, Some(context)).unwrap().as_ptr();
+        assert_eq!(shrunk_ptr, first_ptr);
+        let regrown_ptr = buffer.prepare(16, Some(context)).unwrap().as_ptr();
+        assert_eq!(regrown_ptr, first_ptr);
+        assert_eq!(buffer.values.capacity(), 18);
+        assert_eq!(memory.ledger.snapshot().used_bytes, baseline + 18);
+        let larger = buffer.prepare(24, Some(context)).unwrap();
+        assert_eq!(larger.len(), 24);
+        assert_eq!(buffer.values.capacity(), 24);
+        assert_eq!(memory.ledger.snapshot().used_bytes, baseline + 24);
+        drop(buffer);
+        assert_eq!(memory.ledger.snapshot().used_bytes, baseline);
+
+        let mut file =
+            SpillFile::create(&Default::default(), Some(context), Some(scratch), true).unwrap();
+        let ids = ["a", "bbbbb", "ccc", "dddddddddd"];
+        let mut blocks = Vec::new();
+        let mut offset = 0u64;
+        let mut total_bytes = 0u64;
+        for (segment_id, id) in ids.into_iter().enumerate() {
+            let mut bytes = Vec::new();
+            bytes.extend_from_slice(&(id.len() as u32).to_le_bytes());
+            bytes.extend_from_slice(id.as_bytes());
+            bytes.extend_from_slice(&(segment_id as u64).to_le_bytes());
+            file.write_all(&bytes).unwrap();
+            blocks.push(CandidateBlock {
+                layer: 0,
+                segment_id: segment_id as u64,
+                first_document_id: id,
+                last_document_id: id,
+                offset,
+                length: bytes.len() as u64,
+                cardinality: 1,
+            });
+            offset += bytes.len() as u64;
+            total_bytes += bytes.len() as u64;
+        }
+        file.sync_all().unwrap();
+        let set = SpilledCandidateSet {
+            file,
+            blocks,
+            cardinality: ids.len(),
+            max_block_bytes: 1024,
+            cache: Mutex::new(CacheState::default()),
+            _memory: None,
+        };
+        let mut metrics = SearchOutOfCoreMetrics::default();
+        let (_, max_block_bytes, required) = set.vector_allowlist_layout(0).unwrap();
+        assert_eq!(max_block_bytes, (4 + ids[3].len() + 8) as u64);
+        let ordinals = set
+            .vector_ordinals_for_layer(
+                0,
+                required,
+                hawdb_core::ResourceBudgetOption::SearchOutOfCoreConfigMaxVectorSearchWorkingBytes,
+                Some(context.task),
+                &mut metrics,
+            )
+            .unwrap();
+        assert_eq!(ordinals.values, [0, 1, 2, 3]);
+        assert_eq!(metrics.candidate_block_reads, ids.len() as u64);
+        assert_eq!(metrics.candidate_bytes_read, total_bytes);
+        for id in ids {
+            assert!(set.contains(id, &mut metrics).unwrap());
+        }
+        assert!(!set.contains("zzz", &mut metrics).unwrap());
+        assert_eq!(metrics.candidate_block_reads, (ids.len() * 2) as u64);
+        assert_eq!(metrics.candidate_bytes_read, total_bytes * 2);
+        drop(set);
+        assert_eq!(
+            memory.ledger.snapshot().used_bytes,
+            baseline + ordinals.capacity() * size_of::<u64>()
+        );
+        drop(ordinals);
+        assert_eq!(memory.ledger.snapshot().used_bytes, baseline);
+    });
+}
+
+#[test]
+fn encoded_capacity_target_respects_estimate_limit_budget_and_overflow() {
+    // First entry with known count sizes once to avoid doubling reallocs.
+    assert_eq!(
+        encoded_capacity_target(true, 0, 25, 25, Some(256), 1 << 20, Some(1 << 20)),
+        6_400
+    );
+    // Clamped to max_candidate_block_bytes.
+    assert_eq!(
+        encoded_capacity_target(true, 0, 25, 25, Some(256), 1_000, Some(1 << 20)),
+        1_000
+    );
+    // Oversized single entry still reaches caller's block-limit refusal.
+    assert_eq!(
+        encoded_capacity_target(true, 0, 120, 120, Some(10), 100, Some(1 << 20)),
+        120
+    );
+    // Tight budget caps overestimate to available_bytes without failing early.
+    assert_eq!(
+        encoded_capacity_target(true, 0, 25, 25, Some(256), 1 << 20, Some(100)),
+        100
+    );
+    // When available < required, pass required so admission refuses cleanly.
+    assert_eq!(
+        encoded_capacity_target(true, 0, 25, 25, Some(256), 1 << 20, Some(10)),
+        25
+    );
+    // Multiplication overflow falls back to doubling safely.
+    assert_eq!(
+        encoded_capacity_target(true, 32, 25, 64, Some(usize::MAX), 1 << 20, None),
+        64
+    );
+    // Non-empty buffer keeps doubling bounded by limit.
+    assert_eq!(
+        encoded_capacity_target(false, 100, 25, 110, Some(1_000), 180, Some(1 << 20)),
+        180
+    );
+    // Unadmitted query (available_bytes = None) uses exact estimate bounded by limit.
+    assert_eq!(
+        encoded_capacity_target(true, 0, 25, 25, Some(32), 1 << 20, None),
+        800
+    );
+}
+
+#[test]
+fn encoded_candidate_block_presize_preserves_bytes_and_tight_budget_admission() {
+    let dir = Directory(crate::test_temp_dir().join(format!(
+        "candidate-presize-{}",
+        hawdb_core::generate_uuidv7().unwrap()
+    )));
+    std::fs::create_dir(&dir.0).unwrap();
+    let row = |id: u64| crate::SearchProjectionRow {
+        kind: crate::SearchProjectionKind::Memory,
+        external_id: format!("{id:06}"),
+        title: format!("doc {id}"),
+        body: format!("body {id}"),
+        embedding: Some(vec![(id as f32 + 1.0) / 100.0, 0.5, 0.25, 0.125]),
+        source_id: None,
+        metadata: BTreeMap::from([("bucket".to_string(), format!("b{}", id % 4))]),
+    };
+    let mut writer = SearchOutOfCoreGenerationWriter::create(&dir.0, Default::default()).unwrap();
+    for id in 0..64u64 {
+        writer.push(row(id).into_document()).unwrap();
+    }
+    writer.finish().unwrap();
+    let reader = SearchOutOfCoreReader::open(&dir.0).unwrap();
+
+    // Indexed postings path produces exact sorted entries and identical bytes.
+    let filters = BTreeMap::from([("bucket".to_string(), "b1".to_string())]);
+    let predicates =
+        hawdb_optimizer_predicate::SearchPredicateSet::from_metadata_filters(&filters).unwrap();
+    let mut report = SearchPredicatePushdownReport::default();
+    let mut metrics = SearchOutOfCoreMetrics::default();
+    let set = reader
+        .build_candidate_set(
+            CandidateFilter {
+                predicates: &predicates,
+                typed_predicates: None,
+                eligible: None,
+                overlay: None,
+            },
+            &mut report,
+            &mut metrics,
+            None,
+            None,
+            super::super::query_output::Memory(None),
+        )
+        .unwrap();
+    let entries = set.entries_for_test();
+    assert_eq!(entries.len(), 16);
+    assert_eq!(entries[0].2, "memory:000001");
+    assert_eq!(entries[15].2, "memory:000061");
+
+    // Admitted query path under tight memory settles ledger usage to 0.
+    with_query(|_, _, memory, context, scratch| {
+        let baseline = memory.ledger.snapshot().used_bytes;
+        let mut report = SearchPredicatePushdownReport::default();
+        let mut metrics = SearchOutOfCoreMetrics::default();
+        let admitted = reader
+            .build_candidate_set(
+                CandidateFilter {
+                    predicates: &predicates,
+                    typed_predicates: None,
+                    eligible: None,
+                    overlay: None,
+                },
+                &mut report,
+                &mut metrics,
+                Some(context),
+                Some(scratch),
+                super::super::query_output::Memory(None),
+            )
+            .unwrap();
+        assert_eq!(admitted.entries_for_test(), entries);
+        drop(admitted);
+        assert_eq!(memory.ledger.snapshot().used_bytes, baseline);
+    });
 }

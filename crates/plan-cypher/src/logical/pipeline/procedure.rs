@@ -519,5 +519,11 @@ fn collect_algorithm_return_columns(
             }
         },
         ReturnExpressionKind::Path(_) => {}
+        other => {
+            other.all_children(|child| {
+                collect_algorithm_return_columns(child, names);
+                true
+            });
+        }
     }
 }

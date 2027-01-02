@@ -166,6 +166,82 @@ fn exact_distance_measurement() {
     }
 }
 
+#[test]
+#[ignore = "manual release batched distance comparison; not a CI performance gate"]
+fn exact_four_distance_measurement() {
+    if cfg!(debug_assertions) {
+        panic!("use the repository-wide release profile");
+    }
+    for dimension in [32usize, 384, 768, 1536] {
+        let query = fixture(999, dimension);
+        let prepared = PreparedVectorQuery::new(&query).unwrap();
+        let encoded_rows = (0..128)
+            .map(|row| {
+                let values = fixture(row, dimension);
+                let mut bytes = (dimension as u32).to_le_bytes().to_vec();
+                bytes.extend(values.iter().flat_map(|v| v.to_le_bytes()));
+                bytes
+            })
+            .collect::<Vec<_>>();
+        let iterations = if dimension < 64 { 256 } else { 32 };
+        for metric in [VectorDistance::Cosine, VectorDistance::Euclidean] {
+            let run_single = || {
+                let mut checksum = 0u64;
+                for _ in 0..iterations {
+                    for row in &encoded_rows {
+                        let d = prepared
+                            .distance_to_encoded_with_work(metric, black_box(row), || Ok(()))
+                            .unwrap();
+                        checksum = checksum.wrapping_add(black_box(d.to_bits()));
+                    }
+                }
+                checksum
+            };
+            let run_four = || {
+                let mut checksum = 0u64;
+                for _ in 0..iterations {
+                    for chunk in encoded_rows.as_chunks::<4>().0 {
+                        let batch = [
+                            chunk[0].as_slice(),
+                            chunk[1].as_slice(),
+                            chunk[2].as_slice(),
+                            chunk[3].as_slice(),
+                        ];
+                        let ds = prepared
+                            .distances_to_encoded_with_work(metric, black_box(batch), || Ok(()))
+                            .unwrap();
+                        for d in ds {
+                            checksum = checksum.wrapping_add(black_box(d.to_bits()));
+                        }
+                    }
+                }
+                checksum
+            };
+            let expected = run_single();
+            assert_eq!(run_four(), expected);
+            let mut single_ns = Vec::new();
+            let mut four_ns = Vec::new();
+            for _ in 0..7 {
+                let s0 = Instant::now();
+                assert_eq!(run_single(), expected);
+                single_ns.push(s0.elapsed().as_nanos());
+                let s1 = Instant::now();
+                assert_eq!(run_four(), expected);
+                four_ns.push(s1.elapsed().as_nanos());
+            }
+            single_ns.sort_unstable();
+            four_ns.sort_unstable();
+            let single_med = single_ns[single_ns.len() / 2];
+            let four_med = four_ns[four_ns.len() / 2];
+            let speedup = single_med as f64 / four_med as f64;
+            println!(
+                "FOUR_RESULT dimension={dimension} metric={} single_ns={single_med} four_ns={four_med} speedup={speedup:.2}x",
+                metric.function_name()
+            );
+        }
+    }
+}
+
 #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
 #[test]
 #[ignore = "manual release WASM scalar/SIMD comparison; not a CI performance gate"]

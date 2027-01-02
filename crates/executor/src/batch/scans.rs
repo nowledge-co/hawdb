@@ -14,7 +14,7 @@
 
 //! Private batch scan and count handlers.
 
-use super::scan::stream_node_access_batches;
+use super::scan::stream_node_access_batches_filtered;
 use super::*;
 use hawdb_plan_cypher::NodeProjectionAccess;
 
@@ -23,6 +23,7 @@ mod count_source;
 pub(super) fn stream_unwind_batches(
     rows: &[Value],
     variable: &str,
+    position: Option<&hawdb_plan_cypher::ListPosition>,
     context: BatchReadContext<'_>,
     execution_limit: ExecutionLimit,
     emit: &mut dyn FnMut(BindingBatch) -> Result<BatchControl>,
@@ -39,13 +40,26 @@ pub(super) fn stream_unwind_batches(
         if execution_limit.is_reached(index) {
             break;
         }
+        // Capture the original index before any downstream filter or lookup.
+        let rank = position.map(|p| {
+            (
+                p.variable.as_str(),
+                Value::Int(index as i64 + i64::from(p.one_based)),
+            )
+        });
         let bytes = crate::binding::binding_memory_bytes_with_values(
             &empty,
-            std::iter::once((variable, value)),
+            std::iter::once((variable, value)).chain(rank.as_ref().map(|(name, v)| (*name, v))),
         );
         if output.push_generated(
             bytes,
-            || Binding::values(BTreeMap::from([(variable.to_owned(), value.clone())])),
+            || {
+                let mut fields = BTreeMap::from([(variable.to_owned(), value.clone())]);
+                if let Some((name, n)) = rank {
+                    fields.insert(name.to_owned(), n);
+                }
+                Binding::values(fields)
+            },
             emit,
         )? == BatchControl::Stop
             || (output.is_full() && output.emit(emit)? == BatchControl::Stop)
@@ -60,7 +74,7 @@ fn admit_access_copy<'a>(
     context: BatchReadContext<'_>,
     properties: impl Iterator<Item = &'a str>,
     values: impl Iterator<Item = &'a Value>,
-) -> Result<Box<dyn hawdb_storage::read_view::GraphReadAllocation>> {
+) -> Result<Box<dyn hawdb_storage_contracts::read_view::GraphReadAllocation>> {
     let account = context
         .kernel_context()
         .source_account("IndexNodeAccess keys");
@@ -75,12 +89,32 @@ pub(super) fn stream_composite_node_seek_batches(
     execution_limit: ExecutionLimit,
     emit: &mut dyn FnMut(BindingBatch) -> Result<BatchControl>,
 ) -> Result<BatchControl> {
+    stream_composite_node_seek_batches_filtered(
+        variable,
+        label,
+        predicates,
+        context,
+        execution_limit,
+        &mut |_| Ok(true),
+        emit,
+    )
+}
+
+pub(super) fn stream_composite_node_seek_batches_filtered(
+    variable: &str,
+    label: &str,
+    predicates: &[(String, Value)],
+    context: BatchReadContext<'_>,
+    execution_limit: ExecutionLimit,
+    filter: &mut dyn FnMut(&Binding) -> Result<bool>,
+    emit: &mut dyn FnMut(BindingBatch) -> Result<BatchControl>,
+) -> Result<BatchControl> {
     let _access_copy = admit_access_copy(
         context,
         predicates.iter().map(|(key, _)| key.as_str()),
         predicates.iter().map(|(_, value)| value),
     )?;
-    stream_node_access_batches(
+    stream_node_access_batches_filtered(
         variable,
         label,
         &NodeProjectionAccess::CompositeEquality {
@@ -88,6 +122,7 @@ pub(super) fn stream_composite_node_seek_batches(
         },
         context,
         execution_limit,
+        filter,
         emit,
     )
 }
@@ -98,6 +133,26 @@ pub(super) fn stream_composite_node_range_seek_batches(
     seek: &hawdb_plan_cypher::CompositeRangeSeek,
     context: BatchReadContext<'_>,
     execution_limit: ExecutionLimit,
+    emit: &mut dyn FnMut(BindingBatch) -> Result<BatchControl>,
+) -> Result<BatchControl> {
+    stream_composite_node_range_seek_batches_filtered(
+        variable,
+        label,
+        seek,
+        context,
+        execution_limit,
+        &mut |_| Ok(true),
+        emit,
+    )
+}
+
+pub(super) fn stream_composite_node_range_seek_batches_filtered(
+    variable: &str,
+    label: &str,
+    seek: &hawdb_plan_cypher::CompositeRangeSeek,
+    context: BatchReadContext<'_>,
+    execution_limit: ExecutionLimit,
+    filter: &mut dyn FnMut(&Binding) -> Result<bool>,
     emit: &mut dyn FnMut(BindingBatch) -> Result<BatchControl>,
 ) -> Result<BatchControl> {
     let _access_copy = admit_access_copy(
@@ -113,12 +168,13 @@ pub(super) fn stream_composite_node_range_seek_batches(
             .chain(seek.lower.iter().map(|(value, _)| value))
             .chain(seek.upper.iter().map(|(value, _)| value)),
     )?;
-    stream_node_access_batches(
+    stream_node_access_batches_filtered(
         variable,
         label,
         &NodeProjectionAccess::CompositeRange { seek: seek.clone() },
         context,
         execution_limit,
+        filter,
         emit,
     )
 }
@@ -138,6 +194,16 @@ impl NodeRangeSeekSpec<'_> {
         execution_limit: ExecutionLimit,
         emit: &mut dyn FnMut(BindingBatch) -> Result<BatchControl>,
     ) -> Result<BatchControl> {
+        self.stream_filtered(context, execution_limit, &mut |_| Ok(true), emit)
+    }
+
+    pub(super) fn stream_filtered(
+        self,
+        context: BatchReadContext<'_>,
+        execution_limit: ExecutionLimit,
+        filter: &mut dyn FnMut(&Binding) -> Result<bool>,
+        emit: &mut dyn FnMut(BindingBatch) -> Result<BatchControl>,
+    ) -> Result<BatchControl> {
         let Self {
             variable,
             label,
@@ -153,7 +219,7 @@ impl NodeRangeSeekSpec<'_> {
                 .map(|(value, _)| value)
                 .chain(upper.iter().map(|(value, _)| value)),
         )?;
-        stream_node_access_batches(
+        stream_node_access_batches_filtered(
             variable,
             label,
             &NodeProjectionAccess::PropertyRange {
@@ -163,9 +229,17 @@ impl NodeRangeSeekSpec<'_> {
             },
             context,
             execution_limit,
+            filter,
             emit,
         )
     }
+}
+
+pub(super) struct NodeTextSeekSpec<'a> {
+    pub variable: &'a str,
+    pub label: &'a str,
+    pub property: &'a str,
+    pub query: &'a str,
 }
 
 pub(super) fn stream_node_text_seek_batches(
@@ -177,9 +251,36 @@ pub(super) fn stream_node_text_seek_batches(
     execution_limit: ExecutionLimit,
     emit: &mut dyn FnMut(BindingBatch) -> Result<BatchControl>,
 ) -> Result<BatchControl> {
+    stream_node_text_seek_batches_filtered(
+        NodeTextSeekSpec {
+            variable,
+            label,
+            property,
+            query,
+        },
+        context,
+        execution_limit,
+        &mut |_| Ok(true),
+        emit,
+    )
+}
+
+pub(super) fn stream_node_text_seek_batches_filtered(
+    spec: NodeTextSeekSpec<'_>,
+    context: BatchReadContext<'_>,
+    execution_limit: ExecutionLimit,
+    filter: crate::scan::BindingPredicate<'_>,
+    emit: &mut dyn FnMut(BindingBatch) -> Result<BatchControl>,
+) -> Result<BatchControl> {
+    let NodeTextSeekSpec {
+        variable,
+        label,
+        property,
+        query,
+    } = spec;
     let _access_copy =
         admit_access_copy(context, [property, query].into_iter(), std::iter::empty())?;
-    stream_node_access_batches(
+    stream_node_access_batches_filtered(
         variable,
         label,
         &NodeProjectionAccess::FullText {
@@ -188,6 +289,7 @@ pub(super) fn stream_node_text_seek_batches(
         },
         context,
         execution_limit,
+        filter,
         emit,
     )
 }

@@ -68,6 +68,7 @@ struct CountingAllocator;
 #[global_allocator]
 static GLOBAL_ALLOCATOR: CountingAllocator = CountingAllocator;
 
+// SAFETY: delegates every allocation operation unchanged to `System` and updates atomic counters only.
 unsafe impl GlobalAlloc for CountingAllocator {
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
         // SAFETY: this allocator delegates every operation to the system

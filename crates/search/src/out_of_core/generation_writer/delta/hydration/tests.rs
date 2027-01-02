@@ -64,12 +64,14 @@ fn delta_hydration_matches_legacy_grammar_and_retains_callback_documents() {
         let mut output = Vec::new();
         let peak = read_segment(
             Cursor::new(&bytes),
-            bytes.len() as u64,
-            checksum_bytes(&bytes),
-            &segment,
-            u64::MAX,
-            &memory,
-            &task,
+            SegmentReadContext {
+                length: bytes.len() as u64,
+                checksum: checksum_bytes(&bytes),
+                segment: &segment,
+                max_uncompressed: u64::MAX,
+                memory: &memory,
+                task: &task,
+            },
             &mut |document| {
                 output.push(document);
                 Ok(())
@@ -111,12 +113,14 @@ fn delta_hydration_streams_a_segment_larger_than_the_operation_budget() {
     let (result, allocated) = crate::test_allocation::measure(|| {
         read_segment(
             Cursor::new(&bytes),
-            bytes.len() as u64,
-            checksum_bytes(&bytes),
-            &segment,
-            text.len() as u64,
-            &memory,
-            &task,
+            SegmentReadContext {
+                length: bytes.len() as u64,
+                checksum: checksum_bytes(&bytes),
+                segment: &segment,
+                max_uncompressed: text.len() as u64,
+                memory: &memory,
+                task: &task,
+            },
             &mut |document| {
                 assert_eq!(document.document, expected[count]);
                 count += 1;
@@ -147,12 +151,14 @@ fn delta_hydration_rejects_corrupt_tail_before_callback_error() {
     let memory = BuildMemory::new(&task).unwrap();
     let error = read_segment(
         Cursor::new(&bytes),
-        bytes.len() as u64,
-        checksum,
-        &segment,
-        u64::MAX,
-        &memory,
-        &task,
+        SegmentReadContext {
+            length: bytes.len() as u64,
+            checksum,
+            segment: &segment,
+            max_uncompressed: u64::MAX,
+            memory: &memory,
+            task: &task,
+        },
         &mut |_| Err(invalid("injected consumer failure")),
     )
     .unwrap_err();
@@ -223,12 +229,14 @@ fn delta_hydration_keeps_short_read_integrity_and_noncanonical_headers() {
         };
         read_segment(
             input,
-            bytes.len() as u64,
-            checksum_bytes(&bytes),
-            &segment,
-            u64::MAX,
-            &memory,
-            &task,
+            SegmentReadContext {
+                length: bytes.len() as u64,
+                checksum: checksum_bytes(&bytes),
+                segment: &segment,
+                max_uncompressed: u64::MAX,
+                memory: &memory,
+                task: &task,
+            },
             &mut |document| {
                 assert_eq!(document.document, expected[count]);
                 count += 1;
@@ -246,12 +254,14 @@ fn delta_hydration_keeps_short_read_integrity_and_noncanonical_headers() {
         };
         let error = read_segment(
             input,
-            bytes.len() as u64,
-            checksum_bytes(&bytes),
-            &segment,
-            u64::MAX,
-            &memory,
-            &task,
+            SegmentReadContext {
+                length: bytes.len() as u64,
+                checksum: checksum_bytes(&bytes),
+                segment: &segment,
+                max_uncompressed: u64::MAX,
+                memory: &memory,
+                task: &task,
+            },
             &mut |_| Err(invalid("consumer rejected")),
         )
         .unwrap_err();
@@ -278,12 +288,14 @@ fn delta_hydration_stops_for_cancellation_and_retained_callback_pressure() {
         let mut count = 0;
         let result = read_segment(
             Cursor::new(&bytes),
-            bytes.len() as u64,
-            checksum_bytes(&bytes),
-            &segment,
-            u64::MAX,
-            &memory,
-            &task,
+            SegmentReadContext {
+                length: bytes.len() as u64,
+                checksum: checksum_bytes(&bytes),
+                segment: &segment,
+                max_uncompressed: u64::MAX,
+                memory: &memory,
+                task: &task,
+            },
             &mut |document| {
                 count += 1;
                 assert_eq!(count, 1);
@@ -335,12 +347,14 @@ fn delta_hydration_requires_outer_integrity_for_semantically_equivalent_headers(
     let memory = BuildMemory::new(&task).unwrap();
     let error = read_segment(
         Cursor::new(&bytes),
-        bytes.len() as u64,
-        checksum_bytes(&original),
-        &segment,
-        u64::MAX,
-        &memory,
-        &task,
+        SegmentReadContext {
+            length: bytes.len() as u64,
+            checksum: checksum_bytes(&original),
+            segment: &segment,
+            max_uncompressed: u64::MAX,
+            memory: &memory,
+            task: &task,
+        },
         &mut |_| Ok(()),
     )
     .unwrap_err();

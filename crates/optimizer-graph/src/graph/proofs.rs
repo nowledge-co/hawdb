@@ -68,6 +68,7 @@ fn sort_scalar(
     }
 }
 
+#[cfg_attr(not(target_arch = "wasm32"), stacksafe::stacksafe)]
 fn visit(
     plan: LogicalPlan,
     catalog: &OptimizerCatalog,
@@ -317,6 +318,18 @@ fn visit(
                     input: Box::new(input),
                 },
                 facts,
+            )
+        }
+        LogicalPlan::UnionAll { left, right } => {
+            // Even two independently unique and ordered inputs can overlap.
+            let (left, _) = visit(*left, catalog, options, events, budget, depth + 1);
+            let (right, _) = visit(*right, catalog, options, events, budget, depth + 1);
+            (
+                LogicalPlan::UnionAll {
+                    left: Box::new(left),
+                    right: Box::new(right),
+                },
+                Facts::default(),
             )
         }
         LogicalPlan::NodeCartesianProduct { left, right } => {

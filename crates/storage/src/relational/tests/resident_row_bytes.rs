@@ -443,11 +443,221 @@ fn checkpoint_size_estimate_does_not_walk_resident_rows() {
     let estimated = state.estimated_checkpoint_bytes();
     let materialized = state.estimated_materialized_row_bytes();
     assert_eq!(row_entry_byte_probe::visits(), before);
-    assert_eq!(materialized, state.recomputed_materialized_row_bytes());
     assert!(estimated >= materialized);
+    let mut visits = 0;
+    let admission = state
+        .estimated_checkpoint_admission_bytes_with_visit(&mut || {
+            visits += 1;
+            Ok::<_, std::convert::Infallible>(())
+        })
+        .unwrap();
+    assert_eq!(admission, (materialized, estimated));
+    assert_eq!(visits, state.segments.len());
+    assert_eq!(row_entry_byte_probe::visits(), before);
+    assert_eq!(
+        state.estimated_checkpoint_admission_bytes_with_visit(&mut || Err("stop")),
+        Err("stop")
+    );
     // Positive control: a real row walk is visible to the probe.
-    let _ = state.estimated_checkpoint_admission_bytes_with_visit(&mut || {
-        Ok::<_, std::convert::Infallible>(())
-    });
+    assert_eq!(materialized, state.recomputed_materialized_row_bytes());
     assert!(row_entry_byte_probe::visits() >= before + 5_000);
+}
+
+#[test]
+fn sorted_recovery_builder_checks_boundaries_and_keeps_exact_totals() {
+    use super::super::resident_rows::SortedRowPageBuilder;
+
+    assert_pages_exact(&SortedRowPageBuilder::default().finish());
+    let mut builder = SortedRowPageBuilder::default();
+    let count = RELATIONAL_ROW_PAGE_MAX_ENTRIES as i64;
+    for id in 0..count {
+        builder.push(key(id), row(id, 5)).unwrap();
+    }
+    for id in [count - 1, 0] {
+        assert!(matches!(
+            builder.push(key(id), row(id, 5)),
+            Err(RelationalError::Corruption(_))
+        ));
+    }
+    builder
+        .push(key(count), row(count, RELATIONAL_ROW_PAGE_TARGET_BYTES))
+        .unwrap();
+    assert!(matches!(
+        builder.push(key(count), row(count, 1)),
+        Err(RelationalError::Corruption(_))
+    ));
+    builder.push(key(count + 1), row(count + 1, 5)).unwrap();
+    let rows = builder.finish();
+    assert_pages_exact(&rows);
+    assert_eq!(rows.len(), RELATIONAL_ROW_PAGE_MAX_ENTRIES + 2);
+    assert_eq!(rows.page_index(&key(count - 1)), Some(0));
+    assert_eq!(rows.page_index(&key(count)), Some(1));
+    assert_eq!(rows.page_index(&key(count + 1)), Some(2));
+    for (id, (actual_key, actual_row)) in (0..=count + 1).zip(rows.iter()) {
+        assert_eq!(actual_key, &key(id));
+        assert_eq!(
+            actual_row,
+            &row(
+                id,
+                if id == count {
+                    RELATIONAL_ROW_PAGE_TARGET_BYTES
+                } else {
+                    5
+                }
+            )
+        );
+    }
+}
+
+#[test]
+fn resident_overflow_summary_tracks_shared_values_across_cow_and_ddl() {
+    let reference = |byte| RelationalOverflowRef {
+        digest: hawdb_integrity::integrity_digest(&[byte]).sha256,
+        scalar_type: RelationalScalarType::Text,
+        compressed_bytes: 20,
+        uncompressed_bytes: 100,
+    };
+    let a = reference(1);
+    let b = reference(2);
+    let value = |r| RelationalRow::new(vec![RelationalValue::Overflow(r); 2]);
+    let check = |pages: &RelationalRowPages| {
+        let (count, keys) = pages.overflow_references().expect("resident summary");
+        let expected: BTreeSet<_> = pages
+            .values()
+            .flat_map(|row| row.values())
+            .filter_map(|v| {
+                if let RelationalValue::Overflow(r) = v {
+                    Some(*r)
+                } else {
+                    None
+                }
+            })
+            .collect();
+        assert_eq!(count, expected.len());
+        assert!(keys.eq(expected));
+    };
+    let mut live = RelationalRowPages::default();
+    for id in 0..40 {
+        live.insert(key(id), value(a));
+    }
+    let snapshot = live.clone();
+    let packed =
+        RelationalRowPages::from_map(live.iter().map(|(k, r)| (k.clone(), r.clone())).collect());
+    for mut pages in [live, packed] {
+        pages.insert(key(1), value(b));
+        pages.replace_existing(&key(2), value(b));
+        check(&pages);
+        pages.remove(&key(1));
+        check(&pages);
+        pages.append_value_to_all(&RelationalValue::Overflow(a));
+        pages.remove_column_from_all(0).unwrap();
+        check(&pages);
+        pages.remove_column_from_all(0).unwrap();
+        check(&pages);
+        pages.remove_column_from_all(0).unwrap();
+        check(&pages);
+    }
+    check(&snapshot);
+    let mut recovered = snapshot.clone();
+    recovered
+        .insert_with_allocations(key(1), value(b), Some(&unmetered_context()))
+        .unwrap();
+    assert!(recovered.overflow_references().is_none());
+    let mut deleted = recovered.clone();
+    deleted.remove(&key(1)).unwrap();
+    check(&deleted);
+    let mut replaced = recovered.clone();
+    replaced.replace_existing(&key(2), value(b)).unwrap();
+    check(&replaced);
+    let mut altered = recovered.clone();
+    altered.append_value_to_all(&RelationalValue::Overflow(b));
+    check(&altered);
+    altered = recovered.clone();
+    altered.remove_column_from_all(0).unwrap();
+    check(&altered);
+    recovered.insert(key(41), value(b));
+    check(&recovered);
+    recovered.remove(&key(1)).unwrap();
+    check(&recovered);
+    recovered.remove(&key(41)).unwrap();
+    check(&recovered);
+    check(&snapshot);
+}
+
+#[test]
+fn refused_metered_edits_and_page_copies_preserve_overflow_counts() {
+    use crate::background::CheckpointWorkContext;
+    use hawdb_qos::{
+        IoConcurrencyBudget, RuntimeGovernor, RuntimeGovernorConfig, RuntimeTaskContext,
+        RuntimeWorkRequest,
+    };
+    let governor = RuntimeGovernor::detect(
+        RuntimeGovernorConfig {
+            memory_budget_bytes: Some(4096),
+            ..RuntimeGovernorConfig::shared_host()
+        },
+        IoConcurrencyBudget::new(2, 1),
+    );
+    governor.pin_resources();
+    let permit = governor
+        .try_admit(RuntimeWorkRequest::background_maintenance(1))
+        .unwrap();
+    let work = CheckpointWorkContext::new(permit.bind_task_context(RuntimeTaskContext::default()));
+    let denied = CheckpointDecodeContext {
+        work,
+        memory: Default::default(),
+    };
+    let reference = RelationalOverflowRef {
+        digest: hawdb_integrity::integrity_digest(b"payload").sha256,
+        scalar_type: RelationalScalarType::Text,
+        compressed_bytes: 20,
+        uncompressed_bytes: 100,
+    };
+    let value = RelationalRow::new(vec![RelationalValue::Overflow(reference)]);
+    let original = RelationalRowPages::from_map(BTreeMap::from([
+        (key(1), value.clone()),
+        (key(2), value.clone()),
+    ]));
+    let check = |pages: &RelationalRowPages| {
+        assert_eq!(pages.len(), 2);
+        let (count, keys) = pages.overflow_references().unwrap();
+        assert_eq!(count, 1);
+        assert!(keys.eq([reference]));
+    };
+    let mut pages = original.clone();
+    assert!(matches!(
+        pages.prepare_checkpoint_copy_for_key(&key(1), &denied.work),
+        Err(RelationalError::Admission(_))
+    ));
+    check(&pages);
+    assert!(matches!(
+        pages.insert_with_allocations(key(3), value.clone(), Some(&denied)),
+        Err(RelationalError::Admission(_))
+    ));
+    check(&pages);
+    assert!(matches!(
+        pages.remove_with_allocations(&key(1), Some(&denied)),
+        Err(RelationalError::Admission(_))
+    ));
+    check(&pages);
+    let retry = unmetered_context();
+    pages
+        .prepare_checkpoint_copy_for_key(&key(1), &retry.work)
+        .unwrap();
+    check(&pages);
+    assert!(matches!(
+        pages.push_sorted_with_allocations(key(3), value.clone(), &denied, 1),
+        Err(RelationalError::Admission(_))
+    ));
+    check(&pages);
+    assert_eq!(
+        pages
+            .remove_with_allocations(&key(1), Some(&retry))
+            .unwrap(),
+        Some(value.clone())
+    );
+    assert!(pages.overflow_references().is_none());
+    pages.insert(key(3), value);
+    check(&pages);
+    check(&original);
 }

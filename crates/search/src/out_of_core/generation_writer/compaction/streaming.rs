@@ -24,10 +24,17 @@ struct Consumer<'a, 'g> {
     file: File,
     writer: &'a mut SearchOutOfCoreGenerationWriter,
     reader: &'a SearchOutOfCoreReader,
+    memory: &'a BuildMemory,
     task: &'a RuntimeTaskContext,
     /// The scheduled merge's QoS slices, admitted once per copied document.
     gate: Option<&'a mut SliceGate<'g>>,
+    artifact_index: usize,
+    #[cfg(feature = "vector-search")]
+    selection_start: usize,
+    incremental_base_index: Option<usize>,
     content_segment_id: u64,
+    external_vectors: Option<(crate::out_of_core::vector_segment::SegmentVectorIndex, u64)>,
+    base_vector_index: Option<crate::out_of_core::vector_segment::SegmentVectorIndex>,
     documents: usize,
     bytes: u64,
 }
@@ -47,12 +54,63 @@ impl selected_body::Consumer for Consumer<'_, '_> {
         self.file.write_all(bytes)?;
         Ok(())
     }
-    fn finish(&mut self, receipt: selected_body::Receipt) -> Result<()> {
+    fn finish(&mut self, mut receipt: selected_body::Receipt) -> Result<()> {
         #[cfg(test)]
         stop_after::copied();
         if let Some(gate) = self.gate.as_deref_mut() {
             gate.admit(self.task)?;
         }
+        let drops_raw = self.reader.segments[self.artifact_index]
+            .vector_quantization
+            .drops_raw_vectors();
+        let mut _embedding_lease = None;
+        let quantized_vec_ordinal = if drops_raw {
+            match self.external_vectors.as_ref() {
+                Some((index, _)) => index.lookup_ordinal(&receipt.header.header.id)?,
+                None => None,
+            }
+        } else {
+            if receipt.header.header.embedding.is_none()
+                && let Some((ref index, payload_offset)) = self.external_vectors
+                && let Some((embedding, lease)) = self.reader.segments[self.artifact_index]
+                    .lookup_external_embedding(
+                        index,
+                        payload_offset,
+                        &receipt.header.header.id,
+                        self.memory,
+                        self.task,
+                    )?
+            {
+                receipt.header.header.embedding = Some(embedding);
+                _embedding_lease = Some(lease);
+            }
+            None
+        };
+        let has_embedding = receipt.header.header.embedding.is_some();
+        let base_ordinal =
+            if has_embedding && self.incremental_base_index == Some(self.artifact_index) {
+                let index = self
+                    .base_vector_index
+                    .as_ref()
+                    .or_else(|| self.external_vectors.as_ref().map(|(index, _)| index))
+                    .ok_or_else(|| HawDBError::SearchProjectionIntegrity {
+                        detail: "incremental DiskANN base vector directory is missing".into(),
+                        artifact: None,
+                    })?;
+                Some(
+                    index
+                        .lookup_ordinal(&receipt.header.header.id)?
+                        .ok_or_else(|| HawDBError::SearchProjectionIntegrity {
+                            detail: format!(
+                            "document {} is missing from incremental DiskANN base vector directory",
+                            receipt.header.header.id
+                        ),
+                            artifact: None,
+                        })?,
+                )
+            } else {
+                None
+            };
         self.writer.push_reader(
             receipt.header.header,
             RangeReader {
@@ -65,6 +123,20 @@ impl selected_body::Consumer for Consumer<'_, '_> {
                 expected_checksum: Some(receipt.body_checksum),
             },
         )?;
+        if drops_raw {
+            #[cfg(feature = "vector-search")]
+            self.writer.record_raw_quantized_source(
+                (self.artifact_index - self.selection_start) as u32,
+                quantized_vec_ordinal,
+            )?;
+            #[cfg(not(feature = "vector-search"))]
+            let _ = quantized_vec_ordinal;
+        }
+        if let Some(old_ordinal) = base_ordinal {
+            self.writer.record_incremental_base_vector(old_ordinal)?;
+        } else if has_embedding {
+            self.writer.record_incremental_inserted_vector()?;
+        }
         self.documents = self
             .documents
             .checked_add(1)
@@ -84,7 +156,24 @@ pub(super) fn copy(
     memory: &BuildMemory,
     task: &RuntimeTaskContext,
     gate: Option<&mut SliceGate<'_>>,
+    incremental_base_index: Option<usize>,
 ) -> Result<SearchOutOfCoreMetrics> {
+    #[cfg(feature = "vector-search")]
+    if writer.options.vector_quantization.drops_raw_vectors()
+        && crate::out_of_core::migration::source_vector_quantization(&reader.manifest)
+            .drops_raw_vectors()
+    {
+        let sources = reader.segments[selection.start..selection.end]
+            .iter()
+            .map(|segment| {
+                segment
+                    .rabitq_projection
+                    .as_ref()
+                    .and_then(|projection| projection.quantized_source())
+            })
+            .collect();
+        writer.enable_raw_quantized_compaction(sources)?;
+    }
     let mut previous = None;
     let ordered = reader.segments[selection.start..selection.end]
         .iter()
@@ -95,7 +184,15 @@ pub(super) fn copy(
             ordered
         });
     if !ordered {
-        return merge::copy(reader, selection, writer, memory, task, gate);
+        return merge::copy(
+            reader,
+            selection,
+            writer,
+            memory,
+            task,
+            gate,
+            incremental_base_index,
+        );
     }
     let path = crate::build_memory::path::OwnedPath::join(
         &writer.stage.path,
@@ -112,18 +209,50 @@ pub(super) fn copy(
         file,
         writer,
         reader,
+        memory,
         task,
         gate,
+        artifact_index: selection.start,
+        #[cfg(feature = "vector-search")]
+        selection_start: selection.start,
+        incremental_base_index,
         content_segment_id: 0,
+        external_vectors: None,
+        base_vector_index: None,
         documents: 0,
         bytes: 0,
     };
     let mut metrics = SearchOutOfCoreMetrics::default();
     let mut previous_last = None;
-    for artifact in &reader.segments[selection.start..selection.end] {
+    for (offset, artifact) in reader.segments[selection.start..selection.end]
+        .iter()
+        .enumerate()
+    {
+        consumer.artifact_index = selection.start + offset;
         consumer.content_segment_id = artifact.content_segment_id;
         for segment in &artifact.descriptor.segments {
             checkpoint(task)?;
+            consumer.external_vectors = None;
+            consumer.base_vector_index = None;
+            if artifact.vector_storage.is_deduplicated() {
+                consumer.external_vectors = Some(artifact.open_external_vector_index(
+                    segment,
+                    reader.manifest.embedding_dimension,
+                    memory,
+                    task,
+                )?);
+            } else if incremental_base_index == Some(consumer.artifact_index) {
+                consumer.base_vector_index = Some(
+                    artifact
+                        .open_external_vector_index(
+                            segment,
+                            reader.manifest.embedding_dimension,
+                            memory,
+                            task,
+                        )?
+                        .0,
+                );
+            }
             if previous_last.is_some_and(|previous| previous >= segment.first_document_id.as_str())
             {
                 return Err(HawDBError::Storage(

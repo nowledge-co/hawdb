@@ -138,3 +138,55 @@ fn partial_index_survives_wal_checkpoint_and_reopen() {
 
     std::fs::remove_dir_all(path).unwrap();
 }
+
+#[test]
+fn partial_unique_index_mvcc_predicate_update_conflicts_and_excluded_inserts_succeed() {
+    let path = unique_test_dir("partial_unique_mvcc_regression");
+    let concurrent = crate::ConcurrentDatabase::open(&path).unwrap();
+    concurrent
+        .query_sql(
+            "CREATE TABLE items (id BIGINT PRIMARY KEY, slug TEXT NOT NULL, active BOOLEAN, note TEXT)",
+        )
+        .unwrap();
+    concurrent
+        .query_sql("CREATE UNIQUE INDEX active_slug_idx ON items (slug) WHERE active = TRUE")
+        .unwrap();
+    concurrent
+        .query_sql(
+            "INSERT INTO items (id, slug, active, note) VALUES \
+             (1, 'same', FALSE, 'a'), (2, 'same', FALSE, 'b')",
+        )
+        .unwrap();
+
+    // Concurrent updates toggling the partial-index predicate column on two
+    // distinct primary keys must produce a typed retryable MVCC conflict, not
+    // bypass MVCC and fail later with an unretryable constraint error.
+    let optimistic = crate::ConcurrentTransactionOptions::optimistic();
+    let mut tx1 = concurrent.begin_transaction(optimistic).unwrap();
+    let mut tx2 = concurrent.begin_transaction(optimistic).unwrap();
+    tx1.query_sql("UPDATE items SET active = TRUE WHERE id = 1")
+        .unwrap();
+    tx2.query_sql("UPDATE items SET active = TRUE WHERE id = 2")
+        .unwrap();
+    tx1.commit().unwrap();
+    let conflict = tx2.commit().unwrap_err();
+    assert!(
+        matches!(conflict, HawDBError::TransactionConflict { .. }),
+        "expected typed TransactionConflict when updating partial unique index predicate column, got {conflict:?}"
+    );
+
+    // Conversely, concurrent inserts excluded by the partial unique index
+    // predicate (`active = FALSE`) must NOT emit false MVCC unique-index
+    // conflicts even when sharing the same `slug`.
+    let mut tx3 = concurrent.begin_transaction(optimistic).unwrap();
+    let mut tx4 = concurrent.begin_transaction(optimistic).unwrap();
+    tx3.query_sql("INSERT INTO items (id, slug, active, note) VALUES (10, 'dup', FALSE, 'x')")
+        .unwrap();
+    tx4.query_sql("INSERT INTO items (id, slug, active, note) VALUES (11, 'dup', FALSE, 'y')")
+        .unwrap();
+    tx3.commit().unwrap();
+    tx4.commit().unwrap();
+
+    drop(concurrent);
+    std::fs::remove_dir_all(path).unwrap();
+}

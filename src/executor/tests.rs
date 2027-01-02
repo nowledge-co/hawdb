@@ -26,14 +26,24 @@ mod clause_normalization;
 #[path = "tests/clause_procedures.rs"]
 mod clause_procedures;
 
+#[path = "tests/graph_match_indexed_node.rs"]
+mod graph_match_indexed_node;
 #[path = "tests/indexed_projection.rs"]
 mod indexed_projection;
 
 #[path = "tests/request_contract.rs"]
 mod request_contract;
 
+#[path = "tests/scan_indexed.rs"]
+mod scan_indexed;
 #[path = "tests/shortest_path.rs"]
 mod shortest_path;
+#[path = "tests/simd_filter_and_contains.rs"]
+mod simd_filter_and_contains;
+#[path = "tests/spill_descriptors.rs"]
+mod spill_descriptors;
+#[path = "tests/staged_mutations.rs"]
+mod staged_mutations;
 use crate::planner::{
     AggregateFunction, AggregateTarget, ProjectionExpression, ShortestPathProjection,
     ShortestPathProjectionExpression, SortDirection, SortKey,
@@ -221,9 +231,10 @@ fn manual_scoring_non_batch_inputs_return_typed_refusal() {
                 );
                 assert_eq!(provider.0.get(), 0, "{shape}/{entry}");
                 assert_eq!(delivered, 0, "{shape}/{entry}");
+                let read_store = crate::executor::store_adapter::GraphStoreExecutionAdapter(&store);
                 assert!(
                     hawdb_executor::store::GraphExecutionRead::projected_graph_definition(
-                        &store,
+                        &read_store,
                         "manual-unsupported"
                     )
                     .is_none()
@@ -1091,7 +1102,10 @@ fn distinct_spills_and_deduplicates_across_memory_bounded_runs() {
         }),
     };
     let memory = ExecutionMemoryConfig {
-        blocking_operator_bytes: NonZeroUsize::new(4 * 1024).unwrap(),
+        // Dead graph-slot pruning in ProjectExec and compact DistinctEntry
+        // shrink each distinct entry to ~600 bytes; keep the budget tight
+        // enough to force multi-run spilling across the 5 distinct values.
+        blocking_operator_bytes: NonZeroUsize::new(2 * 1024).unwrap(),
         ..spill_test_config("distinct-admission")
     };
     let mut external = NoExternalReadOperator;
@@ -1345,8 +1359,9 @@ fn shortest_path_rejects_an_oversized_frontier() {
             .create_relationship(&mut catalog, middle, target, "LINK", BTreeMap::new())
             .unwrap();
     }
+    let read_store = crate::executor::store_adapter::GraphStoreExecutionAdapter(&store);
     let error = all_shortest_paths(
-        &store,
+        &read_store,
         ShortestPathSearch {
             source,
             target,
@@ -1717,9 +1732,10 @@ fn graph_algorithm_rejects_unadmitted_resident_and_streaming_state() {
         ..spill_test_config("algorithm-scratch-rejection")
     };
     {
+        let read_store = crate::executor::store_adapter::GraphStoreExecutionAdapter(&store);
         let graph = try_projected_graph_with_node_filter(
             &catalog,
-            &store,
+            &read_store,
             &["Memory".to_string()],
             &["MENTIONS".to_string()],
             |_| true,
@@ -1781,9 +1797,10 @@ fn prepared_physical_plan_separates_streaming_and_materialized_execution() {
     };
 
     let store = GraphStore::in_memory();
+    let read_store = crate::executor::store_adapter::GraphStoreExecutionAdapter(&store);
     let memory = ExecutionMemoryConfig::default();
-    let streaming = PreparedPhysicalPlan::prepare(&streaming, &store, &memory);
-    let mutation = PreparedPhysicalPlan::prepare(&mutation, &store, &memory);
+    let streaming = PreparedPhysicalPlan::prepare(&streaming, &read_store, &memory);
+    let mutation = PreparedPhysicalPlan::prepare(&mutation, &read_store, &memory);
 
     assert_eq!(streaming.execution_mode(), PreparedExecutionMode::Batch);
     assert_eq!(
@@ -2638,9 +2655,10 @@ fn graph_algorithm_source_overlap_selects_streaming_and_rejects_its_node_state()
         blocking_operator_bytes: NonZeroUsize::new(1024).unwrap(),
         ..spill_test_config("streaming-node-state")
     };
+    let read_store = crate::executor::store_adapter::GraphStoreExecutionAdapter(&store);
     let graph = try_projected_graph_with_node_filter(
         &catalog,
-        &store,
+        &read_store,
         &["Memory".into()],
         &["MENTIONS".into()],
         |_| true,

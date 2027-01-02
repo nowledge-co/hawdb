@@ -154,6 +154,26 @@ fn descriptor_cap_covers_clones_failures_and_reservation_reuse() {
 }
 
 #[test]
+fn random_spill_reader_retains_descriptor_custody_through_seek_and_drop() {
+    let fixture = Fixture::new(1);
+    let path = fixture.root.join("random-spill");
+    std::fs::write(&path, b"0123456789").unwrap();
+    let context = fixture.project.spill_io_context();
+    assert!(context.supports_random_read());
+    let mut reader = context.open_random_read(&path).unwrap();
+    assert_eq!(fixture.project.metrics().open, 1);
+    assert!(context.open_random_read(&path).is_err());
+    reader.seek(SeekFrom::Start(7)).unwrap();
+    let mut bytes = [0; 3];
+    reader.read_exact(&mut bytes).unwrap();
+    assert_eq!(&bytes, b"789");
+    drop(reader);
+    assert_eq!(fixture.project.metrics().open, 0);
+    drop(context.open_random_read(&path).unwrap());
+    assert_eq!(fixture.project.metrics().open, 0);
+}
+
+#[test]
 fn descriptor_exhaustion_preserves_relational_checkpoint_for_retry() {
     use crate::relational::{
         decode_relational_checkpoint_file, encode_relational_checkpoint, RelationalDecodeLimits,
@@ -421,10 +441,8 @@ fn descriptor_os_limits() -> libc::rlimit {
         rlim_max: 0,
     };
     // SAFETY: limit points to writable, correctly sized storage.
-    assert_eq!(
-        unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut limit) },
-        0
-    );
+    let rc = unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut limit) };
+    assert_eq!(rc, 0);
     limit
 }
 
@@ -489,10 +507,8 @@ fn project_admission_preserves_a_low_hard_limit_and_admits_a_smaller_budget() {
         rlim_max: 96,
     };
     // SAFETY: Lowering the hard limit is confined to this expendable child.
-    assert_eq!(
-        unsafe { libc::setrlimit(libc::RLIMIT_NOFILE, &restricted) },
-        0
-    );
+    let rc = unsafe { libc::setrlimit(libc::RLIMIT_NOFILE, &restricted) };
+    assert_eq!(rc, 0);
     let fixture = Fixture::new(DEFAULT_MAX_OPEN_FILES);
     assert_eq!(descriptor_os_limits().rlim_cur, 96);
     assert_eq!(descriptor_os_limits().rlim_max, 96);
@@ -515,10 +531,8 @@ fn project_admission_reports_insufficient_os_capacity_without_installing_a_root(
         rlim_max: 96,
     };
     // SAFETY: Both changes are confined to this expendable child.
-    assert_eq!(
-        unsafe { libc::setrlimit(libc::RLIMIT_NOFILE, &restricted) },
-        0
-    );
+    let rc = unsafe { libc::setrlimit(libc::RLIMIT_NOFILE, &restricted) };
+    assert_eq!(rc, 0);
     let root = std::env::temp_dir().join(format!(
         "hawdb-fd-insufficient-limit-{}",
         std::process::id()
@@ -808,12 +822,16 @@ fn windows_sharing_violation_returns_quota_and_native_handles_for_retry() {
     let reservation = fixture.project.reserve(1).unwrap();
     let expected = fixture.project.metrics();
     assert_eq!((expected.open, expected.reserved), (0, 1));
+    let mut refusals = Vec::new();
     for _ in 0..3 {
         for error in [
             File::open(&path).unwrap_err(),
             File::create(&path).unwrap_err(),
         ] {
-            assert_eq!(error.raw_os_error(), Some(32));
+            // #2220: the refusal carries its path label; the native code is
+            // still readable through it.
+            assert_eq!(error.raw_os_error(), None);
+            assert_eq!(hawdb_core::error::native_os_error(&error), Some(32));
             assert_eq!(file_descriptor_error(&error), None);
             let observed = fixture.project.metrics();
             assert_eq!((observed.open, observed.reserved), (0, 1));
@@ -821,6 +839,7 @@ fn windows_sharing_violation_returns_quota_and_native_handles_for_retry() {
             assert_eq!(observed.os_limit_rejections, expected.os_limit_rejections);
             assert!(observed.high_water <= observed.limit);
             assert_eq!(native_descriptor_count(), before + 1);
+            refusals.push(error);
         }
     }
     drop(held);
@@ -837,6 +856,12 @@ fn windows_sharing_violation_returns_quota_and_native_handles_for_retry() {
     assert_eq!(fixture.project.metrics().open, 0);
     assert_eq!(fixture.project.metrics().reserved, 0);
     assert_eq!(native_descriptor_count(), before);
+    // Formatted only after the handle counts: rendering a native Windows
+    // message (FormatMessageW) can load the system message table, which keeps
+    // a process handle that is not the engine's.
+    for error in refusals {
+        assert!(error.to_string().contains("data"), "{error}");
+    }
 }
 
 #[cfg(target_os = "linux")]
@@ -871,10 +896,8 @@ fn native_os_limit_releases_descriptor_reservations_for_retry() {
         rlim_max: 0,
     };
     // SAFETY: The pointer refers to a writable, correctly sized rlimit value.
-    assert_eq!(
-        unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut limit) },
-        0
-    );
+    let rc = unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut limit) };
+    assert_eq!(rc, 0);
     let _restore = RestoreLimit(limit);
     limit.rlim_cur = limit.rlim_cur.min(64);
     assert!(limit.rlim_cur > native_before as libc::rlim_t + 4);

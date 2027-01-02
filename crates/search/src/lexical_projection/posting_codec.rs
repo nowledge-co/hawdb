@@ -57,29 +57,49 @@ fn get_varint(input: &[u8], position: &mut usize) -> Result<u64> {
 fn pack(values: &[u32; BLOCK_LEN], output: &mut Vec<u8>) -> u8 {
     let packer = BitPacker4x::new();
     let width = packer.num_bits(values);
-    let mut bytes = [0u8; BLOCK_LEN * 4];
-    let size = packer.compress(values, &mut bytes, width);
-    for word in bytes[..size].as_chunks::<4>().0.iter() {
-        output.extend_from_slice(&u32::from_ne_bytes(*word).to_le_bytes());
+    #[cfg(target_endian = "little")]
+    {
+        let start = output.len();
+        let compressed_len = usize::from(width) * 16;
+        output.resize(start + compressed_len, 0);
+        let size = packer.compress(values, &mut output[start..], width);
+        debug_assert_eq!(size, compressed_len);
+        width
     }
-    width
+    #[cfg(not(target_endian = "little"))]
+    {
+        let mut bytes = [0u8; BLOCK_LEN * 4];
+        let size = packer.compress(values, &mut bytes, width);
+        for word in bytes[..size].as_chunks::<4>().0.iter() {
+            output.extend_from_slice(&u32::from_ne_bytes(*word).to_le_bytes());
+        }
+        width
+    }
 }
 
 fn unpack(input: &[u8], width: u8, output: &mut [u32; BLOCK_LEN]) -> Result<()> {
     if width > 32 || input.len() != usize::from(width) * 16 {
         return Err("invalid bitpack extent");
     }
-    let mut native = [0u8; BLOCK_LEN * 4];
-    for (source, target) in input
-        .as_chunks::<4>()
-        .0
-        .iter()
-        .zip(native.as_chunks_mut::<4>().0.iter_mut())
+    #[cfg(target_endian = "little")]
     {
-        target.copy_from_slice(&u32::from_le_bytes(*source).to_ne_bytes());
+        BitPacker4x::new().decompress(input, output, width);
+        Ok(())
     }
-    BitPacker4x::new().decompress(&native[..input.len()], output, width);
-    Ok(())
+    #[cfg(not(target_endian = "little"))]
+    {
+        let mut native = [0u8; BLOCK_LEN * 4];
+        for (source, target) in input
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .zip(native.as_chunks_mut::<4>().0.iter_mut())
+        {
+            target.copy_from_slice(&u32::from_le_bytes(*source).to_ne_bytes());
+        }
+        BitPacker4x::new().decompress(&native[..input.len()], output, width);
+        Ok(())
+    }
 }
 
 #[cfg(test)]
@@ -161,62 +181,125 @@ pub(super) fn decode_prefix(bytes: &[u8]) -> Result<(Vec<Posting>, usize)> {
 }
 
 /// Append a validated frame without discarding the caller's reusable capacity.
+#[cfg(test)]
 pub(super) fn decode_prefix_into(bytes: &[u8], output: &mut Vec<Posting>) -> Result<usize> {
+    let header = parse_header(bytes)?;
+    decode_with_header_into(bytes, header, output)
+}
+
+/// Append a validated frame whose 32-byte header was already parsed.
+pub(super) fn decode_with_header_into(
+    bytes: &[u8],
+    header: FrameHeader,
+    output: &mut Vec<Posting>,
+) -> Result<usize> {
     let start = output.len();
-    let result = decode_frame(bytes, output);
+    let result = decode_or_validate_frame::<true>(bytes, header, Some(output));
     if result.is_err() {
         output.truncate(start);
     }
     result
 }
 
-fn decode_frame(bytes: &[u8], output: &mut Vec<Posting>) -> Result<usize> {
-    let header = parse_header(bytes)?;
+/// Structurally validate a frame payload whose 32-byte header was already parsed
+/// without allocating or appending decoded postings to a `Vec`.
+pub(super) fn validate_with_header(bytes: &[u8], header: FrameHeader) -> Result<usize> {
+    decode_or_validate_frame::<false>(bytes, header, None)
+}
+
+#[inline(always)]
+fn decode_or_validate_frame<const EMIT: bool>(
+    bytes: &[u8],
+    header: FrameHeader,
+    mut output: Option<&mut Vec<Posting>>,
+) -> Result<usize> {
     let count = header.count;
     let mode = header.mode;
     let doc_bits = header.doc_bits;
     let tf_bits = header.tf_bits;
     let length = header.length;
     let payload = &bytes[HEADER_LEN..length];
-    let mut deltas = [0u32; BLOCK_LEN];
-    let mut frequencies = [0u32; BLOCK_LEN];
-    match mode {
-        0 if count == BLOCK_LEN && doc_bits <= 32 && tf_bits <= 32 => {
-            let split = usize::from(doc_bits) * 16;
-            if payload.len() != split + usize::from(tf_bits) * 16 {
-                return Err("invalid bitpack payload length");
-            }
-            unpack(&payload[..split], doc_bits, &mut deltas)?;
-            unpack(&payload[split..], tf_bits, &mut frequencies)?;
+    if mode == 0 && count == BLOCK_LEN && doc_bits <= 32 && tf_bits <= 32 {
+        let split = usize::from(doc_bits) * 16;
+        if payload.len() != split + usize::from(tf_bits) * 16 {
+            return Err("invalid bitpack payload length");
         }
+        let mut deltas = [0u32; BLOCK_LEN];
+        let mut frequencies = [0u32; BLOCK_LEN];
+        unpack(&payload[..split], doc_bits, &mut deltas)?;
+        unpack(&payload[split..], tf_bits, &mut frequencies)?;
+
+        // Branchless validation of the full 128-element packed block so LLVM
+        // can auto-vectorize min/max checks across `deltas` and `frequencies`.
+        if deltas[0] != 0 {
+            return Err("invalid decoded posting");
+        }
+        let mut min_delta_tail = u32::MAX;
+        let mut delta_sum = 0u64;
+        for &delta in &deltas[1..] {
+            min_delta_tail = min_delta_tail.min(delta);
+            delta_sum += u64::from(delta);
+        }
+        let mut min_tf = u32::MAX;
+        let mut actual_max_tf = 0u32;
+        for &tf in &frequencies {
+            min_tf = min_tf.min(tf);
+            actual_max_tf = actual_max_tf.max(tf);
+        }
+        if min_delta_tail == 0 || min_tf == 0 {
+            return Err("invalid decoded posting");
+        }
+        let final_ordinal = header
+            .base
+            .checked_add(delta_sum)
+            .ok_or("ordinal overflow")?;
+        if final_ordinal != header.last
+            || actual_max_tf.min(u32::from(u16::MAX)) != header.max_tf.min(u32::from(u16::MAX))
+        {
+            return Err("inconsistent posting summary");
+        }
+        if EMIT && let Some(output) = output.as_deref_mut() {
+            let mut block = [Posting { ordinal: 0, tf: 0 }; BLOCK_LEN];
+            let mut ordinal = header.base;
+            for index in 0..BLOCK_LEN {
+                ordinal += u64::from(deltas[index]);
+                block[index] = Posting {
+                    ordinal,
+                    tf: frequencies[index],
+                };
+            }
+            output.extend_from_slice(&block);
+        }
+        return Ok(length);
+    }
+
+    match mode {
         1 if count < BLOCK_LEN && doc_bits == 0 && tf_bits == 0 => {}
         2 if count == BLOCK_LEN && doc_bits == 0 && tf_bits == 0 => {}
         _ => return Err("invalid posting encoding"),
     }
-    output.reserve(count);
+    if EMIT && let Some(output) = output.as_deref_mut() {
+        output.reserve(count);
+    }
     let mut position = 0;
     let mut ordinal = header.base;
     let mut actual_max_tf = 0u32;
     let mut wide = false;
     for index in 0..count {
-        let (delta, tf) = if mode == 0 {
-            (u64::from(deltas[index]), frequencies[index])
-        } else {
-            let delta = get_varint(payload, &mut position)?;
-            let tf =
-                u32::try_from(get_varint(payload, &mut position)?).map_err(|_| "tf overflow")?;
-            (delta, tf)
-        };
+        let delta = get_varint(payload, &mut position)?;
+        let tf = u32::try_from(get_varint(payload, &mut position)?).map_err(|_| "tf overflow")?;
         if tf == 0 || (index == 0 && delta != 0) || (index > 0 && delta == 0) {
             return Err("invalid decoded posting");
         }
         wide |= delta > u64::from(u32::MAX);
         ordinal = ordinal.checked_add(delta).ok_or("ordinal overflow")?;
         actual_max_tf = actual_max_tf.max(tf);
-        output.push(Posting { ordinal, tf });
+        if EMIT && let Some(output) = output.as_deref_mut() {
+            output.push(Posting { ordinal, tf });
+        }
     }
     if ordinal != header.last
-        || (mode != 0 && position != payload.len())
+        || position != payload.len()
         || (mode == 2 && !wide)
         || actual_max_tf.min(u32::from(u16::MAX)) != header.max_tf.min(u32::from(u16::MAX))
     {
@@ -448,6 +531,50 @@ mod tests {
         assert_eq!(decode(&overflow), Err("ordinal overflow"));
         for input in [&[128, 0][..], &[255; 10][..], &[128; 11][..]] {
             assert!(get_varint(input, &mut 0).is_err());
+        }
+    }
+
+    #[test]
+    fn validate_with_header_matches_decode_across_valid_and_corrupt_frames() {
+        let mode0: Vec<_> = (0..BLOCK_LEN)
+            .map(|i| Posting {
+                ordinal: (i as u64) * 3,
+                tf: (i as u32 % 7) + 1,
+            })
+            .collect();
+        let mode1: Vec<_> = (0..17)
+            .map(|i| Posting {
+                ordinal: (i as u64) * 5,
+                tf: (i as u32) + 1,
+            })
+            .collect();
+        let mode2: Vec<_> = (0..BLOCK_LEN)
+            .map(|i| Posting {
+                ordinal: if i == 0 {
+                    0
+                } else {
+                    (u64::from(u32::MAX) + 10) + (i as u64)
+                },
+                tf: 2,
+            })
+            .collect();
+        for postings in [mode0, mode1, mode2] {
+            let bytes = encode(&postings).unwrap();
+            let header = parse_header(&bytes).unwrap();
+            assert_eq!(validate_with_header(&bytes, header), Ok(bytes.len()));
+
+            // Flipping payload bytes must produce identical Ok/Err decisions as decode_with_header_into.
+            for idx in HEADER_LEN..bytes.len().min(HEADER_LEN + 48) {
+                let mut mutated = bytes.clone();
+                mutated[idx] ^= 0xff;
+                let mut decoded = Vec::new();
+                let decode_res = decode_with_header_into(&mutated, header, &mut decoded);
+                let validate_res = validate_with_header(&mutated, header);
+                assert_eq!(
+                    validate_res, decode_res,
+                    "validation/decode mismatch at payload byte {idx}"
+                );
+            }
         }
     }
 }

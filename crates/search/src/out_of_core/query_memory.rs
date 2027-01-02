@@ -25,6 +25,8 @@ pub(super) struct Execution<'a> {
     pub(super) immutable_freshness: bool,
     pub(super) scratch: Option<&'a ScratchDirectory>,
     pub(super) output: Option<&'a super::query_output::Frame<'a>>,
+    pub(super) typed_predicates: Option<&'a hawdb_optimizer_predicate::TypedSearchPredicateSet>,
+    pub(super) shared_eligibility: Option<&'a crate::candidate_evidence::SharedSearchEligibility>,
 }
 
 impl<'a> From<SearchOutOfCoreExecutionContext<'a>> for Execution<'a> {
@@ -35,6 +37,8 @@ impl<'a> From<SearchOutOfCoreExecutionContext<'a>> for Execution<'a> {
             immutable_freshness: false,
             scratch: None,
             output: None,
+            typed_predicates: None,
+            shared_eligibility: None,
         }
     }
 }
@@ -55,11 +59,11 @@ impl Working {
         let (bytes, option) = match reservation {
             Some(reserved) if reserved < max_working_bytes => (
                 reserved,
-                "RuntimeTaskContext.memory_reservation.memory_bytes",
+                hawdb_core::ResourceBudgetOption::RuntimeTaskContextMemoryReservationMemoryBytes,
             ),
             _ => (
                 max_working_bytes,
-                "VectorSearchExecutionOptions.max_working_bytes",
+                hawdb_core::ResourceBudgetOption::VectorSearchExecutionOptionsMaxWorkingBytes,
             ),
         };
         let bytes = NonZeroUsize::new(bytes)
@@ -175,18 +179,20 @@ impl SearchOutOfCoreReader {
         let projection = &self.primary_segment().lexical_projection;
         let Some(context) = context else {
             return Ok(Terms {
-                values: projection.tokenize_query(
+                values: projection.tokenize_query_with_policy(
                     text,
                     &self.analyzer_lexicon,
                     self.lexical_term_policy.max_term_bytes(),
+                    self.lexical_term_policy.oversized_term_policy(),
                 )?,
                 _memory: None,
             });
         };
-        let normalized = projection.tokenize_accounted(
+        let normalized = projection.tokenize_accounted_with_policy(
             text,
             &self.analyzer_lexicon,
             self.lexical_term_policy.max_term_bytes(),
+            self.lexical_term_policy.oversized_term_policy(),
             context,
         )?;
         // Hydration currently consumes String terms. Admit its separate set
@@ -213,12 +219,13 @@ impl SearchOutOfCoreReader {
         Ok(terms)
     }
 
-    /// Corpus statistics over every live segment, net of visible retractions.
+    /// Corpus statistics over every live segment, net of visible retractions and pending overlay.
     fn query_statistics(
         &self,
         terms: &BTreeSet<String>,
         context: Option<QueryContext<'_>>,
         cache: Option<&PostingBlockCache>,
+        overlay: Option<&SearchOutOfCoreDeltaOverlay>,
     ) -> Result<QueryStatistics> {
         let mut accounted = context
             .map(|context| {
@@ -272,6 +279,9 @@ impl SearchOutOfCoreReader {
                 statistics.retract_streamed(retractions)?;
             }
         }
+        if let Some(overlay) = overlay {
+            overlay.add_lexical_statistics(terms, statistics)?;
+        }
         Ok(match (accounted, ordinary) {
             (Some(accounted), _) => QueryStatistics::Accounted(accounted),
             (None, Some(ordinary)) => QueryStatistics::Ordinary(ordinary),
@@ -281,10 +291,20 @@ impl SearchOutOfCoreReader {
 
     /// Fits analyzed terms to the scored-term cap by keeping the lowest
     /// live-corpus document frequencies, which are the terms BM25 weighs most.
+    #[cfg(test)]
     pub(super) fn select_query_terms(
         &self,
         terms: &mut BTreeSet<String>,
         context: Option<QueryContext<'_>>,
+    ) -> Result<QueryTermSelection> {
+        self.select_query_terms_with_overlay(terms, context, None)
+    }
+
+    pub(super) fn select_query_terms_with_overlay(
+        &self,
+        terms: &mut BTreeSet<String>,
+        context: Option<QueryContext<'_>>,
+        overlay: Option<&SearchOutOfCoreDeltaOverlay>,
     ) -> Result<QueryTermSelection> {
         let limit = self.primary_segment().lexical_projection.max_query_terms();
         if terms.len() <= limit.get() {
@@ -297,7 +317,7 @@ impl SearchOutOfCoreReader {
                 .lexical_projection
                 .query_term_policy(),
         )?;
-        let statistics = self.query_statistics(terms, context, None)?;
+        let statistics = self.query_statistics(terms, context, None, overlay)?;
         let statistics = statistics.get();
         retain_most_selective_terms(
             terms,
@@ -310,6 +330,7 @@ impl SearchOutOfCoreReader {
         )
     }
 
+    #[cfg(test)]
     pub(super) fn query_text_scores(
         &self,
         terms: &BTreeSet<String>,
@@ -319,18 +340,44 @@ impl SearchOutOfCoreReader {
         metrics: &mut SearchOutOfCoreMetrics,
         context: Option<QueryContext<'_>>,
     ) -> Result<TextScores> {
+        let predicates = hawdb_optimizer_predicate::SearchPredicateSet::default();
+        let empty_typed = hawdb_optimizer_predicate::TypedSearchPredicateSet::empty();
+        self.query_text_scores_with_overlay(
+            terms,
+            retained_limit,
+            prune,
+            candidates,
+            &predicates,
+            &empty_typed,
+            None,
+            None,
+            metrics,
+            context,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn query_text_scores_with_overlay(
+        &self,
+        terms: &BTreeSet<String>,
+        retained_limit: Option<usize>,
+        prune: bool,
+        candidates: &CandidateSet<'_>,
+        predicates: &hawdb_optimizer_predicate::SearchPredicateSet,
+        typed_predicates: &hawdb_optimizer_predicate::TypedSearchPredicateSet,
+        overlay: Option<&SearchOutOfCoreDeltaOverlay>,
+        allowed_overlay_ids: Option<&[String]>,
+        metrics: &mut SearchOutOfCoreMetrics,
+        context: Option<QueryContext<'_>>,
+    ) -> Result<TextScores> {
         let cache_budget = context.map_or(
             self.config.max_vector_search_working_bytes.get(),
             |context| context.memory.available_bytes(),
         );
-        // A spilled predicate cache can grow while scoring. Keep its original
-        // admission and single-read behavior instead of competing for memory.
-        let cache = PostingBlockCache::new(if matches!(candidates, CandidateSet::All(_)) {
-            cache_budget
-        } else {
-            0
-        });
-        let statistics = self.query_statistics(terms, context, Some(&cache))?;
+        let cache =
+            PostingBlockCache::new_with_shared(cache_budget, Some(self.posting_cache.clone()));
+        let _reclaimer = context.map(|context| cache.register_with_account(context.memory));
+        let statistics = self.query_statistics(terms, context, Some(&cache), overlay)?;
         let statistics = statistics.get();
         let mut output = TextScores {
             values: BTreeMap::new(),
@@ -364,37 +411,113 @@ impl SearchOutOfCoreReader {
                     BoundedScoreCollector::with_context(
                         Some(limit),
                         self.config.max_score_entries.get(),
-                        MAX_SCORE_ENTRIES_OPTION,
+                        hawdb_core::ResourceBudgetOption::SearchOutOfCoreConfigMaxScoreEntries,
                         context,
                     )
                 })
             })
             .transpose()?;
-        for segment in &self.segments {
+        for (layer, segment) in self.segments.iter().enumerate() {
             if let Some(context) = context {
                 context.checkpoint()?;
             }
-            let allowed = |id: &str| {
-                Ok(self.visibility.is_visible(segment.content_segment_id, id)
-                    && candidates.contains(id, metrics)?)
+            let layer_card = candidates.layer_cardinality(layer);
+            if layer_card == 0 {
+                continue;
+            }
+            let doc_count = segment.descriptor.document_count;
+            // When the filtered eligible set for this layer is selective and
+            // fits comfortably in the caller's admitted memory, resolve its
+            // sorted lexical ordinals once and drive posting streams via
+            // `skip_to` instead of decoding every non-eligible posting and
+            // document-ID block (#2964).
+            let est_selective_bytes = layer_card.saturating_mul(64);
+            let fits_selective_memory = context.is_none_or(|ctx| {
+                ctx.memory.available_bytes() >= est_selective_bytes.saturating_mul(2)
+            });
+            let (selective_ordinals, _selective_memory) =
+                if !matches!(candidates, CandidateSet::All(_))
+                    && fits_selective_memory
+                    && layer_card <= 16_384
+                    && layer_card.saturating_mul(4) <= doc_count
+                {
+                    let mut lease = context
+                        .map(|ctx| {
+                            PostingBlockCache::reclaim_on_refusal(Some(&cache), || {
+                                ctx.memory.reserve(est_selective_bytes)
+                            })
+                        })
+                        .transpose()?;
+                    if let Some(mut layer_ids) =
+                        PostingBlockCache::reclaim_on_refusal(Some(&cache), || {
+                            candidates.collect_layer_sorted_ids(layer, 16_384, metrics)
+                        })?
+                    {
+                        layer_ids.retain(|id| {
+                            !overlay.is_some_and(|overlay| overlay.is_superseded(id))
+                                && self.visibility.is_visible(segment.content_segment_id, id)
+                        });
+                        if layer_ids.is_empty() {
+                            continue;
+                        }
+                        let ords = segment
+                            .lexical_projection
+                            .resolve_sorted_document_ordinals(&layer_ids, context)?;
+                        drop(layer_ids);
+                        if ords.is_empty() {
+                            continue;
+                        }
+                        if let Some(lease) = lease.as_mut() {
+                            let actual = ords.len().saturating_mul(std::mem::size_of::<u64>());
+                            if actual > est_selective_bytes {
+                                lease.grow(actual - est_selective_bytes)?;
+                            }
+                        }
+                        (Some(ords), lease)
+                    } else {
+                        (None, None)
+                    }
+                } else {
+                    (None, None)
+                };
+            let scoring_inputs = ScoringInputs {
+                posting_cache: Some(&cache),
+                complete_candidate_limit: None,
+                delta: &crate::lexical_projection::LexicalMiniDelta::default(),
+                max_term_bytes: self.lexical_term_policy.max_term_bytes(),
+                retained_score_limit: retained_limit,
+                global_statistics: Some(statistics),
+                prune_blocks: prune,
+                context,
             };
-            let report = segment
-                .lexical_projection
-                .score_terms_with_stable_filter_and_floor(
-                    terms,
-                    ScoringInputs {
-                        posting_cache: Some(&cache),
-                        complete_candidate_limit: None,
-                        delta: &crate::lexical_projection::LexicalMiniDelta::default(),
-                        max_term_bytes: self.lexical_term_policy.max_term_bytes(),
-                        retained_score_limit: retained_limit,
-                        global_statistics: Some(statistics),
-                        prune_blocks: prune,
-                        context,
-                    },
-                    retained.as_ref().and_then(BoundedScoreCollector::floor),
-                    allowed,
-                )?;
+            let floor = retained.as_ref().and_then(BoundedScoreCollector::floor);
+            let report = if let Some(allowed_ordinals) = selective_ordinals.as_deref() {
+                segment
+                    .lexical_projection
+                    .score_terms_with_allowed_ordinals_and_floor(
+                        terms,
+                        scoring_inputs,
+                        floor,
+                        allowed_ordinals,
+                        |_| Ok(true),
+                    )?
+            } else {
+                let allowed = |id: &str| {
+                    Ok(!overlay.is_some_and(|overlay| overlay.is_superseded(id))
+                        && self.visibility.is_visible(segment.content_segment_id, id)
+                        && PostingBlockCache::reclaim_on_refusal(Some(&cache), || {
+                            candidates.contains(id, metrics)
+                        })?)
+                };
+                segment
+                    .lexical_projection
+                    .score_terms_with_stable_filter_and_floor(
+                        terms,
+                        scoring_inputs,
+                        floor,
+                        allowed,
+                    )?
+            };
             cache.release_reader(&segment.lexical_projection);
             output.matching_count = output
                 .matching_count
@@ -407,6 +530,8 @@ impl SearchOutOfCoreReader {
             output.blocks_skipped = output
                 .blocks_skipped
                 .saturating_add(report.report.blocks_skipped);
+            let mut probers: Vec<Option<crate::lexical_projection::DocumentIdProber<'_>>> =
+                (0..self.segments.len()).map(|_| None).collect();
             for (id, score) in report.report.scores {
                 if let Some(context) = context {
                     context.checkpoint()?;
@@ -414,7 +539,8 @@ impl SearchOutOfCoreReader {
                 if let Some(retained) = &mut retained {
                     // Do not rely on dropping a losing ID to hide a duplicate
                     // live layer. Bounds only identify possible overlaps; the
-                    // existing exact routing probe validates membership.
+                    // streaming per-layer prober validates membership without
+                    // re-reading the same document block for ascending IDs.
                     if self.segments.iter().any(|other| {
                         !std::ptr::eq(other, segment)
                             && self.visibility.is_visible(other.content_segment_id, &id)
@@ -422,7 +548,19 @@ impl SearchOutOfCoreReader {
                                 range.first_document_id <= id && id <= range.last_document_id
                             })
                     }) {
-                        let route = self.segment_for_document_with_context(&id, context)?;
+                        let route = PostingBlockCache::reclaim_on_refusal(Some(&cache), || {
+                            match self.segment_for_document_with_probers(&id, context, &mut probers)
+                            {
+                                Ok(route) => Ok(route),
+                                Err(HawDBError::ResourceBudgetExceeded(_))
+                                    if probers.iter().any(Option::is_some) =>
+                                {
+                                    probers.fill_with(|| None);
+                                    self.segment_for_document_with_context(&id, context)
+                                }
+                                Err(error) => Err(error),
+                            }
+                        })?;
                         if let Some(route) = route {
                             output.bytes_read = output
                                 .bytes_read
@@ -446,6 +584,21 @@ impl SearchOutOfCoreReader {
                 }
                 output.values.insert(id, score);
             }
+        }
+        if let Some(overlay) = overlay {
+            overlay.score_text_into(
+                terms,
+                statistics,
+                predicates,
+                typed_predicates,
+                allowed_overlay_ids,
+                retained.as_mut(),
+                &mut output.values,
+                &mut output.matching_count,
+                output._memory.as_mut(),
+                &cache,
+                context,
+            )?;
         }
         cache.clear();
         if let Some(retained) = retained {

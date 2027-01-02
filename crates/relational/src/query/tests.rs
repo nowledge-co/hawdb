@@ -27,6 +27,7 @@ use std::num::{NonZeroU64, NonZeroUsize};
 
 mod aggregate_memory;
 mod authoritative_nested_index;
+mod bound_plan_and_pushdown;
 mod columnar_aggregate;
 mod compound_queries;
 mod cross_join;
@@ -46,7 +47,10 @@ fn assert_intermediate_work_refusal(error: &HawDBError) {
     assert_eq!(cause.resource, hawdb_core::ResourceBudgetKind::WorkUnits);
     assert_eq!(cause.scope, hawdb_core::ResourceBudgetScope::Query);
     assert_eq!(cause.owner, "relational SQL");
-    assert_eq!(cause.budget_option, "max_intermediate_rows");
+    assert_eq!(
+        cause.budget_option,
+        hawdb_core::ResourceBudgetOption::MaxIntermediateRows
+    );
     assert_eq!(cause.budget, 1);
     assert!(cause.used.saturating_add(cause.requested) > cause.budget);
 }
@@ -58,13 +62,16 @@ fn assert_blocking_memory_refusal(error: &HawDBError, owner: &str) {
     assert_eq!(cause.resource, hawdb_core::ResourceBudgetKind::MemoryBytes);
     assert_eq!(cause.scope, hawdb_core::ResourceBudgetScope::Operator);
     assert_eq!(cause.owner, owner);
-    assert_eq!(cause.memory_class, Some("blocking_state"));
+    assert_eq!(
+        cause.memory_class,
+        Some(hawdb_core::MemoryClass::BlockingState)
+    );
     assert_eq!(cause.budget, 1);
     assert_eq!(cause.used, 0);
     assert!(cause.requested > cause.budget);
     assert_eq!(
         cause.budget_option,
-        "OperatorMemoryTracker::with_account(budget_bytes)"
+        hawdb_core::ResourceBudgetOption::OperatorMemoryTrackerWithAccountBudgetBytes
     );
 }
 
@@ -93,14 +100,14 @@ fn candidate_work_has_an_independent_budget_and_checkpoint() {
     assert!(error.to_string().contains("max_candidate_work 1"));
     assert!(matches!(&error, HawDBError::ResourceBudgetExceeded(cause)
         if cause.resource == hawdb_core::ResourceBudgetKind::WorkUnits
-            && cause.budget_option == "max_candidate_work"
+            && cause.budget_option == hawdb_core::ResourceBudgetOption::MaxCandidateWork
             && cause.used == 1 && cause.requested == 1 && cause.budget == 1));
 
     let mut rows = 1;
     let error = account_intermediate(&mut rows, 1, 1).unwrap_err();
     assert!(matches!(&error, HawDBError::ResourceBudgetExceeded(cause)
         if cause.resource == hawdb_core::ResourceBudgetKind::WorkUnits
-            && cause.budget_option == "max_intermediate_rows"
+            && cause.budget_option == hawdb_core::ResourceBudgetOption::MaxIntermediateRows
             && cause.used == 1 && cause.requested == 1 && cause.budget == 1));
 
     let mut cancellable = RelationalPipelineState::new(
@@ -1393,24 +1400,22 @@ fn prepared_bushy_physical_join_plan_materializes_the_composite_right_input_once
 #[test]
 fn physical_schema_adapter_keeps_null_extended_binding_identity_without_hydration() {
     let state = batched_index_join_state();
-    let row = BoundRow {
-        bindings: vec![
-            Binding {
-                binding: BindingId::new(0),
-                table: "batch_outer",
-                qualifier: "o",
-                schema: state.table_schema("batch_outer").unwrap(),
-                row: None,
-            },
-            Binding {
-                binding: BindingId::new(1),
-                table: "batch_inner",
-                qualifier: "i",
-                schema: state.table_schema("batch_inner").unwrap(),
-                row: None,
-            },
-        ],
-    };
+    let metas = [
+        BindingMeta {
+            binding: BindingId::new(0),
+            qualifier: "o",
+            schema: state.table_schema("batch_outer").unwrap(),
+        },
+        BindingMeta {
+            binding: BindingId::new(1),
+            qualifier: "i",
+            schema: state.table_schema("batch_inner").unwrap(),
+        },
+    ];
+    let mut bindings = BoundRowBindings::new();
+    bindings.push(Binding::new(&metas[0], None));
+    bindings.push(Binding::new(&metas[1], None));
+    let row = BoundRow { bindings };
     let schema = RelationalPhysicalOutputSchema::join(
         &RelationalPhysicalOutputSchema::relation(BindingId::new(0), "batch_outer", "o"),
         &RelationalPhysicalOutputSchema::relation(BindingId::new(1), "batch_inner", "i"),
@@ -1425,8 +1430,13 @@ fn physical_schema_adapter_keeps_null_extended_binding_identity_without_hydratio
         .unwrap_err()
         .to_string()
         .contains("schema binding 0"));
+    let wrong_meta = BindingMeta {
+        binding: BindingId::new(1),
+        qualifier: "wrong",
+        schema: metas[1].schema,
+    };
     let mut renamed = row.clone();
-    renamed.bindings[1].qualifier = "wrong";
+    renamed.bindings[1] = Binding::new(&wrong_meta, None);
     assert!(schema
         .ensure_matches(renamed.schema_bindings())
         .unwrap_err()
@@ -1491,4 +1501,419 @@ fn migrated_plan_admission_retains_cancellation_before_memory_error() {
         error.to_string().contains("exceeding query_memory_bytes 1"),
         "{error}"
     );
+}
+
+#[test]
+fn complete_key_uses_exact_capacity_and_short_circuits_missing_columns() {
+    let cols = vec!["d_w_id".to_string(), "d_id".to_string()];
+    let mut bound = std::collections::BTreeMap::new();
+    assert!(super::access::complete_key(&[], &bound).is_none());
+    bound.insert("d_w_id", RelationalValue::BigInt(1));
+    assert!(super::access::complete_key(&cols, &bound).is_none());
+    bound.insert("d_id", RelationalValue::BigInt(2));
+    let key = super::access::complete_key(&cols, &bound).expect("complete primary key");
+    assert_eq!(
+        key.0,
+        vec![RelationalValue::BigInt(1), RelationalValue::BigInt(2)]
+    );
+    assert_eq!(key.0.capacity(), cols.len());
+}
+
+#[test]
+fn primary_key_fast_path_preserves_first_write_wins_errors_and_cached_field_plan() {
+    let mut state = RelationalState::default();
+    let ddl = "CREATE TABLE district (d_w_id BIGINT NOT NULL, d_id BIGINT NOT NULL, d_tax DOUBLE PRECISION NOT NULL, PRIMARY KEY (d_w_id, d_id))";
+    let transaction =
+        compile_relational_statement_sql(ddl, &[], &state).expect("compile CREATE TABLE district");
+    state = state
+        .stage_transaction(
+            transaction,
+            RelationalMutationLimits::default(),
+            RelationalOverflowConfig::default(),
+        )
+        .expect("apply CREATE TABLE district");
+
+    let parse_select = |sql: &str| match hawdb_sql::prepare_postgres_sql(sql)
+        .expect("parse SELECT")
+        .statement
+    {
+        SqlStatement::Select(select) => select,
+        other => panic!("expected SELECT, got {other:?}"),
+    };
+
+    let read_modes = RelationalQueryReadModes::new(
+        RelationalIndexReadMode::<crate::RelationalMaterializedReader>::Materialized,
+        RelationalRowReadMode::<crate::RelationalMaterializedReader>::CanonicalMemory,
+    );
+    let limits = batched_index_join_limits();
+
+    // Duplicate PK equality preserves first-write-wins key binding and exact cached field-plan parity.
+    let select_dup =
+        parse_select("SELECT d_tax FROM district WHERE d_w_id = 1 AND d_id = 2 AND d_w_id = 99");
+    let fields = plan_relational_field_plan(&select_dup, &state).expect("plan fields");
+    let uncached = super::preparation::prepare_syntax_access_plan(
+        &select_dup,
+        &[],
+        &state,
+        read_modes,
+        limits,
+    )
+    .expect("uncached access plan");
+    let cached = super::preparation::prepare_syntax_access_plan_with_field_plan(
+        &select_dup,
+        &[],
+        &state,
+        read_modes,
+        limits,
+        Some(&fields),
+    )
+    .expect("cached field-plan access plan");
+    assert_eq!(
+        uncached.base_access.descriptor,
+        cached.base_access.descriptor
+    );
+    match cached.base_access.access {
+        RelationalBaseAccess::PrimaryKey(key) => {
+            assert_eq!(
+                key.0,
+                vec![RelationalValue::BigInt(1), RelationalValue::BigInt(2)]
+            );
+            assert_eq!(key.0.capacity(), 2);
+        }
+        other => panic!("expected PrimaryKey fast-path access, got {other:?}"),
+    }
+
+    // Complete PK still propagates literal binding errors on trailing non-PK equalities.
+    let select_bad_param =
+        parse_select("SELECT d_tax FROM district WHERE d_w_id = 1 AND d_id = 2 AND d_tax = $1");
+    let err = super::preparation::prepare_syntax_access_plan(
+        &select_bad_param,
+        &[],
+        &state,
+        read_modes,
+        limits,
+    )
+    .unwrap_err();
+    assert!(!err.to_string().is_empty());
+
+    // Partial PK falls back to PrimaryKeyRange cleanly.
+    let select_partial = parse_select("SELECT d_tax FROM district WHERE d_w_id = 1");
+    let partial = super::preparation::prepare_syntax_access_plan(
+        &select_partial,
+        &[],
+        &state,
+        read_modes,
+        limits,
+    )
+    .expect("partial PK access plan");
+    assert_eq!(
+        partial.base_access.descriptor.kind,
+        RelationalAccessPathKind::PrimaryKeyRange
+    );
+
+    // NULL PK equality falls back cleanly rather than selecting PrimaryKey.
+    let select_null = parse_select("SELECT d_tax FROM district WHERE d_w_id = 1 AND d_id = NULL");
+    let null_plan = super::preparation::prepare_syntax_access_plan(
+        &select_null,
+        &[],
+        &state,
+        read_modes,
+        limits,
+    )
+    .expect("null PK access plan");
+    assert_ne!(
+        null_plan.base_access.descriptor.kind,
+        RelationalAccessPathKind::PrimaryKey
+    );
+}
+
+#[test]
+fn cached_bound_select_caches_streaming_projection_for_single_table_paths() {
+    let mut state = RelationalState::default();
+    let ddl = "CREATE TABLE district (d_w_id BIGINT NOT NULL, d_id BIGINT NOT NULL, d_tax DOUBLE PRECISION NOT NULL, d_next_o_id BIGINT NOT NULL, PRIMARY KEY (d_w_id, d_id))";
+    let transaction =
+        compile_relational_statement_sql(ddl, &[], &state).expect("compile CREATE TABLE district");
+    state = state
+        .stage_transaction(
+            transaction,
+            RelationalMutationLimits::default(),
+            RelationalOverflowConfig::default(),
+        )
+        .expect("apply CREATE TABLE district");
+    let insert = compile_relational_statement_sql(
+        "INSERT INTO district VALUES (1, 1, 0.08, 100)",
+        &[],
+        &state,
+    )
+    .expect("compile INSERT district");
+    state = state
+        .stage_transaction(
+            insert,
+            RelationalMutationLimits::default(),
+            RelationalOverflowConfig::default(),
+        )
+        .expect("apply INSERT district");
+
+    let read_modes = RelationalQueryReadModes::new(
+        RelationalIndexReadMode::<crate::RelationalMaterializedReader>::Materialized,
+        RelationalRowReadMode::<crate::RelationalMaterializedReader>::CanonicalMemory,
+    );
+    let limits = batched_index_join_limits();
+    let memory = hawdb_executor::ExecutionMemoryConfig::default();
+    let resources = RelationalQueryResourceContext::new(
+        RelationalJoinEnumerationConfig::default(),
+        limits,
+        &memory,
+        None,
+    );
+
+    for (sql, params) in [
+        (
+            "SELECT d_tax, d_next_o_id FROM district WHERE d_w_id = $1 AND d_id = $2",
+            vec![Value::Int(1), Value::Int(1)],
+        ),
+        ("SELECT d_tax, d_next_o_id FROM district", vec![]),
+        (
+            "SELECT d_tax, d_next_o_id FROM district ORDER BY d_w_id, d_id",
+            vec![],
+        ),
+    ] {
+        let prepared_sql = hawdb_sql::prepare_postgres_sql(sql).expect("parse SELECT");
+        let SqlStatement::Select(raw_select) = &prepared_sql.statement else {
+            panic!("expected SELECT");
+        };
+        let slot = hawdb_sql::BoundRelationalPlanSlot::default();
+        let (first, first_snap) = super::preparation::prepare_cached_bound_select_with_snapshot(
+            raw_select,
+            &slot,
+            &params,
+            &state,
+            read_modes,
+            resources,
+            RelationalSqlStageTimings::default(),
+        )
+        .expect("first prepare");
+        assert!(first.bound.streaming_projection.is_some());
+        let first_ptr = std::sync::Arc::as_ptr(&first.bound);
+        let mut first_exec = first
+            .execution
+            .admit(&state, read_modes, resources)
+            .unwrap();
+        first_exec.planning_snapshot = Some(first_snap);
+        let first_out =
+            super::execution::execute_borrowed_select_timed(first, &params, first_exec).unwrap();
+
+        let (second, second_snap) = super::preparation::prepare_cached_bound_select_with_snapshot(
+            raw_select,
+            &slot,
+            &params,
+            &state,
+            read_modes,
+            resources,
+            RelationalSqlStageTimings::default(),
+        )
+        .expect("second prepare");
+        assert!(std::ptr::eq(
+            first_ptr,
+            std::sync::Arc::as_ptr(&second.bound)
+        ));
+        let mut second_exec = second
+            .execution
+            .admit(&state, read_modes, resources)
+            .unwrap();
+        second_exec.planning_snapshot = Some(second_snap);
+        let second_out =
+            super::execution::execute_borrowed_select_timed(second, &params, second_exec).unwrap();
+
+        assert_eq!(second_out.rows, first_out.rows);
+        assert_eq!(second_out.rows.len(), 1);
+    }
+}
+
+#[test]
+fn inline_bound_row_bindings_preserve_overflow_order_accounting_and_three_way_joins() {
+    let mut state = RelationalState::default();
+    for ddl in [
+        "CREATE TABLE t0 (id BIGINT PRIMARY KEY, k BIGINT, v0 TEXT)",
+        "CREATE TABLE t1 (id BIGINT PRIMARY KEY, k BIGINT, v1 TEXT)",
+        "CREATE TABLE t2 (id BIGINT PRIMARY KEY, k BIGINT, v2 TEXT)",
+    ] {
+        let tx = crate::compile_relational_statement_sql(ddl, &[], &state).unwrap();
+        state = state
+            .stage_transaction(
+                tx,
+                hawdb_storage::relational::RelationalMutationLimits::default(),
+                hawdb_storage::relational::RelationalOverflowConfig::default(),
+            )
+            .unwrap();
+    }
+    let schemas = [
+        state.table_schema("t0").unwrap(),
+        state.table_schema("t1").unwrap(),
+        state.table_schema("t2").unwrap(),
+    ];
+    let metas: Vec<BindingMeta<'_>> = (0..=5usize)
+        .map(|idx| BindingMeta {
+            binding: BindingId::new(idx as u32),
+            qualifier: ["a", "b", "c", "d"][idx % 4],
+            schema: schemas[idx % 3],
+        })
+        .collect();
+
+    // 1. Overflow boundary for 0..=5 bindings: exact order, ExactSizeIterator,
+    //    reverse/pop, zero heap spill for 0..=2, heap accounting for 3..=5.
+    assert!(std::mem::size_of::<BindingMeta<'_>>() <= 32);
+    assert!(std::mem::size_of::<Binding<'_>>() <= 48);
+    assert!(std::mem::size_of::<BoundRowBindings<'_>>() <= 120);
+    assert_eq!(
+        std::mem::size_of::<BoundRow<'_>>(),
+        2 * std::mem::size_of::<Option<Binding<'_>>>() + std::mem::size_of::<Vec<Binding<'_>>>()
+    );
+    for count in 0..=5usize {
+        let mut bindings = BoundRowBindings::with_capacity(count);
+        for meta in metas.iter().take(count) {
+            bindings.push(Binding::new(meta, None));
+        }
+        assert_eq!(bindings.len(), count);
+        if count <= 2 {
+            assert_eq!(bindings.extra_capacity(), 0);
+        } else {
+            assert!(bindings.extra_capacity() >= count - 2);
+        }
+        let iter = bindings.iter();
+        assert_eq!(iter.len(), count);
+        let ids: Vec<_> = iter.map(Binding::binding).collect();
+        let expected_ids: Vec<_> = (0..count).map(|i| BindingId::new(i as u32)).collect();
+        assert_eq!(ids, expected_ids);
+        for idx in 0..count {
+            assert_eq!(bindings[idx].binding(), BindingId::new(idx as u32));
+        }
+        let row = BoundRow {
+            bindings: bindings.clone(),
+        };
+        let expected_resident = std::mem::size_of::<BoundRow<'_>>()
+            + row.bindings.extra_capacity() * std::mem::size_of::<Binding<'_>>();
+        assert_eq!(bound_row_resident_bytes(&row), expected_resident);
+
+        let mut rev = bindings.clone();
+        rev.reverse();
+        assert_eq!(
+            rev.iter().map(Binding::binding).collect::<Vec<_>>(),
+            expected_ids.iter().copied().rev().collect::<Vec<_>>()
+        );
+        let mut popped = Vec::new();
+        while let Some(b) = rev.pop() {
+            popped.push(b.binding());
+        }
+        assert_eq!(popped, expected_ids);
+        let moved: Vec<_> = bindings.into_iter().map(|b| b.binding()).collect();
+        assert_eq!(moved, expected_ids);
+    }
+
+    // 2. Three-table INNER and LEFT hash joins preserve exact binding order and null extension.
+    for insert in [
+        "INSERT INTO t0 (id, k, v0) VALUES (1, 10, 'a1'), (2, 20, 'a2'), (3, 30, 'a3')",
+        "INSERT INTO t1 (id, k, v1) VALUES (1, 10, 'b1'), (2, 20, 'b2')",
+        "INSERT INTO t2 (id, k, v2) VALUES (1, 10, 'c1')",
+    ] {
+        let tx = crate::compile_relational_statement_sql(insert, &[], &state).unwrap();
+        state = state
+            .stage_transaction(
+                tx,
+                hawdb_storage::relational::RelationalMutationLimits::default(),
+                hawdb_storage::relational::RelationalOverflowConfig::default(),
+            )
+            .unwrap();
+    }
+    let limits = RelationalQueryLimits {
+        max_output_rows: 1_000,
+        max_output_payload_bytes: 1024 * 1024,
+        max_intermediate_rows: 1_000,
+        max_candidate_work: 10_000,
+        hydration: hawdb_storage::relational::RelationalHydrationBudget::default(),
+        index_read: hawdb_storage::relational::RelationalIndexReadLimits::default(),
+        row_read: hawdb_storage::relational::RelationalRowPageSnapshotReadLimits::default(),
+    };
+    let memory = hawdb_executor::ExecutionMemoryConfig::default();
+    let read_modes = RelationalQueryReadModes::new(
+        crate::index_access::RelationalIndexReadMode::Materialized,
+        crate::row_access::RelationalRowReadMode::CanonicalMemory,
+    );
+    let left_sql = "SELECT t0.id AS i0, t1.v1 AS v1, t2.v2 AS v2 FROM t0 LEFT JOIN t1 ON t0.k = t1.k LEFT JOIN t2 ON t1.k = t2.k ORDER BY t0.id";
+    let prepared_left = prepare_relational_select(
+        match hawdb_sql::prepare_postgres_sql(left_sql).unwrap().statement {
+            hawdb_sql::SqlStatement::Select(select) => select,
+            other => panic!("expected SELECT, got {other:?}"),
+        },
+        &[],
+        &state,
+        read_modes,
+        limits,
+        RelationalJoinPlanningContext::default(),
+        RelationalSqlStageTimings::default(),
+    )
+    .unwrap();
+    let left_plan = prepared_left.access_plan.physical_join_plan().unwrap();
+    let mut tree_metas = BindingMetaTable::new();
+    left_plan.root.visit_relations(&mut |relation| {
+        tree_metas.push(BindingMeta {
+            binding: relation.binding,
+            qualifier: relation.qualifier.as_str(),
+            schema: state.table_schema(&relation.table).unwrap(),
+        });
+    });
+    let null_row = null_extended_tree_row(&left_plan.root, &state, &tree_metas).unwrap();
+    assert_eq!(null_row.bindings.len(), 3);
+    assert!(null_row.bindings.extra_capacity() >= 1);
+    let expected_tree_ids: Vec<_> = left_plan
+        .root
+        .output_schema()
+        .bindings
+        .iter()
+        .map(|binding| binding.binding)
+        .collect();
+    assert_eq!(
+        null_row
+            .bindings
+            .iter()
+            .map(Binding::binding)
+            .collect::<Vec<_>>(),
+        expected_tree_ids
+    );
+    assert_eq!(
+        null_row.bindings[2].value(0).unwrap(),
+        &RelationalValue::Null
+    );
+
+    let inner = super::execute_relational_query_sql_with_runtime(
+        "SELECT t0.id AS i0, t1.v1 AS v1, t2.v2 AS v2 FROM t0 INNER JOIN t1 ON t0.k = t1.k INNER JOIN t2 ON t1.k = t2.k ORDER BY t0.id",
+        &[],
+        &state,
+        read_modes,
+        limits,
+        &memory,
+        None,
+    )
+    .unwrap();
+    assert_eq!(inner.rows.len(), 1);
+    assert_eq!(inner.rows[0].get("i0"), Some(&Value::Int(1)));
+    assert_eq!(inner.rows[0].get("v1"), Some(&Value::String("b1".into())));
+    assert_eq!(inner.rows[0].get("v2"), Some(&Value::String("c1".into())));
+
+    let left = super::execute_relational_query_sql_with_runtime(
+        left_sql,
+        &[],
+        &state,
+        read_modes,
+        limits,
+        &memory,
+        None,
+    )
+    .unwrap();
+    assert_eq!(left.rows.len(), 3);
+    assert_eq!(left.rows[0].get("v2"), Some(&Value::String("c1".into())));
+    assert_eq!(left.rows[1].get("v1"), Some(&Value::String("b2".into())));
+    assert_eq!(left.rows[1].get("v2"), Some(&Value::Null));
+    assert_eq!(left.rows[2].get("v1"), Some(&Value::Null));
+    assert_eq!(left.rows[2].get("v2"), Some(&Value::Null));
 }

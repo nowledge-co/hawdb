@@ -12,11 +12,11 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use super::{RelationalKey, RelationalValue};
+use super::{RelationalKey, RelationalValue, RelationalValueRef};
 use std::fmt;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(super) enum OrderedRelationalKeyError {
+pub(crate) enum OrderedRelationalKeyError {
     UnsupportedOverflow,
     UnsupportedVector,
     Corrupt(String),
@@ -67,18 +67,27 @@ impl OrderedRelationalKeyError {
     }
 }
 
-pub(super) fn encode_ordered_relational_key(
+pub(super) fn encode_ordered_relational_key_into(
     key: &RelationalKey,
-) -> Result<Vec<u8>, OrderedRelationalKeyError> {
+    encoded: &mut Vec<u8>,
+) -> Result<(), OrderedRelationalKeyError> {
     if key.0.is_empty() {
         return Err(OrderedRelationalKeyError::Corrupt(
             "key contains no values".to_string(),
         ));
     }
-    let mut encoded = Vec::new();
+    encoded.clear();
     for value in &key.0 {
-        encode_ordered_relational_value(&mut encoded, value)?;
+        encode_ordered_relational_value(encoded, value)?;
     }
+    Ok(())
+}
+
+pub(crate) fn encode_ordered_relational_key(
+    key: &RelationalKey,
+) -> Result<Vec<u8>, OrderedRelationalKeyError> {
+    let mut encoded = Vec::new();
+    encode_ordered_relational_key_into(key, &mut encoded)?;
     Ok(encoded)
 }
 
@@ -124,6 +133,23 @@ pub(super) fn encode_ordered_relational_value(
     value: &RelationalValue,
 ) -> Result<(), OrderedRelationalKeyError> {
     encode::value(encoded, value)
+}
+
+pub(super) fn encode_ordered_relational_value_ref(
+    encoded: &mut Vec<u8>,
+    value: RelationalValueRef<'_>,
+) -> Result<(), OrderedRelationalKeyError> {
+    encode::value_ref(encoded, value)
+}
+
+pub(super) fn ordered_relational_value_ref_encoded_len(value: RelationalValueRef<'_>) -> usize {
+    encode::encoded_value_ref_len(value)
+}
+
+pub(super) fn encoded_ordered_relational_key_len(
+    key: &RelationalKey,
+) -> Result<usize, OrderedRelationalKeyError> {
+    encode::encoded_key_len(key)
 }
 
 pub(super) fn validate_ordered_relational_key(

@@ -45,6 +45,7 @@ impl RegisteredConsumerRecovery {
             scratch: None,
             locator,
             target_children: Vec::new(),
+            staged_links: Vec::new(),
             cleaned: false,
             _memory: Some(memory),
         }))
@@ -117,6 +118,7 @@ pub struct UnsealedRegisteredConsumer {
     pub(super) scratch: Option<ProducerScratch>,
     pub(super) locator: PathBuf,
     pub(super) target_children: Vec<String>,
+    pub(super) staged_links: Vec<hawdb_storage::file_io::CopiedLinkStaging>,
     pub(super) cleaned: bool,
     pub(super) _memory: Option<RuntimeRetainedMemory>,
 }
@@ -135,6 +137,11 @@ impl UnsealedRegisteredConsumer {
             self.scratch = None;
             directory.retire_cached_children();
             let context = directory.operation_context();
+            for staging in &mut self.staged_links {
+                directory.remove_copied_link_staging(&context, staging)?;
+            }
+            self.staged_links
+                .retain(hawdb_storage::file_io::CopiedLinkStaging::is_active);
             let mut names = Vec::new();
             directory.visit_children(&context, 4096, |name| {
                 if name != "consumer-birth.hawdb" {

@@ -16,7 +16,6 @@ use super::*;
 use hawdb_plan_cypher::{GraphMatchStep, LogicalPlan, ProjectionExpression};
 
 mod identity_group_keys;
-mod indexed_node;
 mod ledger_accounting;
 mod pattern_identity_imports;
 mod seeded_union;
@@ -168,6 +167,31 @@ fn scalar_columns_aggregate_without_stale_graph_bindings() {
 }
 
 #[test]
+fn nested_aggregates_evaluate_after_grouping_and_order_correctly() {
+    let rows = execute(
+        "MATCH (n:Memory) OPTIONAL MATCH (n)-[:MENTIONS]->(m:Memory) \
+         RETURN n.id AS id, \
+                CASE WHEN MAX(m.id) IS NOT NULL THEN MAX(m.id) ELSE n.id END AS latest, \
+                COALESCE(MAX(m.id), 0) AS coalesced, \
+                MAX(m.id) IS NULL AS missing, \
+                COUNT(m) + 1 AS plus_one \
+         ORDER BY COALESCE(MAX(m.id), 0) DESC",
+    )
+    .unwrap();
+    assert_eq!(rows.len(), 2);
+    assert_eq!(rows[0].values["id"], Value::Int(1));
+    assert_eq!(rows[0].values["latest"], Value::Int(2));
+    assert_eq!(rows[0].values["coalesced"], Value::Int(2));
+    assert_eq!(rows[0].values["missing"], Value::Bool(false));
+    assert_eq!(rows[0].values["plus_one"], Value::Int(2));
+    assert_eq!(rows[1].values["id"], Value::Int(2));
+    assert_eq!(rows[1].values["latest"], Value::Int(2));
+    assert_eq!(rows[1].values["coalesced"], Value::Int(0));
+    assert_eq!(rows[1].values["missing"], Value::Bool(true));
+    assert_eq!(rows[1].values["plus_one"], Value::Int(1));
+}
+
+#[test]
 fn relationship_aliases_are_restored_after_grouping() {
     let rows = execute("MATCH (n:Memory)-[r:MENTIONS]->(m:Memory) WITH r AS edge, COUNT(m) AS seen RETURN id(edge) AS id, type(edge) AS kind, seen").unwrap();
     assert_eq!(rows[0].values["id"], Value::Int(0));
@@ -184,6 +208,7 @@ fn optional_null_import_never_matches_real_node_zero() {
 }
 
 fn unsupported_bounded_match_is_independent_of_input_and_relationship_type(
+    expected_message: &str,
     configure: impl Fn(&mut GraphMatchStep),
 ) {
     for rel_type in ["ABSENT", "MENTIONS"] {
@@ -221,7 +246,7 @@ fn unsupported_bounded_match_is_independent_of_input_and_relationship_type(
                     );
                     assert!(
                         matches!(result, Err(HawDBError::Execution(ref message))
-                            if message.contains("bounded MATCH expansion requires a typed pattern without relationship bindings")),
+                            if message.contains(expected_message)),
                         "graph={graph}, query={query}: {result:?}"
                     );
                 }
@@ -232,32 +257,53 @@ fn unsupported_bounded_match_is_independent_of_input_and_relationship_type(
 
 #[test]
 fn bounded_match_property_rejection_is_independent_of_relationship_type() {
-    unsupported_bounded_match_is_independent_of_input_and_relationship_type(|step| {
-        let GraphMatchStep::Expand { properties, .. } = step else {
-            panic!("expected expansion");
-        };
-        properties.insert("weight".into(), Value::Int(10));
-    });
+    unsupported_bounded_match_is_independent_of_input_and_relationship_type(
+        "requires a finite max_hops <=",
+        |step| {
+            let GraphMatchStep::Expand {
+                properties,
+                max_hops,
+                ..
+            } = step
+            else {
+                panic!("expected expansion");
+            };
+            properties.insert("weight".into(), Value::Int(10));
+            *max_hops = crate::traversal::UNBOUNDED_EXPAND_MAX_HOPS;
+        },
+    );
 }
 
 #[test]
 fn bounded_match_relationship_binding_rejection_is_independent_of_relationship_type() {
-    unsupported_bounded_match_is_independent_of_input_and_relationship_type(|step| {
-        let GraphMatchStep::Expand { relationship, .. } = step else {
-            panic!("expected expansion");
-        };
-        *relationship = Some("edge".into());
-    });
+    unsupported_bounded_match_is_independent_of_input_and_relationship_type(
+        "requires a finite max_hops <=",
+        |step| {
+            let GraphMatchStep::Expand {
+                relationship,
+                max_hops,
+                ..
+            } = step
+            else {
+                panic!("expected expansion");
+            };
+            *relationship = Some("edge".into());
+            *max_hops = 257;
+        },
+    );
 }
 
 #[test]
 fn bounded_match_untyped_rejection_is_independent_of_input() {
-    unsupported_bounded_match_is_independent_of_input_and_relationship_type(|step| {
-        let GraphMatchStep::Expand { rel_type, .. } = step else {
-            panic!("expected expansion");
-        };
-        rel_type.clear();
-    });
+    unsupported_bounded_match_is_independent_of_input_and_relationship_type(
+        "bounded MATCH expansion requires a typed pattern",
+        |step| {
+            let GraphMatchStep::Expand { rel_type, .. } = step else {
+                panic!("expected expansion");
+            };
+            rel_type.clear();
+        },
+    );
 }
 
 #[test]
@@ -452,7 +498,7 @@ fn repeated_default_projection_names_preserve_each_result_value() {
 #[test]
 fn match_expansion_checks_cancellation_before_rejecting_target_labels() {
     use crate::traversal::{visit_one_hop_relationships_with_context, OneHopRelationshipSpec};
-    use hawdb_storage::{adjacency::AdjacencyDirection, RelRecord};
+    use hawdb_storage_contracts::{adjacency::AdjacencyDirection, RelRecord};
     with_context(None, |context| {
         let token = hawdb_core::RuntimeCancellationToken::new();
         let task = RuntimeTaskContext::without_deadline(token.clone());
@@ -513,8 +559,8 @@ fn consecutive_optional_clauses_preserve_cartesian_multiplicity() {
                 })
                 .collect(),
             relationships: (1..6)
-                .map(|id| hawdb_storage::RelRecord {
-                    id: hawdb_storage::RelId(id),
+                .map(|id| hawdb_storage_contracts::RelRecord {
+                    id: hawdb_storage_contracts::RelId(id),
                     source: NodeId(if id <= 2 { 0 } else { id }),
                     target: NodeId(if id <= 2 { id } else { 0 }),
                     rel_type: if id <= 2 { outgoing } else { incoming },
@@ -596,8 +642,8 @@ fn native_expand_preserves_bound_relationship_identity() {
                 .map(|id| context.store.node_owned(NodeId(id)).unwrap().unwrap())
                 .collect(),
             relationships: (0..2)
-                .map(|id| hawdb_storage::RelRecord {
-                    id: hawdb_storage::RelId(id),
+                .map(|id| hawdb_storage_contracts::RelRecord {
+                    id: hawdb_storage_contracts::RelId(id),
                     source: NodeId(0),
                     target: NodeId(1),
                     rel_type,
@@ -653,7 +699,7 @@ fn native_expand_preserves_bound_relationship_identity() {
             for (id, row) in rows.iter().enumerate() {
                 assert_eq!(
                     row.relationships["edge"].id,
-                    hawdb_storage::RelId(id as u64)
+                    hawdb_storage_contracts::RelId(id as u64)
                 );
                 if rel_type == "MENTIONS" && label == "Memory" {
                     assert_eq!(row.nodes["candidate"].id, NodeId(1));
@@ -745,8 +791,8 @@ fn assert_live_adjacency_cancel_before_copy(owner: usize) {
             nodes: (0..2)
                 .map(|id| context.store.node_owned(NodeId(id)).unwrap().unwrap())
                 .collect(),
-            relationships: vec![hawdb_storage::RelRecord {
-                id: hawdb_storage::RelId(0),
+            relationships: vec![hawdb_storage_contracts::RelRecord {
+                id: hawdb_storage_contracts::RelId(0),
                 source: NodeId(0),
                 target: NodeId(1),
                 rel_type: context.catalog.rel_type_id("MENTIONS").unwrap(),
@@ -806,8 +852,8 @@ fn assert_exists_source_budget_before_copy(owner: usize) {
             nodes: (0..2)
                 .map(|id| context.store.node_owned(NodeId(id)).unwrap().unwrap())
                 .collect(),
-            relationships: vec![hawdb_storage::RelRecord {
-                id: hawdb_storage::RelId(0),
+            relationships: vec![hawdb_storage_contracts::RelRecord {
+                id: hawdb_storage_contracts::RelId(0),
                 source: NodeId(0),
                 target: NodeId(1),
                 rel_type: context.catalog.rel_type_id("MENTIONS").unwrap(),
@@ -968,13 +1014,16 @@ fn optional_seed_null_hop_uses_final_batch_row_size() {
                 assert_eq!(cause.resource, ResourceBudgetKind::MemoryBytes);
                 assert_eq!(cause.scope, ResourceBudgetScope::Operator);
                 assert_eq!(cause.owner, "AdjacencyExpandExec output");
-                assert_eq!(cause.memory_class, Some("pipeline_batch"));
+                assert_eq!(
+                    cause.memory_class,
+                    Some(hawdb_core::MemoryClass::PipelineBatch)
+                );
                 assert_eq!(cause.requested, bytes as u64);
                 assert_eq!(cause.used, 0);
                 assert_eq!(cause.budget, cap as u64);
                 assert_eq!(
                     cause.budget_option,
-                    "ExecutionMemoryConfig.batch_payload_bytes"
+                    hawdb_core::ResourceBudgetOption::ExecutionMemoryConfigBatchPayloadBytes
                 );
                 assert!(actual.is_empty());
             }
@@ -1216,4 +1265,613 @@ fn moved_projection_and_match_rows_preserve_results_and_settle_the_ledger() {
             );
         }
     });
+}
+
+#[test]
+fn filtered_trail_materialize_path_decodes_nodes_lazily() {
+    use crate::batch::tests::store::ReadFixture;
+    use crate::observer::NoopExecutionObserver;
+    use crate::traversal::{
+        visit_bounded_expand_filtered_trails, BoundedTrailSpec, FilteredTrailHooks,
+        FilteredTrailOptions,
+    };
+    use hawdb_core::{LabelId, RelTypeId};
+    use hawdb_storage_contracts::{RelId, RelRecord};
+    use std::collections::BTreeSet;
+
+    struct CapturePaths {
+        paths: Vec<(NodeId, usize, Vec<RelId>, Vec<NodeId>)>,
+    }
+
+    impl FilteredTrailHooks for CapturePaths {
+        fn accept_hop(&mut self, relationship: RelRecord) -> Result<Option<RelRecord>> {
+            Ok(Some(relationship))
+        }
+        fn on_match(
+            &mut self,
+            target: Option<NodeRecord>,
+            hop: usize,
+            trail: &[RelId],
+            _records: &[RelRecord],
+            path_nodes: &[NodeRecord],
+        ) -> Result<ScanControl> {
+            let target_id = target
+                .as_ref()
+                .or_else(|| path_nodes.last())
+                .expect("match callback provides target")
+                .id;
+            self.paths.push((
+                target_id,
+                hop,
+                trail.to_vec(),
+                path_nodes.iter().map(|n| n.id).collect(),
+            ));
+            Ok(ScanControl::Continue)
+        }
+    }
+
+    let start_label = LabelId(1);
+    let dead_label = LabelId(2);
+    let target_label = LabelId(3);
+    let rel_type = RelTypeId(1);
+    let wide_payload = "x".repeat(4096);
+    let mk_node = |id: u64, label: LabelId| NodeRecord {
+        id: NodeId(id),
+        labels: BTreeSet::from([label]),
+        properties: BTreeMap::from([("bio".to_string(), Value::String(wide_payload.clone()))]),
+    };
+
+    let mut nodes = vec![mk_node(0, start_label)];
+    let mut relationships = Vec::new();
+    let mut next_node = 1u64;
+    let mut next_rel = 1u64;
+    // 100 depth-2 dead-end branches with wide properties (200 non-matching nodes).
+    for _ in 0..100 {
+        let mid = next_node;
+        let leaf = next_node + 1;
+        next_node += 2;
+        nodes.push(mk_node(mid, dead_label));
+        nodes.push(mk_node(leaf, dead_label));
+        relationships.push(RelRecord {
+            id: RelId(next_rel),
+            source: NodeId(0),
+            target: NodeId(mid),
+            rel_type,
+            properties: BTreeMap::new(),
+        });
+        next_rel += 1;
+        relationships.push(RelRecord {
+            id: RelId(next_rel),
+            source: NodeId(mid),
+            target: NodeId(leaf),
+            rel_type,
+            properties: BTreeMap::new(),
+        });
+        next_rel += 1;
+    }
+    // 1 matching depth-2 path: 0 -> good_mid -> good_target.
+    let good_mid = next_node;
+    let good_target = next_node + 1;
+    nodes.push(mk_node(good_mid, dead_label));
+    nodes.push(mk_node(good_target, target_label));
+    let r_good_1 = RelId(next_rel);
+    let r_good_2 = RelId(next_rel + 1);
+    relationships.push(RelRecord {
+        id: r_good_1,
+        source: NodeId(0),
+        target: NodeId(good_mid),
+        rel_type,
+        properties: BTreeMap::new(),
+    });
+    relationships.push(RelRecord {
+        id: r_good_2,
+        source: NodeId(good_mid),
+        target: NodeId(good_target),
+        rel_type,
+        properties: BTreeMap::new(),
+    });
+
+    let fixture = ReadFixture {
+        nodes,
+        relationships,
+        ..ReadFixture::default()
+    };
+    let memory = ExecutionMemoryConfig::default();
+    let ledger = QueryMemoryLedger::new(memory.query_memory_bytes);
+    let account = ledger.account(
+        QueryMemoryClass::BlockingState,
+        "test filtered trail",
+        memory.blocking_operator_bytes,
+    );
+    let excluded = BTreeSet::new();
+    let empty_props = BTreeMap::new();
+    let observer = NoopExecutionObserver;
+    let mut hooks = CapturePaths { paths: Vec::new() };
+    visit_bounded_expand_filtered_trails(
+        &fixture,
+        BoundedTrailSpec {
+            source: NodeId(0),
+            rel_type_ids: &[rel_type],
+            direction: RelationshipDirection::Outgoing,
+            target_label_ids: Some(&[target_label]),
+            min_hops: 2,
+            max_hops: 2,
+        },
+        FilteredTrailOptions {
+            excluded: &excluded,
+            target_properties: None,
+            rel_properties: &empty_props,
+            rel_projection: None,
+            materialize_relationships: false,
+            materialize_path: true,
+            source_node: Some(&fixture.nodes[0]),
+            observer: &observer,
+        },
+        crate::store::AdjacencyReadMemory {
+            budget_bytes: memory.blocking_operator_bytes.get(),
+            account: Some(&account),
+        },
+        None,
+        &mut hooks,
+    )
+    .unwrap();
+    assert_eq!(fixture.node_with_allocation_calls.get(), 102);
+    assert_eq!(fixture.node_with_allocation_decodes.get(), 2);
+    assert_eq!(
+        hooks.paths,
+        vec![(
+            NodeId(good_target),
+            2,
+            vec![r_good_1, r_good_2],
+            vec![NodeId(0), NodeId(good_mid), NodeId(good_target)],
+        )]
+    );
+    assert_eq!(ledger.snapshot().used_bytes, 0);
+
+    // Zero-hop match case: source itself matches target label when min_hops = 0.
+    let mut zero_hooks = CapturePaths { paths: Vec::new() };
+    visit_bounded_expand_filtered_trails(
+        &fixture,
+        BoundedTrailSpec {
+            source: NodeId(0),
+            rel_type_ids: &[rel_type],
+            direction: RelationshipDirection::Outgoing,
+            target_label_ids: Some(&[start_label]),
+            min_hops: 0,
+            max_hops: 0,
+        },
+        FilteredTrailOptions {
+            excluded: &excluded,
+            target_properties: None,
+            rel_properties: &empty_props,
+            rel_projection: None,
+            materialize_relationships: false,
+            materialize_path: true,
+            source_node: Some(&fixture.nodes[0]),
+            observer: &observer,
+        },
+        crate::store::AdjacencyReadMemory {
+            budget_bytes: memory.blocking_operator_bytes.get(),
+            account: Some(&account),
+        },
+        None,
+        &mut zero_hooks,
+    )
+    .unwrap();
+    assert_eq!(
+        zero_hooks.paths,
+        vec![(NodeId(0), 0, vec![], vec![NodeId(0)])]
+    );
+    assert_eq!(ledger.snapshot().used_bytes, 0);
+
+    // Missing interior node skips emitting a broken path.
+    let broken_fixture = ReadFixture {
+        nodes: vec![mk_node(0, start_label), mk_node(2, target_label)],
+        relationships: vec![
+            RelRecord {
+                id: RelId(1),
+                source: NodeId(0),
+                target: NodeId(999),
+                rel_type,
+                properties: BTreeMap::new(),
+            },
+            RelRecord {
+                id: RelId(2),
+                source: NodeId(999),
+                target: NodeId(2),
+                rel_type,
+                properties: BTreeMap::new(),
+            },
+        ],
+        ..ReadFixture::default()
+    };
+    let mut missing_hooks = CapturePaths { paths: Vec::new() };
+    visit_bounded_expand_filtered_trails(
+        &broken_fixture,
+        BoundedTrailSpec {
+            source: NodeId(0),
+            rel_type_ids: &[rel_type],
+            direction: RelationshipDirection::Outgoing,
+            target_label_ids: Some(&[target_label]),
+            min_hops: 2,
+            max_hops: 2,
+        },
+        FilteredTrailOptions {
+            excluded: &excluded,
+            target_properties: None,
+            rel_properties: &empty_props,
+            rel_projection: None,
+            materialize_relationships: false,
+            materialize_path: true,
+            source_node: Some(&broken_fixture.nodes[0]),
+            observer: &observer,
+        },
+        crate::store::AdjacencyReadMemory {
+            budget_bytes: memory.blocking_operator_bytes.get(),
+            account: Some(&account),
+        },
+        None,
+        &mut missing_hooks,
+    )
+    .unwrap();
+    assert!(missing_hooks.paths.is_empty());
+    assert_eq!(ledger.snapshot().used_bytes, 0);
+}
+
+#[test]
+fn filtered_trail_materialize_path_caches_shared_prefix_and_releases_on_stop() {
+    use crate::batch::tests::store::ReadFixture;
+    use crate::observer::NoopExecutionObserver;
+    use crate::traversal::{
+        visit_bounded_expand_filtered_trails, BoundedTrailSpec, FilteredTrailHooks,
+        FilteredTrailOptions,
+    };
+    use hawdb_core::{LabelId, RelTypeId};
+    use hawdb_storage_contracts::{RelId, RelRecord};
+    use std::collections::BTreeSet;
+
+    struct CapturePaths {
+        paths: Vec<(NodeId, usize, Vec<RelId>, Vec<NodeId>)>,
+        stop_after: Option<usize>,
+    }
+
+    impl FilteredTrailHooks for CapturePaths {
+        fn accept_hop(&mut self, relationship: RelRecord) -> Result<Option<RelRecord>> {
+            Ok(Some(relationship))
+        }
+        fn on_match(
+            &mut self,
+            target: Option<NodeRecord>,
+            hop: usize,
+            trail: &[RelId],
+            _records: &[RelRecord],
+            path_nodes: &[NodeRecord],
+        ) -> Result<ScanControl> {
+            let target_id = target
+                .as_ref()
+                .or_else(|| path_nodes.last())
+                .expect("match callback provides target")
+                .id;
+            self.paths.push((
+                target_id,
+                hop,
+                trail.to_vec(),
+                path_nodes.iter().map(|n| n.id).collect(),
+            ));
+            if self.stop_after.is_some_and(|n| self.paths.len() >= n) {
+                Ok(ScanControl::Stop)
+            } else {
+                Ok(ScanControl::Continue)
+            }
+        }
+    }
+
+    let start_label = LabelId(1);
+    let mid_label = LabelId(2);
+    let target_label = LabelId(3);
+    let rel_type = RelTypeId(1);
+    let wide = "p".repeat(1024);
+    let mk_node = |id: u64, label: LabelId| NodeRecord {
+        id: NodeId(id),
+        labels: BTreeSet::from([label]),
+        properties: BTreeMap::from([("bio".to_string(), Value::String(wide.clone()))]),
+    };
+
+    // Shared 7-edge chain (0 -> 1 -> ... -> 7) fanning out to 100 matching leaves at depth 8.
+    let mut nodes = vec![mk_node(0, start_label)];
+    let mut relationships = Vec::new();
+    let mut next_rel = 1u64;
+    for id in 1..=7u64 {
+        nodes.push(mk_node(id, mid_label));
+        relationships.push(RelRecord {
+            id: RelId(next_rel),
+            source: NodeId(id - 1),
+            target: NodeId(id),
+            rel_type,
+            properties: BTreeMap::new(),
+        });
+        next_rel += 1;
+    }
+    let mut expected_paths = Vec::with_capacity(100);
+    for leaf in 8..108u64 {
+        nodes.push(mk_node(leaf, target_label));
+        let leaf_rel = RelId(next_rel);
+        relationships.push(RelRecord {
+            id: leaf_rel,
+            source: NodeId(7),
+            target: NodeId(leaf),
+            rel_type,
+            properties: BTreeMap::new(),
+        });
+        next_rel += 1;
+        let mut trail: Vec<RelId> = (1..=7).map(RelId).collect();
+        trail.push(leaf_rel);
+        let mut path_ids: Vec<NodeId> = (0..=7).map(NodeId).collect();
+        path_ids.push(NodeId(leaf));
+        expected_paths.push((NodeId(leaf), 8, trail, path_ids));
+    }
+
+    let fixture = ReadFixture {
+        nodes,
+        relationships,
+        ..ReadFixture::default()
+    };
+    let memory = ExecutionMemoryConfig::default();
+    let ledger = QueryMemoryLedger::new(memory.query_memory_bytes);
+    let account = ledger.account(
+        QueryMemoryClass::BlockingState,
+        "test shared prefix",
+        memory.blocking_operator_bytes,
+    );
+    let excluded = BTreeSet::new();
+    let empty_props = BTreeMap::new();
+    let observer = NoopExecutionObserver;
+
+    // Full enumeration: 7 shared prefix nodes decoded once + 100 leaves = 107 total (not 800).
+    let mut hooks = CapturePaths {
+        paths: Vec::new(),
+        stop_after: None,
+    };
+    visit_bounded_expand_filtered_trails(
+        &fixture,
+        BoundedTrailSpec {
+            source: NodeId(0),
+            rel_type_ids: &[rel_type],
+            direction: RelationshipDirection::Outgoing,
+            target_label_ids: Some(&[target_label]),
+            min_hops: 8,
+            max_hops: 8,
+        },
+        FilteredTrailOptions {
+            excluded: &excluded,
+            target_properties: None,
+            rel_properties: &empty_props,
+            rel_projection: None,
+            materialize_relationships: false,
+            materialize_path: true,
+            source_node: Some(&fixture.nodes[0]),
+            observer: &observer,
+        },
+        crate::store::AdjacencyReadMemory {
+            budget_bytes: memory.blocking_operator_bytes.get(),
+            account: Some(&account),
+        },
+        None,
+        &mut hooks,
+    )
+    .unwrap();
+    assert_eq!(hooks.paths, expected_paths);
+    assert_eq!(fixture.node_with_allocation_calls.get(), 107);
+    assert_eq!(fixture.node_with_allocation_decodes.get(), 107);
+    assert_eq!(ledger.snapshot().used_bytes, 0);
+
+    // Early stop after 5 matches: bounded decodes (7 + 5 = 12) and zero leaked leases.
+    fixture.node_with_allocation_calls.set(0);
+    fixture.node_with_allocation_decodes.set(0);
+    let mut stop_hooks = CapturePaths {
+        paths: Vec::new(),
+        stop_after: Some(5),
+    };
+    visit_bounded_expand_filtered_trails(
+        &fixture,
+        BoundedTrailSpec {
+            source: NodeId(0),
+            rel_type_ids: &[rel_type],
+            direction: RelationshipDirection::Outgoing,
+            target_label_ids: Some(&[target_label]),
+            min_hops: 8,
+            max_hops: 8,
+        },
+        FilteredTrailOptions {
+            excluded: &excluded,
+            target_properties: None,
+            rel_properties: &empty_props,
+            rel_projection: None,
+            materialize_relationships: false,
+            materialize_path: true,
+            source_node: Some(&fixture.nodes[0]),
+            observer: &observer,
+        },
+        crate::store::AdjacencyReadMemory {
+            budget_bytes: memory.blocking_operator_bytes.get(),
+            account: Some(&account),
+        },
+        None,
+        &mut stop_hooks,
+    )
+    .unwrap();
+    assert_eq!(stop_hooks.paths.len(), 5);
+    assert_eq!(stop_hooks.paths, expected_paths[..5]);
+    assert_eq!(fixture.node_with_allocation_calls.get(), 12);
+    assert_eq!(fixture.node_with_allocation_decodes.get(), 12);
+    assert_eq!(ledger.snapshot().used_bytes, 0);
+}
+
+#[test]
+fn filtered_trail_wide_prefix_borrows_slice_without_per_match_clones() {
+    use crate::traversal::{
+        visit_bounded_expand_filtered_trails, BoundedTrailSpec, FilteredTrailHooks,
+        FilteredTrailOptions,
+    };
+    use hawdb_core::{LabelId, RelTypeId};
+    use hawdb_storage_contracts::{RelId, RelRecord};
+    use std::collections::BTreeSet;
+
+    struct VerifyBorrowedPrefix {
+        matches: usize,
+        slice_ptr: Option<*const NodeRecord>,
+        prefix_bio_ptrs: Option<Vec<*const u8>>,
+    }
+
+    impl FilteredTrailHooks for VerifyBorrowedPrefix {
+        fn accept_hop(&mut self, relationship: RelRecord) -> Result<Option<RelRecord>> {
+            Ok(Some(relationship))
+        }
+        fn on_match(
+            &mut self,
+            target: Option<NodeRecord>,
+            hop: usize,
+            trail: &[RelId],
+            _records: &[RelRecord],
+            path_nodes: &[NodeRecord],
+        ) -> Result<ScanControl> {
+            assert!(
+                target.is_none(),
+                "materialize_path must borrow endpoint from path_nodes instead of cloning"
+            );
+            assert_eq!(hop, 8);
+            assert_eq!(trail.len(), 8);
+            assert_eq!(path_nodes.len(), 9);
+            for (idx, node) in path_nodes[..8].iter().enumerate() {
+                assert_eq!(node.id, NodeId(idx as u64));
+            }
+            let bio_ptrs: Vec<*const u8> = path_nodes[..8]
+                .iter()
+                .map(|node| match node.properties.get("bio") {
+                    Some(Value::String(s)) => {
+                        assert_eq!(s.len(), 16 * 1024);
+                        s.as_ptr()
+                    }
+                    other => panic!("expected wide String bio, got {other:?}"),
+                })
+                .collect();
+            let ptr = path_nodes.as_ptr();
+            match (self.slice_ptr, &self.prefix_bio_ptrs) {
+                (None, None) => {
+                    self.slice_ptr = Some(ptr);
+                    self.prefix_bio_ptrs = Some(bio_ptrs);
+                }
+                (Some(expected_ptr), Some(expected_bios)) => {
+                    assert_eq!(
+                        ptr, expected_ptr,
+                        "path_nodes slice must be reused without reallocating per match"
+                    );
+                    assert_eq!(
+                        &bio_ptrs, expected_bios,
+                        "prefix NodeRecord bio buffers must never be cloned per match"
+                    );
+                }
+                _ => unreachable!(),
+            }
+            self.matches += 1;
+            Ok(ScanControl::Continue)
+        }
+    }
+
+    let start_label = LabelId(1);
+    let mid_label = LabelId(2);
+    let target_label = LabelId(3);
+    let rel_type = RelTypeId(1);
+    let wide = "w".repeat(16 * 1024);
+    let mk_node = |id: u64, label: LabelId| NodeRecord {
+        id: NodeId(id),
+        labels: BTreeSet::from([label]),
+        properties: BTreeMap::from([("bio".to_string(), Value::String(wide.clone()))]),
+    };
+
+    let mut nodes = vec![mk_node(0, start_label)];
+    let mut relationships = Vec::new();
+    let mut next_rel = 1u64;
+    for id in 1..=7u64 {
+        nodes.push(mk_node(id, mid_label));
+        relationships.push(RelRecord {
+            id: RelId(next_rel),
+            source: NodeId(id - 1),
+            target: NodeId(id),
+            rel_type,
+            properties: BTreeMap::new(),
+        });
+        next_rel += 1;
+    }
+    for leaf in 8..108u64 {
+        nodes.push(mk_node(leaf, target_label));
+        relationships.push(RelRecord {
+            id: RelId(next_rel),
+            source: NodeId(7),
+            target: NodeId(leaf),
+            rel_type,
+            properties: BTreeMap::new(),
+        });
+        next_rel += 1;
+    }
+    let fixture = store::ReadFixture {
+        nodes,
+        relationships,
+        ..Default::default()
+    };
+    let memory = ExecutionMemoryConfig {
+        query_memory_bytes: NonZeroUsize::new(512 * 1024).unwrap(),
+        blocking_operator_bytes: NonZeroUsize::new(256 * 1024).unwrap(),
+        batch_payload_bytes: NonZeroUsize::new(256 * 1024).unwrap(),
+        batch_rows: NonZeroUsize::new(16).unwrap(),
+        ..Default::default()
+    };
+    let ledger = QueryMemoryLedger::new(memory.query_memory_bytes);
+    let account = ledger.account(
+        QueryMemoryClass::BlockingState,
+        "FilteredTrail wide prefix test",
+        memory.blocking_operator_bytes,
+    );
+    let observer = QueryExecutionObserver::new(&PhysicalPlan::EmptyExec);
+    let excluded = BTreeSet::new();
+    let empty_props = BTreeMap::new();
+    let mut hooks = VerifyBorrowedPrefix {
+        matches: 0,
+        slice_ptr: None,
+        prefix_bio_ptrs: None,
+    };
+
+    visit_bounded_expand_filtered_trails(
+        &fixture,
+        BoundedTrailSpec {
+            source: NodeId(0),
+            rel_type_ids: &[rel_type],
+            direction: RelationshipDirection::Outgoing,
+            target_label_ids: Some(&[target_label]),
+            min_hops: 8,
+            max_hops: 8,
+        },
+        FilteredTrailOptions {
+            excluded: &excluded,
+            target_properties: None,
+            rel_properties: &empty_props,
+            rel_projection: None,
+            materialize_relationships: false,
+            materialize_path: true,
+            source_node: Some(&fixture.nodes[0]),
+            observer: &observer,
+        },
+        crate::store::AdjacencyReadMemory {
+            budget_bytes: memory.blocking_operator_bytes.get(),
+            account: Some(&account),
+        },
+        None,
+        &mut hooks,
+    )
+    .unwrap();
+
+    assert_eq!(hooks.matches, 100);
+    assert_eq!(fixture.node_with_allocation_calls.get(), 107);
+    assert_eq!(fixture.node_with_allocation_decodes.get(), 107);
+    assert_eq!(ledger.snapshot().used_bytes, 0);
 }

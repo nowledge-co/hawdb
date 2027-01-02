@@ -126,12 +126,12 @@ already have delivered a validated prefix before failure; it never reports that
 prefix as a successful complete query.
 
 Classify errors by `resource` and `scope`. `budget_option` identifies the effective
-boundary's origin; it is an extensible diagnostic string, not a closed enum or
-an instruction to raise a setting automatically. The explicit
-`new_with_budget_option` and `account_with_budget_option` constructors also accept
-caller-defined static strings. Hosts must tolerate unknown origins while retaining
-the typed classification and numeric fields. These are the current built-in
-origins:
+boundary's origin as a closed `ResourceBudgetOption` enum whose `as_str()` returns
+the stable diagnostic identifier below; it is not an instruction to raise a setting
+automatically. `memory_class` is likewise a closed `MemoryClass` enum with stable
+`snake_case` `as_str()` identifiers. Hosts can match both enums exhaustively at
+compile time. These are the core built-in `ResourceBudgetOption` origins (see
+`ResourceBudgetOption::ALL` for the complete exhaustive list):
 
 | `budget_option` | Effective boundary |
 | --- | --- |

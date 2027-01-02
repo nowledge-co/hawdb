@@ -69,6 +69,32 @@ impl SearchGenerationAdmission {
         self.permit.request()
     }
 
+    /// Internal facade seam: inspect only a selector using the supplied project
+    /// domain. The public embedded facade owns pre-open domain policy.
+    #[doc(hidden)]
+    pub fn inspect_metadata_in_project(
+        self,
+        root: &Path,
+        project: &hawdb_storage::file_descriptors::ProjectFileDescriptors,
+        limits: crate::SearchMetadataInspectionLimits,
+        task: RuntimeTaskContext,
+        resources: std::sync::Arc<hawdb_qos::RuntimeRetainedMemory>,
+    ) -> Result<crate::SearchMetadataInspection> {
+        if !resources.shares_governor_with(&self.permit) {
+            return Err(crate::HawDBError::Execution(
+                "metadata resources belong to another governor".into(),
+            ));
+        }
+        super::super::metadata_inspection::inspect(
+            root,
+            project,
+            self.permit,
+            limits,
+            task,
+            resources,
+        )
+    }
+
     /// Verifies and stages one selected body while retaining shared admission
     /// through the consumer's complete transfer and scratch-file closure.
     pub fn open_verified_body<'reader>(
@@ -102,7 +128,7 @@ impl SearchGenerationAdmission {
     ) -> Result<GovernedSearchGenerationWriter> {
         let task_context = self.permit.bind_task_context(task_context);
         let mut memory = crate::build_memory::BuildMemory::new(&task_context)?;
-        memory.host_admission = Some(self.permit.clone());
+        memory.host_admission = Some(self.permit.clone().into());
         let options = super::context_memory::Options::new(options, &memory, &task_context)?;
         let writer = SearchOutOfCoreGenerationWriter::create_with_memory(
             root,
@@ -125,7 +151,7 @@ impl SearchGenerationAdmission {
     ) -> Result<super::SearchOutOfCoreMutationWriter<'reader>> {
         let task = self.permit.bind_task_context(task);
         let mut memory = crate::build_memory::BuildMemory::new(&task)?;
-        memory.host_admission = Some(self.permit.clone());
+        memory.host_admission = Some(self.permit.into());
         super::mutations::SearchOutOfCoreMutationWriter::create(reader, options, task, memory)
     }
 
@@ -139,7 +165,7 @@ impl SearchGenerationAdmission {
     ) -> Result<super::SearchOutOfCoreUnorderedMutationWriter<'reader>> {
         let task = self.permit.bind_task_context(task);
         let mut memory = crate::build_memory::BuildMemory::new(&task)?;
-        memory.host_admission = Some(self.permit.clone());
+        memory.host_admission = Some(self.permit.into());
         let inner =
             super::mutations::SearchOutOfCoreMutationWriter::create(reader, options, task, memory)?;
         super::unordered::from_inner(
@@ -160,7 +186,7 @@ impl SearchGenerationAdmission {
         let source_epoch = options.source_graph_commit_epoch;
         let task = self.permit.bind_task_context(task);
         let mut memory = crate::build_memory::BuildMemory::new(&task)?;
-        memory.host_admission = Some(self.permit.clone());
+        memory.host_admission = Some(self.permit.into());
         let inner = super::mutations::SearchOutOfCoreMutationWriter::create_replacement(
             reader, options, task, memory,
         )?;
@@ -169,6 +195,26 @@ impl SearchGenerationAdmission {
             limits,
             source_epoch,
             reader.config().max_document_header_bytes.get(),
+        )
+    }
+
+    /// Runs one bounded segment compaction under this admission without
+    /// mutating scheduled background compaction counters.
+    pub fn compact_segments_with_context(
+        self,
+        reader: &SearchOutOfCoreReader,
+        policy: super::SearchOutOfCoreSegmentCompactionPolicy,
+        options: SearchOutOfCoreGenerationBuildOptions,
+        task: RuntimeTaskContext,
+    ) -> Result<Option<super::SearchOutOfCoreSegmentCompactionReport>> {
+        let task = self.permit.bind_task_context(task);
+        super::compaction::compact(
+            reader,
+            policy,
+            options,
+            task,
+            Some(super::compaction::HostAdmission::Fixed(self.permit)),
+            None,
         )
     }
 
@@ -195,7 +241,31 @@ impl SearchGenerationAdmission {
             hint,
             options,
             task,
-            Some(self.permit.clone()),
+            Some(super::compaction::HostAdmission::Fixed(self.permit)),
+        )
+    }
+
+    /// Runs one host-scheduled segment compaction whose execution permit lives
+    /// in a cooperatively yieldable slot (`HostAdmissionSlot`) instead of being
+    /// pinned across long loops (#2494).
+    #[doc(hidden)]
+    pub fn compact_scheduled_background_segments_managed(
+        slot: crate::build_memory::HostAdmissionSlot,
+        reader: &SearchOutOfCoreReader,
+        scheduler: &hawdb_qos::LocalQosScheduler,
+        policy: super::SearchOutOfCoreSegmentCompactionPolicy,
+        hint: hawdb_qos::BackgroundWorkHint,
+        options: SearchOutOfCoreGenerationBuildOptions,
+        task: RuntimeTaskContext,
+    ) -> Result<super::ScheduledSearchOutOfCoreSegmentCompactionReport> {
+        super::compaction::scheduled(
+            reader,
+            scheduler,
+            policy,
+            hint,
+            options,
+            task,
+            Some(super::compaction::HostAdmission::Managed(slot)),
         )
     }
 
@@ -219,7 +289,7 @@ impl SearchGenerationAdmission {
     ) -> Result<GovernedSearchGenerationUpdate> {
         let task_context = self.permit.bind_task_context(task_context);
         let mut memory = crate::build_memory::BuildMemory::new(&task_context)?;
-        memory.host_admission = Some(self.permit.clone());
+        memory.host_admission = Some(self.permit.clone().into());
         let update = SearchOutOfCoreGenerationUpdate::prepare_with_memory(
             reader,
             delta,

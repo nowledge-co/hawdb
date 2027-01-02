@@ -1146,7 +1146,7 @@ mod budgets {
         let HawDBError::ResourceBudgetExceeded(error) = error else {
             panic!("expected a typed budget refusal, got {error:?}");
         };
-        assert_eq!(error.budget_option, option, "{error:?}");
+        assert_eq!(error.budget_option.as_str(), option, "{error:?}");
         assert_eq!(error.owner, "mutation RETURN rows");
     }
 

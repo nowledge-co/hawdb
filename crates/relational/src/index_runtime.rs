@@ -27,7 +27,9 @@ use hawdb_storage::relational_index_view::{
     RelationalTransactionIndexView,
 };
 use std::cell::RefCell;
-use std::collections::{BTreeMap, BTreeSet};
+#[cfg(test)]
+use std::collections::BTreeMap;
+use std::collections::BTreeSet;
 
 /// Internal static-dispatch seam to the facade-selected committed index view.
 /// A missing view returns `None` without invoking the visitor. Implementations
@@ -239,31 +241,68 @@ impl RelationalIndexExecutionEvidence {
 pub struct RelationalIndexRuntime<'a, R = crate::RelationalMaterializedReader> {
     mode: RelationalIndexReadMode<'a, R>,
     limits: RelationalIndexReadLimits,
-    context: RelationalIndexRuntimeContext,
+    context: RelationalIndexRuntimeContext<'a>,
+}
+
+enum StatementIndexReadContext<'a> {
+    Owned(Box<RelationalIndexReadContext>),
+    Borrowed(&'a RelationalIndexReadContext),
+}
+
+impl StatementIndexReadContext<'_> {
+    fn as_ref(&self) -> &RelationalIndexReadContext {
+        match self {
+            Self::Owned(context) => context,
+            Self::Borrowed(context) => context,
+        }
+    }
 }
 
 /// Statement ownership spans preparation and execution without retaining a
 /// generic provider or resetting its cumulative allowance at the phase boundary.
-pub(crate) struct RelationalIndexRuntimeContext {
-    read_context: RelationalIndexReadContext,
+pub(crate) struct RelationalIndexRuntimeContext<'a> {
+    read_context: StatementIndexReadContext<'a>,
     state: RefCell<RelationalIndexRuntimeState>,
     task: hawdb_core::RuntimeTaskContext,
 }
 
-impl RelationalIndexRuntimeContext {
+impl<'a> RelationalIndexRuntimeContext<'a> {
     pub(crate) fn new(
         limits: RelationalIndexReadLimits,
         task: hawdb_core::RuntimeTaskContext,
     ) -> Self {
         Self {
-            read_context: RelationalIndexReadContext::with_task(limits, task.clone()),
+            read_context: StatementIndexReadContext::Owned(Box::new(
+                RelationalIndexReadContext::with_task(limits, task.clone()),
+            )),
             state: RefCell::new(RelationalIndexRuntimeState::default()),
             task,
         }
     }
 
+    pub(crate) fn with_shared(
+        read_context: &'a RelationalIndexReadContext,
+        task: hawdb_core::RuntimeTaskContext,
+    ) -> Self {
+        Self {
+            read_context: StatementIndexReadContext::Borrowed(read_context),
+            state: RefCell::new(RelationalIndexRuntimeState::default()),
+            task,
+        }
+    }
+
+    fn read_context(&self) -> &RelationalIndexReadContext {
+        self.read_context.as_ref()
+    }
+
     pub(crate) fn evidence(&self) -> Vec<RelationalIndexExecutionEvidence> {
-        self.state.borrow().evidence.values().cloned().collect()
+        let mut evidence = self.state.borrow().evidence.clone();
+        evidence.sort_unstable_by(|left, right| {
+            left.table
+                .cmp(&right.table)
+                .then_with(|| left.index.cmp(&right.index))
+        });
+        evidence
     }
 }
 
@@ -273,7 +312,7 @@ struct RelationalIndexRuntimeState {
     logical_bytes: usize,
     rows_visited: usize,
     file_bytes: usize,
-    evidence: BTreeMap<(String, String), RelationalIndexExecutionEvidence>,
+    evidence: Vec<RelationalIndexExecutionEvidence>,
 }
 
 struct RelationalIndexProbe<'input> {
@@ -306,7 +345,7 @@ impl<'a, R: RelationalIndexStoreReader> RelationalIndexRuntime<'a, R> {
     pub(crate) fn with_context(
         mode: RelationalIndexReadMode<'a, R>,
         limits: RelationalIndexReadLimits,
-        context: RelationalIndexRuntimeContext,
+        context: RelationalIndexRuntimeContext<'a>,
     ) -> Self {
         Self {
             mode,
@@ -315,7 +354,7 @@ impl<'a, R: RelationalIndexStoreReader> RelationalIndexRuntime<'a, R> {
         }
     }
 
-    pub(crate) fn into_context(self) -> RelationalIndexRuntimeContext {
+    pub(crate) fn into_context(self) -> RelationalIndexRuntimeContext<'a> {
         self.context
     }
 
@@ -338,10 +377,10 @@ impl<'a, R: RelationalIndexStoreReader> RelationalIndexRuntime<'a, R> {
                     index,
                     key,
                     self.limits,
-                    &self.context.read_context,
+                    self.context.read_context(),
                 ),
             RelationalIndexReadMode::AuthoritativeTransaction(view) => {
-                self.context.read_context.count_exact_postings(
+                self.context.read_context().count_exact_postings(
                     RelationalIndexReadTarget::Transaction(view),
                     table,
                     index,
@@ -531,10 +570,10 @@ impl<'a, R: RelationalIndexStoreReader> RelationalIndexRuntime<'a, R> {
                     &prefixes,
                     remaining,
                     &mut visit_locator,
-                    &self.context.read_context,
+                    self.context.read_context(),
                 ),
             PersistentTarget::Transaction(view) => {
-                Some(self.context.read_context.visit_prefix_entries_many(
+                Some(self.context.read_context().visit_prefix_entries_many(
                     RelationalIndexReadTarget::Transaction(view),
                     table,
                     index,
@@ -568,15 +607,15 @@ impl<'a, R: RelationalIndexStoreReader> RelationalIndexRuntime<'a, R> {
                 )?;
                 Ok(keep_going)
             }
-            Some(Err(RelationalIndexShadowError::Admission(_))) => {
+            Some(Err(RelationalIndexShadowError::Admission(detail))) => {
                 if produced_provisional_rows {
                     return Err(HawDBError::Execution(format!(
-                        "relational batch index read for {table}.{index} exhausted admission after producing provisional row locators"
+                        "relational batch index read for {table}.{index} exhausted admission after producing provisional row locators: {detail}"
                     )));
                 }
                 if authoritative {
                     return Err(HawDBError::Execution(format!(
-                        "authoritative relational batch index read for {table}.{index} was rejected by admission"
+                        "authoritative relational batch index read for {table}.{index} was rejected by admission: {detail}"
                     )));
                 }
                 self.record_fallback(table, index, "admission_rejected")?;
@@ -713,7 +752,7 @@ impl<'a, R: RelationalIndexStoreReader> RelationalIndexRuntime<'a, R> {
                         prefix,
                         remaining,
                         &mut visit_locator,
-                        &self.context.read_context,
+                        self.context.read_context(),
                     ),
                 RelationalIndexProbeSelector::Range(scan) => store
                     .visit_relational_index_read_view_range_entries_with_context(
@@ -722,12 +761,12 @@ impl<'a, R: RelationalIndexStoreReader> RelationalIndexRuntime<'a, R> {
                         scan,
                         remaining,
                         &mut visit_locator,
-                        &self.context.read_context,
+                        self.context.read_context(),
                     ),
             },
             PersistentTarget::Transaction(view) => Some(match selector {
                 RelationalIndexProbeSelector::Prefix(prefix) => {
-                    self.context.read_context.visit_prefix_entries(
+                    self.context.read_context().visit_prefix_entries(
                         RelationalIndexReadTarget::Transaction(view),
                         table,
                         index,
@@ -737,7 +776,7 @@ impl<'a, R: RelationalIndexStoreReader> RelationalIndexRuntime<'a, R> {
                     )
                 }
                 RelationalIndexProbeSelector::Range(scan) => {
-                    self.context.read_context.visit_range_entries(
+                    self.context.read_context().visit_range_entries(
                         RelationalIndexReadTarget::Transaction(view),
                         table,
                         index,
@@ -770,15 +809,15 @@ impl<'a, R: RelationalIndexStoreReader> RelationalIndexRuntime<'a, R> {
                 )?;
                 Ok(keep_going)
             }
-            Some(Err(RelationalIndexShadowError::Admission(_))) => {
+            Some(Err(RelationalIndexShadowError::Admission(detail))) => {
                 if produced_provisional_rows {
                     return Err(HawDBError::Execution(format!(
-                        "relational index read for {table}.{index} exhausted admission after producing provisional row locators"
+                        "relational index read for {table}.{index} exhausted admission after producing provisional row locators: {detail}"
                     )));
                 }
                 if authoritative {
                     return Err(HawDBError::Execution(format!(
-                        "authoritative relational index read for {table}.{index} was rejected by admission"
+                        "authoritative relational index read for {table}.{index} was rejected by admission: {detail}"
                     )));
                 }
                 self.record_fallback(table, index, "admission_rejected")?;
@@ -831,9 +870,9 @@ impl<'a, R: RelationalIndexStoreReader> RelationalIndexRuntime<'a, R> {
             _ => false,
         };
         if native {
-            self.context.read_context.native_operation_limits().ok()
+            self.context.read_context().native_operation_limits().ok()
         } else {
-            self.context.read_context.remaining_limits().ok()
+            self.context.read_context().remaining_limits().ok()
         }
     }
 
@@ -842,14 +881,24 @@ impl<'a, R: RelationalIndexStoreReader> RelationalIndexRuntime<'a, R> {
         table: &str,
         index: &str,
     ) -> &'state mut RelationalIndexExecutionEvidence {
+        // Keep per-query index evidence in a flat `Vec` so repeated hits do
+        // zero `String` allocations; `evidence()` sorts by `(table, index)` (#2163).
+        if let Some(position) = state
+            .evidence
+            .iter()
+            .position(|entry| entry.table == table && entry.index == index)
+        {
+            return &mut state.evidence[position];
+        }
+        state.evidence.push(RelationalIndexExecutionEvidence {
+            table: table.to_string(),
+            index: index.to_string(),
+            ..RelationalIndexExecutionEvidence::default()
+        });
         state
             .evidence
-            .entry((table.to_string(), index.to_string()))
-            .or_insert_with(|| RelationalIndexExecutionEvidence {
-                table: table.to_string(),
-                index: index.to_string(),
-                ..RelationalIndexExecutionEvidence::default()
-            })
+            .last_mut()
+            .expect("just pushed index execution evidence")
     }
 
     fn record_fallback(&self, table: &str, index: &str, reason: &'static str) -> Result<()> {
@@ -890,7 +939,7 @@ impl<'a, R: RelationalIndexStoreReader> RelationalIndexRuntime<'a, R> {
         selector: RelationalIndexProbeSelector<'_>,
     ) -> Result<()> {
         self.context
-            .read_context
+            .read_context()
             .admit_reported_usage(report)
             .map_err(HawDBError::from_execution_error)?;
         self.record_admitted_success(

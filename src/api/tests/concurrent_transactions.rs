@@ -2180,6 +2180,7 @@ fn wal_group_commit_publishes_schema_row_checkpoint_after_group_sync() {
 }
 
 #[test]
+#[cfg(feature = "test-support")]
 fn wal_group_sync_failure_rejects_commit_and_poisons_until_reopen() {
     let path = super::unique_test_dir("wal_group_sync_failure");
     let mut database = Database::open(&path).unwrap();
@@ -2228,6 +2229,7 @@ fn wal_group_sync_failure_rejects_commit_and_poisons_until_reopen() {
 }
 
 #[test]
+#[cfg(feature = "test-support")]
 fn generated_order_recovers_after_an_uncertain_group_sync() {
     let path = super::unique_test_dir("generated_order_group_sync_failure");
     let mut database = Database::open(&path).unwrap();

@@ -20,7 +20,7 @@
 //! schema/type checks, parameter binding, index enumeration, and cost selection.
 
 use hawdb_expression::sql::{
-    ExprKind, SqlColumnRef, SqlComparisonOp, SqlOrderDirection, SqlOrderItem, SqlPredicate,
+    Expr, ExprKind, SqlColumnRef, SqlComparisonOp, SqlOrderDirection, SqlOrderItem, SqlPredicate,
     SqlValue,
 };
 use std::collections::{BTreeMap, BTreeSet};
@@ -267,16 +267,16 @@ fn match_row_keyset<'a>(
         .collect()
 }
 
-/// Appends column/value equalities reachable only through conjunctions.
+/// Visits column/value equalities reachable only through conjunctions.
 /// Preserves traversal order and duplicates for the caller's conflict checks.
-pub fn collect_conjunctive_equalities<'a>(
+pub fn visit_conjunctive_equalities<'a>(
     predicate: &'a SqlPredicate,
-    output: &mut Vec<(&'a SqlColumnRef, &'a SqlValue)>,
+    visit: &mut impl FnMut(&'a SqlColumnRef, &'a SqlValue),
 ) {
     match &predicate.kind {
         ExprKind::And(left, right) => {
-            collect_conjunctive_equalities(left, output);
-            collect_conjunctive_equalities(right, output);
+            visit_conjunctive_equalities(left, visit);
+            visit_conjunctive_equalities(right, visit);
         }
         ExprKind::Compare {
             left,
@@ -284,11 +284,94 @@ pub fn collect_conjunctive_equalities<'a>(
             right,
         } => {
             if let (Some(left), Some(right)) = (left.as_column(), right.as_value()) {
-                output.push((left, right));
+                visit(left, right);
             }
         }
         _ => {}
     }
+}
+
+/// Appends column/value equalities reachable only through conjunctions.
+/// Preserves traversal order and duplicates for the caller's conflict checks.
+pub fn collect_conjunctive_equalities<'a>(
+    predicate: &'a SqlPredicate,
+    output: &mut Vec<(&'a SqlColumnRef, &'a SqlValue)>,
+) {
+    visit_conjunctive_equalities(predicate, &mut |column, value| output.push((column, value)));
+}
+
+/// Appends positive column `IN (...)` value lists reachable only through conjunctions.
+/// Preserves traversal order and duplicates for the caller's intersection checks.
+pub fn collect_conjunctive_in_lists<'a>(
+    predicate: &'a SqlPredicate,
+    output: &mut Vec<(&'a SqlColumnRef, &'a [Expr])>,
+) {
+    match &predicate.kind {
+        ExprKind::And(left, right) => {
+            collect_conjunctive_in_lists(left, output);
+            collect_conjunctive_in_lists(right, output);
+        }
+        ExprKind::InList {
+            left,
+            values,
+            negated: false,
+        } => {
+            if let Some(left) = left.as_column() {
+                output.push((left, values.as_slice()));
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Select a complete probe set for an already bound single-relation
+/// text key. A single conjunct can bound all matches, but one arm of an
+/// OR cannot. Callers must evaluate the full predicate on retrieved rows.
+/// A sparse IN list that exceeds probe admission can still use a scan.
+pub fn plan_text_key_probes(
+    predicate: &SqlPredicate,
+    key: &str,
+    max_probes: usize,
+    resolve: impl Fn(&SqlValue) -> Option<String>,
+) -> Option<BTreeSet<String>> {
+    let mut terms = Vec::new();
+    collect_conjuncts(predicate, &mut terms);
+    let column = |expr: &SqlPredicate| expr.as_column().is_some_and(|c| c.name == key);
+    terms
+        .into_iter()
+        .filter_map(|term| match &term.kind {
+            ExprKind::Compare {
+                left,
+                op: SqlComparisonOp::Eq,
+                right,
+            } => {
+                let value = if column(left) {
+                    right.as_value()?
+                } else if column(right) {
+                    left.as_value()?
+                } else {
+                    return None;
+                };
+                Some(BTreeSet::from([resolve(value)?]))
+            }
+            ExprKind::InList {
+                left,
+                values,
+                negated: false,
+            } if column(left) => {
+                let mut probes = BTreeSet::new();
+                for value in values {
+                    probes.insert(resolve(value.as_value()?)?);
+                    if probes.len() > max_probes {
+                        return None;
+                    }
+                }
+                Some(probes)
+            }
+            _ => None,
+        })
+        .filter(|keys| !keys.is_empty() && keys.len() <= max_probes)
+        .min_by_key(BTreeSet::len)
 }
 
 /// Collects join-column equalities with exactly one side qualified for this input.

@@ -33,9 +33,10 @@ use memmap2::Mmap;
 use std::fs::exists as target_exists;
 #[cfg(not(feature = "storage-io"))]
 use std::fs::{self, File, OpenOptions};
-use std::io::{Read, Seek, SeekFrom, Write};
+use std::io::{BufWriter, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::Arc;
 
 mod admission;
 mod stream_verify;
@@ -46,6 +47,18 @@ pub(crate) use admission::Unaccounted;
 
 const FOOTER_MAGIC: &[u8; 8] = b"SKRQBF01";
 const FOOTER_BYTES: u64 = 8 + 4 + FOOTER_MAGIC.len() as u64;
+
+#[cfg(feature = "storage-io")]
+pub(crate) const fn footer_magic() -> &'static [u8; 8] {
+    FOOTER_MAGIC
+}
+
+#[cfg(feature = "storage-io")]
+pub(crate) const fn footer_bytes() -> usize {
+    FOOTER_BYTES as usize
+}
+const SEGMENT_WRITE_BUFFER_BYTES: usize = 64 << 10;
+const SEGMENT_PACK_CHUNK_BYTES: usize = 8 << 10;
 static TEMP_SEQUENCE: AtomicU64 = AtomicU64::new(0);
 
 #[cfg(test)]
@@ -110,6 +123,36 @@ impl ProjectionWriter {
         })
     }
 
+    /// Creates a staged writer directly at `staged_path` without touching any
+    /// final destination path (used to embed `SKRQBF01` inside `HDANN003`).
+    pub fn create_staged(
+        staged_path: impl AsRef<Path>,
+        config: ProjectionBuildConfig,
+    ) -> Result<Self> {
+        let temporary = staged_path.as_ref().to_path_buf();
+        let parent = temporary.parent().ok_or_else(|| {
+            ProjectionError::InvalidConfiguration(
+                "projection artifact path must have a parent".to_string(),
+            )
+        })?;
+        fs::create_dir_all(parent)?;
+        let state = BuildState::new(config.validated()?)?;
+        let file = OpenOptions::new()
+            .create_new(true)
+            .write(true)
+            .open(&temporary)?;
+        Ok(Self {
+            target: temporary.clone(),
+            temporary,
+            file: Some(file),
+            state,
+            payload_hasher: Hasher::new(),
+            payload_bytes: 0,
+            segments: Vec::new(),
+            finished: false,
+        })
+    }
+
     pub fn push(&mut self, id: u64, vector: &[f32]) -> Result<()> {
         self.state.push(id, vector)?;
         if self.state.pending_is_full() {
@@ -118,7 +161,25 @@ impl ProjectionWriter {
         Ok(())
     }
 
-    pub fn finish(mut self) -> Result<FileProjection> {
+    /// Pushes pre-quantized RaBitQ calibration and packed codes directly
+    /// (used for lossless Mode 2 segment compaction without float copies).
+    pub fn push_raw_quantized(
+        &mut self,
+        id: u64,
+        scale: f32,
+        offset: f32,
+        original_norm: f64,
+        codes: &[u8],
+    ) -> Result<()> {
+        self.state
+            .push_raw_quantized(id, scale, offset, original_norm, codes)?;
+        if self.state.pending_is_full() {
+            self.flush_segment(true)?;
+        }
+        Ok(())
+    }
+
+    fn write_manifest_and_footer(&mut self) -> Result<ProjectionManifest> {
         self.flush_segment(false)?;
         let payload_checksum = self.payload_hasher.clone().finalize();
         let manifest = ProjectionManifest::new(
@@ -137,7 +198,28 @@ impl ProjectionWriter {
         file.write_all(&(manifest_bytes.len() as u64).to_le_bytes())?;
         file.write_all(&manifest_checksum.to_le_bytes())?;
         file.write_all(FOOTER_MAGIC)?;
-        file.sync_all()?;
+        Ok(manifest)
+    }
+
+    /// Finishes writing the staged `SKRQBF01` file without renaming or syncing
+    /// the parent directory, returning the staged path and manifest. Caller owns
+    /// deleting `staged_path` after embedding or aborting.
+    pub fn finish_staged(mut self) -> Result<(PathBuf, ProjectionManifest)> {
+        let manifest = self.write_manifest_and_footer()?;
+        if let Some(file) = self.file.as_mut() {
+            file.flush()?;
+        }
+        drop(self.file.take());
+        self.finished = true;
+        Ok((self.temporary.clone(), manifest))
+    }
+
+    pub fn finish(mut self) -> Result<FileProjection> {
+        let _manifest = self.write_manifest_and_footer()?;
+        self.file
+            .as_mut()
+            .expect("unfinished writer owns a file")
+            .sync_all()?;
         drop(self.file.take());
         // Admit and validate the complete mapping before publishing the name.
         // Keep capacity through rename and the directory barrier so another
@@ -171,45 +253,46 @@ impl ProjectionWriter {
         let segment = self.state.take_pending();
         let offset = self.payload_bytes;
         let mut segment_hasher = Hasher::new();
-        let file = self.file.as_mut().expect("unfinished writer owns a file");
-        for id in &segment.ids {
-            write_payload(
-                file,
-                &id.to_le_bytes(),
+        {
+            let file = self.file.as_mut().expect("unfinished writer owns a file");
+            let mut writer = BufWriter::with_capacity(SEGMENT_WRITE_BUFFER_BYTES, file);
+            let mut chunk = [0u8; SEGMENT_PACK_CHUNK_BYTES];
+            write_packed_u64s(
+                &mut writer,
+                &segment.ids,
+                &mut chunk,
                 &mut segment_hasher,
                 &mut self.payload_hasher,
             )?;
-        }
-        for scale in &segment.reconstruction_scales {
-            write_payload(
-                file,
-                &scale.to_bits().to_le_bytes(),
+            write_packed_f32s(
+                &mut writer,
+                &segment.reconstruction_scales,
+                &mut chunk,
                 &mut segment_hasher,
                 &mut self.payload_hasher,
             )?;
-        }
-        for offset in &segment.reconstruction_offsets {
-            write_payload(
-                file,
-                &offset.to_bits().to_le_bytes(),
+            write_packed_f32s(
+                &mut writer,
+                &segment.reconstruction_offsets,
+                &mut chunk,
                 &mut segment_hasher,
                 &mut self.payload_hasher,
             )?;
-        }
-        for norm in &segment.original_norms {
-            write_payload(
-                file,
-                &norm.to_le_bytes(),
+            write_packed_f64s(
+                &mut writer,
+                &segment.original_norms,
+                &mut chunk,
                 &mut segment_hasher,
                 &mut self.payload_hasher,
             )?;
+            write_payload(
+                &mut writer,
+                &segment.codes,
+                &mut segment_hasher,
+                &mut self.payload_hasher,
+            )?;
+            writer.flush()?;
         }
-        write_payload(
-            file,
-            &segment.codes,
-            &mut segment_hasher,
-            &mut self.payload_hasher,
-        )?;
         let payload_bytes = segment.payload_len() as u64;
         self.segments.push(SegmentDescriptor {
             index: self.segments.len(),
@@ -264,6 +347,9 @@ struct ProjectionContents<Memory> {
     #[cfg(feature = "storage-io")]
     artifact_checksum: Option<u64>,
     mmap: Mmap,
+    /// Per-segment lazy CRC32 verification state when opened without a full
+    /// open-time payload pass. `None` means the entire file was verified at open.
+    verified_segments: Option<Arc<[AtomicBool]>>,
     // Payloads and their shared allocation die before either capacity owner.
     _path_memory: Memory,
     _metadata_memory: Memory,
@@ -287,6 +373,13 @@ impl FileProjection {
     /// callers retain the source authority and immutable lifetime separately.
     pub fn open_file(input: File, identity_path: &Path) -> Result<Self> {
         Self::open_admitted_file(input, identity_path, &admission::Unaccounted)
+    }
+
+    /// Open a file lazily: verifies the footer, manifest CRC32, and layout at
+    /// open time, then verifies each segment's CRC32 on its first demand read.
+    /// Call [`Self::verify`] for full-file verification (e.g., scrub/cleanup).
+    pub fn open_lazy_file(input: File, identity_path: &Path) -> Result<Self> {
+        Self::open_lazy_admitted_file(input, identity_path, &admission::Unaccounted)
     }
 
     #[cfg(feature = "storage-io")]
@@ -321,7 +414,16 @@ impl FileProjection {
         identity_path: &Path,
         admission: &A,
     ) -> Result<FileProjection<A::Retained>> {
-        Self::open_admitted_file_impl(input, identity_path, admission, false)
+        Self::open_admitted_file_impl(input, identity_path, admission, false, true)
+    }
+
+    #[doc(hidden)]
+    pub fn open_lazy_admitted_file<A: ProjectionReadAdmission>(
+        input: File,
+        identity_path: &Path,
+        admission: &A,
+    ) -> Result<FileProjection<A::Retained>> {
+        Self::open_admitted_file_impl(input, identity_path, admission, false, false)
     }
 
     #[cfg(feature = "storage-io")]
@@ -331,7 +433,7 @@ impl FileProjection {
         identity_path: &Path,
         admission: &A,
     ) -> Result<FileProjection<A::Retained>> {
-        Self::open_admitted_file_impl(input, identity_path, admission, true)
+        Self::open_admitted_file_impl(input, identity_path, admission, true, true)
     }
 
     fn open_admitted_file_impl<A: ProjectionReadAdmission>(
@@ -340,6 +442,7 @@ impl FileProjection {
         admission: &A,
         #[cfg(feature = "storage-io")] capture_reference: bool,
         #[cfg(not(feature = "storage-io"))] _capture_reference: bool,
+        verify_full: bool,
     ) -> Result<FileProjection<A::Retained>> {
         admission.checkpoint()?;
         let fixed = admission::add(
@@ -377,6 +480,17 @@ impl FileProjection {
             u64::from_le_bytes(footer[..8].try_into().expect("fixed footer length"));
         let manifest_checksum =
             u32::from_le_bytes(footer[8..12].try_into().expect("fixed footer length"));
+        if let hawdb_core::VersionedMagic::Newer(found) =
+            hawdb_core::parse_versioned_magic(b"SKRQBF", 2, &footer[12..], 1)
+        {
+            return Err(ProjectionError::UnsupportedFormat(
+                hawdb_core::StorageFormatError::unsupported_version(
+                    hawdb_core::VECTOR_QUANTIZATION_FORMAT,
+                    found,
+                    1,
+                ),
+            ));
+        }
         if &footer[12..] != FOOTER_MAGIC {
             return Err(ProjectionError::CorruptArtifact(
                 "footer magic mismatch".into(),
@@ -415,10 +529,11 @@ impl FileProjection {
             ));
         }
 
-        // Validate the held file before mapping it. Opening a reader must not
-        // fault the complete payload into its mapping just to establish integrity.
+        // Validate the held file before mapping it when full verification is
+        // requested. In lazy mode, footer+manifest were validated above and each
+        // segment CRC32 is verified on its first demand read.
         #[cfg(feature = "storage-io")]
-        let mut reference = if capture_reference {
+        let mut reference = if verify_full && capture_reference {
             Some(
                 ObjectReferenceWriter::new(ObjectKind::CheckpointArtifact, 1, file_bytes)
                     .map_err(|error| ProjectionError::CorruptArtifact(error.to_string()))?,
@@ -427,26 +542,28 @@ impl FileProjection {
             None
         };
         #[cfg(feature = "storage-io")]
-        let mut artifact_checksum = capture_reference.then(Crc32cHasher::new);
-        #[cfg(feature = "storage-io")]
-        if let (Some(reference), Some(artifact_checksum)) =
-            (reference.as_mut(), artifact_checksum.as_mut())
-        {
-            stream_verify::verify_admitted_observing(
-                &mut file,
-                &manifest,
-                admission,
-                &mut |bytes| {
-                    reference.write_all(bytes)?;
-                    artifact_checksum.update(bytes);
-                    Ok(())
-                },
-            )?;
-        } else {
+        let mut artifact_checksum = (verify_full && capture_reference).then(Crc32cHasher::new);
+        if verify_full {
+            #[cfg(feature = "storage-io")]
+            if let (Some(reference), Some(artifact_checksum)) =
+                (reference.as_mut(), artifact_checksum.as_mut())
+            {
+                stream_verify::verify_admitted_observing(
+                    &mut file,
+                    &manifest,
+                    admission,
+                    &mut |bytes| {
+                        reference.write_all(bytes)?;
+                        artifact_checksum.update(bytes);
+                        Ok(())
+                    },
+                )?;
+            } else {
+                stream_verify::verify_admitted(&mut file, &manifest, admission)?;
+            }
+            #[cfg(not(feature = "storage-io"))]
             stream_verify::verify_admitted(&mut file, &manifest, admission)?;
         }
-        #[cfg(not(feature = "storage-io"))]
-        stream_verify::verify_admitted(&mut file, &manifest, admission)?;
         #[cfg(feature = "storage-io")]
         let object_reference = reference
             .map(|mut reference| {
@@ -463,10 +580,17 @@ impl FileProjection {
             checksum.update(&footer);
             checksum.finish()
         });
+        let verified_segments = if verify_full {
+            None
+        } else {
+            Some(
+                (0..manifest.segments.len())
+                    .map(|_| AtomicBool::new(false))
+                    .collect::<Vec<_>>()
+                    .into(),
+            )
+        };
 
-        // SAFETY: the artifact is published via atomic rename and never mutated in
-        // place after that point, so external truncation/mutation racing this map is
-        // not part of HawDB's supported artifact lifecycle.
         #[cfg(test)]
         if let Some(callback) = BEFORE_PROJECTION_MAP.with(|slot| slot.replace(None)) {
             callback();
@@ -474,10 +598,19 @@ impl FileProjection {
         let mmap = {
             admission.checkpoint()?;
             let _io = admission.acquire_io()?;
+            // SAFETY: the artifact is published via atomic rename and never mutated in
+            // place after that point, so external truncation/mutation racing this map is
+            // not part of HawDB's supported artifact lifecycle.
             #[cfg(feature = "storage-io")]
             let mapped = unsafe { file.map_read_only()? };
+            // SAFETY: the artifact is published via atomic rename and never mutated in
+            // place after that point, so external truncation/mutation racing this map is
+            // not part of HawDB's supported artifact lifecycle.
             #[cfg(not(feature = "storage-io"))]
             let mapped = unsafe { Mmap::map(&file)? };
+            if !verify_full {
+                crate::advise_random_read_only(&mapped);
+            }
             mapped
         };
 
@@ -490,6 +623,7 @@ impl FileProjection {
                 #[cfg(feature = "storage-io")]
                 artifact_checksum,
                 mmap,
+                verified_segments,
                 _path_memory: path_memory,
                 _metadata_memory: metadata_memory,
             }),
@@ -546,33 +680,349 @@ impl<Memory> FileProjection<Memory> {
         }
     }
 
+    /// Advises the OS to drop clean resident page-table entries for this
+    /// immutable read-only artifact mapping (`MADV_DONTNEED` on Unix).
+    ///
+    /// Never applied to writable or private dirty mappings; `self.contents.mmap`
+    /// is an immutable shared read-only `memmap2::Mmap`.
+    pub fn release_pages(&self) {
+        crate::release_read_only_mapped_pages(&self.contents.mmap);
+    }
+
+    #[cfg(all(test, target_os = "linux"))]
+    pub(crate) fn mapped_range(&self) -> (usize, usize) {
+        let ptr = self.contents.mmap.as_ptr() as usize;
+        (ptr, ptr + self.contents.mmap.len())
+    }
+
     /// Revalidates the mapped payload against the manifest and segment checksums.
     ///
     /// Normal searches trust the immutable artifact established by [`Self::open`]
     /// and avoid checksum work on the query hot path. Scrub and deep-verification
     /// callers can use this method to detect payload mutation after open.
     pub fn verify(&self) -> Result<()> {
-        verify_projection_payload(&self.contents.mmap, &self.contents.manifest)
+        verify_projection_payload(&self.contents.mmap, &self.contents.manifest)?;
+        if let Some(flags) = self.contents.verified_segments.as_deref() {
+            for flag in flags {
+                flag.store(true, Ordering::Release);
+            }
+        }
+        Ok(())
     }
 
     /// Zero-copy view of a segment's payload backed by the projection's mmap.
     ///
-    /// Unlike the previous per-call `File::open` + `seek` + `read_exact`, this
-    /// borrows directly from the mapping opened and fully validated once in
-    /// `open()`: no syscall, checksum pass, or heap allocation/copy per search.
+    /// When opened eagerly, borrows directly with no checksum pass. When opened
+    /// lazily, verifies this segment's CRC32 once on first read and caches it.
     pub(crate) fn read_segment(&self, index: usize) -> Result<SegmentBuffer<'_>> {
         let descriptor = self.contents.manifest.segments.get(index).ok_or_else(|| {
             ProjectionError::CorruptArtifact(format!("missing segment descriptor {index}"))
         })?;
-        segment_buffer(&self.contents.mmap, descriptor)
+        segment_buffer_checked(
+            &self.contents.mmap,
+            descriptor,
+            self.contents
+                .verified_segments
+                .as_deref()
+                .and_then(|flags| flags.get(index)),
+        )
+    }
+
+    /// Reads the pre-quantized RaBitQ record for `id` (`None` if absent).
+    pub fn read_raw_quantized_by_id(&self, id: u64) -> Result<Option<RawQuantizedVector<'_>>> {
+        read_raw_quantized_by_id_checked(
+            &self.contents.mmap,
+            &self.contents.manifest,
+            id,
+            self.contents.verified_segments.as_deref(),
+        )
     }
 }
 
-fn verify_projection_payload(mmap: &Mmap, manifest: &ProjectionManifest) -> Result<()> {
+/// Borrowed pre-quantized RaBitQ calibration and packed code slice for one vector.
+#[derive(Debug, Clone, Copy)]
+pub struct RawQuantizedVector<'a> {
+    pub id: u64,
+    pub scale: f32,
+    pub offset: f32,
+    pub original_norm: f64,
+    pub codes: &'a [u8],
+}
+
+/// Zero-copy RaBitQ view over an already-checksummed `SKRQBF01` slice embedded
+/// inside a verified `HDANN003` artifact.
+#[derive(Debug, Clone)]
+pub struct EmbeddedRaBitQ<'a> {
+    bytes: &'a [u8],
+    manifest: ProjectionManifest,
+    verified_segments: Option<&'a [AtomicBool]>,
+}
+
+impl<'a> EmbeddedRaBitQ<'a> {
+    pub fn parse_and_verify(bytes: &'a [u8]) -> Result<Self> {
+        let parsed = Self::parse_header_only(bytes, None)?;
+        verify_projection_payload(bytes, &parsed.manifest)?;
+        Ok(parsed)
+    }
+
+    /// Parse and validate only the footer, manifest CRC32, and layout offset.
+    /// Segment payloads are CRC32-verified on first read via `verified_segments`.
+    pub(crate) fn parse_header_only(
+        bytes: &'a [u8],
+        verified_segments: Option<&'a [AtomicBool]>,
+    ) -> Result<Self> {
+        let footer_len = FOOTER_BYTES as usize;
+        if bytes.len() < footer_len {
+            return Err(ProjectionError::CorruptArtifact(
+                "truncated embedded RaBitQ payload".to_string(),
+            ));
+        }
+        let footer = &bytes[bytes.len() - footer_len..];
+        if let hawdb_core::VersionedMagic::Newer(found) =
+            hawdb_core::parse_versioned_magic(b"SKRQBF", 2, &footer[12..], 1)
+        {
+            return Err(ProjectionError::UnsupportedFormat(
+                hawdb_core::StorageFormatError::unsupported_version(
+                    hawdb_core::VECTOR_QUANTIZATION_FORMAT,
+                    found,
+                    1,
+                ),
+            ));
+        }
+        if &footer[12..] != FOOTER_MAGIC {
+            return Err(ProjectionError::CorruptArtifact(
+                "invalid embedded RaBitQ footer magic".to_string(),
+            ));
+        }
+        let manifest_len = usize::try_from(u64::from_le_bytes(
+            footer[..8].try_into().expect("manifest len bytes"),
+        ))
+        .map_err(|_| {
+            ProjectionError::CorruptArtifact(
+                "embedded RaBitQ manifest length exceeds address space".to_string(),
+            )
+        })?;
+        let manifest_checksum =
+            u32::from_le_bytes(footer[8..12].try_into().expect("checksum bytes"));
+        let manifest_offset = bytes
+            .len()
+            .checked_sub(footer_len)
+            .and_then(|end| end.checked_sub(manifest_len))
+            .ok_or_else(|| {
+                ProjectionError::CorruptArtifact(
+                    "embedded RaBitQ manifest exceeds payload".to_string(),
+                )
+            })?;
+        let encoded_manifest = &bytes[manifest_offset..bytes.len() - footer_len];
+        if crc32fast::hash(encoded_manifest) != manifest_checksum {
+            return Err(ProjectionError::CorruptArtifact(
+                "embedded RaBitQ manifest checksum mismatch".to_string(),
+            ));
+        }
+        let manifest: ProjectionManifest = serde_json::from_slice(encoded_manifest)?;
+        manifest.validate()?;
+        if manifest.payload_bytes != manifest_offset as u64 {
+            return Err(ProjectionError::CorruptArtifact(
+                "embedded RaBitQ manifest offset mismatch".to_string(),
+            ));
+        }
+        Ok(Self {
+            bytes,
+            manifest,
+            verified_segments,
+        })
+    }
+
+    /// Parse only the footer and manifest from a byte-range reader callback so
+    /// lazy `open()` never faults the mapped prefix into page cache.
+    pub(crate) fn parse_manifest_at(
+        len: usize,
+        mut read_at: impl FnMut(u64, &mut [u8]) -> Result<()>,
+    ) -> Result<ProjectionManifest> {
+        let footer_len = FOOTER_BYTES as usize;
+        if len < footer_len {
+            return Err(ProjectionError::CorruptArtifact(
+                "truncated embedded RaBitQ payload".to_string(),
+            ));
+        }
+        let mut footer = [0u8; FOOTER_BYTES as usize];
+        read_at((len - footer_len) as u64, &mut footer)?;
+        if let hawdb_core::VersionedMagic::Newer(found) =
+            hawdb_core::parse_versioned_magic(b"SKRQBF", 2, &footer[12..], 1)
+        {
+            return Err(ProjectionError::UnsupportedFormat(
+                hawdb_core::StorageFormatError::unsupported_version(
+                    hawdb_core::VECTOR_QUANTIZATION_FORMAT,
+                    found,
+                    1,
+                ),
+            ));
+        }
+        if &footer[12..] != FOOTER_MAGIC {
+            return Err(ProjectionError::CorruptArtifact(
+                "invalid embedded RaBitQ footer magic".to_string(),
+            ));
+        }
+        let manifest_len = usize::try_from(u64::from_le_bytes(
+            footer[..8].try_into().expect("manifest len bytes"),
+        ))
+        .map_err(|_| {
+            ProjectionError::CorruptArtifact(
+                "embedded RaBitQ manifest length exceeds address space".to_string(),
+            )
+        })?;
+        let manifest_checksum =
+            u32::from_le_bytes(footer[8..12].try_into().expect("checksum bytes"));
+        let manifest_offset = len
+            .checked_sub(footer_len)
+            .and_then(|end| end.checked_sub(manifest_len))
+            .ok_or_else(|| {
+                ProjectionError::CorruptArtifact(
+                    "embedded RaBitQ manifest exceeds payload".to_string(),
+                )
+            })?;
+        let mut encoded_manifest = vec![0u8; manifest_len];
+        read_at(manifest_offset as u64, &mut encoded_manifest)?;
+        if crc32fast::hash(&encoded_manifest) != manifest_checksum {
+            return Err(ProjectionError::CorruptArtifact(
+                "embedded RaBitQ manifest checksum mismatch".to_string(),
+            ));
+        }
+        let manifest: ProjectionManifest = serde_json::from_slice(&encoded_manifest)?;
+        manifest.validate()?;
+        if manifest.payload_bytes != manifest_offset as u64 {
+            return Err(ProjectionError::CorruptArtifact(
+                "embedded RaBitQ manifest offset mismatch".to_string(),
+            ));
+        }
+        Ok(manifest)
+    }
+
+    pub fn manifest(&self) -> &ProjectionManifest {
+        &self.manifest
+    }
+
+    pub(crate) fn from_verified_parts(
+        bytes: &'a [u8],
+        manifest: ProjectionManifest,
+        verified_segments: Option<&'a [AtomicBool]>,
+    ) -> Self {
+        Self {
+            bytes,
+            manifest,
+            verified_segments,
+        }
+    }
+
+    pub(crate) fn read_segment(&self, index: usize) -> Result<SegmentBuffer<'a>> {
+        let descriptor = self.manifest.segments.get(index).ok_or_else(|| {
+            ProjectionError::CorruptArtifact(format!("missing segment descriptor {index}"))
+        })?;
+        segment_buffer_checked(
+            self.bytes,
+            descriptor,
+            self.verified_segments.and_then(|flags| flags.get(index)),
+        )
+    }
+
+    pub fn read_raw_quantized_by_ordinal(&self, ordinal: usize) -> Result<RawQuantizedVector<'a>> {
+        let bit_width = RaBitQBitWidth::from_bits(self.manifest.bit_width)?;
+        let bytes_per_vector =
+            crate::model::encoded_vector_bytes(self.manifest.dimension, bit_width);
+        let mut remaining = ordinal;
+        for (index, descriptor) in self.manifest.segments.iter().enumerate() {
+            if remaining < descriptor.row_count {
+                let buf = segment_buffer_checked(
+                    self.bytes,
+                    descriptor,
+                    self.verified_segments.and_then(|flags| flags.get(index)),
+                )?;
+                let parts = buf.parts(self.manifest.dimension, bit_width, descriptor.row_count)?;
+                let start = remaining * bytes_per_vector;
+                return Ok(RawQuantizedVector {
+                    id: parts.id(remaining),
+                    scale: parts.reconstruction_scale(remaining),
+                    offset: parts.reconstruction_offset(remaining),
+                    original_norm: parts.original_norm(remaining),
+                    codes: &parts.codes[start..start + bytes_per_vector],
+                });
+            }
+            remaining -= descriptor.row_count;
+        }
+        Err(ProjectionError::CorruptArtifact(format!(
+            "embedded RaBitQ ordinal {ordinal} out of bounds ({})",
+            self.manifest.document_count
+        )))
+    }
+
+    pub fn read_raw_quantized_by_id(&self, id: u64) -> Result<Option<RawQuantizedVector<'a>>> {
+        read_raw_quantized_by_id_checked(self.bytes, &self.manifest, id, self.verified_segments)
+    }
+}
+
+fn read_raw_quantized_by_id_checked<'a>(
+    payload: &'a [u8],
+    manifest: &ProjectionManifest,
+    id: u64,
+    verified_segments: Option<&[AtomicBool]>,
+) -> Result<Option<RawQuantizedVector<'a>>> {
+    if manifest.segments.is_empty() {
+        return Ok(None);
+    }
+    let bit_width = RaBitQBitWidth::from_bits(manifest.bit_width)?;
+    let bytes_per_vector = crate::model::encoded_vector_bytes(manifest.dimension, bit_width);
+    // Binary search segments by first id, then binary search inside the matching segment.
+    let mut low = 0usize;
+    let mut high = manifest.segments.len();
+    while low < high {
+        let mid = low + (high - low) / 2;
+        let descriptor = &manifest.segments[mid];
+        let buf = segment_buffer_checked(
+            payload,
+            descriptor,
+            verified_segments.and_then(|flags| flags.get(mid)),
+        )?;
+        let parts = buf.parts(manifest.dimension, bit_width, descriptor.row_count)?;
+        let first = parts.id(0);
+        let last = parts.id(descriptor.row_count - 1);
+        if id < first {
+            high = mid;
+        } else if id > last {
+            low = mid + 1;
+        } else {
+            let mut r_low = 0usize;
+            let mut r_high = descriptor.row_count;
+            while r_low < r_high {
+                let r_mid = r_low + (r_high - r_low) / 2;
+                match parts.id(r_mid).cmp(&id) {
+                    std::cmp::Ordering::Less => r_low = r_mid + 1,
+                    std::cmp::Ordering::Greater => r_high = r_mid,
+                    std::cmp::Ordering::Equal => {
+                        let start = r_mid * bytes_per_vector;
+                        return Ok(Some(RawQuantizedVector {
+                            id,
+                            scale: parts.reconstruction_scale(r_mid),
+                            offset: parts.reconstruction_offset(r_mid),
+                            original_norm: parts.original_norm(r_mid),
+                            codes: &parts.codes[start..start + bytes_per_vector],
+                        }));
+                    }
+                }
+            }
+            return Ok(None);
+        }
+    }
+    Ok(None)
+}
+
+pub(crate) fn verify_projection_payload(
+    payload: &[u8],
+    manifest: &ProjectionManifest,
+) -> Result<()> {
     let mut previous_id = None;
     let mut payload_hasher = Hasher::new();
     for descriptor in &manifest.segments {
-        let buffer = verified_segment_buffer(mmap, descriptor)?;
+        let buffer = verified_segment_buffer(payload, descriptor)?;
         payload_hasher.update(buffer.bytes);
         let parts = buffer.parts(
             manifest.dimension,
@@ -707,18 +1157,78 @@ impl SegmentParts<'_> {
 }
 
 fn write_payload(
-    file: &mut File,
+    writer: &mut impl Write,
     bytes: &[u8],
     segment_hasher: &mut Hasher,
     payload_hasher: &mut Hasher,
 ) -> Result<()> {
-    file.write_all(bytes)?;
+    writer.write_all(bytes)?;
     segment_hasher.update(bytes);
     payload_hasher.update(bytes);
     Ok(())
 }
 
-fn segment_buffer<'a>(mmap: &'a Mmap, descriptor: &SegmentDescriptor) -> Result<SegmentBuffer<'a>> {
+fn write_packed_u64s(
+    writer: &mut impl Write,
+    values: &[u64],
+    scratch: &mut [u8; SEGMENT_PACK_CHUNK_BYTES],
+    segment_hasher: &mut Hasher,
+    payload_hasher: &mut Hasher,
+) -> Result<()> {
+    let per_chunk = scratch.len() / std::mem::size_of::<u64>();
+    for slice in values.chunks(per_chunk) {
+        let mut cursor = 0;
+        for &value in slice {
+            scratch[cursor..cursor + 8].copy_from_slice(&value.to_le_bytes());
+            cursor += 8;
+        }
+        write_payload(writer, &scratch[..cursor], segment_hasher, payload_hasher)?;
+    }
+    Ok(())
+}
+
+fn write_packed_f32s(
+    writer: &mut impl Write,
+    values: &[f32],
+    scratch: &mut [u8; SEGMENT_PACK_CHUNK_BYTES],
+    segment_hasher: &mut Hasher,
+    payload_hasher: &mut Hasher,
+) -> Result<()> {
+    let per_chunk = scratch.len() / std::mem::size_of::<f32>();
+    for slice in values.chunks(per_chunk) {
+        let mut cursor = 0;
+        for &value in slice {
+            scratch[cursor..cursor + 4].copy_from_slice(&value.to_bits().to_le_bytes());
+            cursor += 4;
+        }
+        write_payload(writer, &scratch[..cursor], segment_hasher, payload_hasher)?;
+    }
+    Ok(())
+}
+
+fn write_packed_f64s(
+    writer: &mut impl Write,
+    values: &[f64],
+    scratch: &mut [u8; SEGMENT_PACK_CHUNK_BYTES],
+    segment_hasher: &mut Hasher,
+    payload_hasher: &mut Hasher,
+) -> Result<()> {
+    let per_chunk = scratch.len() / std::mem::size_of::<f64>();
+    for slice in values.chunks(per_chunk) {
+        let mut cursor = 0;
+        for &value in slice {
+            scratch[cursor..cursor + 8].copy_from_slice(&value.to_le_bytes());
+            cursor += 8;
+        }
+        write_payload(writer, &scratch[..cursor], segment_hasher, payload_hasher)?;
+    }
+    Ok(())
+}
+
+fn segment_buffer<'a>(
+    payload: &'a [u8],
+    descriptor: &SegmentDescriptor,
+) -> Result<SegmentBuffer<'a>> {
     let offset = usize::try_from(descriptor.payload_offset).map_err(|_| {
         ProjectionError::CorruptArtifact(format!(
             "segment {} payload offset exceeds address space",
@@ -737,7 +1247,7 @@ fn segment_buffer<'a>(mmap: &'a Mmap, descriptor: &SegmentDescriptor) -> Result<
             descriptor.index
         ))
     })?;
-    let bytes = mmap.get(offset..end).ok_or_else(|| {
+    let bytes = payload.get(offset..end).ok_or_else(|| {
         ProjectionError::CorruptArtifact(format!(
             "segment {} payload range exceeds mapped artifact",
             descriptor.index
@@ -746,11 +1256,26 @@ fn segment_buffer<'a>(mmap: &'a Mmap, descriptor: &SegmentDescriptor) -> Result<
     Ok(SegmentBuffer { bytes })
 }
 
+fn segment_buffer_checked<'a>(
+    payload: &'a [u8],
+    descriptor: &SegmentDescriptor,
+    verified_flag: Option<&AtomicBool>,
+) -> Result<SegmentBuffer<'a>> {
+    if let Some(flag) = verified_flag
+        && !flag.load(Ordering::Acquire)
+    {
+        let buffer = verified_segment_buffer(payload, descriptor)?;
+        flag.store(true, Ordering::Release);
+        return Ok(buffer);
+    }
+    segment_buffer(payload, descriptor)
+}
+
 fn verified_segment_buffer<'a>(
-    mmap: &'a Mmap,
+    payload: &'a [u8],
     descriptor: &SegmentDescriptor,
 ) -> Result<SegmentBuffer<'a>> {
-    let buffer = segment_buffer(mmap, descriptor)?;
+    let buffer = segment_buffer(payload, descriptor)?;
     if segment_checksum(buffer.bytes) != descriptor.payload_checksum {
         return Err(ProjectionError::CorruptArtifact(format!(
             "segment {} checksum mismatch",
@@ -1189,6 +1714,49 @@ mod tests {
         fs::remove_dir_all(root).unwrap();
     }
 
+    #[test]
+    fn lazy_open_defers_segment_crc_until_first_read_and_fails_closed() {
+        let root = unique_test_dir("lazy-segment-crc");
+        fs::create_dir_all(&root).unwrap();
+        let artifact = root.join("search_rabitq.lazy.hawdb");
+        let mut config = ProjectionBuildConfig::new(8, ProjectionIdentity::new(1));
+        config.segment_rows = 1;
+        let mut writer = ProjectionWriter::create(&artifact, config).unwrap();
+        writer.push(10, &[1.0; 8]).unwrap();
+        writer.push(20, &[-1.0; 8]).unwrap();
+        let strict_ok = writer.finish().unwrap();
+        assert_eq!(strict_ok.manifest().segments.len(), 2);
+        let seg1_offset = strict_ok.manifest().segments[1].payload_offset;
+        drop(strict_ok);
+
+        // Corrupt a byte in segment 1 while leaving segment 0 and the footer/manifest intact.
+        let mut file = OpenOptions::new().write(true).open(&artifact).unwrap();
+        file.seek(SeekFrom::Start(seg1_offset)).unwrap();
+        file.write_all(&[0xff]).unwrap();
+        file.sync_all().unwrap();
+        drop(file);
+
+        // Strict open still rejects at open time.
+        assert!(matches!(
+            FileProjection::open(&artifact),
+            Err(ProjectionError::CorruptArtifact(_))
+        ));
+
+        // Lazy open succeeds, untouched segment 0 reads cleanly, and reading
+        // corrupt segment 1 (or calling verify()) fails closed.
+        let lazy = FileProjection::open_lazy_file(File::open(&artifact).unwrap(), &artifact)
+            .expect("lazy open should validate footer and manifest only");
+        assert!(lazy.read_segment(0).is_ok());
+        let err = lazy.read_segment(1).unwrap_err();
+        assert!(
+            err.to_string().contains("segment 1 checksum mismatch"),
+            "unexpected error: {err}"
+        );
+        assert!(lazy.verify().is_err());
+        drop(lazy);
+        fs::remove_dir_all(root).unwrap();
+    }
+
     pub(super) fn unique_test_dir(name: &str) -> PathBuf {
         let nanos = SystemTime::now()
             .duration_since(UNIX_EPOCH)
@@ -1203,3 +1771,26 @@ mod tests {
 
 #[cfg(all(test, feature = "storage-io"))]
 mod descriptor_tests;
+
+#[cfg(test)]
+mod version_tests {
+    use super::*;
+
+    #[test]
+    fn newer_quantization_footer_magic_returns_typed_unsupported_format() {
+        let mut payload = [0u8; FOOTER_BYTES as usize];
+        payload[12..].copy_from_slice(b"SKRQBF02");
+        let error =
+            EmbeddedRaBitQ::parse_header_only(&payload, None).expect_err("SKRQBF02 must refuse");
+        assert!(matches!(
+            error,
+            ProjectionError::UnsupportedFormat(
+                hawdb_core::StorageFormatError::UnsupportedVersion {
+                    format: hawdb_core::VECTOR_QUANTIZATION_FORMAT,
+                    found: 2,
+                    supported: 1,
+                }
+            )
+        ));
+    }
+}

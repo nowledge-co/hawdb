@@ -113,6 +113,9 @@ pub(crate) fn validate_table_schema_with_work_context<'a>(
                 RelationalColumnDefault::CurrentTimestamp(_) => {
                     crate::relational::validate_clock_default(column)?;
                 }
+                RelationalColumnDefault::Identity(spec) => {
+                    crate::relational::validate_identity_default(column, *spec)?;
+                }
             }
         }
         unit.finish();

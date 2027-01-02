@@ -69,7 +69,8 @@ use std::io::Read;
 
 mod checkpoint;
 pub(crate) use checkpoint::{
-    CheckpointBinaryWalReader, CheckpointWalFrameStream, CheckpointWalReadEvent,
+    framed_record_encoded_len, CheckpointBinaryWalReader, CheckpointWalFrameStream,
+    CheckpointWalReadEvent,
 };
 
 pub const WAL_BINARY_MAGIC: &[u8; 8] = b"SKWALB01";
@@ -117,21 +118,21 @@ const WAL_BINARY_MAGIC_PREFIX: &[u8; 6] = b"SKWALB";
 /// the `SKWALB` + two-digit family, or naming version 0, is left to the
 /// caller's corruption handling.
 pub fn binary_wal_header_format_refusal(bytes: &[u8]) -> Option<HawDBError> {
-    let magic = bytes.get(..WAL_BINARY_MAGIC.len())?;
-    if &magic[..WAL_BINARY_MAGIC_PREFIX.len()] != WAL_BINARY_MAGIC_PREFIX
-        || !magic[6].is_ascii_digit()
-        || !magic[7].is_ascii_digit()
-    {
-        return None;
+    match hawdb_core::parse_versioned_magic(
+        WAL_BINARY_MAGIC_PREFIX,
+        2,
+        bytes,
+        WAL_BINARY_FORMAT_VERSION,
+    ) {
+        hawdb_core::VersionedMagic::Newer(found) => Some(HawDBError::UnsupportedStorageFormat(
+            hawdb_core::StorageFormatError::unsupported_version(
+                hawdb_core::WAL_FILE_FORMAT,
+                found,
+                WAL_BINARY_FORMAT_VERSION,
+            ),
+        )),
+        hawdb_core::VersionedMagic::Known(_) | hawdb_core::VersionedMagic::Malformed => None,
     }
-    let found = u16::from(magic[6] - b'0') * 10 + u16::from(magic[7] - b'0');
-    (found > WAL_BINARY_FORMAT_VERSION).then_some(HawDBError::UnsupportedStorageFormat(
-        hawdb_core::StorageFormatError::UnsupportedVersion {
-            format: hawdb_core::WAL_FILE_FORMAT,
-            found,
-            supported: WAL_BINARY_FORMAT_VERSION,
-        },
-    ))
 }
 
 pub fn decode_binary_wal_header(bytes: &[u8]) -> Result<(u64, u64)> {
@@ -166,10 +167,31 @@ pub fn decode_binary_wal_header(bytes: &[u8]) -> Result<(u64, u64)> {
 /// bytes to append, including any zero-filled trailer needed to reach the
 /// next block boundary first.
 pub fn frame_binary_wal_record(generation: u64, payload: &[u8], position: u64) -> Vec<u8> {
+    let mut out = Vec::new();
+    frame_binary_wal_record_into(generation, payload, position, &mut out);
+    out
+}
+
+/// Frames one record payload into `out` (clearing any prior bytes first),
+/// preserving any existing capacity for reuse (#2161). Output is byte-identical
+/// to [`frame_binary_wal_record`].
+pub fn frame_binary_wal_record_into(
+    generation: u64,
+    payload: &[u8],
+    position: u64,
+    out: &mut Vec<u8>,
+) {
+    out.clear();
     let mut block_pos = (position % WAL_BLOCK_BYTES as u64) as usize;
-    let mut out = Vec::with_capacity(
-        payload.len() + 2 * WAL_FRAGMENT_HEADER_BYTES + WAL_FRAGMENT_HEADER_BYTES,
-    );
+    let payload_per_block = WAL_BLOCK_BYTES - WAL_FRAGMENT_HEADER_BYTES;
+    let max_fragments = payload.len() / payload_per_block + 2;
+    let needed = payload
+        .len()
+        .saturating_add(max_fragments.saturating_mul(WAL_FRAGMENT_HEADER_BYTES))
+        .saturating_add(WAL_FRAGMENT_HEADER_BYTES);
+    if out.capacity() < needed {
+        out.reserve(needed);
+    }
     if WAL_BLOCK_BYTES - block_pos < WAL_FRAGMENT_HEADER_BYTES {
         out.resize(out.len() + (WAL_BLOCK_BYTES - block_pos), 0);
         block_pos = 0;
@@ -193,7 +215,7 @@ pub fn frame_binary_wal_record(generation: u64, payload: &[u8], position: u64) -
         out.extend_from_slice(&generation.to_le_bytes());
         out.extend_from_slice(chunk);
         if rest.is_empty() {
-            return out;
+            return;
         }
         remaining = rest;
         first = false;
@@ -1050,5 +1072,36 @@ mod tests {
             .unwrap_err()
             .to_string()
             .contains("WAL record byte limit exceeded"));
+    }
+
+    #[test]
+    fn frame_binary_wal_record_into_matches_and_reuses_capacity() {
+        let positions = [
+            0u64,
+            17,
+            (WAL_BLOCK_BYTES - WAL_FRAGMENT_HEADER_BYTES) as u64,
+            (WAL_BLOCK_BYTES - WAL_FRAGMENT_HEADER_BYTES + 1) as u64,
+            (WAL_BLOCK_BYTES - 1) as u64,
+            WAL_BLOCK_BYTES as u64,
+        ];
+        let payloads = [
+            vec![],
+            vec![0x11; 32],
+            vec![0x22; WAL_BLOCK_BYTES - WAL_FRAGMENT_HEADER_BYTES],
+            vec![0x33; WAL_BLOCK_BYTES * 2 + 123],
+        ];
+        let mut scratch = Vec::with_capacity(WAL_BLOCK_BYTES * 4);
+        let initial_ptr = scratch.as_ptr();
+        let initial_cap = scratch.capacity();
+        for &position in &positions {
+            for payload in &payloads {
+                scratch.extend_from_slice(&[0xff; 9]);
+                let expected = frame_binary_wal_record(42, payload, position);
+                frame_binary_wal_record_into(42, payload, position, &mut scratch);
+                assert_eq!(scratch, expected, "pos={position} len={}", payload.len());
+                assert_eq!(scratch.as_ptr(), initial_ptr);
+                assert_eq!(scratch.capacity(), initial_cap);
+            }
+        }
     }
 }

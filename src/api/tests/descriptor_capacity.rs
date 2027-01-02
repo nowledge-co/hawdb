@@ -132,10 +132,8 @@ fn os_headroom_refuses_before_wal_effect_and_keeps_the_database_retryable() {
         rlim_max: 0,
     };
     // SAFETY: The pointer is writable and correctly sized; this is an isolated child.
-    assert_eq!(
-        unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut limits) },
-        0
-    );
+    let rc = unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut limits) };
+    assert_eq!(rc, 0);
     limits.rlim_cur = 256;
     // SAFETY: Only the expendable child lowers its own soft limit.
     assert_eq!(unsafe { libc::setrlimit(libc::RLIMIT_NOFILE, &limits) }, 0);

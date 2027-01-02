@@ -179,6 +179,79 @@ impl LexicalProjectionReader {
         super::query_context::checkpoint(task)
     }
 
+    /// Maps a strictly ascending list of document IDs to their strictly
+    /// ascending lexical document ordinals by reading only the document
+    /// mapping blocks whose `[min_key, max_key]` bounds intersect the slice.
+    pub(crate) fn resolve_sorted_document_ordinals(
+        &self,
+        sorted_ids: &[String],
+        context: Option<super::QueryContext<'_>>,
+    ) -> Result<Vec<u64>> {
+        super::query_context::check(context)?;
+        if sorted_ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        let task = context.map(|ctx| ctx.task);
+        let mut ordinals = Vec::with_capacity(sorted_ids.len());
+        let mut cursor = 0usize;
+        let mut bytes = Vec::new();
+        for block in self
+            .manifest
+            .blocks
+            .iter()
+            .filter(|block| block.kind == BlockKind::Documents)
+        {
+            super::query_context::check(context)?;
+            if cursor >= sorted_ids.len() {
+                break;
+            }
+            if block.max_key.as_str() < sorted_ids[cursor].as_str() {
+                continue;
+            }
+            if sorted_ids[cursor].as_str() < block.min_key.as_str() {
+                cursor +=
+                    sorted_ids[cursor..].partition_point(|id| id.as_str() < block.min_key.as_str());
+                if cursor >= sorted_ids.len() {
+                    break;
+                }
+            }
+            if sorted_ids[cursor].as_str() > block.max_key.as_str() {
+                continue;
+            }
+            self.read_block_into(block, task, &mut bytes)?;
+            validate_document_block(&bytes, self.manifest.generation, block)?;
+            let mut slice = SliceCursor::new(&bytes);
+            let count = decode_block_header(
+                &mut slice,
+                self.manifest.generation,
+                block,
+                BlockKind::Documents,
+            )?;
+            for offset in 0..count {
+                super::query_context::check(context)?;
+                let id = slice.borrowed_string(1024 * 1024)?;
+                let _length = slice.u32()?;
+                while cursor < sorted_ids.len() && sorted_ids[cursor].as_str() < id {
+                    cursor += 1;
+                }
+                if cursor >= sorted_ids.len() {
+                    break;
+                }
+                if sorted_ids[cursor].as_str() == id {
+                    let ordinal = block
+                        .ordinal_start
+                        .checked_add(u64::from(offset))
+                        .ok_or_else(|| {
+                            HawDBError::Storage("lexical document ordinal overflow".to_string())
+                        })?;
+                    ordinals.push(ordinal);
+                    cursor += 1;
+                }
+            }
+        }
+        Ok(ordinals)
+    }
+
     /// Conservative capacity for one mapping block and transient decoded IDs.
     /// Probes run sequentially, so a caller can retain this admission across them.
     pub(crate) fn document_id_probe_memory_bytes(&self) -> Result<usize> {
@@ -309,9 +382,10 @@ impl LexicalProjectionReader {
         std::io::Read::read_exact(&mut input, &mut bytes)
             .map_err(crate::build_memory::read::io_error)?;
         if super::checksum(&bytes) != block.checksum {
-            return Err(HawDBError::Storage(
-                "lexical document block checksum mismatch".into(),
-            ));
+            return Err(HawDBError::SearchProjectionIntegrity {
+                detail: "lexical document block checksum mismatch".into(),
+                artifact: None,
+            });
         }
         Ok((bytes, memory))
     }

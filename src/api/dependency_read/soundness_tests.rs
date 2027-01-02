@@ -89,7 +89,13 @@ fn randomized_single_hop_dependencies_preserve_query_results() {
                         .rows
                         .into_rows();
                     after.sort();
-                    match db.runtime.get().unwrap().store.validate_read_dependencies(&deps.graph) {
+                    let validation = db
+                        .runtime
+                        .get()
+                        .unwrap()
+                        .store
+                        .validate_read_dependencies(&deps.graph);
+                    match validation {
                     Ok(()) => {
                         assert_eq!(before, after, "seed={seed} effect={effect} same_root={same_root} same_type={same_type}: accepted stale rows");
                         accepted[shape] += 1;
@@ -199,13 +205,13 @@ fn randomized_sql_point_prefix_and_join_dependencies_preserve_query_results() {
                         .rows
                         .into_rows();
                     after.sort();
-                    match db
+                    let validation = db
                         .runtime
                         .get()
                         .unwrap()
                         .store
-                        .validate_read_dependencies(&deps.graph)
-                    {
+                        .validate_read_dependencies(&deps.graph);
+                    match validation {
                         Ok(()) => {
                             assert_eq!(before, after, "{case}: accepted stale rows");
                             accepted[shape] += 1;
@@ -328,13 +334,13 @@ fn reverted_index_values_still_conflict() {
                 .rows
                 .into_rows();
             after.sort();
-            match db
+            let validation = db
                 .runtime
                 .get()
                 .unwrap()
                 .store
-                .validate_read_dependencies(&deps.graph)
-            {
+                .validate_read_dependencies(&deps.graph);
+            match validation {
                 Ok(()) => {
                     assert_eq!(
                         before, after,
@@ -349,4 +355,80 @@ fn reverted_index_values_still_conflict() {
     }
     assert_eq!(accepted, 4);
     assert_eq!(rejected, 4);
+}
+
+#[test]
+fn ordered_first_key_uses_the_pinned_source_even_after_an_intervening_insert() {
+    let query = "SELECT id FROM queue WHERE tenant=$1 ORDER BY id ASC LIMIT 1";
+    let params = [Value::Int(1)];
+    for (first, inserted) in [(10, 9), (10, 11), (i64::MAX, 0), (i64::MIN, 0)] {
+        let mut db = Database::new();
+        db.query_sql("CREATE TABLE queue (tenant BIGINT, id BIGINT, PRIMARY KEY(tenant,id))")
+            .unwrap();
+        db.query_sql_with_params("INSERT INTO queue VALUES (1,$1)", &[Value::Int(first)])
+            .unwrap();
+        let mut read = db.begin_prepared_read(limits()).unwrap();
+        db.query_sql_with_params("INSERT INTO queue VALUES (1,$1)", &[Value::Int(inserted)])
+            .unwrap();
+        let pinned = read
+            .query_sql_with_params(query, &params)
+            .unwrap()
+            .rows
+            .into_rows();
+        assert_eq!(pinned[0]["id"], Value::Int(first));
+        let deps = read.finish().unwrap();
+        let live = db
+            .query_sql_with_params(query, &params)
+            .unwrap()
+            .rows
+            .into_rows();
+        assert_eq!(live[0]["id"], Value::Int(first.min(inserted)));
+        let result = db
+            .runtime
+            .get()
+            .unwrap()
+            .store
+            .validate_read_dependencies(&deps.graph);
+        if pinned == live {
+            result.unwrap();
+        } else {
+            assert!(matches!(result, Err(GraphReadDependencyError::Conflict(_))));
+        }
+    }
+}
+
+#[test]
+fn point_column_validates_changes_before_the_pinned_query() {
+    for (first, conflict) in [
+        ("UPDATE amounts SET total = 4 WHERE id = 1", false),
+        ("UPDATE amounts SET tax = 4 WHERE id = 1", true),
+        ("DELETE FROM amounts WHERE id = 1", true),
+    ] {
+        let mut db = Database::new();
+        db.query_sql("CREATE TABLE amounts (id BIGINT PRIMARY KEY, tax BIGINT, total BIGINT)")
+            .unwrap();
+        db.query_sql("INSERT INTO amounts VALUES (1, 2, 3)")
+            .unwrap();
+        let mut read = db.begin_prepared_read(limits()).unwrap();
+        db.query_sql(first).unwrap();
+        // A later unrelated change must never mask a prior invalidation.
+        db.query_sql("UPDATE amounts SET total = 5 WHERE id = 1")
+            .unwrap();
+        let pinned = read
+            .query_sql_with_params("SELECT tax FROM amounts WHERE id = $1", &[Value::Int(1)])
+            .unwrap();
+        assert_eq!(pinned.rows[0]["tax"], Value::Int(2));
+        let deps = read.finish().unwrap();
+        let result = db
+            .runtime
+            .get()
+            .unwrap()
+            .store
+            .validate_read_dependencies(&deps.graph);
+        if conflict {
+            assert!(matches!(result, Err(GraphReadDependencyError::Conflict(_))));
+        } else {
+            result.unwrap();
+        }
+    }
 }

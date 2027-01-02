@@ -743,3 +743,59 @@ mod access_control {
         assert_eq!(chosen.into_iter().collect::<BTreeSet<_>>(), expected);
     }
 }
+
+#[test]
+fn identity_only_node_comparisons_and_in_list_match_full_node_semantics() {
+    let mut db = Database::new();
+    db.query("CREATE (:Person {id: 1, name: 'alice', age: 30})-[:KNOWS {w: 1}]->(:Person {id: 2, name: 'bob', age: 25})").unwrap();
+    db.query("MATCH (a:Person {id: 1}), (b:Person {id: 2}) CREATE (b)-[:KNOWS {w: 2}]->(a)")
+        .unwrap();
+
+    // Self-equality with disjoint projected properties (`a.name` vs `b.age`).
+    let rows = db
+        .query("MATCH (a:Person), (b:Person) WHERE a = b RETURN a.name AS name, b.age AS age ORDER BY age")
+        .unwrap()
+        .rows;
+    assert_eq!(rows.len(), 2);
+    assert_eq!(rows[0]["name"], Value::String("bob".into()));
+    assert_eq!(rows[0]["age"], Value::Int(25));
+    assert_eq!(rows[1]["name"], Value::String("alice".into()));
+    assert_eq!(rows[1]["age"], Value::Int(30));
+
+    // Inequality (`NOT a = b` and `a <> b`).
+    let rows = db
+        .query("MATCH (a:Person {id: 1})-[:KNOWS]->(b:Person) WHERE NOT a = b AND a <> b RETURN a.id AS a, b.id AS b")
+        .unwrap()
+        .rows;
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0]["a"], Value::Int(1));
+    assert_eq!(rows[0]["b"], Value::Int(2));
+
+    // Graph-variable `IN [v1, null, v2]` with 3VL.
+    let rows = db
+        .query("MATCH (a:Person {id: 1})-[:KNOWS]->(b:Person) RETURN a IN [b, null, a] AS hit, b IN [a, null] AS unknown_res, b IN [a] AS miss")
+        .unwrap()
+        .rows;
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0]["hit"], Value::Bool(true));
+    assert_eq!(rows[0]["unknown_res"], Value::Null);
+    assert_eq!(rows[0]["miss"], Value::Bool(false));
+
+    // `IS NULL` / `IS NOT NULL` on OPTIONAL MATCH node variable.
+    let rows = db
+        .query("MATCH (p:Person) OPTIONAL MATCH (p)-[:MISSING]->(x:Person) RETURN p.id AS id, x IS NULL AS is_null, x IS NOT NULL AS not_null ORDER BY id")
+        .unwrap()
+        .rows;
+    assert_eq!(rows.len(), 2);
+    assert_eq!(rows[0]["is_null"], Value::Bool(true));
+    assert_eq!(rows[0]["not_null"], Value::Bool(false));
+
+    // Comparing a node against a plain map with `_id` must stay false.
+    let rows = db
+        .query("MATCH (p:Person {id: 1}) RETURN p = {_id: 0} AS eq_map, p IN [{_id: 0}] AS in_map")
+        .unwrap()
+        .rows;
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0]["eq_map"], Value::Bool(false));
+    assert_eq!(rows[0]["in_map"], Value::Bool(false));
+}

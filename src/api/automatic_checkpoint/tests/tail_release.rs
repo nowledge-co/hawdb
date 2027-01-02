@@ -66,13 +66,18 @@ fn rounds_with_overlapping_writes_return_admitted_memory_to_baseline() {
     }
     transaction.commit().unwrap();
     db.set_runtime_governor(resources.clone());
-    // A frozen owner clock: a round starts only when the test ages the debt.
+    // Sample the idle baseline before dropping `suspension`: `due()` checks
+    // real-time WAL age (`debt.wal_age_millis >= automatic_checkpoint_max_age`),
+    // not the frozen `frontend_clock`, so under parallel load round 1 can start
+    // and reserve its preparation memory immediately after `drop(suspension)`
+    // (#2173).
+    let baseline = resources.snapshot().admitted_memory_bytes;
+    assert_eq!(baseline, 0);
+    // Freeze the owner's retry/backoff clock for deterministic scheduling.
     let control = db.runtime.checkpoint_control_for_test();
     let mut now = Instant::now();
     control.set_frontend_time(now);
     drop(suspension);
-    let baseline = resources.snapshot().admitted_memory_bytes;
-    assert_eq!(baseline, 0);
 
     let mut next = SEED;
     let mut overlapped_rounds = 0;

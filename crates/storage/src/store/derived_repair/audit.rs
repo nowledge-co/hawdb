@@ -692,7 +692,9 @@ fn target_generation(manifest: DurableManifest, kind: DerivedArtifactKind) -> Re
         DerivedArtifactKind::CanonicalAdjacency => manifest
             .canonical_adjacency_generation_artifacts
             .map(|binding| binding.generation),
-        DerivedArtifactKind::PersistentPropertyProjection => manifest.graph_generation(),
+        DerivedArtifactKind::PersistentPropertyProjection => {
+            manifest.property_projection_generation()
+        }
     }
     .ok_or_else(|| HawDBError::Storage("repair target has no physical generation".into()))
 }

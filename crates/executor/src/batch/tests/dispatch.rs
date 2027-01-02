@@ -36,6 +36,14 @@ fn wrap(plan: PhysicalPlan, shape: usize) -> PhysicalPlan {
             left: Box::new(PhysicalPlan::EmptyExec),
             right: Box::new(plan),
         },
+        4 => PhysicalPlan::UnionAllExec {
+            left: Box::new(plan),
+            right: Box::new(PhysicalPlan::EmptyExec),
+        },
+        5 => PhysicalPlan::UnionAllExec {
+            left: Box::new(PhysicalPlan::EmptyExec),
+            right: Box::new(plan),
+        },
         _ => panic!("unknown fixture shape"),
     }
 }
@@ -48,10 +56,10 @@ fn admission_covers_every_physical_operator_and_descendant_position() {
     assert_eq!(kinds, PhysicalPlanKind::all().iter().copied().collect());
     assert_eq!(
         fixtures.iter().filter(|(_, supported)| *supported).count(),
-        42
+        43
     );
     for (plan, expected) in fixtures {
-        for shape in 0..4 {
+        for shape in 0..6 {
             let nested = wrap(wrap(plan.clone(), shape), 1);
             assert_eq!(
                 BatchPlanRef::try_new(&nested).is_some(),
@@ -61,6 +69,17 @@ fn admission_covers_every_physical_operator_and_descendant_position() {
             );
             assert_eq!(BatchPlanRef::try_new(&plan).is_some(), expected);
         }
+    }
+}
+
+#[test]
+fn admission_covers_every_positioned_unwind_descendant_position() {
+    let plan = fixtures::positioned_unwind();
+    assert_eq!(plan.kind(), PhysicalPlanKind::UnwindExec);
+    assert!(BatchPlanRef::try_new(&plan).is_some());
+    for shape in 0..4 {
+        let nested = wrap(wrap(plan.clone(), shape), 1);
+        assert!(BatchPlanRef::try_new(&nested).is_some(), "shape {shape}");
     }
 }
 

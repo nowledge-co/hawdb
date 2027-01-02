@@ -14,7 +14,14 @@
 
 //! Conservative SQL three-valued-logic analysis for join legality proofs.
 
-use std::{collections::BTreeSet, ops::Not};
+use std::{
+    cmp::Ordering,
+    collections::BTreeSet,
+    fmt,
+    hash::{Hash, Hasher},
+    iter::FusedIterator,
+    ops::Not,
+};
 
 /// A stable binder-assigned identity for one relational or graph binding.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -30,73 +37,321 @@ impl BindingId {
     }
 }
 
+const INLINE_BINDING_BITS: u32 = u64::BITS;
+
+/// Wrapped heap set keeps `BindingSet` at 16 bytes (8 bytes smaller than a
+/// raw `BTreeSet`), preventing downstream enum bloat while keeping `O(log n)`
+/// operations when a set spills past `BindingId(63)`.
+#[derive(Clone, PartialEq, Eq)]
+struct OverflowBindings(BTreeSet<BindingId>);
+
+/// Internal representation keeps every set whose elements are all `< 64` in
+/// `Mask(u64)`. `Set` is used only when at least one element is `>= 64`, and
+/// shrinking operations normalize back to `Mask` so each set has one canonical
+/// representation.
+#[derive(Clone)]
+enum BindingSetRepr {
+    Mask(u64),
+    Set(Box<OverflowBindings>),
+}
+
 /// A set of bindings used by predicates and null-extension proofs.
-#[derive(Debug, Clone, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub struct BindingSet(BTreeSet<BindingId>);
+#[derive(Clone)]
+pub struct BindingSet(BindingSetRepr);
+
+const _: () = assert!(std::mem::size_of::<BindingSet>() == 16);
+
+impl Default for BindingSet {
+    fn default() -> Self {
+        Self::new()
+    }
+}
 
 impl BindingSet {
     pub const fn new() -> Self {
-        Self(BTreeSet::new())
+        Self(BindingSetRepr::Mask(0))
     }
 
     pub fn insert(&mut self, binding: BindingId) -> bool {
-        self.0.insert(binding)
+        let id = binding.get();
+        match &mut self.0 {
+            BindingSetRepr::Mask(mask) if id < INLINE_BINDING_BITS => {
+                let bit = 1u64 << id;
+                let inserted = (*mask & bit) == 0;
+                *mask |= bit;
+                inserted
+            }
+            BindingSetRepr::Mask(mask) => {
+                let mut set = BTreeSet::new();
+                let mut remaining = *mask;
+                while remaining != 0 {
+                    let bit = remaining.trailing_zeros();
+                    remaining &= remaining - 1;
+                    set.insert(BindingId::new(bit));
+                }
+                set.insert(binding);
+                self.0 = BindingSetRepr::Set(Box::new(OverflowBindings(set)));
+                true
+            }
+            BindingSetRepr::Set(set) => set.0.insert(binding),
+        }
     }
 
     pub fn contains(&self, binding: BindingId) -> bool {
-        self.0.contains(&binding)
+        match &self.0 {
+            BindingSetRepr::Mask(mask) => {
+                let id = binding.get();
+                id < INLINE_BINDING_BITS && (*mask & (1u64 << id)) != 0
+            }
+            BindingSetRepr::Set(set) => set.0.contains(&binding),
+        }
     }
 
     pub fn is_empty(&self) -> bool {
-        self.0.is_empty()
+        match &self.0 {
+            BindingSetRepr::Mask(mask) => *mask == 0,
+            BindingSetRepr::Set(set) => {
+                debug_assert!(!set.0.is_empty());
+                set.0.is_empty()
+            }
+        }
     }
 
     pub fn len(&self) -> usize {
-        self.0.len()
+        match &self.0 {
+            BindingSetRepr::Mask(mask) => mask.count_ones() as usize,
+            BindingSetRepr::Set(set) => set.0.len(),
+        }
     }
 
     pub fn is_subset(&self, other: &Self) -> bool {
-        self.0.is_subset(&other.0)
+        match (&self.0, &other.0) {
+            (BindingSetRepr::Mask(left), BindingSetRepr::Mask(right)) => (left & !right) == 0,
+            (BindingSetRepr::Mask(_), BindingSetRepr::Set(right)) => {
+                self.iter().all(|binding| right.0.contains(&binding))
+            }
+            (BindingSetRepr::Set(left), BindingSetRepr::Mask(_)) => {
+                debug_assert!(left
+                    .0
+                    .last()
+                    .is_some_and(|b| b.get() >= INLINE_BINDING_BITS));
+                false
+            }
+            (BindingSetRepr::Set(left), BindingSetRepr::Set(right)) => left.0.is_subset(&right.0),
+        }
     }
 
     pub fn intersects(&self, other: &Self) -> bool {
-        self.0.iter().any(|binding| other.contains(*binding))
+        match (&self.0, &other.0) {
+            (BindingSetRepr::Mask(left), BindingSetRepr::Mask(right)) => (left & right) != 0,
+            (BindingSetRepr::Mask(_), BindingSetRepr::Set(right)) => {
+                self.iter().any(|binding| right.0.contains(&binding))
+            }
+            (BindingSetRepr::Set(left), BindingSetRepr::Mask(_)) => {
+                other.iter().any(|binding| left.0.contains(&binding))
+            }
+            (BindingSetRepr::Set(left), BindingSetRepr::Set(right)) => {
+                left.0.iter().any(|binding| right.0.contains(binding))
+            }
+        }
     }
 
     pub fn iter(&self) -> impl Iterator<Item = BindingId> + '_ {
-        self.0.iter().copied()
+        match &self.0 {
+            BindingSetRepr::Mask(mask) => BindingSetIter::Mask(*mask),
+            BindingSetRepr::Set(set) => BindingSetIter::Set(set.0.iter()),
+        }
     }
 
     pub fn without(&self, binding: BindingId) -> Self {
-        Self(
-            self.0
-                .iter()
-                .copied()
-                .filter(|candidate| *candidate != binding)
-                .collect(),
-        )
+        match &self.0 {
+            BindingSetRepr::Mask(mask) => {
+                let id = binding.get();
+                if id < INLINE_BINDING_BITS {
+                    Self(BindingSetRepr::Mask(*mask & !(1u64 << id)))
+                } else {
+                    Self(BindingSetRepr::Mask(*mask))
+                }
+            }
+            BindingSetRepr::Set(set) => {
+                if !set.0.contains(&binding) {
+                    return self.clone();
+                }
+                let mut next = set.0.clone();
+                next.remove(&binding);
+                Self::from_btree_set(next)
+            }
+        }
+    }
+
+    fn from_btree_set(set: BTreeSet<BindingId>) -> Self {
+        if set.last().is_some_and(|b| b.get() >= INLINE_BINDING_BITS) {
+            Self(BindingSetRepr::Set(Box::new(OverflowBindings(set))))
+        } else {
+            let mut mask = 0u64;
+            for binding in set {
+                mask |= 1u64 << binding.get();
+            }
+            Self(BindingSetRepr::Mask(mask))
+        }
     }
 
     fn extend(&mut self, other: &Self) {
-        self.0.extend(other.iter());
+        match (&mut self.0, &other.0) {
+            (BindingSetRepr::Mask(left), BindingSetRepr::Mask(right)) => *left |= *right,
+            (BindingSetRepr::Set(left), BindingSetRepr::Set(right)) => {
+                left.0.extend(right.0.iter().copied());
+            }
+            _ => {
+                for binding in other.iter() {
+                    self.insert(binding);
+                }
+            }
+        }
+    }
+}
+
+enum BindingSetIter<'a> {
+    Mask(u64),
+    Set(std::collections::btree_set::Iter<'a, BindingId>),
+}
+
+impl Iterator for BindingSetIter<'_> {
+    type Item = BindingId;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        match self {
+            Self::Mask(remaining) => {
+                if *remaining == 0 {
+                    return None;
+                }
+                let bit = remaining.trailing_zeros();
+                *remaining &= *remaining - 1;
+                Some(BindingId::new(bit))
+            }
+            Self::Set(iter) => iter.next().copied(),
+        }
+    }
+
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        let len = match self {
+            Self::Mask(remaining) => remaining.count_ones() as usize,
+            Self::Set(iter) => iter.len(),
+        };
+        (len, Some(len))
+    }
+}
+
+impl ExactSizeIterator for BindingSetIter<'_> {}
+impl FusedIterator for BindingSetIter<'_> {}
+
+fn cmp_masks(left: u64, right: u64) -> Ordering {
+    let diff = left ^ right;
+    if diff == 0 {
+        return Ordering::Equal;
+    }
+    let lowest = diff.trailing_zeros();
+    let bit = 1u64 << lowest;
+    // Compare lexicographically by ascending BindingId to match BTreeSet::cmp.
+    // Raw integer order differs for sets such as {0, 2} (0b101) < {1} (0b010).
+    if left & bit != 0 {
+        if lowest < INLINE_BINDING_BITS - 1 && (right >> (lowest + 1)) != 0 {
+            Ordering::Less
+        } else {
+            Ordering::Greater
+        }
+    } else if lowest < INLINE_BINDING_BITS - 1 && (left >> (lowest + 1)) != 0 {
+        Ordering::Greater
+    } else {
+        Ordering::Less
+    }
+}
+
+impl PartialEq for BindingSet {
+    fn eq(&self, other: &Self) -> bool {
+        match (&self.0, &other.0) {
+            (BindingSetRepr::Mask(left), BindingSetRepr::Mask(right)) => left == right,
+            (BindingSetRepr::Set(left), BindingSetRepr::Set(right)) => left == right,
+            (BindingSetRepr::Mask(_), BindingSetRepr::Set(right)) => {
+                debug_assert!(right
+                    .0
+                    .last()
+                    .is_some_and(|b| b.get() >= INLINE_BINDING_BITS));
+                false
+            }
+            (BindingSetRepr::Set(left), BindingSetRepr::Mask(_)) => {
+                debug_assert!(left
+                    .0
+                    .last()
+                    .is_some_and(|b| b.get() >= INLINE_BINDING_BITS));
+                false
+            }
+        }
+    }
+}
+
+impl Eq for BindingSet {}
+
+impl PartialOrd for BindingSet {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl Ord for BindingSet {
+    fn cmp(&self, other: &Self) -> Ordering {
+        match (&self.0, &other.0) {
+            (BindingSetRepr::Mask(left), BindingSetRepr::Mask(right)) => cmp_masks(*left, *right),
+            _ => self.iter().cmp(other.iter()),
+        }
+    }
+}
+
+impl Hash for BindingSet {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        self.len().hash(state);
+        for binding in self.iter() {
+            binding.hash(state);
+        }
+    }
+}
+
+impl fmt::Debug for BindingSet {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        struct Entries<'a>(&'a BindingSet);
+        impl fmt::Debug for Entries<'_> {
+            fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+                formatter.debug_set().entries(self.0.iter()).finish()
+            }
+        }
+        formatter
+            .debug_tuple("BindingSet")
+            .field(&Entries(self))
+            .finish()
     }
 }
 
 impl From<BindingId> for BindingSet {
     fn from(binding: BindingId) -> Self {
-        Self::from([binding])
+        let mut set = Self::new();
+        set.insert(binding);
+        set
     }
 }
 
 impl<const N: usize> From<[BindingId; N]> for BindingSet {
     fn from(bindings: [BindingId; N]) -> Self {
-        Self(bindings.into_iter().collect())
+        bindings.into_iter().collect()
     }
 }
 
 impl FromIterator<BindingId> for BindingSet {
     fn from_iter<T: IntoIterator<Item = BindingId>>(iter: T) -> Self {
-        Self(iter.into_iter().collect())
+        let mut set = Self::new();
+        for binding in iter {
+            set.insert(binding);
+        }
+        set
     }
 }
 
@@ -294,6 +549,7 @@ impl BoundScalarExpression {
         }
     }
 
+    #[cfg_attr(not(target_arch = "wasm32"), stacksafe::stacksafe)]
     fn nullability_when_null_extended(&self, null_bindings: &BindingSet) -> ScalarNullability {
         match self {
             Self::BindingValue {
@@ -403,6 +659,7 @@ impl BoundPredicate {
         }
     }
 
+    #[cfg_attr(not(target_arch = "wasm32"), stacksafe::stacksafe)]
     fn possible_truths_when_null_extended(&self, null_bindings: &BindingSet) -> TruthSet {
         match self {
             Self::And(predicates) => predicates.iter().fold(
@@ -818,5 +1075,131 @@ mod tests {
 
         assert_not_proven(&nullable_result, RIGHT);
         assert_proven(&null_argument, RIGHT);
+    }
+
+    #[test]
+    fn binding_set_bitmask_spill_normalization_ord_hash_and_debug_match_btree() {
+        use std::collections::hash_map::DefaultHasher;
+        use std::collections::BTreeSet;
+        use std::hash::{Hash, Hasher};
+
+        fn hash_of<T: Hash>(value: &T) -> u64 {
+            let mut hasher = DefaultHasher::new();
+            value.hash(&mut hasher);
+            hasher.finish()
+        }
+        let to_hash = |set: &BindingSet| hash_of(set);
+        let to_btree_hash = |set: &BTreeSet<BindingId>| hash_of(set);
+
+        let samples: &[&[u32]] = &[
+            &[],
+            &[0],
+            &[1],
+            &[0, 2],
+            &[1, 2],
+            &[63],
+            &[0, 63],
+            &[64],
+            &[0, 64],
+            &[63, 64],
+            &[0, 63, 64, 128],
+            &[1, 65],
+        ];
+        let binding_sets: Vec<BindingSet> = samples
+            .iter()
+            .map(|ids| ids.iter().copied().map(BindingId::new).collect())
+            .collect();
+        let btree_sets: Vec<BTreeSet<BindingId>> = samples
+            .iter()
+            .map(|ids| ids.iter().copied().map(BindingId::new).collect())
+            .collect();
+
+        // Exact lexicographic Ord, Eq, Hash, Debug, len, subset, and intersects parity.
+        for (i, (lhs, lhs_bt)) in binding_sets.iter().zip(&btree_sets).enumerate() {
+            assert_eq!(lhs.len(), lhs_bt.len());
+            assert_eq!(lhs.is_empty(), lhs_bt.is_empty());
+            assert_eq!(
+                lhs.iter().collect::<Vec<_>>(),
+                lhs_bt.iter().copied().collect::<Vec<_>>()
+            );
+            assert_eq!(to_hash(lhs), to_btree_hash(lhs_bt), "{lhs:?}");
+            assert_eq!(format!("{lhs:?}"), format!("BindingSet({lhs_bt:?})"));
+            for (j, (rhs, rhs_bt)) in binding_sets.iter().zip(&btree_sets).enumerate() {
+                assert_eq!(
+                    lhs == rhs,
+                    lhs_bt == rhs_bt,
+                    "{i} vs {j}: {lhs:?} vs {rhs:?}"
+                );
+                assert_eq!(
+                    lhs.cmp(rhs),
+                    lhs_bt.cmp(rhs_bt),
+                    "{i} vs {j}: {lhs:?} vs {rhs:?}"
+                );
+                assert_eq!(lhs.is_subset(rhs), lhs_bt.is_subset(rhs_bt));
+                assert_eq!(
+                    lhs.intersects(rhs),
+                    lhs_bt.iter().any(|b| rhs_bt.contains(b))
+                );
+            }
+        }
+
+        // Explicit counterexamples to raw u64 ordering.
+        assert!(
+            BindingSet::from([BindingId::new(0), BindingId::new(2)])
+                < BindingSet::from([BindingId::new(1)])
+        );
+        assert!(
+            BindingSet::from([BindingId::new(0), BindingId::new(64)])
+                < BindingSet::from([BindingId::new(1)])
+        );
+        assert!(BindingSet::from([BindingId::new(63)]) > BindingSet::new());
+
+        // Spill at 64 and normalize back to Mask when removing the high element.
+        let mut spilled = BindingSet::from([BindingId::new(0), BindingId::new(63)]);
+        assert!(matches!(spilled.0, BindingSetRepr::Mask(_)));
+        assert!(spilled.insert(BindingId::new(64)));
+        assert!(matches!(spilled.0, BindingSetRepr::Set(_)));
+        assert!(!spilled.insert(BindingId::new(64)));
+        let shrunk = spilled.without(BindingId::new(64));
+        assert!(matches!(shrunk.0, BindingSetRepr::Mask(_)));
+        assert_eq!(
+            shrunk,
+            BindingSet::from([BindingId::new(0), BindingId::new(63)])
+        );
+        assert_eq!(
+            to_hash(&shrunk),
+            to_hash(&BindingSet::from([BindingId::new(0), BindingId::new(63)]))
+        );
+        // Removing an absent element on a spilled set stays canonical Set.
+        assert!(matches!(
+            spilled.without(BindingId::new(99)).0,
+            BindingSetRepr::Set(_)
+        ));
+        // Mixed extend spills and keeps ascending iteration order.
+        let mut base = BindingSet::from([BindingId::new(2), BindingId::new(5)]);
+        base.extend(&BindingSet::from([BindingId::new(1), BindingId::new(70)]));
+        assert!(matches!(base.0, BindingSetRepr::Set(_)));
+        assert_eq!(
+            base.iter().collect::<Vec<_>>(),
+            vec![
+                BindingId::new(1),
+                BindingId::new(2),
+                BindingId::new(5),
+                BindingId::new(70)
+            ]
+        );
+        assert_eq!(
+            base.without(BindingId::new(70)),
+            BindingSet::from([BindingId::new(1), BindingId::new(2), BindingId::new(5)])
+        );
+
+        // Exhaustive 6-bit mask Ord parity against BTreeSet<u32>.
+        for a in 0u64..64 {
+            let set_a: BTreeSet<u32> = (0..6).filter(|bit| (a & (1 << bit)) != 0).collect();
+            for b in 0u64..64 {
+                let set_b: BTreeSet<u32> = (0..6).filter(|bit| (b & (1 << bit)) != 0).collect();
+                assert_eq!(cmp_masks(a, b), set_a.cmp(&set_b), "a={a:#b} b={b:#b}");
+            }
+        }
     }
 }

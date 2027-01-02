@@ -3,14 +3,16 @@
 
 //! Immutable resident graph candidates with an exact changed-record overlay.
 
+use crate::resident_documents::CandidateDocuments;
 use crate::{DocumentView, HawDBError, Result, SearchDocument, SearchIndex};
 use hawdb_core::{ResourceBudgetError, ResourceBudgetKind, ResourceBudgetScope, VectorDistance};
 use hawdb_executor::{
     VectorCandidate, VectorCandidateBatch, VectorCandidateScanMetrics, VectorScoreSource,
 };
 use hawdb_vector_projection::diskann::{
-    search_diskann, DiskAnnBuildConfig, DiskAnnIndex, DiskAnnRead, DiskAnnSearchOptions,
-    DiskAnnSearchOutput, FileDiskAnn,
+    search_diskann_with_scratch, search_diskann_with_scratch_and_excluded, DiskAnnBuildConfig,
+    DiskAnnIndex, DiskAnnRead, DiskAnnSearchOptions, DiskAnnSearchOutput, DiskAnnSearchReport,
+    DiskAnnSearchScratch, FileDiskAnn,
 };
 use hawdb_vector_projection::{CandidateSet, ProjectionError};
 #[cfg(test)]
@@ -18,10 +20,12 @@ use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex, MutexGuard, TryLockError};
 
 const CACHE_BYTES: usize = 64 << 20;
+const MAX_POOLED_SCRATCH_BYTES: usize = 4 << 20;
 
 #[derive(Debug, Default)]
 pub(super) struct ResidentDiskAnn {
     projection: Mutex<Option<Arc<Projection>>>,
+    scratch: Mutex<Option<DiskAnnSearchScratch>>,
 }
 
 #[derive(Debug)]
@@ -53,8 +57,8 @@ impl Clone for Projection {
 
 #[derive(Debug)]
 enum Graph {
-    Memory(DiskAnnIndex),
-    File(FileDiskAnn<()>),
+    Memory(Box<DiskAnnIndex>),
+    File(Box<FileDiskAnn<()>>),
 }
 
 impl Graph {
@@ -76,12 +80,62 @@ impl Graph {
         &self,
         query: &[f32],
         limit: usize,
-        candidates: CandidateSet<'_>,
+        candidates: Option<CandidateSet<'_>>,
         options: DiskAnnSearchOptions<'_>,
+        scratch: &mut DiskAnnSearchScratch,
     ) -> hawdb_vector_projection::Result<DiskAnnSearchOutput> {
         match self {
-            Self::Memory(graph) => search_diskann(graph, query, limit, Some(candidates), options),
-            Self::File(graph) => search_diskann(graph, query, limit, Some(candidates), options),
+            Self::Memory(graph) => search_diskann_with_scratch(
+                graph.as_ref(),
+                query,
+                limit,
+                candidates,
+                options,
+                scratch,
+            ),
+            Self::File(graph) => search_diskann_with_scratch(
+                graph.as_ref(),
+                query,
+                limit,
+                candidates,
+                options,
+                scratch,
+            ),
+        }
+    }
+
+    fn search_with_excluded(
+        &self,
+        query: &[f32],
+        limit: usize,
+        excluded: &[bool],
+        options: DiskAnnSearchOptions<'_>,
+        scratch: &mut DiskAnnSearchScratch,
+    ) -> hawdb_vector_projection::Result<DiskAnnSearchOutput> {
+        match self {
+            Self::Memory(graph) => search_diskann_with_scratch_and_excluded(
+                graph.as_ref(),
+                query,
+                limit,
+                excluded,
+                options,
+                scratch,
+            ),
+            Self::File(graph) => search_diskann_with_scratch_and_excluded(
+                graph.as_ref(),
+                query,
+                limit,
+                excluded,
+                options,
+                scratch,
+            ),
+        }
+    }
+
+    fn release_pages(&self) {
+        match self {
+            Self::Memory(_) => {}
+            Self::File(graph) => graph.release_pages(),
         }
     }
 
@@ -101,6 +155,7 @@ impl Graph {
 
 pub(super) struct Output {
     pub(super) batch: VectorCandidateBatch,
+    pub(super) full_candidate_count: usize,
     pub(super) metrics: VectorCandidateScanMetrics,
     pub(super) candidate_vector_bytes: u64,
     pub(super) memory: Option<Box<dyn hawdb_core::RuntimeMemoryPermit>>,
@@ -117,6 +172,30 @@ impl ResidentDiskAnn {
     pub(super) fn capture(&self) -> Self {
         Self {
             projection: Mutex::new(self.lock(None).expect("unpoisoned cache").clone()),
+            // Captured snapshots never share or retain the live index's scratch.
+            scratch: Mutex::new(None),
+        }
+    }
+
+    fn take_scratch(&self) -> DiskAnnSearchScratch {
+        self.scratch
+            .try_lock()
+            .ok()
+            .and_then(|mut slot| slot.take())
+            .unwrap_or_default()
+    }
+
+    fn return_scratch(&self, mut scratch: DiskAnnSearchScratch, max_working_bytes: usize) {
+        let cap = MAX_POOLED_SCRATCH_BYTES.min(max_working_bytes);
+        let bytes = scratch.allocated_bytes();
+        if bytes == 0 || bytes > cap {
+            scratch.release();
+            return;
+        }
+        if let Ok(mut slot) = self.scratch.try_lock()
+            && slot.is_none()
+        {
+            *slot = Some(scratch);
         }
     }
 
@@ -211,7 +290,7 @@ impl ResidentDiskAnn {
                 .map(|row| row.id.clone()),
         );
         *self.lock(None)? = Some(Arc::new(Projection {
-            graph: Arc::new(Graph::File(graph)),
+            graph: Arc::new(Graph::File(Box::new(graph))),
             ids: Arc::new(ids),
             changed: vec![false; count],
             dirty: false,
@@ -226,6 +305,9 @@ impl ResidentDiskAnn {
             .projection
             .lock()
             .unwrap_or_else(|error| error.into_inner()) = None;
+        if let Ok(mut slot) = self.scratch.lock() {
+            *slot = None;
+        }
     }
 
     pub(super) fn record_change(&mut self, id: &str) {
@@ -254,20 +336,22 @@ impl ResidentDiskAnn {
         dimension: usize,
         options: crate::VectorSearchExecutionOptions<'_>,
     ) -> Result<Arc<Projection>> {
-        let mut current = self.lock(options.task_context)?;
-        if current.is_none() {
-            *current = Some(Arc::new(Projection::build(
-                &index.documents,
-                dimension,
-                index.vector_metric(),
-                options,
-            )?));
+        {
+            let current = self.lock(options.task_context)?;
+            if let Some(projection) = current.as_ref() {
+                return Ok(Arc::clone(projection));
+            }
         }
-        Ok(Arc::clone(
-            current
-                .as_ref()
-                .expect("graph initialized under the cache lock"),
-        ))
+        // Build outside the cache mutex so concurrent searchers never block
+        // or spin-sleep across full DiskANN graph construction (#2209).
+        let built = Arc::new(Projection::build(
+            &index.documents,
+            dimension,
+            index.vector_metric(),
+            options,
+        )?);
+        let mut current = self.lock(options.task_context)?;
+        Ok(Arc::clone(current.get_or_insert(built)))
     }
 
     /// Cache residency is optional for legacy, unbound SearchIndex callers.
@@ -275,7 +359,7 @@ impl ResidentDiskAnn {
     pub(super) fn admits_default_search(
         &self,
         index: &SearchIndex,
-        documents: &[&SearchDocument],
+        documents: CandidateDocuments<'_>,
         dimension: usize,
         limit: usize,
         options: crate::VectorSearchExecutionOptions<'_>,
@@ -326,30 +410,33 @@ impl ResidentDiskAnn {
         dimension: usize,
         mut options: crate::VectorSearchExecutionOptions<'_>,
     ) -> Result<Arc<Projection>> {
-        let mut current = self.lock(options.task_context)?;
-        if current.as_ref().is_some_and(|projection| projection.dirty) {
-            let previous = current.as_ref().expect("checked dirty projection");
-            if Arc::strong_count(previous) == 1 {
-                current.take();
-            } else {
-                options.max_working_bytes = options
-                    .max_working_bytes
-                    .checked_sub(previous.memory_bytes)
-                    .ok_or_else(|| {
-                        memory_error(previous.memory_bytes, options.max_working_bytes)
-                    })?;
-                let replacement =
-                    Projection::build(&index.documents, dimension, index.vector_metric(), options)?;
-                *current = Some(Arc::new(replacement));
+        {
+            let mut current = self.lock(options.task_context)?;
+            if let Some(projection) = current.as_ref() {
+                if !projection.dirty {
+                    return Ok(Arc::clone(projection));
+                }
+                if Arc::strong_count(projection) == 1 {
+                    current.take();
+                } else {
+                    options.max_working_bytes = options
+                        .max_working_bytes
+                        .checked_sub(projection.memory_bytes)
+                        .ok_or_else(|| {
+                            memory_error(projection.memory_bytes, options.max_working_bytes)
+                        })?;
+                }
             }
         }
-        if current.is_none() {
-            *current = Some(Arc::new(Projection::build(
-                &index.documents,
-                dimension,
-                index.vector_metric(),
-                options,
-            )?));
+        let replacement = Arc::new(Projection::build(
+            &index.documents,
+            dimension,
+            index.vector_metric(),
+            options,
+        )?);
+        let mut current = self.lock(options.task_context)?;
+        if current.as_ref().is_none_or(|existing| existing.dirty) {
+            *current = Some(Arc::clone(&replacement));
         }
         Ok(Arc::clone(
             current
@@ -368,13 +455,19 @@ impl ResidentDiskAnn {
                 .lock()
                 .unwrap_or_else(|error| error.into_inner()));
         }
+        let mut spins = 0u32;
         loop {
             checkpoint(task)?;
             match self.projection.try_lock() {
                 Ok(guard) => return Ok(guard),
                 Err(TryLockError::Poisoned(error)) => return Ok(error.into_inner()),
                 Err(TryLockError::WouldBlock) => {
-                    std::thread::sleep(std::time::Duration::from_millis(1))
+                    if spins < 8 {
+                        spins += 1;
+                        std::thread::yield_now();
+                    } else {
+                        std::thread::sleep(std::time::Duration::from_micros(50));
+                    }
                 }
             }
         }
@@ -383,9 +476,10 @@ impl ResidentDiskAnn {
     pub(super) fn search(
         &self,
         index: &SearchIndex,
-        documents: &[&SearchDocument],
+        documents: CandidateDocuments<'_>,
         query: &[f32],
         limit: usize,
+        materialize_limit: Option<usize>,
         options: crate::VectorSearchExecutionOptions<'_>,
     ) -> Result<Output> {
         let checkpoint = || checkpoint(options.task_context);
@@ -408,36 +502,208 @@ impl ResidentDiskAnn {
             }
         }
         let memory = reserve(options.task_context, query_bytes)?;
-        let mut allowed = Vec::with_capacity(documents.len());
-        for document in documents {
-            checkpoint()?;
-            if document.embedding.is_some()
-                && let Ok(ordinal) = projection.ids.binary_search(&document.id)
-                && !projection.changed[ordinal]
+        let mut allowed: Vec<u64> = Vec::new();
+        let mut overlay: Vec<&SearchDocument> = Vec::new();
+        let all_graph_unfiltered = if !projection.dirty && documents.len() == projection.ids.len() {
+            let mut exact_match = true;
+            for (index_pos, (document, id)) in
+                documents.iter().zip(projection.ids.iter()).enumerate()
             {
-                allowed.push(ordinal as u64);
+                if index_pos.is_multiple_of(1024) {
+                    checkpoint()?;
+                }
+                if document.embedding.is_none() || document.id != *id {
+                    exact_match = false;
+                    break;
+                }
+            }
+            exact_match
+        } else {
+            false
+        };
+        let mut use_excluded = false;
+        let mut skip_graph = false;
+        let mut excluded_count = 0usize;
+        if projection.dirty && projection.changed.len() == projection.graph.len() {
+            excluded_count = projection.changed.iter().filter(|&&flag| flag).count();
+            let eligible_count = projection.ids.len().saturating_sub(excluded_count);
+            if eligible_count == 0 {
+                skip_graph = true;
+                for document in documents.iter() {
+                    checkpoint()?;
+                    if document.embedding.is_some() {
+                        overlay.push(document);
+                    }
+                }
+            } else if excluded_count.saturating_mul(2) <= projection.ids.len()
+                && eligible_count > graph_options.beam_width
+            {
+                let mut proj_cursor = 0usize;
+                let mut prev_id: Option<&str> = None;
+                let mut all_clean_present = true;
+                for document in documents.iter() {
+                    checkpoint()?;
+                    if prev_id.is_some_and(|prior| prior >= document.id.as_str()) {
+                        all_clean_present = false;
+                        break;
+                    }
+                    prev_id = Some(document.id.as_str());
+                    while proj_cursor < projection.ids.len()
+                        && projection.ids[proj_cursor].as_str() < document.id.as_str()
+                    {
+                        if !projection.changed[proj_cursor] {
+                            all_clean_present = false;
+                            break;
+                        }
+                        proj_cursor += 1;
+                    }
+                    if !all_clean_present {
+                        break;
+                    }
+                    let matched_ordinal = if proj_cursor < projection.ids.len()
+                        && projection.ids[proj_cursor].as_str() == document.id.as_str()
+                    {
+                        let ordinal = proj_cursor;
+                        proj_cursor += 1;
+                        Some(ordinal)
+                    } else {
+                        None
+                    };
+                    if let Some(ordinal) = matched_ordinal
+                        && !projection.changed[ordinal]
+                    {
+                        if document.embedding.is_none() {
+                            all_clean_present = false;
+                            break;
+                        }
+                    } else if document.embedding.is_some() {
+                        overlay.push(document);
+                    }
+                }
+                if all_clean_present && projection.changed[proj_cursor..].iter().any(|&flag| !flag)
+                {
+                    all_clean_present = false;
+                }
+                if all_clean_present {
+                    use_excluded = true;
+                } else {
+                    overlay.clear();
+                }
             }
         }
-        // Callers normally supply canonical ID order. Keep this private boundary
-        // independent of payload-access order without allocating another set.
-        allowed.sort_unstable();
-        allowed.dedup();
-        let output = projection
-            .graph
-            .search(
-                query,
-                limit,
-                CandidateSet {
+        if !all_graph_unfiltered && !use_excluded && !skip_graph {
+            allowed.reserve(documents.len().min(projection.ids.len()));
+            let sparse_filter = documents.len().saturating_mul(8) < projection.ids.len();
+            let mut proj_cursor = 0usize;
+            let mut sorted_unique = true;
+            let mut prev_id: Option<&str> = None;
+            for document in documents.iter() {
+                checkpoint()?;
+                if sorted_unique && prev_id.is_some_and(|prior| prior >= document.id.as_str()) {
+                    sorted_unique = false;
+                }
+                prev_id = Some(document.id.as_str());
+                if document.embedding.is_none() {
+                    continue;
+                }
+                let matched_ordinal = if sorted_unique {
+                    if sparse_filter {
+                        match projection.ids[proj_cursor..].binary_search_by(|existing| {
+                            existing.as_str().cmp(document.id.as_str())
+                        }) {
+                            Ok(offset) => {
+                                let ordinal = proj_cursor + offset;
+                                proj_cursor = ordinal + 1;
+                                Some(ordinal)
+                            }
+                            Err(offset) => {
+                                proj_cursor += offset;
+                                None
+                            }
+                        }
+                    } else {
+                        while proj_cursor < projection.ids.len()
+                            && projection.ids[proj_cursor].as_str() < document.id.as_str()
+                        {
+                            proj_cursor += 1;
+                        }
+                        if proj_cursor < projection.ids.len()
+                            && projection.ids[proj_cursor].as_str() == document.id.as_str()
+                        {
+                            let ordinal = proj_cursor;
+                            proj_cursor += 1;
+                            Some(ordinal)
+                        } else {
+                            None
+                        }
+                    }
+                } else {
+                    projection.ids.binary_search(&document.id).ok()
+                };
+                if let Some(ordinal) = matched_ordinal
+                    && !projection.changed[ordinal]
+                {
+                    allowed.push(ordinal as u64);
+                } else {
+                    overlay.push(document);
+                }
+            }
+            if !sorted_unique {
+                allowed.sort_unstable();
+                allowed.dedup();
+            }
+        }
+        let candidate_set =
+            if all_graph_unfiltered || use_excluded || allowed.len() == projection.graph.len() {
+                None
+            } else {
+                Some(CandidateSet {
                     ids: &allowed,
                     exact: true,
-                },
-                graph_options,
-            )
-            .map_err(projection_error)?;
+                })
+            };
+        struct ReleaseGuard<'a>(&'a Graph, bool);
+        impl Drop for ReleaseGuard<'_> {
+            fn drop(&mut self) {
+                if self.1 {
+                    self.0.release_pages();
+                }
+            }
+        }
+        let _release_guard = ReleaseGuard(&projection.graph, options.releases_mapped_pages());
+        let mut search_scratch = self.take_scratch();
+        let output = if skip_graph {
+            DiskAnnSearchOutput {
+                hits: Vec::new(),
+                report: DiskAnnSearchReport::default(),
+            }
+        } else if use_excluded && excluded_count > 0 {
+            projection
+                .graph
+                .search_with_excluded(
+                    query,
+                    limit,
+                    &projection.changed,
+                    graph_options,
+                    &mut search_scratch,
+                )
+                .map_err(projection_error)?
+        } else {
+            projection
+                .graph
+                .search(
+                    query,
+                    limit,
+                    candidate_set,
+                    graph_options,
+                    &mut search_scratch,
+                )
+                .map_err(projection_error)?
+        };
         let query_scorer =
             crate::VectorRelevanceQuery::with_work(query, index.vector_metric(), checkpoint)?
                 .with_scoring(index.vector_scoring);
-        let mut candidates = Vec::with_capacity(limit);
+        let mut candidates: Vec<(&str, f64)> = Vec::with_capacity(limit);
         let mut candidate_vector_bytes = 0u64;
         for hit in &output.hits {
             checkpoint()?;
@@ -454,20 +720,13 @@ impl ResidentDiskAnn {
             candidate_vector_bytes =
                 candidate_vector_bytes.saturating_add((embedding.len() as u64).saturating_mul(4));
             if let Some(score) = query_scorer.score(embedding) {
-                retain_candidate(&mut candidates, limit, id, score);
+                retain_borrowed_candidate(&mut candidates, limit, id, score);
             }
         }
         let mut overlay_count = 0usize;
         let mut overlay_vector_bytes = 0u64;
-        for document in documents {
+        for document in overlay {
             checkpoint()?;
-            if projection
-                .ids
-                .binary_search(&document.id)
-                .is_ok_and(|ordinal| !projection.changed[ordinal])
-            {
-                continue;
-            }
             let Some(embedding) = document.embedding.as_deref() else {
                 continue;
             };
@@ -482,7 +741,7 @@ impl ResidentDiskAnn {
                     requested: 1,
                     used: output.report.visited_nodes.saturating_add(overlay_count) as u64,
                     budget: graph_options.max_visited as u64,
-                    budget_option: "DiskAnnSearchOptions.max_visited",
+                    budget_option: hawdb_core::ResourceBudgetOption::DiskAnnSearchOptionsMaxVisited,
                     message: "graph navigation and changed candidates exceed their work budget"
                         .into(),
                     retryable: false,
@@ -499,15 +758,28 @@ impl ResidentDiskAnn {
                 if !score.is_finite() {
                     return Err(non_finite_source());
                 }
-                retain_candidate(&mut candidates, limit, &document.id, score);
+                retain_borrowed_candidate(&mut candidates, limit, &document.id, score);
             }
         }
+        let full_candidate_count = candidates.len();
+        let keep =
+            materialize_limit.map_or(full_candidate_count, |cap| cap.min(full_candidate_count));
+        let materialized: Vec<VectorCandidate> = candidates
+            .into_iter()
+            .take(keep)
+            .map(|(id, score)| VectorCandidate {
+                id: id.to_owned(),
+                score,
+            })
+            .collect();
+        self.return_scratch(search_scratch, graph_options.max_working_bytes);
         let report = output.report;
         Ok(Output {
             batch: VectorCandidateBatch {
                 score_source: VectorScoreSource::AnnApproximate,
-                candidates,
+                candidates: materialized,
             },
+            full_candidate_count,
             metrics: VectorCandidateScanMetrics {
                 kernel: hawdb_core::vector::distance_kernel_name(
                     index.vector_metric(),
@@ -536,7 +808,7 @@ impl ResidentDiskAnn {
 }
 
 fn query_memory<'a>(
-    documents: &[&SearchDocument],
+    documents: CandidateDocuments<'_>,
     count: usize,
     limit: usize,
     options: crate::VectorSearchExecutionOptions<'a>,
@@ -639,7 +911,7 @@ impl Projection {
         let graph = DiskAnnIndex::build(dimension, metric, entries, config, options.task_context)
             .map_err(projection_error)?;
         Ok(Self {
-            graph: Arc::new(Graph::Memory(graph)),
+            graph: Arc::new(Graph::Memory(Box::new(graph))),
             ids: Arc::new(ids),
             changed: vec![false; count],
             dirty: false,
@@ -657,16 +929,20 @@ fn valid_embedding(document: &SearchDocument, dimension: usize, metric: VectorDi
     })
 }
 
-fn retain_candidate(candidates: &mut Vec<VectorCandidate>, limit: usize, id: &str, score: f64) {
+fn retain_borrowed_candidate<'a>(
+    candidates: &mut Vec<(&'a str, f64)>,
+    limit: usize,
+    id: &'a str,
+    score: f64,
+) {
     if limit == 0 || !score.is_finite() || score <= 0.0 {
         return;
     }
-    let position = candidates.partition_point(|candidate| {
-        candidate
-            .score
+    let position = candidates.partition_point(|&(candidate_id, candidate_score)| {
+        candidate_score
             .total_cmp(&score)
             .reverse()
-            .then_with(|| candidate.id.as_str().cmp(id))
+            .then_with(|| candidate_id.cmp(id))
             .is_lt()
     });
     if position >= limit {
@@ -675,13 +951,7 @@ fn retain_candidate(candidates: &mut Vec<VectorCandidate>, limit: usize, id: &st
     if candidates.len() == limit {
         candidates.pop();
     }
-    candidates.insert(
-        position,
-        VectorCandidate {
-            id: id.to_owned(),
-            score,
-        },
-    );
+    candidates.insert(position, (id, score));
 }
 
 fn checkpoint(task: Option<&hawdb_core::RuntimeTaskContext>) -> Result<()> {
@@ -723,7 +993,8 @@ fn memory_error(required: usize, available: usize) -> HawDBError {
         requested: required as u64,
         used: 0,
         budget: available as u64,
-        budget_option: "VectorSearchExecutionOptions.max_working_bytes",
+        budget_option:
+            hawdb_core::ResourceBudgetOption::VectorSearchExecutionOptionsMaxWorkingBytes,
         message: "resident graph candidates exceed the admitted working memory".into(),
         retryable: false,
     }
@@ -741,6 +1012,34 @@ fn projection_error(error: ProjectionError) -> HawDBError {
             available,
         } => memory_error(required, available),
         error => crate::rabitq_projection::map_projection_error(error, "resident DiskANN"),
+    }
+}
+
+#[cfg(test)]
+mod retain_candidate_tests {
+    use super::*;
+
+    #[test]
+    fn retain_borrowed_candidate_preserves_order_and_tie_breaks() {
+        let mut candidates: Vec<(&str, f64)> = Vec::with_capacity(2);
+        retain_borrowed_candidate(&mut candidates, 2, "doc:b", 2.0);
+        retain_borrowed_candidate(&mut candidates, 2, "doc:a", 2.0);
+        // Equal score orders ascending by id.
+        assert_eq!(candidates, vec![("doc:a", 2.0), ("doc:b", 2.0)]);
+        // Non-positive and non-finite scores are ignored.
+        retain_borrowed_candidate(&mut candidates, 2, "doc:z", 0.0);
+        retain_borrowed_candidate(&mut candidates, 2, "doc:z", f64::NAN);
+        retain_borrowed_candidate(&mut candidates, 2, "doc:z", f64::INFINITY);
+        // Better score evicts the trailing tie-broken candidate.
+        retain_borrowed_candidate(&mut candidates, 2, "doc:c", 3.0);
+        assert_eq!(candidates, vec![("doc:c", 3.0), ("doc:a", 2.0)]);
+        // Worse score does not enter a full buffer.
+        retain_borrowed_candidate(&mut candidates, 2, "doc:0", 1.0);
+        assert_eq!(candidates, vec![("doc:c", 3.0), ("doc:a", 2.0)]);
+        // Zero limit leaves buffer untouched.
+        let mut empty = Vec::new();
+        retain_borrowed_candidate(&mut empty, 0, "doc:x", 5.0);
+        assert!(empty.is_empty());
     }
 }
 

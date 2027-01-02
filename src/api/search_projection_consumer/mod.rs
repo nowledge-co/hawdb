@@ -49,7 +49,8 @@ pub use covered::{
     ProjectionCoveredConsumerUpdate, ProjectionPreparedConsumerUpdate,
 };
 pub use definition::{
-    DefinedProjectionStagingSession, SearchProjectionDefinition, SearchProjectionInitializer,
+    DefinedProjectionStagingSession, ProjectionDomainSpec, SearchProjectionDefinition,
+    SearchProjectionInitializer,
 };
 
 /// How long a Consumer publication queues for its background admission when
@@ -103,19 +104,21 @@ impl Database {
         consumer: &SearchProjectionConsumer,
         options: &hawdb_search::consumer::ConsumerCleanupOptions,
     ) -> SearchProjectionConsumerResult<hawdb_search::consumer::ConsumerCleanupReport> {
-        let _descriptor_operation = self.internal_descriptor_operation()?;
-        self.consumer_writable_root()?;
-        let permit = self.consumer_publication_permit()?;
-        let request = self.runtime.get()?.store.prepare_search_consumer_cleanup(
-            consumer.id().as_str(),
-            consumer.projection().registered_locator()?,
-        )?;
-        Ok(consumer.projection().reclaim_registered_generations(
-            request,
-            options,
-            permit,
-            RuntimeTaskContext::default(),
-        )?)
+        hawdb_storage::branch_project::with_catalog_lock_wait(None, || {
+            let _descriptor_operation = self.internal_descriptor_operation()?;
+            self.consumer_writable_root()?;
+            let permit = self.consumer_publication_permit()?;
+            let request = self.runtime.get()?.store.prepare_search_consumer_cleanup(
+                consumer.id().as_str(),
+                consumer.projection().registered_locator()?,
+            )?;
+            Ok(consumer.projection().reclaim_registered_generations(
+                request,
+                options,
+                permit,
+                RuntimeTaskContext::default(),
+            )?)
+        })
     }
 
     /// Retry maintenance after the Consumer closes or unregisters. The path
@@ -127,22 +130,24 @@ impl Database {
         projection_directory: impl AsRef<Path>,
         options: &hawdb_search::consumer::ConsumerCleanupOptions,
     ) -> SearchProjectionConsumerResult<hawdb_search::consumer::ConsumerCleanupReport> {
-        let _descriptor_operation = self.internal_descriptor_operation()?;
-        self.consumer_writable_root()?;
-        let permit = self.consumer_publication_permit()?;
-        let locator = normalize_consumer_target(projection_directory.as_ref())?;
-        let request = self
-            .runtime
-            .get()?
-            .store
-            .prepare_search_consumer_cleanup(id.as_str(), &locator)?;
-        Ok(hawdb_search::consumer::reclaim_generations(
-            request,
-            None,
-            options,
-            permit,
-            RuntimeTaskContext::default(),
-        )?)
+        hawdb_storage::branch_project::with_catalog_lock_wait(None, || {
+            let _descriptor_operation = self.internal_descriptor_operation()?;
+            self.consumer_writable_root()?;
+            let permit = self.consumer_publication_permit()?;
+            let locator = normalize_consumer_target(projection_directory.as_ref())?;
+            let request = self
+                .runtime
+                .get()?
+                .store
+                .prepare_search_consumer_cleanup(id.as_str(), &locator)?;
+            Ok(hawdb_search::consumer::reclaim_generations(
+                request,
+                None,
+                options,
+                permit,
+                RuntimeTaskContext::default(),
+            )?)
+        })
     }
 
     /// Acquires one application-owned projection using a stable logical ID.
@@ -183,6 +188,26 @@ impl Database {
     }
 
     fn open_or_create_consumer_with_capacity<const CAPACITY: usize, F>(
+        &mut self,
+        id: SearchProjectionConsumerId,
+        projection_directory: &Path,
+        options: SearchProjectionConsumerOptions,
+        initialize: F,
+    ) -> SearchProjectionConsumerResult<SearchProjectionConsumer>
+    where
+        F: FnOnce(&mut DatabaseReadTransaction, &mut SearchIndex) -> Result<()>,
+    {
+        hawdb_storage::branch_project::with_catalog_lock_wait(None, || {
+            self.open_or_create_consumer_with_capacity_in_scope::<CAPACITY, F>(
+                id,
+                projection_directory,
+                options,
+                initialize,
+            )
+        })
+    }
+
+    fn open_or_create_consumer_with_capacity_in_scope<const CAPACITY: usize, F>(
         &mut self,
         id: SearchProjectionConsumerId,
         projection_directory: &Path,
@@ -324,7 +349,10 @@ impl Database {
             destination,
             options,
             RuntimeTaskContext::default(),
-            hawdb_search::consumer::RegisteredConsumerProjector::HostMapping,
+            ConsumerProducer {
+                projector: hawdb_search::consumer::RegisteredConsumerProjector::HostMapping,
+                limits: registered_limits(),
+            },
             |snapshot, index, _permit| initialize(snapshot, index),
         )
     }
@@ -340,7 +368,7 @@ impl Database {
         destination: &Path,
         options: SearchProjectionConsumerOptions,
         task: RuntimeTaskContext,
-        projector: hawdb_search::consumer::RegisteredConsumerProjector,
+        producer: ConsumerProducer,
         initialize: F,
     ) -> SearchProjectionConsumerResult<SearchProjectionConsumer>
     where
@@ -357,7 +385,7 @@ impl Database {
                 destination,
                 options,
                 task,
-                projector,
+                producer,
                 initialize,
             )
         })
@@ -369,7 +397,7 @@ impl Database {
         destination: &Path,
         options: SearchProjectionConsumerOptions,
         task: RuntimeTaskContext,
-        projector: hawdb_search::consumer::RegisteredConsumerProjector,
+        producer: ConsumerProducer,
         initialize: F,
     ) -> SearchProjectionConsumerResult<SearchProjectionConsumer>
     where
@@ -379,6 +407,7 @@ impl Database {
             &hawdb_qos::RuntimePermit,
         ) -> Result<()>,
     {
+        let ConsumerProducer { projector, limits } = producer;
         if task.has_resource_controllers() {
             return Err(HawDBError::Execution(
                 "Consumer initialization task already has a resource controller".into(),
@@ -396,6 +425,10 @@ impl Database {
             .verify_search_consumer_allocation_evidence()?;
         let destination = normalize_consumer_target(destination)?;
         let destination = destination.as_path();
+        self.ensure_disk_capacity_admits_destination(
+            "search_projection_consumer_create",
+            destination,
+        )?;
         let permit = if projector
             == hawdb_search::consumer::RegisteredConsumerProjector::CanonicalVectorField
         {
@@ -519,7 +552,7 @@ impl Database {
                 epoch,
                 permit: Arc::clone(&permit),
                 task: task.clone(),
-                limits: registered_creation_limits(),
+                limits,
                 recovery_memory,
                 previous: None,
                 projector,
@@ -675,7 +708,13 @@ impl Database {
     /// Reopen with an explicit working-memory ceiling and cancellation state.
     /// The task must be unbound. Its memory reservation is admitted against the
     /// host governor; an absent reservation retains the 64 MiB default.
-    /// Generation and resident compatibility limits remain unchanged.
+    ///
+    /// Reopening has no generation size limit of its own: the authenticated
+    /// metadata records every artifact's length. The open Consumer keeps its
+    /// segment descriptors resident, so the memory it needs grows with the row
+    /// count: about 20 MB at 100,000 rows of 768 dimensions with a `BIGINT`
+    /// primary key. A shortfall reports the bytes needed so far and does not
+    /// require a rebuild.
     ///
     /// A registry update that finds the branch catalog metadata lock held
     /// waits for it until the task's wait deadline, or 5 s when it sets
@@ -793,7 +832,7 @@ impl Database {
                 &destination,
                 permit,
                 task,
-                RegisteredConsumerLimits::default(),
+                registered_limits(),
             )
         })() {
             Ok(projection) => projection,
@@ -808,7 +847,7 @@ impl Database {
                     );
                 return Err(Error::RebuildRequired(Reason::CheckpointMismatch));
             }
-            Err(error) => return Err(error.into()),
+            Err(error) => return Err(name_reopen_memory(error, working_bytes).into()),
         };
         let consumer = SearchProjectionConsumer::from_projection(id.clone(), projection);
         self.reload_consumer_registry_if_unavailable()?;
@@ -828,10 +867,36 @@ impl Database {
             .projection_consumers
             .verified
             .insert(id.as_str().into(), State::Active);
+        self.note_reopen_memory(&consumer);
         Ok(consumer)
     }
 
     pub fn catch_up_search_projection_consumer<F>(
+        &mut self,
+        consumer: &mut SearchProjectionConsumer,
+        max_change_operations_per_batch: usize,
+        max_projection_operations_per_batch: usize,
+        max_batches: usize,
+        batch_hydrator: F,
+    ) -> SearchProjectionConsumerResult<SearchProjectionConsumerCatchUpReport>
+    where
+        F: FnMut(
+            &mut DatabaseReadTransaction,
+            &SearchProjectionChangeBatch,
+        ) -> Result<SearchProjectionRelationalDelta>,
+    {
+        hawdb_storage::branch_project::with_catalog_lock_wait(None, || {
+            self.catch_up_search_projection_consumer_in_scope(
+                consumer,
+                max_change_operations_per_batch,
+                max_projection_operations_per_batch,
+                max_batches,
+                batch_hydrator,
+            )
+        })
+    }
+
+    fn catch_up_search_projection_consumer_in_scope<F>(
         &mut self,
         consumer: &mut SearchProjectionConsumer,
         max_change_operations_per_batch: usize,
@@ -853,8 +918,14 @@ impl Database {
             .into());
         }
         let root = self.consumer_writable_root()?;
+        self.ensure_disk_capacity_admits_write("search_projection_consumer_publish", 0)?;
         self.reload_consumer_registry_if_unavailable()?;
         self.validate_consumer_receipt(consumer)?;
+        self.ensure_disk_capacity_admits_directory(
+            "search_projection_consumer_publish",
+            consumer.projection().captured_parent()?,
+            0,
+        )?;
         self.runtime
             .get_mut()?
             .projection_consumers
@@ -891,6 +962,12 @@ impl Database {
             drop(snapshot);
             batch.graph_delta_mut().max_operations = Some(max_projection_operations_per_batch);
             publication_failpoint(PublicationStage::BeforeCheckpoint)?;
+            self.ensure_disk_capacity_admits_write("search_projection_consumer_publish", 0)?;
+            self.ensure_disk_capacity_admits_directory(
+                "search_projection_consumer_publish",
+                consumer.projection().captured_parent()?,
+                0,
+            )?;
             let permit = self.consumer_publication_permit()?;
             let recovery_memory = permit
                 .reserve_retained_memory(
@@ -969,6 +1046,35 @@ impl Database {
         &mut self,
         consumer: &mut SearchProjectionConsumer,
         task: RuntimeTaskContext,
+        limits: RegisteredConsumerLimits,
+        admission_error: &mut Option<hawdb_qos::RuntimeAdmissionError>,
+        initialize: F,
+    ) -> SearchProjectionConsumerResult<()>
+    where
+        F: FnOnce(
+            &mut DatabaseReadTransaction,
+            &mut SearchIndex,
+            &hawdb_qos::RuntimePermit,
+            &hawdb_core::VectorIndexDescriptor,
+        ) -> Result<()>,
+    {
+        let scope = task.clone();
+        hawdb_storage::branch_project::with_catalog_lock_wait(Some(&scope), || {
+            self.rebuild_consumer_with_initializer_in_scope(
+                consumer,
+                task,
+                limits,
+                admission_error,
+                initialize,
+            )
+        })
+    }
+
+    fn rebuild_consumer_with_initializer_in_scope<F>(
+        &mut self,
+        consumer: &mut SearchProjectionConsumer,
+        task: RuntimeTaskContext,
+        limits: RegisteredConsumerLimits,
         admission_error: &mut Option<hawdb_qos::RuntimeAdmissionError>,
         initialize: F,
     ) -> SearchProjectionConsumerResult<()>
@@ -990,8 +1096,14 @@ impl Database {
         task.checkpoint().map_err(HawDBError::RuntimeTaskStopped)?;
         let _descriptor_operation = self.internal_descriptor_operation()?;
         let root = self.consumer_writable_root()?;
+        self.ensure_disk_capacity_admits_write("search_projection_consumer_publish", 0)?;
         self.reload_consumer_registry_if_unavailable()?;
         self.validate_consumer_receipt(consumer)?;
+        self.ensure_disk_capacity_admits_directory(
+            "search_projection_consumer_publish",
+            consumer.projection().captured_parent()?,
+            0,
+        )?;
         // Keep the pre-effect governor refusal typed across the generic
         // Consumer result, without changing admission or custody ordering.
         let permit =
@@ -1025,7 +1137,7 @@ impl Database {
                 epoch: snapshot.commit_epoch(),
                 permit: Arc::clone(&permit),
                 task: task.clone(),
-                limits: RegisteredConsumerLimits::default(),
+                limits,
                 recovery_memory,
                 previous: Some(consumer.projection()),
                 projector:
@@ -1121,36 +1233,48 @@ impl Database {
         &mut self,
         consumer: &SearchProjectionConsumer,
     ) -> SearchProjectionConsumerResult<SearchProjectionConsumerStatus> {
-        let _descriptor_operation = self.internal_descriptor_operation()?;
-        let root = self.consumer_writable_root()?;
-        self.reload_consumer_registry_if_unavailable()?;
-        self.validate_consumer_receipt(consumer)?;
-        self.runtime
-            .get_mut()?
-            .projection_consumers
-            .verified
-            .insert(consumer.id().as_str().into(), State::Active);
-        let epoch = self.runtime.get()?.store.commit_epoch();
-        self.runtime
-            .get()?
-            .store
-            .renew_search_consumer_lease(consumer.projection().stationary_receipt()?)?;
-        {
-            let mut runtime = self.runtime.get_mut()?;
-            let record = runtime
+        hawdb_storage::branch_project::with_catalog_lock_wait(None, || {
+            let _descriptor_operation = self.internal_descriptor_operation()?;
+            let root = self.consumer_writable_root()?;
+            self.ensure_disk_capacity_admits_write("search_projection_consumer_renew", 0)?;
+            self.reload_consumer_registry_if_unavailable()?;
+            self.validate_consumer_receipt(consumer)?;
+            self.runtime
+                .get_mut()?
                 .projection_consumers
-                .records
-                .get_mut(consumer.id().as_str())
-                .ok_or(Error::InvalidHandle)?;
-            record.expires_at_commit_epoch = epoch
-                .checked_add(record.max_idle_commits)
-                .ok_or_else(|| HawDBError::Semantic("consumer expiry epoch overflow".into()))?;
-        }
-        self.publish_consumer_registry(&root)?;
-        self.search_projection_consumer_status(consumer.id())
+                .verified
+                .insert(consumer.id().as_str().into(), State::Active);
+            let epoch = self.runtime.get()?.store.commit_epoch();
+            self.runtime
+                .get()?
+                .store
+                .renew_search_consumer_lease(consumer.projection().stationary_receipt()?)?;
+            {
+                let mut runtime = self.runtime.get_mut()?;
+                let record = runtime
+                    .projection_consumers
+                    .records
+                    .get_mut(consumer.id().as_str())
+                    .ok_or(Error::InvalidHandle)?;
+                record.expires_at_commit_epoch = epoch
+                    .checked_add(record.max_idle_commits)
+                    .ok_or_else(|| HawDBError::Semantic("consumer expiry epoch overflow".into()))?;
+            }
+            self.publish_consumer_registry(&root)?;
+            self.search_projection_consumer_status(consumer.id())
+        })
     }
 
     pub fn unregister_search_projection_consumer(
+        &mut self,
+        id: &SearchProjectionConsumerId,
+    ) -> SearchProjectionConsumerResult<()> {
+        hawdb_storage::branch_project::with_catalog_lock_wait(None, || {
+            self.unregister_search_projection_consumer_in_scope(id)
+        })
+    }
+
+    fn unregister_search_projection_consumer_in_scope(
         &mut self,
         id: &SearchProjectionConsumerId,
     ) -> SearchProjectionConsumerResult<()> {
@@ -1227,7 +1351,17 @@ impl Database {
             .projection_consumers
             .verified
             .remove(id.as_str());
+        self.reopen_memory.remove(id.as_str());
         self.publish_consumer_registry(&root)
+    }
+
+    /// Remember what reopening this Consumer needs. It runs after the
+    /// operation has succeeded, so it takes no lock and cannot fail or wait.
+    pub(super) fn note_reopen_memory(&mut self, consumer: &SearchProjectionConsumer) {
+        if let Some(bytes) = consumer.projection().reopen_memory_at_least_bytes() {
+            self.reopen_memory
+                .insert(consumer.id().as_str().into(), bytes);
+        }
     }
 
     pub fn search_projection_consumer_status(
@@ -1290,6 +1424,7 @@ impl Database {
             durable_complete_through_commit_epoch: Some(record.durable_complete_through_epoch),
             expires_at_commit_epoch: record.expires_at_commit_epoch,
             minimum_valid_consumer_commit_epoch: minimum,
+            reopen_memory_at_least_bytes: self.reopen_memory.get(id.as_str()).copied(),
             changefeed,
         })
     }
@@ -1324,14 +1459,16 @@ impl Database {
         &mut self,
         consumer: &mut SearchProjectionConsumer,
     ) -> SearchProjectionConsumerResult<()> {
-        let _descriptor_operation = self.internal_descriptor_operation()?;
-        let root = self.consumer_writable_root()?;
-        let permit = self.consumer_publication_permit()?;
-        consumer
-            .projection_mut()
-            .resolve_registered_publication(permit, RuntimeTaskContext::default())?;
-        self.reconcile_consumer_checkpoint(consumer)?;
-        self.publish_consumer_registry(&root)
+        hawdb_storage::branch_project::with_catalog_lock_wait(None, || {
+            let _descriptor_operation = self.internal_descriptor_operation()?;
+            let root = self.consumer_writable_root()?;
+            let permit = self.consumer_publication_permit()?;
+            consumer
+                .projection_mut()
+                .resolve_registered_publication(permit, RuntimeTaskContext::default())?;
+            self.reconcile_consumer_checkpoint(consumer)?;
+            self.publish_consumer_registry(&root)
+        })
     }
 
     fn reconcile_consumer_checkpoint(
@@ -1646,14 +1783,47 @@ fn normalize_consumer_target(destination: &Path) -> Result<PathBuf> {
     Ok(parent.canonicalize()?.join(name))
 }
 
-#[cfg(test)]
-thread_local! {
-    static CREATION_LIMITS: std::cell::Cell<Option<RegisteredConsumerLimits>> = const { std::cell::Cell::new(None) };
+/// A reopen that ran out of working memory leaves the index intact, so say how
+/// much it needs at least and where to give it more.
+fn name_reopen_memory(error: HawDBError, given: u64) -> HawDBError {
+    match error {
+        HawDBError::ResourceBudgetExceeded(mut budget)
+            if budget.resource == hawdb_core::ResourceBudgetKind::MemoryBytes =>
+        {
+            let at_least = budget.used.saturating_add(budget.requested);
+            budget.message = format!(
+                "reopening this Consumer needs at least {at_least} bytes of working memory and \
+                 was given {given}; later allocations can need more. Set it with the task memory \
+                 reservation of Database::open_search_projection_consumer_with_task, or Python \
+                 open_vector_index(memory_bytes=...). The index does not need a rebuild: {}",
+                budget.message
+            );
+            budget.requested = at_least;
+            budget.used = 0;
+            budget.budget = given;
+            budget.budget_option =
+                hawdb_core::ResourceBudgetOption::RuntimeTaskContextMemoryReservationMemoryBytes;
+            HawDBError::ResourceBudgetExceeded(budget)
+        }
+        error => error,
+    }
 }
 
-fn registered_creation_limits() -> RegisteredConsumerLimits {
+/// What a new Consumer generation is built as, and within which bounds.
+#[derive(Debug, Clone, Copy)]
+pub(super) struct ConsumerProducer {
+    pub(super) projector: hawdb_search::consumer::RegisteredConsumerProjector,
+    pub(super) limits: RegisteredConsumerLimits,
+}
+
+#[cfg(test)]
+thread_local! {
+    static LIMITS_OVERRIDE: std::cell::Cell<Option<RegisteredConsumerLimits>> = const { std::cell::Cell::new(None) };
+}
+
+fn registered_limits() -> RegisteredConsumerLimits {
     #[cfg(test)]
-    if let Some(limits) = CREATION_LIMITS.take() {
+    if let Some(limits) = LIMITS_OVERRIDE.take() {
         return limits;
     }
     RegisteredConsumerLimits::default()

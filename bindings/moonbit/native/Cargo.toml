@@ -1,6 +1,6 @@
 [package]
 name = "hawdb-moonbit"
-version = "0.43.1"
+version = "0.59.0"
 edition = "2024"
 license = "Apache-2.0"
 publish = false
@@ -12,6 +12,7 @@ publish = false
 crate-type = ["staticlib"]
 
 [dependencies]
+hawdb-binding-zstd = { path = "../../compression-zstd" }
 hawdb = { path = "../../.." }
 base64 = "0.22"
 serde = "1"

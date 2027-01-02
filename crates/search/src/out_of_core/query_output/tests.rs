@@ -164,19 +164,34 @@ fn retained_matches_preserve_aliases_metadata_cjk_offsets_and_config_limits() {
             assert_eq!(actual.spans, expected_spans, "{raw_query}");
             drop(actual);
             if !expected_spans.is_empty() {
-                assert!(matches!(
-                    memory.matches(
-                        &terms,
-                        &document,
-                        &analyzer,
-                        matches::Limits {
-                            count: 0,
-                            bytes: u64::MAX,
-                            used: 0
-                        }
-                    ),
-                    Err(HawDBError::Storage(_))
-                ));
+                let zero_spans = memory.matches(
+                    &terms,
+                    &document,
+                    &analyzer,
+                    matches::Limits {
+                        count: 0,
+                        bytes: u64::MAX,
+                        used: 0,
+                    },
+                )?;
+                assert_eq!(zero_spans.terms, expected_terms, "{raw_query}");
+                assert!(zero_spans.spans.is_empty(), "{raw_query}");
+                drop(zero_spans);
+
+                let one_span = memory.matches(
+                    &terms,
+                    &document,
+                    &analyzer,
+                    matches::Limits {
+                        count: 1,
+                        bytes: u64::MAX,
+                        used: 0,
+                    },
+                )?;
+                assert_eq!(one_span.terms, expected_terms, "{raw_query}");
+                assert_eq!(one_span.spans, expected_spans[..1], "{raw_query}");
+                drop(one_span);
+
                 assert!(matches!(
                     memory.matches(
                         &terms,
@@ -302,6 +317,105 @@ fn retained_matching_quota_and_cancellation_refuse_without_leaking_results() {
                 }
             )
             .is_err());
+        Ok(())
+    })
+    .unwrap();
+}
+
+#[test]
+fn matches_with_term_limit_skips_large_mixed_case_token_without_reserving_lowercase() {
+    let governor = RuntimeGovernor::detect(
+        RuntimeGovernorConfig {
+            memory_budget_bytes: Some(64 << 20),
+            ..RuntimeGovernorConfig::shared_host()
+        },
+        IoConcurrencyBudget::new(2, 1),
+    );
+    let budget = NonZeroUsize::new(64 * 1024).unwrap();
+    let ledger = QueryMemoryLedger::new(budget);
+    let account = ledger.account(QueryMemoryClass::ExternalRead, "tight matches", budget);
+    let permit = governor
+        .try_admit(
+            RuntimeWorkRequest::background_maintenance(64 * 1024).with_result_bytes(64 * 1024),
+        )
+        .unwrap();
+    let task = permit.bind_task_context(Default::default());
+    let query = QueryContext {
+        memory: &account,
+        task: &task,
+        execution: Some(&permit),
+        io_scope: None,
+    };
+    let frame = Frame::new(query, &permit).unwrap();
+    let terms = BTreeSet::from(["anchor".to_string()]);
+    let document = SearchDocument {
+        id: "hit".into(),
+        title: String::new(),
+        content: format!("{} anchor", "A".repeat(512 * 1024)),
+        embedding: None,
+        metadata: BTreeMap::new(),
+    };
+    let limits = matches::Limits {
+        count: 64,
+        bytes: 64 * 1024,
+        used: 0,
+    };
+
+    // Without skip_term_bytes_above, 512 KiB uppercase token tries to reserve ~1.5 MiB
+    // in QueryMemoryAccount (64 KiB) and is refused.
+    assert!(Memory(Some(&frame))
+        .matches_with_term_limit(
+            &terms,
+            &document,
+            &SearchAnalyzerLexicon::empty(),
+            limits,
+            None,
+        )
+        .is_err());
+
+    // With skip_term_bytes_above = 4096, the 512 KiB token short-circuits before
+    // Text::lowercase and hit hydration matches "anchor" cleanly inside 64 KiB.
+    let matched = Memory(Some(&frame))
+        .matches_with_term_limit(
+            &terms,
+            &document,
+            &SearchAnalyzerLexicon::empty(),
+            matches::Limits {
+                count: 64,
+                bytes: 64 * 1024,
+                used: 0,
+            },
+            Some(std::num::NonZeroU64::new(4096).unwrap()),
+        )
+        .unwrap();
+    assert_eq!(matched.terms, vec!["anchor"]);
+    assert_eq!(matched.spans.len(), 1);
+    assert_eq!(matched.spans[0].term, "anchor");
+    drop(frame);
+    assert_eq!(ledger.snapshot().used_bytes, 0);
+}
+
+#[test]
+fn owned_text_moves_exact_strings_and_enforces_budget() {
+    with_frame(|memory, _query| {
+        let exact = String::from("doc:sidecar-1");
+        assert_eq!(exact.capacity(), exact.len());
+        let ptr = exact.as_ptr();
+        let moved = memory.owned_text(exact)?;
+        assert_eq!(moved.as_ptr(), ptr);
+        assert_eq!(moved, "doc:sidecar-1");
+
+        let mut over = String::with_capacity(64);
+        over.push_str("hi");
+        let shrunk = memory.owned_text(over)?;
+        assert_eq!(shrunk, "hi");
+        assert_eq!(shrunk.capacity(), shrunk.len());
+
+        assert_eq!(memory.owned_optional(None)?, None);
+        let opt = String::from("memory");
+        let opt_ptr = opt.as_ptr();
+        let moved_opt = memory.owned_optional(Some(opt))?.unwrap();
+        assert_eq!(moved_opt.as_ptr(), opt_ptr);
         Ok(())
     })
     .unwrap();

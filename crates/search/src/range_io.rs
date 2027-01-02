@@ -97,21 +97,29 @@ impl SearchIndex {
         Ok(())
     }
 
-    pub(super) fn read_pruned_search_segments(
+    pub(super) fn read_pruned_search_segments_typed(
         &self,
         predicates: &SearchPredicateSet,
+        typed_predicates: &hawdb_optimizer_predicate::TypedSearchPredicateSet,
     ) -> Result<Option<SearchPhysicalRangeRead>> {
         let (Some(path), Some(descriptor)) = (&self.path, &self.segment_descriptor) else {
             return Ok(None);
         };
-        if predicates.is_empty() || !descriptor.matches_documents(&self.documents) {
+        if (predicates.is_empty()
+            && typed_predicates.is_empty()
+            && !typed_predicates.is_unsatisfiable())
+            || !descriptor.matches_documents(&self.documents)
+        {
             return Ok(None);
         }
 
         let matching_segments = descriptor
             .segments
             .iter()
-            .filter(|segment| segment.may_match_predicates(predicates))
+            .filter(|segment| {
+                segment.may_match_predicates(predicates)
+                    && segment.may_match_typed_predicates(typed_predicates)
+            })
             .collect::<Vec<_>>();
         if matching_segments.len() == descriptor.segments.len() {
             return Ok(None);

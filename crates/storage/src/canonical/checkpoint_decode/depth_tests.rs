@@ -19,13 +19,13 @@ use super::*;
 fn nested_value(containers: &[bool], leaf: u8) -> Vec<u8> {
     let mut encoded = vec![leaf];
     if matches!(leaf, 5 | 6) {
-        encoded.extend_from_slice(&0u32.to_le_bytes());
+        encode_varint_u32(0, &mut encoded);
     }
     for &map in containers.iter().rev() {
         let mut parent = vec![if map { 6 } else { 5 }];
-        parent.extend_from_slice(&1u32.to_le_bytes());
+        encode_varint_u32(1, &mut parent);
         if map {
-            parent.extend_from_slice(&1u32.to_le_bytes());
+            encode_varint_u32(1, &mut parent);
             parent.push(b'k');
         }
         parent.extend_from_slice(&encoded);
@@ -37,14 +37,14 @@ fn nested_value(containers: &[bool], leaf: u8) -> Vec<u8> {
 fn record_payload(value: &[u8], relationship: bool) -> Vec<u8> {
     let mut bytes = Vec::new();
     if relationship {
-        bytes.extend_from_slice(&1u64.to_le_bytes());
-        bytes.extend_from_slice(&2u64.to_le_bytes());
-        bytes.extend_from_slice(&3u32.to_le_bytes());
+        encode_varint_u64(1, &mut bytes);
+        encode_varint_u64(2, &mut bytes);
+        encode_varint_u32(3, &mut bytes);
     } else {
-        bytes.extend_from_slice(&0u32.to_le_bytes());
+        encode_varint_u32(0, &mut bytes);
     }
-    bytes.extend_from_slice(&1u32.to_le_bytes());
-    bytes.extend_from_slice(&0u32.to_le_bytes());
+    encode_varint_u32(1, &mut bytes);
+    encode_varint_u32(0, &mut bytes);
     bytes.extend_from_slice(value);
     bytes
 }

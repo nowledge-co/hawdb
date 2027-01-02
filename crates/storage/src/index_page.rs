@@ -16,12 +16,20 @@ use hawdb_integrity::{IntegrityHasher, Sha256Digest, SHA256_BYTES};
 use std::fmt;
 use std::num::{NonZeroU64, NonZeroUsize};
 
+const PAGE_MAGIC_PREFIX: &[u8; 7] = b"SKINIDX";
 const PAGE_MAGIC: &[u8; 8] = b"SKINIDX1";
 const PAGE_VERSION: u16 = 1;
 const PAGE_HEADER_BYTES: usize = 84;
 
 #[cfg(test)]
 mod verified_cache_tests;
+mod view;
+#[cfg(test)]
+mod view_tests;
+pub(crate) use view::{
+    IndexLeafEntryView, IndexLeafPostingView, IndexLeafView, IndexPageDirectory, IndexPageViewBody,
+    InlineRowIdIter, VerifiedIndexPage,
+};
 const FIELD_HEADER_BYTES: usize = 6;
 
 const ROOT_IDENTITY_FIELD: u16 = 1;
@@ -168,6 +176,7 @@ pub struct ImmutableIndexPage {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ImmutableIndexPageError {
     Admission(String),
+    UnsupportedFormat(hawdb_core::StorageFormatError),
     Corrupt(String),
 }
 
@@ -175,12 +184,20 @@ impl fmt::Display for ImmutableIndexPageError {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Admission(message) => write!(formatter, "index page admission failed: {message}"),
+            Self::UnsupportedFormat(error) => fmt::Display::fmt(error, formatter),
             Self::Corrupt(message) => write!(formatter, "corrupt index page: {message}"),
         }
     }
 }
 
-impl std::error::Error for ImmutableIndexPageError {}
+impl std::error::Error for ImmutableIndexPageError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::UnsupportedFormat(error) => Some(error),
+            Self::Admission(_) | Self::Corrupt(_) => None,
+        }
+    }
+}
 
 impl ImmutableIndexPage {
     pub fn encode_slot(
@@ -258,6 +275,17 @@ impl ImmutableIndexPage {
         limits: ImmutableIndexPageLimits,
         page_integrity_verified: bool,
     ) -> Result<Self, ImmutableIndexPageError> {
+        if let hawdb_core::VersionedMagic::Newer(found) =
+            hawdb_core::parse_versioned_magic(PAGE_MAGIC_PREFIX, 1, encoded, PAGE_VERSION)
+        {
+            return Err(ImmutableIndexPageError::UnsupportedFormat(
+                hawdb_core::StorageFormatError::unsupported_version(
+                    hawdb_core::IMMUTABLE_INDEX_PAGE_FORMAT,
+                    found,
+                    PAGE_VERSION,
+                ),
+            ));
+        }
         if encoded.len() > limits.max_page_bytes.get() {
             return Err(ImmutableIndexPageError::Admission(format!(
                 "encoded page contains {} bytes, exceeding limit {}",
@@ -273,6 +301,15 @@ impl ImmutableIndexPage {
         let version = read_u16(&encoded[8..10]);
         let kind = IndexPageKind::from_tag(encoded[10])?;
         let flags = encoded[11];
+        if version > PAGE_VERSION {
+            return Err(ImmutableIndexPageError::UnsupportedFormat(
+                hawdb_core::StorageFormatError::unsupported_version(
+                    hawdb_core::IMMUTABLE_INDEX_PAGE_FORMAT,
+                    version,
+                    PAGE_VERSION,
+                ),
+            ));
+        }
         if version != PAGE_VERSION || flags != 0 {
             return Err(ImmutableIndexPageError::Corrupt(format!(
                 "unsupported page version {version} or flags {flags}"
@@ -335,6 +372,7 @@ impl ImmutableIndexPage {
         Self::decode_slot_inner(slot, limits, false)
     }
 
+    #[cfg(test)]
     pub(crate) fn decode_cached_slot(
         slot: &crate::cache::SegmentCacheLease,
         limits: ImmutableIndexPageLimits,
@@ -1423,5 +1461,21 @@ mod tests {
             Err(ImmutableIndexPageError::Admission(message))
                 if message.contains("page payload would contain")
         ));
+    }
+
+    #[test]
+    fn newer_index_page_magic_returns_typed_unsupported_format() {
+        let error = ImmutableIndexPage::decode(b"SKINIDX2", ImmutableIndexPageLimits::default())
+            .expect_err("newer index page magic must refuse");
+        assert_eq!(
+            error,
+            ImmutableIndexPageError::UnsupportedFormat(
+                hawdb_core::StorageFormatError::UnsupportedVersion {
+                    format: hawdb_core::IMMUTABLE_INDEX_PAGE_FORMAT,
+                    found: 2,
+                    supported: 1,
+                }
+            )
+        );
     }
 }

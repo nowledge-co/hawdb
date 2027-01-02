@@ -15,7 +15,7 @@
 use super::*;
 use crate::binding::value_memory_bytes;
 use hawdb_analytics::{AnalyticsEdgeSource, StreamingGraph};
-use hawdb_storage::{adjacency::AdjacencyDirection, NodeId};
+use hawdb_storage_contracts::{adjacency::AdjacencyDirection, NodeId};
 
 // Includes original IDs, member vectors, overlapping contraction state, dense
 // neighbor membership, algorithm scratch, and Vec capacity growth. Results are
@@ -27,7 +27,7 @@ struct EdgeSource<'a> {
     context: GraphAlgorithmContext<'a>,
     rel_types: &'a [String],
     relationship_predicates:
-        &'a BTreeMap<String, hawdb_storage::projection::ProjectedRelationshipPredicate>,
+        &'a BTreeMap<String, hawdb_storage_contracts::projection::ProjectedRelationshipPredicate>,
     record_budget: usize,
     record_account: crate::QueryMemoryAccount,
 }
@@ -53,43 +53,68 @@ impl AnalyticsEdgeSource for EdgeSource<'_> {
                 )
                 .map(Some)
             };
-            let control = self
-                .context
-                .store
-                .visit_ordered_adjacent_relationships_with_allocation(
-                    node,
-                    Some(rel_type),
-                    direction,
-                    crate::store::AdjacencyReadMemory {
-                        budget_bytes: self.record_budget,
-                        account: Some(&self.record_account),
-                    },
-                    &mut hawdb_storage::read_view::ControlledGraphReadAllocator::new(
-                        &mut admit,
-                        self.context.task_context,
-                    ),
-                    &mut |input| {
-                        let (relationship, _allocation) = input.into_parts();
-                        if ordinal.is_multiple_of(1024) {
-                            runtime_checkpoint(self.context.task_context)?;
-                        }
-                        ordinal = ordinal.saturating_add(1);
-                        if self
-                            .context
-                            .catalog
-                            .rel_type_name(relationship.rel_type)
-                            .and_then(|name| self.relationship_predicates.get(name))
-                            .is_some_and(|predicate| !predicate.matches(&relationship.properties))
-                        {
-                            return Ok(ScanControl::Continue);
-                        }
-                        visitor(match direction {
-                            AdjacencyDirection::Outgoing => relationship.target,
-                            AdjacencyDirection::Incoming => relationship.source,
-                        })?;
-                        Ok(ScanControl::Continue)
-                    },
-                )?;
+            let control = if self.relationship_predicates.is_empty() {
+                self.context
+                    .store
+                    .visit_ordered_adjacency_entries_with_allocation(
+                        (node, Some(rel_type), direction),
+                        crate::store::AdjacencyReadMemory {
+                            budget_bytes: self.record_budget,
+                            account: Some(&self.record_account),
+                        },
+                        &mut hawdb_storage_contracts::read_view::ControlledGraphReadAllocator::new(
+                            &mut admit,
+                            self.context.task_context,
+                        ),
+                        &mut |entry| {
+                            if ordinal.is_multiple_of(1024) {
+                                runtime_checkpoint(self.context.task_context)?;
+                            }
+                            ordinal = ordinal.saturating_add(1);
+                            visitor(entry.neighbor_id)?;
+                            Ok(ScanControl::Continue)
+                        },
+                    )?
+            } else {
+                self.context
+                    .store
+                    .visit_ordered_adjacent_relationships_with_allocation(
+                        node,
+                        Some(rel_type),
+                        direction,
+                        crate::store::AdjacencyReadMemory {
+                            budget_bytes: self.record_budget,
+                            account: Some(&self.record_account),
+                        },
+                        &mut hawdb_storage_contracts::read_view::ControlledGraphReadAllocator::new(
+                            &mut admit,
+                            self.context.task_context,
+                        ),
+                        &mut |input| {
+                            let (relationship, _allocation) = input.into_parts();
+                            if ordinal.is_multiple_of(1024) {
+                                runtime_checkpoint(self.context.task_context)?;
+                            }
+                            ordinal = ordinal.saturating_add(1);
+                            if self
+                                .context
+                                .catalog
+                                .rel_type_name(relationship.rel_type)
+                                .and_then(|name| self.relationship_predicates.get(name))
+                                .is_some_and(|predicate| {
+                                    !predicate.matches(&relationship.properties)
+                                })
+                            {
+                                return Ok(ScanControl::Continue);
+                            }
+                            visitor(match direction {
+                                AdjacencyDirection::Outgoing => relationship.target,
+                                AdjacencyDirection::Incoming => relationship.source,
+                            })?;
+                            Ok(ScanControl::Continue)
+                        },
+                    )?
+            };
             if control == ScanControl::Stop {
                 return Err(HawDBError::Execution(
                     "streaming analytics adjacency scan is incomplete".into(),
@@ -205,36 +230,26 @@ impl GraphAlgorithmSpec<'_> {
                 crate::store::admit_graph_read(&source_account, context.task_context, bytes)
                     .map(Some)
             };
-            let control = if visibility.is_none() {
-                context.store.visit_projected_nodes_with_allocation(
-                    None,
-                    &BTreeSet::new(),
-                    &mut hawdb_storage::read_view::ControlledGraphReadAllocator::new(
-                        &mut admit,
-                        context.task_context,
-                    ),
-                    &mut |input| {
-                        let (node, _allocation) = input.into_parts();
-                        consume(NodeRecord {
-                            id: node.id,
-                            labels: node.labels,
-                            properties: node.properties,
-                        })
-                    },
-                )?
-            } else {
-                context.store.visit_nodes_with_allocation(
-                    None,
-                    &mut hawdb_storage::read_view::ControlledGraphReadAllocator::new(
-                        &mut admit,
-                        context.task_context,
-                    ),
-                    &mut |input| {
-                        let (node, _allocation) = input.into_parts();
-                        consume(node)
-                    },
-                )?
-            };
+            let required_properties = visibility
+                .as_ref()
+                .map(crate::traversal::property_filter_required_properties)
+                .unwrap_or_default();
+            let control = context.store.visit_projected_nodes_with_allocation(
+                None,
+                &required_properties,
+                &mut hawdb_storage_contracts::read_view::ControlledGraphReadAllocator::new(
+                    &mut admit,
+                    context.task_context,
+                ),
+                &mut |input| {
+                    let (node, _allocation) = input.into_parts();
+                    consume(NodeRecord {
+                        id: node.id,
+                        labels: node.labels,
+                        properties: node.properties,
+                    })
+                },
+            )?;
             if control == ScanControl::Stop {
                 return Err(HawDBError::Execution(
                     "streaming analytics node scan is incomplete".into(),
@@ -323,6 +338,7 @@ impl GraphAlgorithmSpec<'_> {
             }
             let mut batch = Vec::new();
             let mut batch_bytes = 0usize;
+            let mut batch_spare_slot_bytes = 0usize;
             let mut output_tracker = OperatorMemoryTracker::with_account(
                 context.memory.query_memory_bytes,
                 context.memory_ledger.account(
@@ -390,24 +406,31 @@ impl GraphAlgorithmSpec<'_> {
                         .chain(identity.into_iter().flat_map(identity_entries)),
                 );
                 check_algorithm_row_payload(bytes, context.memory.batch_payload_bytes.get())?;
+                let mut net_bytes = if staged_output {
+                    bytes
+                } else {
+                    crate::pipeline::net_binding_row_bytes(bytes, batch_spare_slot_bytes)
+                };
                 if !batch.is_empty()
                     && (batch.len() == context.memory.batch_rows.get()
-                        || batch_bytes.saturating_add(bytes)
+                        || batch_bytes.saturating_add(net_bytes)
                             > context.memory.batch_payload_bytes.get()
-                        || (!staged_output && output_tracker.would_exceed(bytes)))
+                        || (!staged_output && output_tracker.would_exceed(net_bytes)))
                 {
                     let control = emit(std::mem::take(&mut batch))?;
                     if !staged_output {
                         output_tracker.reset();
                     }
                     batch_bytes = 0;
+                    batch_spare_slot_bytes = 0;
                     if control == BatchControl::Stop {
                         return Ok(BatchControl::Stop);
                     }
                     runtime_checkpoint(context.task_context)?;
+                    net_bytes = bytes;
                 }
                 if !staged_output {
-                    output_tracker.try_charge(bytes)?;
+                    output_tracker.try_charge(net_bytes)?;
                 }
                 if let Some(values) = identity {
                     row.values.extend(
@@ -415,8 +438,27 @@ impl GraphAlgorithmSpec<'_> {
                             .map(|(name, value)| (name.to_string(), value.clone())),
                     );
                 }
-                batch_bytes = batch_bytes.saturating_add(bytes);
-                crate::pipeline::reserve_binding_slot(&mut batch);
+                batch_bytes = batch_bytes.saturating_add(net_bytes);
+                if staged_output {
+                    crate::pipeline::grow_binding_batch_prepaid(
+                        &mut batch,
+                        context.memory.batch_rows.get(),
+                        batch_bytes,
+                        output_tracker
+                            .used_bytes
+                            .min(context.memory.batch_payload_bytes.get()),
+                    );
+                } else {
+                    let added_spare = crate::pipeline::consume_or_grow_binding_slot_for_tracker(
+                        &mut batch,
+                        context.memory.batch_rows.get(),
+                        context.memory.batch_payload_bytes.get(),
+                        batch_bytes,
+                        &mut output_tracker,
+                        &mut batch_spare_slot_bytes,
+                    );
+                    batch_bytes = batch_bytes.saturating_add(added_spare);
+                }
                 batch.push(row);
             }
             if !batch.is_empty() {

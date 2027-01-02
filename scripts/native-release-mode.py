@@ -8,8 +8,8 @@ HawDB's own release artifacts may ship as stable releases (AGENTS.md, Mem
 release modes). The Native Release workflow has two modes:
 
 - ``pull-request``: a pull request that changes the pipeline builds and tests
-  every archive and uploads or publishes nothing;
-- ``release``: a published, non-draft GitHub Release whose prerelease flag
+  the Linux and Windows archives and uploads or publishes nothing;
+- ``release``: manual dispatch for a published, non-draft GitHub Release whose prerelease flag
   agrees with its version. A stable release has version
   ``<major>.<minor>.<patch>`` and publishes its npm packages under ``latest``;
   a prerelease has version ``<major>.<minor>.<patch>-dev.<n>`` or

@@ -15,7 +15,7 @@
 use super::{
     bind_bound, common_type, execute_query_typed, plan_values, relational_to_value, retained_bytes,
     select_output_types, size_of, validate_select_relations, Expr, ExprKind, HawDBError,
-    OperatorMemoryTracker, QueryMemoryClass, QueryMemoryLedger, QueryRows, RelationalQueryOutput,
+    OperatorMemoryTracker, QueryMemoryClass, QueryRows, RelationalQueryOutput,
     RelationalQueryReadModes, RelationalQueryResourceContext, RelationalQueryStoreReader,
     RelationalScalarType, RelationalSqlStageTimings, RelationalState, RelationalValue, Result,
     SelectProjection, SelectStatement, SqlBound, SqlCommonTableExpressionBody, SqlQueryBody,
@@ -195,7 +195,7 @@ impl SubqueryWork<'_> {
             .ok_or_else(|| HawDBError::Execution("subquery work count overflow".into()))?;
         if next > self.limit {
             return Err(super::super::expression::work_budget_exceeded(
-                "max_candidate_work",
+                hawdb_core::ResourceBudgetOption::MaxCandidateWork,
                 self.used,
                 requested,
                 self.limit,
@@ -470,7 +470,6 @@ fn prepare_existence_query(
     Ok(())
 }
 
-#[allow(clippy::too_many_arguments)]
 pub(super) fn execute_select_with_subqueries<'a, R: RelationalQueryStoreReader>(
     select: SelectStatement,
     parameters: &'a [Value],
@@ -485,7 +484,7 @@ pub(super) fn execute_select_with_subqueries<'a, R: RelationalQueryStoreReader>(
         .expect("subquery execution requires a subquery predicate");
     names::validate(&select, state)?;
     validate_subquery_shapes(&predicate, &select, parameters, state, &CteScope::default())?;
-    let ledger = QueryMemoryLedger::for_query(resources.execution_memory, resources.task_context)?;
+    let ledger = resources.memory_ledger()?;
     let tracker = OperatorMemoryTracker::with_account(
         resources.execution_memory.blocking_operator_bytes,
         ledger.account(
@@ -542,6 +541,7 @@ pub(super) fn execute_select_with_subqueries<'a, R: RelationalQueryStoreReader>(
     Ok(output)
 }
 
+#[cfg_attr(not(target_arch = "wasm32"), stacksafe::stacksafe)]
 fn validate_subquery_shapes(
     predicate: &SqlSubqueryPredicate,
     owner: &SelectStatement,
@@ -594,6 +594,7 @@ fn validate_subquery_shapes(
     }
 }
 
+#[cfg_attr(not(target_arch = "wasm32"), stacksafe::stacksafe)]
 fn validate_nested_subquery_shapes(
     query: &SqlQueryStatement,
     parameters: &[Value],
@@ -611,6 +612,7 @@ fn validate_nested_subquery_shapes(
     validate_nested_body_shapes(&query.body, parameters, state, &local)
 }
 
+#[cfg_attr(not(target_arch = "wasm32"), stacksafe::stacksafe)]
 fn validate_nested_body_shapes(
     body: &SqlQueryBody,
     parameters: &[Value],
@@ -721,6 +723,7 @@ fn bind_outer_query_references(
     bind_outer_query_references_scoped(query, row, state, &CteScope::default(), &[])
 }
 
+#[cfg_attr(not(target_arch = "wasm32"), stacksafe::stacksafe)]
 fn bind_outer_query_references_scoped(
     query: &mut SqlQueryStatement,
     row: &super::super::BoundRow<'_>,
@@ -742,6 +745,7 @@ fn bind_outer_query_references_scoped(
     bind_outer_body_references(&mut query.body, row, state, &local, shadowing)
 }
 
+#[cfg_attr(not(target_arch = "wasm32"), stacksafe::stacksafe)]
 fn bind_outer_body_references(
     body: &mut SqlQueryBody,
     row: &super::super::BoundRow<'_>,
@@ -832,6 +836,7 @@ fn bind_outer_select_references(
 
 type LocalRelation<'a> = (String, String, RelationColumns<'a>);
 
+#[cfg_attr(not(target_arch = "wasm32"), stacksafe::stacksafe)]
 fn bind_outer_predicate_expressions(
     predicate: &mut SqlSubqueryPredicate,
     local: &[LocalRelation<'_>],
@@ -880,15 +885,15 @@ fn bind_outer_expression(
             .iter()
             .filter(|binding| {
                 column.qualifier.as_deref().is_none_or(|qualifier| {
-                    qualifier == binding.qualifier || qualifier == binding.table
-                }) && binding.schema.column_position(&column.name).is_some()
+                    qualifier == binding.qualifier() || qualifier == binding.table()
+                }) && binding.schema().column_position(&column.name).is_some()
             })
             .collect::<Vec<_>>();
         match bindings.as_slice() {
             [] => Ok(()),
             [binding] => {
                 let position = binding
-                    .schema
+                    .schema()
                     .column_position(&column.name)
                     .expect("matched outer column has an ordinal");
                 let value = relational_to_value(binding.value(position)?)?;

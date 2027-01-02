@@ -539,7 +539,7 @@ impl OptimizerCatalog {
             Value::Int(_) => Some(PropertyType::Int),
             Value::String(_) => Some(PropertyType::String),
             Value::Bool(_) => Some(PropertyType::Bool),
-            _ => self.parameter_scalar_types.get(value).cloned(),
+            _ => self.parameter_scalar_types.get(value).copied(),
         }
     }
 
@@ -595,11 +595,29 @@ impl OptimizerCatalog {
     }
 
     pub(super) fn label_count(&self, label: &str) -> u64 {
-        self.label_counts.get(label).copied().unwrap_or(1).max(1)
+        if !label.contains(':') {
+            return self.label_counts.get(label).copied().unwrap_or(1).max(1);
+        }
+        // Repeated-label patterns (e.g. `:Post:Comment`) match any listed label.
+        // Sum each distinct known label's count (missing labels contribute 0),
+        // bounded by `node_count` when known, and keep the optimizer's 1-row floor.
+        let mut seen = BTreeSet::new();
+        let mut total = 0u64;
+        for part in label.split(':') {
+            if part.is_empty() || !seen.insert(part) {
+                continue;
+            }
+            if let Some(count) = self.label_counts.get(part).copied() {
+                total = total.saturating_add(count);
+            }
+        }
+        self.node_count
+            .map_or(total, |nodes| total.min(nodes))
+            .max(1)
     }
 
-    /// Nodes a scan of `label` visits: the label's nodes, or every node for
-    /// an empty label.
+    /// Nodes a scan of `label` visits: the label's nodes (or the deduplicated
+    /// sum across a repeated-label pattern), or every node for an empty label.
     pub(super) fn scan_population(&self, label: &str) -> u64 {
         if !label.is_empty() {
             return self.label_count(label);
@@ -627,18 +645,30 @@ impl OptimizerCatalog {
         let mut properties = rel_properties.clone();
         let mut listed = 1u64;
         if let Some((property, values)) = rel_property_in {
-            let mut distinct = Vec::with_capacity(values.len());
-            for value in values {
-                if !matches!(value, Value::Null) && !distinct.contains(&value) {
-                    distinct.push(value);
+            let (distinct_count, first) = if values.len() <= 16 {
+                let mut distinct = Vec::with_capacity(values.len());
+                for value in values {
+                    if !matches!(value, Value::Null) && !distinct.contains(&value) {
+                        distinct.push(value);
+                    }
                 }
-            }
-            if distinct.is_empty() {
+                (distinct.len(), distinct.first().copied())
+            } else {
+                let mut seen = std::collections::HashSet::with_capacity(values.len());
+                let mut first = None;
+                for value in values {
+                    if !matches!(value, Value::Null) && seen.insert(value) {
+                        first.get_or_insert(value);
+                    }
+                }
+                (seen.len(), first)
+            };
+            let Some(first) = first else {
                 return 0;
-            }
+            };
             if !properties.contains_key(property) {
-                listed = distinct.len() as u64;
-                properties.insert(property.to_string(), distinct[0].clone());
+                listed = distinct_count as u64;
+                properties.insert(property.to_string(), first.clone());
             }
         }
         let product = properties
@@ -1792,5 +1822,83 @@ mod tests {
             .clone()
             .with_property_equality_row_count("Item".into(), "id".into(), 0);
         assert_eq!(empty.estimate_property_index_eq_rows("Item", "id"), 1);
+    }
+
+    #[test]
+    fn estimate_seeded_relationships_large_in_list_counts_distinct_non_null() {
+        let catalog = OptimizerCatalog::new(
+            OptimizerCatalogIndexes::default(),
+            OptimizerCatalogStatistics {
+                rel_type_counts: BTreeMap::from([("REL".into(), 10_000)]),
+                ..OptimizerCatalogStatistics::default()
+            },
+        );
+        let values: Vec<Value> = (0..128_i64)
+            .map(|i| {
+                if i % 8 == 0 {
+                    Value::Null
+                } else {
+                    Value::Int(i % 64)
+                }
+            })
+            .collect();
+        let props = BTreeMap::new();
+        let est = catalog.estimate_seeded_relationships("REL", &props, Some(("code", &values)));
+        // 0..64 minus multiples of 8 (8 values) -> 56 distinct non-NULL values.
+        let expected = 10_000_u64
+            .div_ceil(catalog.rel_property_distinct_count("REL", "code").max(1))
+            .max(1)
+            .saturating_mul(56);
+        assert_eq!(est, expected);
+        assert_eq!(
+            catalog.estimate_seeded_relationships("REL", &props, Some(("code", &[Value::Null]))),
+            0
+        );
+        // Small-slice path (<= 16 values).
+        let small = [Value::Int(1), Value::Null, Value::Int(1), Value::Int(2)];
+        assert_eq!(
+            catalog.estimate_seeded_relationships("REL", &props, Some(("code", &small))),
+            10_000_u64
+                .div_ceil(catalog.rel_property_distinct_count("REL", "code").max(1))
+                .max(1)
+                .saturating_mul(2)
+        );
+    }
+
+    #[test]
+    fn label_count_sums_distinct_known_labels_in_repeated_label_patterns() {
+        let catalog = OptimizerCatalog::new(
+            OptimizerCatalogIndexes::default(),
+            OptimizerCatalogStatistics {
+                label_counts: BTreeMap::from([
+                    ("Post".into(), 200),
+                    ("Comment".into(), 800),
+                    ("Zero".into(), 0),
+                    ("Huge".into(), u64::MAX),
+                ]),
+                ..OptimizerCatalogStatistics::default()
+            },
+        );
+
+        assert_eq!(catalog.label_count("Post"), 200);
+        assert_eq!(catalog.label_count("Post:Comment"), 1_000);
+        assert_eq!(catalog.label_count("Comment:Post"), 1_000);
+        assert_eq!(catalog.label_count("Post:Post:Comment"), 1_000);
+        assert_eq!(catalog.label_count("Post:Missing"), 200);
+        assert_eq!(catalog.label_count(":Post::Comment:"), 1_000);
+        assert_eq!(catalog.label_count("MissingA:MissingB"), 1);
+        assert_eq!(catalog.label_count("Zero:Missing"), 1);
+        assert_eq!(catalog.label_count("::"), 1);
+        assert_eq!(catalog.label_count("Huge:Post"), u64::MAX);
+        assert_eq!(catalog.scan_population("Post:Comment"), 1_000);
+
+        let mut capped = catalog.clone();
+        capped.node_count = Some(900);
+        assert_eq!(capped.label_count("Post:Comment"), 900);
+        assert_eq!(capped.label_count("Post:Missing"), 200);
+        assert_eq!(capped.scan_population("Post:Comment"), 900);
+
+        capped.node_count = Some(0);
+        assert_eq!(capped.label_count("Post:Comment"), 1);
     }
 }

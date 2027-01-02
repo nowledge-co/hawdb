@@ -13,11 +13,46 @@
 - New readiness, slow-query, blackbox, background-maintenance, and replacement-gate capabilities should expose typed Rust APIs first, then derive JSON or CLI output from those APIs when needed.
 - Avoid environment variables, command arguments, helper processes, or shell-out behavior as production control planes.
 
+## Compatibility and Breaking Changes
+
+- Enforce the [v0.56.0 backward compatibility commitment](docs/COMPATIBILITY.md)
+  across supported stable releases. Include prior-version fixtures for affected
+  persistence paths and block release on a missing or failed upgrade path.
+- Preserve compatibility with existing supported behavior by default. Consider
+  public APIs, query behavior, configuration, bindings, protocols, and persisted
+  data when designing and reviewing changes.
+- Every PR — whether it modifies `bindings/` directly or changes core engine
+  APIs, query/error/result semantics, wire/JSON envelopes, or defaults — must
+  explicitly check compatibility across all affected language and native
+  bindings (`bindings/ffi`, `bindings/python`, `bindings/node`, `bindings/bun`,
+  `bindings/go`, `bindings/swift`, `bindings/android`, `bindings/moonbit`, and
+  `bindings/compression-zstd`). Verify public exported types, struct-literal
+  and pattern-matching contracts (for example MoonBit `pub(all) struct` fields,
+  Go/Rust struct fields, TypeScript/Python/Swift signatures), C ABI symbols and
+  layouts, error codes, and runtime behavior. Record the binding compatibility
+  assessment in the PR body, and ensure PR review prompts check binding
+  compatibility on every PR.
+- Do not introduce a breaking change without explicitly informing the
+  responsible developers and obtaining their approval. Explain concisely what
+  breaks, which versions or consumers are affected, and the required upgrade or
+  mitigation. An approved break must include the compatibility or upgrade
+  functionality needed by affected consumers, with behavioral coverage; a
+  warning or release note alone is not an implementation.
+- For an incompatible persistent format or schema change, deliver migration
+  logic for the affected old data in the same change. Detect incompatible
+  versions before loading or mutating data; never silently interpret them as
+  the new format, recreate an empty store, or perform a destructive upgrade.
+  Any one-way upgrade requires explicit host authorization. Cover old-version
+  data, data preservation, refusal, and interrupted or failed migration in
+  tests. Describe supported source and target versions and recovery steps.
+- These rules govern future changes; do not claim that an existing migration or
+  historical format compatibility is already implemented without evidence.
+
 ## Mem Release Modes and Full Verification
 
-- During the current development phase, HawDB code must not appear in any stable or GA Mem release. Mem's stable release artifacts and its public release dependency graph must exclude HawDB crates, features, binaries, bundled source, and transitive HawDB dependencies. This rule governs Mem, the product that embeds HawDB, not HawDB's own release artifacts: HawDB crates, PyPI wheels, npm packages, and prebuilt C ABI libraries may be published as stable releases, and their documentation must state that the on-disk format carries no compatibility promise until HawDB declares one.
+- During the current development phase, HawDB code must not appear in any stable or GA Mem release. Mem's stable release artifacts and its public release dependency graph must exclude HawDB crates, features, binaries, bundled source, and transitive HawDB dependencies. This rule governs Mem, the product that embeds HawDB, not HawDB's own release artifacts: HawDB crates, PyPI wheels, npm packages, and prebuilt C ABI libraries may be published as stable releases, and their documentation must reflect the [backward compatibility policy](docs/COMPATIBILITY.md) starting at v0.56.0.
 - Every Mem App persistence-schema change must update the HawDB integration contract in the same delivery. Canonical data changes require matching HawDB DDL, import or dual-write mapping, and full-verification coverage. Source-only migration or operational tables must be named explicitly with a rationale and an exclusion test; they must not disappear from the contract merely because HawDB does not store them.
-- HawDB has not entered production and has no persisted production compatibility obligation. Until that changes, App schema evolution may replace the greenfield HawDB baseline destructively and require development databases to be recreated. Do not add compatibility migrations solely for earlier development-only HawDB schemas, and do not apply this exception to any authoritative legacy or Cloud datastore.
+- Apply the compatibility and migration requirements above to HawDB App schema evolution, including development databases. Never apply destructive replacement to an authoritative legacy or Cloud datastore.
 - Only nightly or development Mem builds may compile, bundle, or execute HawDB during this phase. The stable dual-write and full-activation rules below remain inactive until a separate explicit release-policy decision authorizes HawDB code in stable Mem artifacts.
 - Nightly or development builds may support three explicit storage modes:
   1. dual-write to the legacy stores and HawDB while legacy reads remain authoritative;
@@ -69,6 +104,16 @@
 - Every PR must target `main` directly. Do not stack a PR's branch on top of another PR's branch as its base.
 - Stacking causes real problems in this repo's merge flow: a PR merged into a non-`main` base only lands in that feature branch, not in `main`, even though it shows as `MERGED`. If the upstream PR later gets retargeted straight to `main` and merges there, the downstream branch is silently orphaned — it no longer has any path back to `main` until someone notices and retargets it by hand.
 - If work is naturally sequential, land each piece as its own PR against `main` before starting the next one, or keep it as commits within a single PR instead of a chain of branches.
+
+## Local macOS verification
+
+- Run affected macOS checks on a development Mac before requesting review. Use
+  the commands, features and profile from the owning workflow or test index.
+  Record the revision, commands, macOS version, architecture and results in the
+  PR. Identify any platform or SDK coverage the machine could not exercise.
+- Review prompts must ask for reproducible local evidence and its coverage.
+  Reviewers may replay checks locally. Use manual Actions dispatch for additional
+  runner or architecture coverage. Release publication requires explicit dispatch.
 
 ## Required Pre-commit Lint Checks
 

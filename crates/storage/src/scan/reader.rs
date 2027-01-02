@@ -30,7 +30,9 @@ use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::path::{Path, PathBuf};
 #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+use std::sync::Mutex;
+use std::sync::{Arc, OnceLock};
 
 mod checkpoint;
 pub(crate) use checkpoint::{CheckpointRangeReadError, CheckpointRangeReadProgress};
@@ -370,6 +372,13 @@ impl FileSegmentRangeReader {
                 }
             }
         };
+        let mut read_memory = self
+            .cache
+            .as_ref()
+            .map(|cache| cache.reserve_read_buffer(length))
+            .transpose()
+            .map_err(|error| range_io_error(range, std::io::Error::other(error)))?
+            .flatten();
         let mut payload = vec![0; length];
         read_exact_at(file, &mut payload, range.offset)
             .map_err(|source| range_io_error(range, source))?;
@@ -385,7 +394,10 @@ impl FileSegmentRangeReader {
             });
         }
         let payload = if let (Some(cache), Some(key)) = (&self.cache, cache_key) {
-            match cache.insert(key, payload) {
+            // `cache_key` is only constructed when `range.content_digest` is
+            // `Some`, so the digest check above has already verified
+            // `content_digest(&payload) == key.content_digest` (#2204).
+            match cache.insert_prehashed_admitted(key, payload, &mut read_memory) {
                 Ok(lease) => {
                     return Ok(SegmentRangeRead {
                         payload: lease.into_bytes(),
@@ -411,7 +423,8 @@ impl FileSegmentRangeReader {
             payload
         };
         Ok(SegmentRangeRead {
-            payload: payload.into(),
+            payload: crate::cache::SegmentBytes::from_admitted(payload, read_memory.take())
+                .map_err(|error| range_io_error(range, std::io::Error::other(error)))?,
             cache_hit: false,
             cache_miss,
         })
@@ -430,13 +443,7 @@ pub struct SegmentReadPayload {
     pub bytes: SegmentBytes,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct SegmentReadExecutionReport {
-    pub wave_count: usize,
-    pub range_count: usize,
-    pub bytes_read: u64,
-    pub max_wave_bytes_read: u64,
-}
+pub use hawdb_storage_contracts::scan::SegmentReadExecutionReport;
 
 #[derive(Clone)]
 pub struct SegmentReadPool {
@@ -484,18 +491,16 @@ impl SegmentReadPool {
     }
 
     pub fn shared_bounded(worker_limit: NonZeroUsize) -> Result<Self, SegmentReadPoolError> {
-        static SHARED: OnceLock<
-            Mutex<BTreeMap<usize, Result<SegmentReadPool, SegmentReadPoolError>>>,
-        > = OnceLock::new();
-        let worker_count = default_segment_read_worker_count().min(worker_limit);
-        let mut shared = SHARED
-            .get_or_init(|| Mutex::new(BTreeMap::new()))
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        shared
-            .entry(worker_count.get())
-            .or_insert_with(|| Self::new(worker_count))
-            .clone()
+        static SHARED: OnceLock<Result<SegmentReadPool, SegmentReadPoolError>> = OnceLock::new();
+        let base = SHARED
+            .get_or_init(|| Self::new(default_segment_read_worker_count()))
+            .as_ref()
+            .map_err(Clone::clone)?;
+        Ok(Self {
+            #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+            inner: Arc::clone(&base.inner),
+            worker_count: base.worker_count.min(worker_limit),
+        })
     }
 
     #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
@@ -528,42 +533,62 @@ impl SegmentReadPool {
             .get()
             .min(max_parallelism.get())
             .min(ranges.len());
+        let read_one = |range: &SegmentReadRange| {
+            catch_unwind(AssertUnwindSafe(|| reader.read_range(range)))
+                .map(|result| {
+                    result.map(|bytes| SegmentReadPayload {
+                        range: range.clone(),
+                        bytes,
+                    })
+                })
+                .unwrap_or_else(|_| {
+                    Err(SegmentReadError::WorkerPanicked {
+                        artifact_id: range.artifact_id,
+                    })
+                })
+        };
+        if worker_count <= 1 {
+            return ranges.iter().map(read_one).collect();
+        }
         let next = AtomicUsize::new(0);
-        let results = Mutex::new(
-            (0..ranges.len())
-                .map(|_| None)
-                .collect::<Vec<Option<Result<SegmentReadPayload, SegmentReadError>>>>(),
-        );
+        let worker_results = Mutex::new(Vec::<
+            Vec<(usize, Result<SegmentReadPayload, SegmentReadError>)>,
+        >::with_capacity(worker_count));
+        let per_worker_hint = ranges.len().div_ceil(worker_count);
         self.inner.scope(|scope| {
             for _ in 0..worker_count {
-                let results = &results;
+                let worker_results = &worker_results;
                 let next = &next;
-                scope.spawn(move |_| loop {
-                    let index = next.fetch_add(1, Ordering::Relaxed);
-                    let Some(range) = ranges.get(index) else {
-                        break;
-                    };
-                    let result = catch_unwind(AssertUnwindSafe(|| reader.read_range(range)))
-                        .map(|result| {
-                            result.map(|bytes| SegmentReadPayload {
-                                range: range.clone(),
-                                bytes,
-                            })
-                        })
-                        .unwrap_or_else(|_| {
-                            Err(SegmentReadError::WorkerPanicked {
-                                artifact_id: range.artifact_id,
-                            })
-                        });
-                    results
-                        .lock()
-                        .unwrap_or_else(|poisoned| poisoned.into_inner())[index] = Some(result);
+                let read_one = &read_one;
+                scope.spawn(move |_| {
+                    let mut local = Vec::with_capacity(per_worker_hint);
+                    loop {
+                        let index = next.fetch_add(1, Ordering::Relaxed);
+                        let Some(range) = ranges.get(index) else {
+                            break;
+                        };
+                        local.push((index, read_one(range)));
+                    }
+                    if !local.is_empty() {
+                        worker_results
+                            .lock()
+                            .unwrap_or_else(|poisoned| poisoned.into_inner())
+                            .push(local);
+                    }
                 });
             }
         });
-        results
+        let mut ordered: Vec<Option<Result<SegmentReadPayload, SegmentReadError>>> =
+            (0..ranges.len()).map(|_| None).collect();
+        for batch in worker_results
             .into_inner()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
+        {
+            for (index, result) in batch {
+                ordered[index] = Some(result);
+            }
+        }
+        ordered
             .into_iter()
             .map(|result| result.expect("segment read worker always records a result"))
             .collect()
@@ -1005,6 +1030,30 @@ mod tests {
     }
 
     #[test]
+    fn shared_bounded_reuses_single_process_wide_segment_read_pool() {
+        let default_pool = SegmentReadPool::shared_default().unwrap();
+        let one = SegmentReadPool::shared_bounded(NonZeroUsize::MIN).unwrap();
+        let two = SegmentReadPool::shared_bounded(NonZeroUsize::new(2).unwrap()).unwrap();
+        let four = SegmentReadPool::shared_bounded(NonZeroUsize::new(4).unwrap()).unwrap();
+
+        #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+        {
+            assert!(Arc::ptr_eq(&default_pool.inner, &one.inner));
+            assert!(Arc::ptr_eq(&default_pool.inner, &two.inner));
+            assert!(Arc::ptr_eq(&default_pool.inner, &four.inner));
+        }
+        assert_eq!(one.worker_count().get(), 1);
+        assert_eq!(
+            two.worker_count().get(),
+            default_pool.worker_count().get().min(2)
+        );
+        assert_eq!(
+            four.worker_count().get(),
+            default_pool.worker_count().get().min(4)
+        );
+    }
+
+    #[test]
     fn pool_creation_failure_has_a_typed_execution_error() {
         let error = SegmentReadExecutionError::<std::convert::Infallible>::Pool(
             SegmentReadPoolError("injected failure".to_string()),
@@ -1189,6 +1238,71 @@ mod tests {
             error.source().unwrap().to_string(),
             "segment range ended before the admitted length"
         );
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn elastic_scan_reads_transfer_and_retain_buffer_admission() {
+        use hawdb_qos::unstable::{ElasticMemoryPolicy, ElasticMemoryPool};
+        let n = |value| NonZeroU64::new(value).unwrap();
+        let path = unique_test_file("elastic_read_buffer");
+        std::fs::write(&path, b"pagenext").unwrap();
+        let pool =
+            ElasticMemoryPool::new(n(64 * 1024), n(1), NonZeroUsize::new(2).unwrap()).unwrap();
+        let cache = SegmentCache::new_elastic(&pool, n(1), n(8), n(1)).unwrap();
+        let mut reader = FileSegmentRangeReader::new().with_cache(
+            cache.clone(),
+            StoreId(9),
+            ManifestGeneration(1),
+        );
+        reader.register(7, &path);
+        let first =
+            SegmentReadRange::new(7, 1, 0, n(4)).with_content_digest(content_digest(b"page"));
+        let cached = reader.read_range_with_report(&first).unwrap();
+        let cached_grant = pool.snapshot().granted_bytes;
+        assert!(cached_grant > 4);
+        let warm = reader.read_range_with_report(&first).unwrap();
+        assert!(warm.cache_hit);
+        assert_eq!(pool.snapshot().granted_bytes, cached_grant);
+        let probe = cache.reserve_read_buffer(4).unwrap().unwrap();
+        let payload_charge = probe.bytes();
+        drop(probe);
+        let competing_bytes = n(pool.snapshot().limit_bytes - cached_grant - payload_charge);
+        let competitor = pool
+            .request(
+                ElasticMemoryPolicy::new(competing_bytes, competing_bytes, competing_bytes)
+                    .unwrap(),
+            )
+            .unwrap()
+            .try_admit()
+            .unwrap()
+            .unwrap();
+
+        // A range without a digest cannot be cached, but still owns its bytes.
+        let raw = SegmentReadRange::new(7, 2, 4, n(4));
+        let uncached = reader.read_range_with_report(&raw).unwrap();
+        assert_eq!(uncached.payload.as_ref(), b"next");
+        assert_eq!(pool.snapshot().granted_bytes, pool.snapshot().limit_bytes);
+        assert!(reader.read_range_with_report(&raw).is_err());
+        drop(uncached);
+        // Idle grants may remain cached; the released live bytes must be
+        // immediately reusable without increasing the owner's hard limit.
+        let recovered = reader.read_range_with_report(&raw).unwrap();
+        assert_eq!(recovered.payload.as_ref(), b"next");
+        drop(recovered);
+
+        let corrupt = raw.clone().with_content_digest(content_digest(b"oops"));
+        assert!(matches!(
+            reader.read_range_with_report(&corrupt),
+            Err(SegmentReadError::DigestMismatch { .. })
+        ));
+        assert_eq!(cache.snapshot().entry_count, 1);
+        drop(reader.read_range_with_report(&raw).unwrap());
+        drop((reader, cache, cached, competitor));
+        assert_eq!(warm.payload.as_ref(), b"page");
+        assert_eq!(pool.snapshot().granted_bytes, payload_charge);
+        drop(warm);
+        assert_eq!(pool.snapshot().granted_bytes, 0);
         std::fs::remove_file(path).unwrap();
     }
 

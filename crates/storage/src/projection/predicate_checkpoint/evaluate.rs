@@ -62,8 +62,16 @@ fn equal(left: &Value, right: &Value, work: &CheckpointWorkContext) -> Result<bo
         (Value::Null, Value::Null) => Some(true),
         (Value::Bool(left), Value::Bool(right)) => Some(left == right),
         (Value::Int(left), Value::Int(right)) => Some(left == right),
+        (Value::Decimal(left), Value::Decimal(right)) => Some(left == right),
         (Value::Float(left), Value::Float(right)) => Some(left.total_cmp(right).is_eq()),
         (Value::Uuid(left), Value::Uuid(right)) => Some(left == right),
+        (Value::Date(left), Value::Date(right)) => Some(left == right),
+        (Value::LocalTime(left), Value::LocalTime(right)) => Some(left == right),
+        (Value::LocalDateTime(left), Value::LocalDateTime(right)) => Some(left == right),
+        (Value::DateTime(left), Value::DateTime(right)) => {
+            Some(hawdb_core::temporal::datetime_cmp(left, right).is_eq())
+        }
+        (Value::Duration(left), Value::Duration(right)) => Some(left == right),
         (Value::String(_), Value::String(_))
         | (Value::Binary(_), Value::Binary(_))
         | (Value::Vector(_), Value::Vector(_))
@@ -131,32 +139,108 @@ pub(in crate::projection) fn matches(
             }
             true
         }
+        ProjectedRelationshipPredicate::Or(predicates) => {
+            for predicate in predicates {
+                if matches(predicate, properties, work)? {
+                    return Ok(true);
+                }
+            }
+            false
+        }
         ProjectedRelationshipPredicate::Eq {
             property: name,
             value,
         } => match property(properties, name, work)? {
-            Some(actual) => equal(actual, value, work)?,
-            None => false,
+            Some(actual) if !matches!(actual, Value::Null) && !matches!(value, Value::Null) => {
+                match (actual, value) {
+                    (Value::String(actual), Value::String(value)) => {
+                        compare(actual.as_bytes(), value.as_bytes(), work)?.is_eq()
+                    }
+                    _ => {
+                        let unit = work.start_unit().map_err(HawDBError::from_storage_error)?;
+                        let ordering = crate::predicate::comparable_value_ordering(actual, value);
+                        unit.finish();
+                        match ordering {
+                            Some(ordering) => ordering.is_eq(),
+                            None => equal(actual, value, work)?,
+                        }
+                    }
+                }
+            }
+            _ => false,
         },
-        ProjectedRelationshipPredicate::Gte {
+        ProjectedRelationshipPredicate::Ne {
             property: name,
             value,
         } => match property(properties, name, work)? {
-            Some(Value::String(actual)) if matches!(value, Value::String(_)) => {
-                let Value::String(value) = value else {
-                    unreachable!();
-                };
-                !compare(actual.as_bytes(), value.as_bytes(), work)?.is_lt()
+            Some(actual) if !matches!(actual, Value::Null) && !matches!(value, Value::Null) => {
+                match (actual, value) {
+                    (Value::String(actual), Value::String(value)) => {
+                        !compare(actual.as_bytes(), value.as_bytes(), work)?.is_eq()
+                    }
+                    _ => {
+                        let unit = work.start_unit().map_err(HawDBError::from_storage_error)?;
+                        let ordering = crate::predicate::comparable_value_ordering(actual, value);
+                        unit.finish();
+                        match ordering {
+                            Some(ordering) => !ordering.is_eq(),
+                            None => !equal(actual, value, work)?,
+                        }
+                    }
+                }
             }
+            _ => false,
+        },
+        ProjectedRelationshipPredicate::Lt {
+            property: name,
+            value,
+        }
+        | ProjectedRelationshipPredicate::Lte {
+            property: name,
+            value,
+        }
+        | ProjectedRelationshipPredicate::Gt {
+            property: name,
+            value,
+        }
+        | ProjectedRelationshipPredicate::Gte {
+            property: name,
+            value,
+        } => match property(properties, name, work)? {
             Some(actual) => {
-                let unit = work.start_unit().map_err(HawDBError::from_storage_error)?;
-                let matched = crate::predicate::comparable_value_ordering(actual, value)
-                    .is_some_and(|ordering| !ordering.is_lt());
-                unit.finish();
-                matched
+                let ordering = match (actual, value) {
+                    (Value::String(actual), Value::String(value)) => {
+                        Some(compare(actual.as_bytes(), value.as_bytes(), work)?)
+                    }
+                    _ => {
+                        let unit = work.start_unit().map_err(HawDBError::from_storage_error)?;
+                        let ordering = crate::predicate::comparable_value_ordering(actual, value);
+                        unit.finish();
+                        ordering
+                    }
+                };
+                ordering.is_some_and(|ordering| match predicate {
+                    ProjectedRelationshipPredicate::Lt { .. } => ordering.is_lt(),
+                    ProjectedRelationshipPredicate::Lte { .. } => !ordering.is_gt(),
+                    ProjectedRelationshipPredicate::Gt { .. } => ordering.is_gt(),
+                    ProjectedRelationshipPredicate::Gte { .. } => !ordering.is_lt(),
+                    _ => unreachable!("matched ordering predicate above"),
+                })
             }
             None => false,
         },
+        ProjectedRelationshipPredicate::IsNull { property: name } => {
+            match property(properties, name, work)? {
+                Some(actual) => matches!(actual, Value::Null),
+                None => true,
+            }
+        }
+        ProjectedRelationshipPredicate::IsNotNull { property: name } => {
+            match property(properties, name, work)? {
+                Some(actual) => !matches!(actual, Value::Null),
+                None => false,
+            }
+        }
     };
     work.checkpoint().map_err(HawDBError::from_storage_error)?;
     Ok(matched)

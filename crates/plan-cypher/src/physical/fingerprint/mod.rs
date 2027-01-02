@@ -104,6 +104,40 @@ impl PhysicalPlan {
                 write_identifier(output, name);
                 output.push(')');
             }
+            PhysicalPlan::CreateNodeTableWithSchema {
+                name,
+                if_not_exists,
+                columns,
+                primary_key,
+            } => {
+                output.push_str("CreateNodeTable(");
+                if *if_not_exists {
+                    output.push_str("if_not_exists:");
+                }
+                write_identifier(output, name);
+                output.push('(');
+                for (idx, col) in columns.iter().enumerate() {
+                    if idx > 0 {
+                        output.push(',');
+                    }
+                    write_identifier(output, &col.name);
+                    output.push_str(&col.value_type.fingerprint_suffix());
+                    output.push_str(if col.nullable {
+                        ":nullable"
+                    } else {
+                        ":not_null"
+                    });
+                    if let Some(default) = &col.default {
+                        output.push_str(":default=");
+                        write_identifier(output, &default.to_string());
+                    }
+                }
+                if let Some(pk) = primary_key {
+                    output.push_str(";pk=");
+                    write_identifier(output, pk);
+                }
+                output.push_str("))");
+            }
             PhysicalPlan::CreateRelationshipTable { name } => {
                 output.push_str("CreateRelationshipTable(");
                 write_identifier(output, name);
@@ -158,6 +192,22 @@ impl PhysicalPlan {
                 write_identifier(output, property);
                 output.push(':');
                 output.push_str(state.as_str());
+                output.push(')');
+            }
+            PhysicalPlan::AlterPropertyDefault {
+                table_kind,
+                table,
+                property,
+                default,
+            } => {
+                output.push_str("AlterPropertyDefault(");
+                output.push_str(table_kind.as_str());
+                output.push(':');
+                write_identifier(output, table);
+                output.push('.');
+                write_identifier(output, property);
+                output.push_str(":default=");
+                write_identifier(output, &default.to_string());
                 output.push(')');
             }
             PhysicalPlan::CreateIndex { label, property } => {
@@ -377,9 +427,21 @@ impl PhysicalPlan {
                 write_properties(output, properties);
                 output.push(')');
             }
-            PhysicalPlan::UnwindExec { rows, variable } => {
+            PhysicalPlan::UnwindExec { rows, variable }
+            | PhysicalPlan::PositionedUnwindExec { rows, variable, .. } => {
                 output.push_str("Unwind(");
                 write_identifier(output, variable);
+                if let PhysicalPlan::PositionedUnwindExec {
+                    position: index, ..
+                } = self
+                {
+                    output.push_str(if index.one_based {
+                        ",ordinality="
+                    } else {
+                        ",offset="
+                    });
+                    write_identifier(output, &index.variable);
+                }
                 for row in rows {
                     output.push(',');
                     write_value(output, row);
@@ -746,6 +808,15 @@ impl PhysicalPlan {
                         }
                         output.push('}');
                     }
+                    if !relationship.on_match.is_empty() {
+                        output.push_str(",var=");
+                        if let Some(variable) = &relationship.variable {
+                            write_identifier(output, variable);
+                        }
+                        output.push_str(",on_match=[");
+                        write_set_assignments(output, &relationship.on_match);
+                        output.push(']');
+                    }
                     output.push(')');
                 }
                 output.push_str(",returns=");
@@ -1068,6 +1139,13 @@ impl PhysicalPlan {
                     write_identifier(output, &key.property);
                     output.push(',');
                 }
+                left.write_instance_fingerprint(output);
+                output.push(',');
+                right.write_instance_fingerprint(output);
+                output.push(')');
+            }
+            PhysicalPlan::UnionAllExec { left, right } => {
+                output.push_str("UnionAllExec(");
                 left.write_instance_fingerprint(output);
                 output.push(',');
                 right.write_instance_fingerprint(output);
@@ -1734,6 +1812,32 @@ fn write_batch_mutation_value(output: &mut String, value: &BatchMutationValue) {
             output.push_str(function.function_name());
             output.push('(');
             write_batch_mutation_value(output, input);
+            output.push(')');
+        }
+        BatchMutationValue::Map(entries) => {
+            output.push('{');
+            for (index, (key, value)) in entries.iter().enumerate() {
+                if index > 0 {
+                    output.push(',');
+                }
+                write_identifier(output, key);
+                output.push(':');
+                write_batch_mutation_value(output, value);
+            }
+            output.push('}');
+        }
+        BatchMutationValue::Temporal {
+            function,
+            arguments,
+        } => {
+            output.push_str(&function.function_name());
+            output.push('(');
+            for (index, argument) in arguments.iter().enumerate() {
+                if index > 0 {
+                    output.push(',');
+                }
+                write_batch_mutation_value(output, argument);
+            }
             output.push(')');
         }
     }

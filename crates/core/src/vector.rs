@@ -110,6 +110,25 @@ impl<'a> VectorRef<'a> {
         Ok(vector)
     }
 
+    /// Copies a validated `VectorRef` into an owned `Vector` using a
+    /// caller-supplied fallible buffer allocator and work-unit hooks without
+    /// re-validating every coordinate (#2204).
+    pub fn try_to_owned_with_work<T, E>(
+        self,
+        mut allocate: impl FnMut(usize) -> std::result::Result<Vec<u8>, E>,
+        mut start: impl FnMut() -> std::result::Result<T, E>,
+        mut finish: impl FnMut(T) -> std::result::Result<(), E>,
+    ) -> std::result::Result<Vector, E> {
+        let mut encoded = allocate(self.encoded.len())?;
+        encoded.clear();
+        for chunk in self.encoded.chunks(64 * 1024) {
+            let unit = start()?;
+            encoded.extend_from_slice(chunk);
+            finish(unit)?;
+        }
+        Ok(Vector { encoded })
+    }
+
     /// Validates the length only. The result must not leave this module: its
     /// components may be non-finite until a distance kernel checks them.
     fn from_encoded_shape(encoded: &'a [u8]) -> Result<Self> {
@@ -447,6 +466,38 @@ impl<'a> PreparedVectorQuery<'a> {
         self.distance_to_vector_with_work(metric, right, checkpoint)
     }
 
+    /// Scores four raw vectors as `distance_slices_with_work` would, with
+    /// the same bits. Errors are those of the first failing vector.
+    pub fn distances_slices_with_work(
+        &self,
+        metric: VectorDistance,
+        rows: [&[f32]; 4],
+        mut checkpoint: impl FnMut() -> Result<()>,
+    ) -> Result<[f64; 4]> {
+        let dimension = self.coordinates.len();
+        if rows.iter().all(|row| row.len() == dimension) {
+            let mode = match metric {
+                VectorDistance::Cosine => Mode::PreparedCosine,
+                VectorDistance::Euclidean => Mode::Euclidean,
+            };
+            let inputs = rows.map(Input::Slice);
+            if let Some(sums) =
+                kernel::calculate_four(self.coordinates, inputs, mode, &mut checkpoint)?
+            {
+                let mut distances = [0.0; 4];
+                for (distance, sums) in distances.iter_mut().zip(&sums) {
+                    *distance = finish_distance(metric, sums, self.norm)?;
+                }
+                return Ok(distances);
+            }
+        }
+        let mut distances = [0.0; 4];
+        for (distance, row) in distances.iter_mut().zip(rows) {
+            *distance = self.distance_slices_with_work(metric, row, &mut checkpoint)?;
+        }
+        Ok(distances)
+    }
+
     /// Scores four encoded vectors as `distance_to_encoded_with_work` would, with
     /// the same bits. Errors are those of the first failing vector.
     pub fn distances_to_encoded_with_work(
@@ -646,6 +697,71 @@ mod tests {
                 assert!(query
                     .distance_to_encoded_with_work(metric, &encoded, || Err(invalid("stop")))
                     .is_err());
+            }
+        }
+    }
+
+    #[test]
+    fn four_slice_distances_match_single_bits_errors_and_work() {
+        for dimension in [2usize, 15, 16, 17, 37, 128, 3276, 3277] {
+            let left: Vec<f32> = (0..dimension)
+                .map(|i| ((i * 173 + 19) as f32).sin())
+                .collect();
+            let owned: Vec<Vec<f32>> = (0..4usize)
+                .map(|row| {
+                    let mut values: Vec<f32> = (0..dimension)
+                        .map(|i| ((i * 97 + row * 31 + 3) as f32).cos() * 10f32.powi(row as i32))
+                        .collect();
+                    values[dimension / 2] =
+                        [f32::MAX, -0.0, f32::MIN_POSITIVE, f32::from_bits(1)][row];
+                    values
+                })
+                .collect();
+            let slices: [&[f32]; 4] = std::array::from_fn(|row| owned[row].as_slice());
+            for metric in [VectorDistance::Cosine, VectorDistance::Euclidean] {
+                let query = PreparedVectorQuery::for_distance(metric, &left, || Ok(())).unwrap();
+                let four =
+                    |rows: [&[f32]; 4]| query.distances_slices_with_work(metric, rows, || Ok(()));
+                let one = |row: &[f32]| query.distance_slices_with_work(metric, row, || Ok(()));
+                assert_eq!(
+                    four(slices).unwrap().map(f64::to_bits),
+                    slices.map(|row| one(row).unwrap().to_bits()),
+                    "{metric:?} {dimension}"
+                );
+                for lane in 0..4 {
+                    for (position, value) in [
+                        (0, f32::NAN),
+                        (dimension / 2, f32::INFINITY),
+                        (dimension - 1, f32::NEG_INFINITY),
+                    ] {
+                        let mut damaged = owned[lane].clone();
+                        damaged[position] = value;
+                        let mut rows = slices;
+                        rows[lane] = &damaged;
+                        assert_eq!(
+                            four(rows).unwrap_err().to_string(),
+                            one(&damaged).unwrap_err().to_string()
+                        );
+                    }
+                    let short = &owned[lane][..dimension - 1];
+                    let zero = vec![0.0; dimension];
+                    for bad in [short, zero.as_slice()] {
+                        let mut rows = slices;
+                        rows[lane] = bad;
+                        assert_eq!(
+                            four(rows).map_err(|error| error.to_string()).err(),
+                            one(bad).map_err(|error| error.to_string()).err()
+                        );
+                    }
+                }
+                let mut checks = 0;
+                assert!(query
+                    .distances_slices_with_work(metric, slices, || {
+                        checks += 1;
+                        Err(invalid("stop"))
+                    })
+                    .is_err());
+                assert_eq!(checks, 1);
             }
         }
     }

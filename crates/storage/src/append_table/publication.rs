@@ -17,6 +17,7 @@ use crate::background::CheckpointWorkContext;
 
 mod checkpoint;
 mod manifest_encoding;
+mod partition_index;
 mod retention;
 pub(crate) use retention::{AppendRetentionCursor, AppendRetentionStep};
 
@@ -37,7 +38,9 @@ use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+const MANIFEST_MAGIC_PREFIX: &[u8; 7] = b"SKAPMAN";
 const MANIFEST_MAGIC: &[u8; 8] = b"SKAPMAN1";
+const MANIFEST_MAGIC_VERSION: u16 = 1;
 const MANIFEST_VERSION: u16 = 2;
 const MANIFEST_HEADER_BYTES: usize = 128;
 const MANIFEST_INTEGRITY_OFFSET: usize = 84;
@@ -350,33 +353,28 @@ fn publish_checkpoint_request(
     let mut segment_bytes_written = 0;
     let mut published_segment = None;
     if !rows_to_write.is_empty() {
-        enum Output {
-            Ordinary(super::AppendSegmentWriteOutput),
-            Admitted(super::segment::checkpoint::CheckpointSegmentWriteOutput),
-        }
-        let output = if let Some(work) = work {
-            Output::Admitted(AppendSegmentWriter::encode_with_work_context(
-                generation,
-                source_commit_epoch,
-                rows_to_write,
-                config.segment,
-                work,
-            )?)
-        } else {
-            Output::Ordinary(AppendSegmentWriter::encode(
-                generation,
-                source_commit_epoch,
-                rows_to_write,
-                config.segment,
-            )?)
-        };
-        let (encoded, artifact): (&[u8], _) = match &output {
-            Output::Ordinary(output) => (&output.encoded, output.artifact),
-            Output::Admitted(output) => (&output.encoded, output.artifact),
-        };
         let segment_file = append_segment_file(generation);
-        checkpoint::write_artifact(directory, &segment_file, encoded, work)?;
-        published_segment = Some(directory.join(segment_file));
+        let destination = directory.join(&segment_file);
+        let artifact = if let Some(work) = work {
+            super::segment::checkpoint::encode_to_file(
+                generation,
+                source_commit_epoch,
+                rows_to_write,
+                config.segment,
+                &destination,
+                work,
+            )?
+        } else {
+            let output = AppendSegmentWriter::encode(
+                generation,
+                source_commit_epoch,
+                rows_to_write,
+                config.segment,
+            )?;
+            checkpoint::write_artifact(directory, &segment_file, &output.encoded, None)?;
+            output.artifact
+        };
+        published_segment = Some(destination);
         segment_bytes_written = artifact.encoded_len;
         tail = Some(AppendSegmentBinding {
             generation,
@@ -555,11 +553,26 @@ impl std::ops::Deref for AppendManifestRoot {
     }
 }
 
+#[derive(Debug)]
+struct IndexedSegments {
+    items: Vec<AppendSegmentReader>,
+    index: partition_index::Index,
+}
+
+impl IndexedSegments {
+    fn new(items: Vec<AppendSegmentReader>) -> Self {
+        Self {
+            items,
+            index: Default::default(),
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 enum AppendSegmentRoots {
     Empty,
     Shared {
-        readers: Arc<Vec<AppendSegmentReader>>,
+        readers: Arc<IndexedSegments>,
         _memory: crate::background::CheckpointAllocationOwner,
     },
 }
@@ -570,7 +583,7 @@ impl From<Vec<AppendSegmentReader>> for AppendSegmentRoots {
             Self::Empty
         } else {
             Self::Shared {
-                readers: readers.into(),
+                readers: Arc::new(IndexedSegments::new(readers)),
                 _memory: Default::default(),
             }
         }
@@ -582,7 +595,7 @@ impl std::ops::Deref for AppendSegmentRoots {
     fn deref(&self) -> &Self::Target {
         match self {
             Self::Empty => &[],
-            Self::Shared { readers, .. } => readers,
+            Self::Shared { readers, .. } => &readers.items,
         }
     }
 }
@@ -609,6 +622,15 @@ impl AppendGenerationReader {
         expected: AppendGenerationArtifacts,
         config: AppendPublicationConfig,
     ) -> Result<Self, AppendTableError> {
+        Self::open_with_watermarks(directory, expected, config).map(|(reader, _)| reader)
+    }
+
+    /// Recovery transfers this validated map directly into the live append state.
+    pub(crate) fn open_with_watermarks(
+        directory: &Path,
+        expected: AppendGenerationArtifacts,
+        config: AppendPublicationConfig,
+    ) -> Result<(Self, super::AppendPartitionWatermarks), AppendTableError> {
         validate_config(config)?;
         let manifest_path = directory.join(append_generation_manifest_file(expected.generation));
         let encoded = read_bounded(
@@ -661,7 +683,10 @@ impl AppendGenerationReader {
                         descriptor.table
                     )));
                 }
-                let partition_watermarks = watermarks.entry(descriptor.table.clone()).or_default();
+                let partition_watermarks = match watermarks.get_mut(&descriptor.table) {
+                    Some(partitions) => partitions,
+                    None => watermarks.entry(descriptor.table.clone()).or_default(),
+                };
                 let prior = partition_watermarks.get(&descriptor.partition_key);
                 if prior.is_some_and(|prior| prior >= &descriptor.min_order_key) {
                     return Err(AppendTableError::Corruption(format!(
@@ -681,10 +706,13 @@ impl AppendGenerationReader {
             &watermarks,
             &manifest.generated_order_watermarks,
         )?;
-        Ok(Self {
-            manifest: manifest.into(),
-            segments: readers.into(),
-        })
+        Ok((
+            Self {
+                manifest: manifest.into(),
+                segments: readers.into(),
+            },
+            watermarks,
+        ))
     }
 
     pub fn manifest(&self) -> &AppendGenerationManifest {
@@ -822,19 +850,60 @@ impl AppendGenerationReader {
         }
         let mut rows = Vec::with_capacity(max_rows);
         let mut report = AppendSegmentReadReport::default();
-        for segment in self.segments.iter() {
-            if rows.len() == max_rows {
-                break;
+        let mut probe = match &self.segments {
+            AppendSegmentRoots::Shared { readers, .. }
+                if (4..=64).contains(&readers.items.len()) && max_rows != 0 =>
+            {
+                Some(readers.index.probe(&readers.items, table, partition))
             }
-            let read = segment.read_partition_bounded(
+            _ => None,
+        };
+        if let Some(hit_mask) = probe.as_ref().and_then(partition_index::Probe::hit_mask) {
+            let mut remaining = hit_mask;
+            let mut cursor = 0usize;
+            while remaining != 0 {
+                if rows.len() == max_rows {
+                    return Ok(AppendSegmentReadOutput { rows, report });
+                }
+                let ordinal = remaining.trailing_zeros() as usize;
+                remaining &= remaining - 1;
+                report.segments_pruned += ordinal - cursor;
+                cursor = ordinal + 1;
+                let (read, _) = self.segments[ordinal].read_partition_located(
+                    table,
+                    partition,
+                    after,
+                    max_rows - rows.len(),
+                    max_payload_bytes.saturating_sub(report.output_payload_bytes),
+                )?;
+                report.merge(read.report);
+                rows.extend(read.rows);
+            }
+            if rows.len() < max_rows {
+                report.segments_pruned += self.segments.len() - cursor;
+            }
+            return Ok(AppendSegmentReadOutput { rows, report });
+        }
+        for (ordinal, segment) in self.segments.iter().enumerate() {
+            if rows.len() == max_rows {
+                // A LIMIT can stop before later segments containing this key.
+                return Ok(AppendSegmentReadOutput { rows, report });
+            }
+            let (read, anchor) = segment.read_partition_located(
                 table,
                 partition,
                 after,
                 max_rows - rows.len(),
                 max_payload_bytes.saturating_sub(report.output_payload_bytes),
             )?;
+            if let (Some(probe), Some(anchor)) = (&mut probe, anchor) {
+                probe.observe(ordinal, anchor);
+            }
             report.merge(read.report);
             rows.extend(read.rows);
+        }
+        if let Some(probe) = probe {
+            probe.complete(self.segments.len(), table, partition);
         }
         Ok(AppendSegmentReadOutput { rows, report })
     }
@@ -844,13 +913,14 @@ impl AppendGenerationReader {
             BTreeMap::new();
         for reader in self.segments.iter() {
             for descriptor in reader.descriptors() {
-                watermarks
-                    .entry(descriptor.table.clone())
-                    .or_default()
-                    .insert(
-                        descriptor.partition_key.clone(),
-                        descriptor.max_order_key.clone(),
-                    );
+                let partitions = match watermarks.get_mut(&descriptor.table) {
+                    Some(partitions) => partitions,
+                    None => watermarks.entry(descriptor.table.clone()).or_default(),
+                };
+                partitions.insert(
+                    descriptor.partition_key.clone(),
+                    descriptor.max_order_key.clone(),
+                );
             }
         }
         watermarks
@@ -939,20 +1009,37 @@ fn validate_publication_request(
     Ok(())
 }
 
+fn record_watermark(
+    watermarks: &mut BTreeMap<String, BTreeMap<RelationalKey, RelationalKey>>,
+    table: &str,
+    partition_key: &RelationalKey,
+    order_key: &RelationalKey,
+) {
+    let partitions = match watermarks.get_mut(table) {
+        Some(partitions) => partitions,
+        None => watermarks.entry(table.to_owned()).or_default(),
+    };
+    if let Some(watermark) = partitions.get_mut(partition_key) {
+        if order_key > watermark {
+            *watermark = order_key.clone();
+        }
+    } else {
+        partitions.insert(partition_key.clone(), order_key.clone());
+    }
+}
+
 fn effective_publication_watermarks(
     previous: Option<&AppendGenerationReader>,
     rows: &[AppendTableRow],
 ) -> BTreeMap<String, BTreeMap<RelationalKey, RelationalKey>> {
     let mut watermarks = previous.map_or_else(BTreeMap::new, AppendGenerationReader::watermarks);
     for row in rows {
-        let watermark = watermarks
-            .entry(row.table.clone())
-            .or_default()
-            .entry(row.partition_key.clone())
-            .or_insert_with(|| row.order_key.clone());
-        if row.order_key > *watermark {
-            *watermark = row.order_key.clone();
-        }
+        record_watermark(
+            &mut watermarks,
+            &row.table,
+            &row.partition_key,
+            &row.order_key,
+        );
     }
     watermarks
 }
@@ -1018,12 +1105,32 @@ fn decode_manifest(
     encoded: &[u8],
     config: AppendPublicationConfig,
 ) -> Result<AppendGenerationManifest, AppendTableError> {
+    if let hawdb_core::VersionedMagic::Newer(found) =
+        hawdb_core::parse_versioned_magic(MANIFEST_MAGIC_PREFIX, 1, encoded, MANIFEST_MAGIC_VERSION)
+    {
+        return Err(AppendTableError::UnsupportedFormat(
+            hawdb_core::StorageFormatError::unsupported_version(
+                hawdb_core::APPEND_TABLE_MANIFEST_FORMAT,
+                found,
+                MANIFEST_MAGIC_VERSION,
+            ),
+        ));
+    }
     if encoded.len() < MANIFEST_HEADER_BYTES || &encoded[..8] != MANIFEST_MAGIC {
         return Err(AppendTableError::Corruption(
             "append manifest header is invalid".to_string(),
         ));
     }
     let version = read_u16(encoded, 8);
+    if version > MANIFEST_VERSION {
+        return Err(AppendTableError::UnsupportedFormat(
+            hawdb_core::StorageFormatError::unsupported_version(
+                hawdb_core::APPEND_TABLE_MANIFEST_FORMAT,
+                version,
+                MANIFEST_VERSION,
+            ),
+        ));
+    }
     if version != MANIFEST_VERSION || read_u16(encoded, 10) != 0 || read_u32(encoded, 124) != 0 {
         return Err(AppendTableError::Corruption(format!(
             "unsupported append manifest version {version} or non-zero reserved fields"
@@ -1281,7 +1388,7 @@ mod tests {
         }
     }
 
-    fn row(sequence: i64) -> AppendTableRow {
+    pub(super) fn row(sequence: i64) -> AppendTableRow {
         AppendTableRow {
             table: "events".to_string(),
             partition_key: RelationalKey(vec![RelationalValue::Text("alpha".to_string())]),
@@ -1291,6 +1398,91 @@ mod tests {
                 RelationalValue::BigInt(sequence),
             ]),
         }
+    }
+
+    #[test]
+    fn sparse_reads_preserve_earlier_cursors_limits_and_pinned_generations() {
+        let path = directory("partition-index");
+        let config = AppendPublicationConfig::default();
+        let schemas = BTreeMap::from([("events".to_owned(), schema())]);
+        let mut previous = None;
+        let alpha = row(1).partition_key;
+        let read = |reader: &AppendGenerationReader, after: Option<i64>, limit| {
+            reader
+                .read_partition(
+                    "events",
+                    &alpha,
+                    after
+                        .map(|v| RelationalKey(vec![RelationalValue::BigInt(v)]))
+                        .as_ref(),
+                    limit,
+                )
+                .unwrap()
+        };
+        let mut pinned = None;
+        for generation in 1..=5 {
+            let mut event = row(generation as i64);
+            if generation == 2 || generation == 4 {
+                event.partition_key = RelationalKey(vec![RelationalValue::Text("beta".into())]);
+                event.row = RelationalRow::new(vec![
+                    RelationalValue::Text("beta".into()),
+                    RelationalValue::BigInt(generation as i64),
+                ]);
+            }
+            let report = AppendPublisher::publish_candidate(
+                &path,
+                generation,
+                generation,
+                previous.as_ref(),
+                &schemas,
+                &[event],
+                config,
+            )
+            .unwrap();
+            let (reader, watermarks) = AppendGenerationReader::open_with_watermarks(
+                &path,
+                report.generation_artifacts,
+                config,
+            )
+            .unwrap();
+            assert_eq!(watermarks, reader.watermarks());
+            if generation == 4 {
+                assert_eq!(read(&reader, None, 1).rows, vec![row(1)]);
+                let tail = read(&reader, Some(1), 10);
+                assert_eq!(tail.rows, vec![row(3)]);
+                assert_eq!(tail.report.segments_examined, 4);
+                let history = read(&reader, None, 10);
+                assert_eq!(history.rows, vec![row(1), row(3)]);
+                assert_eq!(history.report.segments_examined, 2);
+                assert_eq!(history.report.segments_pruned, 2);
+                let limited_alpha = read(&reader, None, 1);
+                assert_eq!(limited_alpha.rows, vec![row(1)]);
+                assert_eq!(limited_alpha.report.segments_examined, 1);
+                // Segment 0 hits the result cache populated by the first LIMIT 1 read above.
+                assert_eq!(limited_alpha.report.segments_pruned, 1);
+                let beta = RelationalKey(vec![RelationalValue::Text("beta".into())]);
+                let beta_full = reader.read_partition("events", &beta, None, 10).unwrap();
+                assert_eq!(beta_full.rows.len(), 2);
+                let beta_limited = reader.read_partition("events", &beta, None, 1).unwrap();
+                assert_eq!(beta_limited.rows.len(), 1);
+                assert_eq!(beta_limited.report.segments_examined, 1);
+                assert_eq!(beta_limited.report.segments_pruned, 1);
+                assert!(read(&reader, Some(3), 10).rows.is_empty());
+                assert!(read(&reader, None, 0).rows.is_empty());
+                assert!(reader
+                    .read_partition_bounded("events", &alpha, None, 10, 0)
+                    .is_err());
+                pinned = Some(reader.clone());
+            }
+            previous = Some(reader);
+        }
+        let current = previous.unwrap();
+        assert_eq!(read(&current, None, 10).rows, vec![row(1), row(3), row(5)]);
+        let old = pinned.unwrap();
+        assert_eq!(read(&old, None, 10).rows, vec![row(1), row(3)]);
+        assert_eq!(read(&old, None, 10).report.segments_examined, 2);
+        drop((old, current));
+        fs::remove_dir_all(path).unwrap();
     }
 
     #[test]
@@ -1537,6 +1729,52 @@ mod tests {
     }
 
     #[test]
+    fn large_segment_requires_both_canonical_and_body_bindings() {
+        let path = directory("verify-both");
+        let config = AppendSegmentConfig::default();
+        // Use deterministic, poorly compressible bytes so the on-disk body
+        // crosses the helper threshold even with overflow compression.
+        let mut state = 13_u64;
+        let payload: Vec<u8> = (0..5 * 1024 * 1024 / 8)
+            .flat_map(|_| {
+                state = state.wrapping_mul(6364136223846793005).wrapping_add(1);
+                state.to_le_bytes()
+            })
+            .collect();
+        let mut event = row(1);
+        event.row = RelationalRow::new(vec![
+            RelationalValue::Text("alpha".into()),
+            RelationalValue::BigInt(1),
+            RelationalValue::Bytea(payload),
+        ]);
+        let output = AppendSegmentWriter::encode(1, 1, &[event], config).unwrap();
+        assert!(output.encoded.len() > 4 * 1024 * 1024);
+        fs::write(&path, &output.encoded).unwrap();
+        AppendSegmentReader::open_bound_file(&path, output.artifact, config).unwrap();
+
+        let mut bytes = output.encoded.to_vec();
+        *bytes.last_mut().unwrap() ^= 1;
+        fs::write(&path, &bytes).unwrap();
+        assert!(matches!(
+            AppendSegmentReader::open_bound_file(&path, output.artifact, config),
+            Err(AppendTableError::Corruption(message)) if message.contains("canonical binding")
+        ));
+
+        // Even a matching external binding cannot bypass the header's body check.
+        let digest = integrity_digest(&bytes);
+        let rebound = AppendSegmentArtifactMetadata {
+            encoded_len: bytes.len() as u64,
+            encoded_crc32c: digest.crc32c.get(),
+            encoded_sha256: digest.sha256,
+        };
+        assert!(matches!(
+            AppendSegmentReader::open_bound_file(&path, rebound, config),
+            Err(AppendTableError::Corruption(message)) if message.contains("checksum mismatch")
+        ));
+        fs::remove_file(path).unwrap();
+    }
+
+    #[test]
     fn tampered_segment_is_rejected_during_streaming_open() {
         let directory = directory("segment-tamper");
         let schemas = BTreeMap::from([("events".to_string(), schema())]);
@@ -1763,5 +2001,73 @@ mod tests {
         assert_eq!(third_reader.segment_bindings().len(), 3);
         assert_eq!(third_reader.checkpoint_rows(3).expect("read rows").len(), 3);
         fs::remove_dir_all(directory).expect("remove test directory");
+    }
+
+    #[test]
+    fn newer_append_manifest_magic_returns_typed_unsupported_format() {
+        let error = decode_manifest(b"SKAPMAN2", AppendPublicationConfig::default())
+            .expect_err("newer append manifest magic must refuse");
+        assert!(matches!(
+            error,
+            AppendTableError::UnsupportedFormat(
+                hawdb_core::StorageFormatError::UnsupportedVersion {
+                    format: hawdb_core::APPEND_TABLE_MANIFEST_FORMAT,
+                    found: 2,
+                    supported: 1,
+                }
+            )
+        ));
+    }
+
+    #[test]
+    fn effective_publication_watermarks_tracks_max_per_table_and_partition() {
+        let rows = vec![
+            AppendTableRow {
+                table: "events".to_string(),
+                partition_key: RelationalKey(vec![RelationalValue::Text("a".to_string())]),
+                order_key: RelationalKey(vec![RelationalValue::BigInt(10)]),
+                row: RelationalRow::new(vec![RelationalValue::BigInt(10)]),
+            },
+            AppendTableRow {
+                table: "events".to_string(),
+                partition_key: RelationalKey(vec![RelationalValue::Text("a".to_string())]),
+                order_key: RelationalKey(vec![RelationalValue::BigInt(5)]),
+                row: RelationalRow::new(vec![RelationalValue::BigInt(5)]),
+            },
+            AppendTableRow {
+                table: "events".to_string(),
+                partition_key: RelationalKey(vec![RelationalValue::Text("a".to_string())]),
+                order_key: RelationalKey(vec![RelationalValue::BigInt(20)]),
+                row: RelationalRow::new(vec![RelationalValue::BigInt(20)]),
+            },
+            AppendTableRow {
+                table: "events".to_string(),
+                partition_key: RelationalKey(vec![RelationalValue::Text("b".to_string())]),
+                order_key: RelationalKey(vec![RelationalValue::BigInt(7)]),
+                row: RelationalRow::new(vec![RelationalValue::BigInt(7)]),
+            },
+            AppendTableRow {
+                table: "logs".to_string(),
+                partition_key: RelationalKey(vec![RelationalValue::Text("a".to_string())]),
+                order_key: RelationalKey(vec![RelationalValue::BigInt(3)]),
+                row: RelationalRow::new(vec![RelationalValue::BigInt(3)]),
+            },
+        ];
+
+        let watermarks = effective_publication_watermarks(None, &rows);
+        assert_eq!(watermarks.len(), 2);
+        assert_eq!(watermarks["events"].len(), 2);
+        assert_eq!(
+            watermarks["events"][&RelationalKey(vec![RelationalValue::Text("a".to_string())])],
+            RelationalKey(vec![RelationalValue::BigInt(20)])
+        );
+        assert_eq!(
+            watermarks["events"][&RelationalKey(vec![RelationalValue::Text("b".to_string())])],
+            RelationalKey(vec![RelationalValue::BigInt(7)])
+        );
+        assert_eq!(
+            watermarks["logs"][&RelationalKey(vec![RelationalValue::Text("a".to_string())])],
+            RelationalKey(vec![RelationalValue::BigInt(3)])
+        );
     }
 }

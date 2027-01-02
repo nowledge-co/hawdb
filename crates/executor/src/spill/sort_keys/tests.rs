@@ -20,6 +20,7 @@ fn record(binding: &Binding) -> SpillBindingRecord {
             _lease: None,
         },
         decoded_binding_bytes,
+        key_dict: None,
     }
 }
 
@@ -97,7 +98,13 @@ fn encoded_keys_match_binding_keys_without_materializing_wide_payloads() {
     let budget = NonZeroUsize::new(4096).unwrap();
     let ledger = QueryMemoryLedger::new(budget);
     let account = ledger.account(QueryMemoryClass::BlockingState, "encoded keys", budget);
-    let memory = KeyMemory::new(&account, budget, "test", "expressions", "keys");
+    let memory = KeyMemory::new(
+        &account,
+        budget,
+        hawdb_core::ResourceBudgetOption::ExecutionMemoryConfigBlockingOperatorBytes,
+        "expressions",
+        "keys",
+    );
     let expected = memory
         .sort(&items, &Catalog::default(), &binding, None)
         .unwrap();
@@ -106,7 +113,7 @@ fn encoded_keys_match_binding_keys_without_materializing_wide_payloads() {
     assert!(record.decoded_binding_bytes() > budget.get());
     let mut tracker = OperatorMemoryTracker::with_account(budget, account);
     let actual = record.sort_keys(&items, &mut tracker, None).unwrap();
-    assert_eq!(actual, expected.values);
+    expected.values.with_slice(|keys| assert_eq!(actual, keys));
     assert_eq!(
         tracker.used_bytes,
         crate::binding::sort_values_memory_bytes(&actual)

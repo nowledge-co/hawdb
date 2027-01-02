@@ -15,10 +15,10 @@ use hawdb_storage::file_descriptors::FileOpenContext;
 use hawdb_storage::file_io::{
     File, SourceDirectory, SourceDirectoryIdentity, SourceDirectoryLockMode,
 };
-use std::collections::LinkedList;
+use std::collections::{BTreeMap, LinkedList};
 use std::mem::size_of;
 use std::path::Path;
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, LazyLock, Mutex, RwLock};
 
 mod gate;
 mod pins;
@@ -29,6 +29,332 @@ static ROOTS: gate::Gate<Registry> = gate::Gate::new(Registry {
     roots: LinkedList::new(),
     publishers: LinkedList::new(),
 });
+
+/// Striped serialization lock paired per root `SourceDirectoryIdentity` to
+/// make pooled descriptor eviction (`acquire_pin + matches_native_path`) atomic
+/// with respect to in-process cleanup (`protects + unlink`). Never nested inside
+/// `ReadOnlyFilePool` or `PooledFile` mutexes.
+const EVICTION_UNLINK_STRIPE_COUNT: usize = 64;
+static EVICTION_UNLINK_STRIPES: [Mutex<()>; EVICTION_UNLINK_STRIPE_COUNT] =
+    [const { Mutex::new(()) }; EVICTION_UNLINK_STRIPE_COUNT];
+
+pub(super) fn with_eviction_unlink_lock<T>(
+    identity: SourceDirectoryIdentity,
+    action: impl FnOnce() -> T,
+) -> T {
+    use std::hash::{Hash, Hasher};
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    identity.hash(&mut hasher);
+    let stripe = (hasher.finish() as usize) % EVICTION_UNLINK_STRIPE_COUNT;
+    let _guard = EVICTION_UNLINK_STRIPES[stripe]
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
+    action()
+}
+
+/// Lightweight process-local pin table for ordinary `SearchOutOfCoreReader`
+/// instances backed by the bounded LRU descriptor pool. Holds zero OS file
+/// descriptors; RAII [`OrdinaryReaderPin`] guards release their keys on `Drop`,
+/// preventing concurrent generation cleanup from unlinking an artifact whose
+/// pooled descriptor was evicted while a reader snapshot is still alive.
+static ORDINARY_READER_PINS: LazyLock<
+    Mutex<
+        BTreeMap<
+            SourceDirectoryIdentity,
+            BTreeMap<crate::out_of_core::artifact_key::ArtifactKey, usize>,
+        >,
+    >,
+> = LazyLock::new(|| Mutex::new(BTreeMap::new()));
+
+#[derive(Debug)]
+pub(in crate::out_of_core) struct OrdinaryReaderPin {
+    identity: SourceDirectoryIdentity,
+    keys: Vec<crate::out_of_core::artifact_key::ArtifactKey>,
+}
+
+impl OrdinaryReaderPin {
+    pub(in crate::out_of_core) fn acquire_key(
+        identity: SourceDirectoryIdentity,
+        key: crate::out_of_core::artifact_key::ArtifactKey,
+    ) -> Self {
+        let mut table = ORDINARY_READER_PINS
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        *table.entry(identity).or_default().entry(key).or_insert(0) += 1;
+        Self {
+            identity,
+            keys: vec![key],
+        }
+    }
+
+    pub(in crate::out_of_core) fn eviction_pin_factory(
+        identity: SourceDirectoryIdentity,
+        key: crate::out_of_core::artifact_key::ArtifactKey,
+    ) -> hawdb_storage::file_io::PooledEvictionPinFactory {
+        Arc::new(move |is_still_linked| {
+            with_eviction_unlink_lock(identity, || {
+                let pin = Self::acquire_key(identity, key);
+                if is_still_linked() {
+                    Some(Box::new(pin) as Box<dyn std::any::Any + Send + Sync>)
+                } else {
+                    drop(pin);
+                    None
+                }
+            })
+        })
+    }
+}
+
+impl Drop for OrdinaryReaderPin {
+    fn drop(&mut self) {
+        if self.keys.is_empty() {
+            return;
+        }
+        let mut table = ORDINARY_READER_PINS
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        let remove_root = if let Some(root_pins) = table.get_mut(&self.identity) {
+            for &key in &self.keys {
+                if let Some(count) = root_pins.get_mut(&key) {
+                    *count = count.saturating_sub(1);
+                    if *count == 0 {
+                        root_pins.remove(&key);
+                    }
+                }
+            }
+            root_pins.is_empty()
+        } else {
+            false
+        };
+        if remove_root {
+            table.remove(&self.identity);
+        }
+    }
+}
+
+fn ordinary_reader_protects(
+    identity: SourceDirectoryIdentity,
+    key: crate::out_of_core::artifact_key::ArtifactKey,
+) -> bool {
+    ORDINARY_READER_PINS
+        .lock()
+        .unwrap_or_else(|error| error.into_inner())
+        .get(&identity)
+        .is_some_and(|root_pins| root_pins.contains_key(&key))
+}
+
+#[cfg(not(unix))]
+const SEARCH_PROJECTION_ACCESS_LOCK_FILE: &str = ".search_projection.access.lock";
+
+#[derive(Default)]
+struct RootServingAccess {
+    active_readers: usize,
+    exclusive_migration: bool,
+    /// Shared cross-process OS lock (`try_lock_shared`) held while at least one
+    /// serving [`super::SearchOutOfCoreReader`] is open in this process. Coalesced
+    /// to at most one descriptor per root directory per process.
+    shared_lock: Option<File>,
+}
+
+/// Process-local and cross-process reader/migration exclusion table keyed by
+/// canonical directory identity. Prevents pre-ready startup format migration
+/// from running while any serving [`super::SearchOutOfCoreReader`] is open in
+/// this process or any other process, and rejects new serving opens across all
+/// processes while exclusive migration is active.
+static SERVING_ACCESS: LazyLock<Mutex<BTreeMap<SourceDirectoryIdentity, RootServingAccess>>> =
+    LazyLock::new(|| Mutex::new(BTreeMap::new()));
+
+fn open_access_lock(directory: &SourceDirectory, shared: bool) -> Result<File> {
+    let context = directory.operation_context();
+    let _operation = context.internal_operation()?;
+    #[cfg(unix)]
+    let file = directory.open_directory_lock(&context)?;
+    #[cfg(not(unix))]
+    let file = match directory.open_lock_file(
+        &context,
+        SEARCH_PROJECTION_ACCESS_LOCK_FILE,
+        SourceDirectoryLockMode::ReadWriteCreate,
+    ) {
+        // A read-only view of a legacy projection can coexist with a writable
+        // view in another process. Migration must hold its publication lock,
+        // so a shared hold there excludes migration until this reader closes.
+        Err(error) if shared && error.kind() == std::io::ErrorKind::NotFound => directory
+            .open_lock_file(
+                &context,
+                super::publish_lease::SEARCH_PROJECTION_PUBLISH_LOCK_FILE,
+                SourceDirectoryLockMode::ReadExisting,
+            )?,
+        result => result?,
+    };
+    let acquired = if shared {
+        file.try_lock_shared()
+    } else {
+        file.try_lock()
+    };
+    acquired.map_err(lock_error)?;
+    Ok(file)
+}
+
+fn lock_error(error: std::fs::TryLockError) -> HawDBError {
+    match error {
+        std::fs::TryLockError::WouldBlock => HawDBError::ProjectionBusy,
+        std::fs::TryLockError::Error(error) => error.into(),
+    }
+}
+
+#[derive(Debug)]
+pub(in crate::out_of_core) struct ServingReaderGuard {
+    identity: SourceDirectoryIdentity,
+}
+
+impl ServingReaderGuard {
+    pub(in crate::out_of_core) fn acquire(directory: &SourceDirectory) -> Result<Self> {
+        let identity = directory.identity();
+        let mut table = SERVING_ACCESS
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        if table
+            .get(&identity)
+            .is_some_and(|entry| entry.exclusive_migration)
+        {
+            return Err(HawDBError::ProjectionBusy);
+        }
+        let needs_shared_lock = table
+            .get(&identity)
+            .is_none_or(|entry| entry.active_readers == 0);
+        let shared_lock = if needs_shared_lock {
+            Some(open_access_lock(directory, true)?)
+        } else {
+            None
+        };
+        let entry = table.entry(identity).or_default();
+        let Some(next) = entry.active_readers.checked_add(1) else {
+            if let Some(file) = shared_lock {
+                let _ = file.unlock();
+                drop(file);
+            }
+            return Err(HawDBError::Execution(
+                "search serving reader count overflow".to_string(),
+            ));
+        };
+        entry.active_readers = next;
+        if let Some(file) = shared_lock {
+            entry.shared_lock = Some(file);
+        }
+        Ok(Self { identity })
+    }
+}
+
+impl Drop for ServingReaderGuard {
+    fn drop(&mut self) {
+        let mut table = SERVING_ACCESS
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        let remove = if let Some(entry) = table.get_mut(&self.identity) {
+            entry.active_readers = entry.active_readers.saturating_sub(1);
+            entry.active_readers == 0 && !entry.exclusive_migration
+        } else {
+            false
+        };
+        if remove
+            && let Some(mut entry) = table.remove(&self.identity)
+            && let Some(file) = entry.shared_lock.take()
+        {
+            let _ = file.unlock();
+            drop(file);
+        }
+    }
+}
+
+#[derive(Debug)]
+pub(in crate::out_of_core) struct ExclusiveMigrationGuard {
+    identity: SourceDirectoryIdentity,
+    lock_file: Option<File>,
+    released: bool,
+}
+
+impl ExclusiveMigrationGuard {
+    /// Acquires process-local and cross-process exclusive migration access on
+    /// `directory`. Must be called while holding [`super::SearchProjectionPublishLease`].
+    ///
+    /// Fails immediately with [`HawDBError::ProjectionBusy`] if any serving
+    /// reader is open in this process or any other process, or if another
+    /// startup migration is active.
+    pub(in crate::out_of_core) fn acquire(directory: &SourceDirectory) -> Result<Self> {
+        let identity = directory.identity();
+        let mut table = SERVING_ACCESS
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        if table
+            .get(&identity)
+            .is_some_and(|entry| entry.exclusive_migration || entry.active_readers > 0)
+        {
+            return Err(HawDBError::ProjectionBusy);
+        }
+        let lock_file = open_access_lock(directory, false)?;
+        let entry = table.entry(identity).or_default();
+        entry.exclusive_migration = true;
+        Ok(Self {
+            identity,
+            lock_file: Some(lock_file),
+            released: false,
+        })
+    }
+
+    /// Transitions exclusive migration mode into one active serving reader
+    /// guard while the caller still holds [`super::SearchProjectionPublishLease`],
+    /// so no competing migration can enter between exclusive release and shared
+    /// reader acquisition across processes.
+    pub(in crate::out_of_core) fn transition_to_serving_reader(
+        mut self,
+    ) -> Result<ServingReaderGuard> {
+        // The publication lease remains held through the unlock/relock pair.
+        // Reuse this exact handle, including its project descriptor admission.
+        let file = self
+            .lock_file
+            .as_ref()
+            .expect("exclusive guard holds its lock");
+        file.unlock()?;
+        file.try_lock_shared().map_err(lock_error)?;
+        let mut table = SERVING_ACCESS
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        let entry = table
+            .get_mut(&self.identity)
+            .expect("exclusive guard is registered");
+        entry.exclusive_migration = false;
+        entry.active_readers = 1;
+        entry.shared_lock = self.lock_file.take();
+        self.released = true;
+        Ok(ServingReaderGuard {
+            identity: self.identity,
+        })
+    }
+}
+
+impl Drop for ExclusiveMigrationGuard {
+    fn drop(&mut self) {
+        if self.released {
+            return;
+        }
+        let mut table = SERVING_ACCESS
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        if let Some(file) = self.lock_file.take() {
+            let _ = file.unlock();
+            drop(file);
+        }
+        let remove = if let Some(entry) = table.get_mut(&self.identity) {
+            entry.exclusive_migration = false;
+            entry.active_readers == 0
+        } else {
+            false
+        };
+        if remove {
+            table.remove(&self.identity);
+        }
+    }
+}
 
 struct Registry {
     roots: LinkedList<Entry>,
@@ -164,11 +490,18 @@ impl PublicationRegistration {
     }
 
     pub(super) fn protects(&self, key: super::artifact_key::ArtifactKey) -> bool {
-        let roots = registry();
-        roots
-            .iter()
-            .find(|entry| entry.state.identity == self._marker.identity)
-            .is_some_and(|entry| entry.phase != Phase::Ready || entry.pins.protects(key))
+        let admitted_protected = {
+            let roots = registry();
+            roots
+                .iter()
+                .find(|entry| entry.state.identity == self._marker.identity)
+                .is_some_and(|entry| entry.phase != Phase::Ready || entry.pins.protects(key))
+        };
+        admitted_protected || ordinary_reader_protects(self._marker.identity, key)
+    }
+
+    pub(super) fn with_eviction_unlink_lock<T>(&self, action: impl FnOnce() -> T) -> T {
+        with_eviction_unlink_lock(self._marker.identity, action)
     }
 
     pub(super) fn has_readers(&self) -> bool {

@@ -35,7 +35,12 @@ prebuilt Cargo artifact is required.
 Stable releases and development prereleases also ship these libraries
 prebuilt for macOS, Linux (glibc) and Windows, with the header, a manifest and
 checksums; see [Prebuilt C ABI libraries](../../docs/PREBUILT_LIBRARIES.md).
-The on-disk format carries no compatibility promise until HawDB declares one.
+
+Starting with v0.56.0, HawDB guarantees backward compatibility for supported
+public APIs, bindings, query behavior and stored data. New releases must read
+existing databases directly or provide a lossless migration. See the
+[compatibility policy](https://github.com/nowledge-co/hawdb/blob/main/docs/COMPATIBILITY.md).
+
 [`examples/embed.c`](examples/embed.c) is a minimal linked host.
 
 ## Owned-result boundary conventions
@@ -137,6 +142,13 @@ The on-disk format carries no compatibility promise until HawDB declares one.
   a read-only open of a database with pending system-schema migrations is
   `system_schema_upgrade_required`, which is not a storage failure and keeps
   its previous message text: open the database writable to upgrade;
+  a disk-capacity admission refusal, `ENOSPC`/`EDQUOT` failure, or failed
+  free-space probe is `disk_capacity` (not automatically `"retryable"`, since
+  recovery requires freeing space externally or reopening) and adds a
+  `"disk_capacity"` object with `kind` (`admission`, `storage_full`,
+  `quota_exceeded`, or `probe_unavailable`), `recovery`
+  (`retry_after_space_available` or `reopen_required`), `operation`,
+  `sqlstate`, and `os_code` (nullable);
   `invalid_argument` marks caller-side contract violations,
   `transaction_open` / `no_transaction` transaction-state misuse, and `panic`
   a contained Rust panic.
@@ -269,6 +281,28 @@ preserve their precision) or fills `err_out`:
   error and a message naming the mismatch, and poisons that handle: later
   statements fail until it is closed and the database reopened, or restored
   from a backup. Read-only handles can be scrubbed.
+- `hawdb_probe_storage(path, path_len, &report, &err)` needs no handle and
+  inspects `path` using read-only file access only (no directory creation, no
+  locks, no WAL replay, zero writes). Safe while another handle or process
+  holds the writer lease. Report: `layout` (`"missing"`, `"legacy"`, or
+  `"branch_project"`), `manifest_revision` (integer or `null`),
+  `compatibility` (`{"status": "current"}`, `{"status": "would_upgrade",
+  "from": <n>, "to": <n>}`, or `{"status": "unsupported", "found": <n>,
+  "supported": <n>}`), and `branches` (array of `{id, name, is_main,
+  manifest_revision, compatibility}` for ready branches). Torn or missing
+  reachable objects fail with `storage_integrity` without mutating disk; if
+  continuous concurrent checkpoints or branch updates prevent a consistent
+  observation without taking leases, probing retries and then fails with
+  retryable `branch_busy`.
+- `hawdb_upgrade_status(path, path_len, backup_dir, backup_dir_len, &report, &err)`
+  needs no handle and returns the read-only pre-upgrade status of `path`:
+  `layout`, `manifest_revision`, `compatibility`, `requires_upgrade`,
+  `branches`, and `latest_backup` (when `backup_dir` is non-NULL and non-empty
+  and holds a validated completed backup).
+- `hawdb_restore_upgrade_backup(backup_path, backup_len, dest_path, dest_len, &report, &err)`
+  verifies the pre-upgrade backup, atomically restores it into `dest_path`, runs
+  a read-only `scrub_storage` integrity verification pass on `dest_path`, and
+  returns the backup metadata JSON.
 
 ## Options
 
@@ -279,12 +313,19 @@ before the database path is touched.
 
 | Key | Values | Default | Rust field |
 |---|---|---|---|
+| `deployment_profile` | `"shared_host"`, `"mobile_embedded"` | `"shared_host"` | `HawDBEmbeddedOpenOptions::deployment_profile` (applied first so explicit sibling options win) |
+| `namespace_durability_anchor` | non-empty path string, or `null` | `null` | `DatabaseConfig::namespace_durability_anchor` (existing ancestor where directory sync stops) |
 | `read_only` | bool | `false` | `DatabaseConfig::read_only` (also selects strict recovery) |
 | `durability` | `"sync_on_every_write"`, `"sync_on_checkpoint"` | `"sync_on_every_write"` | `HawDBEmbeddedOpenOptions::durability` |
 | `max_read_result_rows` | integer >= 0, or `null` | `null` (no ceiling) | `DatabaseConfig::max_read_result_rows` |
 | `max_read_intermediate_rows` | integer >= 0, or `null` | `null` (inherit `max_read_result_rows`) | `DatabaseConfig::max_read_intermediate_rows` |
 | `max_read_result_payload_bytes` | integer > 0 | `67108864` (64 MiB) | `DatabaseConfig::max_read_result_payload_bytes` |
+| `relational_index_mode` | `materialized`, `shadow`, `demand_paged`, `authoritative` | `materialized` | `DatabaseConfig::relational_index_mode` |
+| `storage_residency_mode` | `auto`, `materialized`, `out_of_core` | `auto` | `DatabaseConfig::storage_residency_mode` |
 | `relational_monotonic_append_fast_path` | bool | `false` | `DatabaseConfig::relational_monotonic_append_fast_path` |
+| `release_mapped_pages_after_search` | bool | `false` | `DatabaseConfig::release_mapped_pages_after_search` |
+| `disk_capacity_policy` | `{"stop_percent", "warning_percent", "recovery_percent", "max_bytes"?}` or `null` | `null` (disabled) | `DatabaseConfig::disk_capacity_policy` |
+| `storage_upgrade_policy` | `"upgrade"`, `"refuse"`, or `{"backup_then_upgrade": {"backup_dir": "<path>"}}` | `"upgrade"` | `DatabaseConfig::storage_upgrade_policy` |
 
 ```json
 {"durability": "sync_on_checkpoint", "relational_monotonic_append_fast_path": true,
@@ -426,3 +467,15 @@ arrays and then fail with errno 22 on a later sparse selection. Those arrays
 remain readable but are an incomplete result. No pre-scan or gather occurs.
 Errno 12 covers retryable pressure and terminal capacity/budget errors; use the
 diagnostic or the native typed retained statuses to classify the failure.
+
+### Import with persistent indexes
+
+`hawdb_import_with_options` takes the same arguments as `hawdb_import` with
+`const char *options_json, uintptr_t options_len` immediately before the two
+output buffers. Pass NULL and zero for the original defaults. The only option
+is `relational_index_mode`, with the same values as `hawdb_open`. For example,
+`{"relational_index_mode":"authoritative"}` builds persistent indexes and
+verifies the staged checkpoint with a strict reader before publication.
+Select `authoritative` again on open and set `storage_residency_mode` to
+`out_of_core` for page-backed rows. Writable authoritative recovery can upgrade an existing unindexed
+checkpoint on first access. A read-only handle can use resident indexes instead. See the [Bun example](../bun/README.md#persistent-relational-indexes).

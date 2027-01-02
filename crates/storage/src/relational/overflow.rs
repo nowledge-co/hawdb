@@ -24,6 +24,7 @@ pub(super) mod checkpoint;
 mod envelope;
 mod exact;
 mod publication;
+pub(super) use publication::OverflowReadScratch;
 
 pub(in crate::relational) use envelope::admit_overflow_hydration;
 use envelope::DEFAULT_ZSTD_LEVEL;
@@ -39,6 +40,8 @@ pub use exact::{
     DEFAULT_RELATIONAL_OVERFLOW_REFERENCE_SORT_MEMORY_BYTES,
     DEFAULT_RELATIONAL_OVERFLOW_REFERENCE_SPILL_BYTES,
 };
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+pub(crate) use publication::StreamingOverflowBulkWriter;
 pub use publication::{
     relational_overflow_descriptor_file, relational_overflow_extent_file,
     relational_overflow_manifest_generation_file, RelationalOverflowArtifactMetadata,
@@ -73,13 +76,7 @@ impl Default for RelationalOverflowConfig {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub struct RelationalOverflowRef {
-    pub digest: Sha256Digest,
-    pub scalar_type: RelationalScalarType,
-    pub compressed_bytes: u64,
-    pub uncompressed_bytes: u64,
-}
+pub use hawdb_storage_contracts::relational::RelationalOverflowRef;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct RelationalHydrationBudget {
@@ -108,12 +105,23 @@ impl Default for RelationalHydrationBudget {
     }
 }
 
+fn has_overflow_candidate(row: &RelationalRow, threshold_bytes: usize) -> bool {
+    row.values().iter().any(|value| match value {
+        RelationalValue::Text(text) => text.len() >= threshold_bytes,
+        RelationalValue::Bytea(bytes) => bytes.len() >= threshold_bytes,
+        _ => false,
+    })
+}
+
 pub(super) fn externalize_row(
     state: &mut RelationalState,
     schema: &RelationalTableSchema,
     row: &mut RelationalRow,
     config: RelationalOverflowConfig,
 ) -> Result<(), RelationalError> {
+    if !has_overflow_candidate(row, config.threshold_bytes) {
+        return Ok(());
+    }
     let protected = protected_column_positions(schema)?;
     let values = Arc::make_mut(&mut row.values);
     for (position, value) in values.iter_mut().enumerate() {
@@ -150,6 +158,9 @@ pub(super) fn externalize_row_with_allocations(
     let Some(context) = allocations else {
         return externalize_row(state, schema, row, config);
     };
+    if !has_overflow_candidate(row, config.threshold_bytes) {
+        return Ok(());
+    }
     let protection_context = crate::background::CheckpointDecodeContext {
         work: context.work.clone(),
         memory: Default::default(),
@@ -508,6 +519,7 @@ fn runtime_checkpoint(
     })
 }
 
+#[cfg(any(test, debug_assertions))]
 thread_local! {
     static REACHABILITY_ROWS_VISITED: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
 }
@@ -516,11 +528,13 @@ thread_local! {
 /// of reachable overflow digests after a transaction. A test hook: the
 /// structural bound that pruning work follows the rows a transaction changed,
 /// not the size of the database, is asserted on this counter.
+#[cfg(any(test, debug_assertions))]
 #[doc(hidden)]
 pub fn relational_overflow_reachability_rows_visited() -> u64 {
     REACHABILITY_ROWS_VISITED.with(std::cell::Cell::get)
 }
 
+#[cfg(any(test, debug_assertions))]
 fn note_reachability_rows_visited(rows: usize) {
     REACHABILITY_ROWS_VISITED.with(|visited| {
         visited.set(
@@ -530,6 +544,9 @@ fn note_reachability_rows_visited(rows: usize) {
         );
     });
 }
+
+#[cfg(not(any(test, debug_assertions)))]
+fn note_reachability_rows_visited(_rows: usize) {}
 
 fn overflow_digests(row: &RelationalRow) -> impl Iterator<Item = Sha256Digest> + '_ {
     row.values.iter().filter_map(|value| match value {
@@ -798,7 +815,7 @@ pub(super) fn prune_unreachable_segments_with_allocations(
     Ok(())
 }
 
-fn protected_column_positions(
+pub(crate) fn protected_column_positions(
     schema: &RelationalTableSchema,
 ) -> Result<BTreeSet<usize>, RelationalError> {
     let mut positions = schema
@@ -839,4 +856,45 @@ fn protected_column_positions(
         }
     }
     Ok(positions)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn externalize_row_is_zero_alloc_without_overflow_candidates() {
+        let schema = RelationalTableSchema {
+            name: "t".to_string(),
+            columns: vec![],
+            primary_key: vec![],
+            unique_constraints: vec![],
+            foreign_keys: vec![],
+            indexes: vec![],
+            materialized_view: None,
+        };
+        let config = RelationalOverflowConfig {
+            threshold_bytes: 64,
+            ..RelationalOverflowConfig::default()
+        };
+        let mut state = RelationalState::default();
+        let mut row = RelationalRow::new(vec![
+            RelationalValue::BigInt(1),
+            RelationalValue::Text("a".repeat(63)),
+            RelationalValue::Bytea(vec![0u8; 63]),
+        ]);
+        let shared = row.clone();
+        assert_eq!(Arc::strong_count(&row.values), 2);
+        assert!(!has_overflow_candidate(&row, config.threshold_bytes));
+
+        let obs = crate::test_allocator::AllocationObservation::start_all();
+        externalize_row(&mut state, &schema, &mut row, config).unwrap();
+        assert_eq!(obs.finish(), 0);
+        assert_eq!(Arc::strong_count(&shared.values), 2);
+
+        let text_hit = RelationalRow::new(vec![RelationalValue::Text("a".repeat(64))]);
+        assert!(has_overflow_candidate(&text_hit, config.threshold_bytes));
+        let bytea_hit = RelationalRow::new(vec![RelationalValue::Bytea(vec![0u8; 64])]);
+        assert!(has_overflow_candidate(&bytea_hit, config.threshold_bytes));
+    }
 }

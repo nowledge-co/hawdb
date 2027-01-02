@@ -56,6 +56,13 @@ pub(crate) struct CowData<T> {
     _memory: crate::background::CheckpointAllocationOwner,
 }
 
+impl<T> AsRef<T> for CowData<T> {
+    #[inline]
+    fn as_ref(&self) -> &T {
+        &self.value
+    }
+}
+
 impl<T: Clone> Clone for CowData<T> {
     fn clone(&self) -> Self {
         Self {
@@ -201,7 +208,11 @@ pub trait CowPageWeight {
     fn cow_page_bytes(&self) -> usize;
 
     /// The existing storage-pressure estimate for a graph delta value.
-    /// This is scheduling metadata, not an allocation-capacity bound.
+    /// This is scheduling metadata, not an allocation-capacity bound: for
+    /// graph nodes with non-empty property maps it omits the fixed
+    /// `BTreeMap<String, Value>` leaf-node allocation (632 B on Rust 1.99.1,
+    /// `B = 6`) and `CowMapPage` entry overhead (~872–887 B/node measured in
+    /// #2131 across `64 × 4 KiB`, `64 × tiny`, and `4,096 × tiny`).
     /// Implementations must not panic and must return the same weight until
     /// the value changes through an exclusive mutable borrow. Map mutations
     /// cache this weight; interior changes through a shared borrow are unsupported.
@@ -357,9 +368,21 @@ impl CowPageWeight for String {
     }
 }
 
+impl CowPageWeight for Arc<str> {
+    fn cow_page_bytes(&self) -> usize {
+        std::mem::size_of::<Self>().saturating_add(self.len())
+    }
+}
+
 impl CowPageWeight for Value {
     fn cow_page_bytes(&self) -> usize {
         usize::try_from(estimated_value_bytes(self)).unwrap_or(usize::MAX)
+    }
+}
+
+impl CowPageWeight for crate::graph_index::CompositePropertyKey {
+    fn cow_page_bytes(&self) -> usize {
+        std::mem::size_of::<Self>().saturating_add(self.values.cow_page_bytes())
     }
 }
 
@@ -431,6 +454,20 @@ impl CowPageWeight for AdjacencyPostingList {
 
     fn delta_pressure_bytes(&self) -> u64 {
         48u64.saturating_add((self.len() as u64).saturating_mul(24))
+    }
+
+    fn consolidation_debt_entries(&self) -> u64 {
+        u64::try_from(self.consolidation_estimated_entries()).unwrap_or(u64::MAX)
+    }
+}
+
+impl<T: Ord + Copy> CowPageWeight for crate::graph_index::PropertyPostingList<T> {
+    fn cow_page_bytes(&self) -> usize {
+        std::mem::size_of::<Self>()
+    }
+
+    fn delta_pressure_bytes(&self) -> u64 {
+        64u64.saturating_add((self.len() as u64).saturating_mul(24))
     }
 
     fn consolidation_debt_entries(&self) -> u64 {
@@ -706,6 +743,44 @@ impl<K: Ord, V> CowSegmentedMap<K, V> {
             .and_then(|index| self.segments[index].get(key))
     }
 
+    #[inline]
+    fn segment_index_by(&self, less: impl Fn(&K) -> bool) -> Option<usize> {
+        if self.segments.is_empty() {
+            return None;
+        }
+        let index = self
+            .segments
+            .partition_point(|segment| segment.last_key_value().is_some_and(|(k, _)| less(k)));
+        Some(index.min(self.segments.len() - 1))
+    }
+
+    /// Look up a key with a comparator strictly consistent with `K: Ord`
+    /// (`cmp(key)` returns `key.cmp(target)`).
+    ///
+    /// Binary-searches the page directory in `O(log segments)` and scans only
+    /// the single overlapping page, stopping early at `Ordering::Greater`.
+    /// For exact `O(log segments + log seg_len)` point lookups without cloning
+    /// composite keys, use [`Self::get_node_property`] or
+    /// [`Self::get_composite_property`].
+    #[cfg(test)]
+    pub(crate) fn get_by(&self, cmp: impl Fn(&K) -> std::cmp::Ordering) -> Option<&V> {
+        use std::cmp::Ordering;
+        let index = self.segment_index_by(|last_key| cmp(last_key) == Ordering::Less)?;
+        let segment = &self.segments[index];
+        let (first_key, _) = segment.first_key_value()?;
+        if cmp(first_key) == Ordering::Greater {
+            return None;
+        }
+        for (key, value) in segment.iter() {
+            match cmp(key) {
+                Ordering::Less => continue,
+                Ordering::Equal => return Some(value),
+                Ordering::Greater => return None,
+            }
+        }
+        None
+    }
+
     pub fn contains_key<Q: Ord + ?Sized>(&self, key: &Q) -> bool
     where
         K: Borrow<Q>,
@@ -757,6 +832,106 @@ impl<K: Ord, V> CowSegmentedMap<K, V> {
                 std::ops::Bound::Included(last),
             ))
         })
+    }
+
+    /// Borrow an ordered key interval with arbitrary lower/upper `Bound`s
+    /// without cloning bounds or allocating a boxed iterator (#2204).
+    pub(crate) fn range_bounds<'a, Q: Ord + ?Sized>(
+        &'a self,
+        lower: std::ops::Bound<&Q>,
+        upper: std::ops::Bound<&Q>,
+    ) -> CowSegmentedRange<'a, K, V>
+    where
+        K: Borrow<Q>,
+    {
+        let empty_interval = match (lower, upper) {
+            (std::ops::Bound::Included(l), std::ops::Bound::Included(u)) => l > u,
+            (std::ops::Bound::Included(l), std::ops::Bound::Excluded(u))
+            | (std::ops::Bound::Excluded(l), std::ops::Bound::Included(u))
+            | (std::ops::Bound::Excluded(l), std::ops::Bound::Excluded(u)) => l >= u,
+            _ => false,
+        };
+        if empty_interval || self.segments.is_empty() {
+            return CowSegmentedRange::empty();
+        }
+        let start = match lower {
+            std::ops::Bound::Unbounded => 0,
+            std::ops::Bound::Included(bound) => self.segments.partition_point(|segment| {
+                segment
+                    .last_key_value()
+                    .is_some_and(|(key, _)| key.borrow() < bound)
+            }),
+            std::ops::Bound::Excluded(bound) => self.segments.partition_point(|segment| {
+                segment
+                    .last_key_value()
+                    .is_some_and(|(key, _)| key.borrow() <= bound)
+            }),
+        };
+        let end = match upper {
+            std::ops::Bound::Unbounded => self.segments.len(),
+            std::ops::Bound::Included(bound) => self.segments.partition_point(|segment| {
+                segment
+                    .first_key_value()
+                    .is_some_and(|(key, _)| key.borrow() <= bound)
+            }),
+            std::ops::Bound::Excluded(bound) => self.segments.partition_point(|segment| {
+                segment
+                    .first_key_value()
+                    .is_some_and(|(key, _)| key.borrow() < bound)
+            }),
+        };
+        if start >= end {
+            return CowSegmentedRange::empty();
+        }
+        if start + 1 == end {
+            CowSegmentedRange {
+                first: Some(self.segments[start].range::<Q, _>((lower, upper))),
+                middle_iter: None,
+                middle_segments: &[],
+                last: None,
+            }
+        } else {
+            CowSegmentedRange {
+                first: Some(
+                    self.segments[start].range::<Q, _>((lower, std::ops::Bound::Unbounded)),
+                ),
+                middle_iter: None,
+                middle_segments: &self.segments[start + 1..end - 1],
+                last: Some(
+                    self.segments[end - 1].range::<Q, _>((std::ops::Bound::Unbounded, upper)),
+                ),
+            }
+        }
+    }
+
+    /// Borrow an ordered key interval defined by monotone lower/upper predicates
+    /// (`ge_lower` transitions false -> true, `le_upper` transitions true -> false).
+    /// Jumps directly to overlapping segments in `O(log segments)` and supports
+    /// both ascending and descending iteration.
+    pub(crate) fn range_by<'a>(
+        &'a self,
+        ge_lower: impl Fn(&K) -> bool + 'a,
+        le_upper: impl Fn(&K) -> bool + 'a,
+    ) -> impl DoubleEndedIterator<Item = (&'a K, &'a V)> + 'a {
+        let start = self.segments.partition_point(|segment| {
+            segment
+                .last_key_value()
+                .is_some_and(|(key, _)| !ge_lower(key))
+        });
+        let end = self.segments.partition_point(|segment| {
+            segment
+                .first_key_value()
+                .is_some_and(|(key, _)| le_upper(key))
+        });
+        let slice = if start < end {
+            &self.segments[start..end]
+        } else {
+            &[]
+        };
+        slice
+            .iter()
+            .flat_map(|segment| segment.iter())
+            .filter(move |(key, _)| ge_lower(key) && le_upper(key))
     }
 
     /// Seek the next captured record without visiting completed pages.
@@ -838,6 +1013,9 @@ impl<K: Ord + Clone + CowPageWeight, V: Clone + CowPageWeight> CowSegmentedMap<K
         {
             return;
         }
+        if let Some(growth) = &growth {
+            growth.mark_split();
+        }
         let split_after_bytes = segment_bytes / 2;
         let mut bytes = 0u128;
         let split_key = segment
@@ -871,7 +1049,10 @@ impl<K: Ord + Clone + CowPageWeight, V: Clone + CowPageWeight> CowSegmentedMap<K
         );
     }
 
-    pub fn rebalance_key(&mut self, key: &K) {
+    pub fn rebalance_key<Q: Ord + ?Sized>(&mut self, key: &Q)
+    where
+        K: Borrow<Q>,
+    {
         let Some(index) = self.segment_index(key) else {
             return;
         };
@@ -879,7 +1060,27 @@ impl<K: Ord + Clone + CowPageWeight, V: Clone + CowPageWeight> CowSegmentedMap<K
         Self::split_oversized_segment(segments, index);
     }
 
-    pub fn get_mut(&mut self, key: &K) -> Option<CowMapValueMut<'_, V>> {
+    /// Replaces an existing key's value in place (preserving the stored key
+    /// allocation, e.g. `Arc<K>`) and splits the segment if the updated value
+    /// exceeds the target segment byte budget. Returns `Err(value)` when `key`
+    /// is not present so callers can move `value` into [`Self::insert`].
+    pub fn replace_existing<Q: Ord + ?Sized>(&mut self, key: &Q, value: V) -> Result<V, V>
+    where
+        K: Borrow<Q>,
+    {
+        let Some(mut existing) = self.get_mut(key) else {
+            return Err(value);
+        };
+        let previous = std::mem::replace(&mut *existing, value);
+        drop(existing);
+        self.rebalance_key(key);
+        Ok(previous)
+    }
+
+    pub fn get_mut<Q: Ord + ?Sized>(&mut self, key: &Q) -> Option<CowMapValueMut<'_, V>>
+    where
+        K: Borrow<Q>,
+    {
         self.settle_consolidation_debt_correction();
         let index = self.segment_index(key)?;
         if !self.segments[index].contains_key(key) {
@@ -1008,6 +1209,59 @@ impl<K, V> CowSegmentedMap<K, V> {
                     .any(|other_segment| segment.shares_storage_with(other_segment))
             })
             .count()
+    }
+}
+
+/// Ordered range iterator over a [`CowSegmentedMap`] without cloning bounds
+/// or heap-allocating a boxed iterator (#2204).
+pub(crate) struct CowSegmentedRange<'a, K, V> {
+    first: Option<std::collections::btree_map::Range<'a, K, V>>,
+    middle_iter: Option<std::collections::btree_map::Iter<'a, K, V>>,
+    middle_segments: &'a [CowSegment<CowMapPage<K, V>>],
+    last: Option<std::collections::btree_map::Range<'a, K, V>>,
+}
+
+impl<'a, K, V> CowSegmentedRange<'a, K, V> {
+    const fn empty() -> Self {
+        Self {
+            first: None,
+            middle_iter: None,
+            middle_segments: &[],
+            last: None,
+        }
+    }
+}
+
+impl<'a, K, V> Iterator for CowSegmentedRange<'a, K, V> {
+    type Item = (&'a K, &'a V);
+
+    fn next(&mut self) -> Option<Self::Item> {
+        if let Some(iter) = self.first.as_mut() {
+            if let Some(item) = iter.next() {
+                return Some(item);
+            }
+            self.first = None;
+        }
+        loop {
+            if let Some(iter) = self.middle_iter.as_mut() {
+                if let Some(item) = iter.next() {
+                    return Some(item);
+                }
+                self.middle_iter = None;
+            }
+            let Some((head, tail)) = self.middle_segments.split_first() else {
+                break;
+            };
+            self.middle_segments = tail;
+            self.middle_iter = Some(head.iter());
+        }
+        if let Some(iter) = self.last.as_mut() {
+            if let Some(item) = iter.next() {
+                return Some(item);
+            }
+            self.last = None;
+        }
+        None
     }
 }
 
@@ -1168,6 +1422,379 @@ mod segmented_range_tests {
         let empty = CowSegmentedMap::<NodeId, NodeId>::default();
         assert_eq!(empty.range(&NodeId(0), &NodeId(u64::MAX)).count(), 0);
         assert_eq!(empty.range(&NodeId(0), &NodeId(u64::MAX)).rev().count(), 0);
+    }
+
+    #[test]
+    fn get_by_and_borrowed_property_index_lookups_match_owned_keys() {
+        let empty = CowSegmentedMap::<NodeId, NodeId>::default();
+        assert_eq!(empty.get_by(|k| k.cmp(&NodeId(0))), None);
+
+        let mut single = CowSegmentedMap::<NodeId, NodeId>::default();
+        single.insert(NodeId(42), NodeId(99));
+        assert_eq!(single.get_by(|k| k.cmp(&NodeId(41))), None);
+        assert_eq!(single.get_by(|k| k.cmp(&NodeId(42))), Some(&NodeId(99)));
+        assert_eq!(single.get_by(|k| k.cmp(&NodeId(43))), None);
+
+        let mut map = CowSegmentedMap::<NodeId, NodeId>::default();
+        let mut oracle = BTreeMap::new();
+        for key in (0..6_000_u64).step_by(2) {
+            map.insert(NodeId(key), NodeId(key + 1));
+            oracle.insert(NodeId(key), NodeId(key + 1));
+        }
+        assert!(map.segment_count() > 1);
+        for key in [0, 2, 510, 511, 512, 1022, 1023, 1024, 3000, 5998, 6000] {
+            assert_eq!(
+                map.get_by(|k| k.cmp(&NodeId(key))),
+                oracle.get(&NodeId(key))
+            );
+        }
+        // Check exact segment first/last boundaries across every page.
+        for segment in map.segments.iter() {
+            let (first, first_val) = segment.first_key_value().unwrap();
+            let (last, last_val) = segment.last_key_value().unwrap();
+            assert_eq!(map.get_by(|k| k.cmp(first)), Some(first_val));
+            assert_eq!(map.get_by(|k| k.cmp(last)), Some(last_val));
+            if first.0 > 0 {
+                assert_eq!(
+                    map.get_by(|k| k.cmp(&NodeId(first.0 - 1))),
+                    oracle.get(&NodeId(first.0 - 1))
+                );
+            }
+            assert_eq!(
+                map.get_by(|k| k.cmp(&NodeId(last.0 + 1))),
+                oracle.get(&NodeId(last.0 + 1))
+            );
+        }
+
+        // Borrowed single-property lookup parity across labels, interned names, and Value variants.
+        let mut prop_map = CowSegmentedMap::<(LabelId, Arc<str>, Value), NodeId>::default();
+        let l1 = LabelId(1);
+        let l2 = LabelId(2);
+        let entries = vec![
+            (l1, Arc::<str>::from("a"), Value::Null, NodeId(1)),
+            (l1, Arc::<str>::from("a"), Value::Int(1), NodeId(2)),
+            (l1, Arc::<str>::from("a"), Value::Float(-0.0), NodeId(3)),
+            (l1, Arc::<str>::from("a"), Value::Float(0.0), NodeId(4)),
+            (l1, Arc::<str>::from("a"), Value::Float(f64::NAN), NodeId(5)),
+            (
+                l1,
+                Arc::<str>::from("b"),
+                Value::String("hello".to_string()),
+                NodeId(6),
+            ),
+            (l2, Arc::<str>::from("a"), Value::Int(1), NodeId(7)),
+        ];
+        for (l, p, v, id) in &entries {
+            prop_map.insert((*l, Arc::clone(p), v.clone()), *id);
+        }
+        for (l, p, v, id) in &entries {
+            assert_eq!(prop_map.get_node_property(*l, p.as_ref(), v), Some(id));
+        }
+        assert_eq!(
+            prop_map.get_node_property(l1, "b", &Value::String("world".to_string())),
+            None
+        );
+
+        // Borrowed composite lookup parity including prefix/length/column-order distinctions.
+        let mut comp_map = CowSegmentedMap::<
+            (LabelId, crate::graph_index::CompositePropertyKey),
+            NodeId,
+        >::default();
+        let make_key = |props: &[&str], vals: Vec<Value>| {
+            crate::graph_index::CompositePropertyKey::new(
+                Arc::from(props.iter().map(|s| (*s).to_string()).collect::<Vec<_>>()),
+                vals,
+            )
+        };
+        let comp_entries = vec![
+            (l1, vec![("a".to_string(), Value::Int(1))], NodeId(10)),
+            (
+                l1,
+                vec![
+                    ("a".to_string(), Value::Int(1)),
+                    ("b".to_string(), Value::String("x".to_string())),
+                ],
+                NodeId(11),
+            ),
+            (
+                l1,
+                vec![
+                    ("b".to_string(), Value::String("x".to_string())),
+                    ("a".to_string(), Value::Int(1)),
+                ],
+                NodeId(12),
+            ),
+            (l2, vec![("a".to_string(), Value::Int(1))], NodeId(13)),
+        ];
+        for (l, preds, id) in &comp_entries {
+            let props: Vec<&str> = preds.iter().map(|(k, _)| k.as_str()).collect();
+            let vals: Vec<Value> = preds.iter().map(|(_, v)| v.clone()).collect();
+            comp_map.insert((*l, make_key(&props, vals)), *id);
+        }
+        for (l, preds, id) in &comp_entries {
+            assert_eq!(
+                comp_map.get_composite_property(*l, preds.as_slice()),
+                Some(id)
+            );
+        }
+        let wrong_order_preds = [
+            ("a".to_string(), Value::Int(1)),
+            ("b".to_string(), Value::String("y".to_string())),
+        ];
+        assert_eq!(
+            comp_map.get_composite_property(l1, wrong_order_preds.as_slice()),
+            None
+        );
+    }
+}
+
+impl<V> CowSegmentedMap<(LabelId, Arc<str>, Value), V> {
+    /// Zero-allocation, zero-`unsafe` point lookup in `O(log segments + log seg_len)`
+    /// using static page-directory comparison and borrowed `BTreeMap::get`.
+    #[inline]
+    pub(crate) fn get_node_property(
+        &self,
+        label_id: LabelId,
+        property: &str,
+        value: &Value,
+    ) -> Option<&V> {
+        let index = self.segment_index_by(|last_key| {
+            (last_key.0, last_key.1.as_ref(), &last_key.2) < (label_id, property, value)
+        })?;
+        let probe = (label_id, property, value);
+        self.segments[index].get(&probe as &dyn NodePropertyIndexLookup)
+    }
+}
+
+impl<V> CowSegmentedMap<(LabelId, crate::graph_index::CompositePropertyKey), V> {
+    /// Zero-allocation, zero-`unsafe` composite point lookup in
+    /// `O(log segments + log seg_len)` using static page-directory comparison
+    /// and borrowed `BTreeMap::get`.
+    #[inline]
+    pub(crate) fn get_composite_property(
+        &self,
+        label_id: LabelId,
+        predicates: &[(String, Value)],
+    ) -> Option<&V> {
+        let index = self.segment_index_by(|(cand_label, cand_key)| {
+            cmp_composite_key_to_preds(*cand_label, cand_key, label_id, predicates)
+                == std::cmp::Ordering::Less
+        })?;
+        let probe = (label_id, predicates);
+        self.segments[index].get(&probe as &dyn CompositePropertyIndexLookup)
+    }
+}
+
+#[inline]
+fn cmp_composite_key_to_preds(
+    cand_label: LabelId,
+    cand_key: &crate::graph_index::CompositePropertyKey,
+    target_label: LabelId,
+    target_preds: &[(String, Value)],
+) -> std::cmp::Ordering {
+    use std::cmp::Ordering;
+    let ord = cand_label.cmp(&target_label);
+    if ord != Ordering::Equal {
+        return ord;
+    }
+    for (cand_prop, (target_prop, _)) in cand_key.properties.iter().zip(target_preds.iter()) {
+        let prop_ord = cand_prop.as_str().cmp(target_prop.as_str());
+        if prop_ord != Ordering::Equal {
+            return prop_ord;
+        }
+    }
+    let len_ord = cand_key.properties.len().cmp(&target_preds.len());
+    if len_ord != Ordering::Equal {
+        return len_ord;
+    }
+    for (cand_val, (_, target_val)) in cand_key.values.iter().zip(target_preds.iter()) {
+        let val_ord = cand_val.cmp(target_val);
+        if val_ord != Ordering::Equal {
+            return val_ord;
+        }
+    }
+    cand_key.values.len().cmp(&target_preds.len())
+}
+
+/// Zero-allocation borrowed lookup key matching `(LabelId, Arc<str>, Value)`
+/// ordering bit-for-bit for `CowSegmentedMap::get` (`O(log segments + log seg_len)`).
+pub(crate) trait NodePropertyIndexLookup {
+    fn key_label(&self) -> LabelId;
+    fn key_property(&self) -> &str;
+    fn key_value(&self) -> &Value;
+}
+
+impl PartialEq for dyn NodePropertyIndexLookup + '_ {
+    #[inline]
+    fn eq(&self, other: &Self) -> bool {
+        self.cmp(other) == std::cmp::Ordering::Equal
+    }
+}
+
+impl Eq for dyn NodePropertyIndexLookup + '_ {}
+
+impl PartialOrd for dyn NodePropertyIndexLookup + '_ {
+    #[inline]
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl Ord for dyn NodePropertyIndexLookup + '_ {
+    #[inline]
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        self.key_label()
+            .cmp(&other.key_label())
+            .then_with(|| self.key_property().cmp(other.key_property()))
+            .then_with(|| self.key_value().cmp(other.key_value()))
+    }
+}
+
+impl NodePropertyIndexLookup for (LabelId, Arc<str>, Value) {
+    #[inline]
+    fn key_label(&self) -> LabelId {
+        self.0
+    }
+    #[inline]
+    fn key_property(&self) -> &str {
+        self.1.as_ref()
+    }
+    #[inline]
+    fn key_value(&self) -> &Value {
+        &self.2
+    }
+}
+
+impl NodePropertyIndexLookup for (LabelId, &str, &Value) {
+    #[inline]
+    fn key_label(&self) -> LabelId {
+        self.0
+    }
+    #[inline]
+    fn key_property(&self) -> &str {
+        self.1
+    }
+    #[inline]
+    fn key_value(&self) -> &Value {
+        self.2
+    }
+}
+
+impl<'a> Borrow<dyn NodePropertyIndexLookup + 'a> for (LabelId, Arc<str>, Value) {
+    #[inline]
+    fn borrow(&self) -> &(dyn NodePropertyIndexLookup + 'a) {
+        self
+    }
+}
+
+/// Zero-allocation borrowed lookup key matching `(LabelId, CompositePropertyKey)`
+/// ordering bit-for-bit for `CowSegmentedMap::get` (`O(log segments + log seg_len)`).
+pub(crate) trait CompositePropertyIndexLookup {
+    fn label_id(&self) -> LabelId;
+    fn properties_len(&self) -> usize;
+    fn property(&self, index: usize) -> &str;
+    fn values_len(&self) -> usize;
+    fn value(&self, index: usize) -> &Value;
+}
+
+impl PartialEq for dyn CompositePropertyIndexLookup + '_ {
+    #[inline]
+    fn eq(&self, other: &Self) -> bool {
+        self.cmp(other) == std::cmp::Ordering::Equal
+    }
+}
+
+impl Eq for dyn CompositePropertyIndexLookup + '_ {}
+
+impl PartialOrd for dyn CompositePropertyIndexLookup + '_ {
+    #[inline]
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl Ord for dyn CompositePropertyIndexLookup + '_ {
+    #[inline]
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        use std::cmp::Ordering;
+        let ord = self.label_id().cmp(&other.label_id());
+        if ord != Ordering::Equal {
+            return ord;
+        }
+        let common_props = self.properties_len().min(other.properties_len());
+        for i in 0..common_props {
+            let prop_ord = self.property(i).cmp(other.property(i));
+            if prop_ord != Ordering::Equal {
+                return prop_ord;
+            }
+        }
+        let prop_len_ord = self.properties_len().cmp(&other.properties_len());
+        if prop_len_ord != Ordering::Equal {
+            return prop_len_ord;
+        }
+        let common_vals = self.values_len().min(other.values_len());
+        for i in 0..common_vals {
+            let val_ord = self.value(i).cmp(other.value(i));
+            if val_ord != Ordering::Equal {
+                return val_ord;
+            }
+        }
+        self.values_len().cmp(&other.values_len())
+    }
+}
+
+impl CompositePropertyIndexLookup for (LabelId, crate::graph_index::CompositePropertyKey) {
+    #[inline]
+    fn label_id(&self) -> LabelId {
+        self.0
+    }
+    #[inline]
+    fn properties_len(&self) -> usize {
+        self.1.properties.len()
+    }
+    #[inline]
+    fn property(&self, index: usize) -> &str {
+        self.1.properties[index].as_str()
+    }
+    #[inline]
+    fn values_len(&self) -> usize {
+        self.1.values.len()
+    }
+    #[inline]
+    fn value(&self, index: usize) -> &Value {
+        &self.1.values[index]
+    }
+}
+
+impl CompositePropertyIndexLookup for (LabelId, &[(String, Value)]) {
+    #[inline]
+    fn label_id(&self) -> LabelId {
+        self.0
+    }
+    #[inline]
+    fn properties_len(&self) -> usize {
+        self.1.len()
+    }
+    #[inline]
+    fn property(&self, index: usize) -> &str {
+        self.1[index].0.as_str()
+    }
+    #[inline]
+    fn values_len(&self) -> usize {
+        self.1.len()
+    }
+    #[inline]
+    fn value(&self, index: usize) -> &Value {
+        &self.1[index].1
+    }
+}
+
+impl<'a> Borrow<dyn CompositePropertyIndexLookup + 'a>
+    for (LabelId, crate::graph_index::CompositePropertyKey)
+{
+    #[inline]
+    fn borrow(&self) -> &(dyn CompositePropertyIndexLookup + 'a) {
+        self
     }
 }
 

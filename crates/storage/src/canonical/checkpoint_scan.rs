@@ -27,6 +27,12 @@ use crate::background::{
 };
 use crate::scan::{CheckpointRangeReadError, CheckpointRangeReadProgress};
 
+/// Bound retained admitted bytes held in one canonical segment batch when the
+/// segment references spilled properties, so a compact segment of spill
+/// pointers (including large scalar lists/maps) cannot inflate into hundreds
+/// of MiB of decoded allocations at once.
+const SPILLED_SEGMENT_BATCH_DECODED_BYTES: usize = 4 * 1024 * 1024;
+
 pub(crate) trait CheckpointCanonicalRecord: Sized {
     const KIND: CanonicalSegmentKind;
     fn decode(
@@ -92,8 +98,11 @@ struct SegmentLoad<T> {
     pending_record: Option<CheckpointVectorPush<CheckpointRecord<T>>>,
     bytes: Option<CheckpointBytes>,
     range_read: Option<CheckpointRangeReadProgress>,
+    framing_check: Option<SegmentRecordCursor>,
+    framing_validated: bool,
     framing: Option<SegmentRecordCursor>,
     frame: Option<SegmentRecordFrame>,
+    decoded_batch_bytes: usize,
     validated: bool,
     allocation: Option<CheckpointDecodeContext>,
 }
@@ -105,8 +114,11 @@ impl<T> Default for SegmentLoad<T> {
             pending_record: None,
             bytes: None,
             range_read: None,
+            framing_check: None,
+            framing_validated: false,
             framing: None,
             frame: None,
+            decoded_batch_bytes: 0,
             validated: false,
             allocation: None,
         }
@@ -330,8 +342,11 @@ impl<T: CheckpointCanonicalRecord> CheckpointCanonicalCursor<T> {
                 return Ok(None);
             }
             self.current = self.load(reader, work)?;
-            self.loading = SegmentLoad::default();
-            self.pending_descriptor = None;
+            self.loading.decoded_batch_bytes = 0;
+            if self.loading.validated {
+                self.loading = SegmentLoad::default();
+                self.pending_descriptor = None;
+            }
         }
     }
 }
@@ -406,6 +421,38 @@ impl<T: CheckpointCanonicalRecord> SegmentLoad<T> {
             }
         }
         let bytes = self.bytes.as_ref().expect("verified segment bytes");
+        let bound_spilled_batches = reader.record_property_spills().is_some();
+        if bound_spilled_batches && !self.framing_validated {
+            if self.framing_check.is_none() {
+                let unit = context.start_unit()?;
+                self.framing_check = Some(SegmentRecordCursor::new(
+                    bytes,
+                    reader.manifest.generation,
+                    descriptor,
+                )?);
+                unit.finish();
+            }
+            loop {
+                let unit = context.start_unit()?;
+                let next = self
+                    .framing_check
+                    .as_ref()
+                    .expect("segment framing validation")
+                    .next(bytes, descriptor)?;
+                if let Some(frame) = next {
+                    self.framing_check
+                        .as_mut()
+                        .expect("segment framing validation")
+                        .accept(frame);
+                }
+                unit.finish();
+                if next.is_none() {
+                    self.framing_check = None;
+                    self.framing_validated = true;
+                    break;
+                }
+            }
+        }
         if self.framing.is_none() {
             let unit = context.start_unit()?;
             self.framing = Some(SegmentRecordCursor::new(
@@ -447,8 +494,18 @@ impl<T: CheckpointCanonicalRecord> SegmentLoad<T> {
                     .expect("segment framing")
                     .accept(frame);
                 self.frame = None;
+                if bound_spilled_batches && let Some(last) = self.records.last() {
+                    self.decoded_batch_bytes = self
+                        .decoded_batch_bytes
+                        .saturating_add(last.retained_admitted_bytes());
+                }
             }
             result.map_err(|error| CanonicalSegmentError::Source(error.to_string()))?;
+            if bound_spilled_batches
+                && self.decoded_batch_bytes >= SPILLED_SEGMENT_BATCH_DECODED_BYTES
+            {
+                break;
+            }
         }
         context.checkpoint()?;
         Ok(())

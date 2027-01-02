@@ -92,6 +92,7 @@ fn write_projection(output: &mut String, item: &Projection) {
     output.push(')');
 }
 
+#[cfg_attr(not(target_arch = "wasm32"), stacksafe::stacksafe)]
 pub fn write_projection_expression(output: &mut String, expression: &ProjectionExpression) {
     match expression {
         ProjectionExpression::Case {
@@ -182,8 +183,16 @@ pub fn write_projection_expression(output: &mut String, expression: &ProjectionE
             }
             output.push(')');
         }
-        ProjectionExpression::JsonString { expression, path } => {
-            output.push_str("json_string(");
+        ProjectionExpression::JsonString {
+            expression,
+            path,
+            null_on_error,
+        } => {
+            output.push_str(if *null_on_error {
+                "try_json_string("
+            } else {
+                "json_string("
+            });
             write_projection_expression(output, expression);
             output.push(',');
             write_identifier(output, path);
@@ -193,8 +202,13 @@ pub fn write_projection_expression(output: &mut String, expression: &ProjectionE
             expression,
             path,
             null_on_non_scalar,
+            null_on_error,
         } => {
-            output.push_str("json_value(");
+            output.push_str(if *null_on_error {
+                "try_json_value("
+            } else {
+                "json_value("
+            });
             write_projection_expression(output, expression);
             output.push(',');
             write_identifier(output, path);
@@ -479,6 +493,17 @@ pub fn write_projection_expression(output: &mut String, expression: &ProjectionE
             }
             output.push(')');
         }
+        ProjectionExpression::ListQuantifier(quantifier) => {
+            output.push_str("list_quantifier(");
+            output.push_str(quantifier.quantifier.function_name());
+            output.push(',');
+            write_identifier(output, &quantifier.variable);
+            output.push(',');
+            write_projection_expression(output, &quantifier.list);
+            output.push_str(",where=");
+            write_projection_expression(output, &quantifier.predicate);
+            output.push(')');
+        }
         ProjectionExpression::NumericFunction { function, argument } => {
             output.push_str("numeric_function(");
             output.push_str(function.function_name());
@@ -558,6 +583,9 @@ pub fn write_projection_expression(output: &mut String, expression: &ProjectionE
             output.push_str(",where=");
             if let Some(predicate) = &pattern.predicate {
                 write_projection_expression(output, predicate);
+            }
+            if let Some((direction, limit)) = pattern.per_input_top {
+                output.push_str(&format!(",per_input_top={direction:?}/{limit}"));
             }
             output.push_str(",map=");
             if let Some(projection) = &pattern.projection {
@@ -740,11 +768,12 @@ pub(super) fn write_sort_list(output: &mut String, items: &[SortItem]) {
 mod tests {
     use super::*;
 
-    fn json_value_fingerprint(null_on_non_scalar: bool) -> String {
+    fn json_value_fingerprint(null_on_non_scalar: bool, null_on_error: bool) -> String {
         let expression = ProjectionExpression::JsonValue {
             expression: Box::new(ProjectionExpression::Column("metadata".into())),
             path: "$.state".into(),
             null_on_non_scalar,
+            null_on_error,
         };
         let mut output = String::new();
         write_projection_expression(&mut output, &expression);
@@ -753,26 +782,48 @@ mod tests {
 
     #[test]
     fn json_string_has_a_distinct_fingerprint() {
-        let expression = ProjectionExpression::JsonString {
-            expression: Box::new(ProjectionExpression::Column("metadata".into())),
-            path: "$.state".into(),
+        let strict = {
+            let expression = ProjectionExpression::JsonString {
+                expression: Box::new(ProjectionExpression::Column("metadata".into())),
+                path: "$.state".into(),
+                null_on_error: false,
+            };
+            let mut fingerprint = String::new();
+            write_projection_expression(&mut fingerprint, &expression);
+            fingerprint
         };
-        let mut fingerprint = String::new();
-        write_projection_expression(&mut fingerprint, &expression);
-        assert!(fingerprint.starts_with("json_string("), "{fingerprint}");
-        assert_ne!(fingerprint, json_value_fingerprint(false));
-        assert_ne!(fingerprint, json_value_fingerprint(true));
+        let tolerant = {
+            let expression = ProjectionExpression::JsonString {
+                expression: Box::new(ProjectionExpression::Column("metadata".into())),
+                path: "$.state".into(),
+                null_on_error: true,
+            };
+            let mut fingerprint = String::new();
+            write_projection_expression(&mut fingerprint, &expression);
+            fingerprint
+        };
+        assert!(strict.starts_with("json_string("), "{strict}");
+        assert!(tolerant.starts_with("try_json_string("), "{tolerant}");
+        assert_ne!(strict, tolerant);
+        assert_ne!(strict, json_value_fingerprint(false, false));
+        assert_ne!(strict, json_value_fingerprint(true, false));
+        assert_ne!(strict, json_value_fingerprint(false, true));
+        assert_ne!(tolerant, json_value_fingerprint(false, true));
     }
 
     #[test]
     fn json_value_nonscalar_mode_has_a_distinct_fingerprint() {
-        let strict = json_value_fingerprint(false);
-        let null_on_non_scalar = json_value_fingerprint(true);
+        let strict = json_value_fingerprint(false, false);
+        let null_on_non_scalar = json_value_fingerprint(true, false);
+        let tolerant = json_value_fingerprint(false, true);
         assert_ne!(strict, null_on_non_scalar);
+        assert_ne!(strict, tolerant);
+        assert_ne!(null_on_non_scalar, tolerant);
         assert!(!strict.contains("null on nonscalar"), "{strict}");
         assert!(
             null_on_non_scalar.contains("null on nonscalar"),
             "{null_on_non_scalar}"
         );
+        assert!(tolerant.starts_with("try_json_value("), "{tolerant}");
     }
 }

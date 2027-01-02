@@ -1,0 +1,93 @@
+name: Linux CI
+
+on:
+  pull_request:
+    branches: [main, 'feat/**', 'fix/**', 'release/**', 'v[0-9]**']
+  merge_group:
+  push:
+    branches: [main]
+  schedule:
+    - cron: '17 2 * * 6'
+    - cron: '17 3 * * 6'
+    - cron: '17 4 * * 6'
+    - cron: '23 19 * * *'
+    - cron: '17 17 * * *'
+  workflow_dispatch:
+    inputs:
+      lane:
+        description: Main suite or an individual scheduled workload
+        type: choice
+        options: [all, supply, asan, soak, daily, perf]
+        default: all
+
+permissions:
+  contents: read
+
+concurrency:
+  group: linux-ci-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  plan:
+    runs-on: ubuntu-24.04
+    outputs:
+      jobs: ${{ steps.plan.outputs.jobs }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          fetch-depth: 2
+          persist-credentials: false
+      - run: python3 -B scripts/linux-ci/test_plan.py
+      - id: plan
+        env:
+          BEFORE: ${{ github.event.before }}
+          CRON: ${{ github.event.schedule }}
+          MANUAL: ${{ inputs.lane }}
+        run: python3 scripts/linux-ci/plan.py >> "$GITHUB_OUTPUT"
+
+  linux:
+    needs: plan
+    name: Linux / ${{ matrix.lane }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 300
+    strategy:
+      fail-fast: false
+      matrix:
+        lane: ${{ fromJSON(needs.plan.outputs.jobs) }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - uses: bazel-contrib/setup-bazel@f34d6a05eae3c24acab7fa54587492daeaeffdab # 0.19.2
+        if: "!contains(fromJSON('[\"lint\",\"supply\",\"asan\",\"perf\"]'), matrix.lane)"
+        with:
+          bazelisk-cache: true
+          repository-cache: true
+          disk-cache: false
+      - name: Run selected workload
+        env:
+          ARTIFACTS: ${{ runner.temp }}/evidence
+          LANE: ${{ matrix.lane }}
+        run: |
+          mkdir -p "$ARTIFACTS"
+          git rev-parse HEAD > "$ARTIFACTS/revision.txt"
+          scripts/linux-ci/run.sh "$LANE" 2>&1 | tee "$ARTIFACTS/command.log"
+        shell: bash
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        if: always()
+        with:
+          name: linux-${{ matrix.lane }}-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/evidence
+          if-no-files-found: error
+          retention-days: 14
+
+  required:
+    name: ${{ (github.event_name == 'pull_request' || github.event_name == 'merge_group') && 'HawDB Linux CI' || 'Linux run summary' }}
+    if: always()
+    needs: [plan, linux]
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Require the plan and every selected lane
+        run: |
+          test "${{ needs.plan.result }}" = success
+          test "${{ needs.linux.result }}" = success

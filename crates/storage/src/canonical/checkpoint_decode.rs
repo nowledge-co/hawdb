@@ -18,7 +18,7 @@
 
 use super::*;
 use crate::background::CheckpointAllocationOwner;
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::mem::{align_of, size_of};
 use std::ptr::NonNull;
 
@@ -33,6 +33,7 @@ pub(crate) struct CheckpointRecord<T> {
     // Destroy data before its inventory, including after execution closes.
     record: T,
     _memory: CheckpointAllocationOwner,
+    admitted_bytes: usize,
 }
 
 impl<T> std::ops::Deref for CheckpointRecord<T> {
@@ -50,6 +51,13 @@ impl<T> std::borrow::Borrow<T> for CheckpointRecord<T> {
 }
 
 impl<T> CheckpointRecord<T> {
+    /// Total memory retained by this decoded record: every heap allocation
+    /// admitted during decoding (including list/map/set containers, keys,
+    /// strings, bytes, vectors, and nested values) plus the inline record slot.
+    pub(crate) fn retained_admitted_bytes(&self) -> usize {
+        self.admitted_bytes.saturating_add(size_of::<Self>())
+    }
+
     // Compatibility adapters for the original plain-record regression probes.
     // Production estimation retains this wrapper through its final borrow.
     #[cfg(test)]
@@ -61,6 +69,7 @@ impl<T> CheckpointRecord<T> {
 struct Decoder<'a> {
     work: &'a CheckpointWorkContext,
     memory: RefCell<CheckpointAllocationOwner>,
+    admitted_bytes: Cell<usize>,
 }
 
 impl<'a> Decoder<'a> {
@@ -68,11 +77,14 @@ impl<'a> Decoder<'a> {
         Self {
             work,
             memory: RefCell::new(CheckpointAllocationOwner::default()),
+            admitted_bytes: Cell::new(0),
         }
     }
 
     fn reserve(&self, bytes: usize) -> Result<(), CanonicalSegmentError> {
         self.memory.borrow_mut().reserve(bytes, self.work)?;
+        self.admitted_bytes
+            .set(self.admitted_bytes.get().saturating_add(bytes));
         Ok(())
     }
 
@@ -90,20 +102,26 @@ impl<'a> Decoder<'a> {
         Ok(CheckpointRecord {
             record,
             _memory: self.memory.into_inner(),
+            admitted_bytes: self.admitted_bytes.get(),
         })
     }
 
-    fn bytes(&self, input: &[u8]) -> Result<Vec<u8>, CanonicalSegmentError> {
+    fn reserve_bytes(&self, len: usize) -> Result<Vec<u8>, CanonicalSegmentError> {
         let unit = self.work.start_unit()?;
-        self.reserve(input.len())?;
+        self.reserve(len)?;
         let mut output = Vec::new();
         output
-            .try_reserve_exact(input.len())
-            .map_err(|e| self.allocation(e, input.len()))?;
-        if output.capacity() != input.len() {
-            return Err(self.allocation("canonical byte capacity exceeds admission", input.len()));
+            .try_reserve_exact(len)
+            .map_err(|e| self.allocation(e, len))?;
+        if output.capacity() != len {
+            return Err(self.allocation("canonical byte capacity exceeds admission", len));
         }
         unit.finish();
+        Ok(output)
+    }
+
+    fn bytes(&self, input: &[u8]) -> Result<Vec<u8>, CanonicalSegmentError> {
+        let mut output = self.reserve_bytes(input.len())?;
         for chunk in input.chunks(64 * 1024) {
             let unit = self.work.start_unit()?;
             output.extend_from_slice(chunk);
@@ -250,6 +268,10 @@ impl record_decode::Decoder for Decoder<'_> {
 
     fn bytes(&self, bytes: &[u8]) -> Result<Vec<u8>, CanonicalSegmentError> {
         self.bytes(bytes)
+    }
+
+    fn reserve_bytes(&self, len: usize) -> Result<Vec<u8>, CanonicalSegmentError> {
+        self.reserve_bytes(len)
     }
 
     fn list(&self, count: usize) -> Result<Vec<Value>, CanonicalSegmentError> {

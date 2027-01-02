@@ -15,19 +15,36 @@
 use crate::RuntimeCapability;
 use std::fmt::{Display, Formatter};
 
+mod disk_capacity;
+pub use disk_capacity::{DiskCapacityError, DiskCapacityErrorKind, DiskCapacityRecovery};
 mod resource;
-pub use resource::{ResourceBudgetError, ResourceBudgetKind, ResourceBudgetScope};
+pub use resource::{
+    MemoryClass, ResourceBudgetError, ResourceBudgetKind, ResourceBudgetOption, ResourceBudgetScope,
+};
 mod transaction;
 pub use transaction::{
-    TransactionRetryError, TransactionRetryReason, GRAPH_CHANGE_COMMIT_EPOCH_CONFLICT_KEY,
+    DeadlockWaitEdge, TransactionRetryError, TransactionRetryReason,
+    GRAPH_CHANGE_COMMIT_EPOCH_CONFLICT_KEY,
 };
 mod storage_format;
+mod storage_upgrade;
 pub use storage_format::{
-    StorageFormatError, APPEND_WAL_FORMAT, LOGICAL_DUMP_FORMAT,
-    RELATIONAL_CHECKPOINT_LAYOUT_FORMAT, RELATIONAL_DURABLE_CODEC_FORMAT,
-    RELATIONAL_ROW_PAGE_FORMAT, RELATIONAL_SCHEMA_FORMAT, SEARCH_PROJECTION_MANIFEST_FORMAT,
-    STORAGE_MANIFEST_FORMAT, WAL_FILE_FORMAT,
+    parse_versioned_magic, parse_versioned_magic_with_suffix, StorageFormatError, VersionedMagic,
+    APPEND_TABLE_MANIFEST_FORMAT, APPEND_TABLE_SEGMENT_FORMAT, APPEND_WAL_FORMAT,
+    BRANCH_ABANDONMENT_FORMAT, BRANCH_CATALOG_FORMAT, BRANCH_HEAD_FORMAT, BRANCH_ROOT_PINS_FORMAT,
+    CANONICAL_ADJACENCY_FORMAT, CANONICAL_SEGMENT_FORMAT, CHECKPOINT_BLOCK_DESCRIPTOR_FORMAT,
+    CHECKPOINT_BLOCK_FORMAT, CHECKPOINT_BLOCK_MANIFEST_FORMAT, CHECKPOINT_BLOCK_TABLE_FORMAT,
+    COLUMN_GROUP_FORMAT, DISKANN_ARTIFACT_FORMAT, GRAPH_DESCRIPTOR_PAGE_FORMAT,
+    GRAPH_DESCRIPTOR_REF_RUN_FORMAT, IMMUTABLE_INDEX_PAGE_FORMAT, LOGICAL_DUMP_FORMAT,
+    PROJECTION_GENERATION_FORMAT, PROPERTY_PROJECTION_FORMAT, PROPERTY_SPILL_FORMAT,
+    RELATIONAL_CHECKPOINT_LAYOUT_FORMAT, RELATIONAL_DELTA_FORMAT, RELATIONAL_DURABLE_CODEC_FORMAT,
+    RELATIONAL_INDEX_SHADOW_FORMAT, RELATIONAL_OVERFLOW_FORMAT, RELATIONAL_ROW_PAGE_FORMAT,
+    RELATIONAL_SCHEMA_FORMAT, SEALED_ROOT_FORMAT, SEARCH_GENERATION_METADATA_FORMAT,
+    SEARCH_POSTINGS_FORMAT, SEARCH_PROJECTION_MANIFEST_FORMAT, SEARCH_VECTOR_SEGMENT_FORMAT,
+    STABLE_IDENTITY_FORMAT, STORAGE_MANIFEST_FORMAT, VECTOR_QUANTIZATION_FORMAT, WAL_FENCE_FORMAT,
+    WAL_FILE_FORMAT,
 };
+pub use storage_upgrade::StorageUpgradeError;
 mod admission;
 mod checkpoint_capture;
 mod out_of_core_delta;
@@ -235,6 +252,170 @@ impl SearchProjectionBatchBudget {
     }
 }
 
+/// The artifact a [`HawDBError::SearchProjectionIntegrity`] names. Either
+/// field may be empty when the reader does not know it.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct SearchProjectionArtifact {
+    /// What the artifact is (for example `segment_payload`, `lexical_block`).
+    pub kind: String,
+    /// The artifact's file name or path, when known.
+    pub path: String,
+}
+
+/// Closed identifier for the WAL recovery step that raised
+/// [`HawDBError::WalRecoveryIo`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum WalRecoveryOperation {
+    OpenWalForRepair,
+    TruncateWal,
+    SynchronizeRepairedWal,
+    SynchronizeWalDirectory,
+    CreateEvidenceDirectory,
+    SynchronizeDoctorDirectory,
+    SynchronizeQuarantineDirectory,
+    OpenWalSuffix,
+    SeekWalSuffix,
+    CreateSuffixEvidence,
+    WriteSuffixEvidence,
+    FlushSuffixEvidence,
+    SynchronizeSuffixEvidence,
+    PublishSuffixEvidence,
+    ReopenSuffixEvidence,
+    FinishSuffixEvidenceBarrier,
+    SynchronizeSuffixDirectory,
+    ReopenRepairedWal,
+    FinishRepairedWalBarrier,
+    RetirePendingAudit,
+    SynchronizeRetiredAudit,
+    OpenRetainedPrefix,
+    OpenSuffixForValidation,
+    InspectSuffixEvidence,
+    ReadRetainedPrefix,
+    ReadSuffixEvidence,
+    CreateAuditDirectory,
+    CreateAudit,
+    WriteAudit,
+    SynchronizeAudit,
+    PublishAudit,
+}
+
+impl WalRecoveryOperation {
+    /// Every WAL recovery operation in declaration order.
+    pub const ALL: &'static [Self] = &[
+        Self::OpenWalForRepair,
+        Self::TruncateWal,
+        Self::SynchronizeRepairedWal,
+        Self::SynchronizeWalDirectory,
+        Self::CreateEvidenceDirectory,
+        Self::SynchronizeDoctorDirectory,
+        Self::SynchronizeQuarantineDirectory,
+        Self::OpenWalSuffix,
+        Self::SeekWalSuffix,
+        Self::CreateSuffixEvidence,
+        Self::WriteSuffixEvidence,
+        Self::FlushSuffixEvidence,
+        Self::SynchronizeSuffixEvidence,
+        Self::PublishSuffixEvidence,
+        Self::ReopenSuffixEvidence,
+        Self::FinishSuffixEvidenceBarrier,
+        Self::SynchronizeSuffixDirectory,
+        Self::ReopenRepairedWal,
+        Self::FinishRepairedWalBarrier,
+        Self::RetirePendingAudit,
+        Self::SynchronizeRetiredAudit,
+        Self::OpenRetainedPrefix,
+        Self::OpenSuffixForValidation,
+        Self::InspectSuffixEvidence,
+        Self::ReadRetainedPrefix,
+        Self::ReadSuffixEvidence,
+        Self::CreateAuditDirectory,
+        Self::CreateAudit,
+        Self::WriteAudit,
+        Self::SynchronizeAudit,
+        Self::PublishAudit,
+    ];
+
+    /// Stable `snake_case` diagnostic identifier.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::OpenWalForRepair => "open_wal_for_repair",
+            Self::TruncateWal => "truncate_wal",
+            Self::SynchronizeRepairedWal => "synchronize_repaired_wal",
+            Self::SynchronizeWalDirectory => "synchronize_wal_directory",
+            Self::CreateEvidenceDirectory => "create_evidence_directory",
+            Self::SynchronizeDoctorDirectory => "synchronize_doctor_directory",
+            Self::SynchronizeQuarantineDirectory => "synchronize_quarantine_directory",
+            Self::OpenWalSuffix => "open_wal_suffix",
+            Self::SeekWalSuffix => "seek_wal_suffix",
+            Self::CreateSuffixEvidence => "create_suffix_evidence",
+            Self::WriteSuffixEvidence => "write_suffix_evidence",
+            Self::FlushSuffixEvidence => "flush_suffix_evidence",
+            Self::SynchronizeSuffixEvidence => "synchronize_suffix_evidence",
+            Self::PublishSuffixEvidence => "publish_suffix_evidence",
+            Self::ReopenSuffixEvidence => "reopen_suffix_evidence",
+            Self::FinishSuffixEvidenceBarrier => "finish_suffix_evidence_barrier",
+            Self::SynchronizeSuffixDirectory => "synchronize_suffix_directory",
+            Self::ReopenRepairedWal => "reopen_repaired_wal",
+            Self::FinishRepairedWalBarrier => "finish_repaired_wal_barrier",
+            Self::RetirePendingAudit => "retire_pending_audit",
+            Self::SynchronizeRetiredAudit => "synchronize_retired_audit",
+            Self::OpenRetainedPrefix => "open_retained_prefix",
+            Self::OpenSuffixForValidation => "open_suffix_for_validation",
+            Self::InspectSuffixEvidence => "inspect_suffix_evidence",
+            Self::ReadRetainedPrefix => "read_retained_prefix",
+            Self::ReadSuffixEvidence => "read_suffix_evidence",
+            Self::CreateAuditDirectory => "create_audit_directory",
+            Self::CreateAudit => "create_audit",
+            Self::WriteAudit => "write_audit",
+            Self::SynchronizeAudit => "synchronize_audit",
+            Self::PublishAudit => "publish_audit",
+        }
+    }
+
+    /// Human-readable operation phrase preserved verbatim in [`HawDBError::WalRecoveryIo`] `Display`.
+    pub const fn display_name(self) -> &'static str {
+        match self {
+            Self::OpenWalForRepair => "open WAL for repair",
+            Self::TruncateWal => "truncate WAL",
+            Self::SynchronizeRepairedWal => "synchronize repaired WAL",
+            Self::SynchronizeWalDirectory => "synchronize WAL directory",
+            Self::CreateEvidenceDirectory => "create evidence directory",
+            Self::SynchronizeDoctorDirectory => "synchronize doctor directory",
+            Self::SynchronizeQuarantineDirectory => "synchronize quarantine directory",
+            Self::OpenWalSuffix => "open WAL suffix",
+            Self::SeekWalSuffix => "seek WAL suffix",
+            Self::CreateSuffixEvidence => "create suffix evidence",
+            Self::WriteSuffixEvidence => "write suffix evidence",
+            Self::FlushSuffixEvidence => "flush suffix evidence",
+            Self::SynchronizeSuffixEvidence => "synchronize suffix evidence",
+            Self::PublishSuffixEvidence => "publish suffix evidence",
+            Self::ReopenSuffixEvidence => "reopen suffix evidence",
+            Self::FinishSuffixEvidenceBarrier => "finish suffix evidence barrier",
+            Self::SynchronizeSuffixDirectory => "synchronize suffix directory",
+            Self::ReopenRepairedWal => "reopen repaired WAL",
+            Self::FinishRepairedWalBarrier => "finish repaired WAL barrier",
+            Self::RetirePendingAudit => "retire pending audit",
+            Self::SynchronizeRetiredAudit => "synchronize retired audit",
+            Self::OpenRetainedPrefix => "open retained prefix",
+            Self::OpenSuffixForValidation => "open suffix for validation",
+            Self::InspectSuffixEvidence => "inspect suffix evidence",
+            Self::ReadRetainedPrefix => "read retained prefix",
+            Self::ReadSuffixEvidence => "read suffix evidence",
+            Self::CreateAuditDirectory => "create audit directory",
+            Self::CreateAudit => "create audit",
+            Self::WriteAudit => "write audit",
+            Self::SynchronizeAudit => "synchronize audit",
+            Self::PublishAudit => "publish audit",
+        }
+    }
+}
+
+impl Display for WalRecoveryOperation {
+    fn fmt(&self, formatter: &mut Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(self.display_name())
+    }
+}
+
 /// Not exhaustive: new variants are not breaking changes, so matches outside
 /// this crate need a fallback arm (#2054).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -243,6 +424,7 @@ pub enum HawDBError {
     Parse(String),
     Semantic(String),
     Storage(String),
+    DiskCapacity(DiskCapacityError),
     /// A relational constraint violation, such as a duplicate key or a NULL
     /// in a NOT NULL column. It displays as `Storage` or `Execution` would,
     /// by `surface`; `message` is the relational text after that prefix.
@@ -260,12 +442,14 @@ pub enum HawDBError {
     StorageIntegrity(String),
     /// Recovery IO may have completed an effect; reopen to resume its audit.
     WalRecoveryIo {
-        operation: &'static str,
+        operation: WalRecoveryOperation,
         kind: std::io::ErrorKind,
         os_code: Option<i32>,
         message: String,
     },
     UnsupportedStorageFormat(StorageFormatError),
+    /// Explicit open-time storage upgrade refusal or pre-upgrade backup error (#2008).
+    StorageUpgrade(StorageUpgradeError),
     /// A directory publication reached the point where its result may be
     /// visible at `destination`, then failed before success was durable (for
     /// example the parent-directory sync). The destination is not a failed
@@ -542,6 +726,20 @@ pub enum HawDBError {
         marker: String,
         message: String,
     },
+    /// A derived Search projection artifact failed a block, row or range
+    /// checksum (or a structural check) while it was being read. The graph
+    /// store is untouched and nothing was changed: this is not a storage
+    /// failure and does not poison a handle. The host marks the generation
+    /// bad and falls back to the previous generation or rebuilds the
+    /// projection from the graph (`projection_recovery`).
+    ///
+    /// `artifact` names the damaged artifact when the reader knows it (kind
+    /// and path; either may be empty). Code `search_projection_integrity`,
+    /// `is_retryable() == false`.
+    SearchProjectionIntegrity {
+        detail: String,
+        artifact: Option<SearchProjectionArtifact>,
+    },
     Execution(String),
     /// Box the diagnostic so successful Result values do not grow with its fields.
     ResourceBudgetExceeded(Box<ResourceBudgetError>),
@@ -661,6 +859,7 @@ impl Display for HawDBError {
         match self {
             HawDBError::Parse(message) => write!(f, "parse error: {message}"),
             HawDBError::Semantic(message) => write!(f, "semantic error: {message}"),
+            HawDBError::DiskCapacity(error) => Display::fmt(error, f),
             HawDBError::Storage(message)
             | HawDBError::LiveOverlayLimitExceeded { message, .. }
             | HawDBError::CheckpointCaptureLimitExceeded { message, .. }
@@ -698,6 +897,7 @@ impl Display for HawDBError {
                 write!(f, "storage integrity error: {message}")
             }
             HawDBError::UnsupportedStorageFormat(error) => Display::fmt(error, f),
+            HawDBError::StorageUpgrade(error) => Display::fmt(error, f),
             HawDBError::PublishOutcomeUnknown { destination, message } => write!(
                 f,
                 "publication of {} has an unknown outcome; keep the destination and reconcile it before retrying: {message}",
@@ -790,6 +990,19 @@ impl Display for HawDBError {
                 "search projection ownership record {marker} in {} is unreadable ({message}); reopen with the externally owned search kinds reset to rewrite it",
                 projection.display()
             ),
+            HawDBError::SearchProjectionIntegrity { detail, artifact } => match artifact {
+                Some(artifact) if !artifact.path.is_empty() => write!(
+                    f,
+                    "search projection integrity failure: {detail} ({} {})",
+                    artifact.kind, artifact.path
+                ),
+                Some(artifact) if !artifact.kind.is_empty() => write!(
+                    f,
+                    "search projection integrity failure: {detail} ({})",
+                    artifact.kind
+                ),
+                _ => write!(f, "search projection integrity failure: {detail}"),
+            },
             HawDBError::Execution(message) => write!(f, "execution error: {message}"),
             HawDBError::ResourceBudgetExceeded(error) => write!(f, "execution error: {error}"),
             HawDBError::ReadBudgetExceeded(error) => write!(f, "execution error: {error}"),
@@ -844,6 +1057,10 @@ impl Display for HawDBError {
                 f,
                 "execution error: system schema {owner} requires upgrade from version {installed_version} to {expected_version} but the database is read-only"
             ),
+            // Preserve the original database and transaction write diagnostic (#1823).
+            HawDBError::ReadOnly { operation: "database_write" } => {
+                f.write_str("execution error: database is opened in read-only mode")
+            }
             HawDBError::ReadOnly { operation } => {
                 write!(f, "execution error: {operation} requires a writable handle; this handle is read-only")
             }
@@ -877,6 +1094,7 @@ impl Display for HawDBError {
 impl std::error::Error for HawDBError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
+            Self::DiskCapacity(error) => Some(error),
             Self::FileDescriptors(error) => Some(error),
             Self::ResourceBudgetExceeded(error) => Some(error.as_ref()),
             Self::CheckpointCaptureLimitExceeded { limit, .. } => Some(limit.as_ref()),
@@ -887,6 +1105,7 @@ impl std::error::Error for HawDBError {
             Self::RuntimeTaskStopped(reason) => Some(reason),
             Self::TransactionRetryRequired(error) => Some(error.as_ref()),
             Self::UnsupportedStorageFormat(error) => Some(error),
+            Self::StorageUpgrade(error) => Some(error),
             Self::BranchReclamationBlocked { cause, .. } => Some(cause.as_ref()),
             _ => None,
         }
@@ -986,7 +1205,18 @@ impl HawDBError {
         if let Some(reason) = find_runtime_task_stop(&error) {
             return Self::RuntimeTaskStopped(reason);
         }
-        if let Some(resource) = file_descriptor_error(&error) {
+        if let Some(refusal) = find_runtime_admission_refusal(&error) {
+            return Self::RuntimeAdmissionRefused(refusal);
+        }
+        if let Some((requested_slots, reserved_slots)) = find_runtime_io_wave_reservation(&error) {
+            return Self::RuntimeIoWaveReservationExceeded {
+                requested_slots,
+                reserved_slots,
+            };
+        }
+        if let Some(capacity) = disk_capacity::find(&error) {
+            Self::DiskCapacity(capacity)
+        } else if let Some(resource) = file_descriptor_error(&error) {
             Self::FileDescriptors(resource)
         } else if let Some(resource) = resource::find_resource_budget_error(&error) {
             Self::from(resource)
@@ -1000,6 +1230,11 @@ impl HawDBError {
             }
         } else if let Some(limit) = find_live_overlay_limit(&error) {
             Self::LiveOverlayLimitExceeded {
+                limit: Box::new(limit),
+                message: error.to_string(),
+            }
+        } else if let Some(limit) = find_wal_limit_error(&error) {
+            Self::WalLimitExceeded {
                 limit: Box::new(limit),
                 message: error.to_string(),
             }
@@ -1064,6 +1299,35 @@ impl HawDBError {
                 message: format!("{context}: {message}"),
             },
             error => error,
+        }
+    }
+
+    /// Integrity/capacity failures that activate the existing storage poison gates.
+    /// Other variants (such as uncertain directory publication) retain their
+    /// owner-specific recovery contract; false is not permission to retry.
+    pub fn requires_storage_reopen(&self) -> bool {
+        matches!(self, Self::StorageIntegrity(_))
+            || matches!(self, Self::DiskCapacity(error) if error.recovery == DiskCapacityRecovery::ReopenRequired)
+    }
+
+    /// Preserve a capacity cause when a storage owner knows the outcome boundary.
+    pub fn with_storage_outcome(
+        self,
+        operation: &str,
+        recovery: DiskCapacityRecovery,
+        message: String,
+    ) -> Self {
+        match self {
+            Self::DiskCapacity(mut error) => {
+                error.operation = operation.into();
+                error.recovery = recovery;
+                error.message = message;
+                Self::DiskCapacity(error)
+            }
+            _ if recovery == DiskCapacityRecovery::ReopenRequired => {
+                Self::StorageIntegrity(message)
+            }
+            _ => Self::Storage(message),
         }
     }
 
@@ -1383,21 +1647,62 @@ impl Display for LiveOverlayLimitError {
 
 impl std::error::Error for LiveOverlayLimitError {}
 
-fn find_live_overlay_limit(
-    error: &(dyn std::error::Error + 'static),
-) -> Option<LiveOverlayLimitError> {
+/// Walk an error cause chain from outermost to innermost, piercing
+/// `std::io::Error::get_ref()` because `io::Error::source()` hides boxed
+/// custom causes.
+fn walk_error_chain<'a, T>(
+    error: &'a (dyn std::error::Error + 'static),
+    visit: &mut impl FnMut(&'a (dyn std::error::Error + 'static)) -> Option<T>,
+) -> Option<T> {
     let mut current = Some(error);
-    while let Some(error) = current {
-        if let Some(limit) = error.downcast_ref::<LiveOverlayLimitError>() {
-            return Some(limit.clone());
+    while let Some(node) = current {
+        if let Some(found) = visit(node) {
+            return Some(found);
         }
-        current = error.source();
+        if let Some(io) = node.downcast_ref::<std::io::Error>()
+            && let Some(inner) = io.get_ref()
+            && let Some(found) = walk_error_chain(inner, visit)
+        {
+            return Some(found);
+        }
+        current = node.source();
     }
     None
 }
 
-/// The path a refused (permission or read-only mount) file-layer operation addressed,
-/// carried inside the `io::Error` so its kind survives (#2054).
+fn find_live_overlay_limit(
+    error: &(dyn std::error::Error + 'static),
+) -> Option<LiveOverlayLimitError> {
+    walk_error_chain(error, &mut |node| {
+        if let Some(limit) = node.downcast_ref::<LiveOverlayLimitError>() {
+            return Some(limit.clone());
+        }
+        if let Some(HawDBError::LiveOverlayLimitExceeded { limit, .. }) =
+            node.downcast_ref::<HawDBError>()
+        {
+            return Some((**limit).clone());
+        }
+        None
+    })
+}
+
+fn find_wal_limit_error(error: &(dyn std::error::Error + 'static)) -> Option<WalLimitError> {
+    walk_error_chain(error, &mut |node| {
+        if let Some(limit) = node.downcast_ref::<WalLimitError>() {
+            return Some(limit.clone());
+        }
+        if let Some(HawDBError::WalLimitExceeded { limit, .. }) = node.downcast_ref::<HawDBError>()
+        {
+            return Some((**limit).clone());
+        }
+        None
+    })
+}
+
+/// The path a refused (permission, read-only mount or, on Windows, file in
+/// use) file-layer operation addressed, carried inside the `io::Error` so its
+/// kind survives (#2054, #2220). Read the native code with
+/// [`native_os_error`].
 #[derive(Debug)]
 pub struct PermissionDeniedPath {
     path: std::path::PathBuf,
@@ -1416,25 +1721,21 @@ impl std::error::Error for PermissionDeniedPath {
     }
 }
 
-/// Attach `path` to a permission or read-only-mount refusal, keeping its
-/// kind. Other errors, and errors that already carry a path, are returned
+/// Attach `path` to a refusal that maps to a [`StoragePermissionReason`],
+/// keeping its kind. Other errors, and errors that already carry a path, are returned
 /// unchanged.
 pub fn with_permission_denied_path(
     error: std::io::Error,
     path: &std::path::Path,
 ) -> std::io::Error {
     let kind = error.kind();
-    // A Windows sharing or lock violation keeps its native code unwrapped:
-    // callers retry on it and inspect `raw_os_error()`. It still maps to
-    // `FileInUse`, just without the path (#2188; path follow-up #2220).
-    if !matches!(
-        StoragePermissionReason::of(&error),
-        Some(
-            StoragePermissionReason::PermissionDenied | StoragePermissionReason::ReadOnlyFilesystem
-        )
-    ) || error
-        .get_ref()
-        .is_some_and(|inner| inner.is::<PermissionDeniedPath>())
+    // Every refusal reason, including a Windows sharing or lock violation
+    // (`FileInUse`), carries its path (#2220). Wrapping hides the native code
+    // from `raw_os_error()`; read it with [`native_os_error`].
+    if StoragePermissionReason::of(&error).is_none()
+        || error
+            .get_ref()
+            .is_some_and(|inner| inner.is::<PermissionDeniedPath>())
     {
         return error;
     }
@@ -1447,82 +1748,76 @@ pub fn with_permission_denied_path(
     )
 }
 
+/// The native OS error code of `error`, looking through the path label that
+/// [`with_permission_denied_path`] adds to refusals (#2220).
+///
+/// `io::Error::raw_os_error` returns `None` once a refusal carries its path,
+/// so code that branches on a native code (for example a Windows retry on
+/// `ERROR_ACCESS_DENIED` or `ERROR_SHARING_VIOLATION`) must use this instead.
+pub fn native_os_error(error: &std::io::Error) -> Option<i32> {
+    if let Some(code) = error.raw_os_error() {
+        return Some(code);
+    }
+    let inner = error.get_ref()?;
+    if let Some(labelled) = inner.downcast_ref::<PermissionDeniedPath>() {
+        return native_os_error(&labelled.source);
+    }
+    inner
+        .downcast_ref::<std::io::Error>()
+        .and_then(native_os_error)
+}
+
 /// The refusal's reason and, when the file layer attached one, its path, if
 /// the cause chain holds a permission or read-only-mount I/O refusal.
 fn find_permission_denied(
     error: &(dyn std::error::Error + 'static),
 ) -> Option<(StoragePermissionReason, Option<std::path::PathBuf>)> {
-    let mut reason = None;
-    let mut current = Some(error);
-    while let Some(error) = current {
-        if let Some(error) = error.downcast_ref::<PermissionDeniedPath>()
-            && let Some(found) = StoragePermissionReason::of(&error.source)
+    let mut fallback_reason = None;
+    if let Some(labelled) = walk_error_chain(error, &mut |node| {
+        if let Some(labelled) = node.downcast_ref::<PermissionDeniedPath>()
+            && let Some(found) = StoragePermissionReason::of(&labelled.source)
         {
-            return Some((found, Some(error.path.clone())));
+            return Some((found, Some(labelled.path.clone())));
         }
-        if let Some(io) = error.downcast_ref::<std::io::Error>() {
-            if reason.is_none() {
-                reason = StoragePermissionReason::of(io);
-            }
-            if let Some(inner) = io.get_ref()
-                && let Some(found) = find_permission_denied(inner)
-            {
-                return Some(found);
-            }
+        if fallback_reason.is_none()
+            && let Some(io) = node.downcast_ref::<std::io::Error>()
+        {
+            fallback_reason = StoragePermissionReason::of(io);
         }
-        current = error.source();
+        None
+    }) {
+        return Some(labelled);
     }
-    reason.map(|reason| (reason, None))
+    fallback_reason.map(|reason| (reason, None))
 }
 
 fn find_publish_outcome_unknown(error: &(dyn std::error::Error + 'static)) -> Option<HawDBError> {
-    let mut current = Some(error);
-    while let Some(error) = current {
-        if let Some(error @ HawDBError::PublishOutcomeUnknown { .. }) =
-            error.downcast_ref::<HawDBError>()
-        {
-            return Some(error.clone());
-        }
-        if let Some(error) = error.downcast_ref::<std::io::Error>()
-            && let Some(inner) = error.get_ref()
-            && let Some(error) = find_publish_outcome_unknown(inner)
-        {
-            return Some(error);
-        }
-        current = error.source();
-    }
-    None
+    walk_error_chain(error, &mut |node| match node.downcast_ref::<HawDBError>() {
+        Some(error @ HawDBError::PublishOutcomeUnknown { .. }) => Some(error.clone()),
+        _ => None,
+    })
 }
 
 fn find_runtime_io_wave_reservation(
     error: &(dyn std::error::Error + 'static),
 ) -> Option<(usize, usize)> {
-    let mut current = Some(error);
-    while let Some(error) = current {
+    walk_error_chain(error, &mut |node| {
         if let Some(crate::RuntimeIoWaveError::ReservationExceeded {
             requested_slots,
             reserved_slots,
-        }) = error.downcast_ref::<crate::RuntimeIoWaveError>()
+        }) = node.downcast_ref::<crate::RuntimeIoWaveError>()
         {
             return Some((*requested_slots, *reserved_slots));
         }
         if let Some(HawDBError::RuntimeIoWaveReservationExceeded {
             requested_slots,
             reserved_slots,
-        }) = error.downcast_ref::<HawDBError>()
+        }) = node.downcast_ref::<HawDBError>()
         {
             return Some((*requested_slots, *reserved_slots));
         }
-        // io::Error hides its boxed cause from Error::source.
-        if let Some(error) = error.downcast_ref::<std::io::Error>()
-            && let Some(inner) = error.get_ref()
-            && let Some(refusal) = find_runtime_io_wave_reservation(inner)
-        {
-            return Some(refusal);
-        }
-        current = error.source();
-    }
-    None
+        None
+    })
 }
 
 /// The runtime admission refusal in `error`'s cause chain, if any.
@@ -1615,24 +1910,15 @@ fn outer_admission_context(
 fn find_runtime_task_stop(
     error: &(dyn std::error::Error + 'static),
 ) -> Option<crate::RuntimeCancellationReason> {
-    let mut current = Some(error);
-    while let Some(error) = current {
-        if let Some(reason) = error.downcast_ref::<crate::RuntimeCancellationReason>() {
+    walk_error_chain(error, &mut |node| {
+        if let Some(reason) = node.downcast_ref::<crate::RuntimeCancellationReason>() {
             return Some(*reason);
         }
-        if let Some(HawDBError::RuntimeTaskStopped(reason)) = error.downcast_ref::<HawDBError>() {
+        if let Some(HawDBError::RuntimeTaskStopped(reason)) = node.downcast_ref::<HawDBError>() {
             return Some(*reason);
         }
-        // io::Error hides its boxed cause from Error::source.
-        if let Some(error) = error.downcast_ref::<std::io::Error>()
-            && let Some(inner) = error.get_ref()
-            && let Some(reason) = find_runtime_task_stop(inner)
-        {
-            return Some(reason);
-        }
-        current = error.source();
-    }
-    None
+        None
+    })
 }
 
 /// A stopped runtime task is the typed `HawDBError::RuntimeTaskStopped`.
@@ -1657,36 +1943,26 @@ impl From<std::io::Error> for HawDBError {
 pub fn file_descriptor_error(
     error: &(dyn std::error::Error + 'static),
 ) -> Option<FileDescriptorError> {
-    let mut current = Some(error);
-    while let Some(error) = current {
-        if let Some(resource) = error.downcast_ref::<FileDescriptorError>() {
+    walk_error_chain(error, &mut |node| {
+        if let Some(resource) = node.downcast_ref::<FileDescriptorError>() {
             return Some(resource.clone());
         }
-        if let Some(HawDBError::FileDescriptors(resource)) = error.downcast_ref::<HawDBError>() {
+        if let Some(HawDBError::FileDescriptors(resource)) = node.downcast_ref::<HawDBError>() {
             return Some(resource.clone());
         }
-        if let Some(error) = error.downcast_ref::<std::io::Error>() {
-            if let Some(code) = error.raw_os_error()
-                && descriptor_os_limit(code)
-            {
-                return Some(FileDescriptorError::OsLimit {
-                    requested: 1,
-                    os_code: Some(code),
-                    soft: None,
-                    hard: None,
-                });
-            }
-            // io::Error::source can skip its boxed concrete error. Inspect it
-            // explicitly so typed capacity rejections survive each IO layer.
-            if let Some(inner) = error.get_ref()
-                && let Some(resource) = file_descriptor_error(inner)
-            {
-                return Some(resource);
-            }
+        let error = node.downcast_ref::<std::io::Error>()?;
+        if let Some(code) = error.raw_os_error()
+            && descriptor_os_limit(code)
+        {
+            return Some(FileDescriptorError::OsLimit {
+                requested: 1,
+                os_code: Some(code),
+                soft: None,
+                hard: None,
+            });
         }
-        current = error.source();
-    }
-    None
+        None
+    })
 }
 
 fn descriptor_os_limit(code: i32) -> bool {
@@ -2037,6 +2313,7 @@ impl HawDBError {
             Self::Parse(..) => "parse",
             Self::Semantic(..) => "semantic",
             Self::Storage(..) => "storage",
+            Self::DiskCapacity(..) => "disk_capacity",
             Self::StoragePermissionDenied {
                 reason: StoragePermissionReason::FileInUse,
                 ..
@@ -2053,6 +2330,7 @@ impl HawDBError {
             Self::StorageIntegrity(..) => "storage_integrity",
             Self::WalRecoveryIo { .. } => "wal_recovery_io",
             Self::UnsupportedStorageFormat(..) => "unsupported_storage_format",
+            Self::StorageUpgrade(..) => "storage_upgrade",
             Self::PublishOutcomeUnknown { .. } => "publish_outcome_unknown",
             Self::ProjectionBusy => "projection_busy",
             Self::SearchProjectionMismatch { .. } => "search_projection_mismatch",
@@ -2079,6 +2357,7 @@ impl HawDBError {
             Self::SearchProjectionOwnershipMarkerCorrupt { .. } => {
                 "search_projection_ownership_marker_corrupt"
             }
+            Self::SearchProjectionIntegrity { .. } => "search_projection_integrity",
             Self::Execution(..) => "execution",
             Self::ResourceBudgetExceeded(..) => "resource_budget_exceeded",
             Self::ReadBudgetExceeded(..) => "read_budget_exceeded",
@@ -2103,6 +2382,21 @@ impl HawDBError {
             Self::BranchBusy { .. } => "branch_busy",
             Self::BranchEvidenceBudgetExceeded { .. } => "branch_evidence_budget_exceeded",
             Self::BranchReclamationBlocked { .. } => "branch_reclamation_blocked",
+        }
+    }
+
+    /// PostgreSQL-compatible SQLSTATE for disk capacity and configured storage
+    /// limits. Unmapped errors return None; this is not a complete SQLSTATE map.
+    /// The code describes the cause, not retry safety or commit outcome.
+    pub const fn sqlstate(&self) -> Option<&'static str> {
+        match self {
+            Self::DiskCapacity(error) => Some(error.sqlstate()),
+            Self::LiveOverlayLimitExceeded { .. }
+            | Self::CheckpointCaptureLimitExceeded { .. }
+            | Self::OutOfCoreDeltaLimitExceeded { .. }
+            | Self::WalLimitExceeded { .. }
+            | Self::WalRecordLimitExceeded(_) => Some("53400"),
+            _ => None,
         }
     }
 
@@ -2148,6 +2442,7 @@ impl HawDBError {
             Self::ResourceBudgetExceeded(refusal) => refusal.retryable,
             Self::OutOfCoreDeltaLimitExceeded { limit, .. } => limit.is_retryable(),
             Self::WalLimitExceeded { limit, .. } => limit.is_retryable(),
+            Self::StorageUpgrade(error) => error.is_retryable(),
             _ => false,
         }
     }
@@ -2165,6 +2460,13 @@ pub fn every_variant_sample() -> Vec<HawDBError> {
         HawDBError::Parse("sample".into()),
         HawDBError::Semantic("sample".into()),
         HawDBError::Storage("sample".into()),
+        HawDBError::DiskCapacity(DiskCapacityError {
+            kind: DiskCapacityErrorKind::StorageFull,
+            recovery: DiskCapacityRecovery::ReopenRequired,
+            operation: "sample".into(),
+            os_code: None,
+            message: "sample".into(),
+        }),
         HawDBError::Constraint {
             surface: RelationalErrorSurface::Storage,
             message: "sample".into(),
@@ -2180,7 +2482,7 @@ pub fn every_variant_sample() -> Vec<HawDBError> {
         }),
         HawDBError::StorageIntegrity("sample".into()),
         HawDBError::WalRecoveryIo {
-            operation: "read",
+            operation: WalRecoveryOperation::ReadRetainedPrefix,
             kind: std::io::ErrorKind::Other,
             os_code: None,
             message: "sample".into(),
@@ -2189,6 +2491,11 @@ pub fn every_variant_sample() -> Vec<HawDBError> {
             format: WAL_FILE_FORMAT,
             found: 2,
             supported: 1,
+        }),
+        HawDBError::StorageUpgrade(StorageUpgradeError::StorageUpgradeRequired {
+            from: 1,
+            to: 2,
+            layout: "legacy".into(),
         }),
         HawDBError::PublishOutcomeUnknown {
             destination: "/sample".into(),
@@ -2287,6 +2594,13 @@ pub fn every_variant_sample() -> Vec<HawDBError> {
             marker: "sample".into(),
             message: "sample".into(),
         },
+        HawDBError::SearchProjectionIntegrity {
+            detail: "sample".into(),
+            artifact: Some(SearchProjectionArtifact {
+                kind: "sample".into(),
+                path: "sample".into(),
+            }),
+        },
         HawDBError::Execution("sample".into()),
         HawDBError::from(ResourceBudgetError {
             resource: ResourceBudgetKind::MemoryBytes,
@@ -2296,7 +2610,7 @@ pub fn every_variant_sample() -> Vec<HawDBError> {
             requested: 2,
             used: 1,
             budget: 2,
-            budget_option: "sample",
+            budget_option: ResourceBudgetOption::ExecutionMemoryConfigQueryMemoryBytes,
             message: "sample".into(),
             retryable: false,
         }),
@@ -2334,6 +2648,7 @@ pub fn every_variant_sample() -> Vec<HawDBError> {
             transaction_id: 1,
             reason: TransactionRetryReason::Deadlock {
                 wait_cycle: vec![1, 2],
+                wait_edges: Vec::new(),
             },
             already_aborted: false,
         })),
@@ -2410,7 +2725,7 @@ pub fn reason_code_samples() -> Vec<HawDBError> {
 }
 
 /// The number of `HawDBError` variants; see `variant_ordinal`.
-const VARIANT_COUNT: usize = 47;
+const VARIANT_COUNT: usize = 50;
 
 /// A distinct index in `0..VARIANT_COUNT` for each variant. `#[non_exhaustive]`
 /// does not relax exhaustiveness inside this crate, so this match has no
@@ -2467,6 +2782,9 @@ fn variant_ordinal(error: &HawDBError) -> usize {
         HawDBError::WalLimitExceeded { .. } => 44,
         HawDBError::SearchProjectionRebuildRequired { .. } => 45,
         HawDBError::StorageWritesFenced { .. } => 46,
+        HawDBError::DiskCapacity(..) => 47,
+        HawDBError::SearchProjectionIntegrity { .. } => 48,
+        HawDBError::StorageUpgrade(..) => 49,
     }
 }
 
@@ -3065,28 +3383,47 @@ mod permission_denied_tests {
             error.to_string().contains("file in use by another process"),
             "{error}"
         );
-        // Native Windows errors stay unwrapped so callers keep
-        // `raw_os_error()`, and still convert to `FileInUse` (no path).
+        // #2220: a sharing or lock violation carries its path like every
+        // other refusal; the native code stays readable through
+        // `native_os_error`, though `raw_os_error()` no longer sees it.
         #[cfg(windows)]
         for code in [32, 33] {
             let labelled =
                 with_permission_denied_path(Error::from_raw_os_error(code), Path::new("/data/x"));
-            assert_eq!(labelled.raw_os_error(), Some(code));
+            assert_eq!(labelled.raw_os_error(), None);
+            assert_eq!(native_os_error(&labelled), Some(code));
+            assert!(labelled.to_string().starts_with("/data/x: "), "{labelled}");
             let error = HawDBError::from(labelled);
             assert!(
                 matches!(
                     &error,
                     HawDBError::StoragePermissionDenied {
                         reason: StoragePermissionReason::FileInUse,
-                        path: None,
+                        path: Some(path),
                         ..
-                    }
+                    } if path == Path::new("/data/x")
                 ),
                 "{error:?}"
             );
             assert_eq!(error.code(), "storage_file_in_use");
             assert!(!error.is_retryable());
         }
+    }
+
+    /// #2220: the path label hides the native code from `raw_os_error()`;
+    /// `native_os_error` still reads it, through nested `io::Error`s too.
+    #[test]
+    fn native_os_error_reads_through_the_path_label() {
+        let code = if cfg!(windows) { 5 } else { 13 };
+        let labelled =
+            with_permission_denied_path(Error::from_raw_os_error(code), Path::new("/data/x"));
+        assert_eq!(labelled.kind(), ErrorKind::PermissionDenied);
+        assert_eq!(labelled.raw_os_error(), None);
+        assert_eq!(native_os_error(&labelled), Some(code));
+        let nested = Error::new(ErrorKind::PermissionDenied, labelled);
+        assert_eq!(native_os_error(&nested), Some(code));
+        assert_eq!(native_os_error(&Error::from_raw_os_error(2)), Some(2));
+        assert_eq!(native_os_error(&Error::other("no native code")), None);
     }
 
     #[test]
@@ -3182,5 +3519,72 @@ mod writes_fenced_tests {
             REASONS.map(StorageWritesFencedReason::as_str),
             ["publish_outcome_unknown", "sidecar_publish_failed",]
         );
+    }
+
+    #[test]
+    fn from_storage_error_preserves_wal_overlay_and_admission_causes_through_io_error() {
+        let wal = std::io::Error::other(WalLimitError::new(
+            WalLimitCause::OverLimit,
+            90,
+            30,
+            100,
+            true,
+        ));
+        let wrapped = HawDBError::from_storage_error_with_context(wal, "append wal");
+        assert!(matches!(
+            wrapped,
+            HawDBError::WalLimitExceeded { ref limit, ref message }
+                if limit.cause == WalLimitCause::OverLimit && message.starts_with("append wal: ")
+        ));
+
+        let overlay = std::io::Error::other(LiveOverlayLimitError::single_commit(
+            LiveOverlayKind::Row,
+            Some(128),
+            Some(64),
+            100,
+            100,
+        ));
+        assert!(matches!(
+            HawDBError::from_storage_error(overlay),
+            HawDBError::LiveOverlayLimitExceeded { .. }
+        ));
+
+        let admission = std::io::Error::other(RuntimeAdmissionError {
+            code: RuntimeAdmissionCode::MemorySaturated,
+            requested: 256,
+            available: 128,
+            retryable: true,
+        });
+        assert!(matches!(
+            HawDBError::from_storage_error(admission),
+            HawDBError::RuntimeAdmissionRefused(_)
+        ));
+    }
+
+    #[test]
+    fn wal_recovery_operation_inventory_is_unique_snake_case_and_matches_display() {
+        let mut seen_ids = std::collections::BTreeSet::new();
+        let mut seen_display = std::collections::BTreeSet::new();
+        for &operation in WalRecoveryOperation::ALL {
+            let id = operation.as_str();
+            let display = operation.display_name();
+            assert!(!id.is_empty());
+            assert!(!display.is_empty());
+            assert!(
+                id.bytes()
+                    .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'_'),
+                "non-snake_case WalRecoveryOperation id: {id}"
+            );
+            assert_eq!(operation.to_string(), display);
+            assert!(
+                seen_ids.insert(id),
+                "duplicate WalRecoveryOperation id: {id}"
+            );
+            assert!(
+                seen_display.insert(display),
+                "duplicate WalRecoveryOperation display: {display}"
+            );
+        }
+        assert_eq!(seen_ids.len(), WalRecoveryOperation::ALL.len());
     }
 }

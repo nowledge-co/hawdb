@@ -5,10 +5,18 @@
 //! Inputs, rather than generated SQL, are reduced: every candidate is rebuilt in
 //! a fresh database and must reproduce the same phase and failure class.
 
+mod alter_ddl_fuzz;
 mod coddtest;
 mod cypher;
+mod cypher_fuzz;
+mod cypher_paths_and_optional;
 mod functions;
+mod identity_fuzz;
+mod json_fuzz;
 mod relational;
+mod search_compose_fuzz;
+mod simd_and_plan_cache;
+mod window_fuzz;
 
 mod dqe;
 
@@ -274,6 +282,21 @@ impl Run {
             }),
         }
     }
+
+    fn differential_model(
+        &mut self,
+        phase: &str,
+        seed: u64,
+        check: impl FnOnce() -> std::result::Result<(), String>,
+    ) -> Result<()> {
+        self.trace.push(json!({"phase": phase, "seed": seed}));
+        check().map_err(|detail| Failure {
+            signature: format!("{phase}:mismatch"),
+            evidence: json!({"seed": seed, "detail": detail}),
+        })?;
+        self.verified.insert(phase.to_string());
+        Ok(())
+    }
 }
 
 fn row(values: &[(&str, Value)]) -> Row {
@@ -292,14 +315,63 @@ fn error(phase: &str, err: impl std::fmt::Display) -> Failure {
     }
 }
 
+fn model_seed(case: &Case) -> u64 {
+    case.seed
+        ^ case.variant.wrapping_mul(0x9e37_79b9_7f4a_7c15)
+        ^ (case.values.len() as u64).wrapping_mul(0xbf58_476d_1ce4_e5b9)
+}
+
 fn run(case: &Case) -> (Run, Option<Failure>) {
     let mut run = Run::default();
+    let seed = model_seed(case);
     let result = match case.family {
-        0 => relational::decimal(case, &mut run),
-        1 => cypher::pipeline(case, &mut run).and_then(|()| functions::check(case, &mut run)),
-        2 => cypher::binding_set(case, &mut run),
-        3 => cypher::temporal(case, &mut run),
-        4 => relational::keyless(case, &mut run),
+        0 => relational::decimal(case, &mut run)
+            .and_then(|()| {
+                run.differential_model("dml_and_index_differential", seed, || {
+                    crate::sql_oracle::dml_and_index_fuzz::run_dml_and_index_fuzz_seed(seed, 16)
+                        .map(|_| ())
+                })
+            })
+            .and_then(|()| {
+                run.differential_model("postgres_json_differential", seed, || {
+                    json_fuzz::run_postgres_json_differential_case(seed)
+                })
+            })
+            .and_then(|()| {
+                run.differential_model("alter_table_ddl_differential", seed, || {
+                    alter_ddl_fuzz::run_alter_ddl_differential_case(seed)
+                })
+            }),
+        1 => cypher::pipeline(case, &mut run)
+            .and_then(|()| functions::check(case, &mut run))
+            .and_then(|()| {
+                run.differential_model("cypher_paths_and_optional", seed, || {
+                    cypher_paths_and_optional::run_cypher_paths_and_optional_case(seed)
+                })
+            }),
+        2 => cypher::binding_set(case, &mut run).and_then(|()| {
+            run.differential_model("cypher_simd_and_plan_cache", seed, || {
+                simd_and_plan_cache::run_simd_and_plan_cache_case(seed)
+            })
+        }),
+        3 => cypher::temporal(case, &mut run).and_then(|()| {
+            run.differential_model("cypher_list_and_correlated", seed, || {
+                cypher_fuzz::run_list_and_correlated_case(seed)
+            })
+        }),
+        4 => relational::keyless(case, &mut run)
+            .and_then(|()| {
+                run.differential_model("sql_plan_cache_differential", seed, || {
+                    crate::sql_oracle::pushdown_and_cache::run_plan_cache_differential_case(seed)
+                })
+            })
+            .and_then(|()| {
+                run.differential_model("sql_overflow_durable_union_all", seed, || {
+                    crate::sql_oracle::pushdown_and_cache::run_overflow_and_durable_union_all_case(
+                        seed,
+                    )
+                })
+            }),
         _ => unreachable!("validated family"),
     };
     (run, result.err())

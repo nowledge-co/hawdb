@@ -218,10 +218,21 @@ fn ic10_pattern_predicate_correlates_with_a_list_comprehension_element() {
 #[test]
 fn ic14_pattern_comprehension_inside_reduce_over_path_relationships() {
     let mut db = graph();
+    check_ic14(&mut db);
+}
+
+#[test]
+fn indexed_ic14_pattern_comprehension_inside_reduce_over_path_relationships() {
+    let mut db = graph();
+    db.query("CREATE INDEX ON :Person(id)").unwrap();
+    check_ic14(&mut db);
+}
+
+fn check_ic14(db: &mut Database) {
     // IC14: weight each KNOWS hop of the shortest path by replies between
     // its endpoints, in either direction.
     let weights = rows(
-        &mut db,
+        db,
         "MATCH path = shortestPath((p1:Person {id: 1})-[:KNOWS*..4]-(p2:Person {id: 5})) \
          WITH path, relationships(path) AS rels \
          RETURN [n IN nodes(path) | n.id] AS ids, \
@@ -244,7 +255,7 @@ fn ic14_pattern_comprehension_inside_reduce_over_path_relationships() {
     // Each hop's weight equals a MATCH count over its stored endpoints.
     for (a, b, expected) in [(1, 2, 1), (2, 3, 1), (3, 5, 0)] {
         let count = rows(
-            &mut db,
+            db,
             &format!(
                 "MATCH (a:Person)<-[:HAS_CREATOR]-(:Post)<-[:REPLY_OF]-(:Comment)-[:HAS_CREATOR]->(b:Person) \
                  WHERE (a.id = {a} AND b.id = {b}) OR (a.id = {b} AND b.id = {a}) RETURN count(*) AS n"
@@ -810,6 +821,17 @@ mod access_control {
     }
 
     #[test]
+    fn correlated_call_filters_hidden_neighbors_before_limit() {
+        let mut db = graph();
+        let q = "MATCH (p:Person {id:1}) CALL (p) { MATCH (p)-[:KNOWS]->(n:Person) RETURN n.id AS id ORDER BY id LIMIT 1 } RETURN id";
+        assert_eq!(db.query(q).unwrap().rows[0]["id"], Value::Int(2));
+        assert_eq!(
+            scoped(&mut db, q, &BTreeMap::new()).unwrap(),
+            vec![vec![Value::Int(4)]]
+        );
+    }
+
+    #[test]
     fn pattern_expressions_see_only_visible_nodes() {
         let mut db = graph();
         let none = BTreeMap::new();
@@ -1039,4 +1061,135 @@ fn seeded_pattern_comprehensions_equal_the_unseeded_pattern() {
         ),
     );
     assert_eq!(loop_weight, [vec![Value::Float(1.0)]]);
+}
+
+#[test]
+fn correlated_call_ranks_each_import_independently() {
+    let mut db = Database::new();
+    for (id, score) in [(1, "0"), (2, "0"), (3, "10"), (4, "20"), (5, "NULL")] {
+        db.query(&format!(
+            "CREATE (:Person {{id:{id},score:{score},name:'person{id}'}})"
+        ))
+        .unwrap();
+    }
+    for (a, b) in [(1, 3), (1, 4), (1, 4), (1, 5), (2, 3)] {
+        db.query(&format!(
+            "MATCH (a:Person {{id:{a}}}), (b:Person {{id:{b}}}) CREATE (a)-[:EDGE]->(b)"
+        ))
+        .unwrap();
+    }
+    let q="MATCH (a:Person) CALL (a) { MATCH (a)-[:EDGE]->(b:Person) RETURN b.id AS neighbor ORDER BY b.score DESC LIMIT $k } RETURN a.id AS id, neighbor ORDER BY id, neighbor";
+    for (k, expected) in [
+        (1, vec![(1, 5), (2, 3)]),
+        (2, vec![(1, 4), (1, 5), (2, 3)]),
+        (0, vec![]),
+        (3, vec![(1, 4), (1, 4), (1, 5), (2, 3)]),
+    ] {
+        let params = std::collections::BTreeMap::from([("k".into(), Value::Int(k))]);
+        let out = db.query_with_params(q, &params).unwrap();
+        let imported = db
+            .query_with_params(&q.replace("CALL (a)", "WITH a CALL (a)"), &params)
+            .unwrap();
+        assert_eq!(out.rows, imported.rows);
+        let actual: Vec<_> = out
+            .rows
+            .iter()
+            .map(|r| (r["id"].clone(), r["neighbor"].clone()))
+            .collect();
+        assert_eq!(
+            actual,
+            expected
+                .into_iter()
+                .map(|(a, b)| (Value::Int(a), Value::Int(b)))
+                .collect::<Vec<_>>()
+        );
+    }
+    let strings = db.query("MATCH (a:Person {id:1}) WITH a CALL (a) { MATCH (a)-[:EDGE]->(b) RETURN b.name AS name ORDER BY b.id LIMIT 1 } RETURN name").unwrap();
+    assert_eq!(strings.rows[0]["name"], Value::String("person3".into()));
+    let repeated="UNWIND [1,1] AS id MATCH (a:Person {id:id}) CALL (a) { MATCH (a)-[:EDGE]->(b) RETURN b.id AS n ORDER BY n LIMIT 1 } RETURN n";
+    let out = db.query(repeated).unwrap();
+    assert_eq!(out.rows.len(), 2);
+    assert!(out.rows.iter().all(|row| row["n"] == Value::Int(3)));
+    for invalid in [
+        q.replace("CALL (a)", "CALL (x)"),
+        q.replace("AS neighbor", "AS a"),
+        q.replace("LIMIT $k", "LIMIT -1"),
+        q.replace("LIMIT $k", ""),
+        q.replace("b.id AS neighbor", "missing.id AS neighbor")
+            .replace("$k", "2"),
+        q.replace(
+            "RETURN a.id AS id, neighbor ORDER BY id, neighbor",
+            "DELETE a",
+        )
+        .replace("$k", "1"),
+    ] {
+        assert!(
+            db.query_with_params(
+                &invalid,
+                &std::collections::BTreeMap::from([("k".into(), Value::Int(1))])
+            )
+            .is_err(),
+            "{invalid}"
+        );
+    }
+}
+
+#[test]
+fn indexed_endpoint_keys_keep_duplicate_people() {
+    let mut db = graph();
+    db.query("CREATE (:Person {id:1, firstName:'duplicate'})")
+        .unwrap();
+    db.query(
+        "MATCH (d:Person {firstName:'duplicate'}), (b:Person {id:2}) CREATE (d)-[:KNOWS]->(b)",
+    )
+    .unwrap();
+    let q="MATCH (a:Person {firstName:'p1'})-[k:KNOWS]->(b:Person {id:2}) WITH [k] AS rels RETURN [r IN rels | [(x:Person)-[:KNOWS]->(y:Person) WHERE (x.id = startNode(r).id AND y.id = endNode(r).id) OR (x.id = endNode(r).id AND y.id = startNode(r).id) | 1]] AS hits";
+    let expected = rows(&mut db, q);
+    assert_eq!(
+        expected,
+        vec![vec![Value::List(vec![Value::List(vec![
+            Value::Int(1),
+            Value::Int(1)
+        ])])]]
+    );
+    db.query("CREATE INDEX ON :Person(id)").unwrap();
+    assert_eq!(rows(&mut db, q), expected);
+}
+
+#[test]
+fn endpoint_probes_preserve_lazy_predicate_errors() {
+    let mut db = graph();
+    for indexed in [false, true] {
+        if indexed {
+            db.query("CREATE INDEX ON :Person(id)").unwrap();
+        }
+        for rel in [
+            Value::Int(1),
+            Value::Map(BTreeMap::new()),
+            Value::Map(BTreeMap::from([
+                ("_id".into(), Value::Int(99999)),
+                ("source_id".into(), Value::Int(1)),
+                ("target_id".into(), Value::Int(2)),
+            ])),
+        ] {
+            let params = BTreeMap::from([("rels".into(), Value::List(vec![rel]))]);
+            for target in [99, 2] {
+                let query = format!("UNWIND [1] AS one RETURN [r IN $rels | [(x:Person)-[:KNOWS]->(y:Person {{id:{target}}})
+                    WHERE (x.id = startNode(r).id AND y.id = endNode(r).id)
+                       OR (x.id = endNode(r).id AND y.id = startNode(r).id) | 1]] AS hits");
+                let result = db.query_with_params(&query, &params);
+                if target == 99 {
+                    let output = result.unwrap();
+                    assert_eq!(output.rows.len(), 1);
+                    assert_eq!(
+                        output.rows[0].values().cloned().collect::<Vec<_>>(),
+                        vec![Value::List(vec![Value::List(vec![])])]
+                    );
+                } else {
+                    let err = result.unwrap_err().to_string();
+                    assert!(err.contains("startNode() requires a relationship"), "{err}");
+                }
+            }
+        }
+    }
 }

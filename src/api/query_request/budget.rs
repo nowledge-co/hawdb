@@ -56,6 +56,11 @@ impl<S: crate::executor::ExecutionStore> BudgetedReadSnapshot<S> {
     pub fn commit_epoch(&self) -> u64 {
         self.transaction.commit_epoch()
     }
+    /// The host read configuration this scope was opened under.
+    #[cfg(feature = "nowledge-integration")]
+    pub(crate) fn config(&self) -> &crate::DatabaseConfig {
+        &self.transaction.config
+    }
     pub fn usage(&self) -> ReadSnapshotUsage {
         self.usage
     }
@@ -70,8 +75,21 @@ impl<S: crate::executor::ExecutionStore> BudgetedReadSnapshot<S> {
         }
     }
     pub fn query_request(&mut self, request: QueryRequest<'_>) -> Result<QueryOutput> {
-        self.query_request_profiled(request)
-            .map(|result| result.output)
+        self.query_request_with_external(request, &mut crate::executor::NoExternalReadOperator)
+    }
+    pub(crate) fn query_request_with_external(
+        &mut self,
+        request: QueryRequest<'_>,
+        external: &mut dyn crate::executor::ExternalReadOperator,
+    ) -> Result<QueryOutput> {
+        let count = next_statement_count(self.usage.cypher_statement_count)?;
+        let request = request.with_restrictive_output_limits(self.remaining_limits());
+        let output = self
+            .transaction
+            .query_request_with_external(request, external)?;
+        self.consume_output(output.rows.len(), logical_payload_bytes(&output))?;
+        self.usage.cypher_statement_count = count;
+        Ok(output)
     }
     pub fn query_request_profiled(
         &mut self,
@@ -130,6 +148,41 @@ impl<S: crate::executor::ExecutionStore> BudgetedReadSnapshot<S> {
     }
 }
 
+impl BudgetedReadSnapshot {
+    pub fn rebind_relationship_search_hits(
+        &mut self,
+        hits: &[crate::search::SearchHit],
+        access_control: Option<&crate::QueryAccessControlContext>,
+        max_rows: usize,
+    ) -> Result<crate::RelationshipSearchRebindOutput> {
+        if max_rows == 0 {
+            return Err(HawDBError::Execution(
+                "relationship search rebind requires max_rows greater than zero".into(),
+            ));
+        }
+        let remaining = self.remaining_limits();
+        let remaining_rows = remaining.max_rows.unwrap_or(max_rows);
+        if remaining_rows == 0 {
+            return Err(HawDBError::read_budget_exceeded(
+                ReadBudgetResource::Rows,
+                self.budget.max_rows,
+                "bounded read snapshot exhausted max_rows",
+            ));
+        }
+        let effective_max_rows = max_rows.min(remaining_rows);
+        let output = self
+            .transaction
+            .rebind_relationship_search_hits_with_limits(
+                hits,
+                access_control,
+                effective_max_rows,
+                remaining.max_payload_bytes,
+            )?;
+        self.consume_output(output.hits.len(), output.report.output_payload_bytes)?;
+        Ok(output)
+    }
+}
+
 impl<S: crate::executor::ExecutionStore + hawdb_system_sql::SystemSqlStore>
     BudgetedReadSnapshot<S>
 {
@@ -165,4 +218,56 @@ fn logical_payload_bytes(output: &QueryOutput) -> usize {
         .rows
         .payload_bytes()
         .saturating_add(names.saturating_mul(output.rows.len() - 1))
+}
+
+impl<S: crate::executor::ExecutionStore + hawdb_system_sql::SystemSqlStore>
+    BudgetedReadSnapshot<S>
+{
+    /// Run one SQL candidate query and bind its projected rows as maps in
+    /// `$search_hits` for a single Cypher read. Both statements consume the
+    /// same cumulative budget. The SQL charge survives a later graph error.
+    /// Restrict the SQL projection to the fields required by the graph.
+    pub fn query_search_graph_join(
+        &mut self,
+        source: SqlQueryRequest<'_>,
+        graph: QueryRequest<'_>,
+    ) -> Result<BoundedReadQueryOutput> {
+        self.search_graph_join_with_external(
+            source,
+            graph,
+            &mut crate::executor::NoExternalReadOperator,
+        )
+    }
+
+    pub(crate) fn search_graph_join_with_external(
+        &mut self,
+        source: SqlQueryRequest<'_>,
+        graph: QueryRequest<'_>,
+        external: &mut dyn crate::executor::ExternalReadOperator,
+    ) -> Result<BoundedReadQueryOutput> {
+        const HITS: &str = "search_hits";
+        if graph
+            .parameters
+            .is_some_and(|params| params.contains_key(HITS))
+        {
+            return Err(HawDBError::Semantic(
+                "reserved parameter $search_hits".into(),
+            ));
+        }
+        let rows = self.query_sql_request(source)?.rows;
+        let mut hits = Vec::with_capacity(rows.len());
+        for row in rows.iter() {
+            super::super::query_runtime::query_runtime_checkpoint(
+                graph
+                    .task_context
+                    .or(self.transaction.task_context.as_ref()),
+            )?;
+            hits.push(crate::Value::Map(row.to_owned_row()));
+        }
+        drop(rows);
+        let mut params = graph.parameters.cloned().unwrap_or_default();
+        params.insert(HITS.into(), crate::Value::List(hits));
+        // Even an empty batch must bind the graph statement and its schema.
+        self.query_request_profiled_with_external(graph.with_params(&params), external)
+    }
 }

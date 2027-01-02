@@ -36,7 +36,7 @@ impl SearchOutOfCoreGenerationWriter {
             ));
         }
         let mut memory = BuildMemory::new(&task)?;
-        memory.host_admission = Some(permit);
+        memory.host_admission = Some(permit.into());
         // Nested writer phases borrow this synchronous wave instead of waiting
         // for a second slot while the producer already holds its only slot.
         let scope = io_phase::Scope::acquire(&task, &memory)?;
@@ -71,7 +71,7 @@ impl SearchOutOfCoreGenerationWriter {
                 requested: operations as u64,
                 used: 0,
                 budget: options.max_delta_operations.get() as u64,
-                budget_option: "SearchOutOfCoreGenerationBuildOptions.max_delta_operations",
+                budget_option: hawdb_core::ResourceBudgetOption::SearchOutOfCoreGenerationBuildOptionsMaxDeltaOperations,
                 message: "vector delta exceeds operation admission".into(),
                 retryable: false,
             }
@@ -177,7 +177,7 @@ impl SearchOutOfCoreGenerationWriter {
             vector_document_count: summary.vector_document_count,
             metadata_only: true,
         });
-        let published = writer.publish_artifacts(generation, true, artifacts, publication)?;
+        let published = writer.publish_artifacts(generation, true, artifacts, publication, None)?;
         if published.document_count != summary.document_count
             || published.documents_digest != summary.documents_digest
         {

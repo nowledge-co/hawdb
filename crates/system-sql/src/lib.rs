@@ -18,6 +18,8 @@
 //! The embedded facade supplies a snapshot of its live state and retains all
 //! database lifecycle and transaction coordination.
 
+#![cfg_attr(not(test), warn(clippy::print_stdout, clippy::print_stderr))]
+
 use hawdb_core::time::{SystemTime, UNIX_EPOCH};
 use hawdb_core::{
     Catalog, ConstraintKind, ConstraintSubject, GraphStatistics, HawDBError, IndexKind,
@@ -37,7 +39,10 @@ use hawdb_sql::{
 use hawdb_storage::{
     append_table::{AppendOrderMode, AppendState, AppendStorageResidencyReport},
     config::{RelationalIndexMode, StorageResidencyMode},
-    projection::{ProjectedGraphStatus, SearchProjectionChangefeedStatus},
+    projection::{
+        ProjectedGraphStatus, SearchProjectionChangefeedStatus,
+        SearchProjectionRelationshipChangefeedStatus,
+    },
     relational::{
         RelationalColumnDefault, RelationalComparisonOp, RelationalPredicate, RelationalScalarType,
         RelationalState, RelationalTableSchema, RelationalValue,
@@ -45,6 +50,7 @@ use hawdb_storage::{
 };
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, VecDeque};
+use std::sync::{Arc, OnceLock};
 
 #[doc(hidden)]
 pub const DEFAULT_SLOW_QUERY_LOG_CAPACITY: usize = 256;
@@ -110,9 +116,12 @@ pub struct SlowQueryCompletion<'a> {
     pub vector_execution_reports: Vec<VectorExecutionReport>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone)]
 #[doc(hidden)]
 pub struct SlowQueryLog {
+    // A materialized view is shared until the next mutation. Readers keep
+    // their old immutable slice independently of subsequent eviction.
+    cached: OnceLock<Arc<[SlowQueryRecord]>>,
     capacity: usize,
     next_sequence: u64,
     records: VecDeque<SlowQueryRecord>,
@@ -153,9 +162,12 @@ pub struct StatementSummaryRecord {
     pub last_error: Option<String>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone)]
 #[doc(hidden)]
 pub struct StatementSummary {
+    // A materialized view is shared until the next mutation. Readers keep
+    // their old immutable slice independently of subsequent eviction.
+    cached: OnceLock<Arc<[StatementSummaryRecord]>>,
     capacity: usize,
     records: BTreeMap<String, StatementSummaryRecord>,
     insertion_order: VecDeque<String>,
@@ -171,6 +183,28 @@ pub trait SystemSqlStore {
     fn statistics(&self, catalog: &Catalog) -> GraphStatistics;
     fn projected_graph_statuses(&self) -> Vec<ProjectedGraphStatus>;
     fn search_projection_changefeed_status(&self) -> SearchProjectionChangefeedStatus;
+    fn search_projection_relationship_changefeed_status(
+        &self,
+    ) -> SearchProjectionRelationshipChangefeedStatus;
+    fn branch_changes(
+        &self,
+        _catalog: &Catalog,
+        _target_branch_id: Option<hawdb_core::Uuid>,
+        _task_context: Option<&hawdb_core::RuntimeTaskContext>,
+    ) -> Result<Vec<hawdb_storage::branch_changes::BranchChangeRow>> {
+        Err(HawDBError::Execution(
+            "system.branch_changes requires a durable branched database".to_string(),
+        ))
+    }
+    fn branch_changes_with_context(
+        &self,
+        catalog: &Catalog,
+        _context: hawdb_storage::store::BranchChangesContext<'_>,
+        target_branch_id: Option<hawdb_core::Uuid>,
+        task_context: Option<&hawdb_core::RuntimeTaskContext>,
+    ) -> Result<Vec<hawdb_storage::branch_changes::BranchChangeRow>> {
+        self.branch_changes(catalog, target_branch_id, task_context)
+    }
 }
 
 #[doc(hidden)]
@@ -250,6 +284,8 @@ enum SystemTable {
     GraphStatistics,
     ProjectedGraphs,
     SearchProjectionChangefeed,
+    SearchProjectionRelationshipChangefeed,
+    BranchChanges,
     PlanCache,
     SlowQueries,
     StatementSummary,
@@ -292,9 +328,21 @@ impl SlowQueryRecord {
     }
 }
 
+// Materialization does not change the logical log.
+impl PartialEq for SlowQueryLog {
+    fn eq(&self, other: &Self) -> bool {
+        self.capacity == other.capacity
+            && self.next_sequence == other.next_sequence
+            && self.records == other.records
+    }
+}
+
+impl Eq for SlowQueryLog {}
+
 impl SlowQueryLog {
     pub fn new(capacity: usize) -> Self {
         Self {
+            cached: OnceLock::new(),
             capacity,
             next_sequence: 1,
             records: VecDeque::with_capacity(capacity),
@@ -305,12 +353,17 @@ impl SlowQueryLog {
         if self.capacity == 0 {
             return;
         }
+        self.cached.take();
         record.sequence = self.next_sequence;
         self.next_sequence = self.next_sequence.saturating_add(1);
         while self.records.len() >= self.capacity {
             self.records.pop_front();
         }
         self.records.push_back(record);
+    }
+
+    pub fn shared_snapshot(&self) -> Arc<[SlowQueryRecord]> {
+        Arc::clone(self.cached.get_or_init(|| self.snapshot().into()))
     }
 
     pub fn snapshot(&self) -> Vec<SlowQueryRecord> {
@@ -471,9 +524,21 @@ impl StatementExecution {
     }
 }
 
+// Materialization does not change the logical log.
+impl PartialEq for StatementSummary {
+    fn eq(&self, other: &Self) -> bool {
+        self.capacity == other.capacity
+            && self.insertion_order == other.insertion_order
+            && self.records == other.records
+    }
+}
+
+impl Eq for StatementSummary {}
+
 impl StatementSummary {
     pub fn new(capacity: usize) -> Self {
         Self {
+            cached: OnceLock::new(),
             capacity,
             records: BTreeMap::new(),
             insertion_order: VecDeque::with_capacity(capacity),
@@ -485,6 +550,7 @@ impl StatementSummary {
             return;
         }
 
+        self.cached.take();
         if let Some(record) = self.records.get_mut(execution.query_digest.as_str()) {
             record.apply(execution);
             return;
@@ -506,6 +572,7 @@ impl StatementSummary {
         if self.capacity == 0 {
             return;
         }
+        self.cached.take();
         if let Some(record) = self.records.get_mut(query_identity.query_digest()) {
             record.apply_metrics(
                 saturating_i64_from_u128(elapsed_micros),
@@ -539,6 +606,10 @@ impl StatementSummary {
             digest.clone(),
             StatementSummaryRecord::from_execution(digest, execution),
         );
+    }
+
+    pub fn shared_snapshot(&self) -> Arc<[StatementSummaryRecord]> {
+        Arc::clone(self.cached.get_or_init(|| self.snapshot().into()))
     }
 
     pub fn snapshot(&self) -> Vec<StatementSummaryRecord> {
@@ -624,11 +695,29 @@ pub fn query_sql_with_params<Store: SystemSqlStore>(
     max_payload_bytes: Option<usize>,
     context: &SystemSqlContext<'_, Store>,
 ) -> Result<QueryOutput> {
+    query_sql_with_params_context(
+        sql_text,
+        parameters,
+        max_rows,
+        max_payload_bytes,
+        context,
+        None,
+    )
+}
+
+pub fn query_sql_with_params_context<Store: SystemSqlStore>(
+    sql_text: &str,
+    parameters: &[Value],
+    max_rows: Option<usize>,
+    max_payload_bytes: Option<usize>,
+    context: &SystemSqlContext<'_, Store>,
+    task_context: Option<&hawdb_core::RuntimeTaskContext>,
+) -> Result<QueryOutput> {
     let logical = plan_sql(sql_text, parameters)?;
     let physical = optimize_sql(logical);
     let SqlPhysicalPlan::SystemTableScanExec(scan) = &physical;
     let schema = QuerySchema::try_new(scan.projection.iter().map(|(_, name)| name.clone()))?;
-    let rows = execute_sql(physical, context, max_rows)?;
+    let rows = execute_sql(physical, context, max_rows, task_context)?;
     let payload_bytes = rows.iter().fold(0usize, |total, row| {
         total.saturating_add(map_payload_bytes(row))
     });
@@ -703,15 +792,6 @@ fn validate_system_select_shape(select: &SelectStatement) -> Result<()> {
                 .to_string(),
         ));
     }
-    if select
-        .order_by
-        .iter()
-        .any(|item| item.nulls != hawdb_sql::SqlNullOrder::DialectDefault)
-    {
-        return Err(HawDBError::Semantic(
-            "system SQL does not support explicit NULLS FIRST/LAST".to_string(),
-        ));
-    }
     Ok(())
 }
 
@@ -765,10 +845,11 @@ fn execute_sql<Store: SystemSqlStore>(
     physical: SqlPhysicalPlan,
     context: &SystemSqlContext<'_, Store>,
     max_rows: Option<usize>,
+    task_context: Option<&hawdb_core::RuntimeTaskContext>,
 ) -> Result<Vec<Row>> {
     match physical {
         SqlPhysicalPlan::SystemTableScanExec(scan) => {
-            execute_system_table_scan(scan, context, max_rows)
+            execute_system_table_scan(scan, context, max_rows, task_context)
         }
     }
 }
@@ -777,6 +858,7 @@ fn execute_system_table_scan<Store: SystemSqlStore>(
     scan: SystemTableScan,
     context: &SystemSqlContext<'_, Store>,
     max_rows: Option<usize>,
+    task_context: Option<&hawdb_core::RuntimeTaskContext>,
 ) -> Result<Vec<Row>> {
     let mut rows = match scan.table {
         SystemTable::Tables => table_rows(context.catalog),
@@ -797,6 +879,28 @@ fn execute_system_table_scan<Store: SystemSqlStore>(
         SystemTable::SearchProjectionChangefeed => {
             search_projection_changefeed_rows(context.store.search_projection_changefeed_status())
         }
+        SystemTable::SearchProjectionRelationshipChangefeed => {
+            search_projection_relationship_changefeed_rows(
+                context
+                    .store
+                    .search_projection_relationship_changefeed_status(),
+            )
+        }
+        SystemTable::BranchChanges => match extract_branch_id_filter(scan.predicate.as_ref())? {
+            BranchIdFilter::Empty => Vec::new(),
+            BranchIdFilter::Active => branch_change_rows(context.store.branch_changes(
+                context.catalog,
+                None,
+                task_context,
+            )?)?,
+            BranchIdFilter::Specific(target_branch_id) => {
+                branch_change_rows(context.store.branch_changes(
+                    context.catalog,
+                    Some(target_branch_id),
+                    task_context,
+                )?)?
+            }
+        },
         SystemTable::PlanCache => plan_cache_rows(context.plan_cache_stats),
         SystemTable::SlowQueries => slow_query_rows(context.slow_queries),
         SystemTable::StatementSummary => statement_summary_rows(context.statement_summaries),
@@ -1294,6 +1398,7 @@ fn relational_default_value(default: Option<&RelationalColumnDefault>) -> Value 
                 },
             )
         }
+        Some(RelationalColumnDefault::Identity(_)) => Value::Null,
     }
 }
 
@@ -1354,11 +1459,23 @@ fn search_index_rows(
     let Some(view) = schema.materialized_view.as_deref() else {
         return Vec::new();
     };
+    let include_clause = if spec.filter_columns.is_empty() {
+        String::new()
+    } else {
+        let columns = spec
+            .filter_columns
+            .iter()
+            .map(|column| quote_postgres_identifier(column))
+            .collect::<Vec<_>>()
+            .join(", ");
+        format!(" INCLUDE ({columns})")
+    };
     let index_definition = format!(
-        "CREATE SEARCH INDEX {} ON public.{} ({}) WITH (analyzer = '{}')",
+        "CREATE SEARCH INDEX {} ON public.{} ({}){} WITH (analyzer = '{}')",
         quote_postgres_identifier(&schema.name),
         quote_postgres_identifier(&view.source),
         quote_postgres_identifier(&spec.column),
+        include_clause,
         spec.analyzer.name(),
     );
     vec![BTreeMap::from([
@@ -2204,6 +2321,65 @@ fn search_projection_changefeed_rows(status: SearchProjectionChangefeedStatus) -
     ])]
 }
 
+fn search_projection_relationship_changefeed_rows(
+    status: SearchProjectionRelationshipChangefeedStatus,
+) -> Vec<Row> {
+    vec![BTreeMap::from([
+        ("enabled".to_string(), Value::Bool(status.enabled)),
+        (
+            "graph_commit_epoch".to_string(),
+            u64_value(status.graph_commit_epoch),
+        ),
+        (
+            "resume_floor_commit_epoch".to_string(),
+            u64_value(status.resume_floor_commit_epoch),
+        ),
+        (
+            "oldest_retained_mutation_id".to_string(),
+            option_u64_value(
+                status
+                    .oldest_retained_mutation_id
+                    .map(|id| id.commit_epoch()),
+            ),
+        ),
+        (
+            "newest_retained_mutation_id".to_string(),
+            option_u64_value(
+                status
+                    .newest_retained_mutation_id
+                    .map(|id| id.commit_epoch()),
+            ),
+        ),
+        (
+            "first_rebuild_required_mutation_id".to_string(),
+            option_u64_value(
+                status
+                    .first_rebuild_required_mutation_id
+                    .map(|id| id.commit_epoch()),
+            ),
+        ),
+        (
+            "retained_mutation_count".to_string(),
+            usize_value(status.retained_mutation_count),
+        ),
+        (
+            "retained_bytes".to_string(),
+            usize_value(status.retained_bytes),
+        ),
+        (
+            "max_retained_bytes".to_string(),
+            status
+                .max_retained_bytes
+                .map(usize_value)
+                .unwrap_or(Value::Null),
+        ),
+        (
+            "restart_recoverable".to_string(),
+            Value::Bool(status.restart_recoverable),
+        ),
+    ])]
+}
+
 fn optional_string_value(value: Option<&str>) -> Value {
     value
         .map(|value| Value::String(value.to_string()))
@@ -2422,18 +2598,30 @@ fn statement_summary_rows(records: &[StatementSummaryRecord]) -> Vec<Row> {
 }
 
 fn predicate_matches(predicate: &SqlPredicate, row: &Row) -> Result<bool> {
+    Ok(predicate_truth(predicate, row)?.unwrap_or(false))
+}
+
+fn predicate_truth(predicate: &SqlPredicate, row: &Row) -> Result<Option<bool>> {
     Ok(match &predicate.kind {
         ExprKind::And(left, right) => {
-            predicate_matches(left, row)? && predicate_matches(right, row)?
+            match (predicate_truth(left, row)?, predicate_truth(right, row)?) {
+                (Some(false), _) | (_, Some(false)) => Some(false),
+                (Some(true), Some(true)) => Some(true),
+                _ => None,
+            }
         }
         ExprKind::Or(left, right) => {
-            predicate_matches(left, row)? || predicate_matches(right, row)?
+            match (predicate_truth(left, row)?, predicate_truth(right, row)?) {
+                (Some(true), _) | (_, Some(true)) => Some(true),
+                (Some(false), Some(false)) => Some(false),
+                _ => None,
+            }
         }
-        ExprKind::Not(inner) => !predicate_matches(inner, row)?,
+        ExprKind::Not(inner) => predicate_truth(inner, row)?.map(|truth| !truth),
         ExprKind::Compare { left, op, right } => {
             let left = system_expression_value(left, row)?;
             let right = system_expression_value(right, row)?;
-            compare_values(&left, *op, &right)?
+            compare_values_truth(&left, *op, &right)?
         }
         ExprKind::InList {
             left,
@@ -2441,15 +2629,19 @@ fn predicate_matches(predicate: &SqlPredicate, row: &Row) -> Result<bool> {
             negated,
         } => {
             let left = system_expression_value(left, row)?;
-            let mut matched = false;
+            let mut matched = Some(false);
             for value in values {
                 let value = system_expression_value(value, row)?;
-                if compare_values(&left, SqlComparisonOp::Eq, &value)? {
-                    matched = true;
-                    break;
+                match compare_values_truth(&left, SqlComparisonOp::Eq, &value)? {
+                    Some(true) => {
+                        matched = Some(true);
+                        break;
+                    }
+                    None => matched = None,
+                    Some(false) => {}
                 }
             }
-            matched != *negated
+            matched.map(|value| value != *negated)
         }
         ExprKind::Like {
             left,
@@ -2460,21 +2652,27 @@ fn predicate_matches(predicate: &SqlPredicate, row: &Row) -> Result<bool> {
         } => {
             let left = system_expression_value(left, row)?;
             let pattern = system_expression_value(pattern, row)?;
+            if matches!(left.as_ref(), Value::Null) || matches!(pattern.as_ref(), Value::Null) {
+                return Ok(None);
+            }
             let (Value::String(value), Value::String(pattern)) = (left.as_ref(), pattern.as_ref())
             else {
-                return Ok(false);
+                return Ok(Some(false));
             };
-            hawdb_sql::sql_like_matches(value, pattern, *escape, *case_insensitive)? != *negated
+            Some(
+                hawdb_sql::sql_like_matches(value, pattern, *escape, *case_insensitive)?
+                    != *negated,
+            )
         }
         ExprKind::IsNull {
             expression,
             negated,
-        } => {
+        } => Some(
             matches!(
                 system_expression_value(expression, row)?.as_ref(),
                 Value::Null
-            ) != *negated
-        }
+            ) != *negated,
+        ),
         _ => {
             return Err(HawDBError::Semantic(
                 "unsupported system SQL predicate".into(),
@@ -2522,25 +2720,38 @@ fn system_expression_value<'a>(
     Ok(value)
 }
 
-fn compare_values(left: &Value, op: SqlComparisonOp, right: &Value) -> Result<bool> {
+fn compare_values_truth(left: &Value, op: SqlComparisonOp, right: &Value) -> Result<Option<bool>> {
     if matches!(left, Value::Null) || matches!(right, Value::Null) {
-        return Ok(false);
+        return Ok(None);
     }
-    let ordering = if left.logical_type().is_some_and(|kind| kind.is_numeric())
-        && right.logical_type().is_some_and(|kind| kind.is_numeric())
-    {
-        hawdb_core::numeric::compare_numeric(left.as_ref(), right.as_ref())?
-    } else {
-        left.cmp(right)
+    let ordering = match (left, right) {
+        (Value::Uuid(id), Value::String(raw)) => {
+            let parsed = raw.trim().parse::<hawdb_core::Uuid>().map_err(|_| {
+                HawDBError::Semantic(format!("invalid input syntax for type uuid: {raw}"))
+            })?;
+            id.cmp(&parsed)
+        }
+        (Value::String(raw), Value::Uuid(id)) => {
+            let parsed = raw.trim().parse::<hawdb_core::Uuid>().map_err(|_| {
+                HawDBError::Semantic(format!("invalid input syntax for type uuid: {raw}"))
+            })?;
+            parsed.cmp(id)
+        }
+        _ if left.logical_type().is_some_and(|kind| kind.is_numeric())
+            && right.logical_type().is_some_and(|kind| kind.is_numeric()) =>
+        {
+            hawdb_core::numeric::compare_numeric(left.as_ref(), right.as_ref())?
+        }
+        _ => left.cmp(right),
     };
-    Ok(match op {
+    Ok(Some(match op {
         SqlComparisonOp::Eq => ordering.is_eq(),
         SqlComparisonOp::NotEq => !ordering.is_eq(),
         SqlComparisonOp::Lt => ordering.is_lt(),
         SqlComparisonOp::Lte => !ordering.is_gt(),
         SqlComparisonOp::Gt => ordering.is_gt(),
         SqlComparisonOp::Gte => !ordering.is_lt(),
-    })
+    }))
 }
 
 fn compare_ordered_rows(left: &Row, right: &Row, order_by: &[SqlOrderItem]) -> Ordering {
@@ -2549,10 +2760,39 @@ fn compare_ordered_rows(left: &Row, right: &Row, order_by: &[SqlOrderItem]) -> O
             .expression
             .as_column()
             .expect("system ORDER BY columns were validated");
-        let ordering = left.get(&column.name).cmp(&right.get(&column.name));
-        let ordering = match item.direction {
-            SqlOrderDirection::Asc => ordering,
-            SqlOrderDirection::Desc => ordering.reverse(),
+        let left_val = left.get(&column.name).unwrap_or(&Value::Null);
+        let right_val = right.get(&column.name).unwrap_or(&Value::Null);
+        let nulls_first = match item.nulls {
+            hawdb_sql::SqlNullOrder::First => true,
+            hawdb_sql::SqlNullOrder::Last => false,
+            hawdb_sql::SqlNullOrder::DialectDefault => item.direction == SqlOrderDirection::Desc,
+        };
+        let ordering = match (
+            matches!(left_val, Value::Null),
+            matches!(right_val, Value::Null),
+        ) {
+            (true, true) => Ordering::Equal,
+            (true, false) => {
+                if nulls_first {
+                    Ordering::Less
+                } else {
+                    Ordering::Greater
+                }
+            }
+            (false, true) => {
+                if nulls_first {
+                    Ordering::Greater
+                } else {
+                    Ordering::Less
+                }
+            }
+            (false, false) => {
+                let ord = left_val.cmp(right_val);
+                match item.direction {
+                    SqlOrderDirection::Asc => ord,
+                    SqlOrderDirection::Desc => ord.reverse(),
+                }
+            }
         };
         if ordering != Ordering::Equal {
             return ordering;
@@ -2578,6 +2818,10 @@ fn system_table(select: &SelectStatement) -> Result<SystemTable> {
         (Some("system"), "search_projection_changefeed") => {
             Ok(SystemTable::SearchProjectionChangefeed)
         }
+        (Some("system"), "search_projection_relationship_changefeed") => {
+            Ok(SystemTable::SearchProjectionRelationshipChangefeed)
+        }
+        (Some("system"), "branch_changes") => Ok(SystemTable::BranchChanges),
         (Some("system"), "plan_cache") => Ok(SystemTable::PlanCache),
         (Some("system"), "slow_queries") => Ok(SystemTable::SlowQueries),
         (Some("system"), "statement_summary") => Ok(SystemTable::StatementSummary),
@@ -2652,6 +2896,10 @@ fn validate_column(table: SystemTable, column: &SqlColumnRef) -> Result<()> {
             SystemTable::GraphStatistics => "graph_statistics",
             SystemTable::ProjectedGraphs => "projected_graphs",
             SystemTable::SearchProjectionChangefeed => "search_projection_changefeed",
+            SystemTable::SearchProjectionRelationshipChangefeed => {
+                "search_projection_relationship_changefeed"
+            }
+            SystemTable::BranchChanges => "branch_changes",
             SystemTable::PlanCache => "plan_cache",
             SystemTable::SlowQueries => "slow_queries",
             SystemTable::StatementSummary => "statement_summary",
@@ -2780,6 +3028,30 @@ fn table_columns(table: SystemTable) -> &'static [&'static str] {
             "retained_mutation_count",
             "restart_recoverable",
         ],
+        SystemTable::SearchProjectionRelationshipChangefeed => &[
+            "enabled",
+            "graph_commit_epoch",
+            "resume_floor_commit_epoch",
+            "oldest_retained_mutation_id",
+            "newest_retained_mutation_id",
+            "first_rebuild_required_mutation_id",
+            "retained_mutation_count",
+            "retained_bytes",
+            "max_retained_bytes",
+            "restart_recoverable",
+        ],
+        SystemTable::BranchChanges => &[
+            "branch_id",
+            "branch_name",
+            "parent_branch_id",
+            "source_revision",
+            "head_revision",
+            "domain_kind",
+            "schema_name",
+            "logical_key",
+            "change_kind",
+            "changed_fields",
+        ],
         SystemTable::PlanCache => &["metric", "value"],
         SystemTable::SlowQueries => &[
             "sequence",
@@ -2901,6 +3173,221 @@ fn format_table_name(select: &SelectStatement) -> String {
         Some(schema) => format!("{schema}.{}", from.name),
         None => from.name.clone(),
     }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum BranchIdFilter {
+    Active,
+    Specific(hawdb_core::Uuid),
+    Empty,
+}
+
+fn extract_branch_id_filter(predicate: Option<&SqlPredicate>) -> Result<BranchIdFilter> {
+    let Some(predicate) = predicate else {
+        return Ok(BranchIdFilter::Active);
+    };
+    let mut found = None;
+    let mut empty = false;
+    let mut error = None;
+    visit_top_level_conjuncts(predicate, &mut |expr| {
+        if error.is_some() {
+            return;
+        }
+        if let ExprKind::IsNull {
+            expression,
+            negated,
+        } = &expr.kind
+            && let ExprKind::Column(col) = &expression.kind
+            && col.name == "branch_id"
+        {
+            if !negated {
+                empty = true;
+            }
+            return;
+        }
+        if let ExprKind::Compare {
+            left,
+            op: SqlComparisonOp::Eq,
+            right,
+        } = &expr.kind
+        {
+            let pair = match (&left.kind, &right.kind) {
+                (ExprKind::Column(col), ExprKind::Value(SqlValue::Literal(val)))
+                | (ExprKind::Value(SqlValue::Literal(val)), ExprKind::Column(col)) => {
+                    Some((col, val))
+                }
+                _ => None,
+            };
+            if let Some((col, val)) = pair {
+                if col.name != "branch_id" {
+                    return;
+                }
+                if matches!(val, Value::Null) {
+                    empty = true;
+                    return;
+                }
+                let parsed = match val {
+                    Value::Uuid(id) => Ok(*id),
+                    Value::String(raw) => raw.trim().parse::<hawdb_core::Uuid>().map_err(|_| ()),
+                    _ => Err(()),
+                };
+                match parsed {
+                    Ok(id) => {
+                        if let Some(existing) = found
+                            && existing != id
+                        {
+                            empty = true;
+                        } else {
+                            found = Some(id);
+                        }
+                    }
+                    Err(()) => {
+                        error = Some(HawDBError::Semantic(
+                            "branch_id filter must be a valid UUID".to_string(),
+                        ));
+                    }
+                }
+                return;
+            }
+        }
+        if expr_references_column(expr, "branch_id") {
+            error = Some(HawDBError::Semantic(
+                "system.branch_changes only supports equality filters on branch_id (branch_id = <uuid>)"
+                    .to_string(),
+            ));
+        }
+    });
+    if let Some(err) = error {
+        return Err(err);
+    }
+    if empty {
+        return Ok(BranchIdFilter::Empty);
+    }
+    Ok(found.map_or(BranchIdFilter::Active, BranchIdFilter::Specific))
+}
+
+fn expr_references_column(expr: &Expr, name: &str) -> bool {
+    match &expr.kind {
+        ExprKind::Column(col) => col.name == name,
+        ExprKind::Value(SqlValue::Expression(inner)) => expr_references_column(inner, name),
+        ExprKind::Value(_) | ExprKind::Default | ExprKind::CurrentTimestamp(_) => false,
+        ExprKind::Negate(inner)
+        | ExprKind::Not(inner)
+        | ExprKind::Cast {
+            expression: inner, ..
+        }
+        | ExprKind::TimestampCast {
+            expression: inner, ..
+        }
+        | ExprKind::IsNull {
+            expression: inner, ..
+        } => expr_references_column(inner, name),
+        ExprKind::Arithmetic { left, right, .. }
+        | ExprKind::JsonExtract { left, right, .. }
+        | ExprKind::And(left, right)
+        | ExprKind::Or(left, right)
+        | ExprKind::Compare { left, right, .. } => {
+            expr_references_column(left, name) || expr_references_column(right, name)
+        }
+        ExprKind::Like { left, pattern, .. } => {
+            expr_references_column(left, name) || expr_references_column(pattern, name)
+        }
+        ExprKind::RowCompare { left, right, .. } => {
+            left.iter().any(|e| expr_references_column(e, name))
+                || right.iter().any(|e| expr_references_column(e, name))
+        }
+        ExprKind::InList { left, values, .. } => {
+            expr_references_column(left, name)
+                || values.iter().any(|e| expr_references_column(e, name))
+        }
+        ExprKind::Window {
+            arguments, window, ..
+        } => {
+            arguments.iter().any(|e| expr_references_column(e, name))
+                || window
+                    .partition_by
+                    .iter()
+                    .any(|e| expr_references_column(e, name))
+                || window
+                    .order_by
+                    .iter()
+                    .any(|item| expr_references_column(&item.expression, name))
+        }
+        ExprKind::Function {
+            arguments, filter, ..
+        } => {
+            arguments.iter().any(|arg| match arg {
+                hawdb_sql::SqlFunctionArgument::Expression(e) => expr_references_column(e, name),
+                hawdb_sql::SqlFunctionArgument::Wildcard => false,
+            }) || filter
+                .as_deref()
+                .is_some_and(|e| expr_references_column(e, name))
+        }
+    }
+}
+
+fn visit_top_level_conjuncts<'a>(expr: &'a Expr, visitor: &mut impl FnMut(&'a Expr)) {
+    if let ExprKind::And(left, right) = &expr.kind {
+        visit_top_level_conjuncts(left, visitor);
+        visit_top_level_conjuncts(right, visitor);
+    } else {
+        visitor(expr);
+    }
+}
+
+fn branch_change_rows(
+    entries: Vec<hawdb_storage::branch_changes::BranchChangeRow>,
+) -> Result<Vec<Row>> {
+    let mut rows = Vec::with_capacity(entries.len());
+    for entry in entries {
+        let source_revision = match entry.source_revision {
+            Some(rev) => Value::Int(i64::try_from(rev).map_err(|_| {
+                HawDBError::StorageIntegrity(format!(
+                    "system.branch_changes source_revision {rev} exceeds BIGINT range"
+                ))
+            })?),
+            None => Value::Null,
+        };
+        let head_revision = Value::Int(i64::try_from(entry.head_revision).map_err(|_| {
+            HawDBError::StorageIntegrity(format!(
+                "system.branch_changes head_revision {} exceeds BIGINT range",
+                entry.head_revision
+            ))
+        })?);
+        let changed_fields = match entry.changed_fields {
+            Some(fields) => Value::String(serde_json::to_string(&fields).map_err(|error| {
+                HawDBError::StorageIntegrity(format!(
+                    "system.branch_changes failed to encode changed_fields: {error}"
+                ))
+            })?),
+            None => Value::Null,
+        };
+        rows.push(BTreeMap::from([
+            ("branch_id".into(), Value::Uuid(entry.branch_id)),
+            ("branch_name".into(), Value::String(entry.branch_name)),
+            (
+                "parent_branch_id".into(),
+                entry
+                    .parent_branch_id
+                    .map(Value::Uuid)
+                    .unwrap_or(Value::Null),
+            ),
+            ("source_revision".into(), source_revision),
+            ("head_revision".into(), head_revision),
+            (
+                "domain_kind".into(),
+                Value::String(entry.domain_kind.as_str().to_string()),
+            ),
+            ("schema_name".into(), Value::String(entry.schema_name)),
+            ("logical_key".into(), Value::String(entry.logical_key)),
+            (
+                "change_kind".into(),
+                Value::String(entry.change_kind.as_str().to_string()),
+            ),
+            ("changed_fields".into(), changed_fields),
+        ]));
+    }
+    Ok(rows)
 }
 
 fn option_usize_value(value: Option<usize>) -> Value {
@@ -3044,6 +3531,23 @@ mod tests {
                 restart_recoverable: true,
             }
         }
+
+        fn search_projection_relationship_changefeed_status(
+            &self,
+        ) -> SearchProjectionRelationshipChangefeedStatus {
+            SearchProjectionRelationshipChangefeedStatus {
+                enabled: false,
+                graph_commit_epoch: 0,
+                resume_floor_commit_epoch: 0,
+                oldest_retained_mutation_id: None,
+                newest_retained_mutation_id: None,
+                first_rebuild_required_mutation_id: None,
+                retained_mutation_count: 0,
+                retained_bytes: 0,
+                max_retained_bytes: None,
+                restart_recoverable: true,
+            }
+        }
     }
 
     fn default_runtime() -> SystemRuntimeSnapshot {
@@ -3092,11 +3596,32 @@ mod tests {
         });
         assert_eq!(after, before);
         assert!(parameters.is_empty());
-        assert!(predicate_matches(
+        // Under SQL 3VL: (NULL IN (NULL, 5) OR NOT NULL = NULL) AND ('misses' LIKE 'hit%' OR NULL IS NULL)
+        // evaluates to (NULL OR NULL) AND (false OR true) = NULL (excluded).
+        assert!(!predicate_matches(
             &bound,
             &BTreeMap::from([
                 ("value".to_owned(), Value::Null),
                 ("metric".to_owned(), Value::String("misses".to_owned())),
+            ])
+        )
+        .unwrap());
+        assert_eq!(
+            predicate_truth(
+                &bound,
+                &BTreeMap::from([
+                    ("value".to_owned(), Value::Null),
+                    ("metric".to_owned(), Value::String("misses".to_owned())),
+                ])
+            )
+            .unwrap(),
+            None
+        );
+        assert!(predicate_matches(
+            &bound,
+            &BTreeMap::from([
+                ("value".to_owned(), Value::Int(5)),
+                ("metric".to_owned(), Value::String("hits".to_owned())),
             ])
         )
         .unwrap());
@@ -3530,6 +4055,194 @@ mod tests {
                 ),
             ])]
         );
+    }
+
+    #[test]
+    fn relationship_changefeed_view_exposes_ten_columns_without_changing_legacy_view() {
+        let store = TestStore;
+        let catalog = Catalog::default();
+        let relational_state = RelationalState::default();
+        let append_state = AppendState::default();
+        let plan_cache_stats = PlanCacheStats {
+            max_bytes: None,
+            max_entry_bytes: None,
+            charged_bytes: None,
+            rejected_admissions: 0,
+            max_entries: None,
+            entries: 0,
+            hits: 0,
+            misses: 0,
+            admissions: 0,
+            disabled_misses: 0,
+            bypasses: 0,
+            evictions: 0,
+            memory_pressure_events: 0,
+        };
+        let context = SystemSqlContext {
+            catalog: &catalog,
+            store: &store,
+            relational_state: &relational_state,
+            append_state: &append_state,
+            runtime: default_runtime(),
+            plan_cache_stats: &plan_cache_stats,
+            slow_queries: &[],
+            statement_summaries: &[],
+        };
+
+        let legacy = query_sql(
+            "SELECT * FROM system.search_projection_changefeed",
+            None,
+            None,
+            &context,
+        )
+        .unwrap();
+        assert_eq!(legacy.rows.schema().columns().len(), 6);
+        assert_eq!(legacy.rows.len(), 1);
+
+        let rel = query_sql(
+            "SELECT * FROM system.search_projection_relationship_changefeed",
+            None,
+            None,
+            &context,
+        )
+        .unwrap();
+        assert_eq!(
+            rel.rows.schema().columns(),
+            &[
+                "enabled",
+                "graph_commit_epoch",
+                "resume_floor_commit_epoch",
+                "oldest_retained_mutation_id",
+                "newest_retained_mutation_id",
+                "first_rebuild_required_mutation_id",
+                "retained_mutation_count",
+                "retained_bytes",
+                "max_retained_bytes",
+                "restart_recoverable",
+            ]
+        );
+        assert_eq!(rel.rows.len(), 1);
+        assert_eq!(rel.rows[0].get("enabled"), Some(&Value::Bool(false)));
+    }
+
+    #[test]
+    fn branch_changes_schema_and_filter_validation() {
+        let cols = table_columns(SystemTable::BranchChanges);
+        assert_eq!(
+            cols,
+            &[
+                "branch_id",
+                "branch_name",
+                "parent_branch_id",
+                "source_revision",
+                "head_revision",
+                "domain_kind",
+                "schema_name",
+                "logical_key",
+                "change_kind",
+                "changed_fields",
+            ]
+        );
+        let SqlStatement::Select(select) = hawdb_sql::parse_postgres_sql(
+            "SELECT branch_id, domain_kind, logical_key FROM system.branch_changes WHERE branch_id = $1 AND domain_kind = 'node'",
+        )
+        .unwrap() else {
+            panic!("SELECT");
+        };
+        assert!(is_virtual_catalog_select(&select));
+        assert_eq!(system_table(&select).unwrap(), SystemTable::BranchChanges);
+        let target = hawdb_core::Uuid::from_bytes([7; 16]);
+        let bound = bind_predicate(
+            select.selection.unwrap(),
+            &[Value::String(target.to_string())],
+        )
+        .unwrap();
+        assert_eq!(
+            extract_branch_id_filter(Some(&bound)).unwrap(),
+            BranchIdFilter::Specific(target)
+        );
+        // Uppercase UUID text and Value::Uuid both resolve identically.
+        let upper_bound = bind_predicate(
+            hawdb_sql::parse_postgres_sql(
+                "SELECT * FROM system.branch_changes WHERE branch_id = $1",
+            )
+            .and_then(|stmt| match stmt {
+                SqlStatement::Select(s) => Ok(s.selection.unwrap()),
+                _ => unreachable!(),
+            })
+            .unwrap(),
+            &[Value::String(target.to_string().to_uppercase())],
+        )
+        .unwrap();
+        assert_eq!(
+            extract_branch_id_filter(Some(&upper_bound)).unwrap(),
+            BranchIdFilter::Specific(target)
+        );
+
+        let SqlStatement::Select(bad_select) = hawdb_sql::parse_postgres_sql(
+            "SELECT * FROM system.branch_changes WHERE branch_id = 'not-a-uuid'",
+        )
+        .unwrap() else {
+            panic!("SELECT");
+        };
+        assert!(extract_branch_id_filter(bad_select.selection.as_ref()).is_err());
+
+        let SqlStatement::Select(default_select) =
+            hawdb_sql::parse_postgres_sql("SELECT * FROM system.branch_changes").unwrap()
+        else {
+            panic!("SELECT");
+        };
+        assert_eq!(
+            extract_branch_id_filter(default_select.selection.as_ref()).unwrap(),
+            BranchIdFilter::Active
+        );
+
+        let other = hawdb_core::Uuid::from_bytes([8; 16]);
+        for empty_sql in [
+            format!(
+                "SELECT * FROM system.branch_changes WHERE branch_id = '{target}' AND branch_id = '{other}'"
+            ),
+            "SELECT * FROM system.branch_changes WHERE branch_id IS NULL".to_string(),
+            "SELECT * FROM system.branch_changes WHERE branch_id = NULL".to_string(),
+        ] {
+            let SqlStatement::Select(s) = hawdb_sql::parse_postgres_sql(&empty_sql).unwrap() else {
+                panic!("SELECT");
+            };
+            assert_eq!(
+                extract_branch_id_filter(s.selection.as_ref()).unwrap(),
+                BranchIdFilter::Empty,
+                "expected Empty filter for {empty_sql}"
+            );
+        }
+        let SqlStatement::Select(not_null) = hawdb_sql::parse_postgres_sql(
+            "SELECT * FROM system.branch_changes WHERE branch_id IS NOT NULL",
+        )
+        .unwrap() else {
+            panic!("SELECT");
+        };
+        assert_eq!(
+            extract_branch_id_filter(not_null.selection.as_ref()).unwrap(),
+            BranchIdFilter::Active
+        );
+        for bad_sql in [
+            format!(
+                "SELECT * FROM system.branch_changes WHERE branch_id = '{target}' OR domain_kind = 'node'"
+            ),
+            format!(
+                "SELECT * FROM system.branch_changes WHERE branch_id != '{target}'"
+            ),
+            format!(
+                "SELECT * FROM system.branch_changes WHERE branch_id IN ('{target}')"
+            ),
+        ] {
+            let SqlStatement::Select(s) = hawdb_sql::parse_postgres_sql(&bad_sql).unwrap() else {
+                panic!("SELECT");
+            };
+            assert!(
+                extract_branch_id_filter(s.selection.as_ref()).is_err(),
+                "expected error for {bad_sql}"
+            );
+        }
     }
 }
 

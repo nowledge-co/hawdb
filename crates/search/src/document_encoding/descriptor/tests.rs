@@ -94,6 +94,8 @@ fn sample() -> SearchSegmentDescriptor {
                 length: 123,
                 checksum: u64::MAX,
             }),
+            has_typed_synopsis: false,
+            typed_synopsis: BTreeMap::new(),
             metadata: BTreeMap::from([(
                 "field\t\n;=\u{4e2d}".into(),
                 SearchSegmentFieldSummary {

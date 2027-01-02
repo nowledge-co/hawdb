@@ -71,6 +71,14 @@ impl<'a, S: ExecutionStore> ExecutionResources<'a, S> {
             external,
         }
     }
+
+    pub(super) fn catalog(&self) -> &Catalog {
+        self.access.read().0
+    }
+
+    pub(super) fn store(&self) -> &S {
+        self.access.read().1
+    }
 }
 
 fn record_process_memory(
@@ -180,8 +188,10 @@ fn execute_profiled_output_pinned<S: ExecutionStore>(
     let memory = request.memory();
     let task_context = request.task_context();
 
-    let memory_ledger = QueryMemoryLedger::for_query(memory, task_context)?
-        .with_file_descriptors(store.file_descriptor_context());
+    let read_store = store.as_execution_read();
+    let memory_ledger = QueryMemoryLedger::for_query(memory, task_context)?.with_file_descriptors(
+        hawdb_executor::store::GraphExecutionRead::file_descriptor_context(&read_store),
+    );
     let (result_memory_budget, budget_option) =
         enforced_result_memory_budget_with_option(memory, task_context)?;
     let mut output = match target {
@@ -215,13 +225,16 @@ fn execute_profiled_output_pinned<S: ExecutionStore>(
     if let Some(columns) = request.output_columns() {
         output.bind_output_schema(columns.iter().map(String::as_str))?;
     }
-    let process_memory_start = hawdb_qos::ProcessMemorySnapshot::capture().ok();
+    let capture_process_memory = request.capture_process_memory();
+    let process_memory_start = capture_process_memory
+        .then(|| hawdb_qos::ProcessMemorySnapshot::capture().ok())
+        .flatten();
     let execution_limit = ExecutionLimit::from_user_max_rows(output_limits.max_rows)?;
     let profile = ExecutionProfileBuilder::start(plan, output_limits.max_rows)?;
-    let prepared_plan = PreparedPhysicalPlan::prepare(plan, store, memory);
+    let prepared_plan = PreparedPhysicalPlan::prepare(plan, &read_store, memory);
     debug_assert_eq!(
         prepared_plan.storage_capability(),
-        if store.is_out_of_core() {
+        if hawdb_executor::store::GraphExecutionRead::is_out_of_core(&read_store) {
             PreparedStorageCapability::OutOfCore
         } else {
             PreparedStorageCapability::InMemory
@@ -250,7 +263,7 @@ fn execute_profiled_output_pinned<S: ExecutionStore>(
             .with_csv_import(context.csv_import);
         let batch_context = BatchReadContext {
             catalog,
-            store,
+            store: &read_store,
             parameters: context.parameters,
             external: &external,
             memory,
@@ -267,7 +280,37 @@ fn execute_profiled_output_pinned<S: ExecutionStore>(
                 output.emit_borrowed(row)?;
                 Ok(BatchControl::Continue)
             },
-        );
+        )
+        .or_else(|| {
+            hawdb_executor::batch::try_stream_distinct_compact_rows(
+                batch_plan,
+                batch_context,
+                execution_limit,
+                &mut |row| {
+                    match row {
+                        hawdb_executor::batch::DistinctOutputRow::OwnedProjected {
+                            columns,
+                            values,
+                        } => output.emit_owned_projected(columns, values)?,
+                        hawdb_executor::batch::DistinctOutputRow::Map(values) => {
+                            output.emit(hawdb_executor::binding::Binding::values(values))?
+                        }
+                    }
+                    Ok(BatchControl::Continue)
+                },
+            )
+        })
+        .or_else(|| {
+            hawdb_executor::batch::try_stream_projection_output_rows(
+                batch_plan,
+                batch_context,
+                execution_limit,
+                &mut |row| {
+                    output.emit_borrowed(row)?;
+                    Ok(BatchControl::Continue)
+                },
+            )
+        });
         if let Some(result) = native {
             result?;
         } else {
@@ -284,6 +327,7 @@ fn execute_profiled_output_pinned<S: ExecutionStore>(
             )?;
         }
     } else {
+        drop(read_store);
         let ExecutionAccess::Mutable { catalog, store } = &mut access else {
             return Err(crate::HawDBError::Execution(
                 "materialized execution requires a private query workspace".into(),
@@ -300,7 +344,9 @@ fn execute_profiled_output_pinned<S: ExecutionStore>(
 
     output.finish_delivery(task_context)?;
     let profile = profile.finish(observer, &memory_ledger, output.metrics(), |report| {
-        record_process_memory(report, process_memory_start);
+        if capture_process_memory {
+            record_process_memory(report, process_memory_start);
+        }
     });
     let rows = output.take_owned_rows();
     Ok((
@@ -368,7 +414,7 @@ mod tests {
         assert_eq!(error.budget, 64);
         assert_eq!(
             error.budget_option,
-            "RuntimeTaskContext.memory_reservation.memory_bytes"
+            hawdb_core::ResourceBudgetOption::RuntimeTaskContextMemoryReservationMemoryBytes
         );
         assert_eq!(ledgers[0].snapshot().used_bytes, 0);
         assert_eq!(
@@ -383,5 +429,52 @@ mod tests {
                 .get(),
             16
         );
+    }
+
+    #[test]
+    fn process_memory_sampling_can_be_disabled_without_changing_default() {
+        let catalog = Catalog::default();
+        let store = super::GraphStore::in_memory();
+        let mut external = crate::executor::NoExternalReadOperator;
+        let parameters = std::collections::BTreeMap::new();
+        let memory = ExecutionMemoryConfig::default();
+        let plan = hawdb_plan_cypher::PhysicalPlan::EmptyExec;
+
+        let sampled = execute_profiled_rows(
+            ExecutionRequest::new(&plan, &parameters, &memory),
+            ExecutionResources::read_only(&catalog, &store, &mut external),
+        )
+        .unwrap();
+        assert!(sampled
+            .profile
+            .pipeline_memory_report
+            .steady_resident_bytes
+            .is_some());
+        assert!(sampled
+            .profile
+            .pipeline_memory_report
+            .peak_resident_bytes
+            .is_some());
+
+        let unsampled = execute_profiled_rows(
+            ExecutionRequest::new(&plan, &parameters, &memory).with_process_memory_sampling(false),
+            ExecutionResources::read_only(&catalog, &store, &mut external),
+        )
+        .unwrap();
+        assert!(unsampled
+            .profile
+            .pipeline_memory_report
+            .steady_resident_bytes
+            .is_none());
+        assert!(unsampled
+            .profile
+            .pipeline_memory_report
+            .peak_resident_bytes
+            .is_none());
+        assert!(unsampled
+            .profile
+            .pipeline_memory_report
+            .total_page_faults
+            .is_none());
     }
 }

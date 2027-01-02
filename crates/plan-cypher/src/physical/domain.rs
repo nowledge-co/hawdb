@@ -91,10 +91,12 @@ impl PhysicalPlan {
             PhysicalPlan::CreateNodeLabel { .. }
             | PhysicalPlan::CreateRelationshipType { .. }
             | PhysicalPlan::CreateNodeTable { .. }
+            | PhysicalPlan::CreateNodeTableWithSchema { .. }
             | PhysicalPlan::CreateRelationshipTable { .. }
             | PhysicalPlan::CreateProperty { .. }
             | PhysicalPlan::AlterTableState { .. }
             | PhysicalPlan::AlterPropertyState { .. }
+            | PhysicalPlan::AlterPropertyDefault { .. }
             | PhysicalPlan::CreateIndex { .. }
             | PhysicalPlan::CreateCompositeIndex { .. }
             | PhysicalPlan::CreateRangeIndex { .. }
@@ -154,8 +156,10 @@ impl PhysicalPlan {
             PhysicalPlan::NodeCountExec { .. }
             | PhysicalPlan::RelationshipCountExec { .. }
             | PhysicalPlan::UnwindExec { .. }
+            | PhysicalPlan::PositionedUnwindExec { .. }
             | PhysicalPlan::UnwindRowsExec { .. }
             | PhysicalPlan::EmptyExec
+            | PhysicalPlan::UnionAllExec { .. }
             | PhysicalPlan::NodeCartesianProductExec { .. }
             | PhysicalPlan::HashJoinExec { .. }
             | PhysicalPlan::FilterExec { .. }

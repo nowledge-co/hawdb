@@ -495,7 +495,7 @@ fn pending_relationship_merge_index_preserves_subsets_and_mixed_batches() {
             .iter()
             .filter(|row| row.contains_key("rel_id"))
             .collect::<Vec<_>>();
-        assert_eq!(rows.len(), 4);
+        assert_eq!(rows.len(), 5);
         assert_eq!(
             rows.iter()
                 .map(|row| row["created"].clone())
@@ -504,12 +504,14 @@ fn pending_relationship_merge_index_preserves_subsets_and_mixed_batches() {
                 Value::Bool(true),
                 Value::Bool(true),
                 Value::Bool(false),
-                Value::Bool(false)
+                Value::Bool(false),
+                Value::Bool(false),
             ]
         );
         assert_ne!(rows[0]["rel_id"], rows[1]["rel_id"]);
         assert_eq!(rows[0]["rel_id"], rows[2]["rel_id"]);
-        assert_eq!(rows[0]["rel_id"], rows[3]["rel_id"]);
+        assert_eq!(rows[1]["rel_id"], rows[3]["rel_id"]);
+        assert_eq!(rows[0]["rel_id"], rows[4]["rel_id"]);
     }
 }
 

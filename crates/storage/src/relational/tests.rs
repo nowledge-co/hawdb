@@ -740,8 +740,17 @@ fn relational_wal_round_trips_bounded_primary_key_changes_without_row_payloads()
         .expect("decode relational WAL captures");
     assert_eq!(
         decoded.primary_key_changes,
-        Some(staged.primary_key_changes)
+        Some(staged.primary_key_changes.clone())
     );
+    let owned = encode_relational_wal_batch_with_owned_captures(
+        2,
+        &transaction,
+        None,
+        staged.primary_key_changes,
+    )
+    .expect("encode relational WAL owned captures");
+    assert_eq!(owned.record, encoded.record);
+    assert_eq!(owned.primary_key_changes, encoded.primary_key_changes);
 }
 
 #[test]
@@ -1279,12 +1288,18 @@ fn sparse_mutation_hydration_plan_separates_points_scans_and_upsert_probes() {
         .expect("derive sparse mutation hydration plan");
     assert_eq!(
         plan.point_access(),
-        &[RelationalReplayAccess {
-            table: "content_anchors".to_string(),
-            primary_key: RelationalKey(vec![RelationalValue::Text("anchor-1".to_string())]),
-        }]
+        &[
+            RelationalReplayAccess {
+                table: "content_anchors".to_string(),
+                primary_key: RelationalKey(vec![RelationalValue::Text("anchor-1".to_string())]),
+            },
+            RelationalReplayAccess {
+                table: "documents".to_string(),
+                primary_key: RelationalKey(vec![RelationalValue::Text("id-2".to_string())]),
+            },
+        ]
     );
-    assert_eq!(plan.scan_tables(), &["documents".to_string()]);
+    assert!(plan.scan_tables().is_empty());
     assert_eq!(
         plan.index_probes(),
         &[RelationalSparseIndexProbe {
@@ -6698,6 +6713,83 @@ fn capture_size_estimates_match_wire_without_allocating_wide_keys() {
 }
 
 #[test]
+fn slice8_key_len_replay_tracker_and_index_refresh_avoid_heap_allocations() {
+    let key = RelationalKey(vec![
+        RelationalValue::Null,
+        RelationalValue::Boolean(true),
+        RelationalValue::BigInt(42),
+        RelationalValue::Text("alpha\0beta".to_string()),
+        RelationalValue::Bytea(vec![0, 1, 2, 0]),
+    ]);
+    let expected_len = ordered_key::encode_ordered_relational_key(&key)
+        .unwrap()
+        .len();
+    let change = RelationalRowChange {
+        table: "orders".into(),
+        primary_key: key.clone(),
+        row: None,
+    };
+    let observer = crate::test_allocator::AllocationObservation::start_all();
+    let counted_len = ordered_key::encoded_ordered_relational_key_len(&key).unwrap();
+    let row_est = estimated_row_change_encoding_bytes(&change);
+    let replay_est = estimated_replay_access_encoding_bytes("orders", &key);
+    let alloc_bytes = observer.finish_bytes();
+    assert_eq!(counted_len, expected_len);
+    assert_eq!(row_est, Some(13 + "orders".len() + expected_len));
+    assert_eq!(replay_est, Some(16 + "orders".len() + expected_len));
+    assert_eq!(alloc_bytes, 0);
+
+    // Second key in an existing table must not allocate table.to_string() or CheckpointWorkContext.
+    let mut tracker =
+        RelationalReplayAccessTracker::new(RelationalRowChangeCaptureLimits::default(), None);
+    let k1 = RelationalKey(vec![RelationalValue::BigInt(1)]);
+    let k2 = RelationalKey(vec![RelationalValue::BigInt(2)]);
+    tracker.record("orders", &k1).unwrap();
+    let observer = crate::test_allocator::AllocationObservation::start_all();
+    tracker.record("orders", &k2).unwrap();
+    let tracker_bytes = observer.finish_bytes();
+    // Only the cloned Vec<RelationalValue> (1 * size_of::<RelationalValue>()) is allocated.
+    assert_eq!(tracker_bytes, std::mem::size_of::<RelationalValue>());
+
+    // Tables without secondary indexes must skip required_index_definitions() and allocate 0 bytes.
+    let pk_only_state = RelationalState::default()
+        .stage_transaction(
+            RelationalTransaction {
+                writes: vec![RelationalWrite::CreateTable(RelationalTableSchema {
+                    name: "district".into(),
+                    columns: vec![
+                        RelationalColumnSchema {
+                            name: "d_id".into(),
+                            scalar_type: RelationalScalarType::BigInt,
+                            nullable: false,
+                            default: None,
+                        },
+                        RelationalColumnSchema {
+                            name: "d_next_o_id".into(),
+                            scalar_type: RelationalScalarType::BigInt,
+                            nullable: false,
+                            default: None,
+                        },
+                    ],
+                    primary_key: vec!["d_id".into()],
+                    unique_constraints: Vec::new(),
+                    indexes: Vec::new(),
+                    foreign_keys: Vec::new(),
+                    materialized_view: None,
+                })],
+            },
+            RelationalMutationLimits::default(),
+            RelationalOverflowConfig::default(),
+        )
+        .unwrap();
+    let mut next_state = pk_only_state.clone();
+    let keys = BTreeSet::from([k1]);
+    let observer = crate::test_allocator::AllocationObservation::start_all();
+    refresh_indexes_for_keys(&pk_only_state, &mut next_state, "district", &keys, true).unwrap();
+    assert_eq!(observer.finish_bytes(), 0);
+}
+
+#[test]
 fn row_capture_rejects_wide_key_before_copy_and_keeps_canonical_state() {
     let base = RelationalState::default()
         .stage_transaction(
@@ -7186,4 +7278,2549 @@ fn sparse_workspace_checks_wide_access_before_copy_and_avoids_redundant_key_clon
     assert_eq!(supplied.len(), 1);
     assert_eq!(supplied[0].primary_key, key);
     assert_eq!(source.row_count("documents"), 0);
+}
+
+#[test]
+fn sparse_authoritative_constraint_probes_helpers_and_caching_match() {
+    let mut state = RelationalState::default();
+    let parent = RelationalTableSchema {
+        name: "parents".to_string(),
+        columns: vec![
+            RelationalColumnSchema {
+                name: "id".to_string(),
+                scalar_type: RelationalScalarType::BigInt,
+                nullable: false,
+                default: None,
+            },
+            RelationalColumnSchema {
+                name: "tenant".to_string(),
+                scalar_type: RelationalScalarType::Text,
+                nullable: false,
+                default: None,
+            },
+            RelationalColumnSchema {
+                name: "code".to_string(),
+                scalar_type: RelationalScalarType::Text,
+                nullable: false,
+                default: None,
+            },
+        ],
+        primary_key: vec!["id".to_string()],
+        unique_constraints: vec![vec!["tenant".to_string(), "code".to_string()]],
+        foreign_keys: Vec::new(),
+        indexes: vec![RelationalIndexSchema {
+            name: "idx_code".to_string(),
+            columns: vec!["code".to_string()],
+            included_columns: vec!["tenant".to_string()],
+            unique: true,
+            predicate: None,
+        }],
+        materialized_view: None,
+    };
+    let child = RelationalTableSchema {
+        name: "children".to_string(),
+        columns: vec![
+            RelationalColumnSchema {
+                name: "id".to_string(),
+                scalar_type: RelationalScalarType::BigInt,
+                nullable: false,
+                default: None,
+            },
+            RelationalColumnSchema {
+                name: "parent_id".to_string(),
+                scalar_type: RelationalScalarType::BigInt,
+                nullable: true,
+                default: None,
+            },
+        ],
+        primary_key: vec!["id".to_string()],
+        unique_constraints: Vec::new(),
+        foreign_keys: vec![RelationalForeignKeySchema {
+            columns: vec!["parent_id".to_string()],
+            referenced_table: "parents".to_string(),
+            referenced_columns: vec!["id".to_string()],
+            on_delete: RelationalReferentialAction::Restrict,
+            on_update: RelationalReferentialAction::Restrict,
+        }],
+        indexes: Vec::new(),
+        materialized_view: None,
+    };
+
+    for schema in [&parent, &child] {
+        let defs = schema.required_index_definitions();
+        assert_eq!(schema.required_index_definition_count(), defs.len());
+        for def in &defs {
+            assert_eq!(
+                schema.required_index_columns_and_role(&def.name),
+                Some((def.columns.as_slice(), def.role))
+            );
+        }
+        assert_eq!(
+            schema.required_index_columns_and_role(&format!("{RELATIONAL_UNIQUE_INDEX_PREFIX}00")),
+            None
+        );
+        assert_eq!(schema.required_index_columns_and_role("missing"), None);
+    }
+    for cols in [
+        vec!["id".to_string()],
+        vec!["tenant".to_string(), "code".to_string()],
+        vec!["code".to_string()],
+        vec!["missing".to_string()],
+    ] {
+        assert_eq!(
+            parent.unique_index_name(&cols),
+            parent.unique_index_definition(&cols).map(|d| d.name)
+        );
+    }
+
+    state.schemas.insert(
+        "parents".to_string(),
+        Arc::new(RelationalSchemaData::from(parent)),
+    );
+    state.schemas.insert(
+        "children".to_string(),
+        Arc::new(RelationalSchemaData::from(child)),
+    );
+
+    let index_capture = RelationalIndexChangeCapture::Captured {
+        changes: vec![
+            RelationalIndexChange {
+                table: "parents".to_string(),
+                index: "idx_code".to_string(),
+                index_key: RelationalKey(vec![
+                    RelationalValue::Text("c-1".to_string()),
+                    RelationalValue::Text("t".to_string()),
+                ]),
+                primary_key: RelationalKey(vec![RelationalValue::BigInt(1)]),
+                kind: RelationalIndexChangeKind::Insert,
+            },
+            RelationalIndexChange {
+                table: "parents".to_string(),
+                index: RELATIONAL_PRIMARY_INDEX_NAME.to_string(),
+                index_key: RelationalKey(vec![RelationalValue::BigInt(1)]),
+                primary_key: RelationalKey(vec![RelationalValue::BigInt(1)]),
+                kind: RelationalIndexChangeKind::Delete,
+            },
+        ],
+        encoded_bytes: 0,
+    };
+    let row_capture = RelationalRowChangeCapture::Captured {
+        changes: vec![
+            RelationalRowChange {
+                table: "children".to_string(),
+                primary_key: RelationalKey(vec![RelationalValue::BigInt(1)]),
+                row: Some(RelationalRow::new(vec![
+                    RelationalValue::BigInt(1),
+                    RelationalValue::BigInt(42),
+                ])),
+            },
+            RelationalRowChange {
+                table: "children".to_string(),
+                primary_key: RelationalKey(vec![RelationalValue::BigInt(2)]),
+                row: Some(RelationalRow::new(vec![
+                    RelationalValue::BigInt(2),
+                    RelationalValue::Null,
+                ])),
+            },
+        ],
+        encoded_bytes: 0,
+    };
+
+    let probes = state
+        .sparse_authoritative_constraint_probes(&index_capture, &row_capture)
+        .unwrap();
+    assert_eq!(
+        probes,
+        vec![
+            RelationalSparseIndexProbe {
+                table: "children".to_string(),
+                index: relational_foreign_key_index_name(0),
+                index_key: RelationalKey(vec![RelationalValue::BigInt(1)]),
+            },
+            RelationalSparseIndexProbe {
+                table: "parents".to_string(),
+                index: RELATIONAL_PRIMARY_INDEX_NAME.to_string(),
+                index_key: RelationalKey(vec![RelationalValue::BigInt(1)]),
+            },
+            RelationalSparseIndexProbe {
+                table: "parents".to_string(),
+                index: RELATIONAL_PRIMARY_INDEX_NAME.to_string(),
+                index_key: RelationalKey(vec![RelationalValue::BigInt(42)]),
+            },
+            RelationalSparseIndexProbe {
+                table: "parents".to_string(),
+                index: "idx_code".to_string(),
+                index_key: RelationalKey(vec![RelationalValue::Text("c-1".to_string())]),
+            },
+        ]
+    );
+}
+
+#[test]
+fn single_row_update_in_place_preserves_cow_pages_indexes_and_accounting() {
+    let col = |name: &str, scalar_type: RelationalScalarType| RelationalColumnSchema {
+        name: name.into(),
+        scalar_type,
+        nullable: false,
+        default: None,
+    };
+    let schema = RelationalTableSchema {
+        materialized_view: None,
+        name: "customer".into(),
+        columns: vec![
+            col("id", RelationalScalarType::BigInt),
+            col("last", RelationalScalarType::Text),
+            col("first", RelationalScalarType::Text),
+            col("balance", RelationalScalarType::DoublePrecision),
+            col("active", RelationalScalarType::Boolean),
+            col("payload", RelationalScalarType::Text),
+        ],
+        primary_key: vec!["id".into()],
+        unique_constraints: Vec::new(),
+        foreign_keys: Vec::new(),
+        indexes: Vec::new(),
+    };
+    let seed_rows = (0..512i64)
+        .map(|id| {
+            RelationalRow::new(vec![
+                RelationalValue::BigInt(id),
+                RelationalValue::Text(format!("last-{id:04}")),
+                RelationalValue::Text(format!("first-{id:04}")),
+                RelationalValue::DoublePrecision(0.0),
+                RelationalValue::Boolean(true),
+                RelationalValue::Text("0123456789".into()),
+            ])
+        })
+        .collect::<Vec<_>>();
+    let limits = RelationalMutationLimits::default();
+    let overflow = RelationalOverflowConfig::default();
+    let s0 = RelationalState::default()
+        .stage_transaction(
+            RelationalTransaction {
+                writes: vec![
+                    RelationalWrite::CreateTable(schema),
+                    RelationalWrite::CreateIndex {
+                        table: "customer".into(),
+                        index: RelationalIndexSchema {
+                            name: "idx_last".into(),
+                            columns: vec!["last".into()],
+                            included_columns: vec!["first".into()],
+                            unique: false,
+                            predicate: None,
+                        },
+                    },
+                    RelationalWrite::CreateIndex {
+                        table: "customer".into(),
+                        index: RelationalIndexSchema {
+                            name: "idx_active_last".into(),
+                            columns: vec!["last".into()],
+                            included_columns: Vec::new(),
+                            unique: true,
+                            predicate: Some(RelationalPredicate::Compare {
+                                column: "active".into(),
+                                op: RelationalComparisonOp::Eq,
+                                value: RelationalValue::Boolean(true),
+                            }),
+                        },
+                    },
+                    RelationalWrite::CreateIndex {
+                        table: "customer".into(),
+                        index: RelationalIndexSchema {
+                            name: "idx_balance".into(),
+                            columns: vec!["balance".into()],
+                            included_columns: Vec::new(),
+                            unique: false,
+                            predicate: None,
+                        },
+                    },
+                    RelationalWrite::Insert {
+                        table: "customer".into(),
+                        rows: seed_rows,
+                        mode: RelationalInsertMode::Error,
+                    },
+                ],
+            },
+            limits,
+            overflow,
+        )
+        .expect("seed customer table with 3 secondary indexes");
+    let total_pages = s0.segments["customer"].rows.page_count();
+    assert!(total_pages >= 2, "expected multiple CoW row pages");
+    let idx_shared = |a: &RelationalState, b: &RelationalState, name: &str| {
+        let ia = &a.segments["customer"].indexes[name];
+        let ib = &b.segments["customer"].indexes[name];
+        match (&ia.live_pages, &ib.live_pages) {
+            (Some(la), Some(lb)) => la.shares_storage_with(lb),
+            (None, None) => ia.pages.shares_storage_with(&ib.pages),
+            _ => false,
+        }
+    };
+    let eq_id = |id: i64| RelationalPredicate::Compare {
+        column: "id".into(),
+        op: RelationalComparisonOp::Eq,
+        value: RelationalValue::BigInt(id),
+    };
+
+    // 1. No-op SQL UPDATE (`SET payload = payload`) must keep ALL row pages and
+    // ALL secondary index directories shared with snapshot s0.
+    let s1 = s0
+        .stage_transaction(
+            RelationalTransaction {
+                writes: vec![RelationalWrite::UpdateWhere {
+                    table: "customer".into(),
+                    assignments: vec![RelationalUpdateAssignment {
+                        column: "payload".into(),
+                        value: RelationalUpdateValue::Column("payload".into()),
+                    }],
+                    predicate: eq_id(42),
+                }],
+            },
+            limits,
+            overflow,
+        )
+        .expect("no-op update");
+    assert_eq!(
+        s1.segments["customer"]
+            .rows
+            .shared_page_count(&s0.segments["customer"].rows),
+        total_pages
+    );
+    for idx in ["idx_last", "idx_active_last", "idx_balance"] {
+        assert!(idx_shared(&s0, &s1, idx), "no-op mutated {idx}");
+    }
+    assert_eq!(
+        s1.segments["customer"].rows.entry_bytes(),
+        s1.segments["customer"].rows.recomputed_entry_bytes()
+    );
+
+    // 2. Non-indexed column grow (10 -> 400 bytes) then shrink (400 -> 2 bytes):
+    // mutates only 1 row page, preserves exact entry_bytes accounting on both
+    // mutated and snapshot states, and leaves ALL 3 secondary indexes shared.
+    let big = "X".repeat(400);
+    let s2 = s1
+        .stage_transaction(
+            RelationalTransaction {
+                writes: vec![RelationalWrite::UpdateWhere {
+                    table: "customer".into(),
+                    assignments: vec![RelationalUpdateAssignment {
+                        column: "payload".into(),
+                        value: RelationalUpdateValue::Value(RelationalValue::Text(big.clone())),
+                    }],
+                    predicate: eq_id(42),
+                }],
+            },
+            limits,
+            overflow,
+        )
+        .expect("grow non-indexed payload");
+    assert_eq!(
+        s2.segments["customer"]
+            .rows
+            .shared_page_count(&s1.segments["customer"].rows),
+        total_pages - 1
+    );
+    assert!(
+        s2.segments["customer"].rows.entry_bytes() > s1.segments["customer"].rows.entry_bytes()
+    );
+    assert_eq!(
+        s2.segments["customer"].rows.entry_bytes(),
+        s2.segments["customer"].rows.recomputed_entry_bytes()
+    );
+    assert_eq!(
+        s1.segments["customer"].rows.entry_bytes(),
+        s1.segments["customer"].rows.recomputed_entry_bytes()
+    );
+    for idx in ["idx_last", "idx_active_last", "idx_balance"] {
+        assert!(idx_shared(&s1, &s2, idx), "non-indexed grow mutated {idx}");
+    }
+    let s3 = s2
+        .stage_transaction(
+            RelationalTransaction {
+                writes: vec![RelationalWrite::UpdateWhere {
+                    table: "customer".into(),
+                    assignments: vec![RelationalUpdateAssignment {
+                        column: "payload".into(),
+                        value: RelationalUpdateValue::Value(RelationalValue::Text("ok".into())),
+                    }],
+                    predicate: eq_id(42),
+                }],
+            },
+            limits,
+            overflow,
+        )
+        .expect("shrink non-indexed payload");
+    assert!(
+        s3.segments["customer"].rows.entry_bytes() < s2.segments["customer"].rows.entry_bytes()
+    );
+    assert_eq!(
+        s3.segments["customer"].rows.entry_bytes(),
+        s3.segments["customer"].rows.recomputed_entry_bytes()
+    );
+    assert_eq!(
+        s2.segments["customer"].rows.entry_bytes(),
+        s2.segments["customer"].rows.recomputed_entry_bytes()
+    );
+    for idx in ["idx_last", "idx_active_last", "idx_balance"] {
+        assert!(
+            idx_shared(&s2, &s3, idx),
+            "non-indexed shrink mutated {idx}"
+        );
+    }
+    assert_eq!(
+        s1.segments["customer"]
+            .rows
+            .get(&RelationalKey(vec![RelationalValue::BigInt(42)]))
+            .unwrap()
+            .values()[5],
+        RelationalValue::Text("0123456789".into())
+    );
+    assert_eq!(
+        s2.segments["customer"]
+            .rows
+            .get(&RelationalKey(vec![RelationalValue::BigInt(42)]))
+            .unwrap()
+            .values()[5],
+        RelationalValue::Text(big)
+    );
+    assert_eq!(
+        s3.segments["customer"]
+            .rows
+            .get(&RelationalKey(vec![RelationalValue::BigInt(42)]))
+            .unwrap()
+            .values()[5],
+        RelationalValue::Text("ok".into())
+    );
+
+    // 3. Updating covering INCLUDE column mutates idx_last only.
+    let s4 = s3
+        .stage_transaction(
+            RelationalTransaction {
+                writes: vec![RelationalWrite::UpdateWhere {
+                    table: "customer".into(),
+                    assignments: vec![RelationalUpdateAssignment {
+                        column: "first".into(),
+                        value: RelationalUpdateValue::Value(RelationalValue::Text(
+                            "updated-first".into(),
+                        )),
+                    }],
+                    predicate: eq_id(42),
+                }],
+            },
+            limits,
+            overflow,
+        )
+        .expect("update INCLUDE column");
+    assert!(!idx_shared(&s3, &s4, "idx_last"));
+    assert!(idx_shared(&s3, &s4, "idx_active_last"));
+    assert!(idx_shared(&s3, &s4, "idx_balance"));
+
+    // 4. Flipping partial-index predicate column mutates idx_active_last only
+    // and preserves old lookup in snapshot s4.
+    let s5 = s4
+        .stage_transaction(
+            RelationalTransaction {
+                writes: vec![RelationalWrite::UpdateWhere {
+                    table: "customer".into(),
+                    assignments: vec![RelationalUpdateAssignment {
+                        column: "active".into(),
+                        value: RelationalUpdateValue::Value(RelationalValue::Boolean(false)),
+                    }],
+                    predicate: eq_id(42),
+                }],
+            },
+            limits,
+            overflow,
+        )
+        .expect("flip partial index predicate");
+    assert!(idx_shared(&s4, &s5, "idx_last"));
+    assert!(!idx_shared(&s4, &s5, "idx_active_last"));
+    assert!(idx_shared(&s4, &s5, "idx_balance"));
+    let k42 = RelationalKey(vec![RelationalValue::Text("last-0042".into())]);
+    assert_eq!(
+        s4.index_prefix_lookup("customer", "idx_active_last", &k42, usize::MAX)
+            .map(|v| v.len()),
+        Some(1)
+    );
+    assert!(s5
+        .index_prefix_lookup("customer", "idx_active_last", &k42, usize::MAX)
+        .is_none_or(|v| v.is_empty()));
+
+    // 5. Sign-bit change (+0.0 -> -0.0) on indexed DoublePrecision must NOT be
+    // skipped by bit-exact index equality.
+    let s6 = s5
+        .stage_transaction(
+            RelationalTransaction {
+                writes: vec![RelationalWrite::UpdateWhere {
+                    table: "customer".into(),
+                    assignments: vec![RelationalUpdateAssignment {
+                        column: "balance".into(),
+                        value: RelationalUpdateValue::Value(RelationalValue::DoublePrecision(-0.0)),
+                    }],
+                    predicate: eq_id(42),
+                }],
+            },
+            limits,
+            overflow,
+        )
+        .expect("sign-bit update on indexed float");
+    assert!(idx_shared(&s5, &s6, "idx_last"));
+    assert!(idx_shared(&s5, &s6, "idx_active_last"));
+    assert!(!idx_shared(&s5, &s6, "idx_balance"));
+    match &s6.segments["customer"]
+        .rows
+        .get(&RelationalKey(vec![RelationalValue::BigInt(42)]))
+        .unwrap()
+        .values()[3]
+    {
+        RelationalValue::DoublePrecision(v) => assert_eq!(v.to_bits(), (-0.0f64).to_bits()),
+        other => panic!("unexpected balance {other:?}"),
+    }
+
+    // 6. Multi-row PK swap and unique-index key swap must succeed via the
+    // remove-then-insert path.
+    let s7 = s6
+        .stage_transaction(
+            RelationalTransaction {
+                writes: vec![RelationalWrite::UpdateWhere {
+                    table: "customer".into(),
+                    assignments: vec![RelationalUpdateAssignment {
+                        column: "id".into(),
+                        value: RelationalUpdateValue::BigIntArithmetic {
+                            left: RelationalBigIntOperand::Value(RelationalValue::BigInt(1)),
+                            operator: RelationalBigIntArithmeticOperator::Subtract,
+                            right: RelationalBigIntOperand::Column("id".into()),
+                        },
+                    }],
+                    predicate: RelationalPredicate::Compare {
+                        column: "id".into(),
+                        op: RelationalComparisonOp::Lte,
+                        value: RelationalValue::BigInt(1),
+                    },
+                }],
+            },
+            limits,
+            overflow,
+        )
+        .expect("swap PKs 0 <-> 1");
+    assert_eq!(
+        s7.segments["customer"]
+            .rows
+            .get(&RelationalKey(vec![RelationalValue::BigInt(0)]))
+            .unwrap()
+            .values()[1],
+        RelationalValue::Text("last-0001".into())
+    );
+    assert_eq!(
+        s7.segments["customer"]
+            .rows
+            .get(&RelationalKey(vec![RelationalValue::BigInt(1)]))
+            .unwrap()
+            .values()[1],
+        RelationalValue::Text("last-0000".into())
+    );
+    assert_eq!(
+        s7.segments["customer"].rows.entry_bytes(),
+        s7.segments["customer"].rows.recomputed_entry_bytes()
+    );
+    let k0 = RelationalKey(vec![RelationalValue::Text("last-0000".into())]);
+    let k1 = RelationalKey(vec![RelationalValue::Text("last-0001".into())]);
+    assert_eq!(
+        s7.index_prefix_lookup("customer", "idx_active_last", &k0, usize::MAX)
+            .map(|v| v.into_iter().cloned().collect::<Vec<_>>()),
+        Some(vec![RelationalKey(vec![RelationalValue::BigInt(1)])])
+    );
+    assert_eq!(
+        s7.index_prefix_lookup("customer", "idx_active_last", &k1, usize::MAX)
+            .map(|v| v.into_iter().cloned().collect::<Vec<_>>()),
+        Some(vec![RelationalKey(vec![RelationalValue::BigInt(0)])])
+    );
+}
+
+#[test]
+fn index_change_capture_tracks_float_sign_zero_and_bit_exact_covering_updates() {
+    let schema = RelationalTableSchema {
+        name: "ledger".into(),
+        columns: vec![
+            RelationalColumnSchema {
+                name: "id".into(),
+                scalar_type: RelationalScalarType::BigInt,
+                nullable: false,
+                default: None,
+            },
+            RelationalColumnSchema {
+                name: "tag".into(),
+                scalar_type: RelationalScalarType::Text,
+                nullable: false,
+                default: None,
+            },
+            RelationalColumnSchema {
+                name: "weight".into(),
+                scalar_type: RelationalScalarType::DoublePrecision,
+                nullable: false,
+                default: None,
+            },
+            RelationalColumnSchema {
+                name: "ratio".into(),
+                scalar_type: RelationalScalarType::DoublePrecision,
+                nullable: false,
+                default: None,
+            },
+        ],
+        primary_key: vec!["id".into()],
+        unique_constraints: vec![],
+        foreign_keys: vec![],
+        indexes: vec![
+            RelationalIndexSchema {
+                name: "idx_tag_covering_weight".into(),
+                columns: vec!["tag".into()],
+                included_columns: vec!["weight".into()],
+                unique: false,
+                predicate: None,
+            },
+            RelationalIndexSchema {
+                name: "idx_ratio".into(),
+                columns: vec!["ratio".into()],
+                included_columns: vec![],
+                unique: false,
+                predicate: None,
+            },
+        ],
+        materialized_view: None,
+    };
+    let limits = RelationalMutationLimits::default();
+    let overflow = RelationalOverflowConfig::default();
+    let capture_limits = RelationalIndexChangeCaptureLimits::default();
+
+    let s0 = RelationalState::default()
+        .stage_transaction(
+            RelationalTransaction {
+                writes: vec![
+                    RelationalWrite::CreateTable(schema),
+                    RelationalWrite::Insert {
+                        table: "ledger".into(),
+                        rows: vec![RelationalRow::new(vec![
+                            RelationalValue::BigInt(1),
+                            RelationalValue::Text("a".into()),
+                            RelationalValue::DoublePrecision(0.0),
+                            RelationalValue::DoublePrecision(0.0),
+                        ])],
+                        mode: RelationalInsertMode::Error,
+                    },
+                ],
+            },
+            limits,
+            overflow,
+        )
+        .expect("seed ledger");
+
+    let eq_id = RelationalPredicate::Compare {
+        column: "id".into(),
+        op: RelationalComparisonOp::Eq,
+        value: RelationalValue::BigInt(1),
+    };
+
+    // Updating a covering DoublePrecision column from +0.0 -> -0.0 must emit
+    // Delete + Insert in live index change capture (matching bit-exact materialized refresh).
+    let (s1, capture_covering) = s0
+        .stage_transaction_with_index_changes(
+            RelationalTransaction {
+                writes: vec![RelationalWrite::UpdateWhere {
+                    table: "ledger".into(),
+                    assignments: vec![RelationalUpdateAssignment {
+                        column: "weight".into(),
+                        value: RelationalUpdateValue::Value(RelationalValue::DoublePrecision(-0.0)),
+                    }],
+                    predicate: eq_id.clone(),
+                }],
+            },
+            limits,
+            overflow,
+            capture_limits,
+        )
+        .expect("covering float sign-zero update");
+    let RelationalIndexChangeCapture::Captured { changes, .. } = capture_covering else {
+        panic!("expected captured index changes for covering float sign-zero update");
+    };
+    let covering_changes: Vec<_> = changes
+        .iter()
+        .filter(|change| change.index == "idx_tag_covering_weight")
+        .collect();
+    assert_eq!(covering_changes.len(), 2, "{covering_changes:?}");
+    assert_eq!(covering_changes[0].kind, RelationalIndexChangeKind::Delete);
+    assert_eq!(covering_changes[1].kind, RelationalIndexChangeKind::Insert);
+    assert!(
+        changes.iter().all(|change| change.index != "idx_ratio"),
+        "unchanged idx_ratio should not emit changes"
+    );
+
+    // Updating an indexed DoublePrecision column from +0.0 -> -0.0 must likewise
+    // emit Delete + Insert in live index change capture.
+    let (_s2, capture_float) = s1
+        .stage_transaction_with_index_changes(
+            RelationalTransaction {
+                writes: vec![RelationalWrite::UpdateWhere {
+                    table: "ledger".into(),
+                    assignments: vec![RelationalUpdateAssignment {
+                        column: "ratio".into(),
+                        value: RelationalUpdateValue::Value(RelationalValue::DoublePrecision(-0.0)),
+                    }],
+                    predicate: eq_id,
+                }],
+            },
+            limits,
+            overflow,
+            capture_limits,
+        )
+        .expect("float sign-zero update");
+    let RelationalIndexChangeCapture::Captured { changes, .. } = capture_float else {
+        panic!("expected captured index changes for float sign-zero update");
+    };
+    let ratio_changes: Vec<_> = changes
+        .iter()
+        .filter(|change| change.index == "idx_ratio")
+        .collect();
+    assert_eq!(ratio_changes.len(), 2, "{ratio_changes:?}");
+    assert_eq!(ratio_changes[0].kind, RelationalIndexChangeKind::Delete);
+    assert_eq!(ratio_changes[1].kind, RelationalIndexChangeKind::Insert);
+    assert!(
+        changes
+            .iter()
+            .all(|change| change.index != "idx_tag_covering_weight"),
+        "unchanged covering index should not emit changes"
+    );
+
+    // Also verify bit-exact comparison distinguishes equal Decimals with different scales.
+    let d1 = RelationalValue::Decimal("1.0".parse().expect("decimal 1.0"));
+    let d2 = RelationalValue::Decimal("1.00".parse().expect("decimal 1.00"));
+    assert_eq!(d1, d2);
+    assert!(!resident_rows::values_bit_identical(&d1, &d2));
+}
+
+fn make_apply_update_small_schema() -> RelationalTableSchema {
+    let col = |name: &str, scalar_type: RelationalScalarType| RelationalColumnSchema {
+        name: name.into(),
+        scalar_type,
+        nullable: false,
+        default: None,
+    };
+    RelationalTableSchema {
+        materialized_view: None,
+        name: "orders".into(),
+        columns: vec![
+            col("id", RelationalScalarType::BigInt),
+            col("grp", RelationalScalarType::BigInt),
+            col("c1", RelationalScalarType::BigInt),
+            col("c2", RelationalScalarType::BigInt),
+            col("c3", RelationalScalarType::Text),
+            col("c4", RelationalScalarType::Boolean),
+            col("note", RelationalScalarType::Text),
+        ],
+        primary_key: vec!["id".into()],
+        unique_constraints: Vec::new(),
+        foreign_keys: Vec::new(),
+        indexes: vec![RelationalIndexSchema {
+            name: "idx_grp".into(),
+            columns: vec!["grp".into()],
+            included_columns: Vec::new(),
+            unique: false,
+            predicate: None,
+        }],
+    }
+}
+
+fn make_apply_update_small_row(id: i64, grp: i64, note: &str) -> RelationalRow {
+    RelationalRow::new(vec![
+        RelationalValue::BigInt(id),
+        RelationalValue::BigInt(grp),
+        RelationalValue::BigInt(10),
+        RelationalValue::BigInt(20),
+        RelationalValue::Text("init".into()),
+        RelationalValue::Boolean(false),
+        RelationalValue::Text(note.into()),
+    ])
+}
+
+#[test]
+fn apply_update_small_handles_inline_heap_pk_overflow_and_outcome() {
+    let limits = RelationalMutationLimits::default();
+    let overflow = RelationalOverflowConfig {
+        threshold_bytes: 16,
+        ..RelationalOverflowConfig::default()
+    };
+    let eq_id = |id: i64| RelationalPredicate::Compare {
+        column: "id".into(),
+        op: RelationalComparisonOp::Eq,
+        value: RelationalValue::BigInt(id),
+    };
+    let hydrate = |state: &RelationalState, id: i64| {
+        let key = RelationalKey(vec![RelationalValue::BigInt(id)]);
+        state
+            .hydrate_row("orders", &key, &mut RelationalHydrationBudget::default())
+            .expect("hydrate row")
+    };
+
+    let s0 = RelationalState::default()
+        .stage_transaction(
+            RelationalTransaction {
+                writes: vec![
+                    RelationalWrite::CreateTable(make_apply_update_small_schema()),
+                    RelationalWrite::Insert {
+                        table: "orders".into(),
+                        rows: vec![
+                            make_apply_update_small_row(1, 100, "small-1"),
+                            make_apply_update_small_row(2, 100, "small-2"),
+                            make_apply_update_small_row(3, 200, "small-3"),
+                        ],
+                        mode: RelationalInsertMode::Error,
+                    },
+                ],
+            },
+            limits,
+            overflow,
+        )
+        .expect("seed orders");
+
+    // 1. Non-PK single-row update (<= 4 assignments -> inline path + SmallUpdates::One)
+    // including an overflow-externalized column with outcome hydration.
+    let large_v1 = "overflow-payload-v1-0123456789".to_string();
+    let (s1, outcomes1) = s0
+        .stage_transaction_with_outcomes(
+            RelationalTransaction {
+                writes: vec![RelationalWrite::UpdateWhere {
+                    table: "orders".into(),
+                    assignments: vec![
+                        RelationalUpdateAssignment {
+                            column: "c1".into(),
+                            value: RelationalUpdateValue::Value(RelationalValue::BigInt(11)),
+                        },
+                        RelationalUpdateAssignment {
+                            column: "c2".into(),
+                            value: RelationalUpdateValue::Value(RelationalValue::BigInt(22)),
+                        },
+                        RelationalUpdateAssignment {
+                            column: "note".into(),
+                            value: RelationalUpdateValue::Value(RelationalValue::Text(
+                                large_v1.clone(),
+                            )),
+                        },
+                    ],
+                    predicate: eq_id(1),
+                }],
+            },
+            limits,
+            overflow,
+        )
+        .expect("inline non-pk overflow update");
+    assert_eq!(outcomes1.len(), 1);
+    assert_eq!(outcomes1[0].affected_rows, 1);
+    assert_eq!(
+        outcomes1[0].rows[0].values()[6],
+        RelationalValue::Text(large_v1.clone())
+    );
+    assert_eq!(s1.row_count("orders"), 3);
+    assert!(s1.overflow_segment_count() >= 1);
+    let r1 = hydrate(&s1, 1).expect("row 1");
+    assert_eq!(r1.values()[2], RelationalValue::BigInt(11));
+    assert_eq!(r1.values()[3], RelationalValue::BigInt(22));
+    assert_eq!(r1.values()[6], RelationalValue::Text(large_v1));
+    assert_eq!(
+        s1.segments["orders"].rows.entry_bytes(),
+        s1.segments["orders"].rows.recomputed_entry_bytes()
+    );
+
+    // 2. Updating an already-externalized column to a new large value must defer
+    // externalization properly and hydrate the updated payload in the outcome.
+    let large_v2 = "overflow-payload-v2-abcdefghijklmnopqrstuvwxyz".to_string();
+    let (s2, outcomes2) = s1
+        .stage_transaction_with_outcomes(
+            RelationalTransaction {
+                writes: vec![RelationalWrite::UpdateWhere {
+                    table: "orders".into(),
+                    assignments: vec![RelationalUpdateAssignment {
+                        column: "note".into(),
+                        value: RelationalUpdateValue::Value(RelationalValue::Text(
+                            large_v2.clone(),
+                        )),
+                    }],
+                    predicate: eq_id(1),
+                }],
+            },
+            limits,
+            overflow,
+        )
+        .expect("replace overflow payload");
+    assert_eq!(
+        outcomes2[0].rows[0].values()[6],
+        RelationalValue::Text(large_v2.clone())
+    );
+    assert_eq!(
+        hydrate(&s2, 1).expect("row 1").values()[6],
+        RelationalValue::Text(large_v2.clone())
+    );
+
+    // 3. Multi-row update with 5 assignments (> SMALL_UPDATE_ASSIGNMENTS -> Heap + Many).
+    let (s3, outcomes3) = s2
+        .stage_transaction_with_outcomes(
+            RelationalTransaction {
+                writes: vec![RelationalWrite::UpdateWhere {
+                    table: "orders".into(),
+                    assignments: vec![
+                        RelationalUpdateAssignment {
+                            column: "c1".into(),
+                            value: RelationalUpdateValue::Value(RelationalValue::BigInt(91)),
+                        },
+                        RelationalUpdateAssignment {
+                            column: "c2".into(),
+                            value: RelationalUpdateValue::Value(RelationalValue::BigInt(92)),
+                        },
+                        RelationalUpdateAssignment {
+                            column: "c3".into(),
+                            value: RelationalUpdateValue::Value(RelationalValue::Text(
+                                "bulk".into(),
+                            )),
+                        },
+                        RelationalUpdateAssignment {
+                            column: "c4".into(),
+                            value: RelationalUpdateValue::Value(RelationalValue::Boolean(true)),
+                        },
+                        RelationalUpdateAssignment {
+                            column: "note".into(),
+                            value: RelationalUpdateValue::Value(RelationalValue::Text(
+                                "bulk-note-0123456789".into(),
+                            )),
+                        },
+                    ],
+                    predicate: RelationalPredicate::Compare {
+                        column: "grp".into(),
+                        op: RelationalComparisonOp::Eq,
+                        value: RelationalValue::BigInt(100),
+                    },
+                }],
+            },
+            limits,
+            overflow,
+        )
+        .expect("multi-row >4 assignment update");
+    assert_eq!(outcomes3[0].affected_rows, 2);
+    for id in [1, 2] {
+        let row = hydrate(&s3, id).expect("matched row");
+        assert_eq!(row.values()[2], RelationalValue::BigInt(91));
+        assert_eq!(row.values()[3], RelationalValue::BigInt(92));
+        assert_eq!(row.values()[4], RelationalValue::Text("bulk".into()));
+        assert_eq!(row.values()[5], RelationalValue::Boolean(true));
+        assert_eq!(
+            row.values()[6],
+            RelationalValue::Text("bulk-note-0123456789".into())
+        );
+    }
+    assert_eq!(
+        hydrate(&s3, 3).expect("unmatched row").values()[2],
+        RelationalValue::BigInt(10)
+    );
+
+    // 4. Primary-key update (touches_primary_key = true, all_in_place = false)
+    // and duplicate-PK rejection.
+    let s4 = s3
+        .stage_transaction(
+            RelationalTransaction {
+                writes: vec![RelationalWrite::UpdateWhere {
+                    table: "orders".into(),
+                    assignments: vec![RelationalUpdateAssignment {
+                        column: "id".into(),
+                        value: RelationalUpdateValue::Value(RelationalValue::BigInt(30)),
+                    }],
+                    predicate: eq_id(3),
+                }],
+            },
+            limits,
+            overflow,
+        )
+        .expect("pk move update");
+    assert_eq!(s4.row_count("orders"), 3);
+    assert!(hydrate(&s4, 3).is_none());
+    assert_eq!(
+        hydrate(&s4, 30).expect("moved row").values()[0],
+        RelationalValue::BigInt(30)
+    );
+    assert_eq!(
+        s4.segments["orders"].rows.entry_bytes(),
+        s4.segments["orders"].rows.recomputed_entry_bytes()
+    );
+
+    let dup_err = s4
+        .stage_transaction(
+            RelationalTransaction {
+                writes: vec![RelationalWrite::UpdateWhere {
+                    table: "orders".into(),
+                    assignments: vec![RelationalUpdateAssignment {
+                        column: "id".into(),
+                        value: RelationalUpdateValue::Value(RelationalValue::BigInt(1)),
+                    }],
+                    predicate: eq_id(30),
+                }],
+            },
+            limits,
+            overflow,
+        )
+        .expect_err("duplicate pk update must fail");
+    assert!(matches!(dup_err, RelationalError::Constraint(_)));
+}
+
+#[test]
+fn apply_update_small_wal_and_checkpoint_reopen_consistency() {
+    let overflow = RelationalOverflowConfig {
+        threshold_bytes: 16,
+        ..RelationalOverflowConfig::default()
+    };
+    let limits = RelationalMutationLimits::default();
+    let source = RelationalStore::with_overflow_config(limits, overflow);
+    let mut wal_records = Vec::new();
+    let mut commit = |tx: RelationalTransaction| {
+        source
+            .commit_with_wal(tx, |_, bytes| {
+                wal_records.push(bytes.to_vec());
+                Ok(())
+            })
+            .expect("commit with wal");
+    };
+
+    commit(RelationalTransaction {
+        writes: vec![
+            RelationalWrite::CreateTable(make_apply_update_small_schema()),
+            RelationalWrite::Insert {
+                table: "orders".into(),
+                rows: vec![
+                    make_apply_update_small_row(1, 10, "a"),
+                    make_apply_update_small_row(2, 10, "b"),
+                    make_apply_update_small_row(3, 20, "c"),
+                ],
+                mode: RelationalInsertMode::Error,
+            },
+        ],
+    });
+    // Non-PK inline update with overflow
+    let large = "reopen-overflow-payload-0123456789".to_string();
+    commit(RelationalTransaction {
+        writes: vec![RelationalWrite::UpdateWhere {
+            table: "orders".into(),
+            assignments: vec![
+                RelationalUpdateAssignment {
+                    column: "c1".into(),
+                    value: RelationalUpdateValue::Value(RelationalValue::BigInt(42)),
+                },
+                RelationalUpdateAssignment {
+                    column: "note".into(),
+                    value: RelationalUpdateValue::Value(RelationalValue::Text(large.clone())),
+                },
+            ],
+            predicate: RelationalPredicate::Compare {
+                column: "id".into(),
+                op: RelationalComparisonOp::Eq,
+                value: RelationalValue::BigInt(1),
+            },
+        }],
+    });
+    // Multi-row update (> 4 assignments)
+    commit(RelationalTransaction {
+        writes: vec![RelationalWrite::UpdateWhere {
+            table: "orders".into(),
+            assignments: vec![
+                RelationalUpdateAssignment {
+                    column: "c1".into(),
+                    value: RelationalUpdateValue::Value(RelationalValue::BigInt(7)),
+                },
+                RelationalUpdateAssignment {
+                    column: "c2".into(),
+                    value: RelationalUpdateValue::Value(RelationalValue::BigInt(8)),
+                },
+                RelationalUpdateAssignment {
+                    column: "c3".into(),
+                    value: RelationalUpdateValue::Value(RelationalValue::Text("wal".into())),
+                },
+                RelationalUpdateAssignment {
+                    column: "c4".into(),
+                    value: RelationalUpdateValue::Value(RelationalValue::Boolean(true)),
+                },
+                RelationalUpdateAssignment {
+                    column: "note".into(),
+                    value: RelationalUpdateValue::Value(RelationalValue::Text(large.clone())),
+                },
+            ],
+            predicate: RelationalPredicate::Compare {
+                column: "grp".into(),
+                op: RelationalComparisonOp::Eq,
+                value: RelationalValue::BigInt(10),
+            },
+        }],
+    });
+    // PK update
+    commit(RelationalTransaction {
+        writes: vec![RelationalWrite::UpdateWhere {
+            table: "orders".into(),
+            assignments: vec![RelationalUpdateAssignment {
+                column: "id".into(),
+                value: RelationalUpdateValue::Value(RelationalValue::BigInt(33)),
+            }],
+            predicate: RelationalPredicate::Compare {
+                column: "id".into(),
+                op: RelationalComparisonOp::Eq,
+                value: RelationalValue::BigInt(3),
+            },
+        }],
+    });
+
+    let replayed = RelationalStore::with_overflow_config(limits, overflow);
+    for record in &wal_records {
+        replayed
+            .replay_wal_record(record, RelationalDecodeLimits::wal())
+            .expect("replay wal record");
+    }
+    let checkpoint = source.encode_checkpoint().expect("encode checkpoint");
+    let restored = RelationalStore::from_checkpoint(
+        &checkpoint,
+        RelationalDecodeLimits::checkpoint(),
+        limits,
+        overflow,
+    )
+    .expect("restore checkpoint");
+
+    let src_snap = source.snapshot().expect("source snapshot");
+    let wal_snap = replayed.snapshot().expect("wal snapshot");
+    let chk_snap = restored.snapshot().expect("checkpoint snapshot");
+    assert_eq!(wal_snap.epoch(), src_snap.epoch());
+    assert_eq!(chk_snap.epoch(), src_snap.epoch());
+    assert_eq!(wal_snap.value().row_count("orders"), 3);
+    assert_eq!(chk_snap.value().row_count("orders"), 3);
+    assert_eq!(
+        wal_snap.value().overflow_segment_count(),
+        src_snap.value().overflow_segment_count()
+    );
+    assert_eq!(
+        chk_snap.value().overflow_segment_count(),
+        src_snap.value().overflow_segment_count()
+    );
+    for id in [1, 2, 3, 33] {
+        let key = RelationalKey(vec![RelationalValue::BigInt(id)]);
+        let expected = src_snap
+            .value()
+            .hydrate_row("orders", &key, &mut RelationalHydrationBudget::default())
+            .expect("src hydrate");
+        let got_wal = wal_snap
+            .value()
+            .hydrate_row("orders", &key, &mut RelationalHydrationBudget::default())
+            .expect("wal hydrate");
+        let got_chk = chk_snap
+            .value()
+            .hydrate_row("orders", &key, &mut RelationalHydrationBudget::default())
+            .expect("chk hydrate");
+        assert_eq!(got_wal, expected, "wal mismatch for id={id}");
+        assert_eq!(got_chk, expected, "checkpoint mismatch for id={id}");
+    }
+    assert_eq!(
+        wal_snap
+            .value()
+            .hydrate_row(
+                "orders",
+                &RelationalKey(vec![RelationalValue::BigInt(1)]),
+                &mut RelationalHydrationBudget::default(),
+            )
+            .expect("wal row 1")
+            .expect("present")
+            .values()[6],
+        RelationalValue::Text(large)
+    );
+}
+
+#[test]
+fn apply_update_small_bounds_peak_live_memory_for_repeated_large_overflow_replacements() {
+    let row_count = 256usize;
+    let payload_len = 64 * 1024 + 1;
+    let limits = RelationalMutationLimits {
+        max_rows: NonZeroUsize::new(1024).unwrap(),
+        ..RelationalMutationLimits::default()
+    };
+    let overflow = RelationalOverflowConfig {
+        threshold_bytes: 256,
+        ..RelationalOverflowConfig::default()
+    };
+    let store = RelationalStore::with_overflow_config(limits, overflow);
+    let replayed = RelationalStore::with_overflow_config(limits, overflow);
+    let mut setup_records = Vec::new();
+    let create_tx = RelationalTransaction {
+        writes: vec![RelationalWrite::CreateTable(
+            make_apply_update_small_schema(),
+        )],
+    };
+    store
+        .commit_with_wal(create_tx, |_, rec| {
+            setup_records.push(rec.to_vec());
+            Ok(())
+        })
+        .expect("create table");
+    let insert_tx = RelationalTransaction {
+        writes: vec![RelationalWrite::Insert {
+            table: "orders".into(),
+            rows: (1..=row_count as i64)
+                .map(|id| make_apply_update_small_row(id, 10, "init"))
+                .collect(),
+            mode: RelationalInsertMode::Error,
+        }],
+    };
+    store
+        .commit_with_wal(insert_tx, |_, rec| {
+            setup_records.push(rec.to_vec());
+            Ok(())
+        })
+        .expect("insert rows");
+    for record in &setup_records {
+        replayed
+            .replay_wal_record(record, RelationalDecodeLimits::wal())
+            .expect("replay setup");
+    }
+
+    let repeated_large = "L".repeat(payload_len);
+    let update_tx = RelationalTransaction {
+        writes: vec![RelationalWrite::UpdateWhere {
+            table: "orders".into(),
+            assignments: vec![RelationalUpdateAssignment {
+                column: "note".into(),
+                value: RelationalUpdateValue::Value(RelationalValue::Text(repeated_large.clone())),
+            }],
+            predicate: RelationalPredicate::Compare {
+                column: "grp".into(),
+                op: RelationalComparisonOp::Eq,
+                value: RelationalValue::BigInt(10),
+            },
+        }],
+    };
+
+    // 256 * 64 KiB = 16 MiB if raw strings were staged before externalization.
+    // Per-row externalization deduplicates every row into one shared overflow
+    // segment before reconstructing the next row, keeping peak live >64 KiB
+    // heap allocations well below 1 MiB for both normal commit and WAL replay.
+    let mut update_wal = Vec::new();
+    let obs = crate::test_allocator::AllocationObservation::start();
+    store
+        .commit_with_wal(update_tx, |_, rec| {
+            update_wal = rec.to_vec();
+            Ok(())
+        })
+        .expect("multi-row overflow update");
+    let commit_peak_live = obs.finish_peak_live_bytes();
+    assert!(
+        commit_peak_live < 1024 * 1024,
+        "expected per-row overflow externalization to keep commit peak live >64 KiB bytes < 1 MiB, got {commit_peak_live}"
+    );
+
+    let replay_obs = crate::test_allocator::AllocationObservation::start();
+    replayed
+        .replay_wal_record(&update_wal, RelationalDecodeLimits::wal())
+        .expect("replay multi-row overflow update");
+    let replay_peak_live = replay_obs.finish_peak_live_bytes();
+    assert!(
+        replay_peak_live < 1024 * 1024,
+        "expected per-row overflow externalization to keep replay peak live >64 KiB bytes < 1 MiB, got {replay_peak_live}"
+    );
+
+    let src_snap = store.snapshot().expect("source snapshot");
+    let wal_snap = replayed.snapshot().expect("replayed snapshot");
+    assert_eq!(src_snap.value().overflow_segment_count(), 1);
+    assert_eq!(wal_snap.value().overflow_segment_count(), 1);
+    for id in [1_i64, (row_count / 2) as i64, row_count as i64] {
+        let key = RelationalKey(vec![RelationalValue::BigInt(id)]);
+        assert_eq!(
+            src_snap
+                .value()
+                .hydrate_row("orders", &key, &mut RelationalHydrationBudget::default())
+                .expect("src hydrate")
+                .expect("row exists")
+                .values()[6],
+            RelationalValue::Text(repeated_large.clone())
+        );
+        assert_eq!(
+            wal_snap
+                .value()
+                .hydrate_row("orders", &key, &mut RelationalHydrationBudget::default())
+                .expect("wal hydrate")
+                .expect("row exists")
+                .values()[6],
+            RelationalValue::Text(repeated_large.clone())
+        );
+    }
+}
+
+#[test]
+fn apply_update_small_preserves_max_rows_error_precedence_over_assignment_overflow() {
+    let seed_limits = RelationalMutationLimits {
+        max_rows: NonZeroUsize::new(4).unwrap(),
+        ..RelationalMutationLimits::default()
+    };
+    let tight_limits = RelationalMutationLimits {
+        max_rows: NonZeroUsize::new(1).unwrap(),
+        ..RelationalMutationLimits::default()
+    };
+    let seed_store =
+        RelationalStore::with_overflow_config(seed_limits, RelationalOverflowConfig::default());
+    seed_store
+        .commit(
+            RelationalTransaction {
+                writes: vec![
+                    RelationalWrite::CreateTable(make_apply_update_small_schema()),
+                    RelationalWrite::Insert {
+                        table: "orders".into(),
+                        rows: vec![
+                            RelationalRow::new(vec![
+                                RelationalValue::BigInt(1),
+                                RelationalValue::BigInt(10),
+                                RelationalValue::BigInt(i64::MAX),
+                                RelationalValue::BigInt(2),
+                                RelationalValue::Text("row1".into()),
+                                RelationalValue::Boolean(false),
+                                RelationalValue::Text("n1".into()),
+                            ]),
+                            RelationalRow::new(vec![
+                                RelationalValue::BigInt(2),
+                                RelationalValue::BigInt(10),
+                                RelationalValue::BigInt(5),
+                                RelationalValue::BigInt(2),
+                                RelationalValue::Text("row2".into()),
+                                RelationalValue::Boolean(false),
+                                RelationalValue::Text("n2".into()),
+                            ]),
+                        ],
+                        mode: RelationalInsertMode::Error,
+                    },
+                ],
+            },
+            |_, _| Ok(()),
+        )
+        .expect("seed store");
+    let checkpoint = seed_store.encode_checkpoint().expect("encode seeded state");
+    let store = RelationalStore::from_checkpoint(
+        &checkpoint,
+        RelationalDecodeLimits::checkpoint(),
+        tight_limits,
+        RelationalOverflowConfig::default(),
+    )
+    .expect("load store with max_rows=1");
+    let before = store.snapshot().expect("before snapshot");
+    let before_epoch = before.epoch();
+
+    // Two rows match `grp = 10` while `max_rows = 1`. Row 1's `c1 + 1` would
+    // overflow BIGINT if evaluated eagerly; the `max_rows` admission error must
+    // still win and leave table state and epoch untouched.
+    let err = store
+        .commit(
+            RelationalTransaction {
+                writes: vec![RelationalWrite::UpdateWhere {
+                    table: "orders".into(),
+                    assignments: vec![RelationalUpdateAssignment {
+                        column: "c1".into(),
+                        value: RelationalUpdateValue::BigIntArithmetic {
+                            left: RelationalBigIntOperand::Column("c1".into()),
+                            operator: RelationalBigIntArithmeticOperator::Add,
+                            right: RelationalBigIntOperand::Value(RelationalValue::BigInt(1)),
+                        },
+                    }],
+                    predicate: RelationalPredicate::Compare {
+                        column: "grp".into(),
+                        op: RelationalComparisonOp::Eq,
+                        value: RelationalValue::BigInt(10),
+                    },
+                }],
+            },
+            |_, _| Ok(()),
+        )
+        .unwrap_err();
+    assert!(
+        matches!(
+            err,
+            SnapshotCommitError::Stage(RelationalError::Admission(ref msg))
+                if msg.contains("max_rows")
+        ),
+        "expected max_rows admission error before assignment overflow, got: {err:?}"
+    );
+
+    let after = store.snapshot().expect("after snapshot");
+    assert_eq!(after.epoch(), before_epoch);
+    assert_eq!(after.value().row_count("orders"), 2);
+    assert_eq!(
+        after
+            .value()
+            .hydrate_row(
+                "orders",
+                &RelationalKey(vec![RelationalValue::BigInt(1)]),
+                &mut RelationalHydrationBudget::default(),
+            )
+            .expect("row 1")
+            .expect("present")
+            .values()[2],
+        RelationalValue::BigInt(i64::MAX)
+    );
+    assert_eq!(
+        after
+            .value()
+            .hydrate_row(
+                "orders",
+                &RelationalKey(vec![RelationalValue::BigInt(2)]),
+                &mut RelationalHydrationBudget::default(),
+            )
+            .expect("row 2")
+            .expect("present")
+            .values()[2],
+        RelationalValue::BigInt(5)
+    );
+}
+
+#[test]
+fn relational_small_column_positions_and_inplace_insert_preserve_isolation_and_accounting() {
+    let schema = RelationalTableSchema {
+        name: "wide_pk".into(),
+        columns: (0..6)
+            .map(|i| RelationalColumnSchema {
+                name: format!("c{i}"),
+                scalar_type: RelationalScalarType::BigInt,
+                nullable: false,
+                default: None,
+            })
+            .collect(),
+        primary_key: (0..5).map(|i| format!("c{i}")).collect(),
+        unique_constraints: Vec::new(),
+        foreign_keys: Vec::new(),
+        indexes: Vec::new(),
+        materialized_view: None,
+    };
+
+    // Inline (<= 4 columns) matches heap lookup exactly.
+    let inline_cols: Vec<String> = (0..4).map(|i| format!("c{i}")).collect();
+    let inline = small_column_positions_with_allocations(&schema, &inline_cols, None).unwrap();
+    assert!(matches!(
+        inline,
+        SmallColumnPositions::Inline { len: 4, .. }
+    ));
+    assert_eq!(inline.as_slice(), &[0, 1, 2, 3]);
+
+    // Heap fallback (> 4 columns) matches column positions exactly.
+    let heap_cols: Vec<String> = (0..5).map(|i| format!("c{i}")).collect();
+    let heap = small_column_positions_with_allocations(&schema, &heap_cols, None).unwrap();
+    assert!(matches!(heap, SmallColumnPositions::Heap(_)));
+    assert_eq!(heap.as_slice(), &[0, 1, 2, 3, 4]);
+
+    // Missing column still returns Schema error.
+    let err = small_column_positions_with_allocations(&schema, &["missing".into()], None);
+    assert!(matches!(err, Err(RelationalError::Schema(_))));
+
+    // In-place insert validation/externalization preserves CoW snapshot
+    // isolation, rollback on row error, mutation_outcomes capacity, and exact
+    // row/entry accounting.
+    let state = RelationalState::default();
+    let (created, empty_outcomes) = state
+        .stage_transaction_with_outcomes(
+            RelationalTransaction {
+                writes: vec![RelationalWrite::CreateTable(schema.clone())],
+            },
+            RelationalMutationLimits::default(),
+            RelationalOverflowConfig::default(),
+        )
+        .unwrap();
+    assert!(empty_outcomes.is_empty());
+    let (seeded, insert_outcomes) = created
+        .stage_transaction_with_outcomes(
+            RelationalTransaction {
+                writes: vec![RelationalWrite::Insert {
+                    table: "wide_pk".into(),
+                    rows: vec![RelationalRow::new(vec![
+                        RelationalValue::BigInt(1),
+                        RelationalValue::BigInt(2),
+                        RelationalValue::BigInt(3),
+                        RelationalValue::BigInt(4),
+                        RelationalValue::BigInt(5),
+                        RelationalValue::BigInt(10),
+                    ])],
+                    mode: RelationalInsertMode::Error,
+                }],
+            },
+            RelationalMutationLimits::default(),
+            RelationalOverflowConfig::default(),
+        )
+        .unwrap();
+    assert_eq!(insert_outcomes.len(), 1);
+    assert_eq!(insert_outcomes.capacity(), 1);
+    assert_eq!(seeded.row_count("wide_pk"), 1);
+
+    // Failed second row in a multi-row insert leaves `seeded` untouched.
+    let err = seeded.stage_transaction_with_outcomes(
+        RelationalTransaction {
+            writes: vec![RelationalWrite::Insert {
+                table: "wide_pk".into(),
+                rows: vec![
+                    RelationalRow::new(vec![
+                        RelationalValue::BigInt(2),
+                        RelationalValue::BigInt(2),
+                        RelationalValue::BigInt(3),
+                        RelationalValue::BigInt(4),
+                        RelationalValue::BigInt(5),
+                        RelationalValue::BigInt(20),
+                    ]),
+                    // Wrong arity triggers validation error after row 1.
+                    RelationalRow::new(vec![RelationalValue::BigInt(3)]),
+                ],
+                mode: RelationalInsertMode::Error,
+            }],
+        },
+        RelationalMutationLimits::default(),
+        RelationalOverflowConfig::default(),
+    );
+    assert!(err.is_err());
+    assert_eq!(seeded.row_count("wide_pk"), 1);
+
+    // PK update uses heap fallback cleanly without disturbing `seeded`.
+    let (updated, update_outcomes) = seeded
+        .stage_transaction_with_outcomes(
+            RelationalTransaction {
+                writes: vec![RelationalWrite::UpdateWhere {
+                    table: "wide_pk".into(),
+                    assignments: vec![RelationalUpdateAssignment {
+                        column: "c4".into(),
+                        value: RelationalUpdateValue::Value(RelationalValue::BigInt(9)),
+                    }],
+                    predicate: RelationalPredicate::IsNull {
+                        column: "c0".into(),
+                        negated: true,
+                    },
+                }],
+            },
+            RelationalMutationLimits::default(),
+            RelationalOverflowConfig::default(),
+        )
+        .unwrap();
+    assert_eq!(update_outcomes.len(), 1);
+    assert_eq!(update_outcomes.capacity(), 1);
+    assert_eq!(seeded.row_count("wide_pk"), 1);
+    assert_eq!(updated.row_count("wide_pk"), 1);
+    assert!(seeded
+        .hydrate_row(
+            "wide_pk",
+            &RelationalKey(vec![
+                RelationalValue::BigInt(1),
+                RelationalValue::BigInt(2),
+                RelationalValue::BigInt(3),
+                RelationalValue::BigInt(4),
+                RelationalValue::BigInt(5),
+            ]),
+            &mut RelationalHydrationBudget::default(),
+        )
+        .unwrap()
+        .is_some());
+    assert!(updated
+        .hydrate_row(
+            "wide_pk",
+            &RelationalKey(vec![
+                RelationalValue::BigInt(1),
+                RelationalValue::BigInt(2),
+                RelationalValue::BigInt(3),
+                RelationalValue::BigInt(4),
+                RelationalValue::BigInt(9),
+            ]),
+            &mut RelationalHydrationBudget::default(),
+        )
+        .unwrap()
+        .is_some());
+}
+
+#[test]
+fn relational_pk_lookup_refs_match_owned_across_pages_widths_and_mutations() {
+    let col = |name: &str, scalar_type: RelationalScalarType| RelationalColumnSchema {
+        name: name.into(),
+        scalar_type,
+        nullable: false,
+        default: None,
+    };
+    let make_schema = |name: &str, pk_cols: usize| RelationalTableSchema {
+        materialized_view: None,
+        name: name.into(),
+        columns: (0..pk_cols)
+            .map(|i| col(&format!("k{i}"), RelationalScalarType::BigInt))
+            .chain(std::iter::once(col("v", RelationalScalarType::BigInt)))
+            .collect(),
+        primary_key: (0..pk_cols).map(|i| format!("k{i}")).collect(),
+        unique_constraints: Vec::new(),
+        foreign_keys: Vec::new(),
+        indexes: Vec::new(),
+    };
+    let pk_pred = |vals: &[i64]| {
+        let mut iter = vals
+            .iter()
+            .enumerate()
+            .map(|(i, &v)| RelationalPredicate::Compare {
+                column: format!("k{i}"),
+                op: RelationalComparisonOp::Eq,
+                value: RelationalValue::BigInt(v),
+            });
+        let first = iter.next().unwrap();
+        iter.fold(first, |left, right| {
+            RelationalPredicate::And(Box::new(left), Box::new(right))
+        })
+    };
+
+    let limits = RelationalMutationLimits::default();
+    let overflow = RelationalOverflowConfig::default();
+
+    // Seed single-col (across multiple CoW subpages), composite 4-col, and wide 6-col tables.
+    let single_rows: Vec<_> = (0..320i64)
+        .map(|i| {
+            RelationalRow::new(vec![
+                RelationalValue::BigInt(i),
+                RelationalValue::BigInt(i * 10),
+            ])
+        })
+        .collect();
+    let comp_rows: Vec<_> = (0..40i64)
+        .map(|i| {
+            RelationalRow::new(vec![
+                RelationalValue::BigInt(i / 10),
+                RelationalValue::BigInt(i % 5),
+                RelationalValue::BigInt(i),
+                RelationalValue::BigInt(100 - i),
+                RelationalValue::BigInt(i * 3),
+            ])
+        })
+        .collect();
+    let wide_rows: Vec<_> = (0..5i64)
+        .map(|i| {
+            RelationalRow::new(vec![
+                RelationalValue::BigInt(i),
+                RelationalValue::BigInt(1),
+                RelationalValue::BigInt(2),
+                RelationalValue::BigInt(3),
+                RelationalValue::BigInt(4),
+                RelationalValue::BigInt(5),
+                RelationalValue::BigInt(i * 7),
+            ])
+        })
+        .collect();
+
+    let s0 = RelationalState::default()
+        .stage_transaction(
+            RelationalTransaction {
+                writes: vec![
+                    RelationalWrite::CreateTable(make_schema("single", 1)),
+                    RelationalWrite::CreateTable(make_schema("comp4", 4)),
+                    RelationalWrite::CreateTable(make_schema("wide6", 6)),
+                    RelationalWrite::Insert {
+                        table: "single".into(),
+                        rows: single_rows,
+                        mode: RelationalInsertMode::Error,
+                    },
+                    RelationalWrite::Insert {
+                        table: "comp4".into(),
+                        rows: comp_rows,
+                        mode: RelationalInsertMode::Error,
+                    },
+                    RelationalWrite::Insert {
+                        table: "wide6".into(),
+                        rows: wide_rows,
+                        mode: RelationalInsertMode::Error,
+                    },
+                ],
+            },
+            limits,
+            overflow,
+        )
+        .expect("seed tables");
+    assert!(
+        s0.segments["single"].rows.page_count() >= 2,
+        "expected multi-page single table"
+    );
+
+    // Exact parity between get_key_value_by_refs and get_key_value for hits and misses.
+    for probe in [-1i64, 0, 63, 64, 127, 128, 319, 320, 999] {
+        let v = RelationalValue::BigInt(probe);
+        let owned = RelationalKey(vec![v.clone()]);
+        let expected = s0.segments["single"].rows.get_key_value(&owned);
+        match s0.segments["single"].rows.get_key_value_by_refs(&[&v]) {
+            resident_rows::RowRefLookup::Found(k, r) => assert_eq!(Some((k, r)), expected),
+            resident_rows::RowRefLookup::Missing => assert!(expected.is_none()),
+            resident_rows::RowRefLookup::NeedsOwnedKey => panic!("expected live_pages lookup"),
+        }
+    }
+    for (k0, k1, k2, k3) in [(0, 0, 0, 100), (2, 3, 23, 77), (3, 4, 39, 61), (9, 9, 9, 9)] {
+        let vals = [
+            RelationalValue::BigInt(k0),
+            RelationalValue::BigInt(k1),
+            RelationalValue::BigInt(k2),
+            RelationalValue::BigInt(k3),
+        ];
+        let refs = [&vals[0], &vals[1], &vals[2], &vals[3]];
+        let owned = RelationalKey(vals.to_vec());
+        let expected = s0.segments["comp4"].rows.get_key_value(&owned);
+        match s0.segments["comp4"].rows.get_key_value_by_refs(&refs) {
+            resident_rows::RowRefLookup::Found(k, r) => assert_eq!(Some((k, r)), expected),
+            resident_rows::RowRefLookup::Missing => assert!(expected.is_none()),
+            resident_rows::RowRefLookup::NeedsOwnedKey => panic!("expected live_pages lookup"),
+        }
+    }
+
+    // Update & delete across single, composite-4, and wide-6 tables; verify CoW snapshot
+    // isolation and exact entry_bytes accounting.
+    let s1 = s0
+        .stage_transaction(
+            RelationalTransaction {
+                writes: vec![
+                    RelationalWrite::UpdateWhere {
+                        table: "single".into(),
+                        assignments: vec![RelationalUpdateAssignment {
+                            column: "v".into(),
+                            value: RelationalUpdateValue::Value(RelationalValue::BigInt(777)),
+                        }],
+                        predicate: pk_pred(&[128]),
+                    },
+                    RelationalWrite::DeleteWhere {
+                        table: "single".into(),
+                        predicate: pk_pred(&[64]),
+                    },
+                    RelationalWrite::UpdateWhere {
+                        table: "comp4".into(),
+                        assignments: vec![RelationalUpdateAssignment {
+                            column: "v".into(),
+                            value: RelationalUpdateValue::Value(RelationalValue::BigInt(888)),
+                        }],
+                        predicate: pk_pred(&[2, 3, 23, 77]),
+                    },
+                    RelationalWrite::DeleteWhere {
+                        table: "comp4".into(),
+                        predicate: pk_pred(&[0, 0, 0, 100]),
+                    },
+                    RelationalWrite::UpdateWhere {
+                        table: "wide6".into(),
+                        assignments: vec![RelationalUpdateAssignment {
+                            column: "v".into(),
+                            value: RelationalUpdateValue::Value(RelationalValue::BigInt(999)),
+                        }],
+                        predicate: pk_pred(&[2, 1, 2, 3, 4, 5]),
+                    },
+                    RelationalWrite::DeleteWhere {
+                        table: "wide6".into(),
+                        predicate: pk_pred(&[0, 1, 2, 3, 4, 5]),
+                    },
+                ],
+            },
+            limits,
+            overflow,
+        )
+        .expect("mutate tables");
+
+    // Updated rows hit new value in s1 while s0 snapshot keeps original values.
+    let v128 = RelationalValue::BigInt(128);
+    assert!(matches!(
+        s0.segments["single"].rows.get_key_value_by_refs(&[&v128]),
+        resident_rows::RowRefLookup::Found(_, r) if r.values()[1] == RelationalValue::BigInt(1280)
+    ));
+    assert!(matches!(
+        s1.segments["single"].rows.get_key_value_by_refs(&[&v128]),
+        resident_rows::RowRefLookup::Found(_, r) if r.values()[1] == RelationalValue::BigInt(777)
+    ));
+    let v64 = RelationalValue::BigInt(64);
+    assert!(matches!(
+        s0.segments["single"].rows.get_key_value_by_refs(&[&v64]),
+        resident_rows::RowRefLookup::Found(_, _)
+    ));
+    assert!(matches!(
+        s1.segments["single"].rows.get_key_value_by_refs(&[&v64]),
+        resident_rows::RowRefLookup::Missing
+    ));
+    let c_upd = [
+        RelationalValue::BigInt(2),
+        RelationalValue::BigInt(3),
+        RelationalValue::BigInt(23),
+        RelationalValue::BigInt(77),
+    ];
+    assert!(matches!(
+        s1.segments["comp4"]
+            .rows
+            .get_key_value_by_refs(&[&c_upd[0], &c_upd[1], &c_upd[2], &c_upd[3]]),
+        resident_rows::RowRefLookup::Found(_, r) if r.values()[4] == RelationalValue::BigInt(888)
+    ));
+    let c_del = [
+        RelationalValue::BigInt(0),
+        RelationalValue::BigInt(0),
+        RelationalValue::BigInt(0),
+        RelationalValue::BigInt(100),
+    ];
+    assert!(matches!(
+        s1.segments["comp4"]
+            .rows
+            .get_key_value_by_refs(&[&c_del[0], &c_del[1], &c_del[2], &c_del[3]]),
+        resident_rows::RowRefLookup::Missing
+    ));
+    assert_eq!(s1.row_count("wide6"), 4);
+    assert_eq!(
+        s1.hydrate_row(
+            "wide6",
+            &RelationalKey(vec![
+                RelationalValue::BigInt(2),
+                RelationalValue::BigInt(1),
+                RelationalValue::BigInt(2),
+                RelationalValue::BigInt(3),
+                RelationalValue::BigInt(4),
+                RelationalValue::BigInt(5),
+            ]),
+            &mut RelationalHydrationBudget::default(),
+        )
+        .unwrap()
+        .unwrap()
+        .values()[6],
+        RelationalValue::BigInt(999)
+    );
+
+    // Verify exact entry_bytes accounting across all tables.
+    for table in ["single", "comp4", "wide6"] {
+        assert_eq!(
+            s1.segments[table].rows.entry_bytes(),
+            s1.segments[table].rows.recomputed_entry_bytes(),
+            "entry_bytes mismatch on {table}"
+        );
+    }
+
+    // Materialized checkpoint pages fall back cleanly with NeedsOwnedKey.
+    let mut materialized = s1.segments["single"].rows.clone();
+    materialized.materialize_checkpoint_pages();
+    assert!(matches!(
+        materialized.get_key_value_by_refs(&[&v128]),
+        resident_rows::RowRefLookup::NeedsOwnedKey
+    ));
+    let mut mat_state = s1;
+    Arc::make_mut(mat_state.segments.get_mut("single").unwrap()).rows = materialized;
+    let s2 = mat_state
+        .stage_transaction(
+            RelationalTransaction {
+                writes: vec![RelationalWrite::UpdateWhere {
+                    table: "single".into(),
+                    assignments: vec![RelationalUpdateAssignment {
+                        column: "v".into(),
+                        value: RelationalUpdateValue::Value(RelationalValue::BigInt(555)),
+                    }],
+                    predicate: pk_pred(&[128]),
+                }],
+            },
+            limits,
+            overflow,
+        )
+        .expect("update after checkpoint page materialization");
+    assert_eq!(
+        s2.hydrate_row(
+            "single",
+            &RelationalKey(vec![RelationalValue::BigInt(128)]),
+            &mut RelationalHydrationBudget::default(),
+        )
+        .unwrap()
+        .unwrap()
+        .values()[1],
+        RelationalValue::BigInt(555)
+    );
+}
+
+#[test]
+fn insert_secondary_index_posting_reuses_unique_key_and_skips_non_unique_logical_key() {
+    let make_row = |id: i64, k: i64, inc: &str| {
+        RelationalRow::new(vec![
+            RelationalValue::BigInt(id),
+            RelationalValue::BigInt(k),
+            RelationalValue::Text(inc.to_owned()),
+        ])
+    };
+    let pk = |id: i64| RelationalKey(vec![RelationalValue::BigInt(id)]);
+    let key_only = |k: i64| RelationalKey(vec![RelationalValue::BigInt(k)]);
+
+    // 1. Non-unique secondary index without included columns: duplicates succeed.
+    let mut non_unique = RelationalIndexPages::default();
+    let non_unique_target = SecondaryIndexTarget {
+        table: "t",
+        index_name: "idx_k",
+        role: RelationalIndexRole::Secondary,
+        predicate: None,
+        positions: &[1],
+        included_positions: &[],
+        enforce_unique: false,
+        allocations: None,
+    };
+    insert_secondary_index_posting(
+        &non_unique_target,
+        &mut non_unique,
+        &pk(1),
+        &make_row(1, 10, "a"),
+    )
+    .unwrap();
+    insert_secondary_index_posting(
+        &non_unique_target,
+        &mut non_unique,
+        &pk(2),
+        &make_row(2, 10, "b"),
+    )
+    .unwrap();
+    let k1 = pk(1);
+    let k2 = pk(2);
+    assert_eq!(
+        non_unique.prefix_primary_keys(&key_only(10), 4),
+        vec![&k1, &k2]
+    );
+
+    // 2. Non-unique covering index (with included column): stores full encoded entry.
+    let mut non_unique_cov = RelationalIndexPages::default();
+    let non_unique_cov_target = SecondaryIndexTarget {
+        included_positions: &[2],
+        ..non_unique_target
+    };
+    insert_secondary_index_posting(
+        &non_unique_cov_target,
+        &mut non_unique_cov,
+        &pk(1),
+        &make_row(1, 20, "inc"),
+    )
+    .unwrap();
+    assert_eq!(
+        non_unique_cov.prefix_primary_keys(&key_only(20), 4),
+        vec![&k1]
+    );
+
+    // 3. Unique index without included columns: reuses logical_key, rejects conflicting PK.
+    let mut unique = RelationalIndexPages::default();
+    let unique_target = SecondaryIndexTarget {
+        table: "t",
+        index_name: "uniq_k",
+        role: RelationalIndexRole::DeclaredUnique,
+        predicate: None,
+        positions: &[1],
+        included_positions: &[],
+        enforce_unique: true,
+        allocations: None,
+    };
+    insert_secondary_index_posting(&unique_target, &mut unique, &pk(1), &make_row(1, 30, "a"))
+        .unwrap();
+    // Same PK re-insert is allowed.
+    insert_secondary_index_posting(&unique_target, &mut unique, &pk(1), &make_row(1, 30, "a2"))
+        .unwrap();
+    // Conflicting PK is rejected with Constraint error.
+    let err =
+        insert_secondary_index_posting(&unique_target, &mut unique, &pk(2), &make_row(2, 30, "b"))
+            .unwrap_err();
+    assert!(matches!(err, RelationalError::Constraint(_)), "{err:?}");
+    assert_eq!(unique.prefix_primary_keys(&key_only(30), 4), vec![&k1]);
+
+    // 4. Unique covering index (with included column): checks logical prefix only, stores included.
+    let mut unique_cov = RelationalIndexPages::default();
+    let unique_cov_target = SecondaryIndexTarget {
+        included_positions: &[2],
+        ..unique_target
+    };
+    insert_secondary_index_posting(
+        &unique_cov_target,
+        &mut unique_cov,
+        &pk(1),
+        &make_row(1, 40, "first"),
+    )
+    .unwrap();
+    let err = insert_secondary_index_posting(
+        &unique_cov_target,
+        &mut unique_cov,
+        &pk(2),
+        &make_row(2, 40, "different"),
+    )
+    .unwrap_err();
+    assert!(matches!(err, RelationalError::Constraint(_)), "{err:?}");
+    assert_eq!(unique_cov.prefix_primary_keys(&key_only(40), 4), vec![&k1]);
+
+    // 5. Unique index with enforce_unique = false skips uniqueness check (recovery/replay).
+    let mut unique_unchecked = RelationalIndexPages::default();
+    let unchecked_target = SecondaryIndexTarget {
+        enforce_unique: false,
+        ..unique_target
+    };
+    insert_secondary_index_posting(
+        &unchecked_target,
+        &mut unique_unchecked,
+        &pk(1),
+        &make_row(1, 50, "a"),
+    )
+    .unwrap();
+    insert_secondary_index_posting(
+        &unchecked_target,
+        &mut unique_unchecked,
+        &pk(2),
+        &make_row(2, 50, "b"),
+    )
+    .unwrap();
+    assert_eq!(
+        unique_unchecked.prefix_primary_keys(&key_only(50), 4),
+        vec![&k1, &k2]
+    );
+}
+
+#[test]
+fn relational_index_live_pages_2level_split_merge_range_cow_and_checkpoint_parity() {
+    let key2 = |a: i64, b: i64| {
+        RelationalKey(vec![RelationalValue::BigInt(a), RelationalValue::BigInt(b)])
+    };
+    let key1 = |a: i64| RelationalKey(vec![RelationalValue::BigInt(a)]);
+    let pk = |id: i64| RelationalKey(vec![RelationalValue::BigInt(id)]);
+
+    // 1. Insert 600 keys across multiple prefixes -> forces both sub-page splits
+    //    (> 16 keys) and outer bucket splits (> 16 sub-pages = > 256 keys).
+    let mut live = RelationalIndexPages::default();
+    let mut expected: BTreeMap<RelationalKey, BTreeSet<RelationalKey>> = BTreeMap::new();
+    for i in 0..600i64 {
+        let a = i / 20;
+        let b = i % 20;
+        let ik = key2(a, b);
+        let p = pk(i);
+        assert!(live.insert_posting(ik.clone(), p.clone()));
+        expected.entry(ik.clone()).or_default().insert(p.clone());
+        // Duplicate insert is a no-op.
+        assert!(!live.insert_posting(ik, p));
+    }
+    let live_dir = live.live_pages.as_ref().expect("live_pages active");
+    assert!(live.pages.is_empty());
+    assert!(live_dir.len() >= 2, "expected outer bucket split");
+    for bucket in live_dir.iter() {
+        assert!(!bucket.is_empty());
+        assert!(bucket.len() <= LIVE_INDEX_BUCKET_MAX_SUBPAGES);
+        for sub in bucket.iter() {
+            assert!(!sub.is_empty());
+            assert!(sub.len() <= LIVE_INDEX_SUBPAGE_MAX_KEYS);
+        }
+    }
+
+    // 2. CoW snapshot isolation: mutating clone must not affect snapshot.
+    let snapshot = live.clone();
+    let probe_key = key2(10, 5);
+    let extra_pk = pk(9999);
+    assert!(live.insert_posting(probe_key.clone(), extra_pk.clone()));
+    assert!(live.get(&probe_key).unwrap().len == 2);
+    assert!(snapshot.get(&probe_key).unwrap().len == 1);
+    live.remove_posting(&probe_key, &extra_pk);
+    assert!(live.get(&probe_key).unwrap().len == 1);
+
+    // 3. No-op insert/remove preserves shared CoW Arc pointers untouched.
+    let shared_snap = live.clone();
+    assert!(!live.insert_posting(key2(0, 0), pk(0)));
+    live.remove_posting(&key2(0, 0), &pk(12345));
+    assert!(live
+        .live_pages
+        .as_ref()
+        .unwrap()
+        .shares_storage_with(shared_snap.live_pages.as_ref().unwrap()));
+
+    // 4. Exact logical_posting (forward + reverse DoubleEndedIterator),
+    //    prefix_cardinality, prefix_primary_keys, and forward/backward range parity.
+    for a in [0i64, 5, 12, 13, 29, 99] {
+        let prefix = key1(a);
+        let exp_keys: Vec<_> = expected
+            .iter()
+            .filter(|(k, _)| relational_key_has_prefix(k, &prefix))
+            .flat_map(|(_, vs)| vs.iter())
+            .collect();
+        assert_eq!(live.prefix_cardinality(&prefix), exp_keys.len());
+        assert_eq!(live.prefix_primary_keys(&prefix, 100), exp_keys);
+        match live.logical_posting(&prefix) {
+            None => assert!(exp_keys.is_empty()),
+            Some(posting) => {
+                assert_eq!(posting.len(), exp_keys.len());
+                assert_eq!(posting.iter().collect::<Vec<_>>(), exp_keys);
+                let mut rev_exp = exp_keys.clone();
+                rev_exp.reverse();
+                assert_eq!(posting.iter().rev().collect::<Vec<_>>(), rev_exp);
+            }
+        }
+    }
+
+    let mut materialized = live.clone();
+    materialized.materialize_checkpoint_pages();
+    assert!(materialized.live_pages.is_none());
+    assert!(materialized.pages.len() > 1);
+    for page in materialized.pages.iter() {
+        assert!(page.len() <= RELATIONAL_INDEX_PAGE_MAX_KEYS);
+    }
+
+    for (lower, upper, dir) in [
+        (
+            Some(RelationalIndexBound {
+                key: key2(3, 5),
+                inclusive: true,
+            }),
+            Some(RelationalIndexBound {
+                key: key2(22, 15),
+                inclusive: true,
+            }),
+            RelationalIndexScanDirection::Forward,
+        ),
+        (
+            Some(RelationalIndexBound {
+                key: key2(3, 5),
+                inclusive: false,
+            }),
+            Some(RelationalIndexBound {
+                key: key2(22, 15),
+                inclusive: false,
+            }),
+            RelationalIndexScanDirection::Backward,
+        ),
+        (
+            None,
+            Some(RelationalIndexBound {
+                key: key2(15, 0),
+                inclusive: true,
+            }),
+            RelationalIndexScanDirection::Backward,
+        ),
+        (
+            Some(RelationalIndexBound {
+                key: key2(10, 0),
+                inclusive: true,
+            }),
+            None,
+            RelationalIndexScanDirection::Forward,
+        ),
+    ] {
+        let exclusive_bound = upper.as_ref().and_then(|b| {
+            if b.inclusive {
+                None
+            } else {
+                Some(b.key.clone())
+            }
+        });
+        let scan = RelationalIndexRangeScan {
+            prefix: RelationalKey(Vec::new()),
+            bounds: Some(Box::new(RelationalIndexBounds {
+                lower,
+                upper,
+                empty: false,
+            })),
+            exclusive_bound,
+            direction: dir,
+        };
+        let mut got_live = Vec::new();
+        live.visit_range_entries(&scan, |k, v| {
+            got_live.push((k.clone(), v.clone()));
+            true
+        });
+        let mut got_mat = Vec::new();
+        materialized.visit_range_entries(&scan, |k, v| {
+            got_mat.push((k.clone(), v.clone()));
+            true
+        });
+        assert_eq!(got_live, got_mat);
+        assert!(!got_live.is_empty());
+    }
+
+    // 5. Materialize checkpoint pages preserves exact entries & page-max invariant.
+    let mut mat_entries = Vec::new();
+    for page in materialized.pages.iter() {
+        for (k, vs) in page.iter() {
+            for v in vs.iter() {
+                mat_entries.push((k.as_ref().clone(), v.clone()));
+            }
+        }
+    }
+    let exp_entries: Vec<_> = expected
+        .iter()
+        .flat_map(|(k, vs)| vs.iter().map(move |v| (k.clone(), v.clone())))
+        .collect();
+    assert_eq!(mat_entries, exp_entries);
+
+    // 6. Remove all keys -> every empty sub-page, empty bucket, and live_pages is cleaned.
+    for (k, vs) in &expected {
+        for v in vs {
+            live.remove_posting(k, v);
+        }
+    }
+    assert!(live.live_pages.is_none());
+    assert!(live.pages.is_empty());
+    assert_eq!(live.prefix_cardinality(&key1(0)), 0);
+}
+
+#[test]
+fn row_root_secondary_index_initializes_per_snapshot_then_tracks_deltas() {
+    let insert = |state: &RelationalState, id| {
+        state
+            .stage_transaction(
+                RelationalTransaction {
+                    writes: vec![RelationalWrite::Insert {
+                        table: "orders".into(),
+                        rows: vec![make_apply_update_small_row(id, 100, "note")],
+                        mode: RelationalInsertMode::Error,
+                    }],
+                },
+                Default::default(),
+                Default::default(),
+            )
+            .unwrap()
+    };
+    let mut schema = make_apply_update_small_schema();
+    schema
+        .unique_constraints
+        .push(vec!["c1".into(), "id".into()]);
+    let empty = RelationalState::default()
+        .stage_transaction(
+            RelationalTransaction {
+                writes: vec![RelationalWrite::CreateTable(schema)],
+            },
+            Default::default(),
+            Default::default(),
+        )
+        .unwrap();
+    let mut old = insert(&empty, 1);
+    prepare_indexes(&mut old, "orders", true).unwrap();
+    let pages = |state: &RelationalState| {
+        state.segments["orders"].indexes["idx_grp"]
+            .deferred
+            .as_ref()
+            .map(|d| d.built.get().is_some())
+    };
+    assert!(
+        old.segments["orders"].indexes[&relational_unique_index_name(0)]
+            .deferred
+            .is_none()
+    );
+    let current = insert(&old, 2);
+    assert_eq!(pages(&current), Some(false));
+    let group = RelationalKey(vec![RelationalValue::BigInt(100)]);
+    let count =
+        |state: &RelationalState| state.index_prefix_cardinality("orders", "idx_grp", &group);
+    assert_eq!(count(&current), Some(2));
+    assert_eq!(pages(&current), Some(true));
+    assert_eq!(pages(&old), Some(false));
+    assert_eq!(count(&old), Some(1));
+    let next = insert(&current, 3);
+    assert_eq!(pages(&next), None);
+    assert_eq!(count(&next), Some(3));
+    assert_eq!(count(&current), Some(2));
+}
+
+#[test]
+fn secondary_index_mutations_avoid_full_scan_and_replay_access_limit() {
+    let schema = RelationalTableSchema {
+        name: "events".to_string(),
+        columns: vec![
+            RelationalColumnSchema {
+                name: "kind".to_string(),
+                scalar_type: RelationalScalarType::Text,
+                nullable: false,
+                default: None,
+            },
+            RelationalColumnSchema {
+                name: "seq".to_string(),
+                scalar_type: RelationalScalarType::BigInt,
+                nullable: false,
+                default: None,
+            },
+            RelationalColumnSchema {
+                name: "payload".to_string(),
+                scalar_type: RelationalScalarType::Text,
+                nullable: false,
+                default: None,
+            },
+        ],
+        primary_key: vec!["kind".to_string(), "seq".to_string()],
+        unique_constraints: Vec::new(),
+        foreign_keys: Vec::new(),
+        indexes: vec![RelationalIndexSchema {
+            name: "idx_events_seq".to_string(),
+            columns: vec!["seq".to_string()],
+            included_columns: Vec::new(),
+            unique: false,
+            predicate: None,
+        }],
+        materialized_view: None,
+    };
+    let mut state = RelationalState::default()
+        .stage_transaction(
+            RelationalTransaction {
+                writes: vec![RelationalWrite::CreateTable(schema)],
+            },
+            RelationalMutationLimits::default(),
+            RelationalOverflowConfig::default(),
+        )
+        .expect("create events table");
+
+    // Populate 100,050 rows (> DEFAULT_MAX_RELATIONAL_ROW_CHANGES = 100,000) in batches.
+    let batch_size = 10_000_i64;
+    let total_rows = 100_050_i64;
+    let bulk_limits = RelationalMutationLimits {
+        max_rows: std::num::NonZeroUsize::new(10_000).unwrap(),
+        ..RelationalMutationLimits::default()
+    };
+    let mut start = 0_i64;
+    while start < total_rows {
+        let end = (start + batch_size).min(total_rows);
+        let rows = (start..end)
+            .map(|seq| {
+                RelationalRow::new(vec![
+                    RelationalValue::Text("evt".to_string()),
+                    RelationalValue::BigInt(seq),
+                    RelationalValue::Text("v0".to_string()),
+                ])
+            })
+            .collect();
+        state = state
+            .stage_transaction(
+                RelationalTransaction {
+                    writes: vec![RelationalWrite::Insert {
+                        table: "events".to_string(),
+                        rows,
+                        mode: RelationalInsertMode::Error,
+                    }],
+                },
+                bulk_limits,
+                RelationalOverflowConfig::default(),
+            )
+            .expect("insert batch");
+        start = end;
+    }
+
+    let eq_pred = |seq: i64| RelationalPredicate::Compare {
+        column: "seq".to_string(),
+        op: RelationalComparisonOp::Eq,
+        value: RelationalValue::BigInt(seq),
+    };
+    let default_capture = RelationalRowChangeCaptureLimits::default();
+    let default_limits = RelationalMutationLimits::default();
+
+    // 1. Sparse hydration uses secondary index probe instead of full table scan.
+    let delete_hit_tx = RelationalTransaction {
+        writes: vec![RelationalWrite::DeleteWhere {
+            table: "events".to_string(),
+            predicate: eq_pred(42),
+        }],
+    };
+    let plan = state
+        .plan_sparse_transaction_hydration(&delete_hit_tx)
+        .expect("sparse plan");
+    assert!(plan.scan_tables().is_empty());
+    assert_eq!(
+        plan.index_probes(),
+        &[RelationalSparseIndexProbe {
+            table: "events".to_string(),
+            index: "idx_events_seq".to_string(),
+            index_key: RelationalKey(vec![RelationalValue::BigInt(42)]),
+        }]
+    );
+
+    // 2. Zero-hit DELETE on >100k table succeeds with 0 replay access entries.
+    let (state, _, miss_access) = state
+        .stage_transaction_with_row_changes_and_replay_access(
+            RelationalTransaction {
+                writes: vec![RelationalWrite::DeleteWhere {
+                    table: "events".to_string(),
+                    predicate: eq_pred(999_999),
+                }],
+            },
+            default_limits,
+            RelationalOverflowConfig::default(),
+            default_capture,
+        )
+        .expect("zero-hit delete on >100k rows must not hit replay access limit");
+    assert!(miss_access.entries().is_empty());
+
+    // 3. Single-hit DELETE on >100k table records only 1 replay access entry.
+    let (state, _, hit_access) = state
+        .stage_transaction_with_row_changes_and_replay_access(
+            delete_hit_tx,
+            default_limits,
+            RelationalOverflowConfig::default(),
+            default_capture,
+        )
+        .expect("single-hit delete on >100k rows must succeed");
+    assert_eq!(hit_access.entries().len(), 1);
+    assert_eq!(
+        hit_access.entries()[0].primary_key,
+        RelationalKey(vec![
+            RelationalValue::Text("evt".to_string()),
+            RelationalValue::BigInt(42),
+        ])
+    );
+
+    // 4. Single-hit UPDATE on >100k table records only 1 replay access entry.
+    let (state, _, upd_access) = state
+        .stage_transaction_with_row_changes_and_replay_access(
+            RelationalTransaction {
+                writes: vec![RelationalWrite::UpdateWhere {
+                    table: "events".to_string(),
+                    predicate: eq_pred(100),
+                    assignments: vec![RelationalUpdateAssignment {
+                        column: "payload".to_string(),
+                        value: RelationalUpdateValue::Value(RelationalValue::Text(
+                            "updated".to_string(),
+                        )),
+                    }],
+                }],
+            },
+            default_limits,
+            RelationalOverflowConfig::default(),
+            default_capture,
+        )
+        .expect("single-hit update on >100k rows must succeed");
+    assert_eq!(upd_access.entries().len(), 1);
+    let updated_key = RelationalKey(vec![
+        RelationalValue::Text("evt".to_string()),
+        RelationalValue::BigInt(100),
+    ]);
+    assert_eq!(
+        state.row("events", &updated_key).unwrap().values()[2],
+        RelationalValue::Text("updated".to_string())
+    );
+
+    // 5. Secondary-index range DELETE (500..=502) records exactly 3 entries.
+    let range_pred = RelationalPredicate::And(
+        Box::new(RelationalPredicate::Compare {
+            column: "seq".to_string(),
+            op: RelationalComparisonOp::Gte,
+            value: RelationalValue::BigInt(500),
+        }),
+        Box::new(RelationalPredicate::Compare {
+            column: "seq".to_string(),
+            op: RelationalComparisonOp::Lte,
+            value: RelationalValue::BigInt(502),
+        }),
+    );
+    let (_state, _, range_access) = state
+        .stage_transaction_with_row_changes_and_replay_access(
+            RelationalTransaction {
+                writes: vec![RelationalWrite::DeleteWhere {
+                    table: "events".to_string(),
+                    predicate: range_pred,
+                }],
+            },
+            default_limits,
+            RelationalOverflowConfig::default(),
+            default_capture,
+        )
+        .expect("range delete on >100k rows must succeed");
+    assert_eq!(range_access.entries().len(), 3);
+
+    // 6. Partial index and incomplete composite UNIQUE prefix must NOT be misused.
+    let partial_schema = RelationalTableSchema {
+        name: "items".to_string(),
+        columns: vec![
+            RelationalColumnSchema {
+                name: "id".to_string(),
+                scalar_type: RelationalScalarType::BigInt,
+                nullable: false,
+                default: None,
+            },
+            RelationalColumnSchema {
+                name: "a".to_string(),
+                scalar_type: RelationalScalarType::BigInt,
+                nullable: true,
+                default: None,
+            },
+            RelationalColumnSchema {
+                name: "b".to_string(),
+                scalar_type: RelationalScalarType::BigInt,
+                nullable: true,
+                default: None,
+            },
+            RelationalColumnSchema {
+                name: "active".to_string(),
+                scalar_type: RelationalScalarType::Boolean,
+                nullable: false,
+                default: None,
+            },
+        ],
+        primary_key: vec!["id".to_string()],
+        unique_constraints: vec![vec!["a".to_string(), "b".to_string()]],
+        foreign_keys: Vec::new(),
+        indexes: vec![RelationalIndexSchema {
+            name: "idx_partial_b".to_string(),
+            columns: vec!["b".to_string()],
+            included_columns: Vec::new(),
+            unique: false,
+            predicate: Some(RelationalPredicate::Compare {
+                column: "active".to_string(),
+                op: RelationalComparisonOp::Eq,
+                value: RelationalValue::Boolean(true),
+            }),
+        }],
+        materialized_view: None,
+    };
+    let items_state = RelationalState::default()
+        .stage_transaction(
+            RelationalTransaction {
+                writes: vec![
+                    RelationalWrite::CreateTable(partial_schema),
+                    RelationalWrite::Insert {
+                        table: "items".to_string(),
+                        rows: vec![
+                            RelationalRow::new(vec![
+                                RelationalValue::BigInt(1),
+                                RelationalValue::BigInt(10),
+                                RelationalValue::Null,
+                                RelationalValue::Boolean(true),
+                            ]),
+                            RelationalRow::new(vec![
+                                RelationalValue::BigInt(2),
+                                RelationalValue::BigInt(20),
+                                RelationalValue::BigInt(7),
+                                RelationalValue::Boolean(false),
+                            ]),
+                        ],
+                        mode: RelationalInsertMode::Error,
+                    },
+                ],
+            },
+            default_limits,
+            RelationalOverflowConfig::default(),
+        )
+        .expect("create items");
+
+    let del_partial = RelationalTransaction {
+        writes: vec![RelationalWrite::DeleteWhere {
+            table: "items".to_string(),
+            predicate: RelationalPredicate::Compare {
+                column: "b".to_string(),
+                op: RelationalComparisonOp::Eq,
+                value: RelationalValue::BigInt(7),
+            },
+        }],
+    };
+    let partial_plan = items_state
+        .plan_sparse_transaction_hydration(&del_partial)
+        .expect("partial plan");
+    assert_eq!(partial_plan.scan_tables(), &["items".to_string()]);
+    assert!(partial_plan.index_probes().is_empty());
+    let after_partial = items_state
+        .stage_transaction(
+            del_partial,
+            default_limits,
+            RelationalOverflowConfig::default(),
+        )
+        .expect("delete via partial fallback");
+    assert!(after_partial
+        .row("items", &RelationalKey(vec![RelationalValue::BigInt(2)]))
+        .is_none());
+
+    let del_unique_prefix = RelationalTransaction {
+        writes: vec![RelationalWrite::DeleteWhere {
+            table: "items".to_string(),
+            predicate: RelationalPredicate::Compare {
+                column: "a".to_string(),
+                op: RelationalComparisonOp::Eq,
+                value: RelationalValue::BigInt(10),
+            },
+        }],
+    };
+    let prefix_plan = after_partial
+        .plan_sparse_transaction_hydration(&del_unique_prefix)
+        .expect("unique prefix plan");
+    assert_eq!(prefix_plan.scan_tables(), &["items".to_string()]);
+    assert!(prefix_plan.index_probes().is_empty());
+    let after_prefix = after_partial
+        .stage_transaction(
+            del_unique_prefix,
+            default_limits,
+            RelationalOverflowConfig::default(),
+        )
+        .expect("delete null-containing row matching unique prefix");
+    assert!(after_prefix
+        .row("items", &RelationalKey(vec![RelationalValue::BigInt(1)]))
+        .is_none());
 }

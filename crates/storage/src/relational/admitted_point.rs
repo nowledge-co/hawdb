@@ -14,6 +14,9 @@ pub struct RelationalPointReadRequest<'a> {
     pub primary_key: &'a RelationalKey,
     pub fields: &'a [usize],
     pub limits: RelationalRowPageSnapshotReadLimits,
+    /// [`ReadCacheUse::Serving`](super::ReadCacheUse::Serving) only for
+    /// foreground queries.
+    pub cache_use: super::ReadCacheUse,
 }
 
 #[derive(Debug)]
@@ -70,6 +73,7 @@ impl RelationalState {
                         task,
                         hydration_fields: Some(request.fields),
                         allocations: Some(&context),
+                        cache_use: request.cache_use,
                     })
                     .map_err(HawDBError::from_storage_error)?;
                 let resolve = report.source == RelationalRowPageSnapshotRowSource::Live
@@ -153,11 +157,11 @@ impl RelationalState {
                     resource: hawdb_core::ResourceBudgetKind::MemoryBytes,
                     scope: hawdb_core::ResourceBudgetScope::Query,
                     owner: "canonical point decode".into(),
-                    memory_class: Some("pipeline_batch"),
+                    memory_class: Some(hawdb_core::MemoryClass::PipelineBatch),
                     requested: requested_bytes,
                     used: 0,
                     budget: available_bytes,
-                    budget_option: "RuntimeTaskContext.memory_reservation.memory_bytes",
+                    budget_option: hawdb_core::ResourceBudgetOption::RuntimeTaskContextMemoryReservationMemoryBytes,
                     message: "canonical point decode exceeded remaining allocation admission"
                         .into(),
                     // Only a governor denial within its capacity can pass on retry.

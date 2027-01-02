@@ -25,9 +25,10 @@ rust_shared_library(
         ],
         "//conditions:default": [],
     }),
-    version = "0.43.1",
+    version = "0.59.0",
     deps = [
         "//:hawdb",
+        "//bindings/compression-zstd:hawdb_binding_zstd",
         "@python_crates//:pyo3",
     ],
 )
@@ -127,9 +128,10 @@ rust_shared_library(
         "//conditions:default": [],
     }),
     tags = ["manual"],
-    version = "0.43.1",
+    version = "0.59.0",
     deps = [
         "//:hawdb",
+        "//bindings/compression-zstd:hawdb_binding_zstd",
         "@python_crates//:pyo3",
     ],
 )

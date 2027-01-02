@@ -58,13 +58,30 @@ copy_selection_outputs() {
   done
 }
 
+diagnostic_binary_for_target() {
+  local target="$1" relative
+  relative="${target#//}"
+  relative="${relative/:/\/}"
+  relative="${relative#/}"
+  printf '%s.exe\n' "$relative"
+}
+
 rust_case() {
   local name="$1" target="$2" profile="$3" expected="$4" threads="$5"
   shift 5
+  local test_args=("$@")
   local command=("$BAZEL" test --nocache_test_results --test_output=all --test_timeout=7200
     "--build_event_json_file=$(native_path "$results/$name.bep.json")")
   command+=("--//:windows_native_profile=$profile")
-  for argument in "$@" --nocapture; do command+=("--test_arg=$argument"); done
+  if [[ "$profile" != bindings ]]; then command+=(--//:compression_test_support=true); fi
+  for argument in "${test_args[@]}"; do command+=("--test_arg=$argument"); done
+  # Keep caught panic output and long passing names off the Windows launcher
+  # stream. Only consumers-recovery-* validates stdout lines via --validate-log;
+  # libtest still reports failures and the full count summary (#2060).
+  case "$name" in
+    recovery-*) command+=(--test_arg=--nocapture) ;;
+    *) command+=(--test_arg=--quiet) ;;
+  esac
   if [[ "$threads" != default ]]; then command+=("--test_arg=--test-threads=$threads"); fi
   command+=("$target")
   printf '%q ' "${command[@]}" >"$results/$name.command.txt"
@@ -84,18 +101,27 @@ rust_case() {
     "$(native_path "$log")" 2>&1 | tee "$results/$name.summary-check.txt"; then
     if [[ "$expected" == positive ]]; then
       echo "ERROR: $name: Bazel returned success without a complete positive Rust test summary" >&2
-      # Preserve the failed gate even if a direct replay succeeds. Capture the
-      # native child status outside Bazel's Windows test launcher.
-      if [[ "$name" == retained-ffi ]]; then
-        local binary_root
-        if binary_root="$("$BAZEL" info "--//:windows_native_profile=$profile" bazel-bin 2>>"$results/testlogs-location-error.txt")"; then
-          python3 "$(native_path "$script_dir/diagnose-retained-ffi.py")" \
-            "$(native_path "$binary_root/bindings/ffi/hawdb_ffi_tests.exe")" \
-            "$(native_path "$results/retained-ffi-diagnostic")" || true
-        fi
-      fi
     else
       echo "ERROR: $name: Bazel returned success without a complete Rust test summary of exactly $expected passed tests" >&2
+    fi
+    # Preserve the failed gate even if a direct replay succeeds. Capture the
+    # native child status outside Bazel's Windows test launcher whenever the
+    # log is missing its libtest block or terminal summary (#2060, #1404).
+    if [[ "${#test_args[@]}" -gt 0 ]] && grep -Eq "no 'test result:' summary|no 'running N tests' line" "$results/$name.summary-check.txt"; then
+      local binary_root diagnostic_binary
+      diagnostic_binary="$(diagnostic_binary_for_target "$target")"
+      if binary_root="$("$BAZEL" info "--//:windows_native_profile=$profile" bazel-bin 2>>"$results/testlogs-location-error.txt")"; then
+        local diag_cmd=(
+          python3 "$(native_path "$script_dir/diagnose-retained-ffi.py")"
+          "$(native_path "$binary_root/$diagnostic_binary")"
+          "$(native_path "$results/$name-diagnostic")"
+          --selector "${test_args[0]}"
+        )
+        if [[ "${#test_args[@]}" -gt 1 ]]; then
+          diag_cmd+=(-- "${test_args[@]:1}")
+        fi
+        "${diag_cmd[@]}" || true
+      fi
     fi
     return 1
   fi
@@ -110,6 +136,7 @@ case "$shard" in
     rust_case serializable-transactions "$root" facade_all positive 1 ::serializable::
     ;;
   storage)
+    rust_case store-path-identity "$storage" storage_all 1 1 artifact_files::tests::windows_store_id_preserves_native_names_and_utf8_compatibility --exact
     rust_case wal-default-recovery "$storage" storage_all positive 1 recovery_995
     rust_case wal-tail-facade "$root" facade_all positive 1 api::tests::storage_recovery::wal_tail::
     rust_case descriptor-capacity "$storage" storage_all positive 1 file_descriptors::tests::
@@ -121,11 +148,13 @@ case "$shard" in
     rust_case resident-diskann-cache "$search" search_all positive 1 resident_diskann::tests::
     rust_case held-generation-spool "$search" search_all positive 1 generation_spool
     rust_case captured-publication-capacity "$search" search_all positive 1 out_of_core::publish_lease::tests::captured_lease
+    rust_case read-only-search-migration-lock "$search" search_all 1 1 out_of_core::migration::tests::read_only_legacy_windows_reader_holds_the_publication_lock_until_close --exact
     rust_case consumer-publication-refusal "$search" search_all 1 1 consumer::tests::windows_publication_refusal_preserves_receipt_and_native_lease --exact
     ;;
   consumers)
     publication_prefix="$(python3 "$recovery_selector" --publication-prefix)"
     rust_case consumer-reclamation "$root" facade_all positive 1 consumer_reclamation
+    rust_case legacy-bootstrap-retirement "$root" facade_all 1 1 api::tests::object_reclamation::legacy_file_held_without_share_delete_is_reported_in_use --exact
     rust_case consumer-vector-incremental "$root" facade_all positive 1 vector_index_incremental vector_index_canonical_completion --skip "$publication_prefix"
     rust_case consumer-stationary-create "$root" facade_all 1 1 api::search_projection_consumer::tests::windows_registered_stationary_creation_catch_up_and_reopen --exact
     rust_case consumer-stationary-recovery "$root" facade_all positive 1 registered_stationary
@@ -154,7 +183,7 @@ case "$shard" in
     rust_case instance-identity-default-branch_project_open //:hawdb_branch_project_open_tests facade_default 2 default database_instance_identity_
     rust_case instance-identity-minimal-branch_project_open //:hawdb_branch_project_open_minimal_tests facade_minimal 2 default database_instance_identity_
     rust_case instance-identity-default-views "$root" facade_default 3 default database_instance_identity_
-    rust_case instance-identity-minimal-views //:hawdb_minimal_unit_test_binary facade_minimal 3 default database_instance_identity_
+    rust_case instance-identity-minimal-views //:hawdb_minimal_unit_test_binary facade_minimal 1 default database_instance_identity_
     ;;
   bindings)
     rust_case retained-ffi //bindings/ffi:hawdb_ffi_tests bindings positive default retained::

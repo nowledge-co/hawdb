@@ -12,100 +12,14 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use hawdb_plan_cypher::{VectorBackendSelectionReason, VectorCandidateSource, VectorPhysicalPlan};
+pub use hawdb_plan_cypher::execution_reports::{
+    VectorCandidateScanMetrics, VectorCompressionMode, VectorExecutionBackend,
+    VectorExecutionReport, VectorFallbackReasonCode, VectorScoreSource,
+};
+use hawdb_plan_cypher::{VectorCandidateSource, VectorPhysicalPlan};
 use std::cmp::Ordering;
 use std::collections::BTreeSet;
 use std::fmt::{Display, Formatter};
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum VectorScoreSource {
-    Unavailable,
-    RawVector,
-    AnnApproximate,
-    QuantizedApproximate,
-}
-
-impl VectorScoreSource {
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::Unavailable => "unavailable",
-            Self::RawVector => "raw_vector",
-            Self::AnnApproximate => "ann_approximate",
-            Self::QuantizedApproximate => "quantized_approximate",
-        }
-    }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum VectorExecutionBackend {
-    ScalarFlat,
-    AnnProjection,
-    QuantizedProjection,
-    Unavailable,
-}
-
-impl VectorExecutionBackend {
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::ScalarFlat => "scalar_flat",
-            Self::AnnProjection => "ann_projection",
-            Self::QuantizedProjection => "quantized_projection",
-            Self::Unavailable => "unavailable",
-        }
-    }
-
-    const fn from_candidate_source(source: VectorCandidateSource) -> Self {
-        match source {
-            VectorCandidateSource::Scalar => Self::ScalarFlat,
-            VectorCandidateSource::Ann => Self::AnnProjection,
-            VectorCandidateSource::Quantized => Self::QuantizedProjection,
-        }
-    }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum VectorCompressionMode {
-    Unspecified,
-    Disabled,
-    Preferred,
-    Required,
-}
-
-impl VectorCompressionMode {
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::Unspecified => "unspecified",
-            Self::Disabled => "disabled",
-            Self::Preferred => "preferred",
-            Self::Required => "required",
-        }
-    }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum VectorFallbackReasonCode {
-    VectorDimensionMismatch,
-    VectorIndexEmpty,
-    CompressedVectorProjectionUnavailable,
-    CompressedVectorBudgetExceeded,
-    DiskAnnCacheBudgetExceeded,
-    QueryEmbeddingMissing,
-}
-
-impl VectorFallbackReasonCode {
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::VectorDimensionMismatch => "vector_dimension_mismatch",
-            Self::VectorIndexEmpty => "vector_index_empty",
-            Self::CompressedVectorProjectionUnavailable => {
-                "compressed_vector_projection_unavailable"
-            }
-            Self::CompressedVectorBudgetExceeded => "compressed_vector_budget_exceeded",
-            Self::DiskAnnCacheBudgetExceeded => "diskann_cache_budget_exceeded",
-            Self::QueryEmbeddingMissing => "query_embedding_missing",
-        }
-    }
-}
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct VectorCandidate {
@@ -163,6 +77,27 @@ pub trait VectorExecutionSource {
         request: VectorRawRerankRequest<'_>,
     ) -> Result<Vec<VectorRawScore>, Self::Error>;
 
+    /// Returns `true` only when [`Self::rerank_raw_owned`] preserves the exact
+    /// validated candidate IDs and finite scores without adding, dropping, or
+    /// reordering entries, allowing `execute_vector_plan` to move candidates
+    /// directly and skip redundant raw-score validation and re-sorting.
+    fn forwards_validated_candidates_in_rerank(&self) -> bool {
+        false
+    }
+
+    /// Reranks owned candidates, allowing sources that already computed exact
+    /// raw scores (such as resident DiskANN) to move candidate IDs without cloning.
+    fn rerank_raw_owned(
+        &mut self,
+        embedding_dimension: usize,
+        candidates: Vec<VectorCandidate>,
+    ) -> Result<Vec<VectorRawScore>, Self::Error> {
+        self.rerank_raw(VectorRawRerankRequest {
+            embedding_dimension,
+            candidates: &candidates,
+        })
+    }
+
     fn raw_vector_bytes_read(&self) -> u64 {
         0
     }
@@ -174,46 +109,6 @@ pub trait VectorExecutionSource {
     fn capture_candidate_ids(&self) -> bool {
         false
     }
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct VectorCandidateScanMetrics {
-    pub kernel: String,
-    pub worker_count: usize,
-    pub segment_count: usize,
-    pub scanned_segment_count: usize,
-    pub scored_document_count: usize,
-    pub filtered_document_count: usize,
-    pub scanned_block_count: usize,
-    pub skipped_block_count: usize,
-    pub adaptive_exact_scan_count: usize,
-    pub payload_bytes_read: u64,
-    pub admitted_working_bytes: usize,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct VectorExecutionReport {
-    pub backend: VectorExecutionBackend,
-    pub compression_mode: VectorCompressionMode,
-    pub candidate_source: VectorCandidateSource,
-    pub backend_selection_reason: Option<VectorBackendSelectionReason>,
-    pub estimated_raw_vector_bytes: Option<u64>,
-    pub filter_selectivity_per_million: Option<u32>,
-    pub candidate_score_source: VectorScoreSource,
-    pub final_score_source: VectorScoreSource,
-    pub generated_candidate_count: usize,
-    pub descriptor_pruned_count: usize,
-    pub scalar_filtered_count: usize,
-    pub residual_filtered_count: usize,
-    pub candidate_scan_rounds: usize,
-    pub reranked_candidate_count: usize,
-    pub returned_count: usize,
-    pub raw_vector_bytes_read: u64,
-    pub candidate_scan_metrics: Option<VectorCandidateScanMetrics>,
-    pub index_covered_document_count: Option<usize>,
-    pub index_candidate_document_count: Option<usize>,
-    pub index_coverage_complete: Option<bool>,
-    pub fallback_reason_codes: Vec<VectorFallbackReasonCode>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -382,14 +277,26 @@ pub fn execute_vector_plan<S: VectorExecutionSource>(
         Vec::new()
     };
 
-    let mut raw_scores = source
-        .rerank_raw(VectorRawRerankRequest {
-            embedding_dimension: *rerank_dimension,
-            candidates: &batch.candidates,
-        })
-        .map_err(VectorExecutionError::Source)?;
-    validate_raw_scores(&batch.candidates, &raw_scores)?;
-    sort_raw_scores(&mut raw_scores);
+    let mut raw_scores = if source.forwards_validated_candidates_in_rerank() {
+        let mut scores = source
+            .rerank_raw_owned(*rerank_dimension, batch.candidates)
+            .map_err(VectorExecutionError::Source)?;
+        // `filter_residual` may reorder or rescore candidates after the initial sort.
+        if residual_filter.is_some() {
+            sort_raw_scores(&mut scores);
+        }
+        scores
+    } else {
+        let mut scores = source
+            .rerank_raw(VectorRawRerankRequest {
+                embedding_dimension: *rerank_dimension,
+                candidates: &batch.candidates,
+            })
+            .map_err(VectorExecutionError::Source)?;
+        validate_raw_scores(&batch.candidates, &scores)?;
+        sort_raw_scores(&mut scores);
+        scores
+    };
     let reranked_candidate_count = raw_scores.len();
     raw_scores.truncate(*top_k);
 
@@ -427,15 +334,70 @@ pub fn execute_vector_plan<S: VectorExecutionSource>(
     })
 }
 
+const STACK_VALIDATION_IDS: usize = 128;
+
+fn with_sorted_ids<'a, R>(
+    len: usize,
+    fill: impl FnOnce(&mut [&'a str]),
+    f: impl FnOnce(&[&'a str]) -> R,
+) -> R {
+    if len <= STACK_VALIDATION_IDS {
+        let mut stack = [""; STACK_VALIDATION_IDS];
+        let ids = &mut stack[..len];
+        fill(ids);
+        ids.sort_unstable();
+        f(ids)
+    } else {
+        let mut heap = vec![""; len];
+        fill(&mut heap);
+        heap.sort_unstable();
+        f(&heap)
+    }
+}
+
+fn has_duplicate_candidate(candidates: &[VectorCandidate]) -> bool {
+    if candidates.len() <= 1 {
+        return false;
+    }
+    with_sorted_ids(
+        candidates.len(),
+        |ids| {
+            for (slot, candidate) in ids.iter_mut().zip(candidates) {
+                *slot = candidate.id.as_str();
+            }
+        },
+        |ids| ids.windows(2).any(|pair| pair[0] == pair[1]),
+    )
+}
+
+fn has_duplicate_score(raw_scores: &[VectorRawScore]) -> bool {
+    if raw_scores.len() <= 1 {
+        return false;
+    }
+    with_sorted_ids(
+        raw_scores.len(),
+        |ids| {
+            for (slot, score) in ids.iter_mut().zip(raw_scores) {
+                *slot = score.id.as_str();
+            }
+        },
+        |ids| ids.windows(2).any(|pair| pair[0] == pair[1]),
+    )
+}
+
 fn validate_candidates<E>(candidates: &[VectorCandidate]) -> Result<(), VectorExecutionError<E>> {
-    let mut ids = BTreeSet::new();
-    for candidate in candidates {
-        if !candidate.score.is_finite() {
-            return Err(VectorExecutionError::NonFiniteCandidateScore);
-        }
-        if !ids.insert(candidate.id.as_str()) {
-            return Err(VectorExecutionError::DuplicateCandidate);
-        }
+    if let Some(index) = candidates
+        .iter()
+        .position(|candidate| !candidate.score.is_finite())
+    {
+        return if has_duplicate_candidate(&candidates[..index]) {
+            Err(VectorExecutionError::DuplicateCandidate)
+        } else {
+            Err(VectorExecutionError::NonFiniteCandidateScore)
+        };
+    }
+    if has_duplicate_candidate(candidates) {
+        return Err(VectorExecutionError::DuplicateCandidate);
     }
     Ok(())
 }
@@ -444,23 +406,39 @@ fn validate_raw_scores<E>(
     candidates: &[VectorCandidate],
     raw_scores: &[VectorRawScore],
 ) -> Result<(), VectorExecutionError<E>> {
-    let candidate_ids = candidates
-        .iter()
-        .map(|candidate| candidate.id.as_str())
-        .collect::<BTreeSet<_>>();
-    let mut score_ids = BTreeSet::new();
-    for score in raw_scores {
-        if !score.score.is_finite() {
-            return Err(VectorExecutionError::NonFiniteRawScore);
-        }
-        if !candidate_ids.contains(score.id.as_str()) {
-            return Err(VectorExecutionError::RawScoreOutsideCandidateSet);
-        }
-        if !score_ids.insert(score.id.as_str()) {
-            return Err(VectorExecutionError::DuplicateRawScore);
-        }
+    if raw_scores.is_empty() {
+        return Ok(());
     }
-    Ok(())
+    with_sorted_ids(
+        candidates.len(),
+        |ids| {
+            for (slot, candidate) in ids.iter_mut().zip(candidates) {
+                *slot = candidate.id.as_str();
+            }
+        },
+        |candidate_ids| {
+            for (index, score) in raw_scores.iter().enumerate() {
+                if !score.score.is_finite() {
+                    return if has_duplicate_score(&raw_scores[..index]) {
+                        Err(VectorExecutionError::DuplicateRawScore)
+                    } else {
+                        Err(VectorExecutionError::NonFiniteRawScore)
+                    };
+                }
+                if candidate_ids.binary_search(&score.id.as_str()).is_err() {
+                    return if has_duplicate_score(&raw_scores[..index]) {
+                        Err(VectorExecutionError::DuplicateRawScore)
+                    } else {
+                        Err(VectorExecutionError::RawScoreOutsideCandidateSet)
+                    };
+                }
+            }
+            if has_duplicate_score(raw_scores) {
+                return Err(VectorExecutionError::DuplicateRawScore);
+            }
+            Ok(())
+        },
+    )
 }
 
 fn sort_candidates(candidates: &mut [VectorCandidate]) {

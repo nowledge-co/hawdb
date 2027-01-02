@@ -68,8 +68,8 @@ describe("prebuilt platform selection", () => {
       "utf8",
     );
     for (const platform of PLATFORM_PACKAGES) {
-      expect(workflow).toContain(`target: ${platform.target}`);
-      expect(workflow).toContain(`npm: ${platform.id}`);
+      expect(workflow).toContain(`"target": "${platform.target}"`);
+      expect(workflow).toContain(`"npm": "${platform.id}"`);
     }
   });
 });

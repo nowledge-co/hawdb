@@ -12,9 +12,16 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use crate::artifact::{FileProjection, SegmentParts};
+mod worker_pool;
+
+use worker_pool::WORKER_STACK_BYTES;
+
+use crate::artifact::{EmbeddedRaBitQ, FileProjection, RawQuantizedVector, SegmentParts};
 use crate::error::{ProjectionError, Result};
-use crate::kernel::{score_function, select_kernel, KernelPreference, ScanKernel};
+use crate::kernel::{
+    dispatch_segment_scorer, score_function, select_kernel, KernelPreference, ScanKernel,
+    SegmentScorerConsumer,
+};
 use crate::model::{
     encoded_vector_bytes, InMemoryProjection, ProjectionManifest, ProjectionMetric, RaBitQBitWidth,
 };
@@ -29,7 +36,6 @@ use std::sync::Mutex;
 const SCAN_BLOCK_ROWS: usize = 32;
 const DEFAULT_SEARCH_MEMORY_BYTES: usize = 64 * 1024 * 1024;
 const WORKER_FIXED_BYTES: usize = 1_024;
-const WORKER_STACK_BYTES: usize = 512 * 1024;
 const SEARCH_FIXED_BYTES: usize = 1_024;
 const MIN_ALLOWLIST_DOCUMENTS_PER_WORKER: usize = 1_024;
 
@@ -63,6 +69,7 @@ pub struct ProjectionSearchOptions<'a> {
     pub kernel: KernelPreference,
     pub candidates: Option<CandidateSet<'a>>,
     pub task_context: Option<&'a RuntimeTaskContext>,
+    pub release_mapped_pages: bool,
 }
 
 impl<'a> ProjectionSearchOptions<'a> {
@@ -73,6 +80,7 @@ impl<'a> ProjectionSearchOptions<'a> {
             kernel: KernelPreference::Auto,
             candidates: None,
             task_context: None,
+            release_mapped_pages: false,
         }
     }
 
@@ -104,6 +112,13 @@ impl<'a> ProjectionSearchOptions<'a> {
 
     pub fn with_task_context(mut self, task_context: &'a RuntimeTaskContext) -> Self {
         self.task_context = Some(task_context);
+        self
+    }
+
+    /// Advise the OS to drop clean mapped artifact pages once a file-backed
+    /// projection search finishes (`MADV_DONTNEED` on Unix). Default `false`.
+    pub fn with_release_mapped_pages(mut self, release_mapped_pages: bool) -> Self {
+        self.release_mapped_pages = release_mapped_pages;
         self
     }
 }
@@ -156,6 +171,20 @@ struct ScanQuery<'a> {
     metric: ProjectionMetric,
 }
 
+struct WorkerScanState {
+    top_k: TopK,
+    mask_scratch: Vec<u64>,
+}
+
+impl WorkerScanState {
+    fn new(limit: usize) -> Self {
+        Self {
+            top_k: TopK::new(limit),
+            mask_scratch: Vec::new(),
+        }
+    }
+}
+
 /// The physical data plane a query scans: given a segment index, produce
 /// that segment's scored candidates. Memory and file readers share this boundary.
 trait SegmentReader: Sync {
@@ -170,12 +199,11 @@ trait SegmentReader: Sync {
     /// in-memory) that do not materialize a transient per-read buffer.
     fn max_segment_payload_bytes(&self) -> usize;
 
-    #[allow(clippy::too_many_arguments)]
     fn scan_segment(
         &self,
         segment_index: usize,
         query: ScanQuery<'_>,
-        top_k: usize,
+        worker: &mut WorkerScanState,
         kernel: ScanKernel,
         allowed_ids: Option<&[u64]>,
         context: Option<&RuntimeTaskContext>,
@@ -203,7 +231,7 @@ impl SegmentReader for InMemoryProjection {
         &self,
         segment_index: usize,
         query: ScanQuery<'_>,
-        top_k: usize,
+        worker: &mut WorkerScanState,
         kernel: ScanKernel,
         allowed_ids: Option<&[u64]>,
         context: Option<&RuntimeTaskContext>,
@@ -219,7 +247,8 @@ impl SegmentReader for InMemoryProjection {
             |row| segment.original_norms[row],
             &segment.codes,
             query,
-            top_k,
+            &mut worker.top_k,
+            &mut worker.mask_scratch,
             kernel,
             allowed_ids,
             context,
@@ -255,7 +284,7 @@ impl<Memory: Send + Sync> SegmentReader for FileProjection<Memory> {
         &self,
         segment_index: usize,
         query: ScanQuery<'_>,
-        top_k: usize,
+        worker: &mut WorkerScanState,
         kernel: ScanKernel,
         allowed_ids: Option<&[u64]>,
         context: Option<&RuntimeTaskContext>,
@@ -270,12 +299,196 @@ impl<Memory: Send + Sync> SegmentReader for FileProjection<Memory> {
             self.manifest().dimension,
             bit_width,
             query,
-            top_k,
+            &mut worker.top_k,
+            &mut worker.mask_scratch,
             kernel,
             allowed_ids,
             context,
             descriptor.payload_bytes,
         )
+    }
+}
+
+impl SegmentReader for EmbeddedRaBitQ<'_> {
+    fn manifest(&self) -> &ProjectionManifest {
+        self.manifest()
+    }
+
+    fn max_segment_rows(&self) -> usize {
+        self.manifest()
+            .segments
+            .iter()
+            .map(|segment| segment.row_count)
+            .max()
+            .unwrap_or(0)
+    }
+
+    fn max_segment_payload_bytes(&self) -> usize {
+        0
+    }
+
+    fn scan_segment(
+        &self,
+        segment_index: usize,
+        query: ScanQuery<'_>,
+        worker: &mut WorkerScanState,
+        kernel: ScanKernel,
+        allowed_ids: Option<&[u64]>,
+        context: Option<&RuntimeTaskContext>,
+    ) -> Result<SegmentSearchResult> {
+        let descriptor = &self.manifest().segments[segment_index];
+        let buffer = self.read_segment(segment_index)?;
+        let bit_width = RaBitQBitWidth::from_bits(self.manifest().bit_width)?;
+        let parts = buffer.parts(self.manifest().dimension, bit_width, descriptor.row_count)?;
+        scan_file_segment(
+            parts,
+            descriptor.row_count,
+            self.manifest().dimension,
+            bit_width,
+            query,
+            &mut worker.top_k,
+            &mut worker.mask_scratch,
+            kernel,
+            allowed_ids,
+            context,
+            descriptor.payload_bytes,
+        )
+    }
+}
+
+impl EmbeddedRaBitQ<'_> {
+    pub fn search(
+        &self,
+        query: &[f32],
+        top_k: usize,
+        options: ProjectionSearchOptions<'_>,
+    ) -> Result<ProjectionSearchOutput> {
+        search_projection(self, query, top_k, options)
+    }
+}
+
+/// Pre-transformed query state for point-wise RaBitQ scoring by raw record or id.
+#[derive(Debug, Clone)]
+pub struct PreparedRaBitQQuery {
+    transformed: Vec<f32>,
+    query_sum: f32,
+    norm: f64,
+    metric: ProjectionMetric,
+    bit_width: RaBitQBitWidth,
+    scorer: fn(&[u8], &[f32], RaBitQBitWidth) -> f32,
+}
+
+impl PreparedRaBitQQuery {
+    pub fn new(
+        query: &[f32],
+        dimension: usize,
+        transform_seed: u64,
+        metric: ProjectionMetric,
+        bit_width: RaBitQBitWidth,
+        preference: KernelPreference,
+    ) -> Result<Self> {
+        if query.len() != dimension {
+            return Err(ProjectionError::InvalidVector(format!(
+                "expected query dimension {dimension}, got {}",
+                query.len()
+            )));
+        }
+        if query.iter().any(|value| !value.is_finite()) {
+            return Err(ProjectionError::InvalidVector(
+                "coordinates must be finite".into(),
+            ));
+        }
+        let kernel = select_kernel(preference)?;
+        let mut transformed = vec![0.0; dimension];
+        let norm = normalize_and_transform(query, transform_seed, &mut transformed)?;
+        let query_sum = transformed.iter().sum::<f32>();
+        Ok(Self {
+            transformed,
+            query_sum,
+            norm,
+            metric,
+            bit_width,
+            scorer: score_function(kernel),
+        })
+    }
+
+    /// Scores one pre-quantized vector according to the query metric
+    /// (higher is better, matching [`ProjectionHit::score`]).
+    pub fn score_raw(&self, raw: &RawQuantizedVector<'_>) -> Result<f64> {
+        let (_, score) = self.similarity_and_score_raw(raw)?;
+        Ok(score)
+    }
+
+    /// Computes ordered distance for graph traversal
+    /// (lower is better, matching `DiskAnnRead::distance`).
+    pub fn distance_raw(&self, raw: &RawQuantizedVector<'_>) -> Result<f64> {
+        let (similarity, score) = self.similarity_and_score_raw(raw)?;
+        let distance = match self.metric {
+            ProjectionMetric::Cosine => (1.0 - similarity).max(0.0),
+            ProjectionMetric::SquaredL2 => (-score).max(0.0),
+        };
+        if !distance.is_finite() {
+            return Err(ProjectionError::CorruptArtifact(
+                "quantized vector produced a non-finite distance".to_string(),
+            ));
+        }
+        Ok(distance)
+    }
+
+    pub fn score_id<Memory>(
+        &self,
+        projection: &FileProjection<Memory>,
+        id: u64,
+    ) -> Result<Option<f64>> {
+        let Some(raw) = projection.read_raw_quantized_by_id(id)? else {
+            return Ok(None);
+        };
+        self.score_raw(&raw).map(Some)
+    }
+
+    pub fn score_id_embedded(
+        &self,
+        projection: &EmbeddedRaBitQ<'_>,
+        id: u64,
+    ) -> Result<Option<f64>> {
+        let Some(raw) = projection.read_raw_quantized_by_id(id)? else {
+            return Ok(None);
+        };
+        self.score_raw(&raw).map(Some)
+    }
+
+    fn similarity_and_score_raw(&self, raw: &RawQuantizedVector<'_>) -> Result<(f64, f64)> {
+        if !raw.scale.is_finite() || raw.scale < 0.0 {
+            return Err(ProjectionError::CorruptArtifact(
+                "row has an invalid RaBitQ reconstruction scale".to_string(),
+            ));
+        }
+        if !raw.offset.is_finite() {
+            return Err(ProjectionError::CorruptArtifact(
+                "row has an invalid RaBitQ reconstruction offset".to_string(),
+            ));
+        }
+        if !raw.original_norm.is_finite() || raw.original_norm < 0.0 {
+            return Err(ProjectionError::CorruptArtifact(
+                "row has an invalid RaBitQ original norm".to_string(),
+            ));
+        }
+        let similarity = f64::from((self.scorer)(raw.codes, &self.transformed, self.bit_width))
+            * f64::from(raw.scale)
+            + f64::from(raw.offset) * f64::from(self.query_sum);
+        let score = match self.metric {
+            ProjectionMetric::Cosine => similarity,
+            ProjectionMetric::SquaredL2 => {
+                -(raw.original_norm * raw.original_norm + self.norm * self.norm
+                    - 2.0 * raw.original_norm * self.norm * similarity)
+            }
+        };
+        if !score.is_finite() {
+            return Err(ProjectionError::CorruptArtifact(
+                "quantized vector produced a non-finite score".to_string(),
+            ));
+        }
+        Ok((similarity, score))
     }
 }
 
@@ -297,6 +510,15 @@ impl<Memory: Send + Sync> FileProjection<Memory> {
         top_k: usize,
         options: ProjectionSearchOptions<'_>,
     ) -> Result<ProjectionSearchOutput> {
+        struct ReleaseGuard<'a, Memory>(&'a FileProjection<Memory>, bool);
+        impl<Memory> Drop for ReleaseGuard<'_, Memory> {
+            fn drop(&mut self) {
+                if self.1 {
+                    self.0.release_pages();
+                }
+            }
+        }
+        let _release_guard = ReleaseGuard(self, options.release_mapped_pages);
         search_projection(self, query, top_k, options)
     }
 }
@@ -419,7 +641,7 @@ fn search_projection<R: SegmentReader>(
     // locking on the scan hot path; the per-worker heaps are merged into one
     // final top-k only once, after every worker has finished.
     let run_worker = || -> TopK {
-        let mut local_top_k = TopK::new(top_k);
+        let mut worker = WorkerScanState::new(top_k);
         loop {
             if stopped.load(AtomicOrdering::Acquire) {
                 break;
@@ -437,7 +659,7 @@ fn search_projection<R: SegmentReader>(
             match reader.scan_segment(
                 segment_index,
                 prepared_query,
-                top_k,
+                &mut worker,
                 kernel,
                 allowed_ids,
                 options.task_context,
@@ -447,7 +669,6 @@ fn search_projection<R: SegmentReader>(
                         .lock()
                         .unwrap_or_else(|poisoned| poisoned.into_inner())
                         .add(&segment_result);
-                    local_top_k.extend(segment_result.hits);
                 }
                 Err(error) => {
                     store_error(&first_error, &stopped, error);
@@ -455,41 +676,26 @@ fn search_projection<R: SegmentReader>(
                 }
             }
         }
-        local_top_k
+        worker.top_k
     };
 
     let mut merged_top_k = TopK::new(top_k);
     if worker_count == 1 {
         merged_top_k = run_worker();
     } else {
-        let panic_payload = std::thread::scope(|scope| {
-            let mut handles = Vec::with_capacity(worker_count);
-            for worker in 0..worker_count {
-                match std::thread::Builder::new()
-                    .name(format!("hawdb-rabitq-scan-{worker}"))
-                    .stack_size(WORKER_STACK_BYTES)
-                    .spawn_scoped(scope, run_worker)
-                {
-                    Ok(handle) => handles.push(handle),
-                    Err(error) => {
-                        store_error(&first_error, &stopped, ProjectionError::Io(error));
-                        break;
-                    }
-                }
-            }
-            let mut panic_payload = None;
-            for handle in handles {
-                match handle.join() {
-                    Ok(local_top_k) => merged_top_k.extend(local_top_k.into_hits()),
-                    Err(payload) => {
-                        panic_payload.get_or_insert(payload);
-                    }
-                }
-            }
-            panic_payload
+        let partial_top_ks = Mutex::new(Vec::with_capacity(worker_count));
+        worker_pool::run_scoped(worker_count, || {
+            let local_top_k = run_worker();
+            partial_top_ks
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .push(local_top_k);
         });
-        if let Some(payload) = panic_payload {
-            std::panic::resume_unwind(payload);
+        for local_top_k in partial_top_ks
+            .into_inner()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+        {
+            merged_top_k.extend_from_top_k(local_top_k);
         }
     }
 
@@ -535,7 +741,8 @@ fn scan_file_segment(
     dimension: usize,
     bit_width: RaBitQBitWidth,
     query: ScanQuery<'_>,
-    top_k: usize,
+    top_k: &mut TopK,
+    mask_scratch: &mut Vec<u64>,
     kernel: ScanKernel,
     allowed_ids: Option<&[u64]>,
     context: Option<&RuntimeTaskContext>,
@@ -552,6 +759,7 @@ fn scan_file_segment(
         parts.codes,
         query,
         top_k,
+        mask_scratch,
         kernel,
         allowed_ids,
         context,
@@ -570,7 +778,8 @@ fn scan_segment<Id, Scale, Offset, Norm>(
     norm_at: Norm,
     codes: &[u8],
     query: ScanQuery<'_>,
-    top_k: usize,
+    top: &mut TopK,
+    mask_scratch: &mut Vec<u64>,
     kernel: ScanKernel,
     allowed_ids: Option<&[u64]>,
     context: Option<&RuntimeTaskContext>,
@@ -588,120 +797,228 @@ where
             "segment code length does not match rows and dimension".to_string(),
         ));
     }
-    let mask = allowed_ids.map(|allowed| build_allowed_mask(rows, &id_at, allowed));
-    let score = score_function(kernel);
-    let query_sum = query.transformed.iter().sum::<f32>();
-    let mut top = TopK::new(top_k);
-    let mut scored_document_count = 0usize;
-    let mut scanned_block_count = 0usize;
-    let mut skipped_block_count = 0usize;
-    for block_start in (0..rows).step_by(SCAN_BLOCK_ROWS) {
-        if let Some(context) = context {
-            context.checkpoint()?;
-        }
-        let block_end = (block_start + SCAN_BLOCK_ROWS).min(rows);
-        if mask
-            .as_deref()
-            .is_some_and(|mask| !mask_has_any(mask, block_start, block_end))
-        {
-            skipped_block_count = skipped_block_count.saturating_add(1);
-            continue;
-        }
-        scanned_block_count = scanned_block_count.saturating_add(1);
-        let mut score_row = |row: usize| -> Result<()> {
-            let scale = scale_at(row);
-            if !scale.is_finite() || scale < 0.0 {
-                return Err(ProjectionError::CorruptArtifact(format!(
-                    "row {row} has an invalid RaBitQ reconstruction scale"
-                )));
-            }
-            let offset = offset_at(row);
-            if !offset.is_finite() {
-                return Err(ProjectionError::CorruptArtifact(format!(
-                    "row {row} has an invalid RaBitQ reconstruction offset"
-                )));
-            }
-            let start = row * bytes_per_vector;
-            let norm = norm_at(row);
-            if !norm.is_finite() || norm < 0.0 {
-                return Err(ProjectionError::CorruptArtifact(format!(
-                    "row {row} has an invalid RaBitQ original norm"
-                )));
-            }
-            let similarity = f64::from(score(
-                &codes[start..start + bytes_per_vector],
-                query.transformed,
-                bit_width,
-            )) * f64::from(scale)
-                + f64::from(offset) * f64::from(query_sum);
-            let score = match query.metric {
-                ProjectionMetric::Cosine => similarity,
-                ProjectionMetric::SquaredL2 => {
-                    -(norm * norm + query.norm * query.norm - 2.0 * norm * query.norm * similarity)
+    let mask = allowed_ids.map(|allowed| {
+        fill_allowed_mask(rows, &id_at, allowed, mask_scratch);
+        mask_scratch.as_slice()
+    });
+    struct SegmentScanRunner<'a, Id, Scale, Offset, Norm> {
+        rows: usize,
+        bytes_per_vector: usize,
+        id_at: Id,
+        scale_at: Scale,
+        offset_at: Offset,
+        norm_at: Norm,
+        codes: &'a [u8],
+        query: ScanQuery<'a>,
+        top: &'a mut TopK,
+        mask: Option<&'a [u64]>,
+        context: Option<&'a RuntimeTaskContext>,
+        payload_bytes_read: u64,
+    }
+    impl<Id, Scale, Offset, Norm> SegmentScorerConsumer<Result<SegmentSearchResult>>
+        for SegmentScanRunner<'_, Id, Scale, Offset, Norm>
+    where
+        Id: Fn(usize) -> u64,
+        Scale: Fn(usize) -> f32,
+        Offset: Fn(usize) -> f32,
+        Norm: Fn(usize) -> f64,
+    {
+        fn consume<F: FnMut(&[u8], &[f32]) -> f32>(
+            self,
+            mut score: F,
+        ) -> Result<SegmentSearchResult> {
+            let query_sum_f64 = f64::from(self.query.transformed.iter().sum::<f32>());
+            let query_norm = self.query.norm;
+            let query_norm_sq = query_norm * query_norm;
+            let two_query_norm = 2.0 * query_norm;
+            let top = self.top;
+            let mut scored_document_count = 0usize;
+            let mut scanned_block_count = 0usize;
+            let mut skipped_block_count = 0usize;
+            for block_start in (0..self.rows).step_by(SCAN_BLOCK_ROWS) {
+                if let Some(context) = self.context {
+                    context.checkpoint()?;
                 }
-            };
-            if !score.is_finite() {
-                return Err(ProjectionError::CorruptArtifact(format!(
-                    "row {row} produced a non-finite score"
-                )));
-            }
-            top.push(ProjectionHit {
-                id: id_at(row),
-                score,
-            });
-            scored_document_count = scored_document_count.saturating_add(1);
-            Ok(())
-        };
-        match mask.as_deref() {
-            Some(mask) => {
-                for_each_selected_row(mask, block_start, block_end, &mut score_row)?;
-            }
-            None => {
-                for row in block_start..block_end {
-                    score_row(row)?;
+                let block_end = (block_start + SCAN_BLOCK_ROWS).min(self.rows);
+                if self
+                    .mask
+                    .is_some_and(|mask| !mask_has_any(mask, block_start, block_end))
+                {
+                    skipped_block_count = skipped_block_count.saturating_add(1);
+                    continue;
+                }
+                scanned_block_count = scanned_block_count.saturating_add(1);
+                let mut score_row = |row: usize| -> Result<()> {
+                    let scale = (self.scale_at)(row);
+                    if !scale.is_finite() || scale < 0.0 {
+                        return Err(ProjectionError::CorruptArtifact(format!(
+                            "row {row} has an invalid RaBitQ reconstruction scale"
+                        )));
+                    }
+                    let offset = (self.offset_at)(row);
+                    if !offset.is_finite() {
+                        return Err(ProjectionError::CorruptArtifact(format!(
+                            "row {row} has an invalid RaBitQ reconstruction offset"
+                        )));
+                    }
+                    let start = row * self.bytes_per_vector;
+                    let norm = (self.norm_at)(row);
+                    if !norm.is_finite() || norm < 0.0 {
+                        return Err(ProjectionError::CorruptArtifact(format!(
+                            "row {row} has an invalid RaBitQ original norm"
+                        )));
+                    }
+                    let similarity = f64::from(score(
+                        &self.codes[start..start + self.bytes_per_vector],
+                        self.query.transformed,
+                    )) * f64::from(scale)
+                        + f64::from(offset) * query_sum_f64;
+                    let row_score = match self.query.metric {
+                        ProjectionMetric::Cosine => similarity,
+                        ProjectionMetric::SquaredL2 => {
+                            -(norm * norm + query_norm_sq - norm * two_query_norm * similarity)
+                        }
+                    };
+                    if !row_score.is_finite() {
+                        return Err(ProjectionError::CorruptArtifact(format!(
+                            "row {row} produced a non-finite score"
+                        )));
+                    }
+                    top.push(ProjectionHit {
+                        id: (self.id_at)(row),
+                        score: row_score,
+                    });
+                    scored_document_count = scored_document_count.saturating_add(1);
+                    Ok(())
+                };
+                match self.mask {
+                    Some(mask) => {
+                        for_each_selected_row(mask, block_start, block_end, &mut score_row)?;
+                    }
+                    None => {
+                        for row in block_start..block_end {
+                            score_row(row)?;
+                        }
+                    }
                 }
             }
+            Ok(SegmentSearchResult {
+                scanned_segment_count: 1,
+                scored_document_count,
+                filtered_document_count: self.rows.saturating_sub(scored_document_count),
+                scanned_block_count,
+                skipped_block_count,
+                payload_bytes_read: self.payload_bytes_read,
+            })
         }
     }
-    Ok(SegmentSearchResult {
-        hits: top.finish(),
-        scanned_segment_count: 1,
-        scored_document_count,
-        filtered_document_count: rows.saturating_sub(scored_document_count),
-        scanned_block_count,
-        skipped_block_count,
-        payload_bytes_read,
-    })
+    dispatch_segment_scorer(
+        kernel,
+        bit_width,
+        dimension,
+        SegmentScanRunner {
+            rows,
+            bytes_per_vector,
+            id_at,
+            scale_at,
+            offset_at,
+            norm_at,
+            codes,
+            query,
+            top,
+            mask,
+            context,
+            payload_bytes_read,
+        },
+    )
 }
 
 fn mask_has_any(mask: &[u64], start: usize, end: usize) -> bool {
     mask_words(mask, start, end).any(|(_, selected, _)| selected != 0)
 }
 
-fn build_allowed_mask<Id>(rows: usize, id_at: &Id, allowed: &[u64]) -> Vec<u64>
+fn fill_allowed_mask<Id>(rows: usize, id_at: &Id, allowed: &[u64], words: &mut Vec<u64>)
 where
     Id: Fn(usize) -> u64,
 {
-    let mut words = vec![0u64; rows.div_ceil(u64::BITS as usize)];
+    let word_count = rows.div_ceil(u64::BITS as usize);
+    words.clear();
+    words.resize(word_count, 0u64);
     if rows == 0 || allowed.is_empty() {
-        return words;
+        return;
     }
     let first_id = id_at(0);
-    let mut allowed_index = allowed.partition_point(|id| *id < first_id);
+    let last_id = id_at(rows - 1);
+    let start = allowed.partition_point(|id| *id < first_id);
+    if start == allowed.len() || allowed[start] > last_id {
+        return;
+    }
+    let end = allowed[start..].partition_point(|id| *id <= last_id) + start;
+    let overlap = &allowed[start..end];
+    if overlap.is_empty() {
+        return;
+    }
+    // Segment IDs are strictly increasing and unique, so a span of `rows - 1`
+    // implies `id_at(row) == first_id + row` and avoids per-row ID lookups.
+    if last_id
+        .checked_sub(first_id)
+        .is_some_and(|span| span == (rows - 1) as u64)
+    {
+        if overlap.len() == rows {
+            words.fill(u64::MAX);
+            let rem = rows % u64::BITS as usize;
+            if rem != 0 {
+                words[word_count - 1] = (1u64 << rem) - 1;
+            }
+            return;
+        }
+        for &target in overlap {
+            let row = (target - first_id) as usize;
+            words[row / u64::BITS as usize] |= 1u64 << (row % u64::BITS as usize);
+        }
+        return;
+    }
+    // When allowlist overlap is sparse, binary-search `id_at` per allowed id
+    // instead of scanning every row in the segment.
+    if overlap.len().saturating_mul(16) < rows {
+        let mut row_low = 0usize;
+        for &target in overlap {
+            if row_low >= rows {
+                break;
+            }
+            let mut low = row_low;
+            let mut high = rows;
+            while low < high {
+                let mid = low + (high - low) / 2;
+                if id_at(mid) < target {
+                    low = mid + 1;
+                } else {
+                    high = mid;
+                }
+            }
+            if low < rows && id_at(low) == target {
+                words[low / u64::BITS as usize] |= 1u64 << (low % u64::BITS as usize);
+                row_low = low + 1;
+            } else {
+                row_low = low;
+            }
+        }
+        return;
+    }
+    let mut allowed_index = start;
     for row in 0..rows {
-        if allowed_index == allowed.len() {
+        if allowed_index == end {
             break;
         }
         let id = id_at(row);
-        while allowed_index < allowed.len() && allowed[allowed_index] < id {
+        while allowed_index < end && allowed[allowed_index] < id {
             allowed_index += 1;
         }
-        if allowed_index < allowed.len() && allowed[allowed_index] == id {
+        if allowed_index < end && allowed[allowed_index] == id {
             words[row / u64::BITS as usize] |= 1u64 << (row % u64::BITS as usize);
             allowed_index += 1;
         }
     }
-    words
 }
 
 fn for_each_selected_row(
@@ -774,7 +1091,6 @@ fn store_error(
 
 #[derive(Debug)]
 struct SegmentSearchResult {
-    hits: Vec<ProjectionHit>,
     scanned_segment_count: usize,
     scored_document_count: usize,
     filtered_document_count: usize,
@@ -865,31 +1181,25 @@ impl TopK {
 
         // Reverse keeps the worst retained hit at the root, so each candidate
         // takes O(log k) instead of scanning all k retained hits.
-        if self
-            .heap
-            .peek()
-            .is_some_and(|Reverse(worst)| candidate.cmp(worst).is_gt())
+        if let Some(mut worst) = self.heap.peek_mut()
+            && candidate.cmp(&worst.0).is_gt()
         {
-            self.heap.pop();
-            self.heap.push(Reverse(candidate));
+            *worst = Reverse(candidate);
         }
     }
 
-    fn extend(&mut self, hits: Vec<ProjectionHit>) {
-        for hit in hits {
+    fn extend_from_top_k(&mut self, other: Self) {
+        for Reverse(RankedHit(hit)) in other.heap {
             self.push(hit);
         }
     }
 
-    fn into_hits(self) -> Vec<ProjectionHit> {
-        self.heap
+    fn finish(self) -> Vec<ProjectionHit> {
+        let mut hits: Vec<ProjectionHit> = self
+            .heap
             .into_iter()
             .map(|Reverse(RankedHit(hit))| hit)
-            .collect()
-    }
-
-    fn finish(self) -> Vec<ProjectionHit> {
-        let mut hits = self.into_hits();
+            .collect();
         hits.sort_by(|left, right| compare_best(right, left));
         hits
     }
@@ -939,7 +1249,9 @@ mod tests {
             expected.truncate(limit);
 
             let mut top_k = TopK::new(limit);
-            top_k.extend(hits.clone());
+            for hit in hits.iter().cloned() {
+                top_k.push(hit);
+            }
 
             let actual = top_k.finish();
             assert_eq!(actual.len(), expected.len(), "limit={limit}");
@@ -1004,7 +1316,8 @@ mod tests {
     fn linear_allowlist_mask_and_word_iteration_cover_sparse_and_dense_ranges() {
         let ids = (100..230u64).collect::<Vec<_>>();
         let allowed = [99, 100, 102, 163, 164, 165, 228, 229, 300];
-        let mask = build_allowed_mask(ids.len(), &|row| ids[row], &allowed);
+        let mut mask = Vec::new();
+        fill_allowed_mask(ids.len(), &|row| ids[row], &allowed, &mut mask);
         let mut selected = Vec::new();
         for_each_selected_row(&mask, 1, 129, &mut |row| {
             selected.push(row);
@@ -1014,14 +1327,83 @@ mod tests {
         assert_eq!(selected, vec![2, 63, 64, 65, 128]);
 
         let dense_allowed = ids.clone();
-        let dense_mask = build_allowed_mask(ids.len(), &|row| ids[row], &dense_allowed);
+        fill_allowed_mask(ids.len(), &|row| ids[row], &dense_allowed, &mut mask);
         let mut dense = Vec::new();
-        for_each_selected_row(&dense_mask, 5, 70, &mut |row| {
+        for_each_selected_row(&mask, 5, 70, &mut |row| {
             dense.push(row);
             Ok(())
         })
         .unwrap();
         assert_eq!(dense, (5..70).collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn fill_allowed_mask_contiguous_fast_paths_skip_per_row_id_lookups() {
+        for rows in [1usize, 63, 64, 65, 128, 130] {
+            let base = 1_000u64;
+            let full_allowed: Vec<u64> = (base - 2..base + rows as u64 + 3).collect();
+            let calls = std::cell::Cell::new(0usize);
+            let mut mask = Vec::new();
+            fill_allowed_mask(
+                rows,
+                &|row| {
+                    calls.set(calls.get() + 1);
+                    base + row as u64
+                },
+                &full_allowed,
+                &mut mask,
+            );
+            assert_eq!(calls.get(), 2, "rows={rows} full hit");
+            let mut selected = Vec::new();
+            for_each_selected_row(&mask, 0, rows, &mut |row| {
+                selected.push(row);
+                Ok(())
+            })
+            .unwrap();
+            assert_eq!(selected, (0..rows).collect::<Vec<_>>(), "rows={rows}");
+            // Bits past `rows` in the tail word must stay cleared.
+            let rem = rows % u64::BITS as usize;
+            if rem != 0 {
+                assert_eq!(*mask.last().unwrap() >> rem, 0, "rows={rows} tail bits");
+            }
+        }
+
+        // Partial contiguous overlap: still only 2 id_at calls (first and last).
+        let rows = 130usize;
+        let base = 500u64;
+        let partial: Vec<u64> = [400u64, 500, 503, 563, 564, 629, 700].into_iter().collect();
+        let calls = std::cell::Cell::new(0usize);
+        let mut mask = Vec::new();
+        fill_allowed_mask(
+            rows,
+            &|row| {
+                calls.set(calls.get() + 1);
+                base + row as u64
+            },
+            &partial,
+            &mut mask,
+        );
+        assert_eq!(calls.get(), 2);
+        let mut selected = Vec::new();
+        for_each_selected_row(&mask, 0, rows, &mut |row| {
+            selected.push(row);
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(selected, vec![0, 3, 63, 64, 129]);
+
+        // Non-contiguous segment falls back cleanly and matches exact IDs.
+        let gapped: Vec<u64> = (0..100u64).map(|i| i * 2).collect();
+        let wanted: Vec<u64> = [0u64, 1, 2, 10, 11, 198, 200].into_iter().collect();
+        let mut gapped_mask = Vec::new();
+        fill_allowed_mask(gapped.len(), &|row| gapped[row], &wanted, &mut gapped_mask);
+        let mut gapped_selected = Vec::new();
+        for_each_selected_row(&gapped_mask, 0, gapped.len(), &mut |row| {
+            gapped_selected.push(row);
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(gapped_selected, vec![0, 1, 5, 99]);
     }
 
     #[test]
@@ -1237,5 +1619,134 @@ mod tests {
     fn assert_file_projection_is_send_sync(_: &FileProjection) {
         fn assert_send_sync<T: Send + Sync>() {}
         assert_send_sync::<FileProjection>();
+    }
+
+    #[cfg(target_os = "linux")]
+    fn smaps_mapping_stats(range: (usize, usize)) -> (Vec<String>, u64) {
+        let content = fs::read_to_string("/proc/self/smaps").expect("read /proc/self/smaps");
+        let mut perms = Vec::new();
+        let mut rss_kib = 0u64;
+        let mut active = false;
+        for line in content.lines() {
+            if let Some((addr_range, rest)) = line.split_once(' ')
+                && let Some((start_hex, end_hex)) = addr_range.split_once('-')
+                && let (Ok(start), Ok(end)) = (
+                    usize::from_str_radix(start_hex, 16),
+                    usize::from_str_radix(end_hex, 16),
+                )
+            {
+                active = start < range.1 && end > range.0;
+                if active && let Some(perm) = rest.split_whitespace().next() {
+                    perms.push(perm.to_string());
+                }
+                continue;
+            }
+            if active
+                && let Some(value) = line.strip_prefix("Rss:")
+                && let Some(kib_str) = value.split_whitespace().next()
+                && let Ok(kib) = kib_str.parse::<u64>()
+            {
+                rss_kib = rss_kib.saturating_add(kib);
+            }
+        }
+        (perms, rss_kib)
+    }
+
+    #[test]
+    fn file_projection_release_mapped_pages_preserves_concurrent_search_and_drops_rss() {
+        let dimension = 64;
+        let rows = 4096usize;
+        let config = ProjectionBuildConfig::new(dimension, ProjectionIdentity::new(7))
+            .with_segment_rows(1024);
+        let root = unique_test_dir("release-mapped-pages");
+        fs::create_dir_all(&root).unwrap();
+        let artifact = root.join("search_rabitq.release.hawdb");
+        let mut writer = ProjectionWriter::create(&artifact, config).unwrap();
+        for id in 0..rows as u64 {
+            let vector = (0..dimension)
+                .map(|coordinate| ((id * 17 + coordinate as u64 * 13) as f32).sin())
+                .collect::<Vec<_>>();
+            writer.push(id, &vector).unwrap();
+        }
+        let file = writer.finish().unwrap();
+
+        let queries: Vec<Vec<f32>> = (0..4)
+            .map(|q| {
+                (0..dimension)
+                    .map(|c| ((c + q * 7) as f32 * 0.29).cos())
+                    .collect()
+            })
+            .collect();
+
+        let baselines: Vec<_> = queries
+            .iter()
+            .map(|q| {
+                file.search(
+                    q,
+                    10,
+                    ProjectionSearchOptions::new().with_kernel(KernelPreference::Scalar),
+                )
+                .unwrap()
+                .hits
+            })
+            .collect();
+
+        #[cfg(target_os = "linux")]
+        {
+            let (perms, rss_before) = smaps_mapping_stats(file.mapped_range());
+            assert!(!perms.is_empty(), "expected FileProjection mmap in smaps");
+            for perm in &perms {
+                assert!(
+                    perm.starts_with("r-") && !perm.contains('w') && perm.ends_with('s'),
+                    "DONTNEED safety invariant requires read-only shared mapping, got {perm}"
+                );
+            }
+            assert!(
+                rss_before > 0,
+                "expected faulted FileProjection RSS before release, got {rss_before} KiB"
+            );
+
+            let released = file
+                .search(
+                    &queries[0],
+                    10,
+                    ProjectionSearchOptions::new()
+                        .with_kernel(KernelPreference::Scalar)
+                        .with_release_mapped_pages(true),
+                )
+                .unwrap();
+            assert_eq!(released.hits, baselines[0]);
+
+            let (_, rss_after) = smaps_mapping_stats(file.mapped_range());
+            assert!(
+                rss_after < rss_before / 2,
+                "expected FileProjection RSS drop after release_mapped_pages=true: before={rss_before} KiB after={rss_after} KiB"
+            );
+        }
+
+        std::thread::scope(|scope| {
+            for worker in 0..4 {
+                let file_ref = &file;
+                let queries_ref = &queries;
+                let baselines_ref = &baselines;
+                scope.spawn(move || {
+                    for round in 0..8 {
+                        let q_idx = (worker + round) % queries_ref.len();
+                        let result = file_ref
+                            .search(
+                                &queries_ref[q_idx],
+                                10,
+                                ProjectionSearchOptions::new()
+                                    .with_kernel(KernelPreference::Scalar)
+                                    .with_release_mapped_pages(true),
+                            )
+                            .unwrap();
+                        assert_eq!(result.hits, baselines_ref[q_idx]);
+                    }
+                });
+            }
+        });
+
+        fs::remove_dir_all(root).unwrap();
     }
 }

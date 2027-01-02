@@ -237,7 +237,7 @@ fn format_hawdb_error_typed(error: &HawDBError) -> PyErr {
             let value = exception.value(py);
             let attributes = (|| -> PyResult<()> {
                 value.setattr("kind", "wal_recovery_io")?;
-                value.setattr("operation", *operation)?;
+                value.setattr("operation", operation.as_str())?;
                 value.setattr("io_kind", format!("{kind:?}"))?;
                 value.setattr("os_code", *os_code)?;
                 // Not retryable as-is, as in the engine and the C ABI: the
@@ -276,7 +276,36 @@ fn format_hawdb_error_typed(error: &HawDBError) -> PyErr {
                 .setattr("kind", "unsupported_storage_format");
             attributes.err().unwrap_or(exception)
         }),
+        HawDBError::StorageUpgrade(upgrade_error) => Python::attach(|py| {
+            let exception = StorageError::new_err(message);
+            let value = exception.value(py);
+            let attributes = (|| -> PyResult<()> {
+                value.setattr("kind", "storage_upgrade")?;
+                value.setattr("reason", upgrade_error.kind())?;
+                value.setattr("retryable", upgrade_error.is_retryable())?;
+                match upgrade_error {
+                    hawdb::StorageUpgradeError::StorageUpgradeRequired { from, to, layout } => {
+                        value.setattr("from_revision", *from)?;
+                        value.setattr("to_revision", *to)?;
+                        value.setattr("layout", layout)?;
+                    }
+                    hawdb::StorageUpgradeError::InsufficientSpace {
+                        required_bytes,
+                        available_bytes,
+                        ..
+                    } => {
+                        value.setattr("required_bytes", *required_bytes)?;
+                        value.setattr("available_bytes", *available_bytes)?;
+                    }
+                    hawdb::StorageUpgradeError::StorageBusy { .. }
+                    | hawdb::StorageUpgradeError::BackupFailed { .. } => {}
+                }
+                Ok(())
+            })();
+            attributes.err().unwrap_or(exception)
+        }),
         HawDBError::FileDescriptors(_) => DescriptorError::new_err(message),
+        HawDBError::DiskCapacity(_) => StorageError::new_err(message),
         HawDBError::StorageIntegrity(_) => IntegrityError::new_err(message),
         HawDBError::ResourceBudgetExceeded(budget) => Python::attach(|py| {
             let exception = ResourceBudgetError::new_err(message);
@@ -285,11 +314,14 @@ fn format_hawdb_error_typed(error: &HawDBError) -> PyErr {
                 value.setattr("resource", budget.resource.as_str())?;
                 value.setattr("scope", budget.scope.as_str())?;
                 value.setattr("owner", &budget.owner)?;
-                value.setattr("memory_class", budget.memory_class)?;
+                value.setattr(
+                    "memory_class",
+                    budget.memory_class.map(hawdb::MemoryClass::as_str),
+                )?;
                 value.setattr("requested", budget.requested)?;
                 value.setattr("used", budget.used)?;
                 value.setattr("budget", budget.budget)?;
-                value.setattr("budget_option", budget.budget_option)
+                value.setattr("budget_option", budget.budget_option.as_str())
             })();
             // Preserve installation failures instead of returning an incomplete resource error.
             attributes.err().unwrap_or(exception)
@@ -359,6 +391,17 @@ fn format_hawdb_error_typed(error: &HawDBError) -> PyErr {
                         .as_ref()
                         .map(|projection| projection.display().to_string()),
                 )?;
+                value.setattr("retryable", false)
+            })();
+            attributes.err().unwrap_or(exception)
+        }),
+        HawDBError::SearchProjectionIntegrity { .. } => Python::attach(|py| {
+            // Derived Search data failed its checksum on read: not poisoning,
+            // the host rebuilds the projection.
+            let exception = ExecutionError::new_err(message);
+            let value = exception.value(py);
+            let attributes = (|| -> PyResult<()> {
+                value.setattr("kind", "search_projection_integrity")?;
                 value.setattr("retryable", false)
             })();
             attributes.err().unwrap_or(exception)
@@ -848,7 +891,7 @@ mod tests {
                 (
                     ResourceBudgetKind::MemoryBytes,
                     ResourceBudgetScope::Query,
-                    Some("blocking_state"),
+                    Some(hawdb::MemoryClass::BlockingState),
                 ),
                 (
                     ResourceBudgetKind::SpillBytes,
@@ -869,7 +912,8 @@ mod tests {
                     requested: 9,
                     used: u64::MAX - 8,
                     budget: u64::MAX,
-                    budget_option: "test grant",
+                    budget_option:
+                        hawdb::ResourceBudgetOption::ExecutionMemoryConfigQueryMemoryBytes,
                     message: "reservation refused".into(),
                     retryable: false,
                 });
@@ -885,7 +929,10 @@ mod tests {
                     ("resource", resource.as_str()),
                     ("scope", scope.as_str()),
                     ("owner", "sort"),
-                    ("budget_option", "test grant"),
+                    (
+                        "budget_option",
+                        hawdb::ResourceBudgetOption::ExecutionMemoryConfigQueryMemoryBytes.as_str(),
+                    ),
                 ] {
                     assert_eq!(
                         value.getattr(field).unwrap().extract::<String>().unwrap(),
@@ -899,7 +946,7 @@ mod tests {
                         .extract::<Option<String>>()
                         .unwrap()
                         .as_deref(),
-                    class
+                    class.map(hawdb::MemoryClass::as_str)
                 );
                 for (field, expected) in [
                     ("requested", 9),

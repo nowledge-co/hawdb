@@ -102,11 +102,17 @@ impl RelationalAccessPathDescriptor {
         {
             return Err("relational range must constrain the next index column");
         }
-        let expected_access_columns = self.index_columns[..self.equality_prefix_len]
-            .iter()
-            .cloned()
-            .collect::<BTreeSet<_>>();
-        if self.access_columns != expected_access_columns {
+        let expected_prefix = &self.index_columns[..self.equality_prefix_len];
+        let mut expected_unique = 0usize;
+        for (index, column) in expected_prefix.iter().enumerate() {
+            if !self.access_columns.contains(column) {
+                return Err("relational access columns must equal the constrained leading prefix");
+            }
+            if !expected_prefix[..index].contains(column) {
+                expected_unique += 1;
+            }
+        }
+        if self.access_columns.len() != expected_unique {
             return Err("relational access columns must equal the constrained leading prefix");
         }
         if self.unique_point
@@ -199,6 +205,69 @@ pub fn select_relational_access_path(
     candidates: impl IntoIterator<Item = RelationalAccessPathDescriptor>,
 ) -> Result<Option<RelationalAccessPathDescriptor>, &'static str> {
     select_relational_access_path_with_context(candidates, RelationalAccessCostContext::default())
+}
+
+/// Selects the winning candidate index after context-aware skyline pruning
+/// without cloning or moving descriptors.
+pub fn select_relational_access_path_index_with_context(
+    candidates: &[RelationalAccessPathDescriptor],
+    context: RelationalAccessCostContext,
+) -> Result<Option<usize>, &'static str> {
+    let mut frontier = Vec::<usize>::with_capacity(candidates.len());
+    fn normalize(
+        candidate: &RelationalAccessPathDescriptor,
+    ) -> std::borrow::Cow<'_, RelationalAccessPathDescriptor> {
+        if candidate.estimated_rows >= 1 {
+            std::borrow::Cow::Borrowed(candidate)
+        } else {
+            let mut normalized = candidate.clone();
+            normalized.estimated_rows = 1;
+            std::borrow::Cow::Owned(normalized)
+        }
+    }
+    for (index, raw_candidate) in candidates.iter().enumerate() {
+        let candidate = normalize(raw_candidate);
+        candidate.validate()?;
+        if frontier
+            .iter()
+            .any(|&existing| normalize(&candidates[existing]).dominates(&candidate, context))
+        {
+            continue;
+        }
+        frontier
+            .retain(|&existing| !candidate.dominates(&normalize(&candidates[existing]), context));
+        frontier.push(index);
+    }
+    frontier.sort_by(|&left, &right| candidates[left].name.cmp(&candidates[right].name));
+    Ok(frontier.into_iter().min_by(|&left, &right| {
+        let left_desc = normalize(&candidates[left]);
+        let right_desc = normalize(&candidates[right]);
+        estimate_relational_access_path_cost_with_context(&left_desc, context)
+            .cost
+            .cmp(&estimate_relational_access_path_cost_with_context(&right_desc, context).cost)
+            .then_with(|| left_desc.estimated_rows.cmp(&right_desc.estimated_rows))
+            .then_with(|| right_desc.unique_point.cmp(&left_desc.unique_point))
+            .then_with(|| {
+                right_desc
+                    .equality_prefix_len
+                    .cmp(&left_desc.equality_prefix_len)
+            })
+            .then_with(|| right_desc.order_prefix_len.cmp(&left_desc.order_prefix_len))
+            .then_with(|| right_desc.exclusive_range.cmp(&left_desc.exclusive_range))
+            .then_with(|| right_desc.covering.cmp(&left_desc.covering))
+            .then_with(|| {
+                left_desc
+                    .requires_row_fetch
+                    .cmp(&right_desc.requires_row_fetch)
+            })
+            .then_with(|| {
+                left_desc
+                    .index_columns
+                    .len()
+                    .cmp(&right_desc.index_columns.len())
+            })
+            .then_with(|| left_desc.name.cmp(&right_desc.name))
+    }))
 }
 
 /// Selects an access after context-aware skyline pruning. Candidate costs are

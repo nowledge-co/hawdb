@@ -4,14 +4,10 @@
 //! Search helpers share the publication's immutable graph/projection pair.
 
 use super::*;
-use crate::search::SearchIndexReadLease;
 
 pub(super) struct AdmittedSearchRead<'a> {
     view: Arc<crate::api::PublishedConcurrentRead>,
-    mode: GraphMode,
-    resident: Option<SearchIndexReadLease>,
-    out_of_core: Option<OutOfCoreSearchProjection>,
-    advisor: RetrievalProjectionAdvisor,
+    projection: Option<RetainedSearchProjection>,
     task: RuntimeTaskContext,
     // The admission bound to `task`; out-of-core serving charges its working
     // memory against this grant.
@@ -32,13 +28,12 @@ impl PublishedCanonicalRead {
         })?;
         let working_bytes = u64::try_from(config.execution_memory.blocking_operator_bytes.get())
             .unwrap_or(u64::MAX);
-        let memory_bytes = match (&self.resident_projection, &self.out_of_core_projection) {
-            (Some(_), None) => working_bytes,
-            (None, Some(projection)) => {
+        let memory_bytes = match self.search_projection.as_ref() {
+            Some(PublishedSearchProjection::Resident(_)) => working_bytes,
+            Some(PublishedSearchProjection::OutOfCore(projection)) => {
                 projection.runtime_admission_memory_bytes(working_bytes, result_bytes)
             }
-            (None, None) => return Err(missing_search_projection_error()),
-            (Some(_), Some(_)) => return Err(ambiguous_search_projection_error()),
+            None => return Err(missing_search_projection_error()),
         };
         Ok(
             RuntimeWorkRequest::foreground_query(memory_bytes, result_bytes)
@@ -76,45 +71,42 @@ impl EmbeddedStoreHandle {
                 published.view.snapshot.config().clone(),
                 published.governor.clone(),
                 published.search_admission()?,
-                published.resident_projection.is_some(),
+                matches!(
+                    published.search_projection,
+                    Some(PublishedSearchProjection::Resident(_))
+                ),
             )
         };
         let permit = admit_runtime(&governor, request, task_context)?;
-        let (view, mode, resident, out_of_core, advisor) = {
+        let (view, captured_projection) = {
             let published = self.lock_published_read()?;
             let published = published.as_ref().ok_or_else(source_changed)?;
             if published.instance_identity != identity
                 || published.view.snapshot.config() != &config
-                || published.resident_projection.is_some() != resident_kind
+                || matches!(
+                    published.search_projection,
+                    Some(PublishedSearchProjection::Resident(_))
+                ) != resident_kind
                 || published.search_admission()? != request
             {
                 return Err(source_changed());
             }
             (
                 Arc::clone(&published.view),
-                published.mode,
                 published
-                    .resident_projection
+                    .search_projection
                     .as_ref()
-                    .map(|published| published.snapshot().clone()),
-                published
-                    .out_of_core_projection
-                    .as_ref()
-                    .map(|source| source.read_snapshot()),
-                published.retrieval_projection_advisor.clone(),
+                    .map(PublishedSearchProjection::capture),
             )
         };
         // Retained capacity can be expensive to compute or refuse. Do this
         // outside publication, dropping all refused source owners before return.
-        let resident = resident
-            .map(|source| source.retain_with_permit(&permit))
+        let projection = captured_projection
+            .map(|captured| captured.retain(&permit))
             .transpose()?;
         let read = AdmittedSearchRead {
             view,
-            mode,
-            resident,
-            out_of_core,
-            advisor,
+            projection,
             task: permit.bind_task_context(task_context.clone()),
             permit: &permit,
         };
@@ -133,7 +125,7 @@ impl AdmittedSearchRead<'_> {
         S: AsRef<str>,
     {
         // Preserve this diagnostic's resident-projection-only contract.
-        if self.resident.is_none() {
+        if !matches!(self.projection, Some(RetainedSearchProjection::Resident(_))) {
             return Err(missing_search_projection_error());
         }
         let output = self.search_candidates(request)?;
@@ -152,6 +144,12 @@ impl AdmittedSearchRead<'_> {
                 .get(),
             &self.task,
         )
+        .with_release_mapped_pages(
+            self.view
+                .snapshot
+                .config()
+                .release_mapped_pages_after_search,
+        )
     }
 
     /// Out-of-core admission covers the whole serving working set (see
@@ -166,22 +164,49 @@ impl AdmittedSearchRead<'_> {
                 }),
             &self.task,
         )
+        .with_release_mapped_pages(
+            self.view
+                .snapshot
+                .config()
+                .release_mapped_pages_after_search,
+        )
     }
 
     pub(super) fn search_candidates(
         &self,
         request: &SearchCandidateRequest,
     ) -> Result<SearchCandidateOutput> {
-        match (&self.resident, &self.out_of_core) {
-            (Some(lease), None) => ResidentProjectionRef::Snapshot(lease.snapshot())
-                .try_search_candidates_with_report_context(request, self.execution()),
-            (None, Some(projection)) => projection.search_candidates_with_report_admitted(
-                request,
-                self.out_of_core_execution(),
-                self.permit,
-            ),
-            (None, None) => Err(missing_search_projection_error()),
-            (Some(_), Some(_)) => Err(ambiguous_search_projection_error()),
+        match self.projection.as_ref() {
+            Some(RetainedSearchProjection::Resident(lease)) => {
+                ResidentProjectionRef::Snapshot(lease.snapshot())
+                    .try_search_candidates_with_report_context(request, self.execution())
+            }
+            Some(RetainedSearchProjection::OutOfCore(projection)) => projection
+                .search_candidates_with_report_admitted(
+                    request,
+                    self.out_of_core_execution(),
+                    self.permit,
+                ),
+            None => Err(missing_search_projection_error()),
+        }
+    }
+
+    pub(super) fn search_typed_candidates(
+        &self,
+        request: &TypedSearchCandidateRequest,
+    ) -> Result<SearchCandidateOutput> {
+        match self.projection.as_ref() {
+            Some(RetainedSearchProjection::Resident(lease)) => {
+                ResidentProjectionRef::Snapshot(lease.snapshot())
+                    .try_search_typed_candidates_with_report_context(request, self.execution())
+            }
+            Some(RetainedSearchProjection::OutOfCore(projection)) => projection
+                .search_typed_candidates_with_report_admitted(
+                    request,
+                    self.out_of_core_execution(),
+                    self.permit,
+                ),
+            None => Err(missing_search_projection_error()),
         }
     }
 
@@ -192,8 +217,8 @@ impl AdmittedSearchRead<'_> {
             .config()
             .max_read_result_payload_bytes
             .expect("search admission requires a payload budget");
-        match (&self.resident, &self.out_of_core) {
-            (Some(lease), None) => {
+        match self.projection.as_ref() {
+            Some(RetainedSearchProjection::Resident(lease)) => {
                 let mut documents = Vec::with_capacity(document_ids.len());
                 let mut payload_bytes = 0usize;
                 for id in document_ids {
@@ -217,7 +242,7 @@ impl AdmittedSearchRead<'_> {
                     out_of_core_metrics: None,
                 })
             }
-            (None, Some(projection)) => {
+            Some(RetainedSearchProjection::OutOfCore(projection)) => {
                 let output = projection.hydrate_documents(document_ids)?;
                 check_hydration_budget(output.metrics.hydrated_bytes, max_payload_bytes)?;
                 Ok(SearchHydrationOutput {
@@ -225,85 +250,8 @@ impl AdmittedSearchRead<'_> {
                     out_of_core_metrics: Some(output.metrics),
                 })
             }
-            (None, None) => Err(missing_search_projection_error()),
-            (Some(_), Some(_)) => Err(ambiguous_search_projection_error()),
+            None => Err(missing_search_projection_error()),
         }
-    }
-
-    pub(super) fn retrieve(&self, request: &KnowledgeRetrievalRequest) -> Result<RetrievalOutput> {
-        let config = self.view.snapshot.config();
-        let (search, freshness, out_of_core_search_metrics) =
-            match (&self.resident, &self.out_of_core) {
-                (Some(lease), None) => {
-                    let snapshot = lease.snapshot();
-                    let search = snapshot
-                        .try_search_with_options_adaptive_vector_projection_context(
-                            &request.query_text,
-                            request.query_embedding.as_deref(),
-                            request.mode,
-                            SearchQueryOptions {
-                                limit: request.limit,
-                                offset: request.offset,
-                                rank_window: request.rank_window,
-                                fusion_weights: request.search_fusion_weights,
-                                metadata_filters: request.metadata_filters.clone(),
-                                policy_epoch: None,
-                            },
-                            AdaptiveVectorSearchOptions::new(config.compressed_vector_search_mode)
-                                .with_backend_policy(config.adaptive_vector_backend_policy),
-                            self.execution(),
-                        )?;
-                    (search, snapshot.projection_freshness().clone(), None)
-                }
-                (None, Some(projection)) => {
-                    let output = projection
-                        .search_candidates_with_report_admitted(
-                            &retrieval_request(config, &self.advisor, request),
-                            self.out_of_core_execution(),
-                            self.permit,
-                        )?
-                        .into_bounded();
-                    (
-                        output.result,
-                        projection.freshness(),
-                        output.out_of_core_metrics,
-                    )
-                }
-                (None, None) => return Err(missing_search_projection_error()),
-                (Some(_), Some(_)) => return Err(ambiguous_search_projection_error()),
-            };
-        let output = self
-            .view
-            .begin_read_transaction_with_context(&self.task)?
-            .try_retrieve_knowledge_from_search(search, freshness, request)?;
-        let report = retrieval_report(self.mode, config.compressed_vector_search_mode, &output);
-        Ok(RetrievalOutput {
-            output,
-            report,
-            out_of_core_search_metrics,
-        })
-    }
-}
-
-pub(super) fn retrieval_request(
-    config: &DatabaseConfig,
-    advisor: &RetrievalProjectionAdvisor,
-    request: &KnowledgeRetrievalRequest,
-) -> SearchCandidateRequest {
-    SearchCandidateRequest {
-        query_text: request.query_text.clone(),
-        query_embedding: request.query_embedding.clone(),
-        mode: request.mode,
-        limit: request.limit,
-        offset: request.offset,
-        rank_window: request.rank_window,
-        fusion_weights: request.search_fusion_weights,
-        metadata_filters: request.metadata_filters.clone(),
-        compressed_vector_search_mode: config.compressed_vector_search_mode,
-        adaptive_vector_backend_policy: config.adaptive_vector_backend_policy,
-        recall_validation_probe: false,
-        retrieval_projection_advisor: advisor.clone(),
-        exact_vector_search: false,
     }
 }
 

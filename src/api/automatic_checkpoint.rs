@@ -16,23 +16,41 @@
 
 #[path = "automatic_checkpoint/reclamation.rs"]
 mod reclamation;
+#[path = "automatic_checkpoint/row_dir_migration.rs"]
+mod row_dir_migration;
 
+mod policy;
+mod preparation;
+#[cfg(all(test, feature = "background-maintenance", not(target_arch = "wasm32")))]
+mod probes;
+mod report;
 use super::{Catalog, DatabaseConfig, GraphStore, LocalQosScheduler, ReaderPins};
 use crate::error::{HawDBError, Result};
 use hawdb_core::{RuntimeMemoryError, RuntimeTaskContext};
 use hawdb_qos::{
     RuntimeAdmissionCode, RuntimeAdmissionError, RuntimeAdmissionWaitError, RuntimeGovernor,
-    RuntimeMaintenanceWork, RuntimeWorkRequest,
+    RuntimeMaintenanceWork, RuntimeTelemetryEvent, RuntimeTelemetryEventKind, RuntimeTelemetrySink,
+    RuntimeWorkKind, RuntimeWorkPriority, RuntimeWorkRequest,
 };
 use hawdb_scheduler::{Priority, Scheduler, SchedulerConfig, SchedulerError, TaskKey};
 use hawdb_storage::background::{
     CheckpointOperationError, CheckpointWorkContext, CheckpointWorkError,
 };
-use hawdb_storage::canonical::CanonicalCheckpointWriterFloor;
 use hawdb_storage::relational::{RelationalLiveOverlayKind, RelationalLiveOverlayShortfall};
 use hawdb_storage::store::{
     CheckpointCandidate, CheckpointDebtSnapshot, CheckpointReclamationContext,
     CheckpointSourceIdentity,
+};
+use policy::*;
+use preparation::*;
+#[cfg(all(test, feature = "background-maintenance", not(target_arch = "wasm32")))]
+pub(super) use probes::HandoffPauseForTest;
+#[cfg(all(test, feature = "background-maintenance", not(target_arch = "wasm32")))]
+use probes::*;
+use report::*;
+pub use report::{
+    AutomaticCheckpointBacklog, AutomaticCheckpointCapacityFence, AutomaticCheckpointLimit,
+    AutomaticCheckpointReport, AutomaticCheckpointStall,
 };
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, TryLockError, Weak};
@@ -55,8 +73,8 @@ const CHECKPOINT_ADMISSION_WAIT: Duration = Duration::from_secs(5);
 /// The automatic owner's label in `RuntimeGovernor::active_background_tasks`.
 const AUTOMATIC_CHECKPOINT_LABEL: &str = "automatic_checkpoint";
 
-fn checkpoint_admission_until() -> Option<Instant> {
-    Instant::now().checked_add(CHECKPOINT_ADMISSION_WAIT)
+fn checkpoint_admission_until() -> Option<hawdb_core::time::Instant> {
+    hawdb_core::time::Instant::now().checked_add(CHECKPOINT_ADMISSION_WAIT)
 }
 // A round refused memory, in preparation or a prepared candidate's catch-up,
 // releases all of its working memory and starts again from scratch. The retry delay doubles from RETRY_DELAY up to
@@ -69,9 +87,9 @@ const MEMORY_RETRY_MAX_DELAY: Duration = Duration::from_secs(5);
 const MEMORY_STALL_DENIALS: u64 = 8;
 const MEMORY_STALL_AFTER: Duration = Duration::from_secs(60);
 /// The fixed working memory one checkpoint charges to the runtime governor
-/// (#2081): 17,949,600 bytes (about 17.1 MiB) with the default segment and spill
-/// configuration. It is derived from its terms, not measured, so it follows
-/// `CanonicalSegmentConfig::DEFAULT` and `PropertySpillConfig::DEFAULT`:
+/// (#2081): at least 64 MiB, including the owner charge. This conservative
+/// minimum is not a bound on arbitrary provider allocations, which remain
+/// admitted dynamically. The derived canonical terms are:
 ///
 /// - Canonical writer, `CanonicalCheckpointWriterFloor::DEFAULT.total()`
 ///   (`hawdb_storage::canonical`), each term charged by the canonical
@@ -93,7 +111,7 @@ const MEMORY_STALL_AFTER: Duration = Duration::from_secs(60);
 ///   planning admission ends before the owner admission starts and is not
 ///   added.
 ///
-/// The bound is reachable: a first record whose doubled capacity lands just
+/// The canonical writer term is reachable: a first record whose doubled capacity lands just
 /// under the target followed by minimal records reaches the 3 x target growth
 /// copy (`writer_record_term_is_reachable`). A typical checkpoint peaks near
 /// 1.5-1.6 x target instead.
@@ -102,7 +120,8 @@ const MEMORY_STALL_AFTER: Duration = Duration::from_secs(60);
 /// since the last checkpoint. They are not part of this floor: #2065's
 /// capture envelope (`checkpoint_capture_limits`) bounds them.
 ///
-/// A canonical record larger than the target segment is excluded too: the
+/// A canonical record larger than the target segment is excluded from the
+/// derived canonical bound; the 64 MiB reservation may cover it. The
 /// writer admits its payload and buffer (at most `2 x max_record_bytes`)
 /// before buffering it, beyond what the floor still covers. That admission is
 /// refused retryably when the floor plus the extra memory fit the governor's
@@ -114,7 +133,7 @@ const MEMORY_STALL_AFTER: Duration = Duration::from_secs(60);
 /// refuses to start one, with a non-retryable denial, when the governor's
 /// memory capacity is below it.
 pub const CHECKPOINT_WORKING_MEMORY_FLOOR_BYTES: u64 =
-    CanonicalCheckpointWriterFloor::DEFAULT.total() + OWNER_MEMORY_BYTES;
+    hawdb_storage::background::EXPLICIT_CHECKPOINT_WORKING_MEMORY_FLOOR_BYTES;
 // Explicit checkpoint, backup and compaction reserve the same floor (#2070).
 const _: () = assert!(
     CHECKPOINT_WORKING_MEMORY_FLOOR_BYTES
@@ -184,403 +203,6 @@ const OPERATION_REARM_MAX_DELAY: Duration = Duration::from_secs(30);
 // This is not a bound on schema replay, allocation or physical synchronization.
 const MAX_FINAL_DRAIN_BYTES: u64 = 32 * 1024;
 
-#[non_exhaustive]
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct AutomaticCheckpointReport {
-    pub preparing: bool,
-    pub waiting_for_handoff: bool,
-    pub completed_checkpoints: u64,
-    pub deferred_attempts: u64,
-    /// Pressure callers that exhausted one bounded preparation backoff.
-    pub preparation_backoff_expirations: u64,
-    pub failed_attempts: u64,
-    /// Non-admission preparation, replay or publication failures.
-    pub operation_failures: u64,
-    /// The diagnostic of the latest operation failure, kept after later
-    /// successes so a stopped circuit can be explained (#1618).
-    pub last_operation_error: Option<String>,
-    /// The stable code (`HawDBError::code`) of the latest operation failure
-    /// or delta-limit refusal, kept after later successes like
-    /// `last_operation_error`; e.g. `out_of_core_delta_limit_exceeded`
-    /// (#2124).
-    pub last_operation_error_code: Option<&'static str>,
-    /// The latest round refused because its caught-up resident delta would
-    /// exceed `max_out_of_core_delta_bytes`, kept after recovery (#2124).
-    /// Such a refusal is not an operation failure: like a memory denial it
-    /// releases the round, counts into [`AutomaticCheckpointStall`] and
-    /// retries from scratch after the stall backoff.
-    pub last_delta_limit_refusal: Option<hawdb_core::error::OutOfCoreDeltaLimitError>,
-    /// The owner released its private candidate after three operation failures
-    /// in one durable WAL generation. A completed checkpoint, automatic or
-    /// manual, resets this circuit. While it is set, background work stops
-    /// until a writer needs checkpoint headroom; that writer re-arms one
-    /// attempt after a bounded backoff (#1618). Foreground integrity checks
-    /// continue to apply.
-    pub operation_retry_exhausted: bool,
-    /// Attempts granted to an exhausted circuit by writers that needed
-    /// checkpoint headroom.
-    pub operation_retry_rearms: u64,
-    /// Source-size traversals started, excluding scalar-only admission retries.
-    pub planning_scans: u64,
-    pub planning_cache_hits: u64,
-    /// Admission denial in the latest preparation attempt. Non-retryable
-    /// requests exceed current capacity; replacing or refreshing the governor
-    /// can change that capacity. A new attempt clears this value.
-    pub preparation_admission_denial: Option<RuntimeAdmissionError>,
-    /// The latest concrete allocation denial. Its requested size, pressure
-    /// and retryability are preserved without counting an operation failure.
-    pub preparation_memory_denial: Option<RuntimeMemoryError>,
-    /// The refusal reason of a required relational schema checkpoint that
-    /// is still pending. Background attempts follow the ordinary operation
-    /// failure circuit; an explicit or recovery checkpoint retries (#1593).
-    pub relational_schema_checkpoint_pending: Option<String>,
-    /// Canonical records larger than one segment that this owner's
-    /// checkpoints met, refused ones included. The working-memory floor
-    /// excludes them; each admits its extra memory before it is buffered
-    /// (#2081).
-    pub oversized_records: u64,
-    /// The latest such record: its kind and id, size, the memory it needs,
-    /// and the governor's refusal if its admission was refused.
-    pub last_oversized_record: Option<hawdb_storage::background::CheckpointOversizedRecord>,
-    /// The checkpoint debt at the frontend's latest commit or handoff, each
-    /// figure beside the limit it is measured against (#2163). `None` before
-    /// the first one.
-    pub backlog: Option<AutomaticCheckpointBacklog>,
-    /// Writer waits that the capacity fence began while a drain was
-    /// preparing or catching up (#2163). Each counts once, however long it
-    /// waited.
-    pub capacity_fence_waits: u64,
-    /// Times a fenced writer's wait limit was renewed because the owner's
-    /// drain made progress since the wait began or was last renewed (#2163).
-    pub capacity_fence_renewals: u64,
-    /// Fenced writers that returned the retryable `automatic checkpoint
-    /// capacity` busy result because the drain made no progress for the whole
-    /// limit, or because the wait reached its 30 s total bound however much
-    /// progress renewed it (#2163). A caller's own earlier deadline is not
-    /// counted.
-    pub capacity_fence_refusals: u64,
-    /// The limit that began the latest capacity fence, with the debt and the
-    /// limit at that moment (#2163).
-    pub last_capacity_fence: Option<AutomaticCheckpointCapacityFence>,
-    /// Commits that prepared candidates replayed while catching up with the
-    /// writers, over all rounds, published or not (#2163).
-    pub catch_up_commits: u64,
-    /// Wall time those catch-up passes took; `catch_up_commits` over it is
-    /// the catch-up throughput to compare with the writers' commit rate.
-    pub catch_up_time: Duration,
-}
-
-/// Checkpoint debt beside the limits that schedule a drain and fence writers
-/// (#2163).
-///
-/// The owner starts a drain when any figure reaches 70% of its limit
-/// (`STORAGE_PRESSURE_SOFT_RATIO_PER_MILLION`). While it prepares or catches
-/// up, writers wait once a figure reaches 80% (`STORAGE_PRESSURE_DEFER_RATIO_PER_MILLION`
-/// less a tenth of the limit), so it never reaches the limit that refuses a
-/// commit. A `None` limit is unbounded. The relational row figures include the
-/// recovery delta of the previous drain, which the next capture folds too.
-#[non_exhaustive]
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub struct AutomaticCheckpointBacklog {
-    /// Commits since the published checkpoint.
-    pub commits: u64,
-    pub wal_bytes: u64,
-    pub max_wal_bytes: Option<u64>,
-    /// Resident out-of-core delta bytes (`max_out_of_core_delta_bytes`).
-    pub delta_bytes: u64,
-    pub max_delta_bytes: Option<u64>,
-    pub relational_row_entries: u64,
-    pub max_relational_row_entries: Option<u64>,
-    pub relational_row_bytes: u64,
-    pub max_relational_row_bytes: Option<u64>,
-    pub relational_index_entries: u64,
-    pub max_relational_index_entries: Option<u64>,
-    pub relational_index_bytes: u64,
-    pub max_relational_index_bytes: Option<u64>,
-}
-
-impl AutomaticCheckpointBacklog {
-    fn from_debt(debt: &CheckpointDebtSnapshot) -> Self {
-        let [rows, row_bytes, indexes, index_bytes] = debt.relational_live.admission_pairs();
-        Self {
-            commits: debt
-                .commit_epoch
-                .saturating_sub(debt.checkpoint_commit_epoch),
-            wal_bytes: debt.wal_bytes,
-            max_wal_bytes: debt.max_wal_bytes,
-            delta_bytes: debt.delta_bytes,
-            max_delta_bytes: debt.max_delta_bytes,
-            relational_row_entries: rows.0,
-            max_relational_row_entries: rows.1,
-            relational_row_bytes: row_bytes.0,
-            max_relational_row_bytes: row_bytes.1,
-            relational_index_entries: indexes.0,
-            max_relational_index_entries: indexes.1,
-            relational_index_bytes: index_bytes.0,
-            max_relational_index_bytes: index_bytes.1,
-        }
-    }
-}
-
-/// The checkpoint limit behind a capacity fence (#2163).
-#[non_exhaustive]
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum AutomaticCheckpointLimit {
-    WalBytes,
-    OutOfCoreDeltaBytes,
-    RelationalRowEntries,
-    RelationalRowBytes,
-    RelationalIndexEntries,
-    RelationalIndexBytes,
-    /// A waiting writer's declared commit does not fit beside the retained
-    /// relational live overlay; `used` and `limit` are that overlay's
-    /// retained size plus the commit, and its limit.
-    HeadroomDemand,
-}
-
-/// What began a capacity fence (#2163): the first limit, in
-/// [`AutomaticCheckpointLimit`] order, whose debt reached the fence.
-#[non_exhaustive]
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct AutomaticCheckpointCapacityFence {
-    pub limit: AutomaticCheckpointLimit,
-    pub used: u64,
-    pub max: u64,
-}
-
-/// Memory-stall state of the automatic checkpoint owner (#2081).
-///
-/// A round refused memory, in preparation or a prepared candidate's catch-up,
-/// releases all of its working memory, keeps the WAL/delta, and retries from scratch after a backoff that doubles
-/// from 100 ms to 5 s.
-/// While deferred the owner holds no governor memory. Nothing wakes the owner
-/// when memory frees, so recovery can lag by up to that 5 s cap.
-#[non_exhaustive]
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct AutomaticCheckpointStall {
-    /// Rounds refused memory since a checkpoint was last published, by this
-    /// owner or explicitly. Other deferrals, and WAL generation changes that
-    /// publish no checkpoint, neither count nor reset it.
-    pub consecutive_memory_denials: u64,
-    /// Rounds refused since a checkpoint was last published because their
-    /// caught-up resident delta would exceed `max_out_of_core_delta_bytes`
-    /// (#2124); `AutomaticCheckpointReport::last_delta_limit_refusal` keeps
-    /// the latest. They back off and stall like memory denials.
-    pub consecutive_delta_limit_refusals: u64,
-    /// Set after 8 consecutive refused rounds (memory denials and delta-limit
-    /// refusals together) or 60 s since the first of them, whichever comes
-    /// first. Cleared, with the counters and the backoff, by a published
-    /// checkpoint.
-    pub stalled: bool,
-    /// Wall-clock time at which `stalled` was last set.
-    pub stalled_since: Option<SystemTime>,
-    /// Requested bytes of the latest memory denial, kept after recovery.
-    pub last_memory_denial_bytes: Option<u64>,
-    /// Wall-clock time of this owner's latest completed automatic checkpoint.
-    pub last_completed_at: Option<SystemTime>,
-    /// The owner's runtime governor memory capacity is below
-    /// [`CHECKPOINT_WORKING_MEMORY_FLOOR_BYTES`]. Every round is then refused
-    /// before it starts, with a non-retryable `preparation_admission_denial`,
-    /// until a governor with enough capacity replaces it. Derived from the
-    /// configured capacity, so it is correct right after open or a governor
-    /// replacement, before any round, and does not follow host busyness.
-    /// Explicit checkpoints and schema settles have the same requirement on
-    /// every handle type (`explicit_checkpoint_capacity_required_bytes`), so
-    /// while this is set they are refused too, non-retryably (#2070).
-    pub capacity_below_checkpoint_floor: bool,
-    /// The governor's current dynamic memory budget (capacity bounded by
-    /// sensed availability) is below the floor, evaluated on every call.
-    /// Rounds are then refused retryably and the owner backs off until the
-    /// budget recovers; with `capacity_below_checkpoint_floor` false this is
-    /// transient.
-    pub budget_below_checkpoint_floor: bool,
-}
-
-#[derive(Debug, Default)]
-struct MemoryStall {
-    denials: u64,
-    /// Rounds refused over the delta limit; they share the backoff (#2124).
-    delta_limit_refusals: u64,
-    first_denied_at: Option<Instant>,
-    stalled_since: Option<SystemTime>,
-    last_denial_bytes: Option<u64>,
-    last_completed_at: Option<SystemTime>,
-    /// Backoff exponent. Like the counter it resets only when a checkpoint is
-    /// published (or the governor is replaced): a candidate that prepares but
-    /// is refused during catch-up must keep backing off.
-    retry_streak: u64,
-    /// Published checkpoint base epoch when the first denial was recorded.
-    denied_checkpoint_epoch: Option<u64>,
-    retry_at: Option<Instant>,
-}
-
-/// The wait after the `denials`-th consecutive memory-refused round.
-fn memory_retry_delay(denials: u64) -> Duration {
-    let doublings = u32::try_from(denials.saturating_sub(1).min(31)).unwrap_or(31);
-    RETRY_DELAY
-        .saturating_mul(1u32 << doublings)
-        .min(MEMORY_RETRY_MAX_DELAY)
-}
-
-#[derive(Default)]
-struct PreparationReport {
-    planning_scans: u64,
-    planning_cache_hits: u64,
-    admission_denial: Option<RuntimeAdmissionError>,
-    memory_denial: Option<RuntimeMemoryError>,
-    operation_failed: bool,
-    discard_cleanup_pending: bool,
-    progress: Option<Arc<AtomicU64>>,
-    oversized_records: Option<Arc<hawdb_storage::background::CheckpointOversizedRecordLog>>,
-    /// The working-memory floor this round admits up front.
-    floor: u64,
-    /// Attributes this round's working-memory charges by source.
-    #[cfg(test)]
-    charge_ledger: Option<Arc<hawdb_storage::background::CheckpointChargeLedger>>,
-}
-
-impl PreparationReport {
-    /// Whether the latest attempt was refused working memory, rather than
-    /// stopped, cancelled or denied a non-memory resource.
-    fn memory_denied(&self) -> bool {
-        matches!(
-            self.memory_denial,
-            Some(
-                RuntimeMemoryError::AdmissionDenied { .. }
-                    | RuntimeMemoryError::ReservationExceeded { .. }
-                    | RuntimeMemoryError::Pressure
-            )
-        ) || self.admission_denial.is_some_and(|denial| {
-            matches!(
-                denial.code,
-                RuntimeAdmissionCode::MemorySaturated | RuntimeAdmissionCode::MemoryPressure
-            )
-        })
-    }
-
-    fn memory_denied_bytes(&self) -> Option<u64> {
-        match (self.admission_denial, self.memory_denial) {
-            (Some(denial), _)
-                if matches!(
-                    denial.code,
-                    RuntimeAdmissionCode::MemorySaturated | RuntimeAdmissionCode::MemoryPressure
-                ) =>
-            {
-                Some(denial.requested)
-            }
-            (
-                _,
-                Some(
-                    RuntimeMemoryError::AdmissionDenied {
-                        requested_bytes, ..
-                    }
-                    | RuntimeMemoryError::ReservationExceeded {
-                        requested_bytes, ..
-                    },
-                ),
-            ) => Some(requested_bytes),
-            _ => None,
-        }
-    }
-
-    /// `task` as the round's builders use it: unchanged outside tests.
-    fn attributed(&self, task: RuntimeTaskContext) -> RuntimeTaskContext {
-        #[cfg(test)]
-        if let Some(ledger) = &self.charge_ledger {
-            return ledger.attribute(task);
-        }
-        task
-    }
-
-    fn track_progress(&self, mut work: CheckpointWorkContext) -> CheckpointWorkContext {
-        if let Some(log) = &self.oversized_records {
-            work = work.with_oversized_record_log(log.clone());
-        }
-        match &self.progress {
-            Some(progress) => work.with_progress_counter(progress.clone()),
-            None => work,
-        }
-    }
-}
-
-#[cfg(all(test, feature = "background-maintenance", not(target_arch = "wasm32")))]
-#[derive(Debug)]
-struct PrefixSealProbe {
-    sealed: std::sync::mpsc::Sender<u64>,
-    resume: Mutex<std::sync::mpsc::Receiver<()>>,
-}
-
-#[cfg(all(test, feature = "background-maintenance", not(target_arch = "wasm32")))]
-impl PrefixSealProbe {
-    fn observe(&self, epoch: u64) -> Result<()> {
-        self.sealed.send(epoch).map_err(|error| {
-            HawDBError::or_stop(&error, || {
-                HawDBError::Execution(format!("checkpoint seal observer stopped: {error}"))
-            })
-        })?;
-        self.resume
-            .lock()
-            .map_err(|_| Control::poisoned())?
-            // Bounds only a broken run: a test may hold the owner while it
-            // commits most of a live-overlay envelope (#2065).
-            .recv_timeout(Duration::from_secs(600))
-            .map_err(|error| {
-                HawDBError::or_stop(&error, || {
-                    HawDBError::Execution(format!("checkpoint seal observer stopped: {error}"))
-                })
-            })
-    }
-}
-
-#[cfg(all(test, feature = "background-maintenance", not(target_arch = "wasm32")))]
-#[derive(Debug)]
-struct OwnerPauseProbe {
-    paused: std::sync::mpsc::Sender<()>,
-    resume: Mutex<std::sync::mpsc::Receiver<()>>,
-}
-
-#[cfg(all(test, feature = "background-maintenance", not(target_arch = "wasm32")))]
-#[derive(Debug)]
-struct RetryWaitProbe {
-    waiting: std::sync::mpsc::Sender<()>,
-    woken: std::sync::mpsc::Sender<bool>,
-}
-
-#[cfg(all(test, feature = "background-maintenance", not(target_arch = "wasm32")))]
-impl OwnerPauseProbe {
-    fn observe(&self) {
-        self.paused.send(()).expect("owner pause observer stopped");
-        self.resume
-            .lock()
-            .expect("owner pause observer poisoned")
-            .recv_timeout(Duration::from_secs(15))
-            .expect("owner pause observer stopped");
-    }
-}
-
-#[cfg(all(test, feature = "background-maintenance", not(target_arch = "wasm32")))]
-pub(super) struct HandoffPauseForTest {
-    observed: std::sync::mpsc::Receiver<()>,
-    resume: std::sync::mpsc::Sender<()>,
-}
-
-#[cfg(all(test, feature = "background-maintenance", not(target_arch = "wasm32")))]
-impl HandoffPauseForTest {
-    pub(super) fn wait(
-        &self,
-        remaining: Duration,
-    ) -> std::result::Result<(), std::sync::mpsc::RecvTimeoutError> {
-        self.observed.recv_timeout(remaining)
-    }
-}
-
-#[cfg(all(test, feature = "background-maintenance", not(target_arch = "wasm32")))]
-impl Drop for HandoffPauseForTest {
-    fn drop(&mut self) {
-        let _ = self.resume.send(());
-    }
-}
-
 #[cfg(all(
     test,
     feature = "background-maintenance",
@@ -620,8 +242,8 @@ impl OwnerProgress {
 
 #[derive(Debug)]
 pub(super) struct Source {
-    store: GraphStore,
-    catalog: Catalog,
+    store: Box<GraphStore>,
+    catalog: Box<Catalog>,
     planned_memory: Option<(CheckpointSourceIdentity, u64)>,
     preparing: Option<Preparing>,
     #[cfg(all(test, feature = "background-maintenance", not(target_arch = "wasm32")))]
@@ -642,8 +264,8 @@ impl Drop for SourceRetirementProbe {
 impl Source {
     fn capture(store: &GraphStore, catalog: &Catalog) -> Self {
         Self {
-            store: store.checkpoint_source(),
-            catalog: catalog.clone(),
+            store: Box::new(store.checkpoint_source()),
+            catalog: Box::new(catalog.clone()),
             planned_memory: None,
             preparing: None,
             #[cfg(all(test, feature = "background-maintenance", not(target_arch = "wasm32")))]
@@ -665,6 +287,9 @@ enum Phase {
     Retiring,
     // Published disk work is complete; old COW storage still owns admission.
     Releasing,
+    // Off-gate bounded background migration of legacy SKRPGM02..=05 row-page
+    // directories; manual work and shutdown wait for Idle.
+    MigratingRowDir,
 }
 
 #[derive(Debug)]
@@ -682,23 +307,23 @@ struct Preparing {
 #[derive(Debug)]
 struct Pending {
     // Private state dies before its admission, including on manual invalidation.
-    candidate: CheckpointCandidate,
+    candidate: Box<CheckpointCandidate>,
     admission: Admission,
 }
 
 #[derive(Debug)]
 struct Selected {
-    store: GraphStore,
+    store: Box<GraphStore>,
     expected: CheckpointSourceIdentity,
-    candidate: CheckpointCandidate,
+    candidate: Box<CheckpointCandidate>,
     admission: Admission,
 }
 
 #[derive(Debug)]
 struct Retired {
-    old: GraphStore,
-    selected: CheckpointReclamationContext,
-    candidate: CheckpointCandidate,
+    old: Box<GraphStore>,
+    selected: Box<CheckpointReclamationContext>,
+    candidate: Box<CheckpointCandidate>,
     admission: Admission,
 }
 
@@ -738,6 +363,10 @@ pub(super) struct State {
     /// attempt does not trigger again until a checkpoint publishes a new
     /// base; the age and pressure triggers still apply (#2063).
     schema_checkpoint_attempted: Option<u64>,
+    /// Set by the cooperative background row-page directory migrator once
+    /// staged `SKRPDB01` blocks are complete for the current legacy snapshot,
+    /// waking the owner to publish `SKRPGM06` atomically without a rebuild.
+    row_dir_cutover_due: bool,
     debt: Option<CheckpointDebtSnapshot>,
     /// What the waiting frontend writer's next commit adds to a relational
     /// live overlay that cannot hold it beside the retained overlay (#1479).
@@ -795,6 +424,10 @@ pub(super) struct State {
     owner_wait_probe: Option<std::sync::mpsc::Sender<Phase>>,
     #[cfg(all(test, feature = "background-maintenance", not(target_arch = "wasm32")))]
     retry_wait_probe: Option<RetryWaitProbe>,
+    #[cfg(all(test, feature = "background-maintenance", not(target_arch = "wasm32")))]
+    row_dir_relock_probe: Option<Arc<OwnerPauseProbe>>,
+    #[cfg(all(test, feature = "background-maintenance", not(target_arch = "wasm32")))]
+    row_dir_probes: u64,
     /// Attributes each round's working-memory charges by source.
     #[cfg(test)]
     charge_ledger: Option<Arc<hawdb_storage::background::CheckpointChargeLedger>>,
@@ -805,6 +438,9 @@ pub(super) struct State {
     /// Replaces `CAPACITY_WAIT_TOTAL_LIMIT` (#2163).
     #[cfg(test)]
     capacity_wait_total_for_test: Option<Duration>,
+    /// Replaces `UNBOUNDED_DRAIN_RECHECK` (#2108).
+    #[cfg(test)]
+    drain_recheck_interval_for_test: Option<Duration>,
     /// The owner admission's memory report at the latest completion.
     #[cfg(test)]
     completed_memory_report: Option<hawdb_qos::RuntimeMaintenanceMemoryReport>,
@@ -814,9 +450,13 @@ pub(super) struct State {
 pub(super) struct Control {
     #[cfg(test)]
     frontend_clock: Mutex<Option<Instant>>,
+    telemetry: Mutex<Option<Arc<dyn RuntimeTelemetrySink>>>,
     work_progress: Arc<AtomicU64>,
     /// Oversized canonical records met by this owner's checkpoints (#2081).
     oversized_records: Arc<hawdb_storage::background::CheckpointOversizedRecordLog>,
+    /// Exact `.checkpoint.<generation>.prepare` directory currently owned by
+    /// this automatic checkpoint owner (#2274).
+    staged_candidate_dir: Arc<Mutex<Option<std::path::PathBuf>>>,
     state: Mutex<State>,
     changed: Condvar,
     failed: AtomicBool,
@@ -831,18 +471,34 @@ pub(super) struct Control {
 /// caller's task. Its cancellation or deadline stops any wait with its own
 /// typed `RuntimeTaskStopped`, never `BranchBusy`; its wait deadline
 /// ([`RuntimeTaskContext::wait_deadline`]) also shortens the bounded
-/// capacity waits when it is earlier than their own limit (#1933).
+/// capacity waits when it is earlier than their own limit (#1933), and
+/// bounds non-capacity publication fences alongside the default
+/// [`HEADROOM_DRAIN_WAIT_LIMIT`] (#2104).
 #[derive(Clone, Copy, Default)]
 pub(super) struct FrontendWait<'a> {
     task: Option<&'a RuntimeTaskContext>,
     /// The bound of a drain request's whole wait, fences included (see
     /// [`HeadroomDrainWait`]); past it the wait returns `BranchBusy`.
     bound: Option<hawdb_core::time::Instant>,
+    /// Skips the timed `PREPARATION_BACKOFF_LIMIT` pause during
+    /// `Phase::Preparing` while keeping publication, capacity, and finalizing
+    /// fences intact. Used by `begin_transaction` so OLTP callers do not pay
+    /// the 10 ms backoff twice (at both begin and commit, #1637).
+    skip_preparation_backoff: bool,
 }
 
 impl<'a> FrontendWait<'a> {
     pub(super) fn new(task: Option<&'a RuntimeTaskContext>) -> Self {
-        Self { task, bound: None }
+        Self {
+            task,
+            bound: None,
+            skip_preparation_backoff: false,
+        }
+    }
+
+    pub(super) fn without_preparation_backoff(mut self) -> Self {
+        self.skip_preparation_backoff = true;
+        self
     }
 
     /// The caller's own stop error, if its task was cancelled or passed its
@@ -857,6 +513,14 @@ impl<'a> FrontendWait<'a> {
 
     fn task_deadline(&self) -> Option<hawdb_core::time::Instant> {
         self.task.and_then(RuntimeTaskContext::deadline)
+    }
+
+    fn is_unbounded(&self) -> bool {
+        matches!(
+            self.task
+                .and_then(RuntimeTaskContext::explicit_admission_wait),
+            Some(hawdb_core::RuntimeAdmissionWait::Unbounded)
+        )
     }
 
     /// Registers `control` to be woken when the caller's task is cancelled,
@@ -909,7 +573,10 @@ impl std::task::Wake for CancellationWake {
 /// - an explicit [`RuntimeAdmissionWait::Unbounded`] without a task deadline
 ///   waits without a cap, until the commit fits, the task is cancelled, or
 ///   the owner reports a memory stall (see [`Control::wait_for_headroom`]);
-/// - otherwise [`HEADROOM_DRAIN_WAIT_LIMIT`] (5 s) from the first wait.
+/// - otherwise a liveness-bounded wait while an active drain advances
+///   progress ([`HEADROOM_DRAIN_WAIT_LIMIT`], 5 s per progress tick, up to
+///   [`CAPACITY_WAIT_TOTAL_LIMIT`], 30 s) and [`HEADROOM_DRAIN_WAIT_LIMIT`]
+///   (5 s) across deferred/stalled retries without active progress.
 ///
 /// The bound is fixed at the first wait, so the clock is not read for a
 /// commit that never waits.
@@ -946,6 +613,14 @@ impl<'a> HeadroomDrainWait<'a> {
             self.policy(),
             Some(hawdb_core::RuntimeAdmissionWait::Refuse)
         )
+    }
+
+    /// Whether the caller explicitly asked to wait without a time bound.
+    fn is_unbounded(&self) -> bool {
+        matches!(
+            self.policy(),
+            Some(hawdb_core::RuntimeAdmissionWait::Unbounded)
+        ) && self.wait.caller_deadline().is_none()
     }
 
     /// The start of the first wait and the bound of all of them.
@@ -996,6 +671,26 @@ impl<'a> HeadroomDrainWait<'a> {
 /// notifies it.
 const UNBOUNDED_DRAIN_RECHECK: Duration = Duration::from_secs(30);
 
+fn headroom_drain_wait_target(state: &State, backoff_active: bool) -> &'static str {
+    if state.suspensions > 0 {
+        "suspended"
+    } else if backoff_active {
+        "deferred_backoff"
+    } else {
+        match state.phase {
+            Phase::Idle => "idle",
+            Phase::Preparing => "preparing",
+            Phase::Draining => "draining",
+            Phase::Finalizing => "finalizing",
+            Phase::Discarding => "discarding",
+            Phase::Handoff => "handoff",
+            Phase::Retiring => "retiring",
+            Phase::Releasing => "releasing",
+            Phase::MigratingRowDir => "migrating_row_dir",
+        }
+    }
+}
+
 enum SourceRefresh {
     Current,
     Captured(Option<Box<Source>>),
@@ -1021,12 +716,14 @@ impl Drop for PublicationRequest<'_> {
 impl Control {
     fn frontend_now(&self) -> Instant {
         #[cfg(test)]
-        if let Some(now) = *self
-            .frontend_clock
-            .lock()
-            .unwrap_or_else(|error| error.into_inner())
         {
-            return now;
+            let now = *self
+                .frontend_clock
+                .lock()
+                .unwrap_or_else(|error| error.into_inner());
+            if let Some(now) = now {
+                return now;
+            }
         }
         Instant::now()
     }
@@ -1044,6 +741,15 @@ impl Control {
     #[cfg(all(test, feature = "background-maintenance", not(target_arch = "wasm32")))]
     pub(super) fn suspensions_for_test(&self) -> usize {
         self.lock().unwrap().suspensions
+    }
+
+    /// Attaches or clears the host telemetry sink used for drain-wait progress
+    /// events (#2108), independent of whether a `RuntimeGovernor` is set.
+    pub(super) fn set_telemetry_sink(&self, telemetry: Option<Arc<dyn RuntimeTelemetrySink>>) {
+        *self
+            .telemetry
+            .lock()
+            .unwrap_or_else(|error| error.into_inner()) = telemetry;
     }
 
     pub(super) fn attach_frontend(&self, runtime: &Arc<super::runtime_cell::SharedBranchRuntime>) {
@@ -1141,6 +847,7 @@ impl Control {
         let _timer = ThreadWaitTimer::new(ThreadWaitKind::Barrier);
         drain.wait.check()?;
         let (_, bound) = drain.bounds();
+        let explicit_bound = drain.wait.caller_deadline();
         let _cancellation = drain.wait.register_cancellation(self);
         if let Some((completed, _)) = drain.requested
             && drain.refuses()
@@ -1156,10 +863,13 @@ impl Control {
         let mut state = self.lock()?;
         drain.requested = Some((state.report.completed_checkpoints, state.attempts_started));
         state.headroom_demand = Some(demand);
+        // Pass only an explicit caller deadline as a hard wall-clock bound so
+        // default callers inherit `wait_frontend`'s progress-renewable liveness
+        // window (#2163, #3084) while an active checkpoint advances.
         let waited = self.wait_frontend(
             state,
             FrontendWait {
-                bound,
+                bound: explicit_bound,
                 ..drain.wait
             },
         );
@@ -1176,16 +886,20 @@ impl Control {
                 }
                 return match error {
                     // A bounded capacity wait expired while the drain still
-                    // runs. Within the caller's bound, the retry that follows
-                    // waits for it again; nothing was applied.
+                    // runs. Within an explicit longer caller bound (or an
+                    // explicit `Unbounded` wait), the retry that follows waits
+                    // for it again; nothing was applied.
                     HawDBError::BranchBusy {
                         resource: AUTOMATIC_CHECKPOINT_CAPACITY,
                         ..
                     } => {
                         drain.wait.check()?;
-                        if drain.refuses()
-                            || bound.is_some_and(|bound| bound <= hawdb_core::time::Instant::now())
-                        {
+                        let exhausted = drain.refuses()
+                            || match explicit_bound {
+                                Some(bound) => bound <= hawdb_core::time::Instant::now(),
+                                None => !drain.is_unbounded(),
+                            };
+                        if exhausted {
                             Err(drain.busy())
                         } else {
                             Ok(())
@@ -1239,6 +953,18 @@ impl Control {
             if state.attempts_started != attempts && backoff.is_none() && state.suspensions == 0 {
                 return Ok(());
             }
+            let recheck = {
+                #[cfg(test)]
+                {
+                    state
+                        .drain_recheck_interval_for_test
+                        .unwrap_or(UNBOUNDED_DRAIN_RECHECK)
+                }
+                #[cfg(not(test))]
+                {
+                    UNBOUNDED_DRAIN_RECHECK
+                }
+            };
             let remaining = match bound {
                 Some(bound) => {
                     let remaining =
@@ -1246,10 +972,10 @@ impl Control {
                     if remaining.is_zero() {
                         return Err(drain.busy());
                     }
-                    remaining
+                    remaining.min(recheck)
                 }
                 // Re-check the owner's stall even when nothing notifies.
-                None => UNBOUNDED_DRAIN_RECHECK,
+                None => recheck,
             };
             #[cfg(test)]
             let backoff = if self
@@ -1264,12 +990,82 @@ impl Control {
                 backoff
             };
             let timeout = backoff.map_or(remaining, |backoff| backoff.min(remaining));
-            state = self
+            let (next_state, wait_result) = self
                 .changed
                 .wait_timeout(state, timeout)
-                .map_err(|_| Self::poisoned())?
-                .0;
+                .map_err(|_| Self::poisoned())?;
+            state = next_state;
+            if wait_result.timed_out()
+                && let Some((sink, event)) =
+                    self.headroom_drain_wait_telemetry(&state, (completed, attempts), bound, drain)
+            {
+                // Never invoke host telemetry callbacks while holding the
+                // owner mutex (#2108).
+                drop(state);
+                sink.record_runtime(event);
+                state = self.lock()?;
+            }
         }
+    }
+
+    /// Builds a [`RuntimeTelemetryEventKind::HeadroomDrainWait`] event when a
+    /// recheck interval elapsed and the wait is still continuing (#2108).
+    /// Returns `None` if no sink is configured or the wait is about to exit.
+    fn headroom_drain_wait_telemetry(
+        &self,
+        state: &State,
+        (completed, attempts): (u64, u64),
+        bound: Option<hawdb_core::time::Instant>,
+        drain: &HeadroomDrainWait<'_>,
+    ) -> Option<(Arc<dyn RuntimeTelemetrySink>, RuntimeTelemetryEvent)> {
+        if drain.wait.check().is_err()
+            || self.failed.load(Ordering::Acquire)
+            || (bound.is_none() && state.memory_stall.stalled_since.is_some())
+            || !state.enabled
+            || state.stopping
+            || state.report.completed_checkpoints != completed
+        {
+            return None;
+        }
+        let now = self.frontend_now();
+        let backoff_active = state.memory_stall.retry_at.is_some_and(|at| at > now);
+        if state.attempts_started != attempts && !backoff_active && state.suspensions == 0 {
+            return None;
+        }
+        let deadline_remaining_micros = match bound {
+            Some(bound) => {
+                let remaining = bound.saturating_duration_since(hawdb_core::time::Instant::now());
+                if remaining.is_zero() {
+                    return None;
+                }
+                Some(remaining.as_micros().min(u128::from(u64::MAX)) as u64)
+            }
+            None => None,
+        };
+        let sink = self
+            .telemetry
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .clone()?;
+        let elapsed_micros = drain
+            .waited()
+            .unwrap_or_default()
+            .as_micros()
+            .min(u128::from(u64::MAX)) as u64;
+        let wait_target = headroom_drain_wait_target(state, backoff_active);
+        Some((
+            sink,
+            RuntimeTelemetryEvent {
+                kind: RuntimeTelemetryEventKind::HeadroomDrainWait,
+                priority: Some(RuntimeWorkPriority::Foreground),
+                work_kind: Some(RuntimeWorkKind::Mutation),
+                admission_code: None,
+                retryable: Some(true),
+                elapsed_micros,
+                wait_target: Some(wait_target),
+                wait_deadline_remaining_micros: deadline_remaining_micros,
+            },
+        ))
     }
 
     /// Whether a live-overlay headroom shortfall can be resolved by waiting:
@@ -1295,6 +1091,25 @@ impl Control {
             .is_some_and(|governor| checkpoint_floor_denial(governor, floor).is_some())
     }
 
+    /// Whether a synchronous drain is allowed when no background owner is enabled
+    /// (for example `BackgroundMaintenance` capability disabled or built
+    /// without `background-maintenance`), excluding stopped, suspended, failed,
+    /// or floor-denied owners.
+    pub(super) fn can_sync_drain_when_unowned(&self) -> bool {
+        if self.failed.load(Ordering::Acquire) {
+            return false;
+        }
+        let (governor, floor) = match self.lock() {
+            Ok(state) if !state.enabled && !state.stopping && state.suspensions == 0 => {
+                (state.governor.clone(), checkpoint_floor(&state))
+            }
+            _ => return false,
+        };
+        !governor
+            .as_ref()
+            .is_some_and(|governor| checkpoint_floor_denial(governor, floor).is_some())
+    }
+
     fn wait_frontend<'a>(
         &'a self,
         mut state: MutexGuard<'a, State>,
@@ -1313,6 +1128,15 @@ impl Control {
         // Real time, unlike the policy clock: when the bounded capacity wait
         // began, for the `waited` of its busy result.
         let mut capacity_started = None;
+        // Real time, unlike the policy clock: when a non-capacity publication
+        // fence wait began and its default bound (#2104), aligned with
+        // `HeadroomDrainWait` (caller wait deadline, unbounded only when
+        // explicitly requested without a task deadline, else
+        // `HEADROOM_DRAIN_WAIT_LIMIT`).
+        let mut fence_started = None;
+        let mut fence_deadline = None;
+        let mut fence_progress = None;
+        let mut fence_total_deadline = None;
         let caller_deadline = wait.caller_deadline();
         let task_deadline = wait.task_deadline();
         // Expires a bounded capacity wait at the caller's own earlier
@@ -1459,7 +1283,8 @@ impl Control {
             } else {
                 None
             };
-            let preparation_remaining = if state.phase == Phase::Preparing
+            let preparation_remaining = if !wait.skip_preparation_backoff
+                && state.phase == Phase::Preparing
                 && !state.sync_group_active
                 && needs_headroom(&state)
             {
@@ -1496,6 +1321,61 @@ impl Control {
                 }
                 break;
             }
+            let waits_for_fence = must_fence && !waits_for_capacity && rearm_remaining.is_none();
+            let mut fence_remaining = None;
+            let fence_limit = if waits_for_fence {
+                let started = *fence_started.get_or_insert_with(hawdb_core::time::Instant::now);
+                let limit = wait.bound.or(caller_deadline).or_else(|| {
+                    (!wait.is_unbounded()).then(|| {
+                        // A liveness bound, matching capacity fences (#2163):
+                        // while the owner advances `work_progress` during an
+                        // active drain/publication, renew the default 5 s
+                        // window up to `capacity_wait_total_limit`. A stalled
+                        // drain still exits after `HEADROOM_DRAIN_WAIT_LIMIT`.
+                        let now = hawdb_core::time::Instant::now();
+                        let progress = self.work_progress.load(Ordering::Acquire);
+                        let total = *fence_total_deadline.get_or_insert_with(|| {
+                            started
+                                .checked_add(capacity_wait_total_limit(&state))
+                                .unwrap_or(started)
+                        });
+                        let renewed_limit = || {
+                            now.checked_add(HEADROOM_DRAIN_WAIT_LIMIT)
+                                .unwrap_or(now)
+                                .min(total)
+                        };
+                        match fence_progress {
+                            Some(observed) if observed != progress => {
+                                fence_deadline = Some(renewed_limit());
+                            }
+                            _ => {}
+                        }
+                        fence_progress = Some(progress);
+                        let deadline = *fence_deadline.get_or_insert_with(renewed_limit);
+                        fence_remaining = Some(
+                            deadline
+                                .saturating_duration_since(now)
+                                .min(CAPACITY_PROGRESS_POLL),
+                        );
+                        deadline
+                    })
+                });
+                if let Some(limit) = limit
+                    && hawdb_core::time::Instant::now() >= limit
+                {
+                    self.ensure_healthy()?;
+                    // A task's own deadline reports `RuntimeTaskStopped`, not
+                    // `BranchBusy`.
+                    wait.check()?;
+                    return Err(HawDBError::branch_busy_after(
+                        AUTOMATIC_CHECKPOINT_CAPACITY,
+                        Some(started.elapsed()),
+                    ));
+                }
+                limit
+            } else {
+                None
+            };
             if !notified_owner {
                 // Entering pressure backoff requests an attempt immediately.
                 // The owner and this predicate share the mutex, so the wake
@@ -1508,7 +1388,7 @@ impl Control {
                 let _ = probe.send(state.phase);
             }
             let timeout = if must_fence {
-                capacity_remaining.or(rearm_remaining)
+                capacity_remaining.or(rearm_remaining).or(fence_remaining)
             } else {
                 preparation_remaining
             };
@@ -1527,14 +1407,18 @@ impl Control {
             };
             // The caller's deadlines are real time, even under a frozen
             // policy clock: a capacity or re-arm wait ends at its wait
-            // deadline, and every other fence at its task deadline, where the
-            // check above stops it.
-            let caller_limit =
-                if must_fence && (capacity_remaining.is_some() || rearm_remaining.is_some()) {
+            // deadline, a non-capacity publication fence ends at `fence_limit`
+            // (aligned with `HeadroomDrainWait`, #2104), and every other wait
+            // at its task deadline, where the check above stops it.
+            let caller_limit = if must_fence {
+                if capacity_remaining.is_some() || rearm_remaining.is_some() {
                     caller_deadline
                 } else {
-                    task_deadline
-                };
+                    fence_limit
+                }
+            } else {
+                task_deadline
+            };
             let caller_limit = match (caller_limit, wait.bound) {
                 (Some(limit), Some(bound)) => Some(limit.min(bound)),
                 (limit, bound) => limit.or(bound),
@@ -1691,16 +1575,20 @@ impl Control {
         // refusal path (#2124). A store refused before it is offered is
         // released here.
         let mut selected_store = selected.store;
-        let (old, reclamation) = match selected_store
-            .checkpoint_reclamation_context()
-            .inspect_err(|_| {
+        let reclamation = match selected_store.checkpoint_reclamation_context() {
+            Ok(context) => Box::new(context),
+            Err(error) => {
                 selected_store.release_decoded_checkpoint_charges();
-            })
-            .and_then(|context| {
-                store
-                    .adopt_selected_checkpoint(selected_store, selected.expected)
-                    .map(|old| (old, context))
-            }) {
+                state.phase = Phase::Idle;
+                state.stopping = true;
+                state.report.waiting_for_handoff = false;
+                state.report.failed_attempts += 1;
+                self.failed.store(true, Ordering::Release);
+                self.notify_all();
+                return Err(error);
+            }
+        };
+        let old = match store.adopt_selected_checkpoint_boxed(selected_store, selected.expected) {
             Ok(value) => value,
             Err(error) => {
                 state.phase = Phase::Idle;
@@ -1838,6 +1726,14 @@ impl Control {
         Ok(())
     }
 
+    #[cfg(all(test, feature = "background-maintenance", not(target_arch = "wasm32")))]
+    pub(super) fn set_row_dir_cutover_due_for_test(&self, due: bool) {
+        self.state
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .row_dir_cutover_due = due;
+    }
+
     pub(super) fn release_suspended_source(&self) -> Result<()> {
         let mut state = self.lock()?;
         if state.enabled && (state.suspensions == 0 || state.phase != Phase::Idle) {
@@ -1849,6 +1745,7 @@ impl Control {
         // The following mutable frontend guard must recapture even if the
         // reclamation operation does not change the WAL/source identity.
         state.last_identity = None;
+        state.row_dir_cutover_due = false;
         drop(state);
         // Releasing snapshot/branch leases and old COW pages can scale with
         // the source. Never destroy them under the publication mutex.
@@ -1863,6 +1760,13 @@ impl Control {
                 return Ok(None);
             }
             let mut report = state.report.clone();
+            let staged_dir = self
+                .staged_candidate_dir
+                .lock()
+                .unwrap_or_else(|error| error.into_inner())
+                .clone();
+            report.staged_candidate = staged_dir.is_some();
+            report.staged_candidate_dir = staged_dir;
             report.backlog = state
                 .debt
                 .as_ref()
@@ -1936,7 +1840,7 @@ impl Control {
 }
 
 #[derive(Debug)]
-pub(super) struct Suspension {
+pub(crate) struct Suspension {
     control: Arc<Control>,
 }
 
@@ -1951,6 +1855,7 @@ impl Suspension {
         let mut state = self.control.lock()?;
         let source = state.latest.take();
         state.last_identity = None;
+        state.row_dir_cutover_due = false;
         drop(state);
         // Releasing snapshot/branch leases and old COW pages can scale with
         // the source. Never destroy them under the publication mutex.
@@ -2114,42 +2019,11 @@ impl Owner {
         if let Some(worker) = self.worker.take() {
             let _ = worker.join();
         }
-        let owned = {
-            let mut state = self
-                .control
-                .state
-                .lock()
-                .unwrap_or_else(|error| error.into_inner());
-            let selected = state.selected.take();
-            self.control.handoff_ready.store(false, Ordering::Release);
-            if selected.is_some() {
-                // Disk authority has moved, but the old frontend has not
-                // adopted it. Discarding this handoff must fail closed.
-                self.control.failed.store(true, Ordering::Release);
-            }
-            let owned = (
-                state.latest.take(),
-                state.pending.take(),
-                selected,
-                state.retired.take(),
-                state.task.take(),
-            );
-            state.phase = Phase::Discarding;
-            state.report.preparing = false;
-            state.report.waiting_for_handoff = false;
-            self.control.notify_all();
-            owned
-        };
+        let owned = self.take_stopped_resources();
         // Joining the worker is insufficient when observers retain Control.
         // Release COW snapshots, open locks and builders outside the gate;
         // Selected/Retired retain admission until their storage is destroyed.
-        let mut owned = owned;
-        if let Some(selected) = &mut owned.2 {
-            // A discarded handoff never serves its tail: release the decoded
-            // tail's governor charge even if a reader still shares it (#2124).
-            selected.store.release_decoded_checkpoint_charges();
-        }
-        drop(owned);
+        Self::discard_stopped_resources(owned);
         let mut state = self
             .control
             .state
@@ -2158,6 +2032,56 @@ impl Owner {
         state.phase = Phase::Idle;
         self.control.notify_all();
     }
+
+    #[inline(never)]
+    fn take_stopped_resources(&mut self) -> Box<StoppedOwnerResources> {
+        let mut state = self
+            .control
+            .state
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        let selected = state.selected.take();
+        self.control.handoff_ready.store(false, Ordering::Release);
+        if selected.is_some() {
+            // Disk authority has moved, but the old frontend has not
+            // adopted it. Discarding this handoff must fail closed.
+            self.control.failed.store(true, Ordering::Release);
+        }
+        let owned = Box::new(StoppedOwnerResources {
+            latest: state.latest.take().map(Box::new),
+            pending: state.pending.take().map(Box::new),
+            selected: selected.map(Box::new),
+            retired: state.retired.take().map(Box::new),
+            task: state.task.take().map(Box::new),
+        });
+        state.phase = Phase::Discarding;
+        state.report.preparing = false;
+        state.report.waiting_for_handoff = false;
+        self.control.notify_all();
+        owned
+    }
+
+    #[inline(never)]
+    fn discard_stopped_resources(mut owned: Box<StoppedOwnerResources>) {
+        if let Some(selected) = owned.selected.as_mut() {
+            // A discarded handoff never serves its tail: release the decoded
+            // tail's governor charge even if a reader still shares it (#2124).
+            selected.store.release_decoded_checkpoint_charges();
+        }
+        drop(owned);
+    }
+}
+
+struct StoppedOwnerResources {
+    #[allow(dead_code)]
+    latest: Option<Box<Source>>,
+    #[allow(dead_code)]
+    pending: Option<Box<Pending>>,
+    selected: Option<Box<Selected>>,
+    #[allow(dead_code)]
+    retired: Option<Box<Retired>>,
+    #[allow(dead_code)]
+    task: Option<Box<RuntimeTaskContext>>,
 }
 
 impl Drop for Owner {
@@ -2176,6 +2100,8 @@ fn run(
     static NEXT_KEY: AtomicU64 = AtomicU64::new(1);
     let scheduler_key = TaskKey::new(NEXT_KEY.fetch_add(1, Ordering::Relaxed));
     let reclamation_key = TaskKey::new(NEXT_KEY.fetch_add(1, Ordering::Relaxed));
+    let row_dir_migration_key = TaskKey::new(NEXT_KEY.fetch_add(1, Ordering::Relaxed));
+    let mut row_dir_custody = row_dir_migration::MigrationCustody::default();
     loop {
         let (mut source, pending, governor, task) = {
             let mut state = control
@@ -2184,6 +2110,7 @@ fn run(
                 .unwrap_or_else(|error| error.into_inner());
             loop {
                 if state.stopping {
+                    row_dir_custody.release_pin();
                     return;
                 }
                 #[cfg(all(test, feature = "background-maintenance", not(target_arch = "wasm32")))]
@@ -2354,8 +2281,10 @@ fn run(
                 // live-overlay headroom also makes the source due (#1479).
                 let projection_due = projection_build_due(&state);
                 let schema_due = schema_checkpoint_due(&state);
+                let cutover_due = state.row_dir_cutover_due && state.latest.is_some();
                 let due = projection_due
                     || schema_due
+                    || cutover_due
                     || state.latest.as_ref().is_some_and(|source| {
                         due(source, max_age)
                             || state.debt.is_some_and(|debt| {
@@ -2433,6 +2362,9 @@ fn run(
                         state.schema_checkpoint_attempted =
                             state.debt.map(|debt| debt.checkpoint_commit_epoch);
                     }
+                    if cutover_due {
+                        state.row_dir_cutover_due = false;
+                    }
                     state.phase = Phase::Preparing;
                     state.report.preparing = true;
                     // Writers fenced until this drain starts re-evaluate now:
@@ -2449,6 +2381,124 @@ fn run(
                             .expect("enabled owner has a governor"),
                         task,
                     );
+                }
+                if state.phase == Phase::Idle
+                    && state.suspensions == 0
+                    && !state.sync_group_active
+                    && !state.report.operation_retry_exhausted
+                    && !row_dir_custody.is_done()
+                    // A staged directory waits for its cutover checkpoint,
+                    // which a backoff may defer; there is nothing to probe.
+                    && !state.row_dir_cutover_due
+                    && let (Some(governor), Some(latest)) =
+                        (state.governor.clone(), state.latest.take())
+                {
+                    let task = RuntimeTaskContext::default();
+                    state.phase = Phase::MigratingRowDir;
+                    #[cfg(all(
+                        test,
+                        feature = "background-maintenance",
+                        not(target_arch = "wasm32")
+                    ))]
+                    {
+                        state.row_dir_probes += 1;
+                    }
+                    state.task = Some(task.clone());
+                    control.notify_all();
+                    drop(state);
+                    let outcome = row_dir_migration::scheduled_step(
+                        &execution_scheduler,
+                        row_dir_migration_key,
+                        &latest.store,
+                        &governor,
+                        &pins,
+                        &task,
+                        &mut row_dir_custody,
+                    );
+                    state = control
+                        .state
+                        .lock()
+                        .unwrap_or_else(|error| error.into_inner());
+                    state.phase = Phase::Idle;
+                    state.task = None;
+                    let discarded = if state.stopping || state.suspensions > 0 {
+                        row_dir_custody.release_pin();
+                        state.row_dir_cutover_due = false;
+                        Some(latest)
+                    } else if state.latest.is_none() {
+                        state.latest = Some(latest);
+                        None
+                    } else {
+                        Some(latest)
+                    };
+                    control.notify_all();
+                    if state.stopping || state.suspensions > 0 {
+                        drop(state);
+                        drop(discarded);
+                        state = control
+                            .state
+                            .lock()
+                            .unwrap_or_else(|error| error.into_inner());
+                        continue;
+                    }
+                    let retry_delay = match outcome {
+                        row_dir_migration::MigrationOutcome::Continue => Some(RETRY_DELAY),
+                        row_dir_migration::MigrationOutcome::Deferred => {
+                            row_dir_custody.record_error_on_report(&mut state.report);
+                            Some(row_dir_custody.retry_delay())
+                        }
+                        row_dir_migration::MigrationOutcome::Abandoned => {
+                            row_dir_custody.record_error_on_report(&mut state.report);
+                            None
+                        }
+                        row_dir_migration::MigrationOutcome::NotNeeded
+                        | row_dir_migration::MigrationOutcome::Ready => None,
+                    };
+                    if matches!(outcome, row_dir_migration::MigrationOutcome::Ready) {
+                        state.row_dir_cutover_due = true;
+                        drop(state);
+                        drop(discarded);
+                        state = control
+                            .state
+                            .lock()
+                            .unwrap_or_else(|error| error.into_inner());
+                        continue;
+                    }
+                    #[cfg(all(
+                        test,
+                        feature = "background-maintenance",
+                        not(target_arch = "wasm32")
+                    ))]
+                    let relock_probe = state.row_dir_relock_probe.take();
+                    drop(state);
+                    drop(discarded);
+                    #[cfg(all(
+                        test,
+                        feature = "background-maintenance",
+                        not(target_arch = "wasm32")
+                    ))]
+                    if let Some(probe) = relock_probe {
+                        probe.observe();
+                    }
+                    state = control
+                        .state
+                        .lock()
+                        .unwrap_or_else(|error| error.into_inner());
+                    // `stop` may have notified while the lock was released, so
+                    // never wait before checking it. Every other condition is
+                    // re-evaluated from the top of the loop.
+                    if let Some(delay) = retry_delay
+                        && !state.stopping
+                    {
+                        state = control
+                            .changed
+                            .wait_timeout(state, delay)
+                            .unwrap_or_else(|error| error.into_inner())
+                            .0;
+                    }
+                    continue;
+                } else if state.suspensions > 0 {
+                    row_dir_custody.release_pin();
                 }
                 #[cfg(all(test, feature = "background-maintenance", not(target_arch = "wasm32")))]
                 if let Some(probe) = &state.owner_wait_probe {
@@ -2477,6 +2527,7 @@ fn run(
             PreparationReport {
                 progress: Some(control.work_progress.clone()),
                 oversized_records: Some(control.oversized_records.clone()),
+                staged_candidate_dir: Some(control.staged_candidate_dir.clone()),
                 floor: checkpoint_floor(&state),
                 #[cfg(test)]
                 charge_ledger: state.charge_ledger.clone(),
@@ -2604,9 +2655,15 @@ fn run(
                 }
                 // A wake before a memory backoff expires returns to the idle
                 // loop, which does not start another round until then.
+                // `stop` may already have notified while discarding unlocked.
+                let delay = if state.stopping {
+                    Duration::ZERO
+                } else {
+                    retry_delay
+                };
                 let (state, wake) = control
                     .changed
-                    .wait_timeout(state, retry_delay)
+                    .wait_timeout(state, delay)
                     .unwrap_or_else(|error| error.into_inner());
                 #[cfg(all(test, feature = "background-maintenance", not(target_arch = "wasm32")))]
                 if let Some(probe) = probe {
@@ -2719,8 +2776,11 @@ fn run(
                     feature = "test-support",
                     not(target_arch = "wasm32")
                 ))]
-                if let Some(limit) = control.lock()?.candidate_delta_limit_for_test {
-                    candidate.set_max_out_of_core_delta_bytes_for_test(Some(limit));
+                {
+                    let limit = control.lock()?.candidate_delta_limit_for_test;
+                    if let Some(limit) = limit {
+                        candidate.set_max_out_of_core_delta_bytes_for_test(Some(limit));
+                    }
                 }
                 #[cfg(all(test, feature = "background-maintenance", not(target_arch = "wasm32")))]
                 {
@@ -2977,11 +3037,15 @@ fn run(
                 let now = control.frontend_now();
                 let delay = record_delta_limit_refusal(&mut state, refusal, now);
                 control.notify_all();
-                let (state, _) = control
-                    .changed
-                    .wait_timeout(state, delay)
-                    .unwrap_or_else(|error| error.into_inner());
-                drop(state);
+                // `stop` may have notified while releasing unlocked.
+                if !state.stopping {
+                    drop(
+                        control
+                            .changed
+                            .wait_timeout(state, delay)
+                            .unwrap_or_else(|error| error.into_inner()),
+                    );
+                }
                 continue;
             }
             if let Some((denial, bytes)) = catch_up_memory_denial(&result) {
@@ -3020,11 +3084,15 @@ fn run(
                 let now = control.frontend_now();
                 let delay = record_memory_denial(&mut state, bytes, now);
                 control.notify_all();
-                let (state, _) = control
-                    .changed
-                    .wait_timeout(state, delay)
-                    .unwrap_or_else(|error| error.into_inner());
-                drop(state);
+                // `stop` may have notified while releasing unlocked.
+                if !state.stopping {
+                    drop(
+                        control
+                            .changed
+                            .wait_timeout(state, delay)
+                            .unwrap_or_else(|error| error.into_inner()),
+                    );
+                }
                 continue;
             }
             if !exhausted && candidate.can_continue_from(&source.store) {
@@ -3099,11 +3167,14 @@ fn run(
             state.report.preparing = false;
             state.report.failed_attempts += 1;
             control.notify_all();
-            let (state, _) = control
-                .changed
-                .wait_timeout(state, RETRY_DELAY)
-                .unwrap_or_else(|error| error.into_inner());
-            drop(state);
+            if !state.stopping {
+                drop(
+                    control
+                        .changed
+                        .wait_timeout(state, RETRY_DELAY)
+                        .unwrap_or_else(|error| error.into_inner()),
+                );
+            }
         }
     }
 }
@@ -3193,1620 +3264,5 @@ impl Drop for ThreadWaitTimer {
     }
 }
 
-/// [`CAPACITY_WAIT_TOTAL_LIMIT`], or a test's shorter override.
-fn capacity_wait_total_limit(state: &State) -> Duration {
-    #[cfg(test)]
-    if let Some(limit) = state.capacity_wait_total_for_test {
-        return limit;
-    }
-    let _ = state;
-    CAPACITY_WAIT_TOTAL_LIMIT
-}
-
-fn needs_headroom(state: &State) -> bool {
-    headroom_limit(state).is_some()
-}
-
-/// The first limit [`needs_headroom`] finds reached.
-fn headroom_limit(state: &State) -> Option<AutomaticCheckpointCapacityFence> {
-    if let Some(fence) = headroom_demand_fence(state) {
-        return Some(fence);
-    }
-    let debt = state.debt?;
-    let reserve = debt
-        .max_wal_record_bytes
-        .and_then(|bytes| u64::try_from(bytes).ok());
-    debt_limit(&debt, |limit| reserve.unwrap_or(limit))
-        .or_else(|| live_overlay_limit(debt.relational_live.pairs()))
-}
-
-fn preparation_needs_capacity(state: &State) -> bool {
-    capacity_fence_limit(state).is_some()
-}
-
-/// The first limit [`preparation_needs_capacity`] finds reached: what a
-/// capacity fence reports as its cause (#2163).
-fn capacity_fence_limit(state: &State) -> Option<AutomaticCheckpointCapacityFence> {
-    if let Some(fence) = headroom_demand_fence(state) {
-        return Some(fence);
-    }
-    let debt = state.debt?;
-    // Timed backoff applies while the ordinary mutation path has room.
-    // Keep a tenth of the configured capacity before its existing defer
-    // threshold; near exhaustion, generation progress must free capacity.
-    debt_limit(&debt, |limit| limit / 10)
-        .or_else(|| live_overlay_limit(debt.relational_live.admission_pairs()))
-}
-
-/// The WAL or out-of-core delta limit whose debt is within `reserve` of the
-/// defer threshold.
-fn debt_limit(
-    debt: &CheckpointDebtSnapshot,
-    reserve: impl Fn(u64) -> u64,
-) -> Option<AutomaticCheckpointCapacityFence> {
-    [
-        (
-            AutomaticCheckpointLimit::WalBytes,
-            debt.wal_bytes,
-            debt.max_wal_bytes,
-        ),
-        (
-            AutomaticCheckpointLimit::OutOfCoreDeltaBytes,
-            debt.delta_bytes,
-            debt.max_delta_bytes,
-        ),
-    ]
-    .into_iter()
-    .find_map(|(limit, used, max)| {
-        let max = max?;
-        near_limit(used, max, reserve(max)).then_some(AutomaticCheckpointCapacityFence {
-            limit,
-            used,
-            max,
-        })
-    })
-}
-
-/// Relational live row/index overlays grow by whole commit captures, and only a
-/// published checkpoint folds them into a new canonical base. Their cumulative
-/// envelope rejects a commit before WAL append, so the frontend keeps the same
-/// tenth-of-capacity reserve below the defer threshold as preparation capacity:
-/// writers wait for the running drain instead of reaching that hard rejection.
-///
-/// Both headroom (which fences writers until an idle owner starts its drain)
-/// and capacity waits during a running drain use the base-relative capture
-/// debt, including the recovery delta: live admission charges it too. A
-/// running drain's capture already holds the delta, but the drain can still
-/// be abandoned (an explicit checkpoint, backup or compaction suspends the
-/// owner), and its retry must capture the delta and every commit made
-/// meanwhile in one bounded capture (#2065).
-fn live_overlay_limit(pairs: [(u64, Option<u64>); 4]) -> Option<AutomaticCheckpointCapacityFence> {
-    [
-        AutomaticCheckpointLimit::RelationalRowEntries,
-        AutomaticCheckpointLimit::RelationalRowBytes,
-        AutomaticCheckpointLimit::RelationalIndexEntries,
-        AutomaticCheckpointLimit::RelationalIndexBytes,
-    ]
-    .into_iter()
-    .zip(pairs)
-    .find_map(|(limit, (used, max))| {
-        let max = max?;
-        near_limit(used, max, max / 10).then_some(AutomaticCheckpointCapacityFence {
-            limit,
-            used,
-            max,
-        })
-    })
-}
-
-#[cfg(test)]
-fn live_overlay_needs_capacity(pairs: [(u64, Option<u64>); 4]) -> bool {
-    live_overlay_limit(pairs).is_some()
-}
-
-/// The waiting writer's declared commit does not fit beside what the serving
-/// live overlay retains now. Only a drain empties that overlay, so this is
-/// checkpoint pressure regardless of the soft ratio. An adopted drain makes
-/// it false again; a commit that can never fit is never declared.
-fn headroom_demand_short(state: &State) -> bool {
-    headroom_demand_fence(state).is_some()
-}
-
-fn headroom_demand_fence(state: &State) -> Option<AutomaticCheckpointCapacityFence> {
-    let (Some(debt), Some(demand)) = (state.debt, state.headroom_demand) else {
-        return None;
-    };
-    let live = debt.relational_live;
-    let [row_entries, row_bytes, index_entries, index_bytes] = live.admission_pairs();
-    let (entries, bytes) = match demand.overlay {
-        RelationalLiveOverlayKind::Row => (row_entries, row_bytes),
-        RelationalLiveOverlayKind::Index => (index_entries, index_bytes),
-    };
-    let exceeds = |(retained, limit): (u64, Option<u64>), commit: usize| {
-        let used = retained.saturating_add(u64::try_from(commit).unwrap_or(u64::MAX));
-        limit
-            .filter(|limit| used > *limit)
-            .map(|max| AutomaticCheckpointCapacityFence {
-                limit: AutomaticCheckpointLimit::HeadroomDemand,
-                used,
-                max,
-            })
-    };
-    exceeds(entries, demand.commit_entries).or_else(|| exceeds(bytes, demand.commit_bytes))
-}
-
-fn near_limit(bytes: u64, limit: u64, reserve: u64) -> bool {
-    let defer = (u128::from(limit)
-        * u128::from(hawdb_storage::pressure::STORAGE_PRESSURE_DEFER_RATIO_PER_MILLION)
-        / 1_000_000) as u64;
-    bytes >= defer.saturating_sub(reserve)
-}
-
-fn pressure_pending(state: &State) -> bool {
-    state.latest.is_some()
-        && state.debt.is_some_and(|debt| {
-            !debt.read_only
-                && debt.commit_epoch > debt.checkpoint_commit_epoch
-                && (soft_pressure(debt) || headroom_demand_short(state))
-        })
-}
-
-fn soft_pressure(debt: CheckpointDebtSnapshot) -> bool {
-    // Live-overlay occupancy schedules a drain at the shared soft ratio. A
-    // published checkpoint empties the serving overlay, so the next trigger
-    // needs another soft-ratio worth of commits (hysteresis by construction).
-    [
-        (debt.wal_bytes, debt.max_wal_bytes),
-        (debt.delta_bytes, debt.max_delta_bytes),
-    ]
-    .into_iter()
-    .chain(debt.relational_live.pairs())
-    .any(|(bytes, limit)| {
-        limit.is_some_and(|limit| {
-            u128::from(bytes) * 1_000_000
-                >= u128::from(limit)
-                    * u128::from(hawdb_storage::pressure::STORAGE_PRESSURE_SOFT_RATIO_PER_MILLION)
-        })
-    })
-}
-
-/// Whether a checkpoint should build the persistent projection now rather
-/// than wait for the age trigger: the frontend's last submit had
-/// uncheckpointed commits (a new index is one) and graph property indexes the
-/// projection does not serve, and the owner has not already checkpointed for
-/// this exact set (#2019).
-fn projection_build_due(state: &State) -> bool {
-    !state.unserved_graph_indexes.is_empty()
-        && state.projection_build_attempted.as_ref() != Some(&state.unserved_graph_indexes)
-        && state
-            .debt
-            .is_some_and(|debt| !debt.read_only && debt.commit_epoch > debt.checkpoint_commit_epoch)
-}
-
-/// Whether a checkpoint should settle a pending relational schema checkpoint
-/// now rather than leave it to the first commit that writes a row to the
-/// changed table, which would otherwise run it synchronously (#2063). One
-/// attempt per checkpoint base: a refused attempt does not spin (#1593).
-fn schema_checkpoint_due(state: &State) -> bool {
-    state.schema_checkpoint_pending
-        && state.latest.is_some()
-        && state.debt.is_some_and(|debt| {
-            !debt.read_only
-                && debt.commit_epoch > debt.checkpoint_commit_epoch
-                && state.schema_checkpoint_attempted != Some(debt.checkpoint_commit_epoch)
-        })
-}
-
-fn due(source: &Source, max_age: Duration) -> bool {
-    source.store.checkpoint_debt_snapshot().is_some_and(|debt| {
-        !debt.read_only
-            && debt.commit_epoch > debt.checkpoint_commit_epoch
-            && (soft_pressure(debt) || u128::from(debt.wal_age_millis) >= max_age.as_millis())
-    })
-}
-
-fn next_work_delay(state: &State, max_age: Duration, now: Instant) -> Option<Duration> {
-    if state.phase != Phase::Idle
-        || state.suspensions != 0
-        || state.sync_group_active
-        || state.report.operation_retry_exhausted
-    {
-        return None;
-    }
-    // A memory backoff defers every trigger, including pending candidates,
-    // projection builds and schema settlement, until it expires. A fenced
-    // pressure writer notifies the owner, which then checks again.
-    let backoff = state
-        .memory_stall
-        .retry_at
-        .map(|at| at.saturating_duration_since(now))
-        .filter(|delay| !delay.is_zero());
-    let due = (|| {
-        let debt = state.latest.as_ref()?.store.checkpoint_debt_snapshot()?;
-        if debt.read_only || debt.commit_epoch <= debt.checkpoint_commit_epoch {
-            return None;
-        }
-        Some(max_age.saturating_sub(Duration::from_millis(debt.wal_age_millis)))
-    })();
-    match (backoff, due) {
-        (Some(backoff), due) => Some(due.map_or(backoff, |due| due.max(backoff))),
-        (None, due) => due,
-    }
-}
-
-type PreparationResult = Result<Option<(CheckpointCandidate, Admission)>>;
-
-fn scheduled_prepare(
-    executor: &Scheduler,
-    key: TaskKey,
-    source: Source,
-    report: PreparationReport,
-    qos: &LocalQosScheduler,
-    governor: &RuntimeGovernor,
-    task: &RuntimeTaskContext,
-) -> (Source, PreparationReport, PreparationResult) {
-    let work = Arc::new(Mutex::new(Some((source, report))));
-    let submitted_work = Arc::clone(&work);
-    let submitted_qos = qos.clone();
-    let submitted_governor = governor.clone();
-    let submitted_task = task.clone();
-    let (sender, receiver) = std::sync::mpsc::sync_channel(1);
-    let submission = executor.spawn_background(key, Priority::Normal, move || {
-        let Some((mut source, mut report)) = submitted_work
-            .lock()
-            .unwrap_or_else(|error| error.into_inner())
-            .take()
-        else {
-            return;
-        };
-        let result = prepare(
-            &mut source,
-            &submitted_qos,
-            &submitted_governor,
-            &submitted_task,
-            &mut report,
-        );
-        let _ = sender.send((source, report, result));
-    });
-    if let Err(error) = submission {
-        let (source, report) = work
-            .lock()
-            .unwrap_or_else(|error| error.into_inner())
-            .take()
-            .expect("refused work remains with its owner");
-        return (
-            source,
-            report,
-            Err(HawDBError::from_storage_error_with_context(
-                error,
-                "checkpoint scheduler refused preparation",
-            )),
-        );
-    }
-    loop {
-        match receiver.recv_timeout(SCHEDULED_PREPARATION_POLL) {
-            Ok((source, mut report, result)) => {
-                if report.discard_cleanup_pending {
-                    // Urgent refusal cleanup runs on the owner, never as an
-                    // unbounded suffix of the preparation pool dispatch.
-                    reclaim_discarded_objects(&source.store, task);
-                    report.discard_cleanup_pending = false;
-                }
-                return (source, report, result);
-            }
-            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
-                panic!("checkpoint scheduler lost its preparation task")
-            }
-            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
-        }
-        if let Err(reason) = task.checkpoint()
-            && let Some((source, report)) = work
-                .lock()
-                .unwrap_or_else(|error| error.into_inner())
-                .take()
-        {
-            // The queued closure sees the empty slot and never touches the
-            // captured source after shutdown or manual suspension returns.
-            return (source, report, Err(HawDBError::RuntimeTaskStopped(reason)));
-        }
-    }
-}
-
-fn prepare(
-    source: &mut Source,
-    scheduler: &LocalQosScheduler,
-    governor: &RuntimeGovernor,
-    task: &RuntimeTaskContext,
-    report: &mut PreparationReport,
-) -> Result<Option<(CheckpointCandidate, Admission)>> {
-    report.admission_denial = None;
-    report.memory_denial = None;
-    report.operation_failed = false;
-    task.checkpoint().map_err(HawDBError::RuntimeTaskStopped)?;
-    if !scheduler.policy().background_enabled {
-        // Disabled background work is configuration, not transient load.
-        return Err(HawDBError::CapabilityUnavailable {
-            capability: hawdb_core::RuntimeCapability::BackgroundMaintenance,
-        });
-    }
-    if source.preparing.is_some() {
-        report.planning_cache_hits += 1;
-        return continue_preparation(source, scheduler, task, report);
-    }
-    if let Some(denial) = checkpoint_floor_denial(governor, report.floor) {
-        // A round needs the floor up front; below capacity no round can
-        // ever fit, so refuse before any planning work (#2081).
-        report.admission_denial = Some(denial);
-        return Err(denial.into());
-    }
-    let identity = source.store.checkpoint_source_identity();
-    let cached = source
-        .planned_memory
-        .filter(|(planned_identity, _)| identity == Some(*planned_identity));
-    let memory = if let Some((_, bytes)) = cached {
-        // Only the completed scalar estimate survives denial. Admission must
-        // still use current capacity, pressure and competing resource owners.
-        report.planning_cache_hits += 1;
-        bytes
-    } else {
-        // Planning borrows the captured source and keeps only scalar totals.
-        // Its traversal is admitted in bounded units. The estimate limits
-        // live allocation ownership; it is not an upfront reservation.
-        let planning = governor
-            .admit_waiting_beside(
-                RuntimeWorkRequest::background_maintenance(PLANNING_MEMORY_BYTES)
-                    .with_label(AUTOMATIC_CHECKPOINT_LABEL),
-                task,
-                checkpoint_admission_until(),
-            )
-            .map_err(|error| queued_admission_error(error, report))?;
-        let work = report.track_progress(
-            hawdb_storage::background::CheckpointWorkContext::new(
-                report.attributed(planning.bind_task_context(task.clone())),
-            )
-            .with_scheduler(scheduler.clone()),
-        );
-        report.planning_scans += 1;
-        let bytes = preparation_result(
-            work.classify(|work| {
-                source
-                    .store
-                    .checkpoint_candidate_admission_bytes_with_work_context(work)
-            }),
-            report,
-        )?;
-        source.planned_memory = identity.map(|identity| (identity, bytes));
-        bytes
-    };
-    // The owner charge and the rest of the floor are admitted up front, so
-    // other work cannot crowd out the round's fixed working memory once it
-    // starts (#2081). Charges beyond the floor are admitted incrementally.
-    let runtime = governor
-        .admit_incremental_maintenance_with_floor_queued(
-            RuntimeWorkRequest::background_maintenance(OWNER_MEMORY_BYTES)
-                .with_io_wave_slots(1)
-                .with_label(AUTOMATIC_CHECKPOINT_LABEL),
-            report.floor.saturating_sub(OWNER_MEMORY_BYTES),
-            memory,
-            task.clone(),
-            checkpoint_admission_until(),
-        )
-        .map_err(|error| queued_admission_error(error, report))?;
-    let Some(frame) = source.store.begin_checkpoint_preparation(&source.catalog)? else {
-        return Ok(None);
-    };
-    source.preparing = Some(Preparing {
-        frame: Box::new(frame),
-        admission: Admission { runtime },
-    });
-    continue_preparation(source, scheduler, task, report)
-}
-
-fn continue_preparation(
-    source: &mut Source,
-    scheduler: &LocalQosScheduler,
-    task: &RuntimeTaskContext,
-    report: &mut PreparationReport,
-) -> Result<Option<(CheckpointCandidate, Admission)>> {
-    let preparing = source
-        .preparing
-        .as_mut()
-        .expect("source owns its preparation");
-    if let Err(error) = preparing
-        .admission
-        .runtime
-        .resume_queued(task.clone(), checkpoint_admission_until())
-    {
-        let error = queued_admission_error(error, report);
-        release_denied_preparation(source, report);
-        return Err(error);
-    }
-    let work = report.track_progress(
-        CheckpointWorkContext::new(
-            report.attributed(
-                preparing
-                    .admission
-                    .runtime
-                    .task_context()
-                    .expect("preparation execution is admitted")
-                    .clone(),
-            ),
-        )
-        .with_scheduler(scheduler.clone()),
-    );
-    let result = preparation_result(
-        work.classify(|work| preparing.frame.prepare_candidate_with_work_context(work)),
-        report,
-    );
-    match result {
-        Ok(Some(candidate)) => {
-            let preparing = source.preparing.take().expect("completed preparation");
-            Ok(Some((candidate, preparing.admission)))
-        }
-        other => {
-            preparing.admission.runtime.pause();
-            release_denied_preparation(source, report);
-            other.map(|_| None)
-        }
-    }
-}
-
-/// Failed preparation cleanup is urgent: do not queue it behind background
-/// GC, or retain a worker after releasing the refused preparation admission.
-/// Drive the same typed cursor directly, releasing the publication barrier at
-/// cooperative boundaries so suspension/urgent publication can proceed.
-fn reclaim_discarded_objects(store: &GraphStore, task: &RuntimeTaskContext) {
-    use hawdb_storage::branch_reclamation::ReclamationStep;
-    let Ok(mut context) = store.checkpoint_reclamation_context() else {
-        return;
-    };
-    let work = CheckpointWorkContext::new(task.clone());
-    let quantum = SchedulerConfig::default().quantum;
-    loop {
-        let started = Instant::now();
-        let result =
-            context.reclaim_discarded_objects_step(&work, &|| started.elapsed() >= quantum);
-        drop(context.take_retired_working_state());
-        match result {
-            Ok(ReclamationStep::Yield) => {}
-            Ok(ReclamationStep::Complete(())) | Err(_) => return,
-        }
-    }
-}
-
-/// Maps a queued owner admission failure: a refusal once the wait ended
-/// keeps the existing denial accounting; a stop (owner stop or suspension)
-/// is reported as such.
-fn queued_admission_error(
-    error: RuntimeAdmissionWaitError,
-    report: &mut PreparationReport,
-) -> HawDBError {
-    match error {
-        RuntimeAdmissionWaitError::Refused { error, .. } => {
-            report.admission_denial = Some(error);
-            HawDBError::from(error)
-        }
-        RuntimeAdmissionWaitError::Stopped(reason) => HawDBError::RuntimeTaskStopped(reason),
-    }
-}
-
-/// A memory-refused round releases all of its working memory before the
-/// owner defers: the paused frame, its retained-memory leases and the fixed
-/// owner charge. Retrying a frame that keeps its memory can hold the governor
-/// indefinitely and refuse foreground work (#2081). The WAL/delta and the
-/// scalar planning estimate remain, so the next round re-prepares from
-/// scratch. Other deferrals (execution slots, cancellation) keep the frame.
-fn release_denied_preparation(source: &mut Source, report: &mut PreparationReport) {
-    if report.memory_denied()
-        && let Some(preparing) = source.preparing.take()
-    {
-        drop(preparing);
-        // The owning thread completes urgent physical cleanup after this
-        // preparation dispatch returns; it is not another long pool closure.
-        report.discard_cleanup_pending = true;
-    }
-}
-
-fn preparation_result<T>(
-    result: std::result::Result<T, CheckpointOperationError<HawDBError>>,
-    report: &mut PreparationReport,
-) -> Result<T> {
-    result.map_err(|error| match error {
-        CheckpointOperationError::Work(error) => {
-            if let CheckpointWorkError::Memory(RuntimeMemoryError::AdmissionDenied {
-                requested_bytes,
-                available_bytes,
-                retryable,
-            }) = &error
-            {
-                report.admission_denial = Some(RuntimeAdmissionError {
-                    code: RuntimeAdmissionCode::MemorySaturated,
-                    requested: *requested_bytes,
-                    available: *available_bytes,
-                    retryable: *retryable,
-                });
-            }
-            if let CheckpointWorkError::Memory(reason) = &error {
-                report.memory_denial = Some(*reason);
-            }
-            HawDBError::from_storage_error(error)
-        }
-        CheckpointOperationError::Operation(error) => {
-            report.operation_failed = true;
-            error
-        }
-    })
-}
-
-/// The memory refusal, and its requested bytes, that ended a catch-up.
-fn catch_up_memory_denial(
-    result: &std::result::Result<(), CheckpointOperationError<HawDBError>>,
-) -> Option<(RuntimeMemoryError, Option<u64>)> {
-    let Err(CheckpointOperationError::Work(CheckpointWorkError::Memory(denial))) = result else {
-        return None;
-    };
-    match *denial {
-        RuntimeMemoryError::AdmissionDenied {
-            requested_bytes, ..
-        }
-        | RuntimeMemoryError::ReservationExceeded {
-            requested_bytes, ..
-        } => Some((*denial, Some(requested_bytes))),
-        RuntimeMemoryError::Pressure => Some((*denial, None)),
-        _ => None,
-    }
-}
-
-fn record_operation_failure(state: &mut State, error: &HawDBError, now: Instant) {
-    state.report.operation_failures += 1;
-    state.report.last_operation_error = Some(error.to_string());
-    state.report.last_operation_error_code = Some(error.code());
-    state.operation_failures_in_generation =
-        state.operation_failures_in_generation.saturating_add(1);
-    let exhausted = state.operation_failures_in_generation >= MAX_OPERATION_FAILURES;
-    if exhausted && !state.report.operation_retry_exhausted {
-        // Each stop in one WAL generation doubles the wait before a writer
-        // may re-arm it; a completed checkpoint resets the schedule.
-        let delay = state.operation_rearm_delay.max(OPERATION_REARM_BASE_DELAY);
-        state.operation_rearm_at = Some(now + delay);
-        state.operation_rearm_delay = delay.saturating_mul(2).min(OPERATION_REARM_MAX_DELAY);
-    }
-    state.report.operation_retry_exhausted = exhausted;
-}
-
-/// The floor each round admits up front: [`CHECKPOINT_WORKING_MEMORY_FLOOR_BYTES`].
-fn checkpoint_floor(state: &State) -> u64 {
-    #[cfg(test)]
-    if let Some(floor) = state.floor_for_test {
-        return floor;
-    }
-    let _ = state;
-    CHECKPOINT_WORKING_MEMORY_FLOOR_BYTES
-}
-
-/// The non-retryable denial of every round on `governor`: its memory
-/// capacity is below the `floor` that a round admits up front (#2081).
-fn checkpoint_floor_denial(
-    governor: &RuntimeGovernor,
-    floor: u64,
-) -> Option<RuntimeAdmissionError> {
-    // Capacity, not the availability-derived dynamic budget: the refusal
-    // describes the configuration, which a busy host must not flip.
-    let capacity = governor.snapshot().limits.memory_capacity_bytes;
-    (capacity < floor).then_some(RuntimeAdmissionError {
-        code: RuntimeAdmissionCode::MemorySaturated,
-        requested: floor,
-        available: capacity,
-        retryable: false,
-    })
-}
-
-/// Records one memory-refused preparation round and returns its retry delay.
-fn record_memory_denial(state: &mut State, bytes: Option<u64>, now: Instant) -> Duration {
-    let stall = &mut state.memory_stall;
-    stall.denials = stall.denials.saturating_add(1);
-    if bytes.is_some() {
-        stall.last_denial_bytes = bytes;
-    }
-    advance_stall(state, now)
-}
-
-/// The refusal of a round whose caught-up resident delta would exceed
-/// `max_out_of_core_delta_bytes`, at catch-up replay or at publication.
-fn delta_limit_refusal(
-    result: &std::result::Result<(), CheckpointOperationError<HawDBError>>,
-) -> Option<&HawDBError> {
-    match result {
-        Err(CheckpointOperationError::Operation(
-            error @ HawDBError::OutOfCoreDeltaLimitExceeded { .. },
-        )) => Some(error),
-        _ => None,
-    }
-}
-
-/// Records one round refused over the delta limit and returns its retry
-/// delay, the memory-denial backoff (#2124).
-fn record_delta_limit_refusal(state: &mut State, error: &HawDBError, now: Instant) -> Duration {
-    state.report.last_operation_error = Some(error.to_string());
-    state.report.last_operation_error_code = Some(error.code());
-    if let HawDBError::OutOfCoreDeltaLimitExceeded { limit, .. } = error {
-        state.report.last_delta_limit_refusal = Some((**limit).clone());
-    }
-    let stall = &mut state.memory_stall;
-    stall.delta_limit_refusals = stall.delta_limit_refusals.saturating_add(1);
-    advance_stall(state, now)
-}
-
-/// Advances the shared stall clock and backoff after one refused round.
-fn advance_stall(state: &mut State, now: Instant) -> Duration {
-    let stall = &mut state.memory_stall;
-    stall.retry_streak = stall.retry_streak.saturating_add(1);
-    let first = *stall.first_denied_at.get_or_insert(now);
-    if stall.denied_checkpoint_epoch.is_none() {
-        stall.denied_checkpoint_epoch = state.debt.map(|debt| debt.checkpoint_commit_epoch);
-    }
-    if stall.stalled_since.is_none()
-        && (stall.denials.saturating_add(stall.delta_limit_refusals) >= MEMORY_STALL_DENIALS
-            || now.saturating_duration_since(first) >= MEMORY_STALL_AFTER)
-    {
-        stall.stalled_since = Some(SystemTime::now());
-    }
-    let delay = memory_retry_delay(stall.retry_streak);
-    stall.retry_at = Some(now + delay);
-    delay
-}
-
-/// A completed checkpoint ends the stall and its backoff.
-fn clear_memory_stall(state: &mut State) {
-    let stall = &mut state.memory_stall;
-    stall.denials = 0;
-    stall.delta_limit_refusals = 0;
-    stall.first_denied_at = None;
-    stall.stalled_since = None;
-    stall.retry_streak = 0;
-    stall.retry_at = None;
-    stall.denied_checkpoint_epoch = None;
-}
-
-fn memory_retry_pending(state: &State, now: Instant) -> bool {
-    state.memory_stall.retry_at.is_some_and(|at| at > now)
-}
-
-/// Grants an exhausted circuit exactly one more attempt. Only a writer that
-/// needs checkpoint headroom calls this, after the backoff has expired, so a
-/// persistent fault costs at most one attempt per backoff while writers wait,
-/// and none while the database is idle.
-fn rearm_operation_retry(state: &mut State) {
-    state.operation_failures_in_generation = MAX_OPERATION_FAILURES - 1;
-    state.report.operation_retry_exhausted = false;
-    state.report.operation_retry_rearms += 1;
-}
-
-#[derive(Clone, Copy)]
-enum RetirementScope {
-    Background,
-    // Explicit synchronous maintenance already has a host-owned admission
-    // boundary and must remain usable when background work is unavailable.
-    CallerRequested,
-}
-
-fn reclaim_retired_generations(
-    retired: &mut Retired,
-    pins: &Mutex<ReaderPins>,
-    task: &RuntimeTaskContext,
-) -> Result<()> {
-    let pinned = pins
-        .lock()
-        .unwrap_or_else(|error| error.into_inner())
-        .pinned_physical_generations();
-    let work = hawdb_storage::background::CheckpointWorkContext::new(
-        retired
-            .admission
-            .runtime
-            .task_context()
-            .cloned()
-            .unwrap_or_else(|| task.clone()),
-    );
-    retired
-        .candidate
-        .reclaim_published_generations_with_context_and_work(&mut retired.selected, &pinned, &work)
-}
-
-fn release_retired_state(retired: Retired) {
-    let Retired {
-        old,
-        selected,
-        candidate,
-        admission,
-    } = retired;
-    drop(old);
-    drop(candidate);
-    drop(selected);
-    drop(admission);
-}
-
 #[cfg(all(test, feature = "background-maintenance", not(target_arch = "wasm32")))]
-mod tests {
-    mod branch_wal_reclamation;
-    mod coalesced_capture;
-    // Lowers a candidate's delta limit through a `hawdb-storage/test-support` hook.
-    #[cfg(feature = "test-support")]
-    mod delta_limit_refusal;
-    mod discard;
-    mod execution_progress;
-    mod explicit_admission;
-    mod handoff_execution;
-    mod idle_handoff;
-    mod memory_denial_release;
-    mod memory_progress;
-    mod object_reclamation;
-    mod operation_retry;
-    mod planning_recovery;
-    mod planning_retry;
-    mod preparation_resume;
-    mod progress;
-    mod publication_io;
-    mod qos_units;
-    mod read_access;
-    mod read_gate;
-    mod read_handoff;
-    mod reclamation_scheduler;
-    mod relational_live_overlay;
-    mod relational_schema_pending;
-    mod retirement_io;
-    mod schema_checkpoint_settle;
-    mod tail_release;
-    mod tail_residency;
-    mod working_memory_floor;
-
-    use super::*;
-    use crate::Database;
-    use std::path::PathBuf;
-    use std::time::Instant;
-
-    struct Fixture(PathBuf);
-
-    impl Fixture {
-        fn new() -> Self {
-            let root = std::env::temp_dir().join(format!(
-                "hawdb-automatic-checkpoint-{}",
-                hawdb_core::generate_uuidv7().unwrap()
-            ));
-            std::fs::create_dir(&root).unwrap();
-            Self(root)
-        }
-    }
-
-    impl Drop for Fixture {
-        fn drop(&mut self) {
-            let _ = std::fs::remove_dir_all(&self.0);
-        }
-    }
-
-    fn libtest_thread_argument() -> Option<std::ffi::OsString> {
-        let mut arguments = std::env::args_os();
-        while let Some(argument) = arguments.next() {
-            if argument == "--test-threads" {
-                return arguments.next();
-            }
-            if let Some(value) = argument
-                .to_str()
-                .and_then(|argument| argument.strip_prefix("--test-threads="))
-            {
-                return Some(value.into());
-            }
-        }
-        None
-    }
-
-    fn wait_diagnostics(
-        control: &Control,
-        state: Option<&State>,
-        started: Instant,
-        initial_progress: u64,
-    ) -> String {
-        // Preparation statistics reach the public report after the attempt;
-        // this counter also observes work inside an unfinished attempt.
-        format!(
-            "elapsed={:?}, phase={:?}, attempts_started={:?}, suspensions={:?}, \
-             stopping={:?}, work_progress={initial_progress}->{}, failed={}, \
-             handoff_ready={}, publication_requested={}, wake_epoch={}, \
-             resources={:?}, libtest_threads_env={:?}, libtest_threads_argument={:?}",
-            started.elapsed(),
-            state.map(|state| state.phase),
-            state.map(|state| state.attempts_started),
-            state.map(|state| state.suspensions),
-            state.map(|state| state.stopping),
-            control.work_progress.load(Ordering::Relaxed),
-            control.failed.load(Ordering::Acquire),
-            control.handoff_ready.load(Ordering::Acquire),
-            control.publication_requested.load(Ordering::Acquire),
-            control.handoff_wake_epoch.load(Ordering::Acquire),
-            hawdb_qos::RuntimeResourceSnapshot::detect(),
-            std::env::var_os("RUST_TEST_THREADS"),
-            libtest_thread_argument(),
-        )
-    }
-
-    fn wait_for(db: &Database, predicate: impl Fn(AutomaticCheckpointReport) -> bool) {
-        let control = db.runtime.checkpoint_control_for_test();
-        let initial_progress = control.work_progress.load(Ordering::Relaxed);
-        let started = Instant::now();
-        let deadline = started + Duration::from_secs(15);
-        loop {
-            let report = db
-                .automatic_checkpoint_report()
-                .unwrap()
-                .expect("persistent owner");
-            if predicate(report.clone()) {
-                return;
-            }
-            assert!(
-                Instant::now() < deadline,
-                "checkpoint owner did not progress: {report:?}; {}",
-                {
-                    // Release the diagnostic borrow before the assertion panics.
-                    let state = control.state.try_lock().ok();
-                    wait_diagnostics(&control, state.as_deref(), started, initial_progress)
-                }
-            );
-            std::thread::sleep(Duration::from_millis(5));
-        }
-    }
-
-    fn retirement_governor() -> RuntimeGovernor {
-        let governor = RuntimeGovernor::new(
-            hawdb_qos::RuntimeGovernorConfig {
-                cpu_slot_limit: Some(std::num::NonZeroUsize::MIN),
-                background_task_limit: Some(std::num::NonZeroUsize::MIN),
-                memory_budget_bytes: Some(200 * 1024 * 1024),
-                ..hawdb_qos::RuntimeGovernorConfig::shared_host()
-            },
-            hawdb_qos::RuntimeResourceSnapshot::from_parts(
-                hawdb_qos::RuntimeResourceBudget::from_limits(
-                    std::num::NonZeroUsize::MIN,
-                    None,
-                    None,
-                ),
-                hawdb_qos::RuntimeMemorySnapshot::from_limits(
-                    Some(1 << 30),
-                    Some(1 << 30),
-                    None,
-                    None,
-                    None,
-                ),
-            ),
-            hawdb_qos::IoConcurrencyBudget::new(2, 1),
-        );
-        governor.pin_resources();
-        governor
-    }
-
-    fn governor(bytes: u64) -> RuntimeGovernor {
-        let governor = RuntimeGovernor::detect(
-            hawdb_qos::RuntimeGovernorConfig {
-                memory_budget_bytes: Some(bytes),
-                ..hawdb_qos::RuntimeGovernorConfig::shared_host()
-            },
-            hawdb_qos::IoConcurrencyBudget::new(4, 2),
-        );
-        governor.pin_resources();
-        governor
-    }
-
-    #[test]
-    fn superseded_source_remains_owned_until_publication_guard_is_released() {
-        let fixture = Fixture::new();
-        let mut catalog = Catalog::default();
-        let mut store = GraphStore::open(&fixture.0, &mut catalog).unwrap();
-        for id in 0..32 {
-            store
-                .create_node(
-                    &mut catalog,
-                    "Memory",
-                    std::collections::BTreeMap::from([("id".into(), crate::Value::Int(id))]),
-                )
-                .unwrap();
-        }
-        let control = Control::default();
-        let mut state = control.lock().unwrap();
-        state.enabled = true;
-        assert!(control.submit(&mut state, &store, &catalog).is_none());
-        let old_identity = store.checkpoint_source_identity();
-        let retired_count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-        state.latest.as_mut().unwrap().retirement_probe =
-            Some(SourceRetirementProbe(retired_count.clone()));
-        store
-            .create_node(&mut catalog, "Memory", std::collections::BTreeMap::new())
-            .unwrap();
-        let retired = control.submit(&mut state, &store, &catalog).unwrap();
-        assert_eq!(retired_count.load(Ordering::SeqCst), 0);
-        assert_eq!(retired.store.checkpoint_source_identity(), old_identity);
-        assert_eq!(retired.store.scan_nodes(None).count(), 32);
-        assert_eq!(
-            state
-                .latest
-                .as_ref()
-                .unwrap()
-                .store
-                .checkpoint_source_identity(),
-            store.checkpoint_source_identity()
-        );
-        drop(state);
-        drop(retired);
-        assert_eq!(retired_count.load(Ordering::SeqCst), 1);
-    }
-
-    #[test]
-    fn sealed_prefixes_keep_writes_admitted_and_release_io_before_group_drain() {
-        let fixture = Fixture::new();
-        let mut catalog = Catalog::default();
-        let mut store = GraphStore::open(&fixture.0, &mut catalog).unwrap();
-        let properties =
-            |id| std::collections::BTreeMap::from([("id".into(), crate::Value::Int(id))]);
-        store
-            .create_node(&mut catalog, "Memory", properties(1))
-            .unwrap();
-        let control = Arc::new(Control::default());
-        let (sealed_tx, sealed_rx) = std::sync::mpsc::channel();
-        let (resume_tx, resume_rx) = std::sync::mpsc::channel();
-        control.lock().unwrap().prefix_seal_probe = Some(Arc::new(PrefixSealProbe {
-            sealed: sealed_tx,
-            resume: Mutex::new(resume_rx),
-        }));
-        let config = DatabaseConfig {
-            automatic_checkpoint_max_age: Duration::from_millis(20),
-            ..DatabaseConfig::default()
-        };
-        let governor = RuntimeGovernor::detect(
-            hawdb_qos::RuntimeGovernorConfig {
-                memory_budget_bytes: Some(512 * 1024 * 1024),
-                ..hawdb_qos::RuntimeGovernorConfig::shared_host()
-            },
-            hawdb_qos::IoConcurrencyBudget::new(1, 1),
-        );
-        governor.pin_resources();
-        let mut owner = Owner::start(
-            Arc::clone(&control),
-            &store,
-            &catalog,
-            Arc::new(Mutex::new(ReaderPins::default())),
-            &config,
-            LocalQosScheduler::new(hawdb_qos::LocalQosPolicy::default()),
-            Some(governor.clone()),
-        )
-        .unwrap()
-        .unwrap();
-        assert_eq!(sealed_rx.recv_timeout(Duration::from_secs(15)).unwrap(), 1);
-        let base = fixture.0.join("checkpoint.1.hawdb");
-        let base_bytes = std::fs::read(&base).unwrap();
-        {
-            let mut state = control.lock_frontend().unwrap();
-            assert_eq!(state.phase, Phase::Preparing);
-            assert!(store.begin_wal_sync_group().unwrap());
-            store
-                .create_node(&mut catalog, "Memory", properties(2))
-                .unwrap();
-            let retired = control.submit(&mut state, &store, &catalog);
-            assert!(state.sync_group_active);
-            drop(state);
-            drop(retired);
-        }
-        resume_tx.send(()).unwrap();
-        let deadline = Instant::now() + Duration::from_secs(15);
-        loop {
-            let state = control.lock().unwrap();
-            if state.phase == Phase::Draining && state.sync_group_active {
-                assert_eq!(governor.snapshot().active_background_io_slots, 0);
-                break;
-            }
-            drop(state);
-            assert!(
-                Instant::now() < deadline,
-                "worker did not drain the actual sync group"
-            );
-            std::thread::sleep(Duration::from_millis(5));
-        }
-        {
-            let _foreground_io = governor
-                .try_admit(RuntimeWorkRequest::io(
-                    hawdb_qos::RuntimeWorkPriority::Foreground,
-                    1,
-                    0,
-                ))
-                .unwrap();
-            let mut state = control.lock_frontend().unwrap();
-            store.finish_wal_sync_group().unwrap();
-            let retired = control.submit(&mut state, &store, &catalog);
-            drop(state);
-            drop(retired);
-        }
-        assert_eq!(sealed_rx.recv_timeout(Duration::from_secs(15)).unwrap(), 2);
-        {
-            let mut state = control.lock_frontend().unwrap();
-            assert_eq!(state.phase, Phase::Preparing);
-            store
-                .create_node(&mut catalog, "Memory", properties(3))
-                .unwrap();
-            let retired = control.submit(&mut state, &store, &catalog);
-            drop(state);
-            drop(retired);
-        }
-        resume_tx.send(()).unwrap();
-        assert_eq!(sealed_rx.recv_timeout(Duration::from_secs(15)).unwrap(), 3);
-        assert_eq!(std::fs::read(&base).unwrap(), base_bytes);
-        control.lock().unwrap().prefix_seal_probe = None;
-        resume_tx.send(()).unwrap();
-        let deadline = Instant::now() + Duration::from_secs(15);
-        loop {
-            let state = control.lock().unwrap();
-            if state.selected.is_some() {
-                assert_eq!(state.report.completed_checkpoints, 1);
-                break;
-            }
-            drop(state);
-            assert!(
-                Instant::now() < deadline,
-                "worker did not select the sealed prefix"
-            );
-            std::thread::sleep(Duration::from_millis(5));
-        }
-        let mut state = control.lock_frontend().unwrap();
-        control.adopt(&mut state, &mut store).unwrap();
-        assert_eq!(store.commit_epoch(), 3);
-        assert_eq!(store.node_count_for_label(None), 3);
-        let retired = control.submit(&mut state, &store, &catalog);
-        drop(state);
-        drop(retired);
-        owner.stop();
-        assert_eq!(governor.snapshot().active_background_tasks, 0);
-        assert_eq!(governor.snapshot().active_background_io_slots, 0);
-        assert_eq!(governor.snapshot().active_cpu_slots, 0);
-        // Adoption released the decoded tail's charge: the adopted store
-        // serves those values as resident delta, which the delta limit
-        // bounds, not the governor (#2124).
-        assert_eq!(governor.snapshot().admitted_memory_bytes, 0);
-        assert_eq!(store.commit_epoch(), 3);
-        assert_eq!(store.node_count_for_label(None), 3);
-        drop(owner);
-        drop(control);
-        drop(store);
-        assert_eq!(governor.snapshot().admitted_memory_bytes, 0);
-        let recovered = GraphStore::open(&fixture.0, &mut catalog).unwrap();
-        assert_eq!(recovered.commit_epoch(), 3);
-        for id in 0..3 {
-            assert_eq!(
-                recovered
-                    .node_owned(hawdb_storage::NodeId(id))
-                    .unwrap()
-                    .unwrap()
-                    .properties
-                    .get("id"),
-                Some(&crate::Value::Int(id as i64 + 1))
-            );
-        }
-    }
-
-    #[test]
-    fn shutdown_releases_selected_checkpoint_before_control_drop() {
-        assert_shutdown_releases_owned_sources(true);
-    }
-
-    #[test]
-    fn shutdown_releases_parked_source_before_control_drop() {
-        assert_shutdown_releases_owned_sources(false);
-    }
-
-    fn assert_shutdown_releases_owned_sources(select: bool) {
-        let fixture = Fixture::new();
-        let mut catalog = Catalog::default();
-        let mut store = GraphStore::open(&fixture.0, &mut catalog).unwrap();
-        store
-            .create_node(
-                &mut catalog,
-                "Memory",
-                std::collections::BTreeMap::from([("id".into(), crate::Value::Int(41))]),
-            )
-            .unwrap();
-        let control = Arc::new(Control::default());
-        let governor = governor(if select { 512 * 1024 * 1024 } else { 1 });
-        let config = DatabaseConfig {
-            automatic_checkpoint_max_age: Duration::from_millis(20),
-            ..DatabaseConfig::default()
-        };
-        let mut owner = Owner::start(
-            Arc::clone(&control),
-            &store,
-            &catalog,
-            Arc::new(Mutex::new(ReaderPins::default())),
-            &config,
-            LocalQosScheduler::new(hawdb_qos::LocalQosPolicy::default()),
-            Some(governor.clone()),
-        )
-        .unwrap()
-        .unwrap();
-        let deadline = Instant::now() + Duration::from_secs(15);
-        loop {
-            let state = control.lock().unwrap();
-            if if select {
-                state.selected.is_some()
-            } else {
-                state.report.deferred_attempts > 0
-            } {
-                if select {
-                    assert_eq!(state.report.completed_checkpoints, 1);
-                    assert!(governor.snapshot().admitted_memory_bytes > 0);
-                } else {
-                    assert!(state.latest.is_some());
-                }
-                break;
-            }
-            drop(state);
-            assert!(
-                Instant::now() < deadline,
-                "owner did not reach the shutdown boundary"
-            );
-            std::thread::sleep(Duration::from_millis(5));
-        }
-        owner.stop();
-        assert_eq!(governor.snapshot().active_background_tasks, 0);
-        assert_eq!(governor.snapshot().active_background_io_slots, 0);
-        assert_eq!(governor.snapshot().admitted_memory_bytes, 0);
-        let state = control.lock().unwrap();
-        assert!(state.latest.is_none());
-        assert!(state.selected.is_none());
-        assert!(state.retired.is_none());
-        assert!(state.task.is_none());
-        drop(state);
-        if select {
-            // The discarded handoff already selected disk authority. An old
-            // frontend must never be allowed to append to its previous WAL.
-            assert!(control.ensure_healthy().is_err());
-        }
-        drop(store);
-        // Keeping the observer/control alive must not retain the open lock or
-        // require writable recovery before a read-only open can see the data.
-        let readonly = GraphStore::open_read_only_with_durability(
-            &fixture.0,
-            &mut catalog,
-            crate::DurabilityPolicy::default(),
-            hawdb_storage::config::RecoveryMode::Strict,
-        )
-        .unwrap();
-        assert_eq!(readonly.commit_epoch(), 1);
-        assert_eq!(readonly.node_count_for_label(None), 1);
-        assert_eq!(
-            readonly
-                .node_owned(hawdb_storage::NodeId(0))
-                .unwrap()
-                .unwrap()
-                .properties
-                .get("id"),
-            Some(&crate::Value::Int(41))
-        );
-        drop(readonly);
-        let recovered = GraphStore::open(&fixture.0, &mut catalog).unwrap();
-        assert_eq!(recovered.commit_epoch(), 1);
-        assert_eq!(recovered.node_count_for_label(None), 1);
-        drop(recovered);
-        drop(owner);
-        drop(control);
-    }
-
-    #[test]
-    fn plain_database_idle_age_checkpoints_without_a_host_loop() {
-        let fixture = Fixture::new();
-        let config = DatabaseConfig {
-            automatic_checkpoint_max_age: Duration::from_millis(20),
-            ..DatabaseConfig::default()
-        };
-        let mut db = Database::open_with_config(&fixture.0, config).unwrap();
-        db.query("CREATE (:Memory {id: 'automatic-one'})").unwrap();
-        let first_epoch = db.commit_epoch().unwrap();
-        wait_for(&db, |report| report.completed_checkpoints >= 1);
-        assert_eq!(
-            db.query("MATCH (n:Memory) RETURN n.id").unwrap().rows.len(),
-            1
-        );
-        assert!(
-            db.storage_reclamation_watermark()
-                .unwrap()
-                .checkpoint_commit_epoch
-                .unwrap()
-                >= first_epoch
-        );
-        db.query("CREATE (:Memory {id: 'automatic-two'})").unwrap();
-        wait_for(&db, |report| report.completed_checkpoints >= 2);
-        assert_eq!(
-            db.query("MATCH (n:Memory) RETURN n.id").unwrap().rows.len(),
-            2
-        );
-        drop(db);
-        let mut reopened = Database::open(&fixture.0).unwrap();
-        assert_eq!(
-            reopened
-                .query("MATCH (n:Memory) RETURN n.id")
-                .unwrap()
-                .rows
-                .len(),
-            2
-        );
-    }
-
-    #[test]
-    fn manual_checkpoint_adopts_a_selected_job_and_resumes_automatic_work() {
-        let fixture = Fixture::new();
-        let config = DatabaseConfig {
-            automatic_checkpoint_max_age: Duration::from_millis(20),
-            ..DatabaseConfig::default()
-        };
-        let mut db = Database::open_with_config(&fixture.0, config).unwrap();
-        db.query("CREATE (:Memory {id: 'before-manual'})").unwrap();
-        wait_for(&db, |report| report.completed_checkpoints >= 1);
-        db.checkpoint().unwrap();
-        assert!(
-            !db.automatic_checkpoint_report()
-                .unwrap()
-                .unwrap()
-                .waiting_for_handoff
-        );
-        db.query("CREATE (:Memory {id: 'after-manual'})").unwrap();
-        wait_for(&db, |report| report.completed_checkpoints >= 2);
-        assert_eq!(
-            db.query("MATCH (n:Memory) RETURN n.id").unwrap().rows.len(),
-            2
-        );
-    }
-
-    #[test]
-    fn denied_governor_recovers_without_another_write_or_host_checkpoint() {
-        let fixture = Fixture::new();
-        let config = DatabaseConfig {
-            automatic_checkpoint_max_age: Duration::from_millis(20),
-            ..DatabaseConfig::default()
-        };
-        let mut db = Database::open_with_config(&fixture.0, config).unwrap();
-        db.set_runtime_governor(governor(1));
-        let control = db.runtime.checkpoint_control_for_test();
-        let (error_sender, errors) = std::sync::mpsc::channel();
-        control.lock().unwrap().preparation_error_probe = Some(error_sender);
-        db.query("CREATE (:Memory {id: 'admission-retry'})")
-            .unwrap();
-        wait_for(&db, |report| report.deferred_attempts > 0);
-        // The denial is the typed governor refusal, not a storage error (#1926).
-        let error = errors.recv_timeout(Duration::from_secs(15)).unwrap();
-        assert!(
-            error.starts_with("execution error: runtime admission memory_saturated"),
-            "{error}"
-        );
-        control.lock().unwrap().preparation_error_probe = None;
-        assert!(!db.storage_handle_poisoned().unwrap());
-        assert_eq!(
-            db.automatic_checkpoint_report()
-                .unwrap()
-                .unwrap()
-                .completed_checkpoints,
-            0
-        );
-        let restored = governor(512 * 1024 * 1024);
-        db.set_runtime_governor(restored.clone());
-        wait_for(&db, |report| report.completed_checkpoints >= 1);
-        assert_eq!(
-            db.query("MATCH (n:Memory) RETURN n.id").unwrap().rows.len(),
-            1
-        );
-        let suspension = db.runtime.suspend_automatic_checkpoint().unwrap();
-        assert_eq!(restored.snapshot().admitted_memory_bytes, 0);
-        drop(suspension);
-    }
-
-    #[test]
-    fn branch_reclamation_releases_parked_source_and_rearms_age_without_a_write() {
-        let fixture = Fixture::new();
-        let config = DatabaseConfig {
-            automatic_checkpoint_max_age: Duration::from_millis(20),
-            ..DatabaseConfig::default()
-        };
-        let mut db = Database::open_with_config(&fixture.0, config).unwrap();
-        db.set_runtime_governor(governor(1));
-        db.query("CREATE (:Memory {id: 'reclamation-age'})")
-            .unwrap();
-        wait_for(&db, |report| report.deferred_attempts > 0);
-        let report = db
-            .reclaim_branch_storage(crate::BranchReclamationLimits::default())
-            .unwrap();
-        assert!(!report.deferred_for_active_leases);
-        // Wake the existing owner without a mutable frontend access that
-        // could accidentally repair a missing post-reclamation source.
-        db.runtime
-            .set_automatic_governor(governor(512 * 1024 * 1024))
-            .unwrap();
-        wait_for(&db, |report| report.completed_checkpoints >= 1);
-        assert_eq!(
-            db.query("MATCH (n:Memory) RETURN n.id").unwrap().rows,
-            vec![std::collections::BTreeMap::from([(
-                "n.id".into(),
-                crate::Value::String("reclamation-age".into()),
-            )])]
-        );
-    }
-
-    #[test]
-    fn delta_pressure_uses_the_exact_soft_boundary_without_wal_or_age_pressure() {
-        for (text_bytes, expected) in [(34, false), (35, true), (36, true)] {
-            let fixture = Fixture::new();
-            let mut catalog = Catalog::default();
-            let mut store = GraphStore::open_with_durability_and_replay_config(
-                &fixture.0,
-                &mut catalog,
-                hawdb_storage::config::DurabilityPolicy::default(),
-                hawdb_storage::config::WalReplayConfig {
-                    residency_mode: hawdb_storage::config::StorageResidencyMode::OutOfCore,
-                    max_out_of_core_delta_bytes: Some(10_000),
-                    ..hawdb_storage::config::WalReplayConfig::default()
-                },
-            )
-            .unwrap();
-            store
-                .create_node(&mut catalog, "Memory", std::collections::BTreeMap::new())
-                .unwrap();
-            store.checkpoint(&catalog).unwrap();
-            for _ in 0..192 {
-                store
-                    .create_node(&mut catalog, "Memory", std::collections::BTreeMap::new())
-                    .unwrap();
-            }
-            store
-                .create_node(
-                    &mut catalog,
-                    "Memory",
-                    std::collections::BTreeMap::from([(
-                        "p".into(),
-                        crate::Value::String("x".repeat(text_bytes)),
-                    )]),
-                )
-                .unwrap();
-            let debt = store.checkpoint_debt_snapshot().unwrap();
-            assert_eq!(debt.delta_bytes, 6965 + text_bytes as u64);
-            assert_eq!(debt.max_delta_bytes, Some(10_000));
-            assert!(u128::from(debt.wal_bytes) * 10 < u128::from(debt.max_wal_bytes.unwrap()) * 7);
-            assert_eq!(
-                due(
-                    &Source::capture(&store, &catalog),
-                    Duration::from_secs(3600)
-                ),
-                expected
-            );
-        }
-    }
-
-    #[test]
-    fn delta_pressure_sustains_generations_and_preserves_all_values_after_reopen() {
-        let fixture = Fixture::new();
-        let config = DatabaseConfig {
-            automatic_checkpoint_max_age: Duration::from_secs(3600),
-            storage_residency_mode: hawdb_storage::config::StorageResidencyMode::OutOfCore,
-            max_out_of_core_delta_bytes: Some(16 * 1024),
-            ..DatabaseConfig::default()
-        };
-        let mut db = Database::open_with_config(&fixture.0, config).unwrap();
-        // Establish the initial canonical base before the sustained workload.
-        db.checkpoint().unwrap();
-        for id in 0..320 {
-            db.query_with_params(
-                "CREATE (:Memory {id: $id, body: $body})",
-                &std::collections::BTreeMap::from([
-                    ("id".into(), crate::Value::Int(id)),
-                    ("body".into(), crate::Value::String("b".repeat(512))),
-                ]),
-            )
-            .unwrap();
-        }
-        let report = db.automatic_checkpoint_report().unwrap().unwrap();
-        assert!(
-            report.completed_checkpoints >= 2,
-            "delta pressure must rotate generations: {report:?}"
-        );
-        let expected = db
-            .query("MATCH (n:Memory) RETURN n.id AS id, n.body AS body ORDER BY id")
-            .unwrap()
-            .rows;
-        assert_eq!(expected.len(), 320);
-        for (id, row) in expected.iter().enumerate() {
-            assert_eq!(row.get("id"), Some(&crate::Value::Int(id as i64)));
-            assert_eq!(
-                row.get("body"),
-                Some(&crate::Value::String("b".repeat(512)))
-            );
-        }
-        drop(db);
-        let mut reopened = Database::open(&fixture.0).unwrap();
-        assert_eq!(
-            reopened
-                .query("MATCH (n:Memory) RETURN n.id AS id, n.body AS body ORDER BY id")
-                .unwrap()
-                .rows,
-            expected
-        );
-    }
-
-    #[test]
-    fn soft_wal_pressure_sustains_multiple_generations_without_host_checkpoints() {
-        let fixture = Fixture::new();
-        let config = DatabaseConfig {
-            automatic_checkpoint_max_age: Duration::from_secs(3600),
-            max_wal_replay_bytes: Some(64 * 1024),
-            max_wal_record_bytes: Some(4 * 1024),
-            ..DatabaseConfig::default()
-        };
-        let mut db = Database::open_with_config(&fixture.0, config).unwrap();
-        for id in 0..320 {
-            let parameters = std::collections::BTreeMap::from([
-                ("id".into(), crate::Value::Int(id)),
-                ("body".into(), crate::Value::String("b".repeat(512))),
-            ]);
-            db.query_with_params("CREATE (:Memory {id: $id, body: $body})", &parameters)
-                .unwrap();
-        }
-        let report = db.automatic_checkpoint_report().unwrap().unwrap();
-        assert!(
-            report.completed_checkpoints >= 2,
-            "byte threshold must rotate WAL: {report:?}"
-        );
-        assert_eq!(
-            db.query("MATCH (n:Memory) RETURN n.id").unwrap().rows.len(),
-            320
-        );
-        drop(db);
-        let mut reopened = Database::open(&fixture.0).unwrap();
-        assert_eq!(
-            reopened
-                .query("MATCH (n:Memory) RETURN n.id")
-                .unwrap()
-                .rows
-                .len(),
-            320
-        );
-    }
-
-    #[test]
-    fn concurrent_database_uses_the_same_idle_owner_and_keeps_old_reads() {
-        let fixture = Fixture::new();
-        let config = DatabaseConfig {
-            automatic_checkpoint_max_age: Duration::from_millis(20),
-            ..DatabaseConfig::default()
-        };
-        let db = Database::open_with_config(&fixture.0, config)
-            .unwrap()
-            .into_concurrent();
-        db.query("CREATE (:Memory {id: 'concurrent-one'})").unwrap();
-        let mut old = db.begin_read_transaction().unwrap();
-        let deadline = Instant::now() + Duration::from_secs(15);
-        while db
-            .automatic_checkpoint_report()
-            .unwrap()
-            .unwrap()
-            .completed_checkpoints
-            == 0
-        {
-            assert!(
-                Instant::now() < deadline,
-                "concurrent idle owner must progress"
-            );
-            std::thread::sleep(Duration::from_millis(5));
-        }
-        db.query("CREATE (:Memory {id: 'concurrent-two'})").unwrap();
-        assert_eq!(
-            old.query("MATCH (n:Memory) RETURN n.id")
-                .unwrap()
-                .rows
-                .len(),
-            1
-        );
-        assert_eq!(
-            db.query("MATCH (n:Memory) RETURN n.id").unwrap().rows.len(),
-            2
-        );
-        drop(old);
-        drop(db);
-        let mut reopened = Database::open(&fixture.0).unwrap();
-        assert_eq!(
-            reopened
-                .query("MATCH (n:Memory) RETURN n.id")
-                .unwrap()
-                .rows
-                .len(),
-            2
-        );
-    }
-
-    #[test]
-    #[cfg(feature = "tokio-runtime")]
-    fn native_tokio_idle_checkpoint_uses_the_host_governor() {
-        let fixture = Fixture::new();
-        let options =
-            crate::HawDBEmbeddedOpenOptions::new(&fixture.0).with_config(DatabaseConfig {
-                automatic_checkpoint_max_age: Duration::from_millis(20),
-                ..DatabaseConfig::default()
-            });
-        let embedded = crate::HawDBTokioEmbedded::open_owned(options).unwrap();
-        embedded
-            .runtime()
-            .block_on(embedded.query(
-                "CREATE (:Memory {id: 'tokio-idle'})",
-                RuntimeTaskContext::default(),
-            ))
-            .unwrap()
-            .unwrap();
-        let deadline = Instant::now() + Duration::from_secs(15);
-        loop {
-            let report = embedded
-                .with_embedded(|host| host.database().automatic_checkpoint_report())
-                .unwrap()
-                .unwrap();
-            if report.completed_checkpoints > 0 {
-                break;
-            }
-            assert!(
-                Instant::now() < deadline,
-                "Tokio host owner must progress: {report:?}"
-            );
-            std::thread::sleep(Duration::from_millis(5));
-        }
-        let output = embedded
-            .runtime()
-            .block_on(embedded.query(
-                "MATCH (n:Memory) RETURN n.id",
-                RuntimeTaskContext::default(),
-            ))
-            .unwrap()
-            .unwrap();
-        assert_eq!(output.rows.len(), 1);
-        drop(embedded);
-        let mut reopened = Database::open(&fixture.0).unwrap();
-        assert_eq!(
-            reopened
-                .query("MATCH (n:Memory) RETURN n.id")
-                .unwrap()
-                .rows
-                .len(),
-            1
-        );
-    }
-
-    #[test]
-    fn in_memory_and_read_only_handles_create_no_worker() {
-        assert!(Database::new()
-            .automatic_checkpoint_report()
-            .unwrap()
-            .is_none());
-        let fixture = Fixture::new();
-        let mut db = Database::open(&fixture.0).unwrap();
-        db.query("CREATE (:Memory {id: 'read-only'})").unwrap();
-        db.checkpoint().unwrap();
-        drop(db);
-        let mut read_only = Database::open_with_config(
-            &fixture.0,
-            DatabaseConfig {
-                read_only: true,
-                recovery_mode: crate::RecoveryMode::Strict,
-                automatic_checkpoint_max_age: Duration::ZERO,
-                ..DatabaseConfig::default()
-            },
-        )
-        .unwrap();
-        assert_eq!(
-            read_only
-                .query("MATCH (n:Memory) RETURN n.id")
-                .unwrap()
-                .rows
-                .len(),
-            1
-        );
-        assert!(read_only.automatic_checkpoint_report().unwrap().is_none());
-    }
-
-    mod headroom;
-    mod manual;
-    mod resume;
-}
+mod tests;

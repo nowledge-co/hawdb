@@ -45,6 +45,20 @@ pub struct SearchProjectionRebuildOptions {
     pub sorting: SearchUnorderedMutationLimits,
     /// Logical work per sort step between cancellation checks.
     pub sort_step: SearchMutationSortStepLimits,
+    /// Query-result memory the host's own read queries may use inside
+    /// `hydrate_graph_rows` and `visit_host_rows` (for example paging
+    /// relational rows into documents); default 16 MiB. The value actually
+    /// reserved is `min(host_query_result_bytes, maintenance.working_memory_bytes,
+    /// the governor's result budget)`,
+    /// reported in [`SearchProjectionRebuildReport::host_query_result_bytes`].
+    /// The scheduler admits the rebuild as work memory PLUS these result bytes,
+    /// so they count against the governor's result budget and a governor that
+    /// cannot fund them rejects the rebuild with the ordinary admission error
+    /// instead of the host spending them outside admission. A source that runs
+    /// no queries still reserves them. Before this field the rebuild reserved
+    /// zero result bytes, so any host query failed with `runtime-admitted query
+    /// result reservation must be non-zero`.
+    pub host_query_result_bytes: NonZeroU64,
 }
 
 impl Default for SearchProjectionRebuildOptions {
@@ -63,6 +77,7 @@ impl Default for SearchProjectionRebuildOptions {
                 max_sort_work: NonZeroUsize::new(usize::MAX >> 1).unwrap(),
             },
             sort_step: SearchMutationSortStepLimits::default(),
+            host_query_result_bytes: NonZeroU64::new(16 * 1024 * 1024).unwrap(),
         }
     }
 }
@@ -105,6 +120,13 @@ pub trait SearchProjectionRebuildSource {
     /// Observes progress at batch and phase boundaries. Must not reenter the
     /// handle's write paths for long; the rebuild holds no store lock here.
     fn progress(&mut self, _progress: &SearchProjectionRebuildProgress) {}
+
+    /// Stable host-side identity mixed into resumable rebuild checkpoint
+    /// validation (#1747). Changing this value causes a stale staging
+    /// directory to be discarded and rebuilt from scratch.
+    fn source_identity(&self) -> String {
+        "default".to_string()
+    }
 }
 
 /// Rebuilds only the canonical graph-derived documents.
@@ -113,7 +135,7 @@ pub struct GraphOnlySearchProjectionRebuild;
 
 impl SearchProjectionRebuildSource for GraphOnlySearchProjectionRebuild {}
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum SearchProjectionRebuildPhase {
     /// Scanning the graph and feeding the external sort.
     Scan,
@@ -160,6 +182,11 @@ pub struct SearchProjectionRebuildReport {
     pub verification: SearchProjectionRebuildVerification,
     /// The memory reservation every phase ran under.
     pub working_memory_bytes: u64,
+    /// The query-result bytes actually reserved for host read queries:
+    /// `min(options.host_query_result_bytes, working_memory_bytes, the governor's
+    /// result budget)`. When it is
+    /// below the requested `host_query_result_bytes` the request was capped.
+    pub host_query_result_bytes: u64,
     pub elapsed_micros: u64,
 }
 
@@ -228,8 +255,33 @@ impl EmbeddedStoreHandle {
         let started = Instant::now();
         options.maintenance.validate()?;
         let target = target.as_ref();
+        self.read_store()?
+            .graph
+            .database()
+            .ensure_disk_capacity_admits_destination("search_projection_rebuild", target)?;
+        if self.pending_search_overlay_bytes()?.is_some() {
+            self.flush_search_projection_with_task(options.priority, &task)?;
+        }
         let stage = RebuildStage::create(target)?;
         let working = options.maintenance.working_memory_bytes.get();
+        // Admitted as work memory PLUS result memory, like every other result
+        // reserving task: the scheduler also checks the result bytes against its
+        // result budget, so the host-query reservation is never spent outside
+        // admission.
+        // Capped by the governor's static per-request result budget too: a
+        // request above it would be refused as non-retryable at admission on a
+        // small host (mobile: 2 MiB) however long it waited, so the default would
+        // make every rebuild fail there. What remains refusable is capacity.
+        let result_budget = self
+            .read_store()?
+            .graph
+            .runtime_governor()
+            .result_budget_bytes();
+        let host_query_result_bytes = options
+            .host_query_result_bytes
+            .get()
+            .min(working)
+            .min(result_budget);
         let permit = {
             let store = self.read_store()?;
             store.graph.check_runtime_context(&task)?;
@@ -237,13 +289,14 @@ impl EmbeddedStoreHandle {
                 RuntimeWorkRequest::new(options.priority, RuntimeWorkKind::Maintenance)
                     .with_cpu_slots(1)
                     .with_memory_bytes(working)
+                    .with_result_bytes(host_query_result_bytes)
                     .with_io_slots(1)
                     .with_blocking(true),
             )?
         };
-        let task = permit
-            .bind_task_context(task)
-            .with_memory_reservation(hawdb_core::RuntimeMemoryReservation::new(working, 0));
+        let task = permit.bind_task_context(task).with_memory_reservation(
+            hawdb_core::RuntimeMemoryReservation::new(working, host_query_result_bytes),
+        );
         let owned = Arc::clone(&self.read_store()?.externally_owned_search_kinds);
         let carry_over_available =
             !owned.is_empty() && self.carry_over_unavailable(&owned).is_none();
@@ -257,6 +310,21 @@ impl EmbeddedStoreHandle {
             .and_then(|built| {
                 if !owned.is_empty() {
                     record_ownership(&stage.path, &owned)?;
+                }
+                let graph_binding = {
+                    let store = self.read_store()?;
+                    store
+                        .graph
+                        .database()
+                        .exclusive_directory_lease()
+                        .ok()
+                        .and_then(|lease| lease.graph_binding_identity().ok().flatten())
+                };
+                if let Some(binding) = graph_binding {
+                    crate::search::projection_ownership::record_graph_binding_if_absent(
+                        &stage.path,
+                        &binding,
+                    )?;
                 }
                 Ok(built)
             });
@@ -294,6 +362,7 @@ impl EmbeddedStoreHandle {
             build,
             verification,
             working_memory_bytes: working,
+            host_query_result_bytes,
             elapsed_micros: u64::try_from(started.elapsed().as_micros()).unwrap_or(u64::MAX),
         })
     }
@@ -328,6 +397,7 @@ impl EmbeddedStoreHandle {
                 options.sorting,
                 task.clone(),
             )?;
+        writer.set_lexical_term_policy(maintenance.lexical_term_policy);
         let sort_step = options.sort_step;
         let mut progress = SearchProjectionRebuildProgress {
             phase: SearchProjectionRebuildPhase::Scan,
@@ -805,3 +875,12 @@ pub(super) mod hooks {
         }
     }
 }
+
+mod resumable;
+#[cfg(test)]
+use resumable::resumable_hooks;
+pub use resumable::{
+    ResumableSearchProjectionRebuildReport, SearchProjectionRebuildCheckpointInfo,
+};
+#[cfg(test)]
+mod resumable_tests;

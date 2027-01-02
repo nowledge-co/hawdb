@@ -46,7 +46,7 @@ use std::num::NonZeroUsize;
 pub trait ExecutionStore:
     hawdb_storage::graph_engine::GraphReadEngine
     + hawdb_storage::graph_engine::GraphMutationEngine
-    + hawdb_executor::store::GraphExecutionWrite
+    + store_adapter::GraphExecutionBridge
     + crate::store::InternalGraphEngine
     + hawdb_relational::row_runtime::RelationalRowStoreReader
     + hawdb_relational::index_runtime::RelationalIndexStoreReader
@@ -56,7 +56,7 @@ pub trait ExecutionStore:
 impl<T> ExecutionStore for T where
     T: hawdb_storage::graph_engine::GraphReadEngine
         + hawdb_storage::graph_engine::GraphMutationEngine
-        + hawdb_executor::store::GraphExecutionWrite
+        + store_adapter::GraphExecutionBridge
         + crate::store::InternalGraphEngine
         + hawdb_relational::row_runtime::RelationalRowStoreReader
         + hawdb_relational::index_runtime::RelationalIndexStoreReader
@@ -76,6 +76,8 @@ mod mutation;
 mod observer;
 mod read;
 mod scan;
+#[doc(hidden)]
+pub mod store_adapter;
 #[cfg(test)]
 mod traversal;
 mod vector;
@@ -147,16 +149,7 @@ pub use entrypoint::ExecutionResources;
 /// Storage side effects are separate from execution/report classification.
 /// ProjectGraph is a procedure, but registering its definition appends WAL.
 pub(crate) fn requires_write_access(plan: &PhysicalPlan) -> bool {
-    let mut writes = false;
-    hawdb_plan_cypher::visit_plan(plan, &mut |node| {
-        writes |= matches!(node, PhysicalPlan::ProjectGraph { .. })
-            || matches!(
-                node.class(),
-                hawdb_plan_cypher::PhysicalPlanClass::Schema
-                    | hawdb_plan_cypher::PhysicalPlanClass::Mutation
-            );
-    });
-    writes
+    hawdb_plan_cypher::requires_write_access(plan)
 }
 
 /// Executes one request through the public embedded-library execution contract.
@@ -168,6 +161,14 @@ pub fn execute_with_request<S: ExecutionStore>(
     request: ExecutionRequest<'_>,
     resources: ExecutionResources<'_, S>,
 ) -> Result<ProfiledQueryRows> {
+    hawdb_executor::store::GraphExecutionRead::ensure_graph_data_available(
+        &resources.store().as_execution_read(),
+    )?;
+    let _plan_annotations = hawdb_executor::plan_analysis::enter_values_stream_plan_annotations(
+        request.plan(),
+        resources.catalog(),
+        &resources.store().as_execution_read(),
+    );
     execute_profiled_rows(request, resources)
 }
 
@@ -180,6 +181,14 @@ pub fn execute_with_request_consumer<S: ExecutionStore>(
     resources: ExecutionResources<'_, S>,
     consumer: &mut dyn FnMut(Row) -> Result<()>,
 ) -> Result<ProfiledQueryStream> {
+    hawdb_executor::store::GraphExecutionRead::ensure_graph_data_available(
+        &resources.store().as_execution_read(),
+    )?;
+    let _plan_annotations = hawdb_executor::plan_analysis::enter_values_stream_plan_annotations(
+        request.plan(),
+        resources.catalog(),
+        &resources.store().as_execution_read(),
+    );
     execute_profiled_consumer(
         request,
         resources,
@@ -199,6 +208,14 @@ pub(crate) fn execute_with_request_stream<S: ExecutionStore>(
     delivery: StreamDelivery,
     consumer: QueryStreamConsumer<'_>,
 ) -> Result<ProfiledQueryStream> {
+    hawdb_executor::store::GraphExecutionRead::ensure_graph_data_available(
+        &resources.store().as_execution_read(),
+    )?;
+    let _plan_annotations = hawdb_executor::plan_analysis::enter_values_stream_plan_annotations(
+        request.plan(),
+        resources.catalog(),
+        &resources.store().as_execution_read(),
+    );
     match consumer {
         QueryStreamConsumer::Owned(consumer) => {
             let limits = request.output_limits();
@@ -272,7 +289,8 @@ fn execute_with_row_limit_internal(
     execute_profiled_consumer(
         ExecutionRequest::new(plan, &parameters, &memory)
             .with_output_limits(max_rows, None)
-            .with_optional_task_context(task_context),
+            .with_optional_task_context(task_context)
+            .with_process_memory_sampling(false),
         ExecutionResources::new(catalog, store, &mut external),
         ConsumerMemoryMode::Retained,
         &mut |row| {

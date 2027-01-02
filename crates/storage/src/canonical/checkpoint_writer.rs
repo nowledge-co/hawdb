@@ -43,7 +43,7 @@ impl CheckpointCanonicalManifest {
         self.manifest.encode_with_work_context(work)
     }
 
-    pub(super) fn into_unadmitted(self) -> CanonicalSegmentManifest {
+    pub(crate) fn into_unadmitted(self) -> CanonicalSegmentManifest {
         assert!(
             self.memory.is_empty(),
             "admitted canonical keys cannot detach their inventory"

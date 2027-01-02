@@ -102,11 +102,23 @@ fn assert_wire_and_admission(body: &ManifestBody) {
         .unwrap()
         .contains("term_statistics"));
     for limit in [0, exact - 1] {
+        let error = encode(body, limit).unwrap_err();
+        let expected_message =
+            format!("lexical projection manifest requires {exact} bytes, exceeding {limit}");
+        assert!(
+            matches!(
+                &error,
+                crate::HawDBError::ResourceBudgetExceeded(budget)
+                    if !budget.retryable
+                        && budget.budget == limit
+                        && budget.requested == exact
+                        && budget.message == expected_message
+            ),
+            "expected typed ResourceBudgetExceeded, got {error:?}"
+        );
         assert_eq!(
-            encode(body, limit).unwrap_err().to_string(),
-            format!(
-                "storage error: lexical projection manifest requires {exact} bytes, exceeding {limit}"
-            )
+            error.to_string(),
+            format!("execution error: {expected_message}")
         );
     }
 }

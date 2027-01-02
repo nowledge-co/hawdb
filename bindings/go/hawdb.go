@@ -95,6 +95,20 @@ func (e *Error) Error() string {
 type OpenOptions struct {
 	// ReadOnly opens an existing database without permitting writes.
 	ReadOnly bool
+	// ReleaseMappedPagesAfterSearch opts into advisory release (MADV_DONTNEED on
+	// Unix) of clean resident pages mapped from immutable read-only vector
+	// artifacts after each vector search completes.
+	ReleaseMappedPagesAfterSearch bool
+}
+
+// DeploymentOptions extends OpenOptions without changing its positional literals.
+type DeploymentOptions struct {
+	OpenOptions
+	// DeploymentProfile selects "shared_host" (default) or "mobile_embedded".
+	DeploymentProfile string
+	// NamespaceDurabilityAnchor stops ancestor directory synchronization at this
+	// existing directory (for example an app sandbox root).
+	NamespaceDurabilityAnchor string
 }
 
 // Result is one materialized statement result: Columns in declaration
@@ -196,11 +210,42 @@ func OpenReadOnly(path string) (*DB, error) {
 	return Open(path, &OpenOptions{ReadOnly: true})
 }
 
+// OpenWithDeployment opens a database with host-specific settings on the default library.
+func OpenWithDeployment(path string, opts DeploymentOptions) (*DB, error) {
+	lib, err := defaultLibrary()
+	if err != nil {
+		return nil, err
+	}
+	return lib.OpenWithDeployment(path, opts)
+}
+
 // Open opens a HawDB database at path on this library.
 func (lib *Library) Open(path string, opts ...*OpenOptions) (*DB, error) {
+	if len(opts) == 0 || opts[0] == nil {
+		return lib.openDatabase(path, nil)
+	}
+	return lib.openDatabase(path, &DeploymentOptions{OpenOptions: *opts[0]})
+}
+
+// OpenWithDeployment opens a database with host-specific settings on this library.
+func (lib *Library) OpenWithDeployment(path string, opts DeploymentOptions) (*DB, error) {
+	return lib.openDatabase(path, &opts)
+}
+
+func (lib *Library) openDatabase(path string, opts *DeploymentOptions) (*DB, error) {
 	var optionsJSON string
-	if len(opts) > 0 && opts[0] != nil {
-		data, err := json.Marshal(map[string]any{"read_only": opts[0].ReadOnly})
+	if opts != nil {
+		payload := map[string]any{"read_only": opts.ReadOnly}
+		if opts.ReleaseMappedPagesAfterSearch {
+			payload["release_mapped_pages_after_search"] = true
+		}
+		if opts.DeploymentProfile != "" {
+			payload["deployment_profile"] = opts.DeploymentProfile
+		}
+		if opts.NamespaceDurabilityAnchor != "" {
+			payload["namespace_durability_anchor"] = opts.NamespaceDurabilityAnchor
+		}
+		data, err := json.Marshal(payload)
 		if err != nil {
 			return nil, err
 		}

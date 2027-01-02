@@ -335,7 +335,8 @@ fn range_reads_merge_ordered_rows_and_keep_overlay_after_the_base_tail() {
     );
     assert_eq!(report.overlay_entries, 6);
     assert_eq!(report.overlay_replacements, 1);
-    assert_eq!(report.overlay_merge_sources, 5);
+    // 3 recovery-delta runs + 1 COW live overlay source (#2204).
+    assert_eq!(report.overlay_merge_sources, 4);
     assert_eq!(report.recovery.peak_open_files, 3);
     assert_eq!(report.recovery.range_file_opens, 3);
     assert_eq!(report.recovery.range_file_pool_misses, 3);
@@ -365,6 +366,131 @@ fn range_reads_merge_ordered_rows_and_keep_overlay_after_the_base_tail() {
 }
 
 #[test]
+fn live_range_borrows_wide_lookahead_until_requested() {
+    let fixture = SnapshotFixture::new("borrow-live-lookahead");
+    let body = "x".repeat(128 * 1024);
+    let view = fixture
+        .view
+        .advance(
+            16,
+            Some(capture(vec![change(7, Some(&body))])),
+            RelationalRowChangeCaptureLimits {
+                max_entries: NonZeroUsize::new(64).unwrap(),
+                max_bytes: NonZeroUsize::new(1024 * 1024).unwrap(),
+            },
+        )
+        .unwrap();
+    let reader = RelationalRowPageSnapshotReader::new(
+        Arc::new(view),
+        Arc::clone(&fixture.overflow_root),
+        None,
+        Arc::new(SegmentCache::new(64 * 1024)),
+        StoreId(904),
+    )
+    .unwrap();
+    let task = RuntimeTaskContext::default();
+    let start = key(6);
+    let mut cursor = StreamingOverlayCursor::new(
+        &reader,
+        projected_range(Bound::Included(&start), Bound::Unbounded),
+        RelationalRowPageSnapshotReadLimits::default(),
+        &task,
+    )
+    .unwrap();
+    let observation = crate::test_allocator::AllocationObservation::start_all();
+    assert_eq!(cursor.next_projected().unwrap().unwrap().0, key(6));
+    assert_eq!(cursor.peek_key().unwrap(), Some(&key(7)));
+    assert!(observation.finish_stats().allocated_bytes < 64 * 1024);
+    assert!(cursor.report().unwrap().overlay_resident_bytes >= body.len());
+    let (last, value) = cursor.next_projected().unwrap().unwrap();
+    assert_eq!(last, key(7));
+    let RelationalRowPageProjectedOverlayValue::Present { fields, .. } = value else {
+        panic!("live value expected")
+    };
+    assert_eq!(fields[0].value, RelationalValue::Text(body));
+    drop(reader);
+    fixture.remove();
+}
+
+#[test]
+fn single_overlay_keeps_one_lookahead_and_honors_limits() {
+    let fixture = SnapshotFixture::new("single-overlay");
+    let task = RuntimeTaskContext::default();
+    let start = key(4);
+    let range = projected_range(Bound::Included(&start), Bound::Unbounded);
+    let limits = RelationalRowPageSnapshotReadLimits::default();
+    let mut cursor = StreamingOverlayCursor::new(&fixture.reader, range, limits, &task).unwrap();
+    assert_eq!(cursor.sources.len(), 1);
+    assert!(matches!(cursor.frontier, OverlayFrontier::Direct(None)));
+    assert_eq!(cursor.next_projected().unwrap().unwrap().0, key(4));
+    let report = cursor.report().unwrap();
+    assert_eq!(report.live_entries_visited, 2);
+    assert_eq!(report.overlay_peak_buffered_entries, 2);
+    assert_eq!(cursor.next_projected().unwrap().unwrap().0, key(5));
+    assert_eq!(cursor.next_projected().unwrap().unwrap().0, key(6));
+    assert!(cursor.next_projected().unwrap().is_none());
+    let tight = RelationalRowPageSnapshotReadLimits {
+        max_overlay_bytes: NonZeroUsize::new(report.overlay_resident_bytes - 1).unwrap(),
+        ..limits
+    };
+    let mut denied = StreamingOverlayCursor::new(&fixture.reader, range, tight, &task).unwrap();
+    assert!(matches!(
+        denied.next_projected(),
+        Err(RelationalRowPageSnapshotReadError::Admission(_))
+    ));
+    assert!(!fixture.reader.is_poisoned());
+    let mut rows = Vec::new();
+    fixture
+        .reader
+        .visit_projected_range(
+            range,
+            limits,
+            &mut RelationalHydrationBudget::default(),
+            &task,
+            |row| {
+                rows.push(row.primary_key);
+                true
+            },
+        )
+        .unwrap();
+    assert_eq!(rows, [key(4), key(6)]);
+    fixture.remove();
+}
+
+#[test]
+fn owned_range_moves_resolved_live_rows_through_snapshot_merge() {
+    let fixture = SnapshotFixture::new("move-snapshot-row");
+    let mut resolved = Vec::new();
+    let mut retained = Vec::new();
+    let report = fixture
+        .reader
+        .visit_projected_range_resolving(
+            projected_range(Bound::Included(&key(2)), Bound::Unbounded),
+            RelationalRowPageSnapshotReadLimits::default(),
+            &mut RelationalHydrationBudget::default(),
+            &RuntimeTaskContext::default(),
+            |row, _, _| {
+                resolved.push((row.primary_key.0.as_ptr(), row.fields.as_ptr()));
+                Ok(())
+            },
+            |row, _| {
+                retained.push(row);
+                true
+            },
+        )
+        .unwrap();
+    assert_eq!(report.demand.owned_rows_emitted, 3);
+    assert_eq!(report.demand.borrowed_rows_emitted, 0);
+    assert_eq!(resolved.len(), 3);
+    assert_eq!(retained.len(), 3);
+    for (row, pointers) in retained.iter().zip(resolved) {
+        assert_eq!((row.primary_key.0.as_ptr(), row.fields.as_ptr()), pointers);
+    }
+    assert_eq!(projected_body(retained.last()), Some("six-live"));
+    fixture.remove();
+}
+
+#[test]
 fn range_callback_starts_before_the_complete_overlay_is_consumed() {
     let fixture = SnapshotFixture::new("range-streaming-start");
     let mut hydration = RelationalHydrationBudget::default();
@@ -385,8 +511,9 @@ fn range_callback_starts_before_the_complete_overlay_is_consumed() {
 
     assert_eq!(rows, vec![key(0)]);
     assert_eq!(report.overlay_entries, 0);
-    assert_eq!(report.overlay_merge_sources, 5);
-    assert_eq!(report.live_entries_visited, 2);
+    // 3 recovery-delta runs + 1 COW live overlay source (#2204).
+    assert_eq!(report.overlay_merge_sources, 4);
+    assert_eq!(report.live_entries_visited, 1);
     assert!(report.recovery.stopped_early);
     assert!(report.overlay_peak_buffered_entries <= report.overlay_merge_sources + 1);
     fixture.remove();
@@ -464,6 +591,39 @@ fn overlay_admission_and_cancellation_do_not_poison_the_reader() {
 }
 
 #[test]
+fn snapshot_projection_moves_exclusive_payloads_and_preserves_shared_versions() {
+    let body = "a".repeat(8192);
+    for shared in [false, true] {
+        let source = row(1, &body);
+        let RelationalValue::Text(text) = &source.values()[1] else {
+            panic!("text expected")
+        };
+        let original = text.as_ptr();
+        let pin = shared.then(|| source.clone());
+        let projected = project_owned_overlay_value(
+            RelationalRowPageRecoveredValue::Present(source),
+            &[1],
+            false,
+            None,
+        )
+        .unwrap();
+        let RelationalRowPageProjectedOverlayValue::Present { fields, .. } = projected else {
+            panic!("row expected")
+        };
+        let RelationalValue::Text(value) = &fields[0].value else {
+            panic!("text expected")
+        };
+        assert_eq!(value, &body);
+        if let Some(pin) = pin {
+            assert_eq!(pin, row(1, &body));
+            assert_ne!(value.as_ptr(), original);
+        } else {
+            assert_eq!(value.as_ptr(), original);
+        }
+    }
+}
+
+#[test]
 fn overlay_projection_drops_unrequested_large_values_before_residency() {
     let large = vec![7u8; 1024 * 1024];
     let value = RelationalRowPageRecoveredValue::Present(RelationalRow::new(vec![
@@ -471,8 +631,8 @@ fn overlay_projection_drops_unrequested_large_values_before_residency() {
         RelationalValue::Text("selected".to_string()),
         RelationalValue::Bytea(large),
     ]));
-    validate_overlay_row(&value, 3).unwrap();
-    let resident_bytes = projected_overlay_resident_bytes(&value, &[1]).unwrap();
+    validate_overlay_row(recovered_row(&value), 3).unwrap();
+    let resident_bytes = projected_overlay_resident_bytes(recovered_row(&value), &[1]).unwrap();
     assert!(resident_bytes < 1024);
     let projected = project_overlay_value(&value, &[1], true, None).unwrap();
     let RelationalRowPageProjectedOverlayValue::Present {
@@ -920,6 +1080,7 @@ fn controlled_snapshot_points_preserve_canonical_live_recovery_and_deleted_sourc
                         task: scoped.task_context(),
                         hydration_fields: Some(&[1]),
                         allocations: Some(&context),
+                        cache_use: super::super::demand::ReadCacheUse::Serving,
                     },
                 )?;
                 Ok::<_, RelationalRowPageSnapshotReadError>((output, context.memory.into_inner()))
@@ -1039,6 +1200,7 @@ fn controlled_snapshot_live_projection_denies_before_copy_and_releases_scratch()
                 task: scoped.task_context(),
                 hydration_fields: Some(&[1]),
                 allocations: Some(&context),
+                cache_use: super::super::demand::ReadCacheUse::Serving,
             })?;
             Ok::<_, RelationalRowPageSnapshotReadError>((output, context.memory.into_inner()))
         });
@@ -1142,5 +1304,144 @@ fn live_admission_charges_the_recovery_delta_with_the_overlay() {
     let base = RelationalRowPageReadView::from_base(view.pinned_base());
     base.advance(11, commit(), limits(1, commit_bytes + 64))
         .unwrap();
+    fixture.remove();
+}
+
+#[test]
+fn multi_point_reads_dedup_unsorted_keys_before_row_limit() {
+    let fixture = SnapshotFixture::new("multi-point-dedup-limit");
+    let mut hydration = RelationalHydrationBudget::default();
+    let mut limits = RelationalRowPageSnapshotReadLimits::default();
+    limits.demand.max_rows = NonZeroUsize::new(3).unwrap();
+
+    // Six raw inputs collapse to three unique keys in ascending order.
+    let (rows, _report) = fixture
+        .reader
+        .points_projected_fields(
+            "documents",
+            &[key(2), key(0), key(2), key(0), key(1), key(1)],
+            RelationalRowPageProjectedFields {
+                requested_fields: &[1],
+                hydration_fields: &[1],
+            },
+            limits,
+            &mut hydration,
+            &RuntimeTaskContext::default(),
+        )
+        .expect("three unique keys fit max_rows=3");
+    let got_keys: Vec<_> = rows.keys().cloned().collect();
+    assert_eq!(got_keys, vec![key(0), key(1), key(2)]);
+
+    // Four unique keys exceed max_rows=3.
+    let err = fixture
+        .reader
+        .points_projected_fields(
+            "documents",
+            &[key(3), key(1), key(2), key(0), key(1)],
+            RelationalRowPageProjectedFields {
+                requested_fields: &[1],
+                hydration_fields: &[1],
+            },
+            limits,
+            &mut hydration,
+            &RuntimeTaskContext::default(),
+        )
+        .unwrap_err();
+    assert!(matches!(
+        err,
+        RelationalRowPageSnapshotReadError::Admission(message)
+            if message.contains("needs 4 keys, exceeding row limit 3")
+    ));
+    fixture.remove();
+}
+
+#[test]
+fn multi_point_reads_skip_cloning_missing_base_keys_and_deleted_overlays() {
+    let fixture = SnapshotFixture::new("multi-point-borrowed-keys");
+    let task = RuntimeTaskContext::default();
+    let limits = RelationalRowPageSnapshotReadLimits::default();
+    let fields = RelationalRowPageProjectedFields {
+        requested_fields: &[1],
+        hydration_fields: &[1],
+    };
+
+    // Mixed batch: hit (0), recovery (1), live (2, 4, 6), deleted (3, 5),
+    // duplicate (0, 3), and missing base key (999).
+    let mut mixed_hydration = RelationalHydrationBudget::default();
+    let (rows, report) = fixture
+        .reader
+        .points_projected_fields(
+            "documents",
+            &[
+                key(999),
+                key(3),
+                key(0),
+                key(5),
+                key(3),
+                key(0),
+                key(1),
+                key(2),
+                key(4),
+                key(6),
+            ],
+            fields,
+            limits,
+            &mut mixed_hydration,
+            &task,
+        )
+        .expect("mixed multi-point read");
+    assert_eq!(
+        rows.keys().cloned().collect::<Vec<_>>(),
+        vec![key(0), key(1), key(2), key(4), key(6)]
+    );
+    assert_eq!(report.overlay_entries, 6);
+    assert_eq!(report.demand.rows_emitted, 5);
+    assert!(report.unbound_overlay_keys.contains(&key(2)));
+    assert!(!report.unbound_overlay_keys.contains(&key(0)));
+
+    // A missing 40 KiB base key (below the 64 KiB delta-lookup limit) must not
+    // trigger RelationalKey::clone() in snapshot.rs or demand.rs: total bytes
+    // allocated beyond overlay lookup + ordered-key encoding must stay tiny.
+    let key_len = 40 * 1024;
+    let missing_key = RelationalKey(vec![RelationalValue::Text("m".repeat(key_len))]);
+    let overlay_obs = crate::test_allocator::AllocationObservation::start_all();
+    let (overlay, _, _, _) = fixture
+        .reader
+        .view
+        .overlay_value_accounted("documents", &missing_key)
+        .expect("overlay lookup");
+    let overlay_bytes = overlay_obs.finish_stats().allocated_bytes;
+    assert!(overlay.is_none());
+
+    let encode_obs = crate::test_allocator::AllocationObservation::start_all();
+    let encoded = crate::relational::ordered_key::encode_ordered_relational_key(&missing_key)
+        .expect("encode missing key");
+    let encode_bytes = encode_obs.finish_stats().allocated_bytes;
+    assert!(!encoded.is_empty());
+
+    let mut miss_hydration = RelationalHydrationBudget::default();
+    let observation = crate::test_allocator::AllocationObservation::start_all();
+    let (miss_rows, miss_report) = fixture
+        .reader
+        .points_projected_fields(
+            "documents",
+            &[missing_key],
+            fields,
+            limits,
+            &mut miss_hydration,
+            &task,
+        )
+        .expect("missing 40 KiB key read");
+    let miss_stats = observation.finish_stats();
+    assert!(miss_rows.is_empty());
+    assert_eq!(miss_report.overlay_entries, 0);
+    let extra_bytes = miss_stats
+        .allocated_bytes
+        .saturating_sub(overlay_bytes.saturating_add(encode_bytes));
+    assert!(
+        extra_bytes < key_len,
+        "missing base key allocated {extra_bytes} extra bytes beyond overlay ({overlay_bytes}) + encode ({encode_bytes}); total={}",
+        miss_stats.allocated_bytes
+    );
     fixture.remove();
 }

@@ -33,12 +33,16 @@ use std::num::{NonZeroU32, NonZeroU64, NonZeroUsize};
 
 mod segment_counts;
 mod slices;
+#[cfg(test)]
+pub(in crate::out_of_core::generation_writer) mod slices_for_tests {
+    pub(in crate::out_of_core::generation_writer) use super::slices::backoff;
+}
 mod streaming;
 
 pub(in crate::out_of_core) use segment_counts::segment_counts;
 pub use segment_counts::SearchProjectionSegmentCounts;
 
-use slices::{unfinished_rounds, SliceGate};
+use slices::{backoff, unfinished_rounds, SliceGate};
 
 /// Selection limits for one immutable out-of-core segment compaction.
 ///
@@ -303,6 +307,16 @@ pub enum SearchOutOfCoreSegmentCompactionStopReason {
     Deferred(QosAdmissionCode),
     /// The QoS scheduler rejected the work before it began.
     Rejected(QosAdmissionCode),
+    /// A previous scheduled merge on this root failed after at least five
+    /// seconds of build work (cancelled late, errored; a busy publication
+    /// lease or an early refusal does not count) and the retry backoff has not elapsed: the
+    /// round did no work. `failures` consecutive failures delay the next
+    /// attempt by `60 s * 2^(failures - 1)`, capped at four hours; a completed
+    /// merge or an empty selection clears it. Kept per process.
+    BackedOff {
+        failures: u64,
+        retry_after: hawdb_core::time::Duration,
+    },
     /// The scheduler admitted the work and the attempt completed.
     Completed,
 }
@@ -318,6 +332,7 @@ pub struct ScheduledSearchOutOfCoreSegmentCompactionReport {
     stop_reason: SearchOutOfCoreSegmentCompactionStopReason,
     skipped_for_vector_budget: usize,
     consecutive_unfinished_rounds: u64,
+    yield_count: u64,
 }
 
 /// A staged, bounded immutable segment compaction.
@@ -337,6 +352,11 @@ pub struct SearchOutOfCoreSegmentCompaction {
 }
 
 impl SearchOutOfCoreSegmentCompaction {
+    #[cfg(test)]
+    pub(super) fn into_prepared(self) -> Result<super::SearchOutOfCorePreparedGeneration> {
+        self.writer.prepare_publication()
+    }
+
     pub fn finish(self) -> Result<SearchOutOfCoreSegmentCompactionReport> {
         let build = window_throttle::observe(
             &self.root,
@@ -413,6 +433,12 @@ impl ScheduledSearchOutOfCoreSegmentCompactionReport {
     pub const fn consecutive_unfinished_rounds(&self) -> u64 {
         self.consecutive_unfinished_rounds
     }
+
+    /// Number of times this scheduled compaction cooperatively yielded its
+    /// runtime admission to waiting governor tasks (#2494).
+    pub const fn yield_count(&self) -> u64 {
+        self.yield_count
+    }
 }
 
 /// The current count reported by
@@ -434,6 +460,37 @@ struct Selection {
     logical_documents_digest: u64,
     rewrite_mutations: bool,
     source_bytes: u64,
+    #[cfg(feature = "vector-search")]
+    incremental_base_offset: Option<usize>,
+}
+
+/// Streams every visible document across `reader`'s active content segments in
+/// strictly increasing ID order into `writer` under `writer.memory`, avoiding
+/// full-corpus ID inventories or uncharged document batches during migration.
+pub(in crate::out_of_core) fn stream_all_visible_documents(
+    reader: &SearchOutOfCoreReader,
+    writer: &mut SearchOutOfCoreGenerationWriter,
+) -> Result<SearchOutOfCoreMetrics> {
+    if reader.segments.is_empty() {
+        return Ok(SearchOutOfCoreMetrics::default());
+    }
+    let selection = Selection {
+        start: 0,
+        end: reader.segments.len(),
+        first_segment_id: reader.segments[0].content_segment_id,
+        last_segment_id: reader.segments[reader.segments.len() - 1].content_segment_id,
+        target_level: 0,
+        document_count: reader.manifest.document_count,
+        logical_document_count: reader.manifest.document_count,
+        logical_documents_digest: reader.manifest.documents_digest,
+        rewrite_mutations: false,
+        source_bytes: 0,
+        #[cfg(feature = "vector-search")]
+        incremental_base_offset: None,
+    };
+    let memory = writer.memory.clone();
+    let task = writer.task_context.clone();
+    streaming::copy(reader, &selection, writer, &memory, &task, None, None)
 }
 
 pub(super) fn segment_background_work_plan(
@@ -478,7 +535,20 @@ pub(super) fn compact(
 
 /// The host permit that admitted a governed compaction (#2098). Build memory
 /// carries it so generation cleanup and verification reads run under it.
-pub(super) type HostAdmission = std::sync::Arc<hawdb_qos::RuntimePermit>;
+#[derive(Debug, Clone)]
+pub(super) enum HostAdmission {
+    Fixed(std::sync::Arc<hawdb_qos::RuntimePermit>),
+    Managed(crate::build_memory::HostAdmissionSlot),
+}
+
+impl HostAdmission {
+    fn apply_to(self, memory: &mut BuildMemory) {
+        memory.host_admission = Some(match self {
+            Self::Fixed(permit) => crate::build_memory::HostAdmission::fixed(permit),
+            Self::Managed(slot) => crate::build_memory::HostAdmission::managed(slot),
+        });
+    }
+}
 
 pub(super) fn scheduled(
     reader: &SearchOutOfCoreReader,
@@ -489,6 +559,19 @@ pub(super) fn scheduled(
     task: RuntimeTaskContext,
     host_admission: Option<HostAdmission>,
 ) -> Result<ScheduledSearchOutOfCoreSegmentCompactionReport> {
+    if let Some((failures, retry_after)) = backoff::remaining(&reader.root) {
+        return Ok(ScheduledSearchOutOfCoreSegmentCompactionReport {
+            compaction: None,
+            skipped_for_vector_budget: 0,
+            stop_reason: SearchOutOfCoreSegmentCompactionStopReason::BackedOff {
+                failures,
+                retry_after,
+            },
+            consecutive_unfinished_rounds: unfinished_rounds::count(&reader.root),
+            yield_count: 0,
+        });
+    }
+    let started = hawdb_core::time::Instant::now();
     let result = schedule_round(
         reader,
         scheduler,
@@ -503,6 +586,7 @@ pub(super) fn scheduled(
             match report.stop_reason {
                 SearchOutOfCoreSegmentCompactionStopReason::Completed => {
                     unfinished_rounds::clear(&reader.root);
+                    backoff::clear(&reader.root);
                 }
                 // Nothing to merge resets the count; merges blocked by the
                 // vector build budget leave it unfinished.
@@ -510,10 +594,12 @@ pub(super) fn scheduled(
                     if report.skipped_for_vector_budget == 0 =>
                 {
                     unfinished_rounds::clear(&reader.root);
+                    backoff::clear(&reader.root);
                 }
                 SearchOutOfCoreSegmentCompactionStopReason::NoEligibleSegments
                 | SearchOutOfCoreSegmentCompactionStopReason::Deferred(_)
-                | SearchOutOfCoreSegmentCompactionStopReason::Rejected(_) => {
+                | SearchOutOfCoreSegmentCompactionStopReason::Rejected(_)
+                | SearchOutOfCoreSegmentCompactionStopReason::BackedOff { .. } => {
                     report.consecutive_unfinished_rounds = unfinished_rounds::record(&reader.root);
                 }
             }
@@ -521,6 +607,11 @@ pub(super) fn scheduled(
         }
         Err(error) => {
             unfinished_rounds::record(&reader.root);
+            // Only a round that burned real build time backs off; a busy
+            // lease or early refusal is retried at the next tick.
+            if started.elapsed() >= backoff::min_work() {
+                backoff::record_failure(&reader.root);
+            }
             Err(error)
         }
     }
@@ -549,6 +640,7 @@ fn schedule_round(
             skipped_for_vector_budget,
             stop_reason,
             consecutive_unfinished_rounds: 0,
+            yield_count: 0,
         })
     };
     let Some(mut plan) = plan else {
@@ -589,6 +681,7 @@ fn schedule_round(
         Err(QosAdmission::Admit) => unreachable!("admitted work returns a permit"),
     };
     let mut gate = SliceGate::new(scheduler, plan.request, permit, total);
+    let yield_controller = task.yield_controller().cloned();
     let result = compact(
         reader,
         policy,
@@ -603,6 +696,7 @@ fn schedule_round(
         skipped_for_vector_budget,
         stop_reason: SearchOutOfCoreSegmentCompactionStopReason::Completed,
         consecutive_unfinished_rounds: 0,
+        yield_count: yield_controller.map_or(0, |controller| controller.yield_count()),
     })
 }
 
@@ -618,7 +712,9 @@ pub(super) fn prepare(
     let mut memory = BuildMemory::new(&task)?;
     // Without the originating permit, a governor-bound task cannot verify or
     // clean up the generation it publishes (#2098, as #1755 for deltas).
-    memory.host_admission = host_admission;
+    if let Some(host_admission) = host_admission {
+        host_admission.apply_to(&mut memory);
+    }
     let inputs = VectorBuildInputs::of(&options).within(&task);
     let limit = VectorBuildLimit::resolve(reader, inputs)?;
     let window = inputs.window_cap(reader);
@@ -681,6 +777,15 @@ fn stage(
     )?;
     writer.set_lexical_term_policy(reader.lexical_term_policy());
     writer.set_lexical_source_policy(reader.lexical_source_policy());
+    if reader.manifest.segments[selection.start..selection.end]
+        .iter()
+        .any(|segment| {
+            segment.descriptor_version
+                == Some(crate::out_of_core::TYPED_SYNOPSIS_DESCRIPTOR_VERSION)
+        })
+    {
+        writer.set_typed_metadata_synopsis(true);
+    }
     writer
         .stage
         .reserve_additional_disk(reader.config.max_uncompressed_segment_bytes.get())?;
@@ -688,18 +793,50 @@ fn stage(
     // Keep dimension-only identity even when this batch has no vectors.
     writer.embedding_dimension = reader.manifest.embedding_dimension;
     writer.expected_active_generation = Some(reader.generation());
+    let selected_segment_ids = reader.manifest.segments[selection.start..selection.end]
+        .iter()
+        .map(|segment| segment.segment_id)
+        .collect();
+    let expected_mutation_run_generations = reader
+        .manifest
+        .mutation_runs
+        .iter()
+        .map(|run| run.generation)
+        .collect();
 
     writer.active_manifest_update = Some(ActiveManifestUpdate::Compact {
         expected_generation: reader.generation(),
         first_segment_id: selection.first_segment_id,
         last_segment_id: selection.last_segment_id,
         segment_count: selection.end - selection.start,
+        selected_segment_ids,
+        expected_mutation_run_generations,
         target_level: selection.target_level,
         expected_document_count: selection.logical_document_count,
         expected_documents_digest: selection.logical_documents_digest,
         mutation_rewrite,
     });
     let task_context = writer.task_context.clone();
+    #[cfg(feature = "vector-search")]
+    let incremental_base_index = if let Some(offset) = selection.incremental_base_offset {
+        let base_index = selection.start + offset;
+        let base_source = reader.segments[base_index]
+            .rabitq_projection
+            .as_ref()
+            .and_then(|projection| projection.diskann_base_source())
+            .ok_or_else(|| HawDBError::SearchProjectionIntegrity {
+                detail: "selected incremental DiskANN base layer has no graph mapping".into(),
+                artifact: None,
+            })?;
+        let plan =
+            super::diskann::IncrementalDiskAnnPlan::new(base_source, &memory, &task_context)?;
+        writer.enable_incremental_diskann(plan);
+        Some(base_index)
+    } else {
+        None
+    };
+    #[cfg(not(feature = "vector-search"))]
+    let incremental_base_index = None;
     let source_read_metrics = streaming::copy(
         reader,
         &selection,
@@ -707,6 +844,7 @@ fn stage(
         &memory,
         &task_context,
         gate,
+        incremental_base_index,
     )?;
     Ok(SearchOutOfCoreSegmentCompaction {
         writer,
@@ -729,6 +867,7 @@ fn stage(
 #[derive(Debug, Clone, Copy)]
 pub(super) struct VectorBuildLimit {
     dimension: usize,
+    metric: hawdb_core::VectorDistance,
     config: hawdb_vector_projection::diskann::DiskAnnBuildConfig,
 }
 
@@ -961,10 +1100,15 @@ impl VectorBuildLimit {
     /// cheap.
     #[cfg(feature = "vector-search")]
     fn resolve(reader: &SearchOutOfCoreReader, options: VectorBuildInputs) -> Result<Option<Self>> {
+        if crate::out_of_core::migration::source_vector_quantization(&reader.manifest)
+            .drops_raw_vectors()
+        {
+            return Ok(None);
+        }
         let Some(dimension) = reader.manifest.embedding_dimension else {
             return Ok(None);
         };
-        let backend = if reader.manifest.vector_index_binding.is_some()
+        let definition = if reader.manifest.vector_index_binding.is_some()
             || options.has_vector_index_descriptor
         {
             reader
@@ -973,7 +1117,11 @@ impl VectorBuildLimit {
                 .as_deref()
                 .map(crate::vector_index::decode)
                 .transpose()?
-                .map(|definition| definition.backend())
+        } else {
+            None
+        };
+        let backend = if let Some(definition) = definition.as_ref() {
+            Some(definition.backend())
         } else if let Some(projection) = reader
             .segments
             .iter()
@@ -983,6 +1131,7 @@ impl VectorBuildLimit {
         } else {
             options.vector_backend
         };
+        let metric = reader.manifest.vector_scoring.metric(definition.as_ref());
         let budget = options.diskann_budget();
         Ok(backend
             .and_then(|backend| crate::vector_index::diskann_build_config(backend, budget))
@@ -990,7 +1139,11 @@ impl VectorBuildLimit {
                 // As the DiskANN output builder's preflight, which caps the
                 // configured budget the same way.
                 config.max_working_bytes = config.max_working_bytes.min(budget);
-                Self { dimension, config }
+                Self {
+                    dimension,
+                    metric,
+                    config,
+                }
             }))
     }
 
@@ -1018,10 +1171,13 @@ impl VectorBuildLimit {
         if vectors == 0 {
             return Ok(true);
         }
-        if vectors > u32::MAX as usize {
+        if vectors > u32::MAX as usize || vectors > MAX_DISKANN_MERGE_VECTORS {
             return Ok(false);
         }
-        match hawdb_vector_projection::diskann::DiskAnnIndex::build_memory_bound(
+        // The output builder spills its source and builds over a read-only
+        // mapping, so selection charges the mapped bound: graph, scratch and
+        // build state, without a per-vector heap copy.
+        match hawdb_vector_projection::diskann::DiskAnnIndex::build_memory_bound_mapped(
             vectors,
             self.dimension,
             self.config,
@@ -1036,11 +1192,108 @@ impl VectorBuildLimit {
         }
     }
 
+    #[cfg(feature = "vector-search")]
+    fn matches_projection(
+        &self,
+        projection: &crate::out_of_core::vector_reader::Projection,
+    ) -> Result<bool> {
+        if !projection.is_diskann() {
+            return Ok(false);
+        }
+        let manifest = projection.manifest();
+        if manifest.dimension != self.dimension || projection.metric() != self.metric {
+            return Ok(false);
+        }
+        let backend = projection.backend()?;
+        let Some(base_cfg) =
+            crate::vector_index::diskann_build_config(backend, self.config.max_working_bytes)
+        else {
+            return Ok(false);
+        };
+        Ok(base_cfg.max_degree == self.config.max_degree
+            && base_cfg.build_beam == self.config.build_beam
+            && base_cfg.alpha.to_bits() == self.config.alpha.to_bits()
+            && base_cfg.lsg == self.config.lsg)
+    }
+
+    /// Selects the largest compatible base DiskANN segment in `slice` for
+    /// incremental merge when deleted ratio `< 25%`, inserted small-layer
+    /// vectors `<= MAX_DISKANN_INCREMENTAL_INSERT_VECTORS`, and incremental
+    /// working memory fits `rabitq_build_memory_bytes`.
+    #[cfg(feature = "vector-search")]
+    fn select_incremental_base(&self, slice: &[SegmentFacts]) -> Result<Option<usize>> {
+        let mut best: Option<(usize, DiskAnnSegmentFacts)> = None;
+        for (idx, fact) in slice.iter().enumerate() {
+            let Some(df) = fact.diskann else {
+                continue;
+            };
+            if !df.compatible_with_target || df.node_count == 0 {
+                continue;
+            }
+            if best.is_none_or(|(_, prev)| df.node_count > prev.node_count) {
+                best = Some((idx, df));
+            }
+        }
+        let Some((base_idx, df)) = best else {
+            return Ok(None);
+        };
+        let deleted = df.node_count.saturating_sub(df.live_vectors);
+        // Rebuild threshold: >= 25% deletions falls back to full rebuild bounds.
+        if deleted.saturating_mul(4) >= df.node_count {
+            return Ok(None);
+        }
+        let insert_count = slice
+            .iter()
+            .enumerate()
+            .filter(|(idx, _)| *idx != base_idx)
+            .try_fold(0usize, |total, (_, segment)| {
+                add_vectors(total, segment.vectors)
+            })?;
+        if insert_count > MAX_DISKANN_INCREMENTAL_INSERT_VECTORS {
+            return Ok(None);
+        }
+        match hawdb_vector_projection::diskann::DiskAnnIndex::build_memory_bound_incremental_mapped(
+            df.node_count,
+            df.live_vectors,
+            insert_count,
+            self.dimension,
+            self.config,
+        ) {
+            Ok(_) => Ok(Some(base_idx)),
+            Err(hawdb_vector_projection::ProjectionError::ResourceBudgetExceeded { .. }) => {
+                Ok(None)
+            }
+            Err(error) => Err(super::diskann::error(error)),
+        }
+    }
+
+    #[cfg(feature = "vector-search")]
+    fn fits_window(&self, slice: &[SegmentFacts]) -> Result<bool> {
+        if self.select_incremental_base(slice)?.is_some() {
+            return Ok(true);
+        }
+        let total_vectors = slice
+            .iter()
+            .try_fold(0usize, |total, segment| add_vectors(total, segment.vectors))?;
+        self.fits(total_vectors)
+    }
+
     #[cfg(not(feature = "vector-search"))]
-    fn fits(&self, _: usize) -> Result<bool> {
+    fn fits_window(&self, _: &[SegmentFacts]) -> Result<bool> {
         match *self {}
     }
 }
+
+/// Maximum vectors inserted into an existing base DiskANN graph during a
+/// single incremental compaction (#wg-hawdb:#23).
+#[cfg_attr(not(feature = "vector-search"), allow(dead_code))]
+pub(crate) const MAX_DISKANN_INCREMENTAL_INSERT_VECTORS: usize = 32_768;
+
+/// Work cap of one full-rebuild merge, separate from the memory bound. Used when
+/// no compatible incremental base graph exists or when deleted/inserted counts
+/// exceed the incremental thresholds (#wg-hawdb:#23).
+#[cfg_attr(not(feature = "vector-search"), allow(dead_code))]
+pub(crate) const MAX_DISKANN_MERGE_VECTORS: usize = 32_768;
 
 /// Stored vectors in one active segment: an upper bound on the vectors its
 /// visible documents contribute to a compaction output.
@@ -1068,7 +1321,7 @@ fn select(
         sources: memory_window,
         bytes: window_throttle::cap(&reader.root),
     };
-    let facts = segment_facts(reader, limit.is_some(), task)?;
+    let facts = segment_facts(reader, limit, task)?;
     let mutation_bytes = reader
         .manifest
         .mutation_runs
@@ -1078,7 +1331,8 @@ fn select(
                 HawDBError::Storage("search mutation source byte count overflows".into())
             })
         })?;
-    let mut fits = |vectors: usize| limit.map_or(Ok(true), |limit| limit.fits(vectors));
+    let mut fits =
+        |slice: &[SegmentFacts]| limit.map_or(Ok(true), |limit| limit.fits_window(slice));
     let Some(window) = choose(
         &facts,
         mutation_bytes,
@@ -1091,7 +1345,24 @@ fn select(
     else {
         return Ok(None);
     };
-    let mut selection = candidate(reader, policy, window.start, window.len, window.bytes)?;
+    #[cfg(feature = "vector-search")]
+    let incremental_base_offset = limit
+        .as_ref()
+        .and_then(|limit| {
+            limit
+                .select_incremental_base(&facts[window.start..window.start + window.len])
+                .transpose()
+        })
+        .transpose()?;
+    let mut selection = candidate(
+        reader,
+        policy,
+        window.start,
+        window.len,
+        window.bytes,
+        #[cfg(feature = "vector-search")]
+        incremental_base_offset,
+    )?;
     // Every update publishes one mutation run, and runs are folded only by a
     // merge whose range holds a target. Updates target older, larger
     // segments that merge rarely, so the run list (and the manifest naming
@@ -1115,6 +1386,14 @@ fn select(
 /// Active mutation runs at which a merge also folds them into one.
 const MUTATION_RUN_CONSOLIDATION_COUNT: usize = 16;
 
+/// Incremental DiskANN metadata for a segment holding a `FileDiskAnn` graph.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct DiskAnnSegmentFacts {
+    pub(super) node_count: usize,
+    pub(super) live_vectors: usize,
+    pub(super) compatible_with_target: bool,
+}
+
 /// What selection needs to know about one active segment, in manifest order.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) struct SegmentFacts {
@@ -1127,6 +1406,8 @@ pub(super) struct SegmentFacts {
     /// A retraction targets this segment, so merging it rewrites (and counts)
     /// the complete mutation closure.
     pub(super) has_target: bool,
+    /// Incremental DiskANN graph facts when this segment carries a DiskANN graph.
+    pub(super) diskann: Option<DiskAnnSegmentFacts>,
 }
 
 /// An adjacent manifest range `[start, start + len)` and its complete input
@@ -1140,14 +1421,15 @@ pub(super) struct Window {
 
 fn segment_facts(
     reader: &SearchOutOfCoreReader,
-    with_vectors: bool,
+    limit: Option<&VectorBuildLimit>,
     task: &RuntimeTaskContext,
 ) -> Result<Vec<SegmentFacts>> {
-    let targets = reader
-        .visibility
-        .retractions()
-        .map(|entry| entry.target_segment_id)
-        .collect::<std::collections::BTreeSet<_>>();
+    let mut retraction_counts = std::collections::BTreeMap::<u64, usize>::new();
+    for entry in reader.visibility.retractions() {
+        *retraction_counts
+            .entry(entry.target_segment_id)
+            .or_insert(0) += 1;
+    }
     reader
         .manifest
         .segments
@@ -1155,18 +1437,44 @@ fn segment_facts(
         .enumerate()
         .map(|(index, segment)| {
             checkpoint(task)?;
+            let retracted = retraction_counts
+                .get(&segment.segment_id)
+                .copied()
+                .unwrap_or(0);
+            #[cfg(feature = "vector-search")]
+            let diskann = if let Some(limit) = limit {
+                if let Some(projection) = reader.segments[index]
+                    .rabitq_projection
+                    .as_ref()
+                    .filter(|projection| projection.is_diskann())
+                {
+                    let node_count = projection.manifest().document_count;
+                    Some(DiskAnnSegmentFacts {
+                        node_count,
+                        live_vectors: node_count.saturating_sub(retracted),
+                        compatible_with_target: limit.matches_projection(projection)?,
+                    })
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+            #[cfg(not(feature = "vector-search"))]
+            let diskann = None;
             Ok(SegmentFacts {
                 level: segment.level,
                 bytes: segment_bytes(
                     segment,
                     reader.segments[index].lexical_projection.artifact_len(),
                 )?,
-                vectors: if with_vectors {
+                vectors: if limit.is_some() {
                     segment_vectors(reader, index)?
                 } else {
                     0
                 },
-                has_target: targets.contains(&segment.segment_id),
+                has_target: retracted != 0,
+                diskann,
             })
         })
         .collect()
@@ -1213,11 +1521,18 @@ pub(super) fn choose(
     mutation_bytes: u64,
     policy: SearchOutOfCoreSegmentCompactionPolicy,
     caps: WindowCaps,
-    fits: &mut dyn FnMut(usize) -> Result<bool>,
+    fits: &mut dyn FnMut(&[SegmentFacts]) -> Result<bool>,
     skipped: &mut usize,
     task: &RuntimeTaskContext,
 ) -> Result<Option<Window>> {
     if let Some(window) = choose_run(facts, mutation_bytes, policy, caps, fits, skipped, task)? {
+        return Ok(Some(window));
+    }
+    let tiered_trigger = (policy.crisis_segment_count.get() / 2).max(policy.level_fan_in.get() + 2);
+    if facts.len() >= tiered_trigger
+        && let Some(window) =
+            choose_tiered_size_ratio_run(facts, mutation_bytes, policy, caps, fits, skipped, task)?
+    {
         return Ok(Some(window));
     }
     let crisis = if facts.len() >= policy.crisis_segment_count.get() {
@@ -1253,6 +1568,7 @@ fn window_bytes(facts: &[SegmentFacts], mutation_bytes: u64) -> Result<u64> {
     }
 }
 
+#[cfg(feature = "vector-search")]
 fn add_vectors(total: usize, vectors: usize) -> Result<usize> {
     total
         .checked_add(vectors)
@@ -1264,7 +1580,7 @@ fn choose_run(
     mutation_bytes: u64,
     policy: SearchOutOfCoreSegmentCompactionPolicy,
     caps: WindowCaps,
-    fits: &mut dyn FnMut(usize) -> Result<bool>,
+    fits: &mut dyn FnMut(&[SegmentFacts]) -> Result<bool>,
     skipped: &mut usize,
     task: &RuntimeTaskContext,
 ) -> Result<Option<Window>> {
@@ -1293,7 +1609,6 @@ fn choose_run(
             // Grow greedily. The first segment alone is never refused: a
             // window of one is not a merge.
             let mut len = 1;
-            let mut vectors = facts[start].vectors;
             let mut bytes = window_bytes(&facts[start..start + 1], mutation_bytes)?;
             let mut vector_stopped = false;
             let mut throttled = false;
@@ -1303,13 +1618,11 @@ fn choose_run(
                     throttled = next_bytes <= level_limit;
                     break;
                 }
-                let next_vectors = add_vectors(vectors, facts[start + len].vectors)?;
-                if !fits(next_vectors)? {
+                if !fits(&facts[start..=start + len])? {
                     vector_stopped = true;
                     break;
                 }
                 len += 1;
-                vectors = next_vectors;
                 bytes = next_bytes;
             }
             if vector_stopped {
@@ -1334,6 +1647,81 @@ fn choose_run(
     Ok(selected.map(|(window, _)| window))
 }
 
+/// Tiered size-ratio fallback for interleaved levels when `choose_run` finds
+/// no adjacent same-level window. Merges adjacent segments across levels only
+/// when either the largest segment is bounded by `ratio * other_bytes` (so a
+/// large base segment is never rewritten for a tiny L0 burst) or the window
+/// contains a compatible incremental DiskANN base graph that can absorb the
+/// smaller neighbors without a full rebuild. Picks the window removing the most
+/// segments, breaking ties by least total input bytes.
+fn choose_tiered_size_ratio_run(
+    facts: &[SegmentFacts],
+    mutation_bytes: u64,
+    policy: SearchOutOfCoreSegmentCompactionPolicy,
+    caps: WindowCaps,
+    fits: &mut dyn FnMut(&[SegmentFacts]) -> Result<bool>,
+    skipped: &mut usize,
+    task: &RuntimeTaskContext,
+) -> Result<Option<Window>> {
+    let fan_in = policy.level_fan_in.get();
+    let ratio = u128::from(policy.level_size_ratio.get().max(2));
+    let byte_limit = policy.max_input_bytes.get().min(caps.bytes);
+    let max_len = policy
+        .max_merge_segments
+        .get()
+        .max(fan_in)
+        .min(caps.sources.max(2));
+    let mut selected: Option<Window> = None;
+    for start in 0..facts.len().saturating_sub(1) {
+        checkpoint(task)?;
+        let mut max_seg = facts[start].bytes;
+        let mut sum_seg = facts[start].bytes;
+        let mut best_for_start: Option<Window> = None;
+        let mut vector_stopped = false;
+        for len in 2..=max_len.min(facts.len() - start) {
+            let seg = facts[start + len - 1];
+            max_seg = max_seg.max(seg.bytes);
+            sum_seg = match sum_seg.checked_add(seg.bytes) {
+                Some(v) => v,
+                None => break,
+            };
+            let slice = &facts[start..start + len];
+            let bytes = window_bytes(slice, mutation_bytes)?;
+            if bytes > byte_limit {
+                break;
+            }
+            let other_bytes = sum_seg.saturating_sub(max_seg);
+            let ratio_ok =
+                other_bytes > 0 && u128::from(max_seg) <= ratio * u128::from(other_bytes);
+            let can_incremental_absorb = len >= 3
+                && slice.iter().any(|s| {
+                    s.diskann
+                        .is_some_and(|d| d.compatible_with_target && d.node_count > 0)
+                });
+            if !ratio_ok && !can_incremental_absorb {
+                continue;
+            }
+            if !fits(slice)? {
+                vector_stopped = true;
+                break;
+            }
+            best_for_start = Some(Window { start, len, bytes });
+        }
+        if vector_stopped {
+            *skipped += 1;
+        }
+        if let Some(window) = best_for_start
+            && selected.as_ref().is_none_or(|current| {
+                window.len > current.len
+                    || (window.len == current.len && window.bytes < current.bytes)
+            })
+        {
+            selected = Some(window);
+        }
+    }
+    Ok(selected)
+}
+
 /// The smallest complete adjacent pair, across levels, within the hard input
 /// limit and the vector build bound.
 fn choose_crisis_pair(
@@ -1341,7 +1729,7 @@ fn choose_crisis_pair(
     mutation_bytes: u64,
     policy: SearchOutOfCoreSegmentCompactionPolicy,
     caps: WindowCaps,
-    fits: &mut dyn FnMut(usize) -> Result<bool>,
+    fits: &mut dyn FnMut(&[SegmentFacts]) -> Result<bool>,
     skipped: &mut usize,
     task: &RuntimeTaskContext,
 ) -> Result<Option<Window>> {
@@ -1353,7 +1741,7 @@ fn choose_crisis_pair(
         if bytes > policy.max_input_bytes.get().min(caps.bytes) {
             continue;
         }
-        if !fits(add_vectors(pair[0].vectors, pair[1].vectors)?)? {
+        if !fits(pair)? {
             *skipped += 1;
             continue;
         }
@@ -1378,6 +1766,7 @@ fn candidate(
     start: usize,
     len: usize,
     source_bytes: u64,
+    #[cfg(feature = "vector-search")] incremental_base_offset: Option<usize>,
 ) -> Result<Selection> {
     let candidates = &reader.manifest.segments[start..start + len];
     let contains_segment = |id| candidates.iter().any(|segment| segment.segment_id == id);
@@ -1438,6 +1827,8 @@ fn candidate(
         logical_documents_digest,
         rewrite_mutations: contains_target,
         source_bytes,
+        #[cfg(feature = "vector-search")]
+        incremental_base_offset,
     })
 }
 
@@ -1545,4 +1936,167 @@ fn segment_bytes(
                 .checked_add(bytes)
                 .ok_or_else(|| HawDBError::Storage("search segment byte count overflows".into()))
         })
+}
+
+#[cfg(all(test, feature = "vector-search"))]
+mod work_cap_tests {
+    use super::*;
+
+    /// One merge is capped by build work, not only by memory: the mapped bound
+    /// alone would admit 556,902 vectors at d = 1024 and the default 128 MiB.
+    #[test]
+    fn merge_selection_is_capped_by_build_work_beside_the_memory_bound() {
+        let backend = hawdb_core::VectorIndexBackend::default();
+        let config = crate::vector_index::diskann_build_config(backend, 128 << 20).unwrap();
+        let limit = VectorBuildLimit {
+            dimension: 1024,
+            metric: hawdb_core::VectorDistance::Cosine,
+            config,
+        };
+        assert!(
+            hawdb_vector_projection::diskann::DiskAnnIndex::build_memory_bound_mapped(
+                MAX_DISKANN_MERGE_VECTORS + 1,
+                1024,
+                config
+            )
+            .is_ok(),
+            "the cap, not memory, must be what refuses this merge"
+        );
+        assert!(limit.fits(MAX_DISKANN_MERGE_VECTORS).unwrap());
+        assert!(!limit.fits(MAX_DISKANN_MERGE_VECTORS + 1).unwrap());
+        assert!(!limit.fits(556_902).unwrap());
+    }
+
+    #[test]
+    fn incremental_merge_selection_enforces_delete_threshold_and_insert_cap() {
+        let backend = hawdb_core::VectorIndexBackend::default();
+        let config = crate::vector_index::diskann_build_config(backend, 128 << 20).unwrap();
+        let limit = VectorBuildLimit {
+            dimension: 1024,
+            metric: hawdb_core::VectorDistance::Cosine,
+            config,
+        };
+        let make_base = |live: usize| SegmentFacts {
+            level: 1,
+            bytes: 1_000_000,
+            vectors: 100_000,
+            has_target: live < 100_000,
+            diskann: Some(DiskAnnSegmentFacts {
+                node_count: 100_000,
+                live_vectors: live,
+                compatible_with_target: true,
+            }),
+        };
+        let make_small = |vectors: usize| SegmentFacts {
+            level: 0,
+            bytes: 10_000,
+            vectors,
+            has_target: false,
+            diskann: Some(DiskAnnSegmentFacts {
+                node_count: vectors,
+                live_vectors: vectors,
+                compatible_with_target: true,
+            }),
+        };
+
+        // 100K base + 1K small layer with 24,999 deleted (< 25%) -> incremental admitted.
+        let under_threshold = [make_base(75_001), make_small(1_000)];
+        assert_eq!(
+            limit.select_incremental_base(&under_threshold).unwrap(),
+            Some(0)
+        );
+        assert!(limit.fits_window(&under_threshold).unwrap());
+
+        // 25,000 deleted (25%) -> falls back to MAX_DISKANN_MERGE_VECTORS and refuses
+        // rather than silently rebuilding 100K on one thread.
+        let at_threshold = [make_base(75_000), make_small(1_000)];
+        assert_eq!(limit.select_incremental_base(&at_threshold).unwrap(), None);
+        assert!(!limit.fits_window(&at_threshold).unwrap());
+
+        // Insert count at cap (32,768) -> admitted; above cap (32,769) -> refused.
+        let at_insert_cap = [
+            make_base(100_000),
+            make_small(MAX_DISKANN_INCREMENTAL_INSERT_VECTORS),
+        ];
+        assert_eq!(
+            limit.select_incremental_base(&at_insert_cap).unwrap(),
+            Some(0)
+        );
+        assert!(limit.fits_window(&at_insert_cap).unwrap());
+
+        let over_insert_cap = [
+            make_base(100_000),
+            make_small(MAX_DISKANN_INCREMENTAL_INSERT_VECTORS + 1),
+        ];
+        assert_eq!(
+            limit.select_incremental_base(&over_insert_cap).unwrap(),
+            None
+        );
+        assert!(!limit.fits_window(&over_insert_cap).unwrap());
+    }
+
+    #[test]
+    fn tiered_size_ratio_selects_interleaved_levels_without_waiting_for_crisis() {
+        let policy = SearchOutOfCoreSegmentCompactionPolicy::default();
+        let make = |level: u32, bytes: u64| SegmentFacts {
+            level,
+            bytes,
+            vectors: 100,
+            has_target: false,
+            diskann: None,
+        };
+        let mb = 1024 * 1024;
+        // Interleaved levels (< crisis_segment_count=16) so `choose_run` finds no
+        // adjacent same-level window, while bounded size-ratio picks the middle run.
+        let facts = [
+            make(2, 10 * mb),
+            make(0, mb),
+            make(1, 2 * mb),
+            make(0, mb),
+            make(1, 2 * mb),
+            make(0, mb),
+            make(2, 10 * mb),
+            make(0, mb),
+        ];
+        let mut skipped = 0;
+        let window = choose(
+            &facts,
+            0,
+            policy,
+            WindowCaps::NONE,
+            &mut |_| Ok(true),
+            &mut skipped,
+            &RuntimeTaskContext::default(),
+        )
+        .unwrap()
+        .expect("tiered fallback should compact interleaved segments");
+        assert!(
+            window.len >= 4,
+            "expected wide tiered window, got {window:?}"
+        );
+
+        // A giant base next to a single tiny segment must NOT trigger a rewrite
+        // when no ratio-bounded window exists.
+        let skewed = [
+            make(3, 200 * mb),
+            make(0, 50 * 1024),
+            make(3, 200 * mb),
+            make(1, 50 * 1024),
+            make(3, 200 * mb),
+            make(0, 50 * 1024),
+            make(3, 200 * mb),
+            make(1, 50 * 1024),
+        ];
+        let skewed_window = choose(
+            &skewed,
+            0,
+            policy,
+            WindowCaps::NONE,
+            &mut |_| Ok(true),
+            &mut skipped,
+            &RuntimeTaskContext::default(),
+        )
+        .unwrap();
+        assert_eq!(skewed_window, None);
+    }
 }

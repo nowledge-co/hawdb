@@ -6,7 +6,9 @@
 use super::*;
 use hawdb_storage::file_io::File;
 use hawdb_vector_projection::diskann::{
-    search_diskann, DiskAnnArtifactIdentity, DiskAnnRead, DiskAnnSearchOptions, FileDiskAnn,
+    search_diskann_with_scratch, DiskAnnArtifactIdentity, DiskAnnDistanceScratch,
+    DiskAnnRaBitQView, DiskAnnRead, DiskAnnScalarType, DiskAnnSearchOptions, DiskAnnSearchScratch,
+    FileDiskAnn,
 };
 use hawdb_vector_projection::{
     ProjectionError, ProjectionHit, ProjectionIdentity, ProjectionSearchReport,
@@ -67,8 +69,56 @@ impl<R> GraphProjection<R> {
         })
     }
 
+    pub(super) fn is_float16(&self) -> bool {
+        self.graph.metadata().scalar_type == DiskAnnScalarType::Float16
+    }
+
     pub(super) fn metric(&self) -> hawdb_core::VectorDistance {
         self.graph.metadata().metric
+    }
+
+    pub(super) fn base_source(&self) -> hawdb_vector_projection::diskann::DiskAnnBaseSource {
+        self.graph.base_source()
+    }
+
+    pub(in crate::out_of_core) fn read_embedding_by_id(
+        &self,
+        id: u64,
+        out: &mut Vec<f32>,
+        task: Option<&hawdb_core::RuntimeTaskContext>,
+    ) -> hawdb_vector_projection::Result<bool> {
+        self.graph.read_embedding_by_id(id, out, task)
+    }
+
+    pub(in crate::out_of_core) fn open_resumable_cursor(
+        &self,
+        query: &[f32],
+        allowed_ids: Option<Vec<u64>>,
+        options: hawdb_vector_projection::diskann::DiskAnnResumableCursorOptions,
+        task: Option<&hawdb_core::RuntimeTaskContext>,
+    ) -> hawdb_vector_projection::Result<hawdb_vector_projection::diskann::DiskAnnResumableCursor>
+    {
+        hawdb_vector_projection::diskann::DiskAnnResumableCursor::new(
+            &self.graph,
+            query,
+            allowed_ids,
+            options,
+            task,
+        )
+    }
+
+    pub(in crate::out_of_core) fn next_resumable_cursor_batch(
+        &self,
+        cursor: &mut hawdb_vector_projection::diskann::DiskAnnResumableCursor,
+        expected_snapshot_identity: &str,
+        batch_size: usize,
+        task: Option<&hawdb_core::RuntimeTaskContext>,
+    ) -> hawdb_vector_projection::Result<hawdb_vector_projection::diskann::DiskAnnCursorBatch> {
+        cursor.next_batch(&self.graph, expected_snapshot_identity, batch_size, task)
+    }
+
+    pub(super) fn release_pages(&self) {
+        self.graph.release_pages();
     }
 
     pub(super) fn parameters(&self) -> Parameters {
@@ -116,6 +166,7 @@ impl<R> GraphProjection<R> {
         options: ProjectionSearchOptions<'_>,
         navigation_beam: usize,
         result_bound: Option<f64>,
+        search_scratch: &mut DiskAnnSearchScratch,
     ) -> hawdb_vector_projection::Result<ProjectionSearchOutput> {
         // Validate explicit ISA requests, but report the shared Float64 distance
         // kernel actually used by graph traversal rather than a RaBitQ scanner.
@@ -138,7 +189,178 @@ impl<R> GraphProjection<R> {
                 required: conversion_bytes,
                 available: options.max_working_bytes,
             })?;
-        let output = search_diskann(
+        if self.graph.metadata().scalar_type == DiskAnnScalarType::Float16 {
+            let coarse_linear_max_eligible = f16_coarse_linear_max_eligible();
+            let doc_count = self.graph.len();
+            let eligible = options
+                .candidates
+                .map_or(doc_count, |candidates| candidates.ids.len());
+            if top_k > 0 && doc_count > 0 && eligible > 0 && eligible <= top_k {
+                #[cfg(test)]
+                F16_DIRECT_PREAD_CALLS.with(|count| count.set(count.get() + 1));
+                let prepared = hawdb_core::vector::PreparedVectorQuery::new(query)
+                    .map_err(|error| ProjectionError::InvalidVector(error.to_string()))?;
+                let mut scratch = DiskAnnDistanceScratch::default();
+                let mut hits = Vec::with_capacity(eligible);
+                let mut pending = [0u32; 4];
+                let mut pending_len = 0usize;
+                let flush = |pending: &mut [u32; 4],
+                             pending_len: &mut usize,
+                             scratch: &mut DiskAnnDistanceScratch,
+                             hits: &mut Vec<ProjectionHit>|
+                 -> hawdb_vector_projection::Result<()> {
+                    if *pending_len == 4 {
+                        let distances = self.graph.distances_prepared_with_scratch(
+                            &prepared,
+                            *pending,
+                            scratch,
+                            options.task_context,
+                        )?;
+                        for (&ord, dist) in pending.iter().zip(distances) {
+                            hits.push(ProjectionHit {
+                                id: u64::from(ord),
+                                score: projection_score(self.metric(), dist),
+                            });
+                        }
+                    } else {
+                        for &ord in &pending[..*pending_len] {
+                            let dist = self.graph.distance_prepared_with_scratch(
+                                &prepared,
+                                ord,
+                                scratch,
+                                options.task_context,
+                            )?;
+                            hits.push(ProjectionHit {
+                                id: u64::from(ord),
+                                score: projection_score(self.metric(), dist),
+                            });
+                        }
+                    }
+                    *pending_len = 0;
+                    Ok(())
+                };
+                if let Some(candidates) = options.candidates {
+                    for &id in candidates.ids {
+                        if (id as usize) < doc_count {
+                            pending[pending_len] = id as u32;
+                            pending_len += 1;
+                            if pending_len == 4 {
+                                flush(&mut pending, &mut pending_len, &mut scratch, &mut hits)?;
+                            }
+                        }
+                    }
+                } else {
+                    for ordinal in 0..doc_count as u32 {
+                        pending[pending_len] = ordinal;
+                        pending_len += 1;
+                        if pending_len == 4 {
+                            flush(&mut pending, &mut pending_len, &mut scratch, &mut hits)?;
+                        }
+                    }
+                }
+                if pending_len != 0 {
+                    flush(&mut pending, &mut pending_len, &mut scratch, &mut hits)?;
+                }
+                hits.sort_by(|left, right| {
+                    right
+                        .score
+                        .total_cmp(&left.score)
+                        .then_with(|| left.id.cmp(&right.id))
+                });
+                hits.truncate(top_k);
+                let candidate_count = hits.len();
+                return Ok(ProjectionSearchOutput {
+                    hits,
+                    report: ProjectionSearchReport {
+                        metric: self.metric().into(),
+                        kernel,
+                        worker_count: 1,
+                        segment_count: 1,
+                        scanned_segment_count: 1,
+                        document_count: doc_count,
+                        scored_document_count: candidate_count,
+                        filtered_document_count: doc_count.saturating_sub(candidate_count),
+                        scanned_block_count: 0,
+                        skipped_block_count: 0,
+                        adaptive_exact_scan_count: 1,
+                        payload_bytes_read: (candidate_count as u64)
+                            .saturating_mul((query.len() as u64).saturating_mul(2)),
+                        admitted_working_bytes: options.max_working_bytes,
+                        candidate_count,
+                        candidate_set_exact: options.candidates.map(|value| value.exact),
+                    },
+                });
+            }
+            if top_k > 0
+                && doc_count > 0
+                && eligible > top_k
+                && eligible <= coarse_linear_max_eligible
+            {
+                #[cfg(test)]
+                F16_COARSE_LINEAR_CALLS.with(|count| count.set(count.get() + 1));
+                let coarse = self.graph.coarse_rabitq()?.ok_or_else(|| {
+                    ProjectionError::CorruptArtifact(
+                        "float16 DiskANN artifact is missing embedded RaBitQ coarse section".into(),
+                    )
+                })?;
+                let coarse_options =
+                    options.with_max_parallelism(std::num::NonZeroUsize::new(1).expect("nonzero"));
+                return coarse.search(query, top_k, coarse_options);
+            }
+            #[cfg(test)]
+            F16_GRAPH_TRAVERSAL_CALLS.with(|count| count.set(count.get() + 1));
+            let view = DiskAnnRaBitQView::new(&self.graph, query)?;
+            let output = search_diskann_with_scratch(
+                &view,
+                query,
+                top_k,
+                options.candidates,
+                DiskAnnSearchOptions {
+                    beam_width: top_k.max(navigation_beam),
+                    max_working_bytes,
+                    task: options.task_context,
+                    // Approximate RaBitQ distances do not obey exact bounds; f16 rerank follows.
+                    result_bound: None,
+                    ..Default::default()
+                },
+                search_scratch,
+            )?;
+            let report = output.report;
+            let payload_bytes_read = (report.visited_nodes as u64)
+                .saturating_mul(8)
+                .saturating_add((report.id_lookup_steps as u64).saturating_mul(8))
+                .saturating_add((report.neighbor_reads as u64).saturating_mul(4))
+                .saturating_add((report.expanded_nodes as u64).saturating_mul(4));
+            let candidate_count = output.hits.len();
+            return Ok(ProjectionSearchOutput {
+                hits: output
+                    .hits
+                    .into_iter()
+                    .map(|hit| ProjectionHit {
+                        id: hit.id,
+                        score: projection_score(self.metric(), hit.distance),
+                    })
+                    .collect(),
+                report: ProjectionSearchReport {
+                    metric: self.metric().into(),
+                    kernel,
+                    worker_count: 1,
+                    segment_count: 1,
+                    scanned_segment_count: usize::from(report.visited_nodes != 0),
+                    document_count: self.graph.len(),
+                    scored_document_count: report.distance_comparisons,
+                    filtered_document_count: report.bridge_nodes,
+                    scanned_block_count: report.expanded_nodes,
+                    skipped_block_count: 0,
+                    adaptive_exact_scan_count: usize::from(report.adaptive_exact_scan),
+                    payload_bytes_read,
+                    admitted_working_bytes: options.max_working_bytes,
+                    candidate_count,
+                    candidate_set_exact: options.candidates.map(|value| value.exact),
+                },
+            });
+        }
+        let output = search_diskann_with_scratch(
             &self.graph,
             query,
             top_k,
@@ -150,6 +372,7 @@ impl<R> GraphProjection<R> {
                 result_bound,
                 ..Default::default()
             },
+            search_scratch,
         )?;
         let report = output.report;
         let payload_bytes_read = (report.visited_nodes as u64)
@@ -195,6 +418,7 @@ impl<R> GraphProjection<R> {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(super) fn open(
     root: &Path,
     active: &SearchOutOfCoreManifestBody,
@@ -202,6 +426,7 @@ pub(super) fn open(
     admission: Option<&ReadAdmission<'_>>,
     max_read_bytes: u64,
     captured_file: Option<File>,
+    lazy_verify: bool,
 ) -> Result<Projection> {
     let expected = DiskAnnArtifactIdentity {
         binding_digest: super::embedding_identity_digest(
@@ -251,15 +476,26 @@ pub(super) fn open(
             ));
         }
         let path = OwnedPath::join(root, Path::new(name), admission.memory, admission.task)?;
+        let captured_none = captured_file.is_none();
         let file = match captured_file {
-            Some(file) => {
-                admission.visit_file_bound(file, length, checksum, max_read_bytes, |_| Ok(()))?
-            }
+            Some(file) => super::validate_captured_vector_file(
+                file,
+                manifest.objects.rabitq.map(|object| object.reference()),
+                length,
+                checksum,
+                admission,
+                max_read_bytes,
+            )?,
+            None if lazy_verify => admission.open_bound_length(&path, length, max_read_bytes)?,
             None => admission.visit_bound(&path, length, checksum, max_read_bytes, |_| Ok(()))?,
         };
         let file = admission.pin_bound_file(file, length, max_read_bytes)?;
-        let graph = FileDiskAnn::open_admitted_file(file, expected, admission)
-            .map_err(vector_projection_error)?;
+        let graph = if lazy_verify && captured_none {
+            FileDiskAnn::open_lazy_admitted_file(file, expected, admission)
+        } else {
+            FileDiskAnn::open_admitted_file(file, expected, admission)
+        }
+        .map_err(vector_projection_error)?;
         validate(active, manifest, &graph, Some(admission))?;
         Projection::AdmittedDiskAnn(Box::new(GraphProjection {
             graph,
@@ -270,16 +506,20 @@ pub(super) fn open(
             _memory: identity_memory,
         }))
     } else {
-        if captured_file.is_none() {
-            super::super::verify_rabitq_artifact(root, manifest)?;
+        let graph = match captured_file {
+            Some(file) => FileDiskAnn::open_file(file, expected),
+            None if lazy_verify => {
+                let file = File::open(root.join(name))?;
+                if file.metadata()?.len() != length {
+                    return Err(invalid("graph artifact length differs from its manifest"));
+                }
+                FileDiskAnn::open_lazy_file(file, expected)
+            }
+            None => {
+                super::super::verify_rabitq_artifact(root, manifest)?;
+                FileDiskAnn::open_file(File::open(root.join(name))?, expected)
+            }
         }
-        let graph = FileDiskAnn::open_file(
-            match captured_file {
-                Some(file) => file,
-                None => File::open(root.join(name))?,
-            },
-            expected,
-        )
         .map_err(vector_projection_error)?;
         validate(active, manifest, &graph, None)?;
         Projection::DiskAnn(Box::new(GraphProjection {
@@ -348,4 +588,58 @@ fn validate<R>(
 
 fn invalid(message: &str) -> HawDBError {
     HawDBError::StorageIntegrity(format!("search DiskANN: {message}"))
+}
+
+const DEFAULT_F16_COARSE_LINEAR_MAX_ELIGIBLE: usize = 65_536;
+
+#[cfg(test)]
+std::thread_local! {
+    static F16_COARSE_LINEAR_MAX_ELIGIBLE_OVERRIDE: std::cell::Cell<Option<usize>> =
+        const { std::cell::Cell::new(None) };
+    static F16_DIRECT_PREAD_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static F16_COARSE_LINEAR_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static F16_GRAPH_TRAVERSAL_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+fn f16_coarse_linear_max_eligible() -> usize {
+    #[cfg(test)]
+    if let Some(limit) = F16_COARSE_LINEAR_MAX_ELIGIBLE_OVERRIDE.with(|slot| slot.get()) {
+        return limit;
+    }
+    DEFAULT_F16_COARSE_LINEAR_MAX_ELIGIBLE
+}
+
+#[cfg(test)]
+pub(in crate::out_of_core) struct F16CoarseLimitGuard(Option<usize>);
+
+#[cfg(test)]
+impl Drop for F16CoarseLimitGuard {
+    fn drop(&mut self) {
+        F16_COARSE_LINEAR_MAX_ELIGIBLE_OVERRIDE.with(|slot| slot.set(self.0));
+    }
+}
+
+#[cfg(test)]
+pub(in crate::out_of_core) fn override_f16_coarse_linear_max_eligible_for_tests(
+    limit: usize,
+) -> F16CoarseLimitGuard {
+    reset_f16_tier_calls_for_tests();
+    let previous = F16_COARSE_LINEAR_MAX_ELIGIBLE_OVERRIDE.with(|slot| slot.replace(Some(limit)));
+    F16CoarseLimitGuard(previous)
+}
+
+#[cfg(test)]
+pub(in crate::out_of_core) fn reset_f16_tier_calls_for_tests() {
+    F16_DIRECT_PREAD_CALLS.with(|count| count.set(0));
+    F16_COARSE_LINEAR_CALLS.with(|count| count.set(0));
+    F16_GRAPH_TRAVERSAL_CALLS.with(|count| count.set(0));
+}
+
+#[cfg(test)]
+pub(in crate::out_of_core) fn f16_tier_calls_for_tests() -> (usize, usize, usize) {
+    (
+        F16_DIRECT_PREAD_CALLS.with(|count| count.get()),
+        F16_COARSE_LINEAR_CALLS.with(|count| count.get()),
+        F16_GRAPH_TRAVERSAL_CALLS.with(|count| count.get()),
+    )
 }

@@ -642,6 +642,7 @@ fn string_array_field(value: &serde_json::Value, field: &str) -> Result<Vec<Stri
 fn error_class(error: &HawDBError) -> &'static str {
     match error {
         HawDBError::UnsupportedStorageFormat(_) => "unsupported_storage_format",
+        HawDBError::StorageUpgrade(_) => "storage_upgrade",
         HawDBError::Parse(_) => "parse",
         HawDBError::Semantic(_) => "semantic",
         HawDBError::Storage(_)
@@ -660,6 +661,7 @@ fn error_class(error: &HawDBError) -> &'static str {
             ..
         }
         | HawDBError::FileDescriptors(_)
+        | HawDBError::DiskCapacity(_)
         | HawDBError::StorageIntegrity(_)
         | HawDBError::WalRecoveryIo { .. }
         | HawDBError::PublishOutcomeUnknown { .. }
@@ -694,6 +696,7 @@ fn error_class(error: &HawDBError) -> &'static str {
         | HawDBError::SearchProjectionRebuildRefused { .. }
         | HawDBError::SearchProjectionRebuildRequired { .. }
         | HawDBError::SearchProjectionOwnershipMarkerCorrupt { .. }
+        | HawDBError::SearchProjectionIntegrity { .. }
         | HawDBError::SearchProjectionOwnershipMismatch { .. }
         | HawDBError::SearchProjectionEpochAdvanceRefused { .. }
         | HawDBError::SearchProjectionPrefixBehindSource { .. }

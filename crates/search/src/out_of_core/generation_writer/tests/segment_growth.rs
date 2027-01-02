@@ -407,6 +407,7 @@ fn modelled(level: u32, bytes: u64, vectors: usize) -> super::super::compaction:
         bytes,
         vectors,
         has_target: false,
+        diskann: None,
     }
 }
 
@@ -418,7 +419,9 @@ fn model_merge(
     vector_bound: usize,
 ) -> bool {
     let task = hawdb_core::RuntimeTaskContext::default();
-    let mut fits = |vectors: usize| Ok(vectors <= vector_bound);
+    let mut fits = |slice: &[super::super::compaction::SegmentFacts]| {
+        Ok(slice.iter().map(|segment| segment.vectors).sum::<usize>() <= vector_bound)
+    };
     let Some(window) = super::super::compaction::choose(
         segments,
         0,
@@ -451,7 +454,7 @@ const MANIFEST_BYTES_PER_SEGMENT: usize = 2_190;
 
 /// The production selector over a modelled manifest, for Mem's cadence and
 /// for a spike above it, with and without a binding DiskANN
-/// bound (#2116: 30,775 vectors fit the default 128 MiB budget at d = 1024).
+/// bound (#2116; one merge is capped at `MAX_DISKANN_MERGE_VECTORS` = 32,768 vectors of build work, while the mapped memory bound alone would admit 556,902 at the default 128 MiB budget and d = 1024).
 #[test]
 fn modelled_mem_cadence_stays_bounded_with_and_without_the_vector_bound() {
     modelled_cadence(240); // two hours of 30 s ticks
@@ -462,7 +465,11 @@ fn modelled_cadence(ticks: usize) {
     for (name, arrivals, vector_bound) in [
         ("mem", &[20usize, 30, 40, 50, 35, 25][..], usize::MAX),
         ("spike", &[50, 120, 50, 120][..], usize::MAX),
-        ("diskann-1024", &[20, 30, 40, 50, 35, 25][..], 30_775),
+        (
+            "diskann-1024",
+            &[20, 30, 40, 50, 35, 25][..],
+            super::super::compaction::MAX_DISKANN_MERGE_VECTORS,
+        ),
     ] {
         let mut segments = vec![modelled(0, 40_000, 1)];
         let (mut documents, mut peak, mut terminal_peak) = (1usize, 0usize, 0usize);
@@ -539,7 +546,7 @@ fn diskann_terminal_segments_stay_bounded_by_the_data_at_1024_dimensions() {
     let config = crate::vector_index::diskann_build_config(backend, usize::MAX).unwrap();
     let options = SearchOutOfCoreGenerationBuildOptions {
         rabitq_build_memory_bytes: NonZeroUsize::new(
-            hawdb_vector_projection::diskann::DiskAnnIndex::build_memory_bound(
+            hawdb_vector_projection::diskann::DiskAnnIndex::build_memory_bound_mapped(
                 FITTING, DIMENSION, config,
             )
             .unwrap(),
@@ -1039,4 +1046,136 @@ mod long {
     fn modelled_day_of_mem_cadence() {
         modelled_cadence(2_880); // 24 hours of 30 s ticks
     }
+}
+
+/// The memory-mapped build bound: at the default 128 MiB budget and d = 1024
+/// exactly 556,902 vectors fit (30,775 when the build copied every vector onto
+/// the heap). The selector additionally caps one merge at
+/// `MAX_DISKANN_MERGE_VECTORS` (see `compaction::work_cap_tests`).
+#[test]
+#[cfg(feature = "vector-search")]
+fn mapped_diskann_bound_at_default_budget_and_mem_dimension() {
+    let backend = SearchOutOfCoreGenerationBuildOptions::default()
+        .vector_backend
+        .unwrap();
+    let config = crate::vector_index::diskann_build_config(backend, 128 << 20).unwrap();
+    let bound = hawdb_vector_projection::diskann::DiskAnnIndex::build_memory_bound_mapped;
+    assert!(bound(556_902, 1024, config).is_ok());
+    assert!(bound(556_903, 1024, config).is_err());
+}
+
+#[test]
+#[cfg(feature = "vector-search")]
+fn modelled_diskann_incremental_merges_small_layers_into_100k_base() {
+    let policy = SearchOutOfCoreSegmentCompactionPolicy::default();
+    let backend = SearchOutOfCoreGenerationBuildOptions::default()
+        .vector_backend
+        .unwrap();
+    let config = crate::vector_index::diskann_build_config(backend, 128 << 20).unwrap();
+    let task = hawdb_core::RuntimeTaskContext::default();
+
+    let diskann_fact =
+        |vectors: usize, live: usize| super::super::compaction::DiskAnnSegmentFacts {
+            node_count: vectors,
+            live_vectors: live,
+            compatible_with_target: true,
+        };
+    let seg = |level: u32, vectors: usize, live: usize| super::super::compaction::SegmentFacts {
+        level,
+        bytes: (vectors as u64) * 4_096,
+        vectors,
+        has_target: live < vectors,
+        diskann: Some(diskann_fact(vectors, live)),
+    };
+
+    let mut fits = |slice: &[super::super::compaction::SegmentFacts]| {
+        let mut best: Option<(usize, usize, usize)> = None;
+        for (idx, fact) in slice.iter().enumerate() {
+            if let Some(df) = fact.diskann
+                && df.compatible_with_target
+                && best.is_none_or(|(_, n, _)| df.node_count > n)
+            {
+                best = Some((idx, df.node_count, df.live_vectors));
+            }
+        }
+        if let Some((base_idx, node_count, live)) = best {
+            let deleted = node_count.saturating_sub(live);
+            let insert_count: usize = slice
+                .iter()
+                .enumerate()
+                .filter(|(i, _)| *i != base_idx)
+                .map(|(_, s)| s.vectors)
+                .sum();
+            if deleted.saturating_mul(4) < node_count
+                && insert_count <= super::super::compaction::MAX_DISKANN_INCREMENTAL_INSERT_VECTORS
+                && hawdb_vector_projection::diskann::DiskAnnIndex::build_memory_bound_incremental_mapped(
+                    node_count,
+                    live,
+                    insert_count,
+                    1024,
+                    config,
+                )
+                .is_ok()
+            {
+                return Ok(true);
+            }
+        }
+        let total: usize = slice.iter().map(|s| s.vectors).sum();
+        Ok(total <= super::super::compaction::MAX_DISKANN_MERGE_VECTORS)
+    };
+
+    // Same-level merge of `100K@L1` + `1K@L1` (`level_fan_in = 2`, within L1 byte cap
+    // 512 MiB) merges incrementally into one `101K@L2` segment instead of being
+    // blocked by `MAX_DISKANN_MERGE_VECTORS = 32_768`.
+    let fan_in_2 = SearchOutOfCoreSegmentCompactionPolicy::new(
+        std::num::NonZeroUsize::new(2).unwrap(),
+        std::num::NonZeroU64::new(2 << 30).unwrap(),
+    )
+    .unwrap();
+    let mut segments = vec![seg(1, 100_000, 100_000), seg(1, 1_000, 1_000)];
+    let window = super::super::compaction::choose(
+        &segments,
+        0,
+        fan_in_2,
+        super::super::compaction::WindowCaps::NONE,
+        &mut fits,
+        &mut 0,
+        &task,
+    )
+    .unwrap()
+    .expect("100K + 1K pair must be admitted incrementally");
+    assert_eq!((window.start, window.len), (0, 2));
+
+    // With default policy (`crisis_segment_count = 16`), 100K base + 15 1K L0 layers
+    // converges far below the crisis threshold instead of stalling.
+    segments = vec![seg(1, 100_000, 100_000)];
+    for _ in 0..15 {
+        segments.push(seg(0, 1_000, 1_000));
+    }
+    let mut rounds = 0usize;
+    while let Some(window) = super::super::compaction::choose(
+        &segments,
+        0,
+        policy,
+        super::super::compaction::WindowCaps::NONE,
+        &mut fits,
+        &mut 0,
+        &task,
+    )
+    .unwrap()
+    {
+        let range = window.start..window.start + window.len;
+        let level = segments[range.clone()]
+            .iter()
+            .map(|s| s.level)
+            .max()
+            .unwrap();
+        let target = (level + 1).min((policy.level_count().get() - 1).max(level));
+        let vectors: usize = segments[range.clone()].iter().map(|s| s.vectors).sum();
+        segments.splice(range, [seg(target, vectors, vectors)]);
+        rounds += 1;
+        assert!(rounds < 32);
+    }
+    assert!(segments.len() <= 2);
+    assert_eq!(segments.iter().map(|s| s.vectors).sum::<usize>(), 115_000);
 }

@@ -30,19 +30,25 @@ use hawdb::{
     HawDBError, ProcessMemoryProfile, ProcessMemorySnapshot, ProductionEvidenceBinding,
     ProductionQualificationIdentity, QueryStreamOptions, RelationalIndexMode,
     StoragePressureSnapshot, StorageRecoveryReport, StorageResidencyMode, StorageResidencyReport,
-    Value, WalGroupCommitActivation, WalGroupCommitConfig, WalGroupCommitSnapshot,
+    TransactionRetryReason, Value, WalGroupCommitActivation, WalGroupCommitConfig,
+    WalGroupCommitSnapshot,
 };
 use serde::Serialize;
 use sha2::{Digest, Sha256};
 use std::collections::BTreeSet;
 use std::path::PathBuf;
 use std::sync::{Arc, Barrier};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 pub const PRODUCTION_CONTENT_STORE_MUTATION_QUALIFICATION_PROTOCOL: &str =
     "hawdb-production-content-store-mutation-qualification-v1";
 pub const PRODUCTION_CONTENT_STORE_WRITER_MATRIX: [usize; 4] = [1, 4, 8, 10];
 pub const MAX_PRODUCTION_COMMIT_P95_REGRESSION_PER_MILLION: u32 = 50_000;
+/// Bounded retries for a single worker transaction aborted with
+/// `HawDBError::TransactionRetryRequired` (for example a transient deadlock
+/// or snapshot change across concurrent writers).
+pub const MAX_PRODUCTION_MUTATION_TX_RETRIES: u32 = 8;
+const PRODUCTION_MUTATION_TX_RETRY_BACKOFF: Duration = Duration::from_millis(5);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -140,6 +146,8 @@ pub struct ProductionContentStoreMutationRunEvidence {
     pub parameter_sha256: String,
     pub statement_latency_micros: u64,
     pub commit_latency_micros: u64,
+    pub retryable_retries: u64,
+    pub deadlock_retries: u64,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -208,6 +216,8 @@ pub struct ProductionContentStoreWalGroupEvidence {
 pub struct ProductionContentStoreMutationCaseReport {
     pub writer_count: usize,
     pub operation_count: usize,
+    pub retryable_retries: u64,
+    pub deadlock_retries: u64,
     pub initial_commit_epoch: u64,
     pub committed_epoch: u64,
     pub insert_statement_latency: LatencyPercentiles,
@@ -459,9 +469,13 @@ fn run_case(
     blocker_codes.sort();
     blocker_codes.dedup();
 
+    let retryable_retries = runs.iter().map(|run| run.retryable_retries).sum();
+    let deadlock_retries = runs.iter().map(|run| run.deadlock_retries).sum();
     Ok(ProductionContentStoreMutationCaseReport {
         writer_count: case.writer_count,
         operation_count: runs.len(),
+        retryable_retries,
+        deadlock_retries,
         initial_commit_epoch,
         committed_epoch,
         insert_statement_latency: insert_statement,
@@ -506,12 +520,26 @@ fn execute_worker(
                 operation.statement_name
             ))
         })?;
-        let mut transaction = database.begin_transaction(ConcurrentTransactionOptions::default())?;
-        let statement_started = Instant::now();
-        transaction.query_sql_with_params(&statement.sql, &operation.parameters)?;
-        let statement_latency_micros = elapsed_micros(statement_started);
-        let commit_started = Instant::now();
-        transaction.commit()?;
+        let (
+            (statement_latency_micros, commit_latency_micros),
+            retryable_retries,
+            deadlock_retries,
+        ) = retry_transaction_operation(
+            writer_index,
+            MAX_PRODUCTION_MUTATION_TX_RETRIES,
+            PRODUCTION_MUTATION_TX_RETRY_BACKOFF,
+            || {
+                let mut transaction =
+                    database.begin_transaction(ConcurrentTransactionOptions::default())?;
+                let statement_started = Instant::now();
+                transaction.query_sql_with_params(&statement.sql, &operation.parameters)?;
+                let statement_latency_micros = elapsed_micros(statement_started);
+                let commit_started = Instant::now();
+                transaction.commit()?;
+                Ok((statement_latency_micros, elapsed_micros(commit_started)))
+            },
+            std::thread::sleep,
+        )?;
         runs.push(ProductionContentStoreMutationRunEvidence {
             writer_index,
             operation_index,
@@ -520,10 +548,48 @@ fn execute_worker(
             statement_sha256: statement_digest(&statement.sql),
             parameter_sha256: parameter_digest(&operation.parameters),
             statement_latency_micros,
-            commit_latency_micros: elapsed_micros(commit_started),
+            commit_latency_micros,
+            retryable_retries,
+            deadlock_retries,
         });
     }
     Ok(runs)
+}
+
+/// Runs one transactional operation with bounded backoff retries on
+/// `HawDBError::TransactionRetryRequired`. All other errors fail immediately.
+/// Returns the operation output alongside `(retryable_retries, deadlock_retries)`.
+fn retry_transaction_operation<T>(
+    writer_index: usize,
+    max_retries: u32,
+    base_backoff: Duration,
+    mut attempt: impl FnMut() -> Result<T, HawDBError>,
+    mut sleep: impl FnMut(Duration),
+) -> Result<(T, u64, u64), HawDBError> {
+    let mut retryable_retries = 0u64;
+    let mut deadlock_retries = 0u64;
+    loop {
+        match attempt() {
+            Ok(value) => return Ok((value, retryable_retries, deadlock_retries)),
+            Err(error) => {
+                let HawDBError::TransactionRetryRequired(ref retry) = error else {
+                    return Err(error);
+                };
+                if retryable_retries >= u64::from(max_retries) {
+                    return Err(error);
+                }
+                retryable_retries += 1;
+                if matches!(retry.reason, TransactionRetryReason::Deadlock { .. }) {
+                    deadlock_retries += 1;
+                }
+                let jitter_ms = (writer_index as u64 % 5) + 1;
+                let delay = base_backoff
+                    .saturating_mul(retryable_retries as u32)
+                    .saturating_add(Duration::from_millis(jitter_ms));
+                sleep(delay);
+            }
+        }
+    }
 }
 
 fn verify_cases(
@@ -1346,6 +1412,20 @@ mod tests {
         for case in &report.cases {
             assert_eq!(case.operation_count, case.writer_count * 2);
             assert_eq!(
+                case.retryable_retries,
+                case.runs
+                    .iter()
+                    .map(|run| run.retryable_retries)
+                    .sum::<u64>()
+            );
+            assert_eq!(
+                case.deadlock_retries,
+                case.runs
+                    .iter()
+                    .map(|run| run.deadlock_retries)
+                    .sum::<u64>()
+            );
+            assert_eq!(
                 case.wal_group.submitted_commits,
                 case.operation_count as u64
             );
@@ -1535,5 +1615,91 @@ mod tests {
             Duration::from_millis(10),
         )
         .unwrap()
+    }
+
+    fn retry_error(reason: TransactionRetryReason) -> HawDBError {
+        HawDBError::TransactionRetryRequired(Box::new(hawdb::TransactionRetryError {
+            transaction_id: 42,
+            reason,
+            already_aborted: false,
+        }))
+    }
+
+    #[test]
+    fn retry_transaction_operation_retries_deadlock_and_snapshot_changed_with_backoff() {
+        let mut attempts = 0usize;
+        let mut sleeps = Vec::new();
+        let (value, retryable, deadlocks) = retry_transaction_operation(
+            2,
+            3,
+            Duration::from_millis(5),
+            || {
+                attempts += 1;
+                match attempts {
+                    1 => Err(retry_error(TransactionRetryReason::Deadlock {
+                        wait_cycle: vec![1, 2, 1],
+                        wait_edges: Vec::new(),
+                    })),
+                    2 => Err(retry_error(TransactionRetryReason::SnapshotChanged {
+                        read_epoch: 10,
+                        committed_epoch: 11,
+                    })),
+                    _ => Ok("committed"),
+                }
+            },
+            |delay| sleeps.push(delay),
+        )
+        .unwrap();
+        assert_eq!(value, "committed");
+        assert_eq!(attempts, 3);
+        assert_eq!(retryable, 2);
+        assert_eq!(deadlocks, 1);
+        assert_eq!(
+            sleeps,
+            vec![Duration::from_millis(8), Duration::from_millis(13)]
+        );
+    }
+
+    #[test]
+    fn retry_transaction_operation_fails_immediately_on_non_retryable_error() {
+        let mut attempts = 0usize;
+        let mut sleeps = 0usize;
+        let err = retry_transaction_operation(
+            0,
+            5,
+            Duration::from_millis(5),
+            || {
+                attempts += 1;
+                Err::<(), _>(HawDBError::Execution("constraint failure".to_string()))
+            },
+            |_| sleeps += 1,
+        )
+        .unwrap_err();
+        assert!(matches!(err, HawDBError::Execution(_)));
+        assert_eq!(attempts, 1);
+        assert_eq!(sleeps, 0);
+    }
+
+    #[test]
+    fn retry_transaction_operation_exhausts_bounded_retries() {
+        let mut attempts = 0usize;
+        let mut sleeps = 0usize;
+        let err = retry_transaction_operation(
+            1,
+            2,
+            Duration::from_millis(5),
+            || {
+                attempts += 1;
+                Err::<(), _>(retry_error(TransactionRetryReason::Deadlock {
+                    wait_cycle: vec![1, 2, 1],
+                    wait_edges: Vec::new(),
+                }))
+            },
+            |_| sleeps += 1,
+        )
+        .unwrap_err();
+        assert!(matches!(err, HawDBError::TransactionRetryRequired(_)));
+        assert_eq!(attempts, 3);
+        assert_eq!(sleeps, 2);
     }
 }

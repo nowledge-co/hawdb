@@ -7,19 +7,19 @@ use super::*;
 use crate::api::query_request::ScoringRequest;
 use hawdb_core::graph_rag::{
     DecayTerm, MissingScoringFeature, ScoreFeature, ScoringCombination, ScoringProgram,
-    ScoringSpec, ScoringTerm,
+    ScoringSpec, ScoringTerm, StabilityModulator, TermTransform, TimestampIntUnit,
 };
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::cell::Cell;
-use std::sync::atomic::{AtomicIsize, AtomicUsize, Ordering};
 
 thread_local! {
     static TRACK: Cell<bool> = const { Cell::new(false) };
+    static LIVE: Cell<usize> = const { Cell::new(0) };
+    static LARGEST: Cell<usize> = const { Cell::new(0) };
+    static ALLOCS: Cell<usize> = const { Cell::new(0) };
+    // Highest net live bytes since the window opened; frees of older blocks go negative.
+    static PEAK: Cell<isize> = const { Cell::new(0) };
 }
-static LIVE: AtomicUsize = AtomicUsize::new(0);
-static LARGEST: AtomicUsize = AtomicUsize::new(0);
-// Highest net live bytes since the window opened; frees of older blocks go negative.
-static PEAK: AtomicIsize = AtomicIsize::new(0);
 
 struct Allocator;
 
@@ -27,9 +27,13 @@ fn allocated(bytes: usize) {
     #[cfg(not(target_arch = "wasm32"))]
     crate::test_heap::allocated(bytes);
     if TRACK.try_with(Cell::get).unwrap_or(false) {
-        let live = LIVE.fetch_add(bytes, Ordering::Relaxed).wrapping_add(bytes);
-        LARGEST.fetch_max(bytes, Ordering::Relaxed);
-        PEAK.fetch_max(live as isize, Ordering::Relaxed);
+        let _ = LIVE.try_with(|live| {
+            let next = live.get().wrapping_add(bytes);
+            live.set(next);
+            let _ = PEAK.try_with(|peak| peak.set(peak.get().max(next as isize)));
+        });
+        let _ = ALLOCS.try_with(|allocs| allocs.set(allocs.get().wrapping_add(1)));
+        let _ = LARGEST.try_with(|largest| largest.set(largest.get().max(bytes)));
     }
 }
 
@@ -37,7 +41,7 @@ fn deallocated(bytes: usize) {
     #[cfg(not(target_arch = "wasm32"))]
     crate::test_heap::freed(bytes);
     if TRACK.try_with(Cell::get).unwrap_or(false) {
-        LIVE.fetch_sub(bytes, Ordering::Relaxed);
+        let _ = LIVE.try_with(|live| live.set(live.get().wrapping_sub(bytes)));
     }
 }
 
@@ -46,6 +50,7 @@ fn deallocated(bytes: usize) {
 // all other unit tests retain ordinary allocation behavior.
 unsafe impl GlobalAlloc for Allocator {
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+        // SAFETY: forwards caller's validated `GlobalAlloc::alloc` contract unchanged to `System`.
         let pointer = unsafe { System.alloc(layout) };
         if !pointer.is_null() {
             allocated(layout.size());
@@ -53,6 +58,7 @@ unsafe impl GlobalAlloc for Allocator {
         pointer
     }
     unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
+        // SAFETY: forwards caller's validated `GlobalAlloc::alloc_zeroed` contract unchanged to `System`.
         let pointer = unsafe { System.alloc_zeroed(layout) };
         if !pointer.is_null() {
             allocated(layout.size());
@@ -60,10 +66,12 @@ unsafe impl GlobalAlloc for Allocator {
         pointer
     }
     unsafe fn dealloc(&self, pointer: *mut u8, layout: Layout) {
+        // SAFETY: forwards caller's validated `GlobalAlloc::dealloc` contract unchanged to `System`.
         unsafe { System.dealloc(pointer, layout) };
         deallocated(layout.size());
     }
     unsafe fn realloc(&self, pointer: *mut u8, layout: Layout, size: usize) -> *mut u8 {
+        // SAFETY: forwards caller's validated `GlobalAlloc::realloc` contract unchanged to `System`.
         let result = unsafe { System.realloc(pointer, layout, size) };
         if !result.is_null() {
             deallocated(layout.size());
@@ -81,18 +89,22 @@ pub(crate) struct Window;
 
 impl Window {
     pub(crate) fn new() -> Self {
-        LIVE.store(0, Ordering::Relaxed);
-        LARGEST.store(0, Ordering::Relaxed);
-        PEAK.store(0, Ordering::Relaxed);
+        LIVE.set(0);
+        LARGEST.set(0);
+        ALLOCS.set(0);
+        PEAK.set(0);
         TRACK.set(true);
         Self
     }
     fn retained(&self) -> usize {
-        LIVE.load(Ordering::Relaxed)
+        LIVE.get()
+    }
+    fn allocations(&self) -> usize {
+        ALLOCS.get()
     }
     /// Highest net live bytes this thread allocated while the window was open.
     pub(crate) fn peak(&self) -> usize {
-        PEAK.load(Ordering::Relaxed).max(0) as usize
+        PEAK.get().max(0) as usize
     }
 }
 
@@ -140,6 +152,53 @@ fn cached(
     trace.warnings.reserve(32);
     trace.warnings.push("retention probe".repeat(32));
     trace.decisions.reserve(128);
+    let scoring_request = ScoringRequest::new(
+        ScoringProgram::new(
+            ScoringCombination::WeightedSum,
+            MissingScoringFeature::Reject,
+            ScoringSpec {
+                terms: vec![ScoringTerm {
+                    weight: 1.0,
+                    feature: ScoreFeature::NodeProperty("importance".repeat(32)),
+                }],
+                decay: vec![DecayTerm {
+                    feature: ScoreFeature::TimestampProperty("updated_at".repeat(32)),
+                    half_life: 1000.0,
+                    min_factor: 0.1,
+                }],
+            },
+        )
+        .unwrap()
+        .with_int_timestamp_unit("updated_at".repeat(32), TimestampIntUnit::Seconds)
+        .unwrap()
+        .with_term_transform(0, TermTransform::Saturating { pivot: 2.0 })
+        .unwrap()
+        .with_decay_stability(
+            0,
+            StabilityModulator {
+                stability_property: "stability".repeat(32),
+                transform: TermTransform::Log1p,
+                gain: 1.5,
+                min_scale: 0.5,
+                max_scale: 4.0,
+            },
+        )
+        .unwrap(),
+        "score".repeat(32),
+        20,
+    )
+    .unwrap()
+    .with_graph_seed_input("seed".repeat(16), "candidate".repeat(16))
+    .unwrap()
+    .with_reference_time_millis(0);
+    let physical_template = hawdb_plan_cypher::PhysicalPlan::ScoringProgramExec {
+        score_column: "score".repeat(32),
+        seed_graph_input: None,
+        program: scoring_request.program().neutral_template(),
+        reference_time_millis: 0,
+        limit: 20,
+        input: Box::new(physical_template),
+    };
     let key = PlanCacheKey {
         normalized_query: query.to_owned(),
         statistics_values: BTreeMap::from([(
@@ -147,61 +206,35 @@ fn cached(
             StatisticsParameterValue::Exact(Value::String("hot-value".repeat(64))),
         )]),
         parameters: parameterized.cache_key().clone(),
-        environment: OptimizerEnvironmentKey {
-            schema: OptimizerSchemaKey::from_catalog(&Catalog::default()),
-            proof_schema: Some(ProofSchemaKey {
+        environment: OptimizerEnvironmentKey(Arc::new(OptimizerEnvironmentData::new(
+            Arc::new(OptimizerSchemaKey::from_catalog(&Catalog::default())),
+            Some(Arc::new(ProofSchemaKey {
                 public_tables: vec![hawdb_core::TableId(7); 32],
                 public_properties: vec![hawdb_core::PropertyId(9); 64],
                 exists: vec![(
                     hawdb_core::ConstraintSubject::Node(LabelId(7)),
                     "required".repeat(32),
                 )],
-            }),
-            statistics_generation: Some(42),
-            ordered_range_indexes: vec![("Memory".into(), "updated_at".into())],
-            ordered_composite_indexes: Some(Arc::new(vec![(
+            })),
+            Some(42),
+            Arc::new(vec![("Memory".into(), "updated_at".into())]),
+            Some(Arc::new(vec![(
                 "Memory".into(),
                 vec![
                     ("space_id".into(), PropertyType::String),
                     ("updated_at".into(), PropertyType::Int),
                 ],
             )])),
-            node_index_size_classes: vec![(LabelId(7), true)],
-        },
+            Arc::new(vec![(LabelId(7), true)]),
+            OptimizerEnvironmentStamps::default(),
+        ))),
         max_optimizer_groups: Some(128),
         access_control: Some(AccessControlPlanCacheKey {
             policy_epoch: 9,
             visibility_property: "visibility".repeat(16),
             visibility_value_count: 4,
         }),
-        scoring: Some(
-            ScoringRequest::new(
-                ScoringProgram::new(
-                    ScoringCombination::WeightedSum,
-                    MissingScoringFeature::Reject,
-                    ScoringSpec {
-                        terms: vec![ScoringTerm {
-                            weight: 1.0,
-                            feature: ScoreFeature::NodeProperty("importance".repeat(32)),
-                        }],
-                        decay: vec![DecayTerm {
-                            feature: ScoreFeature::TimestampProperty("updated_at".repeat(32)),
-                            half_life: 1000.0,
-                            min_factor: 0.1,
-                        }],
-                    },
-                )
-                .unwrap(),
-                "score".repeat(32),
-                20,
-            )
-            .unwrap()
-            .with_graph_seed_input("seed".repeat(16), "candidate".repeat(16))
-            .unwrap()
-            .with_reference_time_millis(0)
-            .bind()
-            .cache_key(),
-        ),
+        scoring: Some(scoring_request.bind().cache_key()),
         point_statistics: Some(PointStatisticsKey {
             label: "Memory".into(),
             property: "id".repeat(32),
@@ -210,7 +243,9 @@ fn cached(
         }),
     };
     let value = Arc::new(CachedPlan {
-        physical_template,
+        physical_template: Arc::new(physical_template),
+        output_columns: output_schema::logical_output_columns(parameterized.logical(), false)
+            .map(Arc::from),
         trace,
         has_parameter_slots: parameterized.slot_count() > 0,
         has_source_regexes: false,
@@ -320,7 +355,7 @@ fn actual_physical_cache_requested_heap_stays_within_charges_and_limits() {
         });
         let mut field = String::with_capacity(1024);
         field.push_str("temporal");
-        Arc::get_mut(&mut value).unwrap().physical_template = PhysicalPlan::ProjectExec {
+        Arc::get_mut(&mut value).unwrap().physical_template = Arc::new(PhysicalPlan::ProjectExec {
             items: vec![Projection {
                 name: "temporal".into(),
                 expression: ProjectionExpression::PropertyAccess {
@@ -332,7 +367,7 @@ fn actual_physical_cache_requested_heap_stays_within_charges_and_limits() {
                 },
             }],
             input: Box::new(PhysicalPlan::EmptyExec),
-        };
+        });
         let charge = key
             .retained_heap_bytes()
             .unwrap()
@@ -391,6 +426,7 @@ fn actual_physical_cache_requested_heap_stays_within_charges_and_limits() {
                     max_hops: 4,
                     bounded: true,
                     selection,
+                    projection: Default::default(),
                 })),
             ],
             predicate: None,
@@ -417,13 +453,13 @@ fn actual_physical_cache_requested_heap_stays_within_charges_and_limits() {
             },
         })
         .collect();
-        Arc::get_mut(&mut value).unwrap().physical_template = PhysicalPlan::ProjectExec {
+        Arc::get_mut(&mut value).unwrap().physical_template = Arc::new(PhysicalPlan::ProjectExec {
             items,
             input: Box::new(PhysicalPlan::GraphMatchExec {
                 program,
                 input: None,
             }),
-        };
+        });
         let charge = key
             .retained_heap_bytes()
             .unwrap()
@@ -526,10 +562,88 @@ fn row_unwind_refuses_large_output_before_copying() {
     .unwrap_err();
     assert!(error.to_string().contains("batch_payload_bytes"), "{error}");
     assert!(
-        LARGEST.load(Ordering::Relaxed) < 1 << 20,
+        LARGEST.get() < 1 << 20,
         "UNWIND cloned the rejected payload"
     );
     assert_eq!(ledger.snapshot().used_bytes, 0);
     drop(error);
     drop(window);
+}
+
+#[test]
+fn repeated_query_identity_and_plan_cache_key_allocate_zero_times() {
+    let planning_cache = SharedState::new(OptimizerPlanningCache::default());
+    let query = "MATCH (n:Memory {id: $id}) WHERE n.kind = $kind RETURN n.title LIMIT $limit";
+    let (expected_identity, expected_plan_key) =
+        hawdb_query::QueryIdentity::new_with_plan_cache_key("cypher", query);
+    let (first_identity, first_plan_key) =
+        OptimizerPlanningCache::query_identity_and_plan_cache_key(
+            &planning_cache,
+            query,
+            Some(DEFAULT_PLAN_CACHE_MAX_ENTRIES),
+        );
+    assert_eq!(first_identity, expected_identity);
+    assert_eq!(first_plan_key.as_ref(), expected_plan_key);
+    let window = Window::new();
+    for _ in 0..8 {
+        let (identity, plan_key) = OptimizerPlanningCache::query_identity_and_plan_cache_key(
+            &planning_cache,
+            query,
+            Some(DEFAULT_PLAN_CACHE_MAX_ENTRIES),
+        );
+        assert_eq!(
+            identity.normalized_query(),
+            expected_identity.normalized_query()
+        );
+        assert_eq!(identity.query_digest(), expected_identity.query_digest());
+        assert_eq!(
+            identity.query_text_hash(),
+            expected_identity.query_text_hash()
+        );
+        assert_eq!(plan_key.as_ref(), expected_plan_key);
+    }
+    assert_eq!(
+        window.allocations(),
+        0,
+        "repeated query identity/plan-cache key lookup allocated on hit"
+    );
+    drop(window);
+
+    // Disabled cache (`Some(0)`) retains nothing.
+    let disabled_cache = SharedState::new(OptimizerPlanningCache::default());
+    let (disabled_identity, disabled_key) =
+        OptimizerPlanningCache::query_identity_and_plan_cache_key(&disabled_cache, query, Some(0));
+    assert_eq!(disabled_identity, expected_identity);
+    assert_eq!(disabled_key.as_ref(), expected_plan_key);
+    assert!(disabled_cache.borrow().query_identities.is_none());
+
+    // Adversarial oversized queries are refused without bloating the cache.
+    let oversized = format!(
+        "MATCH (n:Memory) WHERE n.note = '{}' RETURN n",
+        "x".repeat(MAX_QUERY_IDENTITY_ENTRY_BYTES + 64)
+    );
+    let (big_identity, big_key) = OptimizerPlanningCache::query_identity_and_plan_cache_key(
+        &planning_cache,
+        &oversized,
+        Some(DEFAULT_PLAN_CACHE_MAX_ENTRIES),
+    );
+    let (expected_big_id, expected_big_key) =
+        hawdb_query::QueryIdentity::new_with_plan_cache_key("cypher", &oversized);
+    assert_eq!(big_identity, expected_big_id);
+    assert_eq!(big_key.as_ref(), expected_big_key);
+    assert_eq!(
+        planning_cache
+            .borrow()
+            .query_identities
+            .as_ref()
+            .unwrap()
+            .entries
+            .stats()
+            .entries,
+        1
+    );
+
+    // `invalidate()` clears cached query identities.
+    planning_cache.borrow_mut().invalidate();
+    assert!(planning_cache.borrow().query_identities.is_none());
 }

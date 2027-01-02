@@ -50,7 +50,7 @@ fn mutation_target_and_unordered_output_wait_and_cancel_before_native_effects() 
             Some(hawdb_core::time::Instant::now() + Duration::from_secs(20)),
         ));
         let mut memory = BuildMemory::new(&task).unwrap();
-        memory.host_admission = Some(permit.clone());
+        memory.host_admission = Some(permit.clone().into());
         let (events, receiver) = mpsc::channel();
         let observed = task.clone().with_io_wave_controller(Arc::new(ObservedIo {
             task: task.clone(),
@@ -235,7 +235,7 @@ fn owned_streamed_and_unordered_updates_complete_with_one_slot_and_release_idle_
             Some(hawdb_core::time::Instant::now() + Duration::from_secs(30)),
         ));
         let mut memory = BuildMemory::new(&task).unwrap();
-        memory.host_admission = Some(permit.clone());
+        memory.host_admission = Some(permit.clone().into());
         let update = delta::SearchOutOfCoreGenerationUpdate::prepare_with_memory(
             &reader,
             SearchProjectionDelta {

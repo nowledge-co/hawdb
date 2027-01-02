@@ -280,9 +280,10 @@ fn issue_2098_handle_compaction_reclaims_superseded_generations() {
     }
 }
 
-/// The cleanup-retry flag a host polls stays clear after a handle compaction,
-/// and the compaction itself, not a later delta, removes the superseded
-/// segment generations.
+/// The cleanup-retry flag a host polls stays clear after a handle compaction.
+/// The pre-compaction closure is kept as the previous selector's closure (the
+/// open-time fallback), so the compaction deletes nothing yet; the next
+/// content publication reclaims the merged segments' generations.
 #[test]
 #[cfg(feature = "background-maintenance")]
 fn issue_2098_handle_compaction_leaves_no_cleanup_retry() {
@@ -314,20 +315,90 @@ fn issue_2098_handle_compaction_leaves_no_cleanup_retry() {
     assert!(!outcome.retry_required, "{outcome:?}");
     assert!(!outcome.closure_unverified, "{outcome:?}");
     assert_eq!(outcome.pending_files, 0, "{outcome:?}");
-    assert!(outcome.deleted_files > 0, "{outcome:?}");
-    // The two merged segments' generations are gone; the unselected ones and
-    // the new generation remain.
+    // The previous selector (the pre-compaction closure) is the open-time
+    // fallback, so cleanup retains its generations: nothing is deleted yet.
+    assert_eq!(outcome.deleted_files, 0, "{outcome:?}");
     let before: Vec<u64> = before.into_iter().collect();
     let newest = *after.last().unwrap();
     assert!(newest > before[3]);
-    assert_eq!(
-        after,
-        BTreeSet::from([before[2], before[3], newest]),
-        "{before:?}"
+    let mut retained = before.clone();
+    retained.push(newest);
+    assert_eq!(after.iter().copied().collect::<Vec<_>>(), retained);
+    // The next content publication moves the previous selector to the
+    // compaction's closure, and its cleanup reclaims the merged segments'
+    // generations.
+    handle
+        .apply_search_projection_delta_and_checkpoint(delta(BOOTSTRAP_DOCUMENTS + 4))
+        .unwrap();
+    let later = file_generations(&search_path);
+    assert!(
+        !later.contains(&before[0]) && !later.contains(&before[1]),
+        "{before:?} -> {later:?}"
     );
+    assert!(later.contains(&before[2]) && later.contains(&before[3]) && later.contains(&newest));
     check_search(&handle, "after compaction");
     let snapshot = handle.runtime_governor_snapshot().unwrap();
     assert_eq!(snapshot.admissions, snapshot.completions);
+    drop(handle);
+    std::fs::remove_dir_all(&root).unwrap();
+}
+
+/// Health and release of the retained previous generation through the handle:
+/// after a compaction the pre-compaction closure is retained and reported; a
+/// full verification of the current generation releases it.
+#[test]
+#[cfg(feature = "background-maintenance")]
+fn issue_2369_handle_verification_releases_the_retained_previous_generation() {
+    let (root, handle, _) = four_segment_store("issue_2369_handle_reclaim");
+    let search_path = root.join("search");
+    let before = file_generations(&search_path);
+    handle
+        .compact_search_projection_segments_with_context(
+            pairwise(),
+            Default::default(),
+            Default::default(),
+        )
+        .unwrap();
+    let retention = handle
+        .search_projection_previous_retention()
+        .unwrap()
+        .expect("maintained store");
+    assert!(retention.awaiting_verification, "{retention:?}");
+    assert!(retention.retained_bytes > 0, "{retention:?}");
+    assert_eq!(file_generations(&search_path).len(), before.len() + 1);
+
+    let outcome = handle
+        .verify_search_projection_and_reclaim_previous()
+        .unwrap();
+    assert!(
+        matches!(
+            outcome,
+            crate::search::projection_recovery::PreviousReclaim::Reclaimed {
+                deleted_files,
+                reclaimed_bytes
+            } if deleted_files > 0 && reclaimed_bytes == retention.retained_bytes
+        ),
+        "{outcome:?}"
+    );
+    let after = handle
+        .search_projection_previous_retention()
+        .unwrap()
+        .unwrap();
+    assert!(!after.awaiting_verification && after.retained_bytes == 0);
+    // A merged segment's generation is gone; a generation shared with the
+    // current closure stays.
+    let generations = file_generations(&search_path);
+    let merged_only = *before.iter().nth(1).unwrap();
+    assert!(
+        !generations.contains(&merged_only),
+        "{before:?} -> {generations:?}"
+    );
+    assert_eq!(
+        generations.len(),
+        before.len(),
+        "{before:?} -> {generations:?}"
+    );
+    check_search(&handle, "after reclaim");
     drop(handle);
     std::fs::remove_dir_all(&root).unwrap();
 }
@@ -353,6 +424,11 @@ fn issue_2098_crowded_governor_refuses_compaction_before_building_and_later_succ
         .graph
         .runtime_governor()
         .clone();
+    // Freeze the host-detected memory budget before measuring `free` and sizing
+    // the competing crowd: otherwise a periodic `refresh_from_host_if_due`
+    // while other tests allocate or free RAM can raise `memory_budget_bytes`
+    // above the crowd + reservation (or shrink it before `try_admit`).
+    governor.pin_resources();
     // The automatic checkpoint owner is the background work that admits and
     // releases governor memory on this store (since #2124 also the release
     // of a caught-up tail's charge at adoption). Keep it from starting an
@@ -410,6 +486,11 @@ fn issue_2098_crowded_governor_refuses_compaction_before_building_and_later_succ
     // reservation does not fit. (Admission precedes selection, so the
     // window the policy would pick does not change what is requested.)
     let crowded = governor.snapshot();
+    assert!(crowded.resources_pinned, "{crowded:?}");
+    assert_eq!(
+        crowded.limits.memory_budget_bytes, snapshot.limits.memory_budget_bytes,
+        "{crowded:?}"
+    );
     assert!(
         crowded.limits.memory_budget_bytes - crowded.admitted_memory_bytes < reservation,
         "{crowded:?}"
@@ -599,7 +680,7 @@ mod diskann_budget {
     }
 
     fn fits(count: usize, dimension: usize, budget: usize) -> bool {
-        hawdb_vector_projection::diskann::DiskAnnIndex::build_memory_bound(
+        hawdb_vector_projection::diskann::DiskAnnIndex::build_memory_bound_mapped(
             count,
             dimension,
             diskann_default_config(budget),
@@ -636,12 +717,12 @@ mod diskann_budget {
         let maximum = max_fitting(DIMENSION, budget);
         let config = diskann_default_config(budget);
         let bound = |count| {
-            hawdb_vector_projection::diskann::DiskAnnIndex::build_memory_bound(
+            hawdb_vector_projection::diskann::DiskAnnIndex::build_memory_bound_mapped(
                 count, DIMENSION, config,
             )
         };
         let unbounded = |count| {
-            hawdb_vector_projection::diskann::DiskAnnIndex::build_memory_bound(
+            hawdb_vector_projection::diskann::DiskAnnIndex::build_memory_bound_mapped(
                 count,
                 DIMENSION,
                 diskann_default_config(usize::MAX),
@@ -660,10 +741,16 @@ mod diskann_budget {
             bound(2 * segment),
             unbounded(10_001) - unbounded(10_000),
         );
-        // 128 MiB (#2098): two full 8,192-document segments merge; four do not.
+        // 128 MiB (#2098): the build is memory-mapped, so the memory bound
+        // charges only graph, scratch and build state: 556,902 vectors at
+        // d = 1024 (30,775 when the build copied every vector onto the heap),
+        // that is 67 full 8,192-document segments fit and 68 do not. One merge
+        // is further capped by build work (`MAX_DISKANN_MERGE_VECTORS`).
         assert_eq!(budget, 128 * 1024 * 1024);
+        assert_eq!(maximum, 556_902);
         assert!(fits(2 * segment, DIMENSION, budget));
-        assert!(!fits(4 * segment, DIMENSION, budget));
+        assert!(fits(67 * segment, DIMENSION, budget));
+        assert!(!fits(68 * segment, DIMENSION, budget));
         assert!(fits(maximum, DIMENSION, budget));
         assert!(!fits(maximum + 1, DIMENSION, budget));
         // The default maintenance reservation leaves the full budget beside the
@@ -865,7 +952,7 @@ mod diskann_budget {
     #[cfg(feature = "background-maintenance")]
     fn issue_2098_scaled_compaction_of_full_segments_fits_diskann_budget() {
         const PER_DELTA: usize = 512;
-        let budget = hawdb_vector_projection::diskann::DiskAnnIndex::build_memory_bound(
+        let budget = hawdb_vector_projection::diskann::DiskAnnIndex::build_memory_bound_mapped(
             PER_DELTA + PER_DELTA / 2,
             DIMENSION,
             diskann_default_config(usize::MAX),
@@ -949,4 +1036,1311 @@ fn issue_2155_handle_reports_unfinished_compaction_rounds() {
     assert_eq!(handle.search_compaction_unfinished_rounds().unwrap(), 0);
     drop(handle);
     std::fs::remove_dir_all(&root).unwrap();
+}
+
+/// Manual measurement (hawdb#2376): handle compaction wall time while writer
+/// threads run multi-statement transactions that hold locks and keep asking
+/// for new ones. The compaction's final `Database` X queues behind their locks;
+/// with the holder exception the writers pass it, without it they deadlock
+/// with it. Prints per-compaction milliseconds and the writer outcomes.
+#[test]
+#[ignore = "manual measurement; run with --ignored --nocapture"]
+fn measure_compaction_with_lock_holding_writers() {
+    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+    let writers = 4;
+    let stores = 3;
+    let stop = AtomicBool::new(false);
+    let (committed, deadlocked, other) = (AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0));
+    let first_other = std::sync::Mutex::new(None::<String>);
+    let mut times = Vec::new();
+    for round in 0..stores {
+        let (root, handle, _options) =
+            four_segment_store(&format!("measure_lock_compaction_{round}"));
+        stop.store(false, Ordering::SeqCst);
+        std::thread::scope(|scope| {
+            for _ in 0..writers {
+                scope.spawn(|| {
+                    while !stop.load(Ordering::SeqCst) {
+                        let result = handle.with_transaction(|tx| {
+                            for _ in 0..5 {
+                                tx.query("CREATE (:Note {n: 1})")?;
+                                std::thread::sleep(std::time::Duration::from_millis(2));
+                            }
+                            Ok(())
+                        });
+                        match result {
+                            Ok(()) => committed.fetch_add(1, Ordering::Relaxed),
+                            Err(error) if error.to_string().contains("deadlock") => {
+                                deadlocked.fetch_add(1, Ordering::Relaxed)
+                            }
+                            Err(error) => {
+                                first_other
+                                    .lock()
+                                    .unwrap()
+                                    .get_or_insert_with(|| error.to_string());
+                                other.fetch_add(1, Ordering::Relaxed)
+                            }
+                        };
+                    }
+                });
+            }
+            std::thread::sleep(std::time::Duration::from_millis(50));
+            for _ in 0..2 {
+                let started = std::time::Instant::now();
+                let report = handle
+                    .compact_search_projection_segments_with_context(
+                        pairwise(),
+                        Default::default(),
+                        Default::default(),
+                    )
+                    .unwrap();
+                times.push((
+                    started.elapsed().as_secs_f64() * 1000.0,
+                    report.stop_reason(),
+                ));
+            }
+            stop.store(true, Ordering::SeqCst);
+        });
+        drop(handle);
+        let _ = std::fs::remove_dir_all(root);
+    }
+    eprintln!(
+        "MEASURE compaction_ms={:?} committed={} deadlocked={} other_errors={} first_other={:?}",
+        times,
+        committed.load(Ordering::Relaxed),
+        deadlocked.load(Ordering::Relaxed),
+        other.load(Ordering::Relaxed),
+        first_other.lock().unwrap()
+    );
+}
+
+pub(super) fn pin_search_task_budget(
+    handle: &EmbeddedStoreHandle,
+    cpus: usize,
+) -> hawdb_qos::RuntimeGovernor {
+    let governor = handle
+        .read_store()
+        .unwrap()
+        .graph
+        .runtime_governor()
+        .clone();
+    governor.pin_resources();
+    let mut resources = governor.snapshot().resources;
+    resources.cpu = crate::RuntimeResourceBudget::from_limits(
+        std::num::NonZeroUsize::new(cpus).unwrap(),
+        None,
+        None,
+    );
+    governor.update_resources(resources);
+    governor
+}
+
+#[test]
+#[cfg(feature = "background-maintenance")]
+fn issue_2379_compaction_must_not_cause_reader_unavailable_window_during_concurrent_writes() {
+    use crate::{
+        EmbeddedReadSnapshotBudget, IncrementalSearchMaintenanceOptions, RuntimeTaskContext,
+    };
+    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+    use std::sync::Arc;
+    use std::time::{Duration, Instant};
+
+    let root = unique_embedded_store_test_dir("issue_2379_repro");
+    let search_path = root.join("search");
+    {
+        let mut index = SearchIndex::open(&search_path).unwrap();
+        for id in 0..32usize {
+            index.upsert_projection_row(row(id)).unwrap();
+        }
+        index.checkpoint().unwrap();
+    }
+    let options = EmbeddedStoreOpenOptions::with_search_projection(
+        root.join("graph"),
+        &search_path,
+        GraphMode::WritableCutover,
+    )
+    .with_incremental_search_maintenance(IncrementalSearchMaintenanceOptions::default())
+    .with_externally_owned_search_kinds([SearchProjectionKind::Memory]);
+    let (handle, _) = EmbeddedStoreHandle::open_with_options(options).unwrap();
+
+    // Reproduce the shared-host budget on a four-core Actions runner.
+    // Compaction must leave post-write sync usable with one background task.
+    let governor = pin_search_task_budget(&handle, 4);
+    assert_eq!(governor.snapshot().limits.background_task_limit.get(), 1);
+
+    // Seed graph epoch and 10 delta segments (~60 docs each) so compaction
+    // runs real staging, building, PerPublish sync, and generation cleanup.
+    handle
+        .with_transaction(|tx| tx.query("CREATE (:Memory {id: 'seed'})"))
+        .unwrap();
+    let seed_epoch = handle.runtime_status().unwrap().graph_commit_epoch;
+    let mut doc_seq = 100usize;
+    for _seg in 0..10 {
+        let mut upserts = Vec::new();
+        for _ in 0..60 {
+            let mut r = row(doc_seq);
+            r.body = format!("corpus payload {} {}", doc_seq, "word ".repeat(32));
+            upserts.push(r);
+            doc_seq += 1;
+        }
+        handle
+            .apply_search_projection_delta_and_checkpoint(SearchProjectionDelta {
+                upserts,
+                max_operations: Some(60),
+                source_graph_commit_epoch: Some(seed_epoch),
+                ..Default::default()
+            })
+            .unwrap();
+    }
+    let base_epoch = handle.runtime_status().unwrap().graph_commit_epoch;
+    assert_eq!(
+        handle
+            .runtime_status()
+            .unwrap()
+            .projection_freshness
+            .unwrap()
+            .source_graph_commit_epoch,
+        Some(base_epoch)
+    );
+
+    let stop = Arc::new(AtomicBool::new(false));
+    let reader_unavailable = Arc::new(AtomicU64::new(0));
+    let reader_checks = Arc::new(AtomicU64::new(0));
+    let sync_busy = Arc::new(AtomicU64::new(0));
+    let sync_refused = Arc::new(AtomicU64::new(0));
+    let write_sync_in_flight = Arc::new(AtomicBool::new(false));
+
+    let stop_r = Arc::clone(&stop);
+    let handle_r = handle.clone();
+    let reader_unavailable_c = Arc::clone(&reader_unavailable);
+    let reader_checks_c = Arc::clone(&reader_checks);
+    let write_sync_r = Arc::clone(&write_sync_in_flight);
+    let reader_thread = std::thread::spawn(move || {
+        while !stop_r.load(Ordering::Acquire) {
+            // Skip checking during the brief expected in-flight post-write window
+            // (Mem waits on `write_sync_generation`); measure windows where no
+            // post-write sync is in flight OR a prior post-write sync failed!
+            let was_syncing = write_sync_r.load(Ordering::Acquire);
+            let res = handle_r.with_bounded_read_snapshot_context(
+                EmbeddedReadSnapshotBudget {
+                    max_rows: 64,
+                    max_payload_bytes: 1 << 20,
+                },
+                &RuntimeTaskContext::with_timeout(Duration::from_secs(5)),
+                |snapshot| {
+                    let report = snapshot.report();
+                    let ready = report.search_projection_present
+                        && report.search_projection_source_graph_commit_epoch
+                            == Some(report.commit_epoch)
+                        && report.search_projection_durable_source_graph_commit_epoch
+                            == Some(report.commit_epoch);
+                    Ok(ready)
+                },
+            );
+            let still_syncing = write_sync_r.load(Ordering::Acquire);
+            reader_checks_c.fetch_add(1, Ordering::Relaxed);
+            if !was_syncing && !still_syncing {
+                match res {
+                    Ok(true) => {}
+                    Ok(false) | Err(_) => {
+                        reader_unavailable_c.fetch_add(1, Ordering::Relaxed);
+                    }
+                }
+            }
+            std::thread::yield_now();
+        }
+    });
+
+    let stop_w = Arc::clone(&stop);
+    let handle_w = handle.clone();
+    let sync_busy_w = Arc::clone(&sync_busy);
+    let sync_refused_w = Arc::clone(&sync_refused);
+    let write_sync_w = Arc::clone(&write_sync_in_flight);
+    let writer_thread = std::thread::spawn(move || {
+        for i in 0..40usize {
+            if stop_w.load(Ordering::Acquire) {
+                break;
+            }
+            write_sync_w.store(true, Ordering::Release);
+            let query = format!("CREATE (:Memory {{id: 'w{i}'}})");
+            handle_w.with_transaction(|tx| tx.query(&query)).unwrap();
+            let epoch = handle_w.runtime_status().unwrap().graph_commit_epoch;
+            match handle_w.advance_search_projection_source_epoch(epoch) {
+                Ok(_) => {}
+                Err(HawDBError::ProjectionBusy) => {
+                    sync_busy_w.fetch_add(1, Ordering::Relaxed);
+                }
+                Err(HawDBError::RuntimeAdmissionRefused(refusal)) => {
+                    eprintln!("epoch advance refused: {refusal:?}");
+                    sync_refused_w.fetch_add(1, Ordering::Relaxed);
+                }
+                Err(other) => panic!("unexpected epoch advance error: {other:?}"),
+            }
+            write_sync_w.store(false, Ordering::Release);
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    });
+
+    let started = Instant::now();
+    let mut compacted = 0usize;
+    let mut conflicts = 0usize;
+    for _ in 0..6 {
+        // Wait for the writer thread's brief post-write epoch-advance
+        // Background permit instead of panicking on a transient
+        // `background_task_saturated` try_admit collision (#2646).
+        let task = RuntimeTaskContext::with_timeout(Duration::from_secs(10))
+            .with_admission_wait(Duration::from_secs(10));
+        match handle.compact_search_projection_segments_with_context(
+            pairwise(),
+            Default::default(),
+            task,
+        ) {
+            Ok(report) => {
+                if report.stop_reason() == SearchOutOfCoreSegmentCompactionStopReason::Completed {
+                    compacted += 1;
+                }
+            }
+            Err(HawDBError::TransactionConflict { .. }) => {
+                conflicts += 1;
+            }
+            Err(other) => panic!("unexpected compaction error: {other:?}"),
+        }
+    }
+    writer_thread.join().unwrap();
+    stop.store(true, Ordering::Release);
+    reader_thread.join().unwrap();
+    let elapsed = started.elapsed();
+
+    let unavailable = reader_unavailable.load(Ordering::Acquire);
+    let checks = reader_checks.load(Ordering::Acquire);
+    let busy = sync_busy.load(Ordering::Acquire);
+    let refused = sync_refused.load(Ordering::Acquire);
+    eprintln!(
+        "REPRO #2379 elapsed={elapsed:?} compacted={compacted} conflicts={conflicts} \
+         sync_busy={busy} sync_refused={refused} reader_unavailable={unavailable}/{checks}"
+    );
+    drop(handle);
+    let _ = std::fs::remove_dir_all(root);
+    assert_eq!(
+        unavailable + busy + refused,
+        0,
+        "compaction must not block post-write sync or open reader unavailable windows"
+    );
+}
+
+#[cfg(feature = "background-maintenance")]
+#[test]
+fn issue_2379_pure_readers_without_concurrent_writes_stay_available() {
+    use crate::{
+        EmbeddedReadSnapshotBudget, IncrementalSearchMaintenanceOptions, RuntimeTaskContext,
+    };
+    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    let root = unique_embedded_store_test_dir("issue_2379_pure_readers");
+    let search_path = root.join("search");
+    {
+        let mut index = SearchIndex::open(&search_path).unwrap();
+        for id in 0..32usize {
+            index.upsert_projection_row(row(id)).unwrap();
+        }
+        index.checkpoint().unwrap();
+    }
+    let options = EmbeddedStoreOpenOptions::with_search_projection(
+        root.join("graph"),
+        &search_path,
+        GraphMode::WritableCutover,
+    )
+    .with_incremental_search_maintenance(IncrementalSearchMaintenanceOptions::default())
+    .with_externally_owned_search_kinds([SearchProjectionKind::Memory]);
+    let (handle, _) = EmbeddedStoreHandle::open_with_options(options).unwrap();
+
+    handle
+        .with_transaction(|tx| tx.query("CREATE (:Memory {id: 'seed'})"))
+        .unwrap();
+    let seed_epoch = handle.runtime_status().unwrap().graph_commit_epoch;
+    let mut doc_seq = 100usize;
+    for _seg in 0..10 {
+        let mut upserts = Vec::new();
+        for _ in 0..60 {
+            let mut r = row(doc_seq);
+            r.body = format!("corpus payload {} {}", doc_seq, "word ".repeat(32));
+            upserts.push(r);
+            doc_seq += 1;
+        }
+        handle
+            .apply_search_projection_delta_and_checkpoint(SearchProjectionDelta {
+                upserts,
+                max_operations: Some(60),
+                source_graph_commit_epoch: Some(seed_epoch),
+                ..Default::default()
+            })
+            .unwrap();
+    }
+
+    let stop = Arc::new(AtomicBool::new(false));
+    let reader_unavailable = Arc::new(AtomicU64::new(0));
+    let reader_checks = Arc::new(AtomicU64::new(0));
+    let stop_r = Arc::clone(&stop);
+    let handle_r = handle.clone();
+    let reader_unavailable_c = Arc::clone(&reader_unavailable);
+    let reader_checks_c = Arc::clone(&reader_checks);
+    let reader_thread = std::thread::spawn(move || {
+        while !stop_r.load(Ordering::Acquire) {
+            let res = handle_r.with_bounded_read_snapshot_context(
+                EmbeddedReadSnapshotBudget {
+                    max_rows: 64,
+                    max_payload_bytes: 1 << 20,
+                },
+                &RuntimeTaskContext::with_timeout(Duration::from_secs(5)),
+                |snapshot| {
+                    let report = snapshot.report();
+                    Ok(report.search_projection_present
+                        && report.search_projection_source_graph_commit_epoch
+                            == Some(report.commit_epoch)
+                        && report.search_projection_durable_source_graph_commit_epoch
+                            == Some(report.commit_epoch))
+                },
+            );
+            reader_checks_c.fetch_add(1, Ordering::Relaxed);
+            if !matches!(res, Ok(true)) {
+                reader_unavailable_c.fetch_add(1, Ordering::Relaxed);
+            }
+            std::thread::yield_now();
+        }
+    });
+
+    for _ in 0..6 {
+        handle
+            .compact_search_projection_segments_with_context(
+                pairwise(),
+                Default::default(),
+                RuntimeTaskContext::with_timeout(Duration::from_secs(10)),
+            )
+            .unwrap();
+    }
+    stop.store(true, Ordering::Release);
+    reader_thread.join().unwrap();
+
+    let unavailable = reader_unavailable.load(Ordering::Acquire);
+    let checks = reader_checks.load(Ordering::Acquire);
+    eprintln!("PURE READERS #2379 unavailable={unavailable}/{checks}");
+    drop(handle);
+    let _ = std::fs::remove_dir_all(root);
+    assert_eq!(unavailable, 0);
+}
+
+#[cfg(feature = "background-maintenance")]
+#[test]
+fn issue_2379_compaction_must_not_block_concurrent_foreground_deltas_or_conflict() {
+    use crate::{
+        EmbeddedReadSnapshotBudget, IncrementalSearchMaintenanceOptions, RuntimeTaskContext,
+        SearchMaintenanceAdmission,
+    };
+    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+    use std::sync::Arc;
+    use std::time::{Duration, Instant};
+
+    let root = unique_embedded_store_test_dir("issue_2379_fg_delta");
+    let search_path = root.join("search");
+    {
+        let mut index = SearchIndex::open(&search_path).unwrap();
+        for id in 0..32usize {
+            index.upsert_projection_row(row(id)).unwrap();
+        }
+        index.checkpoint().unwrap();
+    }
+    let options = EmbeddedStoreOpenOptions::with_search_projection(
+        root.join("graph"),
+        &search_path,
+        GraphMode::WritableCutover,
+    )
+    .with_incremental_search_maintenance(IncrementalSearchMaintenanceOptions::default())
+    .with_externally_owned_search_kinds([SearchProjectionKind::Memory]);
+    let (handle, _) = EmbeddedStoreHandle::open_with_options(options).unwrap();
+
+    handle
+        .with_transaction(|tx| tx.query("CREATE (:Memory {id: 'seed'})"))
+        .unwrap();
+    let seed_epoch = handle.runtime_status().unwrap().graph_commit_epoch;
+    let mut doc_seq = 100usize;
+    for _seg in 0..10 {
+        let mut upserts = Vec::new();
+        for _ in 0..60 {
+            let mut r = row(doc_seq);
+            r.body = format!("corpus payload {} {}", doc_seq, "word ".repeat(32));
+            upserts.push(r);
+            doc_seq += 1;
+        }
+        handle
+            .apply_search_projection_delta_and_checkpoint(SearchProjectionDelta {
+                upserts,
+                max_operations: Some(60),
+                source_graph_commit_epoch: Some(seed_epoch),
+                ..Default::default()
+            })
+            .unwrap();
+    }
+
+    let stop = Arc::new(AtomicBool::new(false));
+    let reader_unavailable = Arc::new(AtomicU64::new(0));
+    let reader_checks = Arc::new(AtomicU64::new(0));
+    let sync_busy = Arc::new(AtomicU64::new(0));
+    let sync_refused = Arc::new(AtomicU64::new(0));
+    let write_sync_in_flight = Arc::new(AtomicBool::new(false));
+
+    let stop_r = Arc::clone(&stop);
+    let handle_r = handle.clone();
+    let reader_unavailable_c = Arc::clone(&reader_unavailable);
+    let reader_checks_c = Arc::clone(&reader_checks);
+    let write_sync_r = Arc::clone(&write_sync_in_flight);
+    let reader_thread = std::thread::spawn(move || {
+        while !stop_r.load(Ordering::Acquire) {
+            let was_syncing = write_sync_r.load(Ordering::Acquire);
+            let res = handle_r.with_bounded_read_snapshot_context(
+                EmbeddedReadSnapshotBudget {
+                    max_rows: 64,
+                    max_payload_bytes: 1 << 20,
+                },
+                &RuntimeTaskContext::with_timeout(Duration::from_secs(5)),
+                |snapshot| {
+                    let report = snapshot.report();
+                    Ok(report.search_projection_present
+                        && report.search_projection_source_graph_commit_epoch
+                            == Some(report.commit_epoch)
+                        && report.search_projection_durable_source_graph_commit_epoch
+                            == Some(report.commit_epoch))
+                },
+            );
+            let still_syncing = write_sync_r.load(Ordering::Acquire);
+            reader_checks_c.fetch_add(1, Ordering::Relaxed);
+            if !was_syncing && !still_syncing && !matches!(res, Ok(true)) {
+                reader_unavailable_c.fetch_add(1, Ordering::Relaxed);
+            }
+            std::thread::yield_now();
+        }
+    });
+
+    let stop_w = Arc::clone(&stop);
+    let handle_w = handle.clone();
+    let sync_busy_w = Arc::clone(&sync_busy);
+    let sync_refused_w = Arc::clone(&sync_refused);
+    let write_sync_w = Arc::clone(&write_sync_in_flight);
+    let writer_thread = std::thread::spawn(move || {
+        let admission = SearchMaintenanceAdmission::default().foreground();
+        for i in 0..40usize {
+            if stop_w.load(Ordering::Acquire) {
+                break;
+            }
+            write_sync_w.store(true, Ordering::Release);
+            let query = format!("CREATE (:Memory {{id: 'fg{i}'}})");
+            handle_w.with_transaction(|tx| tx.query(&query)).unwrap();
+            let epoch = handle_w.runtime_status().unwrap().graph_commit_epoch;
+            let mut r = row(10_000 + i);
+            r.body = format!("foreground write {i} payload");
+            match handle_w.apply_search_projection_delta_and_checkpoint_with_admission(
+                SearchProjectionDelta {
+                    upserts: vec![r],
+                    max_operations: Some(1),
+                    source_graph_commit_epoch: Some(epoch),
+                    ..Default::default()
+                },
+                &admission,
+            ) {
+                Ok(_) => {}
+                Err(HawDBError::ProjectionBusy) => {
+                    sync_busy_w.fetch_add(1, Ordering::Relaxed);
+                }
+                Err(HawDBError::RuntimeAdmissionRefused(_)) => {
+                    sync_refused_w.fetch_add(1, Ordering::Relaxed);
+                }
+                Err(other) => panic!("unexpected fg delta error: {other:?}"),
+            }
+            write_sync_w.store(false, Ordering::Release);
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    });
+
+    let started = Instant::now();
+    let mut compacted = 0usize;
+    let mut conflicts = 0usize;
+    let mut busy_compact = 0usize;
+    for _ in 0..6 {
+        match handle.compact_search_projection_segments_with_context(
+            pairwise(),
+            Default::default(),
+            RuntimeTaskContext::with_timeout(Duration::from_secs(10)),
+        ) {
+            Ok(report) => {
+                if report.stop_reason() == SearchOutOfCoreSegmentCompactionStopReason::Completed {
+                    compacted += 1;
+                }
+            }
+            Err(HawDBError::TransactionConflict { .. }) => {
+                conflicts += 1;
+            }
+            Err(HawDBError::ProjectionBusy) => {
+                busy_compact += 1;
+            }
+            Err(other) => panic!("unexpected compaction error: {other:?}"),
+        }
+    }
+    writer_thread.join().unwrap();
+    stop.store(true, Ordering::Release);
+    reader_thread.join().unwrap();
+    let elapsed = started.elapsed();
+
+    let unavailable = reader_unavailable.load(Ordering::Acquire);
+    let checks = reader_checks.load(Ordering::Acquire);
+    let busy = sync_busy.load(Ordering::Acquire);
+    let refused = sync_refused.load(Ordering::Acquire);
+    eprintln!(
+        "REPRO #2379 FG-DELTA elapsed={elapsed:?} compacted={compacted} conflicts={conflicts} \
+         busy_compact={busy_compact} sync_busy={busy} sync_refused={refused} \
+         reader_unavailable={unavailable}/{checks}"
+    );
+    drop(handle);
+    let _ = std::fs::remove_dir_all(root);
+    assert_eq!(
+        unavailable + busy + refused + conflicts as u64 + busy_compact as u64,
+        0,
+        "compaction must not block foreground deltas or abort with TransactionConflict"
+    );
+}
+
+#[cfg(feature = "background-maintenance")]
+#[test]
+fn issue_2379_concurrent_update_delete_in_compacted_range_never_resurrects() {
+    use crate::{
+        IncrementalSearchMaintenanceOptions, RuntimeTaskContext, SearchMaintenanceAdmission,
+    };
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    let root = unique_embedded_store_test_dir("issue_2379_non_resurrection");
+    let graph_path = root.join("graph");
+    let search_path = root.join("search");
+    {
+        let mut index = SearchIndex::open(&search_path).unwrap();
+        for id in 0..8usize {
+            index.upsert_projection_row(row(id)).unwrap();
+        }
+        index.checkpoint().unwrap();
+    }
+    let options = EmbeddedStoreOpenOptions::with_search_projection(
+        &graph_path,
+        &search_path,
+        GraphMode::WritableCutover,
+    )
+    .with_incremental_search_maintenance(IncrementalSearchMaintenanceOptions::default())
+    .with_externally_owned_search_kinds([SearchProjectionKind::Memory]);
+    let (handle, _) = EmbeddedStoreHandle::open_with_options(options).unwrap();
+
+    handle
+        .with_transaction(|tx| tx.query("CREATE (:Memory {id: 'seed'})"))
+        .unwrap();
+    let seed_epoch = handle.runtime_status().unwrap().graph_commit_epoch;
+
+    fn alpha_tag(prefix: &str, id: usize) -> String {
+        let letters: String = id
+            .to_string()
+            .bytes()
+            .map(|b| (b'a' + (b - b'0')) as char)
+            .collect();
+        format!("{prefix}{letters}")
+    }
+
+    // Create 8 L0 delta segments (ids 100..=179). Early segments will be
+    // selected by pairwise compaction while concurrent foreground deltas
+    // update and delete documents inside them.
+    for seg in 0..8usize {
+        let mut upserts = Vec::new();
+        for k in 0..10usize {
+            let id = 100 + seg * 10 + k;
+            let mut r = row(id);
+            r.body = format!("{} shared body words", alpha_tag("oldtok", id));
+            upserts.push(r);
+        }
+        handle
+            .apply_search_projection_delta_and_checkpoint(SearchProjectionDelta {
+                upserts,
+                max_operations: Some(10),
+                source_graph_commit_epoch: Some(seed_epoch),
+                ..Default::default()
+            })
+            .unwrap();
+    }
+
+    let updated_ids: Vec<usize> = (100..110).collect();
+    let deleted_ids: Vec<usize> = (110..120).collect();
+    let sync_busy = Arc::new(AtomicU64::new(0));
+    let sync_refused = Arc::new(AtomicU64::new(0));
+
+    let handle_w = handle.clone();
+    let sync_busy_w = Arc::clone(&sync_busy);
+    let sync_refused_w = Arc::clone(&sync_refused);
+    let updated_w = updated_ids.clone();
+    let deleted_w = deleted_ids.clone();
+    let writer = std::thread::spawn(move || {
+        let admission = SearchMaintenanceAdmission::default().foreground();
+        for i in 0..updated_w.len() {
+            let up_id = updated_w[i];
+            let del_id = deleted_w[i];
+            let mut up = row(up_id);
+            up.title = format!("updated {up_id}");
+            up.body = format!("{} replacement payload", alpha_tag("newtok", up_id));
+            let del_doc = format!("memory:m{del_id}");
+            handle_w
+                .with_transaction(|tx| tx.query(&format!("CREATE (:Memory {{id: 'u{i}'}})")))
+                .unwrap();
+            let epoch = handle_w.runtime_status().unwrap().graph_commit_epoch;
+            match handle_w.apply_search_projection_delta_and_checkpoint_with_admission(
+                SearchProjectionDelta {
+                    upserts: vec![up],
+                    deletes: vec![del_doc],
+                    max_operations: Some(2),
+                    source_graph_commit_epoch: Some(epoch),
+                },
+                &admission,
+            ) {
+                Ok(_) => {}
+                Err(HawDBError::ProjectionBusy) => {
+                    sync_busy_w.fetch_add(1, Ordering::Relaxed);
+                }
+                Err(HawDBError::RuntimeAdmissionRefused(_)) => {
+                    sync_refused_w.fetch_add(1, Ordering::Relaxed);
+                }
+                Err(other) => panic!("unexpected fg update/delete error: {other:?}"),
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    });
+
+    for _ in 0..6 {
+        let _ = handle.compact_search_projection_segments_with_context(
+            pairwise(),
+            Default::default(),
+            RuntimeTaskContext::with_timeout(Duration::from_secs(10)),
+        );
+    }
+    writer.join().unwrap();
+
+    // Drain any remaining compaction cleanly after concurrent writes complete.
+    for _ in 0..4 {
+        let _ = handle
+            .compact_search_projection_segments_with_context(
+                pairwise(),
+                Default::default(),
+                RuntimeTaskContext::with_timeout(Duration::from_secs(10)),
+            )
+            .unwrap();
+    }
+
+    assert_eq!(sync_busy.load(Ordering::Acquire), 0);
+    assert_eq!(sync_refused.load(Ordering::Acquire), 0);
+
+    // 8 initial + 80 delta - 10 deleted = 78 live documents.
+    let counts = handle.search_projection_segment_counts().unwrap().unwrap();
+    assert_eq!(counts.document_count(), 78);
+
+    // Verify updated documents have only new content, deleted documents never resurrect.
+    let updated_keys: Vec<String> = updated_ids
+        .iter()
+        .map(|id| format!("memory:m{id}"))
+        .collect();
+    let updated_docs = handle
+        .search_projection_documents(&updated_keys, 16)
+        .unwrap();
+    assert_eq!(updated_docs.len(), updated_ids.len());
+    for id in &updated_ids {
+        let new_hits = text_hits(&handle, &alpha_tag("newtok", *id));
+        assert_eq!(
+            new_hits,
+            vec![format!("memory:m{id}")],
+            "missing updated doc {id}"
+        );
+
+        let old_hits = text_hits(&handle, &alpha_tag("oldtok", *id));
+        assert!(old_hits.is_empty(), "stale token resurrected for {id}");
+    }
+    for id in &deleted_ids {
+        let key = format!("memory:m{id}");
+        let hydrated = handle.search_projection_documents(std::slice::from_ref(&key), 16);
+        assert!(
+            matches!(hydrated, Err(HawDBError::Semantic(_))),
+            "deleted document {key} resurrected or unexpected result: {hydrated:?}"
+        );
+        let del_hits = text_hits(&handle, &alpha_tag("oldtok", *id));
+        assert!(
+            del_hits.is_empty(),
+            "deleted doc {id} found in lexical search"
+        );
+    }
+
+    // Reopen through IncrementalMaintenance and OutOfCoreSearchProjection after
+    // concurrent compaction/update/delete + checkpoint.
+    let reopen_opts = EmbeddedStoreOpenOptions::with_search_projection(
+        &graph_path,
+        &search_path,
+        GraphMode::WritableCutover,
+    )
+    .with_incremental_search_maintenance(IncrementalSearchMaintenanceOptions::default())
+    .with_externally_owned_search_kinds([SearchProjectionKind::Memory]);
+    drop(handle);
+
+    let projection = crate::OutOfCoreSearchProjection::open(&search_path).unwrap();
+    assert_eq!(
+        projection
+            .reader()
+            .production_qualification_identity()
+            .document_count,
+        78
+    );
+    drop(projection);
+
+    let (reopened, _) = EmbeddedStoreHandle::open_with_options(reopen_opts).unwrap();
+    assert_eq!(
+        reopened
+            .search_projection_segment_counts()
+            .unwrap()
+            .unwrap()
+            .document_count(),
+        78
+    );
+    let reopened_hits = text_hits(&reopened, &alpha_tag("newtok", updated_ids[0]));
+    assert_eq!(reopened_hits, vec![format!("memory:m{}", updated_ids[0])]);
+    for id in &deleted_ids {
+        assert!(text_hits(&reopened, &alpha_tag("oldtok", *id)).is_empty());
+    }
+    drop(reopened);
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[cfg(all(feature = "background-maintenance", not(target_arch = "wasm32")))]
+#[test]
+fn compaction_yields_to_automatic_checkpoint_on_one_slot_host_and_resumes_in_place() {
+    use crate::{IncrementalSearchMaintenanceOptions, RuntimeTaskContext};
+    use hawdb_qos::{
+        IoConcurrencyBudget, RuntimeGovernor, RuntimeGovernorConfig, RuntimeMemorySnapshot,
+        RuntimeResourceBudget, RuntimeResourceSnapshot,
+    };
+    use std::num::NonZeroUsize;
+    use std::time::Duration;
+
+    let root = unique_embedded_store_test_dir("compaction_yield_one_slot");
+    let graph_path = root.join("graph");
+    let search_path = root.join("search");
+    SearchIndex::open(&search_path)
+        .unwrap()
+        .checkpoint()
+        .unwrap();
+    let governor = RuntimeGovernor::new(
+        RuntimeGovernorConfig {
+            memory_budget_bytes: Some(2 << 30),
+            result_budget_bytes: 128 << 20,
+            ..RuntimeGovernorConfig::shared_host()
+        },
+        RuntimeResourceSnapshot::from_parts(
+            RuntimeResourceBudget::from_limits(NonZeroUsize::MIN, None, None),
+            RuntimeMemorySnapshot::from_limits(Some(8 << 30), Some(6 << 30), None, None, None),
+        ),
+        IoConcurrencyBudget::new(1, 1),
+    );
+    assert_eq!(governor.snapshot().limits.effective_cpu_slots.get(), 1);
+    assert_eq!(governor.snapshot().limits.background_task_limit.get(), 1);
+    assert_eq!(governor.snapshot().limits.blocking_task_limit.get(), 1);
+
+    let options = EmbeddedStoreOpenOptions::with_search_projection(
+        &graph_path,
+        &search_path,
+        GraphMode::WritableCutover,
+    )
+    .with_incremental_search_maintenance(IncrementalSearchMaintenanceOptions::default())
+    .with_database_config(DatabaseConfig {
+        automatic_checkpoint_max_age: Duration::from_millis(20),
+        ..DatabaseConfig::default()
+    });
+    let (handle, _) =
+        EmbeddedStoreHandle::open_with_options_and_runtime_governor(options, governor.clone())
+            .unwrap();
+
+    let alpha_tag = |prefix: &str, id: usize| -> String {
+        let letters: String = id
+            .to_string()
+            .bytes()
+            .map(|b| (b'a' + (b - b'0')) as char)
+            .collect();
+        format!("{prefix}{letters}")
+    };
+    let vec_row = |id: usize| SearchProjectionRow {
+        kind: SearchProjectionKind::Memory,
+        external_id: format!("m{id}"),
+        title: format!("memory {id}"),
+        body: format!("{} shared body words", alpha_tag("yieldtok", id)),
+        embedding: Some(
+            (0..64)
+                .map(|axis| (((id * 7 + axis * 3) % 29) as f32 + 0.25) / 10.0)
+                .collect(),
+        ),
+        source_id: None,
+        metadata: BTreeMap::new(),
+    };
+
+    // Build 4 L0 segments totaling 800 docs with 64-d vectors so DiskANN compaction
+    // runs well over 20ms on 1 CPU and must yield to automatic_checkpoint mid-build.
+    for seg in 0..4usize {
+        let upserts: Vec<_> = (0..200usize).map(|k| vec_row(seg * 200 + k)).collect();
+        let epoch = handle.runtime_status().unwrap().graph_commit_epoch;
+        handle
+            .apply_search_projection_delta_and_checkpoint(SearchProjectionDelta {
+                upserts,
+                max_operations: Some(200),
+                source_graph_commit_epoch: Some(epoch),
+                ..Default::default()
+            })
+            .unwrap();
+    }
+
+    let checkpoint_epoch = |h: &EmbeddedStoreHandle| {
+        h.read_store()
+            .unwrap()
+            .graph
+            .database()
+            .storage_reclamation_watermark()
+            .unwrap()
+            .checkpoint_epoch
+    };
+    let completed_checkpoints = |h: &EmbeddedStoreHandle| {
+        h.read_store()
+            .unwrap()
+            .graph
+            .database()
+            .automatic_checkpoint_report()
+            .unwrap()
+            .map_or(0, |r| r.completed_checkpoints)
+    };
+    let before_checkpoints = completed_checkpoints(&handle);
+    let before_ckpt_epoch = checkpoint_epoch(&handle).unwrap_or(0);
+
+    let handle_c = handle.clone();
+    let compact_thread = std::thread::spawn(move || {
+        handle_c.compact_search_projection_segments_with_context(
+            SearchOutOfCoreSegmentCompactionPolicy::default(),
+            Default::default(),
+            RuntimeTaskContext::with_timeout(Duration::from_secs(60)),
+        )
+    });
+
+    // Wait until compaction owns the single Background permit, then commit
+    // graph WAL debt so automatic_checkpoint triggers (max_age=20ms) and queues.
+    let wait_start = std::time::Instant::now();
+    while !governor
+        .active_background_tasks()
+        .iter()
+        .any(|task| task.label == "search_compaction")
+    {
+        assert!(
+            wait_start.elapsed() < Duration::from_secs(10),
+            "compaction never acquired Background permit"
+        );
+        std::thread::yield_now();
+    }
+    let tx_ctx = RuntimeTaskContext::default().with_admission_wait(Duration::from_secs(10));
+    for i in 0..3usize {
+        handle
+            .with_transaction_context(&tx_ctx, |tx| {
+                tx.query(&format!("CREATE (:Memory {{id: 'debt{i}'}})"))
+            })
+            .unwrap();
+    }
+
+    // Observe automatic checkpoint advancing in < 30s while compaction is still active.
+    let ckpt_wait = std::time::Instant::now();
+    loop {
+        let completed = completed_checkpoints(&handle);
+        let ckpt_epoch = checkpoint_epoch(&handle).unwrap_or(0);
+        if completed > before_checkpoints && ckpt_epoch > before_ckpt_epoch {
+            break;
+        }
+        assert!(
+            ckpt_wait.elapsed() < Duration::from_secs(30),
+            "automatic_checkpoint stalled >= 30s during 1-slot compaction"
+        );
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let advanced_mid_compaction = !compact_thread.is_finished();
+
+    let report = compact_thread.join().unwrap().unwrap();
+    eprintln!(
+        "1-slot compaction report: stop={:?} yield_count={} elapsed={:?} advanced_mid_compaction={advanced_mid_compaction}",
+        report.stop_reason(),
+        report.yield_count(),
+        ckpt_wait.elapsed()
+    );
+    assert!(
+        advanced_mid_compaction,
+        "expected automatic_checkpoint to complete before compaction finished"
+    );
+    assert_eq!(
+        report.stop_reason(),
+        SearchOutOfCoreSegmentCompactionStopReason::Completed
+    );
+    assert!(
+        report.yield_count() >= 1,
+        "expected >= 1 cooperative yield on 1-slot host, got {}",
+        report.yield_count()
+    );
+    let counts = handle.search_projection_segment_counts().unwrap().unwrap();
+    assert_eq!(counts.document_count(), 800);
+    assert_eq!(
+        counts.segment_count(),
+        1,
+        "expected all 4 segments to merge into 1 generation, got {}",
+        counts.segment_count()
+    );
+    assert_eq!(
+        text_hits(&handle, &alpha_tag("yieldtok", 799)),
+        vec!["memory:m799".to_string()]
+    );
+    drop(handle);
+    let snap = governor.snapshot();
+    assert_eq!(snap.active_background_tasks, 0);
+    assert_eq!(snap.active_cpu_slots, 0);
+    assert_eq!(snap.active_background_io_slots, 0);
+    assert_eq!(snap.admitted_memory_bytes, 0);
+
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[cfg(all(feature = "background-maintenance", not(target_arch = "wasm32")))]
+#[test]
+fn compaction_stops_with_runtime_task_stopped_and_zero_leaks_when_stopped_during_yield() {
+    use crate::{IncrementalSearchMaintenanceOptions, RuntimeTaskContext};
+    use hawdb_core::{RuntimeCancellationReason, RuntimeWorkPriority};
+    use hawdb_qos::{
+        IoConcurrencyBudget, RuntimeGovernor, RuntimeGovernorConfig, RuntimeMemorySnapshot,
+        RuntimeResourceBudget, RuntimeResourceSnapshot, RuntimeWorkRequest,
+    };
+    use std::num::NonZeroUsize;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    for cancel_mode in [true, false] {
+        let root = unique_embedded_store_test_dir(if cancel_mode {
+            "compaction_yield_cancel"
+        } else {
+            "compaction_yield_deadline"
+        });
+        SearchIndex::open(root.join("search"))
+            .unwrap()
+            .checkpoint()
+            .unwrap();
+        let governor = RuntimeGovernor::new(
+            RuntimeGovernorConfig {
+                memory_budget_bytes: Some(2 << 30),
+                result_budget_bytes: 128 << 20,
+                ..RuntimeGovernorConfig::shared_host()
+            },
+            RuntimeResourceSnapshot::from_parts(
+                RuntimeResourceBudget::from_limits(NonZeroUsize::MIN, None, None),
+                RuntimeMemorySnapshot::from_limits(Some(8 << 30), Some(6 << 30), None, None, None),
+            ),
+            IoConcurrencyBudget::new(1, 1),
+        );
+        let options = EmbeddedStoreOpenOptions::with_search_projection(
+            root.join("graph"),
+            root.join("search"),
+            GraphMode::WritableCutover,
+        )
+        .with_incremental_search_maintenance(IncrementalSearchMaintenanceOptions::default());
+        let (handle, _) =
+            EmbeddedStoreHandle::open_with_options_and_runtime_governor(options, governor.clone())
+                .unwrap();
+
+        let alpha_tag = |prefix: &str, id: usize| -> String {
+            let letters: String = id
+                .to_string()
+                .bytes()
+                .map(|b| (b'a' + (b - b'0')) as char)
+                .collect();
+            format!("{prefix}{letters}")
+        };
+        let vec_row = |id: usize| SearchProjectionRow {
+            kind: SearchProjectionKind::Memory,
+            external_id: format!("m{id}"),
+            title: format!("memory {id}"),
+            body: format!("{} shared body words", alpha_tag("stoptok", id)),
+            embedding: Some(
+                (0..64)
+                    .map(|axis| (((id * 5 + axis * 3) % 23) as f32 + 0.25) / 10.0)
+                    .collect(),
+            ),
+            source_id: None,
+            metadata: BTreeMap::new(),
+        };
+        for seg in 0..4usize {
+            let upserts: Vec<_> = (0..200usize).map(|k| vec_row(seg * 200 + k)).collect();
+            let epoch = handle.runtime_status().unwrap().graph_commit_epoch;
+            handle
+                .apply_search_projection_delta_and_checkpoint(SearchProjectionDelta {
+                    upserts,
+                    max_operations: Some(200),
+                    source_graph_commit_epoch: Some(epoch),
+                    ..Default::default()
+                })
+                .unwrap();
+        }
+        let counts_before = handle.search_projection_segment_counts().unwrap().unwrap();
+        assert!(
+            counts_before.segment_count() >= 2,
+            "expected multiple segments before compaction, got {:?}",
+            counts_before
+        );
+
+        let task = if cancel_mode {
+            RuntimeTaskContext::with_timeout(Duration::from_secs(30))
+        } else {
+            RuntimeTaskContext::with_timeout(Duration::from_millis(250))
+        };
+        let cancellation = task.cancellation().clone();
+
+        let blocker_acquired = Arc::new(AtomicBool::new(false));
+        let blocker_release = Arc::new(AtomicBool::new(false));
+        let acquired_b = Arc::clone(&blocker_acquired);
+        let release_b = Arc::clone(&blocker_release);
+        let gov_b = governor.clone();
+        let blocker = std::thread::spawn(move || {
+            let wait_start = std::time::Instant::now();
+            while !gov_b
+                .active_background_tasks()
+                .iter()
+                .any(|task| task.label == "search_compaction")
+            {
+                assert!(wait_start.elapsed() < Duration::from_secs(10));
+                std::thread::yield_now();
+            }
+            let permit = gov_b
+                .admit_waiting(
+                    RuntimeWorkRequest::background_maintenance(64).with_label("yield_blocker"),
+                    &RuntimeTaskContext::default()
+                        .with_admission_priority(RuntimeWorkPriority::Background),
+                    Some(std::time::Instant::now() + Duration::from_secs(15)),
+                )
+                .unwrap();
+            acquired_b.store(true, Ordering::Release);
+            while !release_b.load(Ordering::Acquire) {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            drop(permit);
+        });
+
+        let handle_c = handle.clone();
+        let compact_thread = std::thread::spawn(move || {
+            handle_c.compact_search_projection_segments_with_context(
+                SearchOutOfCoreSegmentCompactionPolicy::default(),
+                Default::default(),
+                task,
+            )
+        });
+
+        let wait_start = std::time::Instant::now();
+        while !blocker_acquired.load(Ordering::Acquire) {
+            assert!(
+                wait_start.elapsed() < Duration::from_secs(10),
+                "blocker never acquired permit during compaction yield"
+            );
+            std::thread::yield_now();
+        }
+        if cancel_mode {
+            cancellation.cancel();
+        }
+        let result = compact_thread.join().unwrap();
+        blocker_release.store(true, Ordering::Release);
+        blocker.join().unwrap();
+
+        let expected = if cancel_mode {
+            RuntimeCancellationReason::Cancelled
+        } else {
+            RuntimeCancellationReason::DeadlineExceeded
+        };
+        assert!(
+            matches!(result, Err(HawDBError::RuntimeTaskStopped(reason)) if reason == expected),
+            "expected RuntimeTaskStopped({expected:?}), got {result:?}"
+        );
+
+        let counts_after = handle.search_projection_segment_counts().unwrap().unwrap();
+        assert_eq!(counts_after, counts_before);
+        assert_eq!(
+            text_hits(&handle, &alpha_tag("stoptok", 799)),
+            vec!["memory:m799".to_string()]
+        );
+
+        drop(handle);
+        let snap = governor.snapshot();
+        assert_eq!(snap.active_background_tasks, 0);
+        assert_eq!(snap.active_cpu_slots, 0);
+        assert_eq!(snap.active_background_io_slots, 0);
+        assert_eq!(snap.admitted_memory_bytes, 0);
+        assert!(!governor.has_queued_waiters());
+
+        let _ = std::fs::remove_dir_all(root);
+    }
+}
+
+#[cfg(all(feature = "background-maintenance", not(target_arch = "wasm32")))]
+#[test]
+fn compaction_with_memory_blocked_waiter_does_not_thrash_and_completes_promptly() {
+    use crate::{IncrementalSearchMaintenanceOptions, RuntimeTaskContext};
+    use hawdb_core::RuntimeCancellationToken;
+    use hawdb_qos::{
+        IoConcurrencyBudget, RuntimeGovernor, RuntimeGovernorConfig, RuntimeMemorySnapshot,
+        RuntimeResourceBudget, RuntimeResourceSnapshot, RuntimeWorkRequest,
+    };
+    use std::num::NonZeroUsize;
+    use std::time::Duration;
+
+    for cpus in [2usize, 1usize] {
+        let root = unique_embedded_store_test_dir(if cpus == 2 {
+            "compaction_mem_waiter_2cpu"
+        } else {
+            "compaction_mem_waiter_1cpu"
+        });
+        SearchIndex::open(root.join("search"))
+            .unwrap()
+            .checkpoint()
+            .unwrap();
+        let governor = RuntimeGovernor::new(
+            RuntimeGovernorConfig {
+                memory_budget_bytes: Some(512 << 20),
+                result_budget_bytes: 128 << 20,
+                background_task_limit: NonZeroUsize::new(cpus),
+                ..RuntimeGovernorConfig::shared_host()
+            },
+            RuntimeResourceSnapshot::from_parts(
+                RuntimeResourceBudget::from_limits(NonZeroUsize::new(cpus).unwrap(), None, None),
+                RuntimeMemorySnapshot::from_limits(Some(8 << 30), Some(6 << 30), None, None, None),
+            ),
+            IoConcurrencyBudget::new(cpus, cpus),
+        );
+        let options = EmbeddedStoreOpenOptions::with_search_projection(
+            root.join("graph"),
+            root.join("search"),
+            GraphMode::WritableCutover,
+        )
+        .with_incremental_search_maintenance(IncrementalSearchMaintenanceOptions::default());
+        let (handle, _) =
+            EmbeddedStoreHandle::open_with_options_and_runtime_governor(options, governor.clone())
+                .unwrap();
+
+        let alpha_tag = |prefix: &str, id: usize| -> String {
+            let letters: String = id
+                .to_string()
+                .bytes()
+                .map(|b| (b'a' + (b - b'0')) as char)
+                .collect();
+            format!("{prefix}{letters}")
+        };
+        let vec_row = |id: usize| SearchProjectionRow {
+            kind: SearchProjectionKind::Memory,
+            external_id: format!("m{id}"),
+            title: format!("memory {id}"),
+            body: format!("{} shared body words", alpha_tag("memwait", id)),
+            embedding: Some(
+                (0..64)
+                    .map(|axis| (((id * 7 + axis * 3) % 29) as f32 + 0.25) / 10.0)
+                    .collect(),
+            ),
+            source_id: None,
+            metadata: BTreeMap::new(),
+        };
+        for seg in 0..4usize {
+            let upserts: Vec<_> = (0..200usize).map(|k| vec_row(seg * 200 + k)).collect();
+            let epoch = handle.runtime_status().unwrap().graph_commit_epoch;
+            handle
+                .apply_search_projection_delta_and_checkpoint(SearchProjectionDelta {
+                    upserts,
+                    max_operations: Some(200),
+                    source_graph_commit_epoch: Some(epoch),
+                    ..Default::default()
+                })
+                .unwrap();
+        }
+
+        let waiter_cancel = RuntimeCancellationToken::new();
+        let waiter_ctx = RuntimeTaskContext::without_deadline(waiter_cancel.clone());
+        let gov_w = governor.clone();
+        let waiter = std::thread::spawn(move || {
+            let wait_start = std::time::Instant::now();
+            while !gov_w
+                .active_background_tasks()
+                .iter()
+                .any(|task| task.label == "search_compaction")
+            {
+                if wait_start.elapsed() >= Duration::from_secs(10) {
+                    return;
+                }
+                std::thread::yield_now();
+            }
+            let _ = gov_w.admit_waiting(
+                RuntimeWorkRequest::foreground_query(400 << 20, 0).with_label("mem_waiter"),
+                &waiter_ctx,
+                Some(std::time::Instant::now() + Duration::from_secs(15)),
+            );
+        });
+
+        let started = std::time::Instant::now();
+        let report = handle
+            .compact_search_projection_segments_with_context(
+                SearchOutOfCoreSegmentCompactionPolicy::default(),
+                Default::default(),
+                RuntimeTaskContext::with_timeout(Duration::from_secs(60)),
+            )
+            .unwrap();
+        let elapsed = started.elapsed();
+
+        waiter_cancel.cancel();
+        waiter.join().unwrap();
+
+        eprintln!(
+            "memory-blocked waiter test cpus={cpus} elapsed={elapsed:?} yield_count={}",
+            report.yield_count()
+        );
+        assert_eq!(
+            report.stop_reason(),
+            SearchOutOfCoreSegmentCompactionStopReason::Completed
+        );
+        assert!(
+            elapsed < Duration::from_secs(10),
+            "compaction took too long under memory-blocked waiter: {elapsed:?}"
+        );
+        if cpus == 2 {
+            assert_eq!(
+                report.yield_count(),
+                0,
+                "multi-slot compaction must not yield to memory-only waiter"
+            );
+        } else {
+            let cooldown_bound = (elapsed.as_millis() as u64 / 25).saturating_add(2);
+            assert!(
+                report.yield_count() <= cooldown_bound,
+                "1-slot compaction yield_count={} exceeded cooldown bound {}",
+                report.yield_count(),
+                cooldown_bound
+            );
+        }
+        let counts = handle.search_projection_segment_counts().unwrap().unwrap();
+        assert_eq!(counts.document_count(), 800);
+        assert_eq!(counts.segment_count(), 1);
+        drop(handle);
+        let snap = governor.snapshot();
+        assert_eq!(snap.active_background_tasks, 0);
+        assert_eq!(snap.active_cpu_slots, 0);
+        assert_eq!(snap.active_background_io_slots, 0);
+        assert_eq!(snap.admitted_memory_bytes, 0);
+
+        let _ = std::fs::remove_dir_all(root);
+    }
 }

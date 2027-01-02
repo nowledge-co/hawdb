@@ -47,9 +47,10 @@ Unsafe numeric integers, sparse arrays and undefined parameter values refuse.
 The package build compiles the Bun adapter's pure lossless codec and platform
 table; neither generated module imports `bun:ffi`.
 
-Open options are `readOnly`, `durability`, `maxReadResultRows`,
-`maxReadIntermediateRows`, `maxReadResultPayloadBytes` and
-`relationalMonotonicAppendFastPath`, mapped to the corresponding
+Open options are `deploymentProfile`, `namespaceDurabilityAnchor`, `readOnly`,
+`durability`, `maxReadResultRows`,
+`maxReadIntermediateRows`, `maxReadResultPayloadBytes`,
+`relationalMonotonicAppendFastPath` and `releaseMappedPagesAfterSearch`, mapped to the corresponding
 [C ABI options](../ffi/README.md#open-options). Unknown options refuse.
 Omitted options retain embedded defaults, including power-loss-safe
 `sync_on_every_write` commits. The in-memory open uses native defaults.
@@ -70,11 +71,15 @@ retry idempotently, rather than interpreting every error as a rollback.
 `database.export(destination)`, `importDump(source, destination)`,
 `verifyDump(path)` and `confirmDumpPublication(destination)` preserve the C ABI
 contracts and return its snake_case reports. `version()`, `formatVersion()`
-and `dumpFormatVersion()` report the linked library. The on-disk format carries
-no compatibility promise until HawDB declares one; export with the old version
-and import with the new version when the persistent format version changes.
+and `dumpFormatVersion()` report the linked library.
+
+Starting with v0.56.0, HawDB guarantees backward compatibility for supported
+public APIs, bindings, query behavior and stored data. New releases must read
+existing databases directly or provide a lossless migration. See the
+[compatibility policy](https://github.com/nowledge-co/hawdb/blob/main/docs/COMPATIBILITY.md).
+
 Preserve an export/import destination on `publish_outcome_unknown`, confirm its
-publication and verify it; see [logical dumps](../../docs/LOGICAL_DUMP.md).
+publication and verify it. See [logical dumps](../../docs/LOGICAL_DUMP.md).
 
 ## Electron
 
@@ -143,8 +148,8 @@ cargo clippy --locked --manifest-path bindings/node/Cargo.toml --all-targets --a
 
 ## Prebuilt packages and publishing
 
-The Node Bindings workflow builds and tests macOS arm64/x64, Linux glibc
-arm64/x64, and Windows x64. Each `@nowledge/hawdb-node-<platform>` package owns
+A manual Node Bindings run builds and tests macOS arm64/x64, Linux glibc
+arm64/x64, and Windows x64. PR and main-push runs cover Linux and Windows. Each `@nowledge/hawdb-node-<platform>` package owns
 one `hawdb.node`; the portable root package pins the matching optional
 dependencies at exactly its version. There is no install-time compilation or
 download script. Missing packages, unsupported platforms and version drift
@@ -165,3 +170,48 @@ idempotent npm publish helper and release-mode checks: `latest` for stable,
 `dev`/`nightly` for their matching prereleases. A partial publication is retried
 only with identical tarballs. Publishing HawDB packages does not authorize
 including HawDB in stable Mem artifacts.
+
+CI builds the addon with `bazel build //bindings/node:hawdb_node` (the shared
+repository release profile for published artifacts), then runs the same installed
+npm, Node 22/24 and Electron/ASAR checks against that artifact. The N-API build
+script and its platform link flags are shared with the Cargo developer path.
+Cargo strict Clippy retains download caching; it is not a second addon producer.
+Native builds follow the [local execution and dependency cache policy](../../docs/NATIVE_BUILD_CACHE.md).
+
+## Reusable SQL statements and Drizzle ORM
+
+`db.prepareSQL(sql)` (and `tx.prepareSQL(sql)`) returns a reusable
+`SQLStatement` with `.run(params)`, `.all(params)`, `.get(params)`,
+`.values(params)`, and `.pluck(params)`, preserving closed-handle and
+transaction-scope checks while reusing HawDB's SQL template cache:
+
+```js
+const findThread = db.prepareSQL(
+  "SELECT id, title FROM threads WHERE id = $1",
+);
+const thread = findThread.get([1]);
+```
+
+For Drizzle ORM (`drizzle-orm/pg-proxy`), pass `createDrizzlePgProxy(raw)` as
+the `RemoteCallback` to `drizzle(callback, { schema })`. Use
+`createDrizzlePgProxyBatch(raw)` separately when you want to execute multiple
+parameterized SQL steps atomically inside one synchronous `raw.transaction`:
+
+```js
+import { drizzle } from "drizzle-orm/pg-proxy";
+import {
+  open,
+  createDrizzlePgProxy,
+  createDrizzlePgProxyBatch,
+} from "@nowledge/hawdb-node";
+
+const raw = open("./app.hawdb");
+const db = drizzle(createDrizzlePgProxy(raw), { schema });
+
+// Optional atomic multi-statement batch helper (runs inside raw.transaction):
+const runBatch = createDrizzlePgProxyBatch(raw);
+await runBatch([
+  { sql: "INSERT INTO threads (id, title) VALUES ($1, $2)", params: [1, "hello"], method: "execute" },
+  { sql: "SELECT id, title FROM threads WHERE id = $1", params: [1], method: "all" },
+]);
+```

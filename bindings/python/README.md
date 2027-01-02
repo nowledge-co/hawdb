@@ -23,13 +23,14 @@ can build the source distribution with the repository-pinned Rust toolchain.
 The default wheel includes the engine's default features; `lite` remains an
 explicit source build. Pydantic stays optional: `pip install 'hawdb[pydantic]'`.
 
-HawDB's on-disk format carries no compatibility promise until HawDB declares
-one, so a database may need to be recreated after an upgrade.
+Starting with v0.56.0, HawDB guarantees backward compatibility for supported
+public APIs, bindings, query behavior and stored data. New releases must read
+existing databases directly or provide a lossless migration. See the
+[compatibility policy](https://github.com/nowledge-co/hawdb/blob/main/docs/COMPATIBILITY.md).
 
 ## Publishing
 
-[Publish Python to PyPI](../../.github/workflows/pypi.yaml) runs whenever a
-GitHub Release is published, including prereleases. Drafts do not publish.
+[Publish Python to PyPI](../../.github/workflows/pypi.yaml) is started manually from Actions with the tag of a published GitHub Release, including prereleases. Drafts do not publish.
 The release must use `v<Cargo version>` and point to a commit in `main` history;
 the facade and binding package versions must agree. Version changes still
 follow the ordinary issue, review, CI and merge workflow.
@@ -434,16 +435,16 @@ savepoints. Catching the exception does not leave a partial batch that can later
 be committed. A successful batch stays staged until the caller commits or exits
 the transaction context normally.
 
-`db.execute`, `db.execute_sql` and `tx.execute_sql`, and every row of
-`db.executemany_sql` and `tx.executemany_sql`, pass the embedded runtime's
-admission before they run. When the runtime is saturated the statement raises
+`db.execute`, `tx.execute`, `db.execute_sql`, `tx.execute_sql`, every row of
+`db.executemany`, `tx.executemany`, `db.executemany_sql`, and
+`tx.executemany_sql`, `db.explain`, and statements executed through
+`db.read_transaction()` all pass the embedded runtime's admission and result
+budgets before they run. When the runtime is saturated the statement raises
 `hawdb.exceptions.AdmissionError` and nothing of it runs; its `code` names the
 refused resource and `retryable` is `True` for a transient shortage, so the
-call can be retried. A refused `tx.execute_sql` leaves the transaction open with
-its earlier statements staged, while a refused batch rolls back like any batch
-failure. Cypher in a transaction (`tx.execute`, `db.executemany`,
-`tx.executemany`), `db.explain` and `db.read_transaction()` statements are not
-admitted.
+call can be retried. A refused `tx.execute` or `tx.execute_sql` leaves the
+transaction open with its earlier statements staged, while a refused batch
+(`executemany` / `executemany_sql`) rolls back like any batch failure.
 
 SQL statements in `db.transaction()` are recorded in the slow-query log and
 statement summary like autocommit statements, under their own text and

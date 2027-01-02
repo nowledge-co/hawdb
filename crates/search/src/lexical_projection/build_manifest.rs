@@ -24,7 +24,7 @@ use crate::{HawDBError, Result};
 use hawdb_core::RuntimeTaskContext;
 use hawdb_executor::QueryMemoryLease;
 use hawdb_integrity::Crc32cHasher;
-use hawdb_storage::durability::durable_replace_file;
+use hawdb_storage::durability::{durable_replace_file, replace_file_without_dir_sync};
 use hawdb_storage::file_io::File;
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::mem::size_of;
@@ -150,15 +150,28 @@ fn retained_bytes(body: &ManifestBody, task: &RuntimeTaskContext) -> Result<usiz
     Ok(bytes)
 }
 
+pub(super) struct FinishContext<'a> {
+    pub paths: &'a Paths,
+    pub artifact_reference: hawdb_storage::immutable_object::ObjectReference,
+    pub config: LexicalProjectionConfig,
+    pub sync_parent_dir: bool,
+    pub memory: &'a BuildMemory,
+    pub task: &'a RuntimeTaskContext,
+}
+
 pub(super) fn finish(
     input_body: ManifestBody,
     directory_memory: DirectoryMemory,
-    paths: &Paths,
-    artifact_reference: hawdb_storage::immutable_object::ObjectReference,
-    config: LexicalProjectionConfig,
-    memory: &BuildMemory,
-    task: &RuntimeTaskContext,
+    context: FinishContext<'_>,
 ) -> Result<Arc<LexicalProjectionReader>> {
+    let FinishContext {
+        paths,
+        artifact_reference,
+        config,
+        sync_parent_dir,
+        memory,
+        task,
+    } = context;
     // Locals drop before parameters: the original directory is always owned
     // until after its payload is destroyed, including during failed encoding.
     let body = input_body;
@@ -224,12 +237,20 @@ pub(super) fn finish(
     let mut reader = LexicalProjectionReader::load_decoded_manifest(
         super::ManifestFile::Path(&paths.artifact_tmp),
         decoded,
-        identity.0,
-        identity.1,
-        identity.2,
-        config,
-        Some((memory, task)),
-        Some(output_memory),
+        super::ManifestLoadContext {
+            identity: super::ManifestIdentity {
+                source_graph_commit_epoch: identity.0,
+                analyzer_digest: identity.1,
+                documents_digest: identity.2,
+            },
+            config,
+            build: Some((memory, task)),
+            build_memory: Some(output_memory),
+            captured_object: None,
+            lazy_verify: false,
+            raw_manifest_bytes: None,
+            manifest_source: None,
+        },
     )?
     .ok_or_else(|| HawDBError::Storage("built lexical projection identity mismatch".into()))?;
     Arc::get_mut(&mut reader)
@@ -237,10 +258,15 @@ pub(super) fn finish(
         .producer_references = Some(references);
     // Both paths and platform rename scratch are admitted before publication.
     let _rename_memory = rename_memory(paths, memory)?;
+    let replace = if sync_parent_dir {
+        durable_replace_file
+    } else {
+        replace_file_without_dir_sync
+    };
     checkpoint(task)?;
-    durable_replace_file(&paths.artifact_tmp, &paths.artifact)?;
+    replace(&paths.artifact_tmp, &paths.artifact)?;
     checkpoint(task)?;
-    durable_replace_file(&paths.manifest_tmp, &paths.manifest)?;
+    replace(&paths.manifest_tmp, &paths.manifest)?;
     guard.disarm();
     // Publication has committed. A late cancellation cannot turn this into an
     // unreported failure; the outer generation checks its own commit boundary.

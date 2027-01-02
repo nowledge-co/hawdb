@@ -21,7 +21,7 @@ fn account_refusal_preserves_text_origin_and_all_counters() {
         QueryMemoryClass::BlockingState,
         "sort",
         budget(8),
-        "ExecutionMemoryConfig.blocking_operator_bytes",
+        hawdb_core::ResourceBudgetOption::ExecutionMemoryConfigBlockingOperatorBytes,
     );
     let lease = account.reserve(6).unwrap();
     let before = ledger.snapshot();
@@ -38,11 +38,12 @@ fn account_refusal_preserves_text_origin_and_all_counters() {
             resource: ResourceBudgetKind::MemoryBytes,
             scope: ResourceBudgetScope::Account,
             owner: "sort".into(),
-            memory_class: Some("blocking_state"),
+            memory_class: Some(hawdb_core::MemoryClass::BlockingState),
             requested: 3,
             used: 6,
             budget: 8,
-            budget_option: "ExecutionMemoryConfig.blocking_operator_bytes",
+            budget_option:
+                hawdb_core::ResourceBudgetOption::ExecutionMemoryConfigBlockingOperatorBytes,
             message: message.into(),
             retryable: false,
         }
@@ -68,10 +69,13 @@ fn query_refusal_reports_shared_usage_and_configured_origin() {
     assert_eq!(error.scope, ResourceBudgetScope::Query);
     assert_eq!((error.requested, error.used, error.budget), (3, 6, 8));
     assert_eq!(error.owner, "right");
-    assert_eq!(error.memory_class, Some("pipeline_batch"));
+    assert_eq!(
+        error.memory_class,
+        Some(hawdb_core::MemoryClass::PipelineBatch)
+    );
     assert_eq!(
         error.budget_option,
-        "ExecutionMemoryConfig.query_memory_bytes"
+        hawdb_core::ResourceBudgetOption::ExecutionMemoryConfigQueryMemoryBytes
     );
     assert_eq!(ledger.snapshot(), before);
     assert_eq!(right.peak_bytes(), 0);
@@ -84,13 +88,16 @@ fn transfer_refusal_reports_account_charge_or_net_query_charge() {
         (5, ResourceBudgetScope::Account, 3, 4),
         (16, ResourceBudgetScope::Query, 1, 16),
     ] {
-        let ledger = QueryMemoryLedger::new_with_budget_option(budget(16), "query grant");
+        let ledger = QueryMemoryLedger::new_with_budget_option(
+            budget(16),
+            hawdb_core::ResourceBudgetOption::ExecutionMemoryConfigQueryMemoryBytes,
+        );
         let source = ledger.account(QueryMemoryClass::BlockingState, "source", budget(16));
         let target = ledger.account_with_budget_option(
             QueryMemoryClass::PipelineBatch,
             "target",
             budget(target_budget),
-            "batch grant",
+            hawdb_core::ResourceBudgetOption::ExecutionMemoryConfigBatchPayloadBytes,
         );
         let other = ledger.account(QueryMemoryClass::ExternalRead, "other", budget(16));
         let mut left = source.reserve(6).unwrap();
@@ -106,9 +113,9 @@ fn transfer_refusal_reports_account_charge_or_net_query_charge() {
         assert_eq!(
             error.budget_option,
             if scope == ResourceBudgetScope::Account {
-                "batch grant"
+                hawdb_core::ResourceBudgetOption::ExecutionMemoryConfigBatchPayloadBytes
             } else {
-                "query grant"
+                hawdb_core::ResourceBudgetOption::ExecutionMemoryConfigQueryMemoryBytes
             }
         );
         assert_eq!(error.owner, "target");
@@ -153,7 +160,7 @@ fn child_refusal_names_its_grant_and_keeps_parent_backing_alive() {
     let error = resource(lease.grow(1).unwrap_err());
     assert_eq!(
         error.budget_option,
-        "QueryMemoryAccount::sub_account(budget)"
+        hawdb_core::ResourceBudgetOption::QueryMemoryAccountSubAccountBudget
     );
     assert_eq!(error.scope, ResourceBudgetScope::Account);
     assert_eq!((error.requested, error.used, error.budget), (1, 8, 8));

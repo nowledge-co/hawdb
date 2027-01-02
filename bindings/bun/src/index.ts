@@ -17,6 +17,37 @@
 import { CString, openNativeLibrary, type NativeLibrary, type NativePointer } from "./native.ts";
 import { parseLosslessJson, stringifyParameters } from "./json.ts";
 import { resolvePrebuiltLibrary } from "./platform.ts";
+import {
+  SQLStatement,
+  createDrizzlePgProxy,
+  createDrizzlePgProxyBatch,
+  type DrizzlePgProxyBatchCallback,
+  type DrizzlePgProxyBatchQuery,
+  type DrizzlePgProxyCallback,
+  type DrizzlePgProxyMethod,
+  type DrizzlePgProxyResult,
+  type DrizzlePgProxyRowsResult,
+  type DrizzlePgProxySingleRowResult,
+  type SqlQueryable,
+  type SqlResultLike,
+  type TransactionalSqlQueryable,
+} from "./drizzle.ts";
+
+export {
+  SQLStatement,
+  createDrizzlePgProxy,
+  createDrizzlePgProxyBatch,
+  type DrizzlePgProxyBatchCallback,
+  type DrizzlePgProxyBatchQuery,
+  type DrizzlePgProxyCallback,
+  type DrizzlePgProxyMethod,
+  type DrizzlePgProxyResult,
+  type DrizzlePgProxyRowsResult,
+  type DrizzlePgProxySingleRowResult,
+  type SqlQueryable,
+  type SqlResultLike,
+  type TransactionalSqlQueryable,
+};
 
 export {
   PLATFORM_PACKAGES,
@@ -53,7 +84,18 @@ export type HawDBValue =
 
 export type HawDBParameter = HawDBValue;
 
-/** WAL synchronization policy; see the C ABI `hawdb_open` documentation. */
+/** Resource profile for `HawDBLibrary.open`; see the C ABI `hawdb_open` docs. */
+export type DeploymentProfile = "shared_host" | "mobile_embedded";
+
+/** Per-handle relational index publication and read policy. */
+export type RelationalIndexMode = "materialized" | "shadow" | "demand_paged" | "authoritative";
+
+export interface ImportOptions {
+  /** Persistent modes build and verify index roots before publishing the import. */
+  relationalIndexMode?: RelationalIndexMode;
+}
+
+/** WAL synchronization policy documented by the C ABI `hawdb_open`. */
 export type Durability = "sync_on_every_write" | "sync_on_checkpoint";
 
 /**
@@ -63,21 +105,31 @@ export type Durability = "sync_on_every_write" | "sync_on_checkpoint";
  * monotonic-append fast path off). The native library validates every value.
  */
 export interface OpenOptions {
+  deploymentProfile?: DeploymentProfile;
+  namespaceDurabilityAnchor?: string | null;
   readOnly?: boolean;
   durability?: Durability;
   /** Host-wide read row ceiling; `0` and `null` mean no row ceiling. */
   maxReadResultRows?: number | bigint | null;
   /** Host-wide read result payload budget in bytes; must be positive. */
   maxReadResultPayloadBytes?: number | bigint;
+  relationalIndexMode?: RelationalIndexMode;
+  storageResidencyMode?: "auto" | "materialized" | "out_of_core";
   relationalMonotonicAppendFastPath?: boolean;
+  releaseMappedPagesAfterSearch?: boolean;
 }
 
 const openOptionKeys: Record<keyof OpenOptions, string> = {
+  deploymentProfile: "deployment_profile",
+  namespaceDurabilityAnchor: "namespace_durability_anchor",
   readOnly: "read_only",
   durability: "durability",
   maxReadResultRows: "max_read_result_rows",
   maxReadResultPayloadBytes: "max_read_result_payload_bytes",
+  relationalIndexMode: "relational_index_mode",
+  storageResidencyMode: "storage_residency_mode",
   relationalMonotonicAppendFastPath: "relational_monotonic_append_fast_path",
+  releaseMappedPagesAfterSearch: "release_mapped_pages_after_search",
 };
 
 function nativeOpenOptions(options: OpenOptions): Record<string, HawDBParameter> {
@@ -679,6 +731,23 @@ export class HawDBLibrary {
     }
   }
 
+  checkpoint(handle: NativePointer): void {
+    this.liveLifetime(handle);
+    const { checkpoint } = this.native;
+    if (!checkpoint) {
+      throw new HawDBError("ffi", "HawDB library does not support checkpoint");
+    }
+    const error = outputBuffer();
+    const ok = checkpoint(handle, error);
+    if (!ok) {
+      throw this.errorFrom(error, "HawDB checkpoint failed");
+    }
+    const unexpected = this.takeBuffer(error);
+    if (unexpected !== null) {
+      throw new HawDBError("ffi", `HawDB checkpoint succeeded with an error payload: ${unexpected}`);
+    }
+  }
+
   backup(handle: NativePointer, destination: string): BackupReport {
     const lifetime = this.liveLifetime(handle);
     const destinationBytes = encoder.encode(destination);
@@ -741,12 +810,34 @@ export class HawDBLibrary {
    * logical dump at `source`. Nothing is published unless every file
    * verifies; open the result with `open`. Needs no open database.
    */
-  import(source: string, destination: string): ImportReport {
+  import(source: string, destination: string, options: ImportOptions = {}): ImportReport {
     this.assertOpen();
     const sourceBytes = encoder.encode(source);
     const destinationBytes = encoder.encode(destination);
     if (sourceBytes.length === 0 || destinationBytes.length === 0) {
       throw new TypeError("HawDB import paths must not be empty");
+    }
+    if (options === null || typeof options !== "object" || Array.isArray(options)) {
+      throw new TypeError("HawDB import options must be an object");
+    }
+    for (const key of Object.keys(options)) {
+      if (key !== "relationalIndexMode") {
+        throw new HawDBError("invalid_argument", `unknown HawDB import option "${key}"`);
+      }
+    }
+    const mode = Object.hasOwn(options, "relationalIndexMode") ? options.relationalIndexMode : undefined;
+    if (mode !== undefined) {
+      const bytes = encoder.encode(stringifyParameters({ relational_index_mode: mode }));
+      this.assertOpen();
+      const { importWithOptions } = this.native;
+      if (!importWithOptions) {
+        throw new HawDBError("ffi", "HawDB library does not support import options");
+      }
+      return this.report<ImportReport>(importReportFields, "import", (report, error) =>
+        importWithOptions(
+          sourceBytes, sourceBytes, destinationBytes, destinationBytes, bytes, bytes, report, error,
+        ),
+      );
     }
     // Path conversion may have unloaded the library.
     this.assertOpen();
@@ -878,6 +969,12 @@ export class Transaction {
     return this.library.query(this.liveHandle(), true, sql, parameters, true);
   }
 
+  prepareSQL(sql: string): SQLStatement<HawDBParameter, QueryResult> {
+    return new SQLStatement<HawDBParameter, QueryResult>(sql, (parameters) =>
+      this.querySQL(sql, parameters),
+    );
+  }
+
   exec(cypher: string, parameters: Record<string, HawDBParameter> = {}): void {
     this.query(cypher, parameters);
   }
@@ -928,6 +1025,12 @@ export class Database {
       throw new TypeError("SQL parameters must be an array");
     }
     return this.library.query(this.liveHandle(), true, sql, parameters);
+  }
+
+  prepareSQL(sql: string): SQLStatement<HawDBParameter, QueryResult> {
+    return new SQLStatement<HawDBParameter, QueryResult>(sql, (parameters) =>
+      this.querySQL(sql, parameters),
+    );
   }
 
   exec(cypher: string, parameters: Record<string, HawDBParameter> = {}): void {
@@ -985,6 +1088,14 @@ export class Database {
    * `destination`, a directory that must not exist yet. The database stays
    * open; the backup holds everything committed before the call.
    */
+  /**
+   * Publish the committed state of a persistent database and fold the WAL into
+   * a new checkpoint generation. No-op for an in-memory database.
+   */
+  checkpoint(): void {
+    this.library.checkpoint(this.liveHandle());
+  }
+
   backup(destination: string): BackupReport {
     return this.library.backup(this.liveHandle(), destination);
   }

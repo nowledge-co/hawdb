@@ -102,10 +102,24 @@ also govern ordinary relational mutations and schema rewrites using the same
 type. The SQL facade and embedded profiles currently use these defaults;
 `DatabaseConfig` has no relational-work override. Explicit storage-kernel and
 staging limits remain effective for their callers, but do not provide a
-host-facing SQL option. The foreground maintenance path does not reserve this
-logical payload against the process memory governor. The payload
-counter is cumulative logical work, not live allocation or process RSS; larger
-defaults admit more synchronous CPU/memory work and can increase commit latency.
+host-facing SQL option. The payload counter is cumulative logical work, not
+live allocation or process RSS; larger defaults admit more synchronous
+CPU/memory work and can increase commit latency.
+
+Separately from those cumulative logical work counters, when a foreground
+transaction carries a `RuntimeTaskContext` bound to a `crates/qos` memory
+controller or a `RuntimeGovernor` foreground-mutation permit (reused via
+`target_reserved_memory_controller` without a second admission), synchronous
+materialized-view maintenance reserves **simultaneously live bytes** before allocating schemas, key sets,
+encoded output keys, hydrated rows (plus temporary overflow decode scratch),
+aggregate `GroupDelta` state (releasing superseded `MIN`/`MAX` extrema
+immediately), and staged output rows. Retained output-row permits move into
+`RelationalRow._memory`, so COW clones and snapshots share ownership without
+double charging and release bytes only when both the committed state and every
+retaining snapshot drop the row. Over-budget refusals, rollbacks, and
+cancellations discard staged state before WAL append and release all live
+reservations with zero partial source or view publication. Calls without a
+bound `RuntimeTaskContext` memory controller remain ungoverned for live bytes.
 Independent WAL record/value bounds, capture limits and read-result limits
 remain effective and can refuse work below these ceilings.
 The WAL decoder retains a separate 1,000,000-row allowance, and compatibility
