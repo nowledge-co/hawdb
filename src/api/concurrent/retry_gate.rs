@@ -19,14 +19,28 @@ use std::time::{Duration, Instant};
 #[derive(Default)]
 pub struct TransactionRetryGate {
     state: Mutex<State>,
-    changed: Condvar,
+    ordinary: Condvar,
 }
 
 #[derive(Default)]
 struct State {
     active: usize,
     exclusive: bool,
-    queue: VecDeque<Arc<()>>,
+    queue: VecDeque<Arc<Condvar>>,
+}
+
+impl State {
+    // Only the FIFO head can acquire exclusive admission. Ordinary callers
+    // may resume together once the last protected ticket leaves the queue.
+    fn wake_eligible(&self, ordinary: &Condvar) {
+        if let Some(head) = self.queue.front() {
+            if self.active == 0 {
+                head.notify_one();
+            }
+        } else if !self.exclusive {
+            ordinary.notify_all();
+        }
+    }
 }
 
 /// Releases one admission on drop, including during unwinding.
@@ -48,7 +62,7 @@ impl TransactionRetryGate {
             self.state.lock().unwrap_or_else(|e| e.into_inner())
         };
         let ticket = protected.then(|| {
-            let ticket = Arc::new(());
+            let ticket = Arc::new(Condvar::new());
             state.queue.push_back(Arc::clone(&ticket));
             ticket
         });
@@ -71,12 +85,13 @@ impl TransactionRetryGate {
             if remaining.is_zero() {
                 if let Some(ticket) = &ticket {
                     state.queue.retain(|t| !Arc::ptr_eq(t, ticket));
-                    self.changed.notify_all();
+                    state.wake_eligible(&self.ordinary);
                 }
                 return None;
             }
-            state = self
-                .changed
+            state = ticket
+                .as_deref()
+                .unwrap_or(&self.ordinary)
                 .wait_timeout(state, remaining)
                 .unwrap_or_else(|e| e.into_inner())
                 .0;
@@ -92,7 +107,7 @@ impl Drop for TransactionAttemptPermit<'_> {
             let wake = state.exclusive || !state.queue.is_empty();
             state.exclusive = false;
             if wake {
-                self.gate.changed.notify_all();
+                state.wake_eligible(&self.gate.ordinary);
             }
         }
     }
@@ -142,6 +157,24 @@ mod tests {
             for i in 1..=3 {
                 assert_eq!(rx.recv_timeout(WAIT).unwrap(), i);
             }
+        });
+    }
+
+    #[test]
+    fn cancelled_tail_does_not_displace_the_waiting_head() {
+        let gate = TransactionRetryGate::default();
+        let active = gate.enter(false, WAIT).unwrap();
+        thread::scope(|scope| {
+            let next = scope.spawn(|| {
+                let _protected = gate.enter(true, WAIT).unwrap();
+                assert!(gate.enter(false, Duration::ZERO).is_none());
+            });
+            queued(&gate, 1);
+            assert!(gate.enter(true, Duration::from_millis(1)).is_none());
+            assert_eq!(gate.state.lock().unwrap().queue.len(), 1);
+            drop(active);
+            next.join().unwrap();
+            assert!(gate.enter(false, Duration::ZERO).is_some());
         });
     }
 

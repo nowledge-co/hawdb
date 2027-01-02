@@ -43,7 +43,7 @@ load. See the [manual diff workflow](../../tools/oltp/README.md#compare-two-save
 
 Retry admission coverage lives in the native library unit suite
 (`cargo test --locked -p hawdb --lib retry_gate`). It covers concurrent
-ordinary attempts, draining, FIFO ordering, exclusion and timeout cleanup.
+ordinary attempts, draining, FIFO ordering, exclusion, timeout cleanup and FIFO handoff after a queued tail cancels.
 The independent OLTP tests above inject repeated conflicts to check protection
 from begin through commit and reset on the next request. Manual hot replay
 uses seed 7, four clients, 125 transactions and 12 warmups per client.
