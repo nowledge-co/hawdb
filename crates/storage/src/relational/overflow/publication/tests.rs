@@ -900,6 +900,14 @@ fn read_scratch_preserves_admission_and_is_scoped_to_the_reader() {
         assert_eq!(value, RelationalValue::Text(expected.repeat(8192)));
     }
     assert_eq!(budget.decompressed_bytes, 3 * 8192);
+    let mut forged = first;
+    forged.uncompressed_bytes -= 1;
+    let before = budget;
+    assert!(matches!(
+        reader.hydrate_for_read(&forged, &mut budget, &task, &mut scratch),
+        Err(RelationalOverflowPublicationError::Corrupt(_))
+    ));
+    assert_eq!(budget, before);
     let mut limited = RelationalHydrationBudget {
         max_decompressed_bytes: 8191,
         ..Default::default()

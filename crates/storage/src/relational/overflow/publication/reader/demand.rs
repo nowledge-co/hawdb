@@ -47,10 +47,6 @@ impl RelationalOverflowRootReader {
         scratch: &mut OverflowReadScratch,
     ) -> Result<RelationalValue, Error> {
         runtime_checkpoint(Some(task)).map_err(publication_error)?;
-        let descriptor = self
-            .find_descriptor(reference)?
-            .ok_or(Error::MissingExtent(reference.digest))?;
-        admit_extent_hydration(reference, descriptor.envelope_bytes, budget)?;
         if !scratch
             .root
             .as_ref()
@@ -61,6 +57,23 @@ impl RelationalOverflowRootReader {
             scratch.retained = 0;
             scratch.window = Window::default();
         }
+        // A complete reference under this pinned manifest resolves to exactly
+        // one descriptor. Reuse that verified mapping without taking the shared
+        // descriptor cache lock. FIFO trimming preserves indices from the back.
+        let cached = scratch
+            .verified
+            .iter()
+            .rev()
+            .enumerate()
+            .find(|(_, (extent, _))| extent.reference == *reference)
+            .map(|(index, (extent, _))| (index, *extent));
+        let descriptor = match cached {
+            Some((_, extent)) => extent,
+            None => self
+                .find_descriptor(reference)?
+                .ok_or(Error::MissingExtent(reference.digest))?,
+        };
+        admit_extent_hydration(reference, descriptor.envelope_bytes, budget)?;
         // The logical counters advance even on hits. Trim optional data
         // first when the caller has less room left for this operation.
         let size = reference.uncompressed_bytes as usize;
@@ -70,11 +83,8 @@ impl RelationalOverflowRootReader {
         if len > MAX_BYTES || scratch.window.bytes.capacity() > available - scratch.retained {
             scratch.window = Window::default();
         }
-        if let Some((_, value)) = scratch
-            .verified
-            .iter()
-            .rev()
-            .find(|(cached, _)| cached == &descriptor)
+        if let Some((index, _)) = cached
+            && let Some((_, value)) = scratch.verified.iter().rev().nth(index)
         {
             *budget = admitted_hydration_budget(reference, budget).map_err(publication_error)?;
             return Ok(value.clone());

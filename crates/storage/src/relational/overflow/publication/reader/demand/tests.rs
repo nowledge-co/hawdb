@@ -79,7 +79,7 @@ fn immutable_window_checks_each_neighbor_and_bounds_retention() {
     assert_eq!(scratch.verified.len(), MAX_VALUES);
     assert_eq!(scratch.retained, MAX_BYTES);
     assert_eq!(scratch.verified.front().unwrap().0, descriptor(&refs[4]));
-    for (i, reference) in refs.iter().take(2).enumerate() {
+    for (i, reference) in refs.iter().enumerate().skip(4).take(2) {
         let len = descriptor(reference).envelope_bytes as usize;
         budget.max_memory_bytes = budget.memory_bytes + 4096 + len;
         read(i, &mut budget, &mut scratch).unwrap();

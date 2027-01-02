@@ -2615,7 +2615,8 @@ One foreground demand operation may retain up to 16 verified payloads in FIFO or
 (64 KiB combined logical bytes), one encoded window of up to 64 KiB
 and one successfully completed decompression
 context (up to 512 KiB reported retained bytes). A hit requires the same
-pinned immutable manifest and full extent descriptor. Every occurrence
+pinned immutable manifest and exact reference, which uniquely identify the
+verified descriptor without another shared cache lookup. Every occurrence
 still incurs admission, logical byte counts and task cancellation checks.
 Each miss validates the individual envelope CRC and digest and the decoded
 content. Only immutable files reuse a logical handle and length. A contiguous
