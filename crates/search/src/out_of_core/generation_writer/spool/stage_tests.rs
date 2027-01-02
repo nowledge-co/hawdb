@@ -33,6 +33,33 @@ impl Drop for Fixture {
 }
 
 #[test]
+fn cleanup_report_supports_exhaustive_rust_callers() {
+    let SearchStagingCleanupReport {
+        attempted_stages,
+        removed_stages,
+        pending_stages,
+        reserved_disk_bytes,
+        retained_memory_bytes,
+        descriptor_denials,
+        progress_limited_stages,
+        blocked_stages,
+        descriptor_error,
+    } = SearchStagingCleanupReport::default();
+    let report = SearchStagingCleanupReport {
+        attempted_stages,
+        removed_stages,
+        pending_stages,
+        reserved_disk_bytes,
+        retained_memory_bytes,
+        descriptor_denials,
+        progress_limited_stages,
+        blocked_stages,
+        descriptor_error,
+    };
+    assert_eq!(report.pending_stages, 0);
+}
+
+#[test]
 fn cleanup_unwind_preserves_evidence_and_retained_admission() {
     const CHILD: &str = "HAWDB_CLEANUP_UNWIND_CHILD";
     if std::env::var_os(CHILD).is_none() {
@@ -941,6 +968,24 @@ fn persistent_unlink_failure_preserves_generation_and_releases_work_resources() 
     assert!(debt.reserved_disk_bytes > 0);
     assert!(debt.retained_memory_bytes > 0);
     assert!(debt.retained_memory_bytes < 8192);
+    let refused = SearchOutOfCoreGenerationWriter::retry_staging_cleanup_detailed(
+        &fixture.0,
+        1,
+        &Default::default(),
+    )
+    .unwrap();
+    assert_eq!(refused.admission_refusals, 1);
+    assert_eq!(refused.summary.blocked_stages, debt.blocked_stages);
+    assert_eq!(refused.io_capacity_denials, 0);
+    assert_eq!(
+        refused.summary.retained_memory_bytes,
+        debt.retained_memory_bytes
+    );
+    assert_eq!(
+        refused.summary.reserved_disk_bytes,
+        debt.reserved_disk_bytes
+    );
+    assert_eq!(fault.attempts(), 1);
     for _ in 0..3 {
         let report = admitted_retry(&governor, &fixture.0, 1).unwrap();
         assert_eq!(report.attempted_stages, 1);

@@ -211,25 +211,100 @@ fn unfinished_spool_drop_does_not_flush_without_admission_and_cleanup_retries() 
         .unwrap();
     drop(writer);
     assert_eq!(fs::metadata(&spool).unwrap().len(), len);
-    let pending = SearchOutOfCoreGenerationWriter::retry_staging_cleanup(&root, 0).unwrap();
-    assert_eq!(pending.pending_stages, 1);
+    let legacy = SearchOutOfCoreGenerationWriter::retry_staging_cleanup(&root, 0).unwrap();
+    assert_eq!(legacy.blocked_stages, 1);
+    let pending = SearchOutOfCoreGenerationWriter::retry_staging_cleanup_detailed(
+        &root,
+        0,
+        &Default::default(),
+    )
+    .unwrap();
+    assert_eq!(pending.summary.pending_stages, 1);
+    assert_eq!(pending.summary.blocked_stages, 1, "{pending:?}");
+    assert_eq!(pending.io_capacity_denials, 1);
+    assert_eq!(pending.admission_refusals, 0);
+    assert!(pending.summary.retained_memory_bytes > 0);
+    assert!(pending.summary.reserved_disk_bytes > 0);
+    let refused = SearchOutOfCoreGenerationWriter::retry_staging_cleanup_detailed(
+        &root,
+        1,
+        &Default::default(),
+    )
+    .unwrap();
+    assert_eq!(refused.summary.pending_stages, 1);
+    assert_eq!(refused.admission_refusals, 1);
+    assert_eq!(refused.io_capacity_denials, 1);
+    assert_eq!(refused.summary.blocked_stages, 1);
     assert_eq!(
-        SearchOutOfCoreGenerationWriter::retry_staging_cleanup(&root, 1)
-            .unwrap()
-            .pending_stages,
-        1
+        refused.summary.retained_memory_bytes,
+        pending.summary.retained_memory_bytes
     );
+    assert_eq!(
+        refused.summary.reserved_disk_bytes,
+        pending.summary.reserved_disk_bytes
+    );
+    assert_eq!(fs::metadata(&spool).unwrap().len(), len);
+
+    // Stop an admitted retry while it waits for the same occupied wave. No
+    // native cleanup ran, so the original I/O disposition must survive too.
+    let retry = governor
+        .try_admit(RuntimeWorkRequest::background_maintenance(64 << 20).with_io_wave_slots(1))
+        .unwrap();
+    let task = retry.bind_task_context(Default::default());
+    let cancellation = task.cancellation().clone();
+    let (events, receiver) = mpsc::channel();
+    let retry_task = task
+        .clone()
+        .with_io_wave_controller(Arc::new(ObservedIo { task, events }));
+    let error = std::thread::scope(|scope| {
+        let worker = scope.spawn(|| {
+            SearchOutOfCoreGenerationWriter::retry_staging_cleanup_detailed(&root, 1, &retry_task)
+        });
+        assert_eq!(
+            receiver.recv_timeout(Duration::from_secs(20)).unwrap(),
+            Event::Acquire
+        );
+        cancellation.cancel();
+        worker.join().unwrap().unwrap_err()
+    });
+    assert!(
+        matches!(error, HawDBError::RuntimeTaskStopped(_)),
+        "{error:?}"
+    );
+    drop(retry_task);
+    drop(retry);
+    let stopped = SearchOutOfCoreGenerationWriter::retry_staging_cleanup_detailed(
+        &root,
+        0,
+        &Default::default(),
+    )
+    .unwrap();
+    assert_eq!(stopped.io_capacity_denials, 1);
+    assert_eq!(stopped.summary.blocked_stages, 1);
+    assert_eq!(
+        stopped.summary.retained_memory_bytes,
+        pending.summary.retained_memory_bytes
+    );
+    assert_eq!(
+        stopped.summary.reserved_disk_bytes,
+        pending.summary.reserved_disk_bytes
+    );
+    assert_eq!(fs::metadata(&spool).unwrap().len(), len);
     drop(held);
     let retry = governor
         .try_admit(RuntimeWorkRequest::background_maintenance(64 << 20).with_io_wave_slots(1))
         .unwrap();
-    let report = SearchOutOfCoreGenerationWriter::retry_staging_cleanup_with_context(
+    let report = SearchOutOfCoreGenerationWriter::retry_staging_cleanup_detailed(
         &root,
         1,
         &retry.bind_task_context(Default::default()),
     )
     .unwrap();
-    assert_eq!(report.pending_stages, 0);
+    assert_eq!(report.summary.pending_stages, 0);
+    assert_eq!(report.io_capacity_denials, 0);
+    assert_eq!(report.admission_refusals, 0);
+    assert_eq!(report.summary.retained_memory_bytes, 0);
+    assert_eq!(report.summary.reserved_disk_bytes, 0);
     assert!(!spool.exists());
     fs::remove_dir_all(root).unwrap();
 }

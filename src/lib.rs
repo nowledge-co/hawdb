@@ -716,6 +716,7 @@ pub use search::rabitq_projection::{
 };
 #[doc(hidden)]
 pub use search::PreparedSearchPublication;
+pub use search::SearchStagingCleanupDetails;
 pub use search::{
     fuse_adaptive, plan_hybrid_vector_search, AdaptiveFusionOptions, AdaptiveFusionOutput,
     AdaptiveFusionStats, AdaptiveFusionStatus, AdaptiveVectorSearchOptions,

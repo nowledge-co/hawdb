@@ -341,9 +341,11 @@ impl SpoolSource<'_> {
 mod stage;
 #[cfg(test)]
 pub(super) use stage::evidence::fail_unlink;
-pub use stage::SearchStagingCleanupReport;
 pub(in crate::out_of_core) use stage::StageDirectory;
-pub(in crate::out_of_core) use stage::{retry_staging_cleanup, retry_staging_cleanup_with_context};
+pub(in crate::out_of_core) use stage::{
+    retry_staging_cleanup, retry_staging_cleanup_detailed, retry_staging_cleanup_with_context,
+};
+pub use stage::{SearchStagingCleanupDetails, SearchStagingCleanupReport};
 
 #[cfg(test)]
 pub(crate) use crate::build_control::read_observation as read_evidence;

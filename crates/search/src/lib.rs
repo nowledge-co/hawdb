@@ -297,6 +297,7 @@ pub use lexical_readiness::{
 };
 pub use lexical_source_policy::SearchLexicalSourcePolicy;
 pub use lexical_term_policy::{SearchLexicalOversizedTermPolicy, SearchLexicalTermPolicy};
+pub use out_of_core::SearchStagingCleanupDetails;
 pub use out_of_core::{
     GovernedSearchGenerationUpdate, GovernedSearchGenerationWriter, OverlayApplyReport,
     PreparedSearchPublication, ScheduledSearchOutOfCoreSegmentCompactionReport,

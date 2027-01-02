@@ -52,5 +52,38 @@ includes the final admitted spool flush, and excludes generation artifacts and
 publication. On one contended macOS run, owned input used 257 acquisitions and
 streamed input used 1,793; raw controls used zero. Those counts describe the
 current admission granularity. Single-run timings are not a throughput result.
-Pending I/O refusals currently remain in the cleanup report's non-descriptor
-`blocked_stages` count; the retained ticket is retryable with fresh admission.
+
+## Cleanup reports
+
+The two existing retry methods still return `SearchStagingCleanupReport`.
+Rust callers can keep using exhaustive struct literals and destructuring
+patterns without adding fields. As before, `blocked_stages` includes stages
+waiting for I/O capacity. The on-disk format is unchanged.
+
+Call `SearchOutOfCoreGenerationWriter::retry_staging_cleanup_detailed` to
+obtain a `SearchStagingCleanupDetails` in the same operation. Its `summary`
+contains the original report. The extra counters answer different questions:
+
+- `io_capacity_denials` counts pending stages whose nonblocking cleanup
+  yielded to an occupied I/O wave. It is a subset of `summary.blocked_stages`.
+- `admission_refusals` counts attempts in this call that could not obtain
+  fresh memory or I/O admission before native cleanup began. Such attempts
+  preserve the prior disposition, evidence and reservations. They can overlap
+  the pending counts. A stopped task returns `RuntimeTaskStopped` and likewise
+  preserves the prior disposition.
+
+Pass zero attempts to inspect a root without retrying cleanup. Use a task
+with fresh admission to resume governed cleanup.
+
+```rust
+use hawdb::{RuntimeTaskContext, SearchOutOfCoreGenerationWriter, SearchStagingCleanupReport};
+
+fn inspect(root: &std::path::Path) -> hawdb::Result<SearchStagingCleanupReport> {
+    let details = SearchOutOfCoreGenerationWriter::retry_staging_cleanup_detailed(
+        root, 0, &RuntimeTaskContext::default(),
+    )?;
+    assert_eq!(details.admission_refusals, 0);
+    assert!(details.io_capacity_denials <= details.summary.blocked_stages);
+    Ok(details.summary)
+}
+```

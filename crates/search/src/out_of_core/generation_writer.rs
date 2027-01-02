@@ -40,8 +40,8 @@ use publication::{preseal_stage, publish_presealed_generation, PresealedStage};
 use publication::{publish_generation, ActiveManifestUpdate, PublishGenerationInput};
 use rabitq::VectorArtifactBuilder;
 use serde::{Deserialize, Serialize};
-pub use spool::SearchStagingCleanupReport;
 pub(in crate::out_of_core) use spool::StageDirectory;
+pub use spool::{SearchStagingCleanupDetails, SearchStagingCleanupReport};
 use spool::{SpoolSource, SPOOL_FRAME_HEADER_BYTES, SPOOL_HEADER};
 use std::collections::BTreeSet;
 use std::io::{BufWriter, Write};
@@ -545,12 +545,25 @@ impl SearchOutOfCoreGenerationWriter {
     /// Retry retained private stages using fresh caller memory and I/O capacity.
     /// Captured tickets keep their original native source and metadata funding;
     /// a governed ticket refuses an ungoverned retry instead of bypassing it.
+    /// Refusal before native cleanup preserves the pending disposition.
+    /// Stopped tasks return a typed error.
     pub fn retry_staging_cleanup_with_context(
         root: impl AsRef<Path>,
         max_attempts: usize,
         task: &RuntimeTaskContext,
     ) -> Result<SearchStagingCleanupReport> {
         spool::retry_staging_cleanup_with_context(root.as_ref(), max_attempts, task)
+    }
+
+    /// Retry or inspect cleanup and distinguish I/O saturation from other
+    /// blocked stages. Pass zero attempts to inspect without retrying.
+    /// Admission, cancellation and ownership follow [`Self::retry_staging_cleanup_with_context`].
+    pub fn retry_staging_cleanup_detailed(
+        root: impl AsRef<Path>,
+        max_attempts: usize,
+        task: &RuntimeTaskContext,
+    ) -> Result<SearchStagingCleanupDetails> {
+        spool::retry_staging_cleanup_detailed(root.as_ref(), max_attempts, task)
     }
 
     pub fn create(

@@ -416,6 +416,7 @@ mod vector_reader;
 mod vector_segment;
 mod vector_serving;
 pub(crate) use generation_writer::PublishedCleanupHint;
+pub use generation_writer::SearchStagingCleanupDetails;
 pub use generation_writer::{
     GovernedSearchGenerationUpdate, GovernedSearchGenerationWriter, PreparedSearchPublication,
     ScheduledSearchOutOfCoreSegmentCompactionReport, SearchAdmittedConsumerDocuments,
