@@ -868,6 +868,7 @@ impl Database {
             .projection_consumers
             .verified
             .insert(id.as_str().into(), State::Active);
+        self.note_reopen_memory(&consumer);
         Ok(consumer)
     }
 
@@ -1354,6 +1355,19 @@ impl Database {
         self.publish_consumer_registry(&root)
     }
 
+    /// Remember, for this process, what reopening this Consumer needs. Best
+    /// effort: it runs after the operation has succeeded and must not fail it.
+    pub(super) fn note_reopen_memory(&mut self, consumer: &SearchProjectionConsumer) {
+        if let Some(bytes) = consumer.projection().reopen_memory_at_least_bytes()
+            && let Ok(mut runtime) = self.runtime.get_mut()
+        {
+            runtime
+                .projection_consumers
+                .reopen_memory
+                .insert(consumer.id().as_str().into(), bytes);
+        }
+    }
+
     pub fn search_projection_consumer_status(
         &self,
         id: &SearchProjectionConsumerId,
@@ -1414,6 +1428,11 @@ impl Database {
             durable_complete_through_commit_epoch: Some(record.durable_complete_through_epoch),
             expires_at_commit_epoch: record.expires_at_commit_epoch,
             minimum_valid_consumer_commit_epoch: minimum,
+            reopen_memory_at_least_bytes: runtime
+                .projection_consumers
+                .reopen_memory
+                .get(id.as_str())
+                .copied(),
             changefeed,
         })
     }
@@ -1596,6 +1615,7 @@ impl Database {
             }
         }
         recovered.recovery = std::mem::take(&mut runtime.projection_consumers.recovery);
+        recovered.reopen_memory = std::mem::take(&mut runtime.projection_consumers.reopen_memory);
         runtime.projection_consumers = recovered;
         Ok(())
     }

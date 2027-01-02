@@ -1160,7 +1160,8 @@ fn captured_cleanup_verification_stays_within_single_segment_memory_across_many_
         }
     }
 
-    const SEGMENTS: usize = 8;
+    // Enough segments that holding them all costs over twice the streaming peak.
+    const SEGMENTS: usize = 64;
     const DOCS_PER_SEG: usize = 40;
     let dir = crate::test_temp_dir().join(format!(
         "hawdb-streaming-cleanup-{}",

@@ -192,6 +192,14 @@ struct SharedCandidateView {
     _memory: hawdb_qos::RuntimeRetainedMemory,
 }
 
+impl CandidateView {
+    /// Reader memory the descriptors of this generation were admitted with.
+    /// A reopen needs at least this much; zero when unaccounted.
+    pub(crate) fn admitted_descriptor_bytes(&self) -> u64 {
+        self.0.opened.admitted_descriptor_bytes()
+    }
+}
+
 impl std::fmt::Debug for CandidateView {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         formatter

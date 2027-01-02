@@ -8,10 +8,11 @@ use crate::{
     Database, QueryStreamOptions, SearchIndex, SearchProjectionConsumer,
     SearchProjectionConsumerError, SearchProjectionConsumerId, SearchProjectionConsumerOptions,
 };
-use hawdb_core::{RuntimeMemoryReservation, RuntimeTaskContext, Value};
+use hawdb_core::{PropertyType, RuntimeMemoryReservation, RuntimeTaskContext, TableKind, Value};
 use hawdb_executor::{QueryMemoryAccount, QueryMemoryClass, QueryMemoryLease, QueryMemoryLedger};
 use hawdb_search::consumer::RegisteredConsumerLimits;
 use hawdb_search::SearchDocument;
+use hawdb_storage::relational::RelationalScalarType;
 use hawdb_storage::store::{
     ProjectionFeedError, ProjectionFeedLimits, ProjectionFeedResource, ProjectionFullSourceItem,
     ProjectionFullSourceLimits,
@@ -40,10 +41,13 @@ pub struct VectorIndexBuildOptions {
     pub max_documents: NonZeroUsize,
     pub max_row_payload_bytes: NonZeroUsize,
     /// Published size of one index generation, which also bounds any single
-    /// artifact and the build's temporary files. Every create, rebuild and
-    /// catch-up applies the value it is given; reopening needs none. Older
-    /// HawDB versions cannot open an index above 256 MiB.
-    pub max_generation_bytes: NonZeroU64,
+    /// artifact and the build's temporary files. A set value is applied as
+    /// given. When `None`, the limit is at least 256 MiB and grows with the
+    /// index: create and rebuild size it from the rows (at most
+    /// `max_documents`) and the dimension, catch-up allows twice the current
+    /// generation, and rebuild takes the larger of the two. Reopening needs
+    /// none. Older HawDB versions cannot open an index above 256 MiB.
+    pub max_generation_bytes: Option<NonZeroU64>,
     pub source: ProjectionFullSourceLimits,
     /// Source scan limits. `None` derives work and item limits from
     /// `max_documents`; see [`Self::feed_limits`].
@@ -59,11 +63,53 @@ impl Default for VectorIndexBuildOptions {
             memory_bytes: NonZeroUsize::new(32 << 20).unwrap(),
             max_documents: NonZeroUsize::new(100_000).unwrap(),
             max_row_payload_bytes: NonZeroUsize::new(1 << 20).unwrap(),
-            max_generation_bytes: RegisteredConsumerLimits::default().generation_bytes,
+            max_generation_bytes: None,
             source: ProjectionFullSourceLimits::default(),
             feed: None,
             task: RuntimeTaskContext::default(),
         }
+    }
+}
+
+fn default_generation_bytes() -> NonZeroU64 {
+    RegisteredConsumerLimits::default().generation_bytes
+}
+
+/// What catch-up allows when the caller sets no limit.
+fn grown_generation_bytes(published: u64) -> NonZeroU64 {
+    default_generation_bytes()
+        .max(NonZeroU64::new(published.saturating_mul(2)).unwrap_or(NonZeroU64::MIN))
+}
+
+/// Say where an exceeded generation limit came from.
+fn name_generation_limit(error: VectorIndexBuildError, derived: bool) -> VectorIndexBuildError {
+    let annotate = |error: HawDBError| match error {
+        HawDBError::ResourceBudgetExceeded(mut budget)
+            if budget.budget_option
+                == hawdb_core::ResourceBudgetOption::VectorIndexBuildOptionsMaxGenerationBytes =>
+        {
+            budget.message = format!(
+                "{} (the limit of {} bytes was {})",
+                budget.message,
+                budget.budget,
+                if derived {
+                    "derived because the option is unset"
+                } else {
+                    "set by the caller"
+                }
+            );
+            HawDBError::ResourceBudgetExceeded(budget)
+        }
+        error => error,
+    };
+    match error {
+        VectorIndexBuildError::Query(error) => VectorIndexBuildError::Query(annotate(error)),
+        VectorIndexBuildError::Consumer(SearchProjectionConsumerError::Database(error)) => {
+            VectorIndexBuildError::Consumer(SearchProjectionConsumerError::Database(annotate(
+                error,
+            )))
+        }
+        error => error,
     }
 }
 
@@ -132,6 +178,10 @@ impl Database {
     ) -> std::result::Result<SearchProjectionConsumer, VectorIndexBuildError> {
         self.ensure_runtime_capability(hawdb_core::RuntimeCapability::VectorSearch)?;
         build.bind_memory_limit()?;
+        let derived = build.max_generation_bytes.is_none();
+        if derived && let Some((rows, dimension)) = self.vector_source_size(field)? {
+            build.max_generation_bytes = Some(build.estimated_generation_bytes(rows, dimension));
+        }
         let id = SearchProjectionConsumerId::new(name)?;
         let mut input_error = None;
         // Keep the producer envelope after initialization through checkpoint,
@@ -154,10 +204,13 @@ impl Database {
             })
         });
         drop(producer_memory);
-        match input_error {
+        let consumer = match input_error {
             Some(error) => Err(error),
             None => result.map_err(VectorIndexBuildError::Consumer),
         }
+        .map_err(|error| name_generation_limit(error, derived))?;
+        self.note_reopen_memory(&consumer);
+        Ok(consumer)
     }
 
     /// Rebuild the same target and algorithm from a complete current snapshot.
@@ -172,9 +225,22 @@ impl Database {
         mut build: VectorIndexBuildOptions,
     ) -> std::result::Result<(), VectorIndexBuildError> {
         let scope = build.task.clone();
+        let derived = build.max_generation_bytes.is_none();
         hawdb_storage::branch_project::with_catalog_lock_wait(Some(&scope), || {
             self.ensure_runtime_capability(hawdb_core::RuntimeCapability::VectorSearch)?;
             build.bind_memory_limit()?;
+            if derived
+                && let Some(previous) = consumer.vector_index_descriptor()?
+                && let Some((rows, dimension)) =
+                    self.vector_source_size(&VectorIndexField::from_target(previous.target()))?
+            {
+                let published = consumer.projection().published_generation_bytes()?;
+                build.max_generation_bytes = Some(
+                    build
+                        .estimated_generation_bytes(rows, dimension)
+                        .max(grown_generation_bytes(published)),
+                );
+            }
             let mut input_error = None;
             let mut producer_memory = None;
             let mut admission_error = None;
@@ -212,6 +278,51 @@ impl Database {
                 (Some(error), _) => Err(error),
                 (None, Some(error)) => Err(VectorIndexBuildError::Admission(error)),
                 (None, None) => result.map_err(VectorIndexBuildError::Consumer),
+            }
+            .map_err(|error| name_generation_limit(error, derived))?;
+            self.note_reopen_memory(consumer);
+            Ok(())
+        })
+    }
+
+    /// Rows and dimension of the indexed field, when the target resolves. An
+    /// unresolved target is left for the build to report.
+    fn vector_source_size(
+        &self,
+        field: &VectorIndexField,
+    ) -> std::result::Result<Option<(usize, u32)>, VectorIndexBuildError> {
+        let runtime = self.runtime.get()?;
+        Ok(match field {
+            VectorIndexField::SqlColumn { table, column } => {
+                let state = runtime.store.relational_state();
+                state.table_schema(table).and_then(|schema| {
+                    schema
+                        .columns
+                        .iter()
+                        .find(|field| &field.name == column)
+                        .and_then(|field| match field.scalar_type {
+                            RelationalScalarType::Vector(dimension) => {
+                                Some((state.row_count(table), dimension.get()))
+                            }
+                            _ => None,
+                        })
+                })
+            }
+            VectorIndexField::NodeProperty { table, property } => {
+                let catalog = &runtime.catalog;
+                catalog
+                    .table_id(TableKind::Node, table)
+                    .and_then(|table_id| catalog.property_descriptor_id(table_id, property))
+                    .and_then(|id| catalog.property_descriptor(id))
+                    .and_then(|field| match field.value_type {
+                        PropertyType::Vector(dimension) => catalog.label_id(table).map(|label| {
+                            (
+                                runtime.store.node_count_for_label(Some(label)),
+                                dimension.get(),
+                            )
+                        }),
+                        _ => None,
+                    })
             }
         })
     }
@@ -640,7 +751,27 @@ impl VectorIndexBuildOptions {
     }
 
     fn publication_limits(&self) -> RegisteredConsumerLimits {
-        RegisteredConsumerLimits::default().with_generation_bytes(self.max_generation_bytes)
+        let limits = RegisteredConsumerLimits::default();
+        match self.max_generation_bytes {
+            Some(bytes) => limits.with_generation_bytes(bytes),
+            None => limits,
+        }
+    }
+
+    /// The limit for an index of up to `rows` vectors of `dimension` when the
+    /// caller set none: twice an estimate of its size, at least the default.
+    /// An index at 128 to 1536 dimensions with integer keys needed 4.4 to 7.2
+    /// bytes per dimension and row when measured.
+    fn estimated_generation_bytes(&self, rows: usize, dimension: u32) -> NonZeroU64 {
+        let rows = match rows {
+            0 => self.max_documents.get(),
+            rows => rows.min(self.max_documents.get()),
+        };
+        let per_row = u64::from(dimension).saturating_mul(5).saturating_add(512);
+        default_generation_bytes().max(
+            NonZeroU64::new((rows as u64).saturating_mul(per_row).saturating_mul(2))
+                .unwrap_or(NonZeroU64::MIN),
+        )
     }
 
     fn bind_memory_limit(&mut self) -> Result<()> {

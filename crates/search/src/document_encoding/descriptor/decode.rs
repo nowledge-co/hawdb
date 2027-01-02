@@ -16,9 +16,12 @@
 
 use crate::build_memory::read::{ReadAdmission, ReaderMemory};
 use crate::build_memory::{
-    checked_add as add, checked_mul as mul, MAP_ENTRY_BYTES, SET_ENTRY_BYTES,
+    btree_entry_bytes, btree_root_bytes, checked_add as add, checked_mul as mul, MAP_ENTRY_BYTES,
 };
-use crate::{HawDBError, Result, SearchSegmentDescriptor, SearchSegmentDescriptorEntry};
+use crate::{
+    HawDBError, Result, SearchSegmentDescriptor, SearchSegmentDescriptorEntry,
+    SearchSegmentFieldSummary,
+};
 use std::mem::size_of;
 
 const STREAM_READ_BYTES: usize = 8192;
@@ -40,6 +43,12 @@ impl std::ops::Deref for DecodedDescriptor {
 }
 
 impl DecodedDescriptor {
+    /// Reader memory admitted for the decoded records; zero when unaccounted.
+    pub(crate) fn admitted_bytes(&self) -> u64 {
+        use hawdb_core::RuntimeMemoryPermit as _;
+        self._memory.iter().map(|memory| memory.bytes()).sum()
+    }
+
     pub(crate) fn decode(text: &str, admission: Option<&ReadAdmission<'_>>) -> Result<Self> {
         let (memory, scratch) = if let Some(admission) = admission {
             let plan = Plan::inspect(text, admission)?;
@@ -267,6 +276,7 @@ impl Plan {
         let mut fields = 0;
         let mut typed_fields = 0;
         let mut values = 0;
+        let mut value_sets = 0;
         let mut largest = 0;
         let mut line_bytes = 0;
         let mut prefix = [0; 8];
@@ -313,14 +323,19 @@ impl Plan {
                             value_column.finish(&mut omitted);
                         }
                         column += 1;
-                        if column == 3 {
-                            values = add(values, 1)?;
-                        }
-                    } else if column == 3 && byte == b',' {
-                        values = add(values, 1)?;
-                        value_column.next_value();
                     } else if column == 3 {
-                        value_column.byte();
+                        // An empty column decodes to an empty set. Any other
+                        // column holds one value more than its commas.
+                        if value_column.hex_bytes == 0 {
+                            values = add(values, 1)?;
+                            value_sets = add(value_sets, 1)?;
+                        }
+                        if byte == b',' {
+                            values = add(values, 1)?;
+                            value_column.next_value();
+                        } else {
+                            value_column.byte();
+                        }
                     }
                 }
             }
@@ -335,28 +350,42 @@ impl Plan {
         // Every owned key/value comes from hex bytes in this input. Counting
         // duplicate field/value records also covers replacement overlap.
         let vector = mul(add(records, 4)?, size_of::<SearchSegmentDescriptorEntry>())?;
-        let retained = add(
+        // Node bytes of the decoded trees: one field map per segment and one
+        // value set per non-empty column. Their strings are in `text_bytes`.
+        let field_maps = add(
+            mul(
+                records,
+                btree_root_bytes(size_of::<String>(), size_of::<SearchSegmentFieldSummary>()),
+            )?,
+            mul(
+                fields,
+                btree_entry_bytes(size_of::<String>(), size_of::<SearchSegmentFieldSummary>()),
+            )?,
+        )?;
+        let sets = add(
+            mul(value_sets, btree_root_bytes(size_of::<String>(), 0))?,
+            mul(values, btree_entry_bytes(size_of::<String>(), 0))?,
+        )?;
+        let typed = mul(
+            typed_fields,
             add(
                 add(
-                    add(
-                        add(text_bytes, mul(vector, 2)?)?,
-                        mul(fields, MAP_ENTRY_BYTES)?,
-                    )?,
-                    mul(
-                        typed_fields,
-                        add(
-                            add(
-                                MAP_ENTRY_BYTES,
-                                size_of::<crate::typed_predicates::TypedFieldSynopsis>(),
-                            )?,
-                            add(MAP_ENTRY_BYTES, size_of::<(u32, bool, u8)>())?,
-                        )?,
-                    )?,
+                    MAP_ENTRY_BYTES,
+                    size_of::<crate::typed_predicates::TypedFieldSynopsis>(),
                 )?,
-                mul(values, SET_ENTRY_BYTES)?,
+                add(MAP_ENTRY_BYTES, size_of::<(u32, bool, u8)>())?,
             )?,
-            size_of::<SearchSegmentDescriptor>(),
         )?;
+        let retained = [
+            text_bytes,
+            mul(vector, 2)?,
+            field_maps,
+            sets,
+            typed,
+            size_of::<SearchSegmentDescriptor>(),
+        ]
+        .into_iter()
+        .try_fold(0, add)?;
         let scratch = add(add(vector, mul(largest, 2)?)?, 4096)?;
         Ok(Self { retained, scratch })
     }

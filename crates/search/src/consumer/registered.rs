@@ -42,6 +42,17 @@ impl RegisteredConsumerLimits {
     }
 }
 
+fn published_total(references: &crate::out_of_core::ConsumerProducerReferences) -> Result<u64> {
+    references.artifacts.iter().try_fold(
+        references.manifest.byte_length,
+        |total, (_, reference)| {
+            total
+                .checked_add(reference.byte_length)
+                .ok_or_else(|| invalid("vector baseline byte length overflow"))
+        },
+    )
+}
+
 fn over_vector_generation_bound(what: &str, requested: u64, budget: u64) -> HawDBError {
     hawdb_core::ResourceBudgetError {
         resource: hawdb_core::ResourceBudgetKind::SpillBytes,
@@ -246,6 +257,22 @@ impl ConsumerProjection {
             .expect("stationary owner")
             .slot
             .pin(permit)
+    }
+
+    /// Published size of the selected generation, manifest included.
+    #[doc(hidden)]
+    pub fn published_generation_bytes(&self) -> Result<u64> {
+        let references =
+            crate::out_of_core::consumer_producer_references(self.authority.publication())?;
+        published_total(&references)
+    }
+
+    /// A lower bound on the working memory that reopening the selected
+    /// generation needs, when this handle's reader was admitted.
+    #[doc(hidden)]
+    pub fn reopen_memory_at_least_bytes(&self) -> Option<u64> {
+        let bytes = self.stationary.as_ref()?.view.admitted_descriptor_bytes();
+        (bytes > 0).then_some(bytes)
     }
 
     pub fn require_completed_view(&self) -> Result<()> {
@@ -776,14 +803,7 @@ impl ConsumerProjection {
         )?;
         let references =
             crate::out_of_core::consumer_producer_references(self.authority.publication())?;
-        let total = references.artifacts.iter().try_fold(
-            references.manifest.byte_length,
-            |total, (_, reference)| {
-                total
-                    .checked_add(reference.byte_length)
-                    .ok_or_else(|| invalid("vector baseline byte length overflow"))
-            },
-        )?;
+        let total = published_total(&references)?;
         if total > generation_bytes {
             return Err(over_vector_generation_bound(
                 "existing vector index",

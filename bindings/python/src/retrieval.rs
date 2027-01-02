@@ -732,8 +732,10 @@ fn build_options_from_overrides(
         options.max_documents = nonzero_usize(max_documents, "max_documents")?;
     }
     if let Some(bytes) = max_generation_bytes {
-        options.max_generation_bytes = std::num::NonZeroU64::new(bytes)
-            .ok_or_else(|| PyValueError::new_err("max_generation_bytes must be positive"))?;
+        options.max_generation_bytes = Some(
+            std::num::NonZeroU64::new(bytes)
+                .ok_or_else(|| PyValueError::new_err("max_generation_bytes must be positive"))?,
+        );
     }
     Ok(options)
 }
@@ -878,6 +880,10 @@ fn consumer_status_to_py<'py>(
         status.durable_complete_through_commit_epoch,
     )?;
     dict.set_item("expires_at_commit_epoch", status.expires_at_commit_epoch)?;
+    dict.set_item(
+        "reopen_memory_at_least_bytes",
+        status.reopen_memory_at_least_bytes,
+    )?;
     dict.set_item(
         "minimum_valid_consumer_commit_epoch",
         status.minimum_valid_consumer_commit_epoch,

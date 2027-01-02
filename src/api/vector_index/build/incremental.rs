@@ -37,6 +37,7 @@ impl Database {
         mut build: VectorIndexBuildOptions,
     ) -> std::result::Result<VectorIndexUpdateReport, VectorIndexBuildError> {
         let scope = build.task.clone();
+        let derived = build.max_generation_bytes.is_none();
         hawdb_storage::branch_project::with_catalog_lock_wait(Some(&scope), || {
             self.ensure_runtime_capability(hawdb_core::RuntimeCapability::VectorSearch)?;
             build.bind_memory_limit()?;
@@ -67,6 +68,10 @@ impl Database {
                     feed_bytes: 0,
                 });
             }
+            if derived {
+                let published = consumer.projection().published_generation_bytes()?;
+                build.max_generation_bytes = Some(grown_generation_bytes(published));
+            }
             let mut input_error = None;
             let mut producer_memory = None;
             let mut report = None;
@@ -94,12 +99,15 @@ impl Database {
             );
             drop(producer_memory);
             if let Some(error) = input_error {
-                return Err(error);
+                return Err(name_generation_limit(error, derived));
             }
             if let Some(error) = admission_error {
                 return Err(VectorIndexBuildError::Admission(error));
             }
-            result.map_err(VectorIndexBuildError::Consumer)?;
+            result
+                .map_err(VectorIndexBuildError::Consumer)
+                .map_err(|error| name_generation_limit(error, derived))?;
+            self.note_reopen_memory(consumer);
             report.ok_or_else(|| invalid("completed vector update has no mapping report").into())
         })
     }
