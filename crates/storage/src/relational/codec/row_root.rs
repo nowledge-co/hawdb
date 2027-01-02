@@ -21,10 +21,9 @@
 //! requested, materialized index postings.
 
 use super::{
-    validate_checkpoint_overflow_reachability, validate_foreign_keys, validate_row,
-    validate_table_schema, RelationalCheckpoint, RelationalCheckpointIndexLoad,
-    RelationalDecodeLimits, RelationalError, RelationalOverflowSegment, RelationalState,
-    RelationalTableSegment, RelationalValue,
+    validate_foreign_keys, validate_overflow_digests, validate_row, validate_table_schema,
+    RelationalCheckpoint, RelationalCheckpointIndexLoad, RelationalDecodeLimits, RelationalError,
+    RelationalOverflowSegment, RelationalState, RelationalTableSegment, RelationalValue,
 };
 use crate::cache::ContentDigest;
 use crate::relational::{
@@ -105,10 +104,23 @@ impl RowRootDecodeAdmission {
         Ok(())
     }
 
-    fn row(&mut self, row: &super::RelationalRow) -> Result<(), RelationalError> {
+    fn row(
+        &mut self,
+        row: &super::RelationalRow,
+        reachable: &mut BTreeMap<Sha256Digest, RelationalOverflowRef>,
+    ) -> Result<(), RelationalError> {
         self.charge_values(row.values().len())?;
         for value in row.values() {
             self.value_bytes(value)?;
+            if let RelationalValue::Overflow(reference) = value
+                && let Some(previous) = reachable.insert(reference.digest, *reference)
+                && previous != *reference
+            {
+                return Err(RelationalError::Corruption(format!(
+                    "overflow digest {} has conflicting reference metadata",
+                    reference.digest
+                )));
+            }
         }
         Ok(())
     }
@@ -495,8 +507,13 @@ pub fn decode_relational_checkpoint_from_row_root(
                     // from their rows. Declared primary keys are derived from
                     // row values and must not be charged twice.
                     admission.key(&entry.primary_key)?;
+                    super::super::validate_hidden_row_handle(
+                        &entry.primary_key,
+                        table.last_row_id,
+                    )?;
                 }
-                admission.row(&entry.row)?;
+                admission.row(&entry.row, &mut reachable)?;
+                validate_row(schema, &entry.row)?;
                 builder.push(entry.primary_key, entry.row)?;
             }
         }
@@ -507,23 +524,6 @@ pub fn decode_relational_checkpoint_from_row_root(
                 table.table,
                 table_rows.len()
             )));
-        }
-        for (key, row) in table_rows.iter() {
-            if schema.primary_key.is_empty() {
-                super::super::validate_hidden_row_handle(key, table.last_row_id)?;
-            }
-            validate_row(schema, row)?;
-            for value in row.values() {
-                if let RelationalValue::Overflow(reference) = value
-                    && let Some(previous) = reachable.insert(reference.digest, *reference)
-                    && previous != *reference
-                {
-                    return Err(RelationalError::Corruption(format!(
-                        "overflow digest {} has conflicting reference metadata",
-                        reference.digest
-                    )));
-                }
-            }
         }
         state
             .schemas
@@ -546,7 +546,10 @@ pub fn decode_relational_checkpoint_from_row_root(
         )));
     }
     state.overflow_segments = overflow_segments_from_root(directory, overflow, &reachable)?.into();
-    validate_checkpoint_overflow_reachability(&state)?;
+    // The map already covers every decoded row. Reuse its distinct keys
+    // instead of walking resident values again and building a second set.
+    validate_overflow_digests(&state, reachable.keys())?;
+    drop(reachable);
     for schema in state.table_schemas() {
         super::super::materialized_view::validate_definition(&state, schema)?;
         if schema.materialized_view.is_some()
