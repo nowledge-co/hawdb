@@ -6,7 +6,8 @@ Replay: `cargo test --locked --manifest-path tools/oltp/Cargo.toml --all-targets
 
 The same manual lane checks snapshot stability across an intervening writer,
 read-only mutation refusal and pin release on session reuse. It compares strict singleton group counters after warmup,
-validated current reads, SQLite macOS fullfsync policy, and the explicit
+pinned pessimistic and validated current reads against the optimistic baseline,
+rejection of comparisons across these policies, SQLite macOS fullfsync policy, and the explicit
 checkpoint-buffered profile. It rejects grouped buffered runs and incompatible
 report policies. See [replay settings](../../tools/oltp/README.md#run-and-replay).
 

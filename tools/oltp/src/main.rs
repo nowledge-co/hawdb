@@ -33,7 +33,7 @@ fn main() {
 fn cli() -> Result<()> {
     let args = std::env::args().skip(1).collect::<Vec<_>>();
     if args.is_empty() || args[0] == "--help" {
-        println!("oltp freeze MANIFEST.json [--warehouses N --districts N --customers N --items N --clients N --transactions N --warmup N --seed N]\noltp run MANIFEST.json NEW_RUN_DIR [--backend compare|hawdb|sqlite --rounds N] [--read-mode transaction|snapshot] [--hawdb-mode optimistic|validated] [--group-commit off|adaptive] [--durability strict|buffered]\noltp diff BASE_DIR CANDIDATE_DIR [--json]\nStrict by default. Buffered runs can lose recent commits on power loss. Reports and failure evidence are retained in NEW_RUN_DIR. See tools/oltp/README.md for TPC-C deviations.");
+        println!("oltp freeze MANIFEST.json [--warehouses N --districts N --customers N --items N --clients N --transactions N --warmup N --seed N]\noltp run MANIFEST.json NEW_RUN_DIR [--backend compare|hawdb|sqlite --rounds N] [--read-mode transaction|snapshot] [--hawdb-mode optimistic|pessimistic|validated] [--group-commit off|adaptive] [--durability strict|buffered]\noltp diff BASE_DIR CANDIDATE_DIR [--json]\nStrict by default. Buffered runs can lose recent commits on power loss. Reports and failure evidence are retained in NEW_RUN_DIR. See tools/oltp/README.md for TPC-C deviations.");
         return Ok(());
     }
     match args[0].as_str() {
@@ -102,9 +102,10 @@ fn cli() -> Result<()> {
                         }
                     }
                     "--hawdb-mode" => {
-                        settings.validated = match pair[1].as_str() {
-                            "validated" => true,
-                            "optimistic" => false,
+                        settings.mode = match pair[1].as_str() {
+                            "validated" => backend::HawdbMode::Validated,
+                            "pessimistic" => backend::HawdbMode::Pessimistic,
+                            "optimistic" => backend::HawdbMode::Optimistic,
                             _ => return Err(Error::fatal("invalid HawDB mode")),
                         }
                     }

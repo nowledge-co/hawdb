@@ -27,6 +27,8 @@ profile separate when comparing revisions. The report records the policy and
 oltp freeze spread.json --seed 7 --warehouses 8 --districts 4 --customers 15 --items 100 --clients 8 --transactions 125 --warmup 12
 oltp run spread.json strict --backend compare --rounds 3
 oltp run spread.json pinned --backend compare --read-mode snapshot --rounds 3
+oltp run spread.json pessimistic --backend hawdb --read-mode snapshot --hawdb-mode pessimistic --rounds 3
+oltp run spread.json validated --backend hawdb --read-mode snapshot --hawdb-mode validated --rounds 3
 oltp run spread.json grouped --backend compare --read-mode snapshot --group-commit adaptive --rounds 3
 ```
 
@@ -169,8 +171,14 @@ The SQL profile is explicitly `portable bounded-row aggregates inside serializab
   pin at commit or rollback. It cannot upgrade that snapshot to a writer.
   A session retains space for both transaction types and uses one at a time.
   Writers default to serializable optimistic transactions through `ConcurrentDatabase`.
-  `--hawdb-mode validated` uses pessimistic Serializable with validated current
-  reads and a five-second lock timeout. Both profiles retain FIFO retry admission.
+  Use `--hawdb-mode pessimistic` for the library's default locking mode with
+  the snapshot pinned at transaction start. The tool explicitly requests
+  Serializable isolation in all three modes, including this one.
+  `--hawdb-mode validated` also uses pessimistic locking, but may advance
+  to a current view at the first locking SQL statement after validating
+  preceding reads. Both pessimistic modes use the default five-second lock
+  timeout. All three retain FIFO retry admission. The report records the mode,
+  and `diff` rejects cross-mode comparisons.
   SQLite uses `BEGIN IMMEDIATE` for writes and `BEGIN` for read-only requests. These are deliberately distinct concurrency
   mechanisms. Only typed HawDB transaction conflicts and SQLite BUSY/LOCKED
   outcomes allow whole-transaction retry (maximum 20 retries). Unknown commit
