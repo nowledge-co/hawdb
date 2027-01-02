@@ -706,6 +706,21 @@ impl CommitSequencer {
         }
         let deadline = Instant::now() + delay;
         state.metrics.coalescing_wait_count = state.metrics.coalescing_wait_count.saturating_add(1);
+        // Windows timed condvar waits round a fractional millisecond up and
+        // may sleep for a full scheduler tick. With a group already queued,
+        // give ready peers one scheduling turn instead. The leader continues
+        // collecting arrivals while executing tasks, before the sync barrier.
+        #[cfg(windows)]
+        if self.group_commit.config.delay_policy() == WalGroupCommitDelayPolicy::AdaptiveFsync
+            && delay < Duration::from_millis(1)
+        {
+            let has_room = state.queue.len() < self.group_commit.config.max_entries().get();
+            drop(state);
+            if has_room && Instant::now() < deadline {
+                std::thread::yield_now();
+            }
+            return Ok(());
+        }
         while state.queue.len() < self.group_commit.config.max_entries().get() {
             let remaining = deadline.saturating_duration_since(Instant::now());
             if remaining.is_zero() {
@@ -1521,6 +1536,29 @@ mod group_commit_tests {
             max_delay,
         )
         .unwrap()
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn adaptive_short_wait_preserves_fifo_and_defers_completion_until_execution() {
+        let config = adaptive_test_config(Duration::from_micros(500));
+        let sequencer = CommitSequencer::new(Database::new(), config);
+        let first = Arc::new(QueuedCommit::new(successful_task()));
+        let second = Arc::new(QueuedCommit::new(successful_task()));
+        {
+            let mut state = sequencer.group_commit.lock_state().unwrap();
+            state.queue.push_back(Arc::clone(&first));
+            state.queue.push_back(Arc::clone(&second));
+        }
+        sequencer.wait_for_group_commit_peers().unwrap();
+        let state = sequencer.group_commit.lock_state().unwrap();
+        assert_eq!(state.metrics.coalescing_wait_count, 1);
+        assert_eq!(state.queue.len(), 2);
+        assert!(Arc::ptr_eq(&state.queue[0], &first));
+        assert!(Arc::ptr_eq(&state.queue[1], &second));
+        drop(state);
+        assert!(first.take_result().unwrap().is_none());
+        assert!(second.take_result().unwrap().is_none());
     }
 
     #[test]
